@@ -38,7 +38,7 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, bond::BondOrderEconomics},
+    instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::Order,
     position::PositionReplayEvent,
     reports::{
@@ -79,10 +79,53 @@ pub(crate) struct ClassExecutionClient {
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
     connected: bool,
+    derivative_recovery: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
     ready: Arc<AtomicBool>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
+}
+
+// Native contract equality only compares instrument IDs. Settlement also
+// needs the original economics and lifecycle, independent of cache insertion time.
+pub(crate) fn check_retained_derivative(
+    cached: &InstrumentAny,
+    archived: &InstrumentAny,
+) -> anyhow::Result<()> {
+    let contract_matches = match (cached, archived) {
+        (InstrumentAny::OptionContract(a), InstrumentAny::OptionContract(b)) => {
+            a.underlying_instrument_id == b.underlying_instrument_id
+                && a.option_kind == b.option_kind
+                && a.strike_price == b.strike_price
+                && a.strike_currency == b.strike_currency
+                && a.premium_style == b.premium_style
+                && a.exercise_style == b.exercise_style
+                && a.settlement_type == b.settlement_type
+        }
+        (InstrumentAny::FuturesContract(a), InstrumentAny::FuturesContract(b)) => {
+            a.currency == b.currency
+        }
+        _ => false,
+    };
+    anyhow::ensure!(
+        contract_matches
+            && cached.id() == archived.id()
+            && cached.raw_symbol() == archived.raw_symbol()
+            && cached.asset_class() == archived.asset_class()
+            && cached.underlying() == archived.underlying()
+            && cached.quote_currency() == archived.quote_currency()
+            && cached.settlement_currency() == archived.settlement_currency()
+            && cached.activation_ns() == archived.activation_ns()
+            && cached.expiration_ns() == archived.expiration_ns()
+            && cached.price_precision() == archived.price_precision()
+            && cached.size_precision() == archived.size_precision()
+            && cached.price_increment() == archived.price_increment()
+            && cached.size_increment() == archived.size_increment()
+            && cached.multiplier() == archived.multiplier()
+            && cached.lot_size() == archived.lot_size(),
+        "retained derivative conflicts with native contract"
+    );
+    Ok(())
 }
 
 impl ClassExecutionClient {
@@ -92,6 +135,7 @@ impl ClassExecutionClient {
         cache: CacheView,
         node_clock: Rc<RefCell<dyn Clock>>,
         config: &TBankSandboxExecutionConfig,
+        derivative_recovery: bool,
     ) -> anyhow::Result<Self> {
         let rc = &config.reconciliation;
         let [verified] = rc.instruments.as_slice() else {
@@ -110,6 +154,42 @@ impl ClassExecutionClient {
             rc.token.clone(),
             rc.timeout_secs,
         )?;
+
+        if derivative_recovery {
+            let journal = owner.journal();
+            journal.require_consistent_executions()?;
+            anyhow::ensure!(
+                matches!(
+                    verified.manifest.family,
+                    InstrumentFamily::Option | InstrumentFamily::Future
+                ) && journal.rest_spot_baseline().is_some()
+                    && journal.pending().is_empty(),
+                "derivative recovery requires an established account without working orders"
+            );
+            let mut filled = false;
+
+            for request in journal.requests() {
+                let order = journal
+                    .order(request)
+                    .context("missing derivative intent")?;
+                let state = journal
+                    .latest(request)
+                    .context("missing derivative order state")?;
+                anyhow::ensure!(
+                    order.instrument() == verified.manifest.mapping.instrument
+                        && order.uid() == verified.manifest.mapping.uid
+                        && order.terms_id() == verified.terms_id
+                        && book
+                            .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?
+                            .id
+                            == verified.terms_id
+                        && state.status.is_terminal(),
+                    "derivative recovery requires matching terminal orders"
+                );
+                filled |= state.lots_executed > 0;
+            }
+            anyhow::ensure!(filled, "derivative recovery requires a retained fill");
+        }
         let client = TBankClient::new(Environment::Sandbox, rc.token.clone(), rc.timeout_secs)?;
         Ok(Self {
             id,
@@ -131,6 +211,7 @@ impl ClassExecutionClient {
             dispatches: Dispatches::default(),
             commands: Arc::default(),
             connected: false,
+            derivative_recovery,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             ready: Arc::new(AtomicBool::new(false)),
             requested_at: Rc::default(),
@@ -570,25 +651,47 @@ impl ExecutionClient for ClassExecutionClient {
                 .await?;
             self.tasks.start_generation()?;
         }
-        self.scope.verified = self
-            .scope
-            .verified
-            .refreshed(&self.client, &self.scope.book)
-            .await?;
-        *self
-            .bond_reference
-            .write()
-            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
-            self.scope.verified.clone();
-        let definition = live_instruments::current_definition(
-            &self.client,
-            &self.scope.verified,
-            &self.scope.book,
-            live_instruments::DefinitionPurpose::Execution {
-                max_age_ns: self.scope.max_age_ns,
-            },
-        )
-        .await?;
+
+        let definition = if self.derivative_recovery {
+            let cache = self.cache.try_borrow()?;
+            anyhow::ensure!(
+                cache.account(&self.account).is_some(),
+                "original derivative account missing"
+            );
+            let cached = cache
+                .instrument(&self.scope.instrument())
+                .context("original derivative missing")?;
+            // Retain the old margin ratio only to reconstruct the contract for
+            // comparison. The read-only client never publishes a new margin rate.
+            let margin = match cached {
+                InstrumentAny::FuturesContract(future) => Some(future.margin_init),
+                _ => None,
+            };
+            let archived =
+                live_instruments::definition(&self.scope.verified, &self.scope.book, margin)?;
+            check_retained_derivative(cached, &archived.instrument)?;
+            archived
+        } else {
+            self.scope.verified = self
+                .scope
+                .verified
+                .refreshed(&self.client, &self.scope.book)
+                .await?;
+            *self
+                .bond_reference
+                .write()
+                .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
+                self.scope.verified.clone();
+            live_instruments::current_definition(
+                &self.client,
+                &self.scope.verified,
+                &self.scope.book,
+                live_instruments::DefinitionPurpose::Execution {
+                    max_age_ns: self.scope.max_age_ns,
+                },
+            )
+            .await?
+        };
         anyhow::ensure!(
             definition.instrument.quote_currency() == Currency::RUB(),
             "sandbox settlement currency must be RUB"
@@ -819,6 +922,10 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(status))
     }
     fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.derivative_recovery,
+            "derivative recovery is read-only"
+        );
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.ready.load(Ordering::Acquire),
@@ -1049,6 +1156,10 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.derivative_recovery,
+            "derivative recovery is read-only"
+        );
         validate_cancel_targets(
             &self.cache,
             self.id,

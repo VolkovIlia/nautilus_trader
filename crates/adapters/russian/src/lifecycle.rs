@@ -81,22 +81,52 @@ pub(crate) fn timestamp(value: &Value) -> anyhow::Result<UnixNanos> {
     try_datetime_to_unix_nanos(time)
 }
 
+// The sandbox can post variation margin to the account without naming
+// a contract. Require the explicit cash-only wire shape. Partial identities
+// and malformed instrument rows must never take this path.
+fn account_margin(row: &Value, at: UnixNanos, first_fill: Option<UnixNanos>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        first_fill.is_some_and(|fill| fill <= at)
+            && row["instrumentKind"] == "INSTRUMENT_TYPE_UNSPECIFIED"
+            && [
+                "instrumentUid",
+                "positionUid",
+                "assetUid",
+                "figi",
+                "instrumentType",
+                "ticker",
+                "classCode",
+                "parentOperationId"
+            ]
+            .iter()
+            .all(|key| row[*key] == "")
+            && integer(&row["quantity"])? == 0
+            && integer(&row["quantityDone"])? == 0
+            && integer(&row["quantityRest"])? == 0
+            && row["childOperations"].as_array().is_some_and(Vec::is_empty)
+            && row.get("tradesInfo").is_none()
+            && money(&row["price"], Currency::RUB())?.is_zero()
+            && row["commission"]["currency"] == ""
+            && integer(&row["commission"]["units"])? == 0
+            && integer(&row["commission"]["nano"])? == 0,
+        "invalid account variation margin posting"
+    );
+    Ok(())
+}
+
 pub(crate) fn posting(
     verified: &VerifiedInstrument,
     row: &Value,
     account: &str,
     opening: UnixNanos,
     observed: UnixNanos,
+    first_fill: Option<UnixNanos>,
 ) -> anyhow::Result<Posting> {
     let manifest = &verified.manifest;
     let at = timestamp(&row["date"])?;
     anyhow::ensure!(
         row["brokerAccountId"] == account
             && row["state"] == "OPERATION_STATE_EXECUTED"
-            && row["instrumentUid"] == manifest.mapping.uid
-            && row["positionUid"]
-                .as_str()
-                .is_none_or(|id| id.is_empty() || id == manifest.position_uid)
             && opening < at
             && at <= observed,
         "T-Bank lifecycle operation is not in the verified account, instrument or time window"
@@ -105,6 +135,23 @@ pub(crate) fn posting(
         .as_str()
         .context("missing account operation type")?;
     let kind = Kind::from_wire(manifest.family, wire_kind)?;
+    let instrument = if row["instrumentUid"] == ""
+        && matches!(
+            kind,
+            Kind::VariationMarginCredit | Kind::VariationMarginDebit
+        ) {
+        account_margin(row, at, first_fill)?;
+        None
+    } else {
+        anyhow::ensure!(
+            row["instrumentUid"] == manifest.mapping.uid
+                && row
+                    .get("positionUid")
+                    .is_none_or(|id| id == "" || id == manifest.position_uid.as_str()),
+            "T-Bank lifecycle instrument identity mismatch"
+        );
+        Some(manifest.mapping.instrument)
+    };
     let mut amount = money(&row["payment"], Currency::RUB())?;
     let exact = amount;
     amount.rescale(9);
@@ -126,7 +173,7 @@ pub(crate) fn posting(
             "type": wire_kind,
             "ts_event": at,
             "amount_nanos": amount_nanos.to_string(),
-            "instrument_id": manifest.mapping.instrument,
+            "instrument_id": instrument,
             "closed_quantity": delivery.as_ref().map(|delivery| delivery.signed_qty),
         }),
         delivery,
@@ -252,6 +299,7 @@ mod tests {
             "account",
             time("2026-12-15T00:00:00Z"),
             verified.observed_at,
+            None,
         )
     }
 
@@ -281,6 +329,69 @@ mod tests {
         let result = parse(family, &operation(kind, units, nano)).unwrap();
         assert_eq!(result.amount_nanos, expected);
         assert!(result.delivery.is_none());
+    }
+
+    #[rstest]
+    #[case("OPERATION_TYPE_WRITING_OFF_VARMARGIN", "-25", -25_000_000_000)]
+    #[case("OPERATION_TYPE_ACCRUING_VARMARGIN", "25", 25_000_000_000)]
+    fn account_margin_never_invents_a_contract(
+        #[case] kind: &str,
+        #[case] amount: &str,
+        #[case] nanos: i128,
+    ) {
+        let mut row = operation(kind, amount, 0);
+        for key in [
+            "instrumentUid",
+            "positionUid",
+            "assetUid",
+            "figi",
+            "instrumentType",
+            "ticker",
+            "classCode",
+            "parentOperationId",
+        ] {
+            row[key] = json!("");
+        }
+        row["quantity"] = json!("0");
+        row["quantityDone"] = json!("0");
+        row["instrumentKind"] = json!("INSTRUMENT_TYPE_UNSPECIFIED");
+        row["price"] = json!({"currency":"rub","units":"0","nano":0});
+        row["commission"] = json!({"currency":"","units":"0","nano":0});
+        row["childOperations"] = json!([]);
+        let verified = instrument(InstrumentFamily::Future);
+        let parse_account = |row: &Value, first| {
+            posting(
+                &verified,
+                row,
+                "account",
+                time("2026-12-15T00:00:00Z"),
+                verified.observed_at,
+                first,
+            )
+        };
+        let first = Some(time("2026-12-16T12:00:00Z"));
+        let result = parse_account(&row, first).unwrap();
+        assert_eq!(result.amount_nanos, nanos);
+        assert!(result.evidence["instrument_id"].is_null());
+        assert!(result.delivery.is_none());
+        assert!(parse_account(&row, None).is_err());
+        assert!(parse_account(&row, Some(verified.observed_at)).is_err());
+
+        for (field, value) in [
+            ("positionUid", json!("foreign")),
+            ("ticker", json!("MXZ6")),
+            ("instrumentUid", Value::Null),
+            ("quantityDone", json!("1")),
+            ("brokerAccountId", json!("foreign")),
+            ("instrumentKind", json!("INSTRUMENT_TYPE_FUTURES")),
+            ("tradesInfo", json!({"trades": []})),
+            ("childOperations", json!([{}])),
+            ("commission", json!({"currency":"","units":"0","nano":1})),
+        ] {
+            let mut other = row.clone();
+            other[field] = value;
+            assert!(parse_account(&other, first).is_err(), "{field}");
+        }
     }
 
     #[rstest]

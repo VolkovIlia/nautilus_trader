@@ -30,6 +30,7 @@ from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import Environment
@@ -1167,3 +1168,94 @@ def test_sandbox_class_replay_checks_all_fills_and_aggregate_debit(
     fills[1]["fee"] = "0.03"
     with pytest.raises(RuntimeError, match="commissions"):
         cycle["_audit_fills"](tmp_path, "option", fills, operations)
+
+
+def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Prepare a read-only option configuration without looking up a current listing.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+
+    row = {
+        "ticker": "SR270CX6",
+        "uid": "option-uid",
+        "positionUid": "option-position",
+        "exchange": "forts_ba_security",
+        "classCode": "SPBOPT",
+        "currency": "rub",
+        "lot": 1,
+        "minPriceIncrement": {"nano": 10_000_000},
+        "basicAsset": "SBER",
+        "basicAssetSize": {"units": "1"},
+        "assetType": "TYPE_SECURITY",
+        "paymentType": "OPTION_PAYMENT_TYPE_PREMIUM",
+        "settlementType": "OPTION_EXECUTION_TYPE_CASH_SETTLEMENT",
+        "settlementCurrency": "rub",
+        "strikePrice": {"units": "270", "currency": "rub"},
+        "direction": "OPTION_DIRECTION_PUT",
+        "style": "OPTION_STYLE_EUROPEAN",
+        "firstTradeDate": "2026-03-12T07:00:00Z",
+        "lastTradeDate": "2026-12-16T16:00:00Z",
+        "expirationDate": "2026-12-17T00:00:00Z",
+    }
+
+    source = json.dumps(row).encode()
+    manifest, terms = cycle["native_metadata"](source, "option")
+    terms["available_at"] = terms["effective_from"] = 1_796_988_102_021_232_043
+    path = tmp_path / "orders.journal"
+
+    def recover(raw: bytes) -> TBankSandboxExecutionClientConfig:
+        return TBankSandboxExecutionClientConfig.for_derivative_recovery(
+            "demo-42",
+            "test-token",
+            path,
+            json.dumps(manifest),
+            json.dumps([terms]),
+            raw,
+        )
+
+    config = recover(source)
+    assert str(config.instruments[0].instrument_id) == "SR270CX6-SPBOPT.MOEX"
+    with pytest.raises(ValueError, match="original journal"):
+        config.create_journal()
+    assert not path.exists()
+    with pytest.raises(ValueError, match="digest"):
+        recover(source.replace(b"270", b"275"))
+
+    TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]").create_journal()
+    builder = LiveNode.builder("RECOVERY", TraderId("TESTER-042"), Environment.SANDBOX)
+    builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), config)
+    with pytest.raises(RuntimeError, match="established account"):
+        builder.build()
+
+
+def test_sandbox_replay_requires_account_margin_without_contract_attribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject missing account debits and false instrument attribution during replay.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+
+    row = {
+        "id": "debit",
+        "type": "OPERATION_TYPE_WRITING_OFF_VARMARGIN",
+        "state": "OPERATION_STATE_EXECUTED",
+        "instrumentUid": "",
+        "payment": {"currency": "rub", "units": "-25", "nano": 0},
+    }
+
+    debit = {"type": row["type"], "instrument_id": None, "amount_nanos": "-25000000000"}
+    native = {"tbank.lifecycle.v1": {"operation:debit": debit}}
+    audit = cycle["_audit_lifecycle"]
+    audit([row], native)
+    with pytest.raises(RuntimeError, match="missing or misattributed"):
+        audit([row], {})
+    debit["instrument_id"] = "MXZ6-SPBFUT.MOEX"
+    with pytest.raises(RuntimeError, match="missing or misattributed"):
+        audit([row], native)

@@ -246,6 +246,18 @@ class TBankSandboxExecutionClientConfig:
         max_operation_pages: int = 10,
         max_age_ns: int = ...,
     ) -> TBankSandboxExecutionClientConfig: ...
+    @staticmethod
+    def for_derivative_recovery(
+        broker_account: str,
+        token: str,
+        journal_path: str | os.PathLike | pathlib.Path,
+        manifest_json: str,
+        terms_json: str,
+        instrument_bytes: bytes,
+        timeout_secs: int = 30,
+        max_operation_pages: int = 10,
+        max_age_ns: int = ...,
+    ) -> TBankSandboxExecutionClientConfig: ...
     def create_journal(self) -> None: ...
 
 @typing.final

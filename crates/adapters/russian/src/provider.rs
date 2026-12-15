@@ -223,6 +223,44 @@ impl InstrumentManifest {
         Ok(())
     }
 
+    pub(crate) fn retained_derivative(
+        &self,
+        terms: &[DatedTerms],
+        source: &[u8],
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let [term] = terms else {
+            anyhow::bail!("one original derivative terms publication required");
+        };
+        anyhow::ensure!(
+            matches!(
+                self.family,
+                InstrumentFamily::Option | InstrumentFamily::Future
+            ) && term.source_sha256 == evidence_digest(source),
+            "derivative reference digest or family mismatch"
+        );
+        let at = term.available_at.max(term.effective_from);
+        anyhow::ensure!(
+            at <= get_atomic_clock_realtime().get_time_ns(),
+            "derivative publication is in the future"
+        );
+        let book = TermsBook::new(terms.to_vec())?;
+        let row: Value = serde_json::from_slice(source)?;
+        let last = crate::lifecycle::timestamp(&row["lastTradeDate"])?;
+        let mut verified = self.verify_reference(json!({"instrument": row}), &book, at)?;
+        anyhow::ensure!(
+            self.expected_activation.is_some_and(|start| start <= last) && at <= last,
+            "invalid retained derivative trading window"
+        );
+
+        if self.family == InstrumentFamily::Option {
+            live_instruments::definition(&verified, &book, None)?;
+        }
+        verified.api_trade_available = false;
+        verified.buy_available = false;
+        verified.sell_available = false;
+        Ok(verified)
+    }
+
     /// Validate retained broker reference data against the published terms at
     /// the specified observation time, using the same checks as a fresh query.
     ///
@@ -1533,6 +1571,109 @@ pub(crate) mod tests {
         wrong["instrument"]["classCode"] = json!("OTHER");
         assert!(verify(wrong, &manifest(), &terms(), observed).is_err());
         assert!(verify(share(), &manifest(), &terms(), 1_u64.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn retained_derivative_requires_original_publication_and_matching_native_economics() {
+        let mut entry = manifest();
+        entry.family = InstrumentFamily::Option;
+        entry.expected_expiry = Some(20_u64.into());
+        entry.expected_activation = Some(1_u64.into());
+        entry.expected_underlying_units = Some(Decimal::ONE);
+        let mut row = share()["instrument"].clone();
+        row["paymentType"] = json!("OPTION_PAYMENT_TYPE_PREMIUM");
+        row["settlementType"] = json!("OPTION_EXECUTION_TYPE_CASH_SETTLEMENT");
+        row["settlementCurrency"] = json!("rub");
+        row["basicAssetSize"] = json!({"units":"1"});
+        row["basicAsset"] = json!("SBER");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["direction"] = json!("OPTION_DIRECTION_PUT");
+        row["style"] = json!("OPTION_STYLE_EUROPEAN");
+        row["strikePrice"] = json!({"units":"270","currency":"rub"});
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let mut term = terms();
+        term.source_sha256 = evidence_digest(&bytes);
+        let publication = [term.clone()];
+        let verified = entry.retained_derivative(&publication, &bytes).unwrap();
+        assert!(
+            !verified.api_trade_available && !verified.buy_available && !verified.sell_available
+        );
+        assert_eq!(verified.observed_at, term.available_at);
+        let book = TermsBook::new(publication.to_vec()).unwrap();
+        let original = live_instruments::definition(&verified, &book, None)
+            .unwrap()
+            .instrument;
+        let mut cached = original.clone();
+        let check = crate::class_execution::check_retained_derivative;
+        let InstrumentAny::OptionContract(contract) = &mut cached else {
+            panic!("expected native option");
+        };
+        contract.ts_init = 42_u64.into();
+        check(&cached, &original).unwrap();
+        let InstrumentAny::OptionContract(contract) = &mut cached else {
+            unreachable!();
+        };
+        contract.strike_price = Price::from("271");
+        assert!(check(&cached, &original).is_err());
+        assert!(entry.retained_derivative(&[], &bytes).is_err());
+        assert!(
+            entry
+                .retained_derivative(&[term.clone(), term.clone()], &bytes)
+                .is_err()
+        );
+        assert!(
+            manifest()
+                .retained_derivative(&publication, &bytes)
+                .is_err()
+        );
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        let altered = serde_json::to_vec(&row).unwrap();
+        assert!(entry.retained_derivative(&publication, &altered).is_err());
+        term.source_sha256 = evidence_digest(&altered);
+        assert!(entry.retained_derivative(&[term], &altered).is_err());
+    }
+
+    #[rstest::rstest]
+    fn retained_future_checks_the_cached_multiplier_without_repricing() {
+        use nautilus_model::types::Quantity;
+
+        let mut entry = manifest();
+        entry.family = InstrumentFamily::Future;
+        entry.expected_expiry = Some(20_u64.into());
+        entry.expected_activation = Some(1_u64.into());
+        entry.expected_underlying_units = Some(Decimal::from(1000));
+        let mut row = share()["instrument"].clone();
+        row["minPriceIncrementAmount"] = json!({"units":"1"});
+        row["basicAssetSize"] = json!({"units":"1000"});
+        row["basicAsset"] = json!("INDEX");
+        row["assetType"] = json!("TYPE_INDEX");
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let mut term = terms();
+        term.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        term.source_sha256 = evidence_digest(&bytes);
+        let verified = entry
+            .retained_derivative(std::slice::from_ref(&term), &bytes)
+            .unwrap();
+        assert!(!verified.api_trade_available);
+        let book = TermsBook::new(vec![term]).unwrap();
+        let definition =
+            live_instruments::definition(&verified, &book, Some(Decimal::new(1, 1))).unwrap();
+        let mut cached = definition.instrument.clone();
+        let check = crate::class_execution::check_retained_derivative;
+        check(&cached, &definition.instrument).unwrap();
+        let InstrumentAny::FuturesContract(future) = &mut cached else {
+            panic!("expected futures contract");
+        };
+        future.multiplier = Quantity::from(1000);
+        assert!(check(&cached, &definition.instrument).is_err());
     }
 
     #[rstest::rstest]

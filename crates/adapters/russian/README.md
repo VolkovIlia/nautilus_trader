@@ -788,6 +788,15 @@ variation margin credits and debits to reported cash. Portfolio indicative
 and scheduled variation margin are exposed separately in account-state
 metadata. They do not change the cash balance or replace a clearing price.
 
+A sandbox futures account can receive a variation margin posting with
+explicitly empty security identifiers. The client records that posting
+under its broker operation ID with `instrument_id: null` in
+`tbank.lifecycle.v1`. This requires a previously executed trade, an
+executed RUB debit or credit, zero quantities, no child operations,
+and matching cash and custody. Partial instrument identities fail
+reconciliation. The cash change belongs to the account and cannot be
+used to derive a clearing price or per-contract PnL.
+
 An identified cash-settled premium option expiration must include the complete
 closed quantity and an exact RUB payment. The client matches them to retained
 trades and independent broker inventory. The execution engine closes the native
@@ -811,6 +820,31 @@ Set `--wait-secs` when collecting a reconciliation snapshot to keep the node
 running without sending orders. The bond check also captures the dated accrued
 interest and coupon calendar.
 
+#### Recover a sandbox derivative without current market data
+
+For a previously traded future or cash-settled premium option, use
+`TBankSandboxDerivativeRecoveryConfig::new` in Rust or
+`TBankSandboxExecutionClientConfig.for_derivative_recovery` in Python with the
+usual sandbox execution factory. Configure the original cache database and
+omit the market data subscription for the unavailable market. The same strategy
+can query its account and position. The client refuses order submission,
+amendment and cancellation, including when the listing becomes available again.
+Restart with the ordinary verified configuration to resume trading.
+
+Keep the exact bytes of the original `OptionBy` or `FutureBy` instrument object and the
+single dated terms publication containing its SHA-256 digest. The client
+checks the archived reference against the manifest and native contract,
+including the strike, multiplier and lifecycle. Recovery requires the
+original account, an established journal with a fill and terminal orders,
+and current broker order, account and operations responses. A missing
+listing alone never creates a settlement or changes custody.
+
+```bash
+python/.venv/bin/python examples/live/russian/sandbox_class_live.py \
+  reconcile /tmp/tbank-live-option --retained-derivative --label reconcile-retained \
+  --token-file /path/to/sandbox-token --postgres /path/to/postgres.json
+```
+
 T-Bank Sandbox does not issue coupon payments. Calendar and accrued-interest
 reference data remain available through `GetBondCoupons` and
 `GetAccruedInterests`. The positive and negative variation-margin postings and
@@ -822,33 +856,33 @@ insufficient evidence that the broker settled it.
 [T-Bank Sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox) ·
 [Broker operation types](https://developer.tbank.ru/invest/api/operations-service-get-operations-by-cursor)
 
-#### Pending settlement acceptance
+#### Sandbox settlement acceptance
 
-The sandbox settlement check is waiting for broker postings. Adapter development
-can continue while the local monitor watches the existing accounts.
+On December 15, 2026 two fresh LiveNode processes per account loaded isolated
+copies of the saved PostgreSQL databases and original journals. Both recorded
+snapshots per account passed offline replay. These were read-only sandbox
+checks. No new orders were sent.
 
-- [ ] Confirm an executed variation margin debit for `MXZ6-SPBFUT.MOEX` in the
-  unfiltered sandbox operation history. The December 11 restart confirmed
-  a flat account, a RUB 299,778.4125 cash balance and RUB -25 of scheduled
-  variation margin. The exchange settlement window is December 14, 2026,
-  20:00-20:30 Moscow time.
-- [ ] Confirm a positive execution payout for the retained one-lot
-  `SR330CX6-SPBOPT.MOEX` position. The December 11 restart confirmed the
-  open lot and a RUB 299,946.323175 cash balance. Expiration is December 16
-  at 19:00 Moscow time. The exchange settlement window is December 17,
-  20:00-20:30 Moscow time if the put finishes in the money.
-- [ ] Run `reconcile` twice per account in fresh LiveNode processes using the
-  original journal and PostgreSQL database. Check the broker posting IDs and
-  exact RUB changes, zero positions, and no open orders or cash blocks. Replay
-  the snapshots offline and publish the redacted acceptance result. If the
-  integration branch has advanced, use the saved evidence to prepare the
-  acceptance update against its current head.
+- [x] Confirm the variation margin debit on the account that traded
+  `MXZ6-SPBFUT.MOEX`. The unfiltered broker history contained one executed
+  `OPERATION_TYPE_WRITING_OFF_VARMARGIN` at 2026-12-11T21:00:32.683887Z.
+  The broker omitted the contract identifiers. The account-level debit
+  reduced RUB 299,778.4125 by RUB 25 to RUB 299,753.4125. Both restarts
+  retained the same posting ID and balance in PostgreSQL. Scheduled margin
+  returned to zero. There were no positions, open orders or cash blocks.
+- [x] Recover the open `SR330CX6-SPBOPT.MOEX` position when the current
+  instrument lookup returns HTTP 404. Both restarts confirmed one lot,
+  RUB 299,946.323175, no open orders and no cash blocks.
+- [ ] Confirm an executed positive option payout. The latest history contains
+  the purchase and commission, with no expiry posting. The retained
+  reference gives December 16 at 19:00 Moscow time as the last trading
+  time. After settlement, repeat reconciliation in two fresh processes
+  and replay both snapshots. Check the same operation ID, exact cash
+  change, zero position and absence of open orders and blocks.
 
-The exchange windows are reference dates. Sandbox acceptance requires an
-executed debit and a positive payout in the broker's operation history.
-The host run is recorded under
-`~/.local/state/nautilus-tbank-settlement-20261211/`. See `status.json`,
-`run.md`, `future-before-clearing.log`, and `option-held-restart.log`.
+The exchange windows are reference dates. The account debit does not
+establish a contract-level clearing price. A positive option payout
+requires a corresponding executed broker operation.
 
 [MOEX clearing schedule](https://www.moex.com/ru/derivatives/unified-trading-session) ·
 [MOEX option settlement](https://www.moex.com/msn/ru-stock-options-faq)

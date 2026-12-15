@@ -388,6 +388,11 @@ impl ClassScope {
             )?;
             executions.push(settlement);
         }
+        let first_fill = executions
+            .iter()
+            .flat_map(|s| &s.fills)
+            .map(|fill| fill.ts_event)
+            .min();
         let mut posted_cash = 0_i128;
         let mut deposit_cash = Decimal::ZERO;
         let mut evidence = BTreeMap::new();
@@ -416,6 +421,7 @@ impl ClassScope {
                     owner.journal().account(),
                     baseline_at,
                     operations_at,
+                    first_fill,
                 )?;
                 posted_cash = posted_cash
                     .checked_add(posting.amount_nanos)

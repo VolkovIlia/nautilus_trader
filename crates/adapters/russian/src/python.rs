@@ -30,7 +30,8 @@ use crate::{
     data::{TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig},
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
-        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, validate_production_scope,
+        TBankSandboxDerivativeRecoveryConfig, TBankSandboxExecutionConfig,
+        TBankSandboxExecutionFactory, validate_production_scope,
     },
     market::MarketMapping,
     moex::{MoexIssClient, Security},
@@ -798,6 +799,7 @@ impl PyTBankSandboxAccount {
     from_py_object
 )]
 pub struct TBankSandboxExecutionClientConfig {
+    derivative_recovery: bool,
     reconciliation: TBankReconciliationConfig,
     terms: Vec<DatedTerms>,
     max_age_ns: u64,
@@ -828,6 +830,7 @@ impl TBankSandboxExecutionClientConfig {
         max_age_ns: u64,
     ) -> PyResult<Self> {
         Ok(Self {
+            derivative_recovery: false,
             reconciliation: TBankReconciliationConfig {
                 broker_account,
                 token: token.into(),
@@ -840,6 +843,46 @@ impl TBankSandboxExecutionClientConfig {
                     .collect(),
             },
             terms: parse_terms(terms_json)?,
+            max_age_ns,
+        })
+    }
+
+    /// Reconcile a retained sandbox derivative without a current listing. Trading is disabled.
+    /// Pass the exact instrument object bytes covered by the original terms digest.
+    #[staticmethod]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (broker_account, token, journal_path, manifest_json, terms_json, instrument_bytes, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
+    fn for_derivative_recovery(
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        manifest_json: &str,
+        terms_json: &str,
+        #[gen_stub(override_type(type_repr = "bytes"))] instrument_bytes: &[u8],
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+    ) -> PyResult<Self> {
+        let config = TBankSandboxDerivativeRecoveryConfig::new(
+            TBankReconciliationConfig {
+                broker_account,
+                token: token.into(),
+                journal_path,
+                timeout_secs,
+                max_operation_pages,
+                instruments: Vec::new(),
+            },
+            &serde_json::from_str(manifest_json).map_err(to_pyvalue_err)?,
+            parse_terms(terms_json)?,
+            instrument_bytes,
+            max_age_ns,
+        )
+        .map_err(to_pyvalue_err)?
+        .0;
+        Ok(Self {
+            derivative_recovery: true,
+            reconciliation: config.reconciliation,
+            terms: config.terms,
             max_age_ns,
         })
     }
@@ -886,6 +929,11 @@ impl TBankSandboxExecutionClientConfig {
 
     /// Creates a fresh, empty journal for this sandbox account without contacting the broker.
     fn create_journal(&self) -> PyResult<()> {
+        if self.derivative_recovery {
+            return Err(to_pyvalue_err(
+                "derivative recovery requires the original journal",
+            ));
+        }
         let config = &self.reconciliation;
         OrderJournal::create(&config.journal_path, &config.broker_account)
             .map(drop)
@@ -1171,11 +1219,18 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "TBankSandboxExecutionClientConfig".to_owned(),
             |py, config| {
                 let config = config.extract::<TBankSandboxExecutionClientConfig>(py)?;
-                Ok(Box::new(TBankSandboxExecutionConfig {
+                let base = TBankSandboxExecutionConfig {
                     reconciliation: config.reconciliation,
                     terms: config.terms,
                     max_age_ns: config.max_age_ns,
-                }) as Box<dyn ClientConfig>)
+                };
+
+                if config.derivative_recovery {
+                    Ok(Box::new(TBankSandboxDerivativeRecoveryConfig(base))
+                        as Box<dyn ClientConfig>)
+                } else {
+                    Ok(Box::new(base) as Box<dyn ClientConfig>)
+                }
             },
         )
         .map_err(to_pyruntime_err)?;

@@ -2577,6 +2577,45 @@ impl ClientConfig for TBankSandboxExecutionConfig {
         self
     }
 }
+
+/// Read-only sandbox settlement for a derivative retained in the native cache.
+/// Pass this configuration to the normal sandbox execution factory.
+#[derive(Clone, Debug)]
+pub struct TBankSandboxDerivativeRecoveryConfig(pub(crate) TBankSandboxExecutionConfig);
+
+impl TBankSandboxDerivativeRecoveryConfig {
+    /// Bind one archived `OptionBy` or `FutureBy` instrument object to its original dated terms.
+    /// Supply an empty instrument list in the account configuration.
+    ///
+    /// # Errors
+    /// Returns an error if terms are ambiguous, evidence is missing or contract data conflicts.
+    pub fn new(
+        mut account: TBankReconciliationConfig,
+        manifest: &InstrumentManifest,
+        terms: Vec<DatedTerms>,
+        source: &[u8],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            account.instruments.is_empty(),
+            "unexpected recovery instruments"
+        );
+        let verified = manifest.retained_derivative(&terms, source)?;
+        account.instruments.push(verified);
+        Ok(Self(TBankSandboxExecutionConfig {
+            reconciliation: account,
+            terms,
+            max_age_ns,
+        }))
+    }
+}
+
+impl ClientConfig for TBankSandboxDerivativeRecoveryConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[derive(Debug)]
 struct SandboxMode {
     trader: TraderId,
@@ -2598,10 +2637,17 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-        let config = config
+        let recovery = config
             .as_any()
-            .downcast_ref::<TBankSandboxExecutionConfig>()
-            .context("expected TBankSandboxExecutionConfig")?;
+            .downcast_ref::<TBankSandboxDerivativeRecoveryConfig>();
+        let config = recovery
+            .map(|c| &c.0)
+            .or_else(|| {
+                config
+                    .as_any()
+                    .downcast_ref::<TBankSandboxExecutionConfig>()
+            })
+            .context("expected sandbox execution or derivative recovery config")?;
 
         if config.reconciliation.instruments.iter().any(|instrument| {
             !matches!(
@@ -2615,6 +2661,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
                 cache,
                 clock,
                 config,
+                recovery.is_some(),
             )?));
         }
         let client = TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?

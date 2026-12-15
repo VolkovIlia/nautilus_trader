@@ -379,49 +379,13 @@ def _scenario_lots(out: Path, kind: str) -> int:
     return lots
 
 
-def run_live(
-    out,
-    token,
-    postgres,
-    phase,
-    observe,
-    wait_secs=0,
-    *,
-    strategy: ClassCycle | None = None,
-) -> dict[str, Any] | None:
-    """
-    Run the sandbox node for one execution or reconciliation phase.
-    """
-    manifest = load(out, "manifest")
-    mapping = manifest["mapping"]
-    terms = json.dumps(load(out, "terms"))
-    account = load(out, "account")["accountId"]
-    kind = _cycle_kind(out, manifest, phase, observe)
-    lots = _scenario_lots(out, kind)
-
-    async def verify() -> TBankVerifiedInstrument:
-        """
-        Verify the instrument against the sandbox before starting the node.
-        """
-        return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
-
-    verified = asyncio.run(verify())
-    journal = out / "orders.journal"
-
-    execution = TBankSandboxExecutionClientConfig(
-        account,
-        token,
-        journal,
-        [verified],
-        terms,
-        timeout_secs=12,
-    )
-
-    if not journal.exists():
-        if phase != "buy":
-            raise RuntimeError("cannot recover a missing execution journal")
-        execution.create_journal()
-    records = [json.loads(row) for row in journal.read_text().splitlines()]
+def _retained_orders(
+    journal: Path,
+    phase: str,
+    observe: bool,
+    lots: int,
+) -> list[dict[str, Any]]:
+    records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
     states = {row["Observe"]["request_id"]: row["Observe"] for row in records if "Observe" in row}
     intents = [row["Submit"] for row in records if "Submit" in row]
 
@@ -455,9 +419,69 @@ def run_live(
     if actual not in permitted:
         raise RuntimeError("existing journal requires investigation before this phase")
 
-    provider = TBankInstrumentProvider([json.dumps(manifest)], terms)
-    data = TBankDataClientConfig([], "sandbox", token, 12, provider=provider)
-    node = (
+    return retained
+
+
+def run_live(
+    out,
+    token,
+    postgres,
+    phase,
+    observe,
+    wait_secs=0,
+    *,
+    strategy: ClassCycle | None = None,
+    retained_derivative: bool = False,
+) -> dict[str, Any] | None:
+    """
+    Run the sandbox node for one execution or reconciliation phase.
+    """
+    manifest = load(out, "manifest")
+    mapping = manifest["mapping"]
+    terms = json.dumps(load(out, "terms"))
+    account = load(out, "account")["accountId"]
+    kind = _cycle_kind(out, manifest, phase, observe)
+    lots = _scenario_lots(out, kind)
+
+    async def verify() -> TBankVerifiedInstrument:
+        """
+        Verify the instrument against the sandbox before starting the node.
+        """
+        return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
+
+    journal = out / "orders.journal"
+
+    if retained_derivative:
+        if kind not in {"option", "future"} or phase != "reconcile" or observe:
+            raise ValueError("retained derivative requires read-only derivative reconciliation")
+        execution = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+            account,
+            token,
+            journal,
+            json.dumps(manifest),
+            terms,
+            (out / "instrument.json").read_bytes(),
+            timeout_secs=12,
+        )
+    else:
+        verified = asyncio.run(verify())
+
+        execution = TBankSandboxExecutionClientConfig(
+            account,
+            token,
+            journal,
+            [verified],
+            terms,
+            timeout_secs=12,
+        )
+
+    if not journal.exists():
+        if phase != "buy":
+            raise RuntimeError("cannot recover a missing execution journal")
+        execution.create_journal()
+    retained = _retained_orders(journal, phase, observe, lots)
+
+    builder = (
         LiveNode.builder(
             "TBANK-CLASS",
             TraderId(f"TBANK-{kind.upper()}-001"),
@@ -466,10 +490,14 @@ def run_live(
         .with_cache_database_factory(PostgresCacheConfig(**postgres))
         .with_timeout_connection_secs(60)
         .with_timeout_reconciliation_secs(60)
-        .add_data_client(None, TBankDataClientFactory(), data)
-        .add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
-        .build()
     )
+
+    if not retained_derivative:
+        provider = TBankInstrumentProvider([json.dumps(manifest)], terms)
+        data = TBankDataClientConfig([], "sandbox", token, 12, provider=provider)
+        builder = builder.add_data_client(None, TBankDataClientFactory(), data)
+
+    node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), execution).build()
 
     if strategy is None:
         strategy = ClassCycle()
@@ -573,7 +601,22 @@ def _audit_lifecycle(operations: list[dict[str, Any]], native: dict[str, Any]) -
         for trade in row.get("tradesInfo", {}).get("trades", [])
     }
 
-    for key, evidence in native.get("tbank.lifecycle.v1", {}).items():
+    postings = native.get("tbank.lifecycle.v1", {})
+
+    for row in operations:
+        if (
+            row.get("type")
+            in {
+                "OPERATION_TYPE_ACCRUING_VARMARGIN",
+                "OPERATION_TYPE_WRITING_OFF_VARMARGIN",
+            }
+            and row.get("state") == "OPERATION_STATE_EXECUTED"
+        ):
+            posting = postings.get(f"operation:{row['id']}")
+            if posting is None or bool(row["instrumentUid"]) != bool(posting["instrument_id"]):
+                raise RuntimeError("missing or misattributed variation margin")
+
+    for key, evidence in postings.items():
         source, identity = key.split(":", 1)
         if source in {"trade", "bond_order"}:
             row = by_trade[identity] if source == "trade" else by_id[identity]
@@ -718,10 +761,7 @@ def audit(out, phase, native, label=None) -> None:
     print(json.dumps({"phase": phase, **native}), flush=True)
 
 
-def main() -> None:
-    """
-    Parse and dispatch instrument class verification commands.
-    """
+def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("init", "buy", "sell", "restart", "reconcile", "replay"))
     parser.add_argument("output", type=Path)
@@ -732,6 +772,7 @@ def main() -> None:
     parser.add_argument("--postgres", type=Path)
     parser.add_argument("--observe", action="store_true")
     parser.add_argument("--label")
+    parser.add_argument("--retained-derivative", action="store_true")
     parser.add_argument("--wait-secs", type=int, default=0)
     args = parser.parse_args()
     if args.lots is not None and (args.phase != "init" or args.lots <= 0):
@@ -743,12 +784,23 @@ def main() -> None:
     ):
         parser.error("--label requires reconcile or replay and a name such as reconcile-followup")
 
+    if args.retained_derivative and args.phase != "reconcile":
+        parser.error("--retained-derivative requires reconcile")
+
     if args.observe and args.phase not in {"buy", "sell"}:
         parser.error("--observe requires buy or sell")
 
     if args.wait_secs < 0 or (args.wait_secs and args.phase != "reconcile"):
         parser.error("--wait-secs requires reconcile and a nonnegative duration")
 
+    return args
+
+
+def main() -> None:
+    """
+    Parse and dispatch instrument class verification commands.
+    """
+    args = _parse_args()
     if args.phase == "replay":
         if args.label is not None:
             audit(
@@ -773,6 +825,7 @@ def main() -> None:
         args.phase,
         args.observe,
         args.wait_secs,
+        retained_derivative=args.retained_derivative,
     )
     account = load(args.output, "account")["accountId"]
     label = args.label or args.phase
