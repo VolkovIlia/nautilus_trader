@@ -434,7 +434,7 @@ impl AutoRecovery {
                         let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==order.instrument())
                             .context("missing verified execution instrument")?;
                         if !obs.status.is_terminal(){
-                            let facts=owner.retained_execution_facts(*id,verified)?;
+                            let facts=owner.active_spot_facts(*id,verified, pages).await?;
                             let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
                             anyhow::ensure!(health.is_healthy(),"private generation changed during partial recovery");
                             // A submitted native order needs actual venue acceptance

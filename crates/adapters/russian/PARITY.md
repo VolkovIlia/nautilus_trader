@@ -1347,6 +1347,19 @@ an unlocked journal and checks the configured instruments. Rust exposes
 and apply to trade time. Set `include_opening=True` to include verified
 executions from the opening cash history.
 
+Within one cash account, trade numbers are scoped to the instrument.
+The same number on a share and a fund identifies two separate trades.
+A duplicate on the same instrument fails reconciliation.
+
+When a partially filled sandbox share or fund order omits trade details,
+the execution client requests the executed operation and its fee debit.
+It checks the operation against the order, instrument, retained trades and
+available private trades before recording the missing detail. A nonzero
+commission requires a matching debit. Individual commissions stay unknown
+until terminal reconciliation. Offline journal queries never fetch missing
+data. Live clients use `max_operation_pages` for the lookup. The standalone
+Rust `SandboxOrderClient::recover_execution_facts` uses ten pages.
+
 For class sandbox orders, Rust exposes
 `OrderJournal::read_sandbox_execution_facts` with the dated terms book.
 The sandbox config supplies it automatically in Python. Complete trade

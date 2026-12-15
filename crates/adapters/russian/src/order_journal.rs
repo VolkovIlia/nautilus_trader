@@ -878,6 +878,42 @@ impl OrderJournal {
         Ok(true)
     }
 
+    pub(crate) fn retain_working_spot_operation(
+        &mut self,
+        id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+        operation: serde_json::Value,
+        debit: Option<&serde_json::Value>,
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.production_instrument.is_none() && !self.has_complete_execution_prefix(id)?,
+            "sparse sandbox observation required"
+        );
+        let order = self.order(id).context("unknown working order")?;
+        let mut obs = self
+            .latest(id)
+            .context("missing working observation")?
+            .clone();
+        let retained = self.stages(id).context("missing working stages")?;
+        let stages = crate::reports::working_spot_stages(order, &obs, verified, operation, debit)?;
+        crate::reports::verify_execution_prefix_extension(&retained, &stages)?;
+        let private = self.private_trades_for(id)?;
+        if !private.is_empty() {
+            crate::reports::verify_private_spot(order, &stages, &private, verified)?;
+        }
+        obs.stages = stages;
+        crate::reports::execution_fill_facts(
+            self.report_account()?,
+            order,
+            &obs,
+            &obs.stages,
+            verified,
+            None,
+        )?;
+        self.observe(obs)
+    }
+
     pub(crate) fn spot_execution_facts(
         &self,
         account: AccountId,

@@ -186,12 +186,16 @@ impl ReconciledSpotHistory {
                 && self.as_of <= next.as_of,
             "sandbox opening history scope changed"
         );
+        next.validate_opening_orders()?;
         let mut baseline: HashMap<_, _> = self
             .executions
             .iter()
             .map(|execution| (execution.operation_id.as_str(), execution))
             .collect();
-        let mut retained: HashMap<_, _> = facts.iter().map(|fact| (fact.trade_id, fact)).collect();
+        let mut retained: HashMap<_, _> = facts
+            .iter()
+            .map(|fact| ((fact.instrument_id, fact.trade_id), fact))
+            .collect();
         anyhow::ensure!(
             retained.len() == facts.len(),
             "duplicate retained trade identity"
@@ -224,7 +228,7 @@ impl ReconciledSpotHistory {
 
             for trade in &execution.trades {
                 let fact = retained
-                    .remove(&trade.id)
+                    .remove(&(execution.instrument_id, trade.id))
                     .context("new broker execution is not in the native journal")?;
                 let notional = trade
                     .price_nanos
@@ -333,7 +337,7 @@ impl ReconciledSpotHistory {
             anyhow::ensure!(
                 !execution.trades.is_empty()
                     && execution.trades.iter().all(|trade| {
-                        trades.insert(trade.id)
+                        trades.insert((execution.instrument_id, trade.id))
                             && trade.units > 0
                             && trade.price_nanos > 0
                             && (self.opened_at..=self.as_of).contains(&trade.at)
@@ -1042,7 +1046,10 @@ fn replay_spot_history(
             let qty = integer(&row.quantity)?;
             let price = row.price.rub_nanos(false)?;
             anyhow::ensure!(
-                trade_ids.insert(id) && qty > 0 && price > 0 && (opened_at..=as_of).contains(&at),
+                trade_ids.insert((verified.manifest.mapping.instrument, id))
+                    && qty > 0
+                    && price > 0
+                    && (opened_at..=as_of).contains(&at),
                 "invalid or duplicate historical trade"
             );
             units = units
@@ -1510,8 +1517,13 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    fn replay_checks_exact_trade_payment_and_fee_debit() {
+    fn spot_fixture() -> (
+        UnixNanos,
+        UnixNanos,
+        VerifiedInstrument,
+        AccountObservation,
+        Vec<Value>,
+    ) {
         let start = try_datetime_to_unix_nanos("2026-01-01T00:00:00Z".parse().unwrap()).unwrap();
         let end = try_datetime_to_unix_nanos("2026-01-03T00:00:00Z".parse().unwrap()).unwrap();
         let window = ObservationWindow {
@@ -1561,7 +1573,7 @@ mod tests {
             bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
-        let mut operations = vec![
+        let operations = vec![
             json!({
                 "id": "deposit", "brokerAccountId": "account", "date": "2026-01-02T00:00:00Z",
                 "type": "OPERATION_TYPE_INPUT", "state": "OPERATION_STATE_EXECUTED",
@@ -1585,6 +1597,96 @@ mod tests {
                 "parentOperationId": "buy", "payment": {"currency": "rub", "units": "-3"}
             }),
         ];
+        (start, end, verified, inventory, operations)
+    }
+
+    #[rstest::rstest]
+    fn one_account_can_recover_the_same_trade_number_on_a_share_and_a_fund() {
+        let (start, end, share, mut inventory, mut operations) = spot_fixture();
+        let mut fund = share.clone();
+        fund.manifest.mapping.instrument = InstrumentId::from("FUND.MOEX");
+        fund.manifest.mapping.uid = "fund".into();
+        fund.manifest.position_uid = "fund-position".into();
+        fund.manifest.family = InstrumentFamily::Fund;
+        fund.manifest.ticker = "FUND".into();
+        let mut holding = inventory.holdings[0].clone();
+        holding.instrument = fund.manifest.mapping.instrument;
+        holding.uid = fund.manifest.mapping.uid.clone();
+        holding.position_uid = fund.manifest.position_uid.clone();
+        inventory.holdings.push(holding);
+        inventory.money[0].amount_nanos = 794_000_000_000;
+        let mut buy = operations[1].clone();
+        buy["id"] = json!("buy-fund");
+        buy["instrumentUid"] = json!("fund");
+        buy["positionUid"] = json!("fund-position");
+        let mut fee = operations[2].clone();
+        fee["id"] = json!("fee-fund");
+        fee["parentOperationId"] = json!("buy-fund");
+        operations.extend([buy, fee]);
+        let instruments = [share, fund];
+        let mut history =
+            replay("account", start, end, operations, &inventory, &instruments).unwrap();
+
+        for execution in &history.executions {
+            let venue = &execution.operation_id;
+            history.orders.insert(
+                venue.clone(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from(venue.as_str()),
+                    request_id: format!("request-{venue}"),
+                    order_type: OrderType::Limit,
+                    placed_at: execution.trades[0].at,
+                },
+            );
+        }
+        let mut facts = history
+            .opening_execution_facts(AccountId::from("TBANK_SANDBOX-account"), &instruments)
+            .unwrap();
+        assert_eq!(facts.len(), 2);
+        assert_eq!(facts[0].trade_id, facts[1].trade_id);
+        assert_ne!(facts[0].instrument_id, facts[1].instrument_id);
+        let baseline = ReconciledSpotHistory {
+            account: "account".into(),
+            opened_at: start,
+            as_of: start,
+            cash_nanos: 1_000_000_000_000,
+            positions: HashMap::new(),
+            executions: vec![],
+            orders: HashMap::new(),
+            bond_coupons: vec![],
+        };
+        facts.reverse();
+        for fact in &mut facts {
+            fact.commission = FillCommission::Unknown;
+        }
+        let active = facts.iter().map(|fact| fact.venue_order_id).collect();
+        baseline
+            .verify_retained_extension(&history, &facts, &active)
+            .unwrap();
+        assert!(
+            baseline
+                .verify_retained_extension(&history, &facts[..1], &active)
+                .is_err()
+        );
+        assert!(
+            baseline
+                .verify_retained_extension(&history, &facts, &HashSet::new())
+                .is_err()
+        );
+        facts[1].instrument_id = facts[0].instrument_id;
+        assert!(
+            baseline
+                .verify_retained_extension(&history, &facts, &active)
+                .is_err()
+        );
+        history.executions[1].instrument_id = history.executions[0].instrument_id;
+        assert!(history.validate_opening_orders().is_err());
+    }
+
+    #[rstest::rstest]
+    fn replay_checks_exact_trade_payment_and_fee_debit() {
+        let (start, end, verified, inventory, mut operations) = spot_fixture();
+        let instrument = verified.manifest.mapping.instrument;
         let instruments = [verified];
         let mut result = replay(
             "account",

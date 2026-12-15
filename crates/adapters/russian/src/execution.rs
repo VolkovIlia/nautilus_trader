@@ -2379,7 +2379,8 @@ impl SandboxOrderClient {
 
     /// Refresh the original broker order and return its verified execution prefix,
     /// including partial trades with unknown fees. This is order-scoped evidence,
-    /// not proof of complete account history.
+    /// not proof of complete account history. Sparse sandbox spot orders
+    /// use at most ten pages of operations for this standalone request.
     ///
     /// # Errors
     /// Returns an error if it encounters failed broker refreshes, incomplete prefixes and
@@ -2390,7 +2391,33 @@ impl SandboxOrderClient {
         verified: &crate::provider::VerifiedInstrument,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         self.recover(request_id).await?;
-        self.retained_execution_facts(request_id, verified)
+        self.active_spot_facts(request_id, verified, 10).await
+    }
+
+    pub(crate) async fn active_spot_facts(
+        &mut self,
+        id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        if self.environment() == Environment::Sandbox
+            && self.class_terms.is_none()
+            && let Some(obs) = self.journal.latest(id)
+            && obs.status == crate::orders::BrokerOrderStatus::Partial
+            && !self.journal.has_complete_execution_prefix(id)?
+        {
+            let order = self.journal.order(id).context("unknown working order")?;
+            let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
+                &self.client,
+                order,
+                obs,
+                max_pages,
+            )
+            .await?;
+            self.journal
+                .retain_working_spot_operation(id, verified, operation, debit.as_ref())?;
+        }
+        self.retained_execution_facts(id, verified)
     }
 
     /// Collect actual-cost reports for a terminal spot order from authenticated

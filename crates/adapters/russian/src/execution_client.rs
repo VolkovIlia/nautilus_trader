@@ -865,7 +865,7 @@ impl TBankReconciliationClient {
                             .context("missing cancellation target")?;
                         let report = crate::reports::order_report(account, order, &obs)?;
                         if obs.lots_executed > 0 && !obs.status.is_terminal() {
-                            let facts = owner.retained_execution_facts(id, &verified)?;
+                            let facts = owner.active_spot_facts(id, &verified, pages).await?;
                             return publish_partial(
                                 report,
                                 ExecutionFactBatch {
@@ -1206,7 +1206,10 @@ impl TBankReconciliationClient {
                     .await?;
             }
 
-            for fact in inner.retained_execution_facts(id, verified)? {
+            for fact in inner
+                .active_spot_facts(id, verified, self.max_pages)
+                .await?
+            {
                 anyhow::ensure!(
                     seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
                     "duplicate retained broker execution"
@@ -1949,7 +1952,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
                         .context("missing verified execution instrument")?;
                     if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        let facts=owner.retained_execution_facts(id,verified)?;
+                        let facts=owner.active_spot_facts(id,verified, pages).await?;
                         return publish_partial(report,ExecutionFactBatch{client_id:source_client,facts},true,&sender);
                     }
                     let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
@@ -2197,7 +2200,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     let order=owner.journal().order(id).context("missing retained request")?;
                     let report=crate::reports::order_report(account,order,&obs)?;
                     if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        let facts=owner.retained_execution_facts(id,&verified)?;
+                        let facts=owner.active_spot_facts(id,&verified, pages).await?;
                         if let Some(order) = &cached {
                             crate::recovery::verify_active_fact_prefix(order,cmd.trader_id,&report,&facts)?;
                         }
