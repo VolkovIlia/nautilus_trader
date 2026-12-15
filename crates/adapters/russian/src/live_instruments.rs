@@ -366,7 +366,25 @@ pub(crate) async fn futures_margin(
             }),
         )
         .await?;
-    margin_amounts(&raw)
+    verified_futures_margin(&raw, verified)
+}
+
+fn verified_futures_margin(
+    raw: &Value,
+    verified: &VerifiedInstrument,
+) -> anyhow::Result<(Decimal, Decimal)> {
+    // The margin response can cross a contract specification update.
+    // Its ticks must agree with the reference used to price this order.
+    let tick = |value: &Value| serde_json::from_value::<Quotation>(value.clone())?.decimal();
+    let value = tick(&raw["minPriceIncrementAmount"])?;
+    anyhow::ensure!(
+        verified.manifest.family == InstrumentFamily::Future
+            && tick(&raw["minPriceIncrement"])? == verified.min_price_increment
+            && value > Decimal::ZERO
+            && value == tick(&verified.source["instrument"]["minPriceIncrementAmount"])?,
+        "futures margin and verified contract ticks disagree"
+    );
+    margin_amounts(raw)
 }
 
 fn margin_amounts(raw: &Value) -> anyhow::Result<(Decimal, Decimal)> {
@@ -510,6 +528,34 @@ pub(crate) async fn current_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn futures_margin_requires_same_price_and_monetary_ticks() {
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        verified.min_price_increment = Decimal::new(1, 2);
+        verified.source = json!({"instrument": {
+            "minPriceIncrementAmount": {"units":"0","nano":250_000_000}
+        }});
+        let raw = json!({
+            "minPriceIncrement": {"units":"0","nano":10_000_000},
+            "minPriceIncrementAmount": {"units":"0","nano":250_000_000},
+            "initialMarginOnBuy": {"currency":"rub","units":"150","nano":0},
+            "initialMarginOnSell": {"currency":"rub","units":"175","nano":0}
+        });
+        assert_eq!(
+            verified_futures_margin(&raw, &verified).unwrap(),
+            (Decimal::from(150), Decimal::from(175))
+        );
+
+        for field in ["minPriceIncrement", "minPriceIncrementAmount"] {
+            let mut changed = raw.clone();
+            changed[field]["nano"] = json!(changed[field]["nano"].as_i64().unwrap() + 1);
+            assert!(verified_futures_margin(&changed, &verified).is_err());
+            changed[field] = Value::Null;
+            assert!(verified_futures_margin(&changed, &verified).is_err());
+        }
+    }
 
     #[rstest::rstest]
     fn execution_requires_a_fresh_bid_even_when_data_has_a_close() {

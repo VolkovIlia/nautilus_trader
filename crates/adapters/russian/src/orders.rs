@@ -945,8 +945,45 @@ impl PreparedOrder {
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
+        if matches!(
+            verified.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        ) {
+            anyhow::ensure!(
+                cached.account_id() == Some(Environment::Sandbox.account_id(&self.account)?)
+                    && crate::recovery::standalone_day_limit(cached)
+                    && cached.exec_algorithm_id().is_none()
+                    && self.release_submission.is_none(),
+                "derivative replacement requires a standalone sandbox DAY limit"
+            );
+        }
+
         match (verified.manifest.family, self.production_bond_nominal) {
             (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
+            (InstrumentFamily::Future, None) => {
+                self.verify_futures_tick(terms)?;
+                anyhow::ensure!(
+                    self.price_unit == PriceUnit::Points
+                        && self.terms_id == terms.id
+                        && terms.money.currency == Currency::RUB(),
+                    "futures replacement terms changed"
+                );
+            }
+            (InstrumentFamily::Option, None) => {
+                anyhow::ensure!(
+                    self.price_unit == PriceUnit::Currency
+                        && self.terms_id == terms.id
+                        && terms.money.currency == Currency::RUB()
+                        && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+                        && self.price_nanos
+                            == Some(ratio(
+                                self.native_price.context("missing option premium")?,
+                                Decimal::ONE,
+                                9,
+                            )?),
+                    "option replacement premium terms changed"
+                );
+            }
             (InstrumentFamily::Currency, None) => {
                 let QuoteConvention::CurrencyPerQuoteNominal { quote_nominal } =
                     terms.money.quotation
@@ -1057,6 +1094,7 @@ impl PreparedOrder {
                 && original.instruction == OrderInstruction::LimitDay
                 && (self.reduction.is_none() || self.lots <= original.lots)
                 && self.production_bond_nominal == original.production_bond_nominal
+                && self.futures_tick == original.futures_tick
                 && (self.price_unit != PriceUnit::Points || self.terms_id == original.terms_id)
                 && self.lot_size == original.lot_size
                 && self.price_unit == original.price_unit
@@ -1141,9 +1179,10 @@ impl PreparedOrder {
                     .is_some_and(|value| amount.checked_mul(Decimal::from(100)) == Some(value))
             }
             (PriceUnit::Currency, QuoteConvention::CurrencyPerUnit)
-                if wire.currency.eq_ignore_ascii_case("rub") =>
+                if wire.currency.eq_ignore_ascii_case("rub")
+                    && terms.money.currency == Currency::RUB() =>
             {
-                self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
+                expected == amount && self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
             }
             (PriceUnit::Currency, QuoteConvention::CurrencyPerQuoteNominal { quote_nominal })
                 if wire.currency.eq_ignore_ascii_case("rub")
@@ -3502,6 +3541,10 @@ pub(crate) mod tests {
     #[case::sandbox_bond_sale(false, InstrumentFamily::Bond, OrderSide::Sell)]
     #[case::delivery(false, InstrumentFamily::Currency, OrderSide::Buy)]
     #[case::delivery_sale(false, InstrumentFamily::Currency, OrderSide::Sell)]
+    #[case::future(false, InstrumentFamily::Future, OrderSide::Buy)]
+    #[case::future_sale(false, InstrumentFamily::Future, OrderSide::Sell)]
+    #[case::option(false, InstrumentFamily::Option, OrderSide::Buy)]
+    #[case::option_sale(false, InstrumentFamily::Option, OrderSide::Sell)]
     fn replacement_chain_recovers_only_missing_native_updates(
         #[case] production: bool,
         #[case] family: InstrumentFamily,
@@ -3516,6 +3559,16 @@ pub(crate) mod tests {
 
         let bond = family == InstrumentFamily::Bond;
         let (mut verified, mut terms) = if bond { bond_fixture() } else { fixture() };
+        if matches!(family, InstrumentFamily::Option | InstrumentFamily::Future) {
+            verified.manifest.family = family;
+
+            if family == InstrumentFamily::Future {
+                terms.money.quotation = QuoteConvention::Points {
+                    tick_value: Decimal::new(25, 2),
+                };
+            }
+        }
+
         if family == InstrumentFamily::Currency {
             verified.manifest.family = family;
             terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
@@ -3698,6 +3751,38 @@ pub(crate) mod tests {
                     quote_nominal: Decimal::ONE,
                 };
                 assert!(replacement.verify_class_limit(&raw, &changed).is_err());
+                assert!(
+                    original
+                        .prepare_replacement(&cmd, &native, &verified, &changed, at.into(), 10)
+                        .is_err()
+                );
+            }
+
+            if matches!(family, InstrumentFamily::Option | InstrumentFamily::Future) {
+                let (unit, currency) = if family == InstrumentFamily::Future {
+                    ("PRICE_TYPE_POINT", "pt.")
+                } else {
+                    ("PRICE_TYPE_CURRENCY", "rub")
+                };
+                assert_eq!(body["priceType"], unit);
+                let mut raw = json!({"initialSecurityPrice":body["price"]});
+                raw["initialSecurityPrice"]["currency"] = json!(currency);
+                replacement.verify_class_limit(&raw, &terms).unwrap();
+                let mut conflict = replacement.clone();
+
+                if family == InstrumentFamily::Future {
+                    conflict.futures_tick = None;
+                    assert!(conflict.validate_replacement(original).is_err());
+                } else {
+                    conflict.native_price = Some(Decimal::from(77));
+                    assert!(conflict.verify_class_limit(&raw, &terms).is_err());
+                }
+                raw["initialSecurityPrice"]["nano"] = json!(1);
+                assert!(replacement.verify_class_limit(&raw, &terms).is_err());
+                let mut changed = terms.clone();
+                changed.money.quotation = QuoteConvention::Points {
+                    tick_value: Decimal::new(26, 2),
+                };
                 assert!(
                     original
                         .prepare_replacement(&cmd, &native, &verified, &changed, at.into(), 10)

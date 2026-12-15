@@ -784,8 +784,8 @@ command holds the account lock across a scheduled refresh. The instrument
 observation keeps its broker verification time. An expired quote still
 blocks the next request.
 
-With several sandbox limits on the same bond, currency or metal, modify
-one unfilled order at a time. Other independent DAY limits of the same
+With several sandbox limits on the same bond, currency, metal, future or
+option, modify one unfilled order at a time. Other independent DAY limits of the same
 strategy and side may be partially filled. Before adding or replacing a
 limit, the client matches each execution against the retained trades and
 the native cache. It refreshes each peer and checks the active request
@@ -800,11 +800,22 @@ fees for all outstanding sales.
 During restart, the journal retains the original and successor identities
 alongside the other working orders until the broker outcome is known.
 
-The T-Bank cash client and the sandbox bond, currency and metal routes
-accept a single change in a batch under the same conditions as an
-individual replacement. Larger batches are refused before dispatch.
-The single-instrument futures and options routes require cancellation
-and resubmission.
+For a sandbox future, submit prices in points. The replacement preserves
+the dated tick size and RUB tick value. Both must match the independent
+`GetFuturesMargin` response. The client obtains fresh initial
+margin and checks coverage for held contracts, remaining working lots
+and estimated fees. A larger purchase also requires the broker's margin
+buy limit to cover the full revised quantity. An option uses the premium
+in RUB and the broker's cash buy limit. A sale may only reduce an existing
+long position. A targeted reduce-only order must remain on its original
+netting position, cannot grow and requires exclusive admission.
+
+The T-Bank cash client and single-instrument sandbox clients accept a
+single change in a batch under the same conditions as an individual
+replacement. Larger batches are refused before dispatch. Futures and
+option replacements have local replay and funding tests. Broker
+confirmation of these changes is still pending.
+
 A local refusal produces `OrderModifyDenied` or `OrderCancelDenied` for each
 matching pending command. These events leave the original order in place.
 A queued duplicate or a retained broker request cannot be treated as an
@@ -1592,7 +1603,7 @@ and account update. All working limits must belong to the same strategy
 and side for additional admission. A pending cancellation, a local
 release or a targeted reduction requires exclusive admission. See
 [changing a working limit](#changing-a-working-limit) for grouped
-replacements on bonds, currencies and metals. Position
+replacements on bonds, currencies, metals, futures and options. Position
 queries include confirmed partial executions. Fill queries still require
 final commissions for all selected trades. Restart requires the original
 native cache, a matching order and a stable broker inventory. The client
