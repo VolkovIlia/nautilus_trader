@@ -1,0 +1,216 @@
+//! One serial definition refresh per connected provider, shared across subscriptions.
+
+use std::{
+    collections::HashSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use nautilus_common::{
+    live::sender::EventSender,
+    messages::DataEvent,
+    providers::{InstrumentProvider, InstrumentStore},
+};
+use nautilus_model::{data::Data, identifiers::InstrumentId};
+
+use super::Subscriptions;
+use crate::provider::TBankInstrumentProvider;
+
+type Store = Arc<Mutex<InstrumentStore>>;
+
+#[derive(Debug, Default, PartialEq, Eq, Clone)]
+pub(super) struct Selection {
+    all: bool,
+    ids: HashSet<InstrumentId>,
+}
+
+impl Selection {
+    fn update(&mut self, ids: Option<&[InstrumentId]>, subscribe: bool) {
+        match ids {
+            None => self.all = subscribe,
+            Some(ids) if subscribe => self.ids.extend(ids.iter().copied()),
+            Some(ids) => self.ids.retain(|id| !ids.contains(id)),
+        }
+    }
+
+    fn selected(&self, store: &InstrumentStore) -> Vec<InstrumentId> {
+        store
+            .get_all()
+            .keys()
+            .copied()
+            .filter(|id| self.all || self.ids.contains(id))
+            .collect()
+    }
+}
+
+impl Subscriptions {
+    pub(crate) fn update_definitions(
+        &mut self,
+        ids: Option<&[InstrumentId]>,
+        subscribe: bool,
+        store: Store,
+        sender: EventSender<DataEvent>,
+        provider: impl FnOnce() -> TBankInstrumentProvider,
+    ) -> anyhow::Result<()> {
+        if let Some(tx) = &self.definitions {
+            anyhow::ensure!(!tx.is_closed(), "instrument refresh worker unavailable");
+            let prior = Arc::clone(&tx.borrow());
+            let mut next = (*prior).clone();
+            next.update(ids, subscribe);
+
+            if next != *prior {
+                tx.send_replace(Arc::new(next));
+            }
+        } else if subscribe {
+            self.ensure_capacity()?;
+            let mut selection = Selection::default();
+            selection.update(ids, true);
+            let (tx, rx) = tokio::sync::watch::channel(Arc::new(selection));
+            self.tasks.spawn_named(
+                "tbank-instrument-refresh",
+                run(provider(), store, sender, rx),
+            )?;
+            self.definitions = Some(tx);
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_definitions(&mut self) {
+        if let Some(tx) = self.definitions.take() {
+            tx.send_replace(Arc::default());
+        }
+    }
+}
+
+fn publish(
+    rx: &tokio::sync::watch::Receiver<Arc<Selection>>,
+    selection: &Arc<Selection>,
+    store: &Store,
+    refreshed: &InstrumentStore,
+    sender: &EventSender<DataEvent>,
+) -> anyhow::Result<()> {
+    // The watch read guard fences publication against unsubscribe and disconnect.
+    // Identity also rejects a release followed by a resubscription to identical IDs.
+    let active = rx.borrow();
+
+    if !Arc::ptr_eq(&active, selection) {
+        return Ok(());
+    }
+    let mut store = store
+        .lock()
+        .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
+
+    for item in refreshed.get_all().values() {
+        sender
+            .send(DataEvent::Data(Data::Instrument(Box::new(item.clone()))))
+            .map_err(|_| anyhow::anyhow!("instrument event receiver closed"))?;
+        store.add(item.clone());
+    }
+    Ok(())
+}
+
+async fn run(
+    mut provider: TBankInstrumentProvider,
+    store: Store,
+    sender: EventSender<DataEvent>,
+    mut rx: tokio::sync::watch::Receiver<Arc<Selection>>,
+) {
+    loop {
+        let selection = Arc::clone(&rx.borrow_and_update());
+        let ids = match store.lock() {
+            Ok(current) => selection.selected(&current),
+            Err(_) => {
+                log::error!("T-Bank instrument store poisoned");
+                return;
+            }
+        };
+
+        if !ids.is_empty() {
+            provider.store_mut().clear();
+            let result = tokio::select! {
+                biased;
+                changed = rx.changed() => {
+                    if changed.is_err() { return; }
+                    continue;
+                }
+                result = provider.refresh(Some(&ids)) => result,
+            };
+
+            if let Err(e) = result {
+                log::warn!("T-Bank instrument refresh withheld: {e:#}");
+            } else if let Err(e) = publish(&rx, &selection, &store, provider.store(), &sender) {
+                log::error!("T-Bank instrument publication stopped: {e:#}");
+                return;
+            }
+        }
+
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() { return; }
+            }
+            () = tokio::time::sleep(Duration::from_secs(60)), if !ids.is_empty() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::instruments::{Instrument, InstrumentAny};
+
+    use super::*;
+    use crate::provider::{TBankInstrumentUniverse, tests::listing};
+
+    #[rstest::rstest]
+    fn overlapping_definition_subscriptions_preserve_list_order_and_reject_late_results() {
+        let (_, mut equities) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let first = equities.remove(0);
+        let id = first.id;
+        let mut second = first.clone();
+        let other = InstrumentId::from("SECOND.MOEX");
+        second.id = other;
+        let mut initial = InstrumentStore::new();
+        initial.add(InstrumentAny::Equity(first.clone()));
+        initial.add(InstrumentAny::Equity(second));
+        initial.set_initialized();
+        let mut selection = Selection::default();
+        selection.update(Some(&[other, id, id]), true);
+        assert_eq!(selection.selected(&initial), vec![id, other]);
+        selection.update(None, true);
+        selection.update(Some(&[other]), false);
+        assert_eq!(selection.selected(&initial), vec![id, other]);
+        selection.update(None, false);
+        assert_eq!(selection.selected(&initial), vec![id]);
+
+        let store = Arc::new(Mutex::new(initial));
+        let mut updated = first;
+        updated.ts_init = 30_u64.into();
+        let mut refreshed = InstrumentStore::new();
+        refreshed.add(InstrumentAny::Equity(updated));
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        let sender = EventSender::from(events);
+        let active = Arc::new(selection);
+        let (tx, watch) = tokio::sync::watch::channel(Arc::clone(&active));
+        tx.send_replace(Arc::default());
+        let next = Arc::new((*active).clone());
+        tx.send_replace(Arc::clone(&next));
+        publish(&watch, &active, &store, &refreshed, &sender).unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            store.lock().unwrap().find(&id).unwrap().ts_init().as_u64(),
+            20
+        );
+        publish(&watch, &next, &store, &refreshed, &sender).unwrap();
+        let DataEvent::Data(Data::Instrument(item)) = rx.try_recv().unwrap() else {
+            panic!("expected instrument");
+        };
+        assert_eq!(item.ts_init().as_u64(), 30);
+        assert_eq!(
+            store.lock().unwrap().find(&id).unwrap().ts_init(),
+            item.ts_init()
+        );
+        tx.send_replace(Arc::default());
+        publish(&watch, &next, &store, &refreshed, &sender).unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+}

@@ -13,7 +13,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | Component          | Current native path                                                                                                                                                                       | Remaining acceptance work                                                                                                                                                                                |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | InstrumentProvider | [TBankInstrumentProvider](src/provider.rs) implements ordered load, load by ID and full configured refresh using InstrumentStore. Mixed selections cover six MOEX families.               | Detect corporate-action revisions, source dated nominal FX for cross-currency bonds and test refresh across listing changes.                                                                             |
-| DataClient         | [TBankDataClientFactory](src/data.rs) publishes verified instruments at connect and answers current instrument requests. Bars, L2 snapshots and quotes use the native data channel.       | Add definition updates, push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                              |
+| DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, status and quotes use the native data channel.                                    | Add push status, trades with source identity semantics, index streams and continuous candle repair. The public trade feed lacks stable venue trade IDs.                                                  |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
@@ -57,8 +57,27 @@ The Rust equivalents are `TBankInstrumentUniverse`, `TBankInstrumentProvider`
 and `TBankProviderDataConfig`.
 
 The provider returns a complete selection or fails before publishing a
-partial refresh. Data requests read the last successful connection snapshot.
-A reconnect fetches new references. Archived definitions can be rebuilt with
+partial refresh. Data requests read the latest verified definitions. A reconnect
+fetches new references. A strategy can refresh its selected definitions with
+the standard Python subscriptions.
+
+```python
+self.subscribe_instruments(venue, client_id=client_id)
+self.subscribe_instrument(instrument_id, client_id=client_id)
+self.unsubscribe_instruments(venue, client_id=client_id)
+```
+
+The venue subscription covers the configured MOEX universe. In this example,
+the individual subscription remains active after the venue subscription ends.
+Use `unsubscribe_instrument` to release it. One worker verifies the combined
+selection immediately and then every 60 seconds after the last attempt.
+A change of selection discards any outstanding result. A failed verification
+retains the previous definitions and their original timestamps. Check the
+observation time before relying on a definition. This refresh cannot approve
+a new listing or change a pinned lot or price grid. Rust clients use
+`SubscribeInstrument` and `SubscribeInstruments` through the same data engine.
+
+Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
 observation time. Use `provider.load_futures_reference(response_json, observed_at_ns, quote)`
 for a future. Retain the broker's buy and sell margins in the instrument

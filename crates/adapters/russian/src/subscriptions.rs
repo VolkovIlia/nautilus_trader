@@ -4,6 +4,8 @@
 //! acknowledgement generation, never claims trade or book history recovery.
 //! Cancellation fences all subsequent publication for the released consumer.
 
+mod definitions;
+
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -140,6 +142,7 @@ pub(crate) struct Subscriptions {
     streams: HashMap<(InstrumentId, Consumer), OwnedStream>,
     candles: HashMap<BarType, OwnedStream>,
     statuses: HashMap<InstrumentId, OwnedStream>,
+    definitions: Option<tokio::sync::watch::Sender<Arc<definitions::Selection>>>,
 }
 
 impl Subscriptions {
@@ -317,6 +320,8 @@ impl Subscriptions {
     }
 
     fn release_all(&mut self) {
+        self.release_definitions();
+
         for stream in self
             .streams
             .values()

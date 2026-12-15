@@ -3,7 +3,14 @@
 //! T-Bank clients can verify and publish instrument definitions on connection.
 //! Mapping-only clients retain the explicit preload contract.
 
-use std::{any::Any, cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    any::Any,
+    cell::RefCell,
+    collections::HashMap,
+    rc::Rc,
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -210,6 +217,7 @@ pub struct RussianHistoryDataClient {
     id: ClientId,
     provider: Provider,
     instruments: Option<TBankInstrumentProvider>,
+    definitions: Arc<Mutex<InstrumentStore>>,
     selections: HashMap<BarType, Selection>,
     sender: EventSender<DataEvent>,
     tasks: TaskGroup,
@@ -265,9 +273,16 @@ impl RussianHistoryDataClient {
             "at least one explicit mapping is required"
         );
         let sender = try_get_data_event_sender().context("data event sender is not initialized")?;
+        let mut instruments = instruments;
+        let definitions = instruments
+            .as_mut()
+            .map_or_else(InstrumentStore::new, |source| {
+                std::mem::take(source.store_mut())
+            });
         Ok(Self {
             id,
             provider,
+            definitions: Arc::new(Mutex::new(definitions)),
             instruments,
             selections: index,
             sender,
@@ -308,18 +323,57 @@ impl RussianHistoryDataClient {
         Ok(())
     }
 
-    fn instrument_store(&self, client: Option<ClientId>) -> anyhow::Result<&InstrumentStore> {
+    fn instrument_store(
+        &self,
+        client: Option<ClientId>,
+    ) -> anyhow::Result<MutexGuard<'_, InstrumentStore>> {
         anyhow::ensure!(
             self.connected && client.is_none_or(|id| id == self.id),
             "invalid instrument request routing"
         );
         let store = self
-            .instruments
-            .as_ref()
-            .context("no T-Bank instrument provider configured")?
-            .store();
+            .definitions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
         anyhow::ensure!(store.is_initialized(), "instrument provider unavailable");
         Ok(store)
+    }
+
+    fn update_definitions(
+        &mut self,
+        ids: Option<&[InstrumentId]>,
+        venue: Option<Venue>,
+        client: Option<ClientId>,
+        params: Option<&Params>,
+        subscribe: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            is_live_subscription(params) && venue.is_none_or(|venue| venue == Venue::from("MOEX")),
+            "invalid MOEX instrument subscription"
+        );
+        let store = self.instrument_store(client)?;
+
+        if let Some(ids) = ids {
+            anyhow::ensure!(
+                !ids.is_empty() && ids.iter().all(|id| store.contains(id)),
+                "instrument subscription outside configured universe"
+            );
+        }
+        drop(store);
+        let source = self
+            .instruments
+            .as_ref()
+            .context("missing instrument provider")?;
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS definition subscriptions are unsupported");
+        };
+        self.streams.update_definitions(
+            ids,
+            subscribe,
+            Arc::clone(&self.definitions),
+            self.sender.clone(),
+            || TBankInstrumentProvider::new(client.clone(), source.universe().clone()),
+        )
     }
 
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
@@ -426,7 +480,13 @@ impl DataClient for RussianHistoryDataClient {
         if let Some(source) = &mut self.instruments {
             source.load_all(None).await?;
 
-            for item in source.store().get_all().values() {
+            let mut store = self
+                .definitions
+                .lock()
+                .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
+            *store = std::mem::take(source.store_mut());
+
+            for item in store.get_all().values() {
                 self.sender
                     .send(DataEvent::Data(Data::Instrument(Box::new(item.clone()))))
                     .map_err(|_| anyhow::anyhow!("instrument data receiver closed"))?;
@@ -463,12 +523,13 @@ impl DataClient for RussianHistoryDataClient {
         let item = self
             .instrument_store(request.client_id)?
             .find(&id)
+            .cloned()
             .context("unconfigured T-Bank instrument")?;
         let response = InstrumentResponse::new(
             request.request_id,
             self.id,
             id,
-            item.clone(),
+            item,
             None,
             None,
             get_atomic_clock_realtime().get_time_ns(),
@@ -753,12 +814,24 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn subscribe_instruments(&mut self, _cmd: SubscribeInstruments) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_instruments(&mut self, cmd: SubscribeInstruments) -> anyhow::Result<()> {
+        self.update_definitions(
+            None,
+            Some(cmd.venue),
+            cmd.client_id,
+            cmd.params.as_ref(),
+            true,
+        )
     }
 
-    fn subscribe_instrument(&mut self, _cmd: SubscribeInstrument) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_instrument(&mut self, cmd: SubscribeInstrument) -> anyhow::Result<()> {
+        self.update_definitions(
+            Some(&cmd.instrument_ids),
+            cmd.venue,
+            cmd.client_id,
+            cmd.params.as_ref(),
+            true,
+        )
     }
 
     fn subscribe_book_deltas(&mut self, _cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
@@ -864,12 +937,24 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::bail!("historical-only client does not support subscriptions")
     }
 
-    fn unsubscribe_instruments(&mut self, _cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_instruments(&mut self, cmd: &UnsubscribeInstruments) -> anyhow::Result<()> {
+        self.update_definitions(
+            None,
+            Some(cmd.venue),
+            cmd.client_id,
+            cmd.params.as_ref(),
+            false,
+        )
     }
 
-    fn unsubscribe_instrument(&mut self, _cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_instrument(&mut self, cmd: &UnsubscribeInstrument) -> anyhow::Result<()> {
+        self.update_definitions(
+            Some(&cmd.instrument_ids),
+            cmd.venue,
+            cmd.client_id,
+            cmd.params.as_ref(),
+            false,
+        )
     }
 
     fn unsubscribe_book_deltas(&mut self, _cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
@@ -1186,6 +1271,34 @@ mod tests {
         all.venue = None;
         all.start = Some(Timestamp::UNIX_EPOCH);
         assert!(client.request_instruments(all).is_err());
+        let unknown = InstrumentId::from("OTHER.MOEX");
+        let subscribe = SubscribeInstrument::new(
+            vec![id, unknown],
+            Some(client_id),
+            Some(id.venue),
+            UUID4::new(),
+            26_u64.into(),
+            None,
+            None,
+        );
+        assert!(client.subscribe_instrument(subscribe).is_err());
+        let mut venue = SubscribeInstruments::new(
+            Some(client_id),
+            Venue::from("OTHER"),
+            UUID4::new(),
+            26_u64.into(),
+            None,
+            None,
+        );
+        assert!(client.subscribe_instruments(venue.clone()).is_err());
+        venue.venue = id.venue;
+        venue.client_id = Some(ClientId::from("OTHER"));
+        assert!(client.subscribe_instruments(venue.clone()).is_err());
+        venue.client_id = Some(client_id);
+        venue.params = Some(Params::new(
+            [("start_ns".to_owned(), json!(25))].into_iter().collect(),
+        ));
+        assert!(client.subscribe_instruments(venue).is_err());
         assert!(rx.try_recv().is_err());
     }
 
