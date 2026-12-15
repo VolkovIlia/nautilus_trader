@@ -698,6 +698,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().deferred_cash_fill_instrument()
     }
 
+    fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
+        self.client.borrow().deferred_futures_fill_instrument()
+    }
+
     fn requires_authoritative_fills(&self) -> bool {
         self.client.borrow().requires_authoritative_fills()
     }
@@ -785,6 +789,10 @@ mod tests {
 
         fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
             Some(InstrumentId::from("CNY.REPORT"))
+        }
+
+        fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
+            Some(InstrumentId::from("FUT.REPORT"))
         }
 
         fn order_release_check(&self) -> Option<OrderReleaseCheck> {
@@ -940,6 +948,10 @@ mod tests {
         let id = client.client_id();
         let instrument = InstrumentId::from("CNY.REPORT");
         assert_eq!(client.deferred_cash_fill_instrument(), Some(instrument));
+        assert_eq!(
+            client.deferred_futures_fill_instrument(),
+            Some(InstrumentId::from("FUT.REPORT"))
+        );
         let cache = Rc::new(RefCell::new(Cache::default()));
         let mut engine = ExecutionEngine::new(
             Rc::new(RefCell::new(VirtualClock::new())),

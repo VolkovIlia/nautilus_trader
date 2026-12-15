@@ -1350,9 +1350,19 @@ executions from the opening cash history.
 For class sandbox orders, Rust exposes
 `OrderJournal::read_sandbox_execution_facts` with the dated terms book.
 The sandbox config supplies it automatically in Python. Complete trade
-stages for bonds, deliverable currency and metals, and options can establish
-quantity before the broker reports the final fee. Sparse updates never
-supply an inferred trade. Futures still require settlement evidence.
+stages for bonds, deliverable currency and metals, options and futures can
+establish quantity before the broker reports the final fee. For a sparse
+DAY status, the client can recover missing trades from a matching executed
+operation after verifying its debit and the account inventory. It checks
+all earlier trade IDs, prices, quantities and timestamps before persisting
+the complete prefix. It never infers trades from a cumulative quantity.
+
+New futures orders retain the point increment and monetary tick value.
+An explicit point stage converts to exact per-contract notional and back
+to the native quote, including zero and negative points. This notional
+does not move the cash balance. Legacy futures orders without retained
+tick data still require terminal settlement evidence.
+
 Restart with one partially filled DAY limit requires the original native
 cache, a complete trade prefix, and an executed operation covering exactly
 that prefix. The operation must agree with the reported cumulative fee,
@@ -1360,13 +1370,15 @@ any required fee debit, payment and broker inventory. The remaining lots
 determine the cash or delivery reservation. The cumulative debit enters
 the cash reconciliation only. Individual trade fees remain unknown until
 terminal settlement. Missing evidence, a changing order or a native fill
-without its matching position fragment prevents resume. Partial futures
-orders remain unsupported.
+without its matching position fragment prevents resume. For futures buys
+the guarantee covers both executed and remaining lots. Positions and
+WithdrawLimits must agree on the block within the total wallet.
 
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for
-these class orders requires a broker-reported cash account, netting,
-and a buy or reduce-only order on the selected instrument. PostgreSQL
+these class orders requires netting and a buy or reduce-only order on
+the selected instrument. The broker must report a margin account for
+futures or a cash account for the other classes. PostgreSQL
 persists the position replay state for deferred fills and settles the
 fee against the stored predecessor in one transaction. This does not
 enable persistent fee settlement for calculated account balances.

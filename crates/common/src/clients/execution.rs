@@ -215,6 +215,13 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Optional futures contract for quantity-only fills on a broker-reported margin account.
+    /// Requires durable execution facts and native netting. The broker supplies collateral
+    /// and cash balances independently of the trade notional.
+    fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
+        None
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
     /// Single-venue clients should use the default behavior. Routing execution providers can

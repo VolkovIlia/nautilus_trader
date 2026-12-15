@@ -209,6 +209,65 @@ impl PriceUnit {
     }
 }
 
+// Keep the exact point conversion with the request so replay never uses a
+// newer tick value. A stage stores notional per contract, not cash paid.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct FuturesTick {
+    increment_nanos: i128,
+    value: ExactMoney,
+}
+
+impl FuturesTick {
+    fn from_terms(terms: &DatedTerms) -> anyhow::Result<Self> {
+        let QuoteConvention::Points { tick_value } = terms.money.quotation else {
+            anyhow::bail!("missing futures point terms");
+        };
+        Ok(Self {
+            increment_nanos: ratio(terms.money.price_increment, Decimal::ONE, 9)?,
+            value: ExactMoney {
+                currency: terms.money.currency,
+                amount_nanos: ratio(tick_value, Decimal::ONE, 9)?,
+            },
+        })
+    }
+
+    fn convert(value: i128, from: i128, to: i128) -> anyhow::Result<i128> {
+        anyhow::ensure!(
+            from > 0 && to > 0 && value % from == 0,
+            "off-grid futures price"
+        );
+        (value / from)
+            .checked_mul(to)
+            .context("futures quote overflow")
+    }
+
+    fn notional(&self, points: Decimal) -> anyhow::Result<ExactMoney> {
+        Ok(ExactMoney {
+            currency: self.value.currency,
+            amount_nanos: Self::convert(
+                ratio(points, Decimal::ONE, 9)?,
+                self.increment_nanos,
+                self.value.amount_nanos,
+            )?,
+        })
+    }
+
+    fn points(&self, notional: ExactMoney) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            notional.currency == self.value.currency,
+            "futures currency mismatch"
+        );
+        Ok(Decimal::try_from_i128_with_scale(
+            Self::convert(
+                notional.amount_nanos,
+                self.value.amount_nanos,
+                self.increment_nanos,
+            )?,
+            9,
+        )?)
+    }
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -230,6 +289,8 @@ pub struct PreparedOrder {
     prepared_at: UnixNanos,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    futures_tick: Option<Box<FuturesTick>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
     // Local routing proof only. T-Bank has no reduce-only wire field.
@@ -408,6 +469,9 @@ impl PreparedOrder {
             price_nanos: nanos,
             prepared_at: at,
             production_bond_nominal: None,
+            futures_tick: (family == InstrumentFamily::Future)
+                .then(|| FuturesTick::from_terms(terms).map(Box::new))
+                .transpose()?,
             release_submission: None,
             reduction: None,
         };
@@ -517,6 +581,17 @@ impl PreparedOrder {
             );
         }
 
+        if let Some(tick) = &self.futures_tick {
+            let price = self.native_price.context("missing futures limit")?;
+            anyhow::ensure!(
+                self.price_unit == PriceUnit::Points
+                    && self.production_bond_nominal.is_none()
+                    && self.price_nanos == Some(ratio(price, Decimal::ONE, 9)?)
+                    && tick.points(tick.notional(price)?)? == price,
+                "invalid retained futures quotation"
+            );
+        }
+
         if let Some(nominal) = self.production_bond_nominal {
             anyhow::ensure!(
                 nominal > Decimal::ZERO
@@ -591,7 +666,22 @@ impl PreparedOrder {
         Ok(Some(ratio(clean, Decimal::ONE, 9)?))
     }
 
+    pub(crate) fn has_futures_tick(&self) -> bool {
+        self.futures_tick.is_some()
+    }
+
+    pub(crate) fn verify_futures_tick(&self, terms: &DatedTerms) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.futures_tick.as_deref() == Some(&FuturesTick::from_terms(terms)?),
+            "futures tick changed or missing from retained request"
+        );
+        Ok(())
+    }
+
     pub(crate) fn native_stage_quote(&self, price: ExactMoney) -> anyhow::Result<Decimal> {
+        if let Some(tick) = &self.futures_tick {
+            return tick.points(price);
+        }
         let clean = Decimal::try_from_i128_with_scale(price.amount_nanos, 9)?;
         let Some(nominal) = self.production_bond_nominal else {
             return Ok(clean);
@@ -947,6 +1037,10 @@ impl PreparedOrder {
                 && terms.money.lot_size == Decimal::from(self.lot_size),
             "working class limit terms differ from durable intent"
         );
+
+        if self.has_futures_tick() {
+            self.verify_futures_tick(terms)?;
+        }
         let wire: WireMoney = serde_json::from_value(
             raw.get("initialSecurityPrice")
                 .context("missing working limit price")?
@@ -1074,7 +1168,8 @@ pub(crate) fn operation_trade_time_matches(
                 == stage.as_u64().div_euclid(NANOS_PER_MILLISECOND) * NANOS_PER_MILLISECOND
 }
 
-/// Actual stage from broker state; price is reported money, not necessarily native quote units.
+/// Actual stage from broker state. Futures store the exact per-contract notional
+/// converted from points using the tick retained with the order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerFillStage {
     pub trade_id: String,
@@ -1223,7 +1318,13 @@ impl BrokerOrderObservation {
                 broker_timestamp_in_window(execution_at, order.prepared_at, observed_at),
                 "invalid execution timestamp"
             );
-            let price = if let Some(nominal) = order.production_bond_nominal
+            let price = if let Some(tick) = &order.futures_tick {
+                anyhow::ensure!(
+                    stage.price.currency.eq_ignore_ascii_case("pt."),
+                    "futures stage requires an explicit point price"
+                );
+                tick.notional(stage.price.value.decimal()?)?
+            } else if let Some(nominal) = order.production_bond_nominal
                 && stage.price.currency.eq_ignore_ascii_case("pt.")
             {
                 let clean = stage

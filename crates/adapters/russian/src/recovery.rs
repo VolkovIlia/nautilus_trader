@@ -14,6 +14,7 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, TraderId,
     },
+    instruments::InstrumentAny,
     orders::{Order, OrderAny},
     position::Position,
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
@@ -563,8 +564,14 @@ pub(crate) fn match_fill_with_cache(
         .account(&actual.account_id)
         .context("deferred recovery account missing")?;
     anyhow::ensure!(
-        matches!(&*account, AccountAny::Cash(_)) && !account.calculated_account_state(),
-        "deferred recovery requires reported-only native cash account"
+        !account.calculated_account_state()
+            && (matches!(&*account, AccountAny::Cash(_))
+                || (matches!(&*account, AccountAny::Margin(_))
+                    && matches!(
+                        cache.instrument(&actual.instrument_id),
+                        Some(InstrumentAny::FuturesContract(_))
+                    ))),
+        "deferred recovery requires a reported cash or futures margin account"
     );
     let positions = cache.positions(
         None,

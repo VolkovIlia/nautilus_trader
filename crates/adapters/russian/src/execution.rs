@@ -30,7 +30,7 @@ use serde::Deserialize;
 
 use crate::{
     order_journal::{FinancialSource, OrderJournal},
-    orders::{BrokerOrderObservation, PreparedOrder},
+    orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     production_bonds::BondReferences,
     production_cash::ProductionOrderPreview,
     production_risk::{PurchaseBudget, PurchaseCost},
@@ -299,6 +299,39 @@ impl SandboxOrderClient {
     #[must_use]
     pub const fn journal(&self) -> &OrderJournal {
         &self.journal
+    }
+
+    pub(crate) fn retain_working_class_stages(
+        &mut self,
+        request: UUID4,
+        stages: Vec<BrokerFillStage>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(self.class_terms.is_some(), "missing class scope");
+        let retained = self
+            .journal
+            .stages(request)
+            .context("missing working order")?;
+        crate::reports::verify_execution_prefix_extension(&retained, &stages)?;
+
+        if retained.len() == stages.len() {
+            return Ok(());
+        }
+        let mut latest = self
+            .journal
+            .latest(request)
+            .context("missing working status")?
+            .clone();
+        anyhow::ensure!(
+            latest.status == crate::orders::BrokerOrderStatus::Partial,
+            "order is no longer partial"
+        );
+        let order = self
+            .journal
+            .order(request)
+            .context("missing class intent")?;
+        crate::reports::verify_execution_prefix(order, &latest, &stages)?;
+        latest.stages = stages;
+        self.journal.observe(latest)
     }
 
     pub(crate) fn retain_class_settlements(

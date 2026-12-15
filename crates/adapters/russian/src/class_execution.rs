@@ -810,6 +810,11 @@ impl ExecutionClient for ClassExecutionClient {
             ))
         .then_some(self.scope.instrument())
     }
+    fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
+        (!self.derivative_recovery
+            && self.scope.verified.manifest.family == InstrumentFamily::Future)
+            .then_some(self.scope.instrument())
+    }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
         instrument == self.scope.instrument()
     }
@@ -2016,10 +2021,8 @@ impl ClassPublication {
         };
 
         // A sparse status can acknowledge the submission, but cannot supply
-        // trades. Futures require point evidence from a settled operation.
-        if scope.verified.manifest.family == InstrumentFamily::Future
-            || !journal.has_complete_execution_prefix(request)?
-        {
+        // trades. A complete prefix still requires the retained price terms.
+        if !journal.has_complete_execution_prefix(request)? {
             if needs_acceptance {
                 send(
                     sender,
@@ -2028,6 +2031,19 @@ impl ClassPublication {
             }
             return Ok(());
         }
+        self.publish_facts(journal, scope, id, report, needs_acceptance, sender)
+    }
+
+    fn publish_facts(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+        scope: &ClassScope,
+        id: ClientId,
+        report: OrderStatusReport,
+        needs_acceptance: bool,
+        sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<()> {
+        let request = self.request();
         let facts = journal.class_execution_facts(request, &scope.verified, &scope.book)?;
 
         if let Self::Query(_, order) = self {
@@ -2073,7 +2089,14 @@ async fn publish_order(
         .context("missing retained class order")?;
     let report = reports::order_report(account, order, &observation)?;
     if report.order_status == OrderStatus::PartiallyFilled {
-        return publication.publish_partial(owner.journal(), scope, id, report, sender);
+        let complete = owner.journal().has_complete_execution_prefix(request)?;
+        publication.publish_partial(owner.journal(), scope, id, report.clone(), sender)?;
+
+        if complete || !resting {
+            return Ok(());
+        }
+        // The submission is acknowledged. A sparse DAY status may still
+        // gain independently confirmed trades from the account operation.
     }
 
     if !observation.status.is_terminal() && order.instruction() != OrderInstruction::LimitDay {
@@ -2096,6 +2119,11 @@ async fn publish_order(
                             && row.venue_order_id == report.venue_order_id
                     })
                     .context("class order changed during publication")?;
+
+                if report.order_status == OrderStatus::PartiallyFilled {
+                    publication.publish_facts(owner.journal(), scope, id, report, false, sender)?;
+                    return send(sender, ExecutionEvent::Account(state));
+                }
 
                 if report.order_status.is_open() {
                     send(
@@ -2580,6 +2608,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000)]
+    #[case::future(InstrumentFamily::Future, 1, 9_900_000_000_000)]
     #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000)]
     #[case::option(InstrumentFamily::Option, 1, 99_000_000_000)]
     fn class_partial_stages_survive_restart_before_final_fee(
@@ -2605,6 +2634,9 @@ mod tests {
                 quote_nominal: Decimal::from(100),
             },
             InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            },
             InstrumentFamily::Bond => terms.money.quotation,
             _ => unreachable!(),
         };
@@ -2670,10 +2702,10 @@ mod tests {
         assert_eq!(facts[0].ts_event, nautilus_core::UnixNanos::from(13_u64));
         verify_partial_publication(&journal, &scope, &order, &partial);
 
-        if family == InstrumentFamily::Bond {
+        if matches!(family, InstrumentFamily::Bond | InstrumentFamily::Future) {
             let report = reports::order_report(facts[0].account_id, &order, &partial).unwrap();
             drop(journal);
-            replay_working_bond(&path, &scope, report, &facts);
+            replay_working_order(&path, &scope, report, &facts);
             journal = OrderJournal::reopen(&path, "account").unwrap();
         }
 
@@ -2710,7 +2742,7 @@ mod tests {
         verify_partial_publication(&journal, &scope, &order, &partial);
     }
 
-    fn replay_working_bond(
+    fn replay_working_order(
         path: &std::path::Path,
         scope: &ClassScope,
         report: OrderStatusReport,
@@ -2719,10 +2751,10 @@ mod tests {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
         use nautilus_model::{
-            enums::{OrderType, TimeInForce},
-            instruments::Bond,
+            enums::{AssetClass, OrderType, TimeInForce},
+            instruments::{Bond, FuturesContract},
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-            types::Money,
+            types::{Money, Price, Quantity},
         };
 
         use crate::execution_client::TBankReconciliationConfig;
@@ -2744,22 +2776,45 @@ mod tests {
             .unwrap();
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let mut cache = Cache::default();
-        let bond = Bond::new(
-            instrument,
-            instrument.symbol,
-            1.into(),
-            100.into(),
-            2.into(),
-            2.into(),
-            2,
-            &scope.book,
-        )
-        .unwrap();
-        cache.add_bond_definition(bond, &scope.book).unwrap();
+
+        if scope.verified.manifest.family == InstrumentFamily::Future {
+            let future = FuturesContract::builder()
+                .instrument_id(instrument)
+                .raw_symbol(instrument.symbol)
+                .asset_class(AssetClass::Index)
+                .underlying("TEST".into())
+                .activation_ns(1.into())
+                .expiration_ns(100.into())
+                .currency(Currency::RUB())
+                .price_precision(2)
+                .price_increment(Price::from("0.01"))
+                .multiplier(Quantity::from(100))
+                .lot_size(Quantity::from(1))
+                .ts_event(2.into())
+                .ts_init(2.into())
+                .build()
+                .unwrap();
+            cache
+                .add_instrument(InstrumentAny::FuturesContract(future))
+                .unwrap();
+        } else {
+            let bond = Bond::new(
+                instrument,
+                instrument.symbol,
+                1.into(),
+                100.into(),
+                2.into(),
+                2.into(),
+                2,
+                &scope.book,
+            )
+            .unwrap();
+            cache.add_bond_definition(bond, &scope.book).unwrap();
+        }
         let total = Money::from("4000 RUB");
         let state = AccountState::new(
             account,
-            AccountType::Cash,
+            scope.account_type(),
             vec![AccountBalance::new_checked(total, total, Money::zero(Currency::RUB())).unwrap()],
             vec![],
             true,
@@ -2857,6 +2912,31 @@ mod tests {
             assert_eq!(position.signed_qty, Decimal::ONE);
             assert_eq!(position.events.len(), 1);
             assert_eq!(position.events[0].commission, Some(fee));
+            let original = cache
+                .order(&id)
+                .unwrap()
+                .events()
+                .into_iter()
+                .find_map(|event| match event {
+                    OrderEventAny::Filled(fill) => Some(fill.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            crate::recovery::match_fill_with_cache(
+                &cache,
+                &original,
+                &settled[0].clone().into_final_report().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                cache
+                    .account(&account)
+                    .unwrap()
+                    .balance(None)
+                    .unwrap()
+                    .total,
+                total
+            );
         }
     }
 

@@ -1069,6 +1069,7 @@ impl OrderJournal {
                         crate::provider::InstrumentFamily::Bond
                             | crate::provider::InstrumentFamily::Currency
                             | crate::provider::InstrumentFamily::Option
+                            | crate::provider::InstrumentFamily::Future
                     )
                 {
                     facts.extend(self.class_execution_facts(id, verified, book)?);

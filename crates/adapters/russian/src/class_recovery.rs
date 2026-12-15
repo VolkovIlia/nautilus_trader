@@ -185,7 +185,9 @@ impl ClassScope {
         );
         anyhow::ensure!(
             (0..order.lots()).contains(&executed)
-                && (executed == 0 || self.verified.manifest.family != InstrumentFamily::Future),
+                && (executed == 0
+                    || self.verified.manifest.family != InstrumentFamily::Future
+                    || order.has_futures_tick()),
             "invalid working class execution quantity"
         );
         let remaining = order.lots() - executed;
@@ -204,9 +206,11 @@ impl ClassScope {
         let price = order.native_price().context("missing class limit")?;
         let minimum_nanos = match self.verified.manifest.family {
             InstrumentFamily::Future => {
+                // WithdrawLimits reports a single guarantee for filled exposure
+                // and working lots. Neither component can cover the other.
                 let amount = margin
                     .context("missing futures collateral")?
-                    .checked_mul(Decimal::from(remaining))
+                    .checked_mul(Decimal::from(order.lots()))
                     .context("futures collateral overflow")?;
                 let mut nanos = amount;
                 nanos.rescale(9);
@@ -321,6 +325,7 @@ impl ClassScope {
         let mut orders = Vec::new();
         let mut executions = Vec::new();
         let mut working_venue = None;
+        let mut working_stages = None;
         let mut settlements = Vec::new();
         let mut operations = BTreeMap::new();
         let operations_at = clock();
@@ -405,12 +410,20 @@ impl ClassScope {
             )?;
 
             if working {
-                let pending =
-                    owner
-                        .journal()
-                        .class_execution_facts(request, &self.verified, &self.book)?;
+                let retained = owner
+                    .journal()
+                    .stages(request)
+                    .context("missing class order")?;
+                let (flow, stages) = proof.working_execution(
+                    account,
+                    order,
+                    &observation,
+                    &self.verified,
+                    &retained,
+                )?;
                 working_venue = Some(VenueOrderId::new_checked(&observation.venue_order_id)?);
-                executions.push(proof.working_cash_flow(account, order, &observation, &pending)?);
+                working_stages = Some((request, stages));
+                executions.push(flow);
                 continue;
             }
             let settlement = proof.settlement(
@@ -599,6 +612,10 @@ impl ClassScope {
         } else {
             None
         };
+
+        if let Some((request, stages)) = working_stages {
+            owner.retain_working_class_stages(request, stages)?;
+        }
         owner.retain_class_settlements(settlements)?;
         Ok(ClassCut {
             bond,
@@ -852,6 +869,165 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case::positive(99)]
+    #[case::zero(0)]
+    #[case::negative(-99)]
+    fn working_futures_prefix_uses_point_evidence_and_never_posts_principal(#[case] points: i64) {
+        use nautilus_common::messages::execution::GenerateFillReports;
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+
+        use crate::orders::{BrokerOrderObservation, tests::bond_fixture};
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("partial"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(3),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let timestamp = "1970-01-01T00:00:00.000000012Z";
+        let price = json!({"currency":"pt.", "units":points.to_string()});
+        let raw = json!({
+            "orderId":"venue", "orderRequestId":request.to_string(), "instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"3", "lotsExecuted":"1", "direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT", "executedCommission":{"currency":"rub","units":"1"},
+            "stages":[{"tradeId":"A","quantity":"1","executionTime":timestamp,"price":price}]
+        });
+        let decode = |row| BrokerOrderObservation::decode(&order, row, 14.into());
+        let mut changed = raw.clone();
+        changed["stages"][0]["price"]["currency"] = json!("rub");
+        assert!(decode(changed).is_err());
+        let mut changed = raw.clone();
+        changed["stages"][0]["price"]["nano"] = json!(1);
+        assert!(decode(changed).is_err());
+        let mut partial = decode(raw).unwrap();
+        let retained = std::mem::take(&mut partial.stages);
+        assert_eq!(
+            retained[0].price.amount_nanos,
+            i128::from(points) * 25_000_000_000
+        );
+        let operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "quantity":"3","quantityDone":"1","quantityRest":"2",
+            "commission":{"currency":"rub","units":"-1"},
+            "payment":{"currency":"rub","units":(-points * 25).to_string()},
+            "tradesInfo":{"trades":[{"num":"A","quantity":"1","date":timestamp,"price":price}]}
+        });
+        let debit = json!({"parentOperationId":"venue","brokerAccountId":"account","type":"OPERATION_TYPE_BROKER_FEE",
+            "state":"OPERATION_STATE_EXECUTED","payment":{"currency":"rub","units":"-1"}});
+        let proof = reports::SandboxSettlementEvidence::new(
+            &verified,
+            &terms,
+            operation.clone(),
+            Some(&debit),
+        )
+        .unwrap();
+        let (flow, stages) = proof
+            .working_execution(account, &order, &partial, &verified, &[])
+            .unwrap();
+        assert_eq!(stages, retained);
+        assert!(flow.cash_principal.is_none());
+        let (cash, units, _) = exact_ledger(4_000_000_000_000, vec![flow]).unwrap();
+        assert_eq!(cash, 3_999_000_000_000);
+        assert_eq!(units, Decimal::ONE);
+        let mut wrong_payment = operation;
+        wrong_payment["payment"]["units"] = json!((1 - points * 25).to_string());
+        let mismatch =
+            reports::SandboxSettlementEvidence::new(&verified, &terms, wrong_payment, Some(&debit))
+                .unwrap();
+        assert!(
+            mismatch
+                .working_execution(account, &order, &partial, &verified, &retained)
+                .is_err()
+        );
+        let mut conflict = retained.clone();
+        conflict[0].trade_id = "other".into();
+        assert!(
+            proof
+                .working_execution(account, &order, &partial, &verified, &conflict)
+                .is_err()
+        );
+        let mut changed = terms.clone();
+        changed.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        assert!(order.verify_futures_tick(&changed).is_err());
+        let limit = json!({"initialSecurityPrice":{"currency":"pt.", "units":"100"}});
+        order.verify_class_limit(&limit, &terms).unwrap();
+        assert!(order.verify_class_limit(&limit, &changed).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("futures.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(partial.clone()).unwrap();
+        drop(journal);
+        let book = Arc::new(TermsBook::new(vec![terms.clone()]).unwrap());
+        let mut owner = SandboxOrderClient::reopen_class(
+            &path,
+            "account",
+            "test-token".to_owned().into(),
+            1,
+            book.clone(),
+        )
+        .unwrap();
+        owner
+            .retain_working_class_stages(request, stages.clone())
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        owner.retain_working_class_stages(request, stages).unwrap();
+        assert!(
+            owner
+                .retain_working_class_stages(request, conflict)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(owner);
+        let query = GenerateFillReports::new(
+            UUID4::new(),
+            30.into(),
+            Some(terms.instrument),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let facts = OrderJournal::read_sandbox_execution_facts(
+            &path,
+            "account",
+            &query,
+            std::slice::from_ref(&verified),
+            false,
+            &book,
+        )
+        .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].last_px.as_decimal(), Decimal::from(points));
+        assert_eq!(facts[0].commission, FillCommission::Unknown);
+        partial.status = BrokerOrderStatus::Cancelled;
+        partial.stages = retained;
+        let settlement = proof.settlement(account, &order, &partial).unwrap();
+        assert!(facts[0].same_execution(&fact(&settlement.fills[0])));
+        assert_eq!(settlement.fills[0].commission, Money::from("1 RUB"));
+    }
+
+    #[rstest]
     #[case::bond(InstrumentFamily::Bond, "pt.", "100", 2004)]
     #[case::premium(InstrumentFamily::Option, "rub", "100", 200)]
     #[case::currency(InstrumentFamily::Currency, "rub", "1", 2)]
@@ -914,7 +1090,12 @@ mod tests {
         let remaining = scope.reservation(&order, 1, margin);
 
         if future {
-            assert!(remaining.is_err());
+            assert!(matches!(
+                remaining.unwrap(),
+                ClassReservation::Buy {
+                    minimum_nanos: 500_000_000_000
+                }
+            ));
         } else {
             let ClassReservation::Buy { minimum_nanos } = remaining.unwrap() else {
                 panic!("expected residual cash reservation");

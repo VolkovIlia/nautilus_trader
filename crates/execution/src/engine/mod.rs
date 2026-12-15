@@ -2510,7 +2510,7 @@ impl ExecutionEngine {
         }
     }
 
-    // Equity fills retain their existing reversal support. Other cash instruments
+    // Equity fills retain their existing reversal support. Other instruments
     // require explicit account-scoped admission and may only open or reduce longs.
     fn apply_observed_quantity_without_fee(
         &mut self,
@@ -2552,25 +2552,34 @@ impl ExecutionEngine {
             let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
             let equity = matches!(instrument, InstrumentAny::Equity(_));
 
-            if !equity
-                && !(matches!(
-                    instrument,
-                    InstrumentAny::Bond(_)
+            if !equity {
+                let Some(adapter) = self.clients.get(&client_id) else {
+                    return;
+                };
+                let scoped = match (instrument, &*account) {
+                    (
+                        InstrumentAny::Bond(_)
                         | InstrumentAny::CurrencyPair(_)
                         | InstrumentAny::Commodity(_)
-                        | InstrumentAny::OptionContract(_)
-                ) && matches!(&*account, AccountAny::Cash(_))
-                    && !account.calculated_account_state()
-                    && oms_type == OmsType::Netting
-                    && !order.strategy_id().is_external()
-                    && (order.is_buy() || order.is_reduce_only())
-                    && self.clients.get(&client_id).is_some_and(|adapter| {
-                        adapter.account_id == fact.account_id
-                            && adapter.requires_durable_execution_facts()
-                            && adapter.deferred_cash_fill_instrument() == Some(fact.instrument_id)
-                    }))
-            {
-                return;
+                        | InstrumentAny::OptionContract(_),
+                        AccountAny::Cash(_),
+                    ) => adapter.deferred_cash_fill_instrument(),
+                    (InstrumentAny::FuturesContract(_), AccountAny::Margin(_)) => {
+                        adapter.deferred_futures_fill_instrument()
+                    }
+                    _ => None,
+                };
+
+                if scoped != Some(fact.instrument_id)
+                    || adapter.account_id != fact.account_id
+                    || !adapter.requires_durable_execution_facts()
+                    || account.calculated_account_state()
+                    || oms_type != OmsType::Netting
+                    || order.strategy_id().is_external()
+                    || !(order.is_buy() || order.is_reduce_only())
+                {
+                    return;
+                }
             }
 
             if !matches!(&*account, AccountAny::Cash(_) | AccountAny::Margin(_))

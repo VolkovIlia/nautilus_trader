@@ -516,6 +516,46 @@ impl SandboxSettlementEvidence {
         Ok(())
     }
 
+    // An order status can omit trades. Only a fully reconciled operation
+    // can supply them, and it must include every previously observed stage.
+    pub(crate) fn working_execution(
+        &self,
+        account: AccountId,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+        verified: &VerifiedInstrument,
+        retained: &[BrokerFillStage],
+    ) -> anyhow::Result<(SandboxSettlement, Vec<BrokerFillStage>)> {
+        let op: Operation = Operation::deserialize(&self.operation)?;
+        let lot = order.native_units(1)?;
+        anyhow::ensure!(lot > 0, "invalid working lot");
+        let mut stages = Vec::with_capacity(op.trades_info.trades.len());
+
+        for trade in &op.trades_info.trades {
+            let units = integer(&trade.quantity)?;
+            anyhow::ensure!(units > 0 && units % lot == 0, "nonintegral operation lot");
+            let price = if self.family == InstrumentFamily::Future {
+                let points = sandbox_trade_price(trade, self.family, &self.terms)?;
+                self.terms
+                    .money
+                    .consideration(points, Decimal::ONE, QuantityUnit::Native)?
+            } else {
+                trade.price.exact()?
+            };
+            stages.push(BrokerFillStage {
+                trade_id: trade.num.clone(),
+                lots: units / lot,
+                price,
+                execution_at: try_datetime_to_unix_nanos(trade.date)?,
+            });
+        }
+        verify_execution_prefix_extension(retained, &stages)?;
+        let facts =
+            sandbox_class_facts(account, order, observation, &stages, verified, &self.terms)?;
+        let flow = self.working_cash_flow(account, order, observation, &facts)?;
+        Ok((flow, stages))
+    }
+
     // An executed operation can cover the current prefix of a working order.
     // Its debit is authoritative for cash reconciliation only. The allocation
     // across trades may change when the remaining lots execute.
@@ -533,7 +573,10 @@ impl SandboxSettlementEvidence {
                 && order.instruction() == OrderInstruction::LimitDay
                 && matches!(
                     self.family,
-                    InstrumentFamily::Bond | InstrumentFamily::Currency | InstrumentFamily::Option
+                    InstrumentFamily::Bond
+                        | InstrumentFamily::Currency
+                        | InstrumentFamily::Option
+                        | InstrumentFamily::Future
                 )
                 && order.terms_id() == self.terms.id
                 && self.terms.instrument == order.instrument()
@@ -582,6 +625,14 @@ fn match_sandbox_operation(
     evidence: &SandboxSettlementEvidence,
 ) -> anyhow::Result<SandboxSettlement> {
     let terms = &evidence.terms;
+
+    if order.has_futures_tick() {
+        anyhow::ensure!(
+            evidence.family == InstrumentFamily::Future,
+            "futures request family mismatch"
+        );
+        order.verify_futures_tick(terms)?;
+    }
     let op: Operation = Operation::deserialize(&evidence.operation)?;
     let side = order.side();
     let units = order.native_units(observation.lots_executed)?;
@@ -710,7 +761,12 @@ fn match_sandbox_operation(
             anyhow::ensure!(
                 stage.lots == lots
                     && stage.execution_at == at
-                    && stage.price == trade.price.exact()?,
+                    && if evidence.family == InstrumentFamily::Future {
+                        order.verify_futures_tick(terms)?;
+                        order.native_stage_quote(stage.price)? == native_price
+                    } else {
+                        stage.price == trade.price.exact()?
+                    },
                 "order stage contradicts executed operation"
             );
             matched += 1;
@@ -1187,7 +1243,11 @@ pub fn verify_execution_prefix(
                     order.prepared_at(),
                     obs.observed_at
                 )
-                && stage.price.amount_nanos > 0,
+                && if order.has_futures_tick() {
+                    order.native_stage_quote(stage.price).is_ok()
+                } else {
+                    stage.price.amount_nanos > 0
+                },
             "invalid cumulative execution stage"
         );
         lots = lots
@@ -1347,7 +1407,7 @@ pub fn execution_fill_facts(
 }
 
 /// Confirmed class trades can precede both the terminal operation and its fee debit.
-/// Only cash-denominated order stages have the same price evidence as settlement.
+/// Futures stages retain exact point economics and never imply a cash transfer.
 pub(crate) fn sandbox_class_facts(
     account: AccountId,
     order: &PreparedOrder,
@@ -1364,7 +1424,10 @@ pub(crate) fn sandbox_class_facts(
         account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
             && matches!(
                 family,
-                InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
+                InstrumentFamily::Currency
+                    | InstrumentFamily::Bond
+                    | InstrumentFamily::Option
+                    | InstrumentFamily::Future
             )
             && mapping.instrument == order.instrument()
             && mapping.uid == order.uid()
@@ -1378,9 +1441,19 @@ pub(crate) fn sandbox_class_facts(
                 || obs.lots_executed == order.lots()),
         "invalid sandbox class execution scope"
     );
+
+    if family == InstrumentFamily::Future {
+        order.verify_futures_tick(terms)?;
+    } else {
+        anyhow::ensure!(!order.has_futures_tick(), "unexpected futures tick");
+    }
     stage_facts(account, order, obs, stages, &HashMap::new(), |stage| {
-        let wire = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
-        let native = sandbox_native_price(wire, stage.price.currency.code.as_str(), family, terms)?;
+        let native = if family == InstrumentFamily::Future {
+            order.native_stage_quote(stage.price)?
+        } else {
+            let wire = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
+            sandbox_native_price(wire, stage.price.currency.code.as_str(), family, terms)?
+        };
         anyhow::ensure!(
             native.checked_rem(terms.money.price_increment) == Some(Decimal::ZERO)
                 && order
