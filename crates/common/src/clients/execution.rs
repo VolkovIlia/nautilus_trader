@@ -662,6 +662,17 @@ pub trait ExecutionClient {
         anyhow::bail!("broker-reported bond admission unavailable")
     }
 
+    /// Values all independent legs against the same broker bond terms, in list order.
+    ///
+    /// # Errors
+    /// Returns an error if direct lists are unsupported or any leg cannot be verified.
+    fn reported_bond_list_economics(
+        &self,
+        _: &SubmitOrderList,
+    ) -> anyhow::Result<Vec<BondOrderEconomics>> {
+        anyhow::bail!("broker-reported bond lists unavailable")
+    }
+
     /// Prices a proposed change using current broker bond terms and the retained order.
     ///
     /// # Errors

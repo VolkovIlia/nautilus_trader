@@ -1236,10 +1236,14 @@ orders are outside this direct mixed replay route.
 
 Use the standard `Strategy.submit_order_list` API to send independent DAY
 limits through the single-instrument sandbox class client for futures,
-options, currencies and metals. All orders must use the same strategy,
+options, bonds, currencies and metals. All orders must use the same strategy,
 instrument and side. Use the same execution client for the whole list.
-Omit the position target and algorithm. The cash client, production
-routes and bonds continue to reject direct lists. Locally emulated
+Omit the position target and algorithm. The cash client and production
+routes continue to reject direct lists. For bonds, the risk engine checks
+each dirty notional and reserves cash or securities across the list using
+one accrued interest observation. Before each dispatch the sandbox client
+checks all remaining legs against fresh broker balances, working orders
+and holdings. Sale proceeds cannot fund commissions. Locally emulated
 groups follow the separate release checks below.
 
 Submission is sequential. The client verifies list membership and checks

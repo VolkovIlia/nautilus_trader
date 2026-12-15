@@ -1034,6 +1034,7 @@ impl LiveNode {
             for instrument in bond_client.reported_bond_instruments() {
                 let mut risk = self.kernel.risk_engine.borrow_mut();
                 if !risk.has_bond_submit_route(instrument) {
+                    let list_client = bond_client.clone();
                     let modification_client = bond_client.clone();
                     let bond_client = bond_client.clone();
                     risk.register_bond_submit_route(
@@ -1047,6 +1048,12 @@ impl LiveNode {
                                 economics,
                             )
                         }),
+                    )?;
+                    risk.register_reported_bond_list_route(
+                        instrument,
+                        list_client.client_id(),
+                        list_client.account_id(),
+                        std::rc::Rc::new(move |cmd| list_client.reported_bond_list_economics(cmd)),
                     )?;
                     risk.register_reported_bond_modify_route(
                         instrument,
@@ -4170,7 +4177,7 @@ mod tests {
     async fn reported_bond_routes_cover_each_configured_issue_on_startup() {
         use nautilus_model::{
             financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
-            instruments::bond::Bond,
+            instruments::bond::{Bond, BondOrderEconomics},
         };
 
         #[derive(Debug)]
@@ -4214,6 +4221,12 @@ mod tests {
             }
             fn reported_bond_instruments(&self) -> Vec<InstrumentId> {
                 self.0.clone()
+            }
+            fn reported_bond_list_economics(
+                &self,
+                command: &SubmitOrderList,
+            ) -> anyhow::Result<Vec<BondOrderEconomics>> {
+                anyhow::bail!("client valuation for {}", command.instrument_id)
             }
             async fn generate_mass_status(
                 &self,
@@ -4280,6 +4293,32 @@ mod tests {
                 .unwrap();
         }
         let client = LiveExecutionClient::new(Box::new(BondClient(ids[..2].to_vec())));
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(ids[1])
+            .order_list_id(OrderListId::from("BOND-LIST"))
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from(1))
+            .build();
+        let list = SubmitOrderList::new(
+            order.trader_id(),
+            Some(client.client_id()),
+            order.strategy_id(),
+            OrderList::from_orders(std::slice::from_ref(&order), 10.into()),
+            vec![order.init_event().clone()],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            10.into(),
+            None,
+        );
+        assert_eq!(
+            client
+                .reported_bond_list_economics(&list)
+                .unwrap_err()
+                .to_string(),
+            "client valuation for SECOND.MOEX"
+        );
         node.kernel
             .exec_engine
             .borrow_mut()

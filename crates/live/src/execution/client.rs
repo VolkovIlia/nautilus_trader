@@ -619,6 +619,13 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_bond_order_economics(command)
     }
 
+    fn reported_bond_list_economics(
+        &self,
+        command: &SubmitOrderList,
+    ) -> anyhow::Result<Vec<BondOrderEconomics>> {
+        self.client.borrow().reported_bond_list_economics(command)
+    }
+
     fn reported_bond_modify_economics(
         &self,
         command: &ModifyOrder,

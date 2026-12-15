@@ -276,13 +276,22 @@ impl ClassExecutionClient {
         quantity: Decimal,
         price: Decimal,
     ) -> anyhow::Result<BondOrderEconomics> {
-        let lot = Decimal::from(self.scope.verified.manifest.mapping.lot_size);
+        self.with_bond_terms(instrument, trader, client, |verified, terms| {
+            bond_economics(verified, terms, side, quantity, price)
+        })
+    }
+
+    fn with_bond_terms<T>(
+        &self,
+        instrument: InstrumentId,
+        trader: TraderId,
+        client: Option<ClientId>,
+        price_orders: impl FnOnce(&VerifiedInstrument, &DatedTerms) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
         anyhow::ensure!(
             self.reported_bond_instrument() == Some(instrument)
                 && trader == self.trader
-                && client.is_none_or(|id| id == self.id)
-                && quantity > Decimal::ZERO
-                && quantity.checked_rem(lot) == Some(Decimal::ZERO),
+                && client.is_none_or(|id| id == self.id),
             "reported bond order out of adapter scope"
         );
         let at = clock();
@@ -296,7 +305,7 @@ impl ClassExecutionClient {
             "reported bond accrued interest is stale"
         );
         let terms = self.scope.book.resolve(instrument, at, at)?;
-        bond_economics(&verified, terms, side, quantity, price)
+        price_orders(&verified, terms)
     }
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
@@ -1362,6 +1371,35 @@ impl ExecutionClient for ClassExecutionClient {
         )
     }
 
+    fn reported_bond_list_economics(
+        &self,
+        command: &SubmitOrderList,
+    ) -> anyhow::Result<Vec<BondOrderEconomics>> {
+        let orders = self.list_commands(command)?;
+        self.with_bond_terms(
+            command.instrument_id,
+            command.trader_id,
+            command.client_id,
+            |verified, terms| {
+                orders
+                    .iter()
+                    .map(|order| {
+                        let init = &order.order_init;
+                        bond_economics(
+                            verified,
+                            terms,
+                            init.order_side,
+                            init.quantity.as_decimal(),
+                            init.price
+                                .context("bond requires a limit price")?
+                                .as_decimal(),
+                        )
+                    })
+                    .collect()
+            },
+        )
+    }
+
     fn reported_bond_modify_economics(
         &self,
         command: &ModifyOrder,
@@ -2313,7 +2351,7 @@ async fn prepare(
         || !peers.is_empty()
         || matches!(
             verified.manifest.family,
-            InstrumentFamily::Future | InstrumentFamily::Option
+            InstrumentFamily::Future | InstrumentFamily::Option | InstrumentFamily::Bond
         )
     {
         verify_group_cash(
@@ -2388,13 +2426,49 @@ fn verify_group_cash(
     terms: &DatedTerms,
     funding: &ClassFunding<'_>,
 ) -> anyhow::Result<()> {
+    verify_pending_cash(journal, replacing, order, verified, terms, funding, &[])
+}
+
+fn verify_pending_cash(
+    journal: &crate::order_journal::OrderJournal,
+    replacing: Option<UUID4>,
+    order: &PreparedOrder,
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+    funding: &ClassFunding<'_>,
+    tail: &[PreparedOrder],
+) -> anyhow::Result<()> {
     let rub = funding
         .balances
         .first()
         .filter(|row| row.currency == Currency::RUB())
         .context("missing class settlement wallet")?;
     let margin = funding.margin_per_lot;
-    let proposed = class_cash_requirement(order, verified, terms, margin)?;
+    let mut proposed = class_cash_requirement(order, verified, terms, margin)?;
+    // verify_class_peers already covers a single submission or replacement.
+    let selling_bonds = !tail.is_empty() && order.side() == OrderSide::Sell;
+    let mut title = Decimal::ZERO;
+    if selling_bonds {
+        title = Decimal::from(order.native_units(order.lots())?);
+    }
+
+    for child in tail {
+        anyhow::ensure!(
+            verified.manifest.family == InstrumentFamily::Bond
+                && child.side() == order.side()
+                && child.instrument() == order.instrument(),
+            "invalid pending bond list"
+        );
+        proposed = proposed
+            .checked_add(class_cash_requirement(child, verified, terms, margin)?)
+            .context("pending bond cash overflow")?;
+
+        if selling_bonds {
+            title = title
+                .checked_add(Decimal::from(child.native_units(child.lots())?))
+                .context("pending bond title overflow")?;
+        }
+    }
     let mut required = proposed;
 
     // The guarantee covers both held contracts and working lots. Never
@@ -2437,6 +2511,16 @@ fn verify_group_cash(
                 .latest(id)
                 .context("missing class peer status")?
                 .lots_executed;
+
+            if selling_bonds {
+                let leaves = peer
+                    .lots()
+                    .checked_sub(executed)
+                    .context("invalid bond execution quantity")?;
+                title = title
+                    .checked_add(Decimal::from(peer.native_units(leaves)?))
+                    .context("working bond title overflow")?;
+            }
             required = required
                 .checked_add(remaining_cash_requirement(
                     peer, verified, terms, executed, margin,
@@ -2444,6 +2528,10 @@ fn verify_group_cash(
                 .context("working class cash overflow")?;
         }
     }
+    anyhow::ensure!(
+        !selling_bonds || funding.holdings >= title,
+        "insufficient unreserved bonds"
+    );
     let aggregate = if order.side() == OrderSide::Buy {
         rub.total
     } else {
@@ -2601,7 +2689,11 @@ fn bond_economics(
     let accrued =
         live_instruments::money(&verified.source["instrument"]["aciValue"], Currency::RUB())?;
     anyhow::ensure!(
-        accrued >= Decimal::ZERO && price > Decimal::ZERO,
+        accrued >= Decimal::ZERO
+            && price > Decimal::ZERO
+            && quantity > Decimal::ZERO
+            && quantity.checked_rem(Decimal::from(verified.manifest.mapping.lot_size))
+                == Some(Decimal::ZERO),
         "invalid broker bond quotation"
     );
     let consideration =

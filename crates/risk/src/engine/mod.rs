@@ -70,6 +70,16 @@ type ModifyOrderFn = Box<dyn Fn(ModifyOrder)>;
 /// Explicit backtest-owned dated bond admission route.
 pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::Result<()>>;
 
+/// Price independent list members in submission order from one dated observation.
+pub type BondListEconomics =
+    Rc<dyn Fn(&SubmitOrderList) -> anyhow::Result<Vec<BondOrderEconomics>>>;
+
+struct ReportedBondList {
+    client: ClientId,
+    account: AccountId,
+    economics: BondListEconomics,
+}
+
 /// Reprice the complete replacement from current broker terms.
 pub type BondModifyEconomics =
     Rc<dyn Fn(&ModifyOrder, &OrderAny) -> anyhow::Result<BondOrderEconomics>>;
@@ -122,6 +132,7 @@ pub struct RiskEngine {
     reservations: Vec<Reservation>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     bond_modify_routes: AHashMap<InstrumentId, ReportedBondModification>,
+    bond_list_routes: AHashMap<InstrumentId, ReportedBondList>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, MixedSubmissionsRoute>,
     mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
@@ -169,6 +180,7 @@ impl RiskEngine {
             reservations: Vec::new(),
             bond_submit_routes: AHashMap::new(),
             bond_modify_routes: AHashMap::new(),
+            bond_list_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
             mixed_modify_routes: AHashMap::new(),
@@ -898,12 +910,11 @@ impl RiskEngine {
                 && self.is_bond_instrument(command.instrument_id),
             "reported bond order out of risk scope"
         );
-        self.check_reported_bond(
+        self.check_reported_bonds(
             command.instrument_id,
-            command.client_order_id,
             client_id,
             account_id,
-            economics,
+            &[(command.client_order_id, economics)],
             false,
         )?;
         anyhow::ensure!(
@@ -914,78 +925,193 @@ impl RiskEngine {
         Ok(())
     }
 
-    fn check_reported_bond(
+    /// Bind direct lists to the broker that owns the bond account.
+    ///
+    /// # Errors
+    /// Returns an error if the route already exists or the single-order route is missing.
+    pub fn register_reported_bond_list_route(
+        &mut self,
+        instrument: InstrumentId,
+        client: ClientId,
+        account: AccountId,
+        economics: BondListEconomics,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.has_bond_submit_route(instrument)
+                && !self.bond_list_routes.contains_key(&instrument),
+            "invalid or duplicate reported bond list route"
+        );
+        self.bond_list_routes.insert(
+            instrument,
+            ReportedBondList {
+                client,
+                account,
+                economics,
+            },
+        );
+        Ok(())
+    }
+
+    fn admit_reported_bond_list(&mut self, command: &SubmitOrderList) -> anyhow::Result<()> {
+        let route = self
+            .bond_list_routes
+            .get(&command.instrument_id)
+            .ok_or_else(|| anyhow::anyhow!("missing reported bond list route"))?;
+        let list = &command.order_list;
+        list.validate()?;
+        anyhow::ensure!(
+            self.trading_state == TradingState::Active
+                && command.ts_init <= self.clock.borrow().timestamp_ns()
+                && command.client_id.is_none_or(|id| id == route.client)
+                && self.is_bond_instrument(command.instrument_id)
+                && list.instrument_id == command.instrument_id
+                && list.strategy_id == command.strategy_id
+                && list.len() == command.order_inits.len()
+                && command.position_id.is_none()
+                && command.exec_algorithm_id.is_none()
+                && command.params.is_none(),
+            "reported bond list out of risk scope"
+        );
+        {
+            let cache = self.cache.try_borrow()?;
+            let stored = cache.try_order_list(&list.id)?;
+            anyhow::ensure!(
+                stored.client_order_ids == list.client_order_ids
+                    && stored.instrument_id == list.instrument_id
+                    && stored.strategy_id == list.strategy_id
+                    && stored.ts_init == list.ts_init
+                    && list.ts_init == command.ts_init,
+                "reported bond list differs from cache"
+            );
+
+            for (id, init) in list.client_order_ids.iter().zip(&command.order_inits) {
+                let order = cache.try_order_owned(id)?;
+                anyhow::ensure!(
+                    init.client_order_id == *id
+                        && init.order_list_id == Some(list.id)
+                        && init.instrument_id == command.instrument_id
+                        && init.strategy_id == command.strategy_id
+                        && init.trader_id == command.trader_id
+                        && init.contingency_type.is_none()
+                        && init.parent_order_id.is_none()
+                        && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+                        && init.emulation_trigger.is_none()
+                        && order.status() == OrderStatus::Initialized
+                        && order.init_event() == init,
+                    "invalid reported bond list member"
+                );
+            }
+        }
+        let amounts = (route.economics)(command)?;
+        anyhow::ensure!(
+            amounts.len() == list.len(),
+            "incomplete bond list valuation"
+        );
+        let orders: Vec<_> = list.client_order_ids.iter().copied().zip(amounts).collect();
+        self.check_reported_bonds(
+            command.instrument_id,
+            route.client,
+            route.account,
+            &orders,
+            false,
+        )?;
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(orders.len()),
+            "exceeded bond order submission rate"
+        );
+        Ok(())
+    }
+
+    fn check_reported_bonds(
         &self,
         instrument_id: InstrumentId,
-        client_order_id: ClientOrderId,
         client_id: ClientId,
         account_id: AccountId,
-        economics: BondOrderEconomics,
+        orders: &[(ClientOrderId, BondOrderEconomics)],
         replacing: bool,
     ) -> anyhow::Result<()> {
-        let value = economics.consideration.dirty()?;
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
         anyhow::ensure!(
-            value.amount_nanos > 0,
-            "nonpositive reported bond consideration"
+            matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing && !cash.calculate_account_state),
+            "reported bond requires a broker-owned cash wallet"
         );
-
-        if let Some(maximum) = self.max_notional_per_order.get(&instrument_id) {
-            let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
-            anyhow::ensure!(
-                *maximum > Decimal::ZERO && notional <= *maximum,
-                "bond order exceeds maximum monetary notional"
-            );
-        }
+        let (first_id, first) = orders
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("empty bond order group"))?;
+        let currency = first.consideration.dirty()?.currency;
+        let balance = account
+            .balance(Some(currency))
+            .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?;
+        // Only a sole working order can reuse its own block.
+        let working = cache.orders_open_refs(None, None, None, Some(&account_id), None);
+        let free = if replacing
+            && working
+                .iter()
+                .all(|other| other.client_order_id() == *first_id)
         {
-            let cache = self.cache.borrow();
-            let account = cache.try_account(&account_id)?;
+            balance.total
+        } else {
+            balance.free
+        };
+        let mut nanos = free.as_decimal();
+        nanos.rescale(9);
+        anyhow::ensure!(
+            nanos.scale() == 9 && nanos == free.as_decimal(),
+            "inexact reported bond wallet"
+        );
+        let mut cash = ExactMoney {
+            currency,
+            amount_nanos: nanos.mantissa(),
+        };
+        let mut title: Decimal = cache
+            .positions_open(None, Some(&instrument_id), None, Some(&account_id), None)
+            .iter()
+            .map(|position| position.signed_qty)
+            .sum();
+
+        for peer in working {
+            if peer.instrument_id() == instrument_id
+                && peer.is_sell()
+                && !(replacing && peer.client_order_id() == *first_id)
+            {
+                title = title
+                    .checked_sub(peer.leaves_qty().as_decimal())
+                    .ok_or_else(|| anyhow::anyhow!("bond sale reservation overflow"))?;
+            }
+        }
+
+        for (id, economics) in orders {
+            let value = economics.consideration.dirty()?;
             anyhow::ensure!(
-                matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing
-                && !cash.calculate_account_state),
-                "reported bond requires a broker-owned cash wallet"
+                value.currency == currency
+                    && value.amount_nanos > 0
+                    && economics.cash_required.amount_nanos >= 0
+                    && economics.title_required >= Decimal::ZERO,
+                "invalid reported bond consideration"
             );
-            let order = cache.try_order_owned(&client_order_id)?;
+
+            if let Some(maximum) = self.max_notional_per_order.get(&instrument_id) {
+                let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+                anyhow::ensure!(
+                    *maximum > Decimal::ZERO && notional <= *maximum,
+                    "bond order exceeds maximum monetary notional"
+                );
+            }
+            let order = cache.try_order_owned(id)?;
             anyhow::ensure!(
                 order.instrument_id() == instrument_id
-                    && cache.client_id(&client_order_id) == Some(&client_id)
+                    && cache.client_id(id) == Some(&client_id)
                     && order
                         .account_id()
                         .is_none_or(|account| account == account_id),
                 "reported bond order ownership mismatch"
             );
-            let balance = account
-                .balance(Some(value.currency))
-                .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?;
-            // Only a sole working order can reuse its own block. The client must
-            // independently reconcile the broker inventory before replacement.
-            let free = if replacing
-                && cache
-                    .orders_open_refs(None, None, None, Some(&account_id), None)
-                    .iter()
-                    .all(|other| other.client_order_id() == client_order_id)
-            {
-                balance.total
-            } else {
-                balance.free
-            };
-            let mut nanos = free.as_decimal();
-            nanos.rescale(9);
-            anyhow::ensure!(
-                nanos.scale() == 9 && nanos == free.as_decimal(),
-                "inexact reported bond wallet"
-            );
-            let title: Decimal = cache
-                .positions_open(None, Some(&instrument_id), None, Some(&account_id), None)
-                .iter()
-                .map(|position| position.signed_qty)
-                .sum();
-            economics.check_available(
-                ExactMoney {
-                    currency: value.currency,
-                    amount_nanos: nanos.mantissa(),
-                },
-                title,
-            )?;
+            economics.check_available(cash, title)?;
+            cash = cash.checked_sub(economics.cash_required)?;
+            title = title
+                .checked_sub(economics.title_required)
+                .ok_or_else(|| anyhow::anyhow!("bond list title overflow"))?;
         }
         Ok(())
     }
@@ -1059,12 +1185,11 @@ impl RiskEngine {
             "invalid reported bond replacement terms"
         );
         let economics = (route.economics)(command, &order)?;
-        self.check_reported_bond(
+        self.check_reported_bonds(
             command.instrument_id,
-            command.client_order_id,
             route.client,
             route.account,
-            economics,
+            &[(command.client_order_id, economics)],
             true,
         )?;
         anyhow::ensure!(
@@ -1840,6 +1965,18 @@ impl RiskEngine {
                     TradingCommand::SubmitOrderList(command),
                     &format!("Mixed list admission failed: {e:#}"),
                 );
+            }
+            return;
+        }
+
+        if self.bond_list_routes.contains_key(&command.instrument_id) {
+            if let Err(e) = self.admit_reported_bond_list(&command) {
+                self.deny_command(
+                    TradingCommand::SubmitOrderList(command),
+                    &format!("Bond list admission failed: {e:#}"),
+                );
+            } else {
+                Self::send_to_execution(TradingCommand::SubmitOrderList(command));
             }
             return;
         }

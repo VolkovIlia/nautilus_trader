@@ -241,7 +241,6 @@ impl ClassExecutionClient {
         let stored = cache.try_order_list(&list.id)?;
         anyhow::ensure!(
             self.client.environment() == Environment::Sandbox
-                && self.scope.verified.manifest.family != InstrumentFamily::Bond
                 && cmd.trader_id == self.trader
                 && cmd.client_id.is_none_or(|id| id == self.id)
                 && cmd.instrument_id == self.scope.instrument()
@@ -551,6 +550,8 @@ impl Batch {
             let at = clock();
             let terms = self.scope.book.resolve(cmd.instrument_id, at, at)?;
 
+            let mut tail = Vec::new();
+
             for next in &remaining[1..] {
                 anyhow::ensure!(
                     owner
@@ -561,13 +562,29 @@ impl Batch {
                 );
                 let mut child = next.as_ref().clone();
                 child.order_init.order_list_id = None;
-                PreparedOrder::from_command(
+                let pending = PreparedOrder::from_command(
                     owner.journal().account(),
                     &child,
                     &verified,
                     terms,
                     at,
                     self.scope.max_age_ns,
+                )?;
+
+                if verified.manifest.family == InstrumentFamily::Bond {
+                    tail.push(pending);
+                }
+            }
+
+            if !tail.is_empty() {
+                verify_pending_cash(
+                    owner.journal(),
+                    None,
+                    &order,
+                    &verified,
+                    terms,
+                    &class_funding(&self.client, &order, &verified, &cut).await?,
+                    &tail,
                 )?;
             }
         }
@@ -600,6 +617,7 @@ mod tests {
     use nautilus_common::clock::VirtualClock;
     use nautilus_model::{
         identifiers::OrderListId,
+        instruments::Bond,
         orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Money, Price, Quantity},
     };
@@ -607,7 +625,11 @@ mod tests {
     use super::*;
     use crate::{execution_client::TBankReconciliationConfig, order_journal::OrderJournal};
 
-    fn fixture() -> (
+    fn fixture(
+        bond: bool,
+        side: OrderSide,
+        total: Money,
+    ) -> (
         tempfile::TempDir,
         ClassExecutionClient,
         Rc<RefCell<Cache>>,
@@ -615,21 +637,49 @@ mod tests {
         TBankSandboxExecutionConfig,
     ) {
         let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
-        verified.manifest.family = InstrumentFamily::Future;
-        terms.money.quotation = QuoteConvention::Points {
-            tick_value: Decimal::ONE,
-        };
+        if bond {
+            verified.observed_at = clock();
+        } else {
+            verified.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("list.jsonl");
         drop(OrderJournal::create(&path, "account").unwrap());
         let client = ClientId::from("TBANK");
         let account = AccountId::from("TBANK_SANDBOX-account");
         let mut cache = Cache::default();
-        let total = Money::from("4000 RUB");
+
+        if bond {
+            let book = TermsBook::new(vec![terms.clone()]).unwrap();
+            let definition = Bond::new(
+                terms.instrument,
+                terms.instrument.symbol,
+                1.into(),
+                100.into(),
+                2.into(),
+                2.into(),
+                2,
+                &book,
+            )
+            .unwrap();
+            cache.add_bond_definition(definition, &book).unwrap();
+            cache.add_client_account(client, account);
+        }
         let state = AccountState::new(
             account,
-            AccountType::Margin,
-            vec![AccountBalance::new_checked(total, total, Money::zero(Currency::RUB())).unwrap()],
+            if bond {
+                AccountType::Cash
+            } else {
+                AccountType::Margin
+            },
+            vec![if bond {
+                AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap()
+            } else {
+                AccountBalance::new_checked(total, total, Money::zero(Currency::RUB())).unwrap()
+            }],
             vec![],
             true,
             UUID4::new(),
@@ -643,7 +693,7 @@ mod tests {
                 .instrument_id(terms.instrument)
                 .client_order_id(ClientOrderId::from(id))
                 .order_list_id(OrderListId::from("PAIR"))
-                .side(OrderSide::Buy)
+                .side(side)
                 .time_in_force(TimeInForce::Day)
                 .quantity(Quantity::from(2))
                 .price(Price::from("100.00"))
@@ -681,7 +731,7 @@ mod tests {
                 instruments: vec![verified],
             },
             terms: vec![terms],
-            max_age_ns: 100,
+            max_age_ns: if bond { 60_000_000_000 } else { 100 },
         };
         let adapter = ClassExecutionClient::new(
             client,
@@ -696,8 +746,119 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("4010.00 RUB", 2004, false)]
+    #[case("4010.01 RUB", 2003, false)]
+    #[case("4010.01 RUB", 2004, true)]
+    fn bond_list_risk_checks_individual_dirty_limits_and_aggregate_fees(
+        #[case] total: &str,
+        #[case] limit: i32,
+        #[case] allowed: bool,
+    ) {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (_dir, adapter, cache, cmd, _) = fixture(true, OrderSide::Buy, Money::from(total));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let (handler, events) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+        msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+        let instrument = cmd.instrument_id;
+        risk.register_bond_submit_route(instrument, Rc::new(|_, _| unreachable!()))
+            .unwrap();
+        risk.register_reported_bond_list_route(
+            instrument,
+            adapter.id,
+            adapter.account,
+            Rc::new(move |list| adapter.reported_bond_list_economics(list)),
+        )
+        .unwrap();
+        risk.set_max_notional_per_order(instrument, Decimal::from(limit));
+        risk.execute(TradingCommand::SubmitOrderList(cmd));
+
+        if allowed {
+            assert!(matches!(
+                execution.get_messages().as_slice(),
+                [TradingCommand::SubmitOrderList(_)]
+            ));
+            assert!(events.get_messages().is_empty());
+        } else {
+            assert!(execution.get_messages().is_empty());
+            assert!(matches!(
+                events.get_messages().as_slice(),
+                [OrderEventAny::Denied(_), OrderEventAny::Denied(_)]
+            ));
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy, "4010.00 RUB", 0, false)]
+    #[case(OrderSide::Buy, "4010.01 RUB", 0, true)]
+    #[case(OrderSide::Sell, "2.01 RUB", 3, false)]
+    #[case(OrderSide::Sell, "2.00 RUB", 4, false)]
+    #[case(OrderSide::Sell, "2.01 RUB", 4, true)]
+    fn fresh_bond_cut_covers_all_remaining_limits(
+        #[case] side: OrderSide,
+        #[case] cash: &str,
+        #[case] units: i32,
+        #[case] allowed: bool,
+    ) {
+        let total = Money::from(cash);
+        let (dir, adapter, _, cmd, config) = fixture(true, side, total);
+        let verified = &config.reconciliation.instruments[0];
+        let terms = &config.terms[0];
+        let journal = OrderJournal::create(&dir.path().join("fresh.jsonl"), "account").unwrap();
+        let pending: Vec<_> = adapter
+            .list_commands(&cmd)
+            .unwrap()
+            .into_iter()
+            .map(|mut leg| {
+                leg.order_init.order_list_id = None;
+                PreparedOrder::from_command(
+                    "account",
+                    &leg,
+                    verified,
+                    terms,
+                    clock(),
+                    config.max_age_ns,
+                )
+                .unwrap()
+            })
+            .collect();
+        let funding = ClassFunding {
+            balances: &[
+                AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap(),
+            ],
+            holdings: Decimal::from(units),
+            margin_per_lot: None,
+        };
+        verify_group_cash(&journal, None, &pending[0], verified, terms, &funding).unwrap();
+        let result = verify_pending_cash(
+            &journal,
+            None,
+            &pending[0],
+            verified,
+            terms,
+            &funding,
+            &pending[1..],
+        );
+        assert_eq!(result.is_ok(), allowed, "{result:?}");
+    }
+
+    #[rstest::rstest]
     fn list_admission_binds_each_leg_to_its_native_identity() {
-        let (_dir, adapter, _, cmd, _) = fixture();
+        let (_dir, adapter, _, cmd, _) = fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
         let legs = adapter.list_commands(&cmd).unwrap();
         assert_eq!(legs.len(), 2);
         assert_ne!(legs[0].command_id, legs[1].command_id);
@@ -733,7 +894,8 @@ mod tests {
     #[case::unconfirmed(false)]
     #[case::resting(true)]
     fn list_continuation_requires_applied_broker_acceptance(#[case] accepted: bool) {
-        let (_dir, adapter, cache, cmd, _) = fixture();
+        let (_dir, adapter, cache, cmd, _) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
         let legs = adapter.list_commands(&cmd).unwrap();
         let prior = Arc::new(legs[0].clone());
         let next = Arc::new(legs[1].clone());
@@ -790,7 +952,8 @@ mod tests {
 
         use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
 
-        let (_dir, adapter, cache, cmd, config) = fixture();
+        let (_dir, adapter, cache, cmd, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
         let client = adapter.id;
         let account = adapter.account;
         let mut legs = adapter.list_commands(&cmd).unwrap();
