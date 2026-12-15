@@ -38,7 +38,7 @@ mod serial_tests {
         clock::VirtualClock,
         enums::Environment,
         live::get_runtime,
-        messages::execution::{ExecutionFactBatch, SubmitOrder},
+        messages::execution::{DEFERRED_COMMISSION_KEY, ExecutionFactBatch, SubmitOrder},
         msgbus::{self, switchboard::get_quotes_topic},
         signal::Signal,
         testing::wait_until_async,
@@ -4141,8 +4141,7 @@ mod serial_tests {
         pg.close().await;
     }
 
-    // Exercise the real transaction and acknowledgement path, without enabling
-    // the still-gated production capability on the cache adapter.
+    // Exercise both the position-only and the calculated-account transaction paths.
     fn fee_restart_key() -> String {
         nautilus_model::reports::deferred_execution_fee_key(
             InstrumentAny::CurrencyPair(audusd_sim()).id(),
@@ -4154,6 +4153,7 @@ mod serial_tests {
     async fn test_postgres_fee_settlement_rollback_and_abrupt_restart() {
         Box::pin(run_fee_settlement_restart(
             true,
+            false,
             stringify!(test_postgres_fee_settlement_rollback_and_abrupt_restart),
         ))
         .await;
@@ -4163,16 +4163,27 @@ mod serial_tests {
     async fn test_postgres_position_fee_settlement_rollback_and_abrupt_restart() {
         Box::pin(run_fee_settlement_restart(
             false,
+            false,
             stringify!(test_postgres_position_fee_settlement_rollback_and_abrupt_restart),
         ))
         .await;
     }
 
-    async fn run_fee_settlement_restart(calculated: bool, test_name: &str) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_postgres_position_fee_replay_without_explicit_snapshots() {
+        Box::pin(run_fee_settlement_restart(
+            false,
+            true,
+            stringify!(test_postgres_position_fee_replay_without_explicit_snapshots),
+        ))
+        .await;
+    }
+
+    async fn run_fee_settlement_restart(calculated: bool, automatic: bool, test_name: &str) {
         const PHASE: &str = "NAUTILUS_PG_FEE_RESTART_PHASE";
         match std::env::var(PHASE).as_deref() {
             Ok("writer") => {
-                Box::pin(postgres_fee_settlement_writer(calculated)).await;
+                Box::pin(postgres_fee_settlement_writer(calculated, automatic)).await;
             }
             Ok("reader") => {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -4194,7 +4205,7 @@ mod serial_tests {
         clippy::exit,
         reason = "the isolated writer subprocess must exit without dropping its live state"
     )]
-    async fn postgres_fee_settlement_writer(calculated: bool) {
+    async fn postgres_fee_settlement_writer(calculated: bool, automatic: bool) {
         let trader = TraderId::from("TRADER-001");
         let account_id = AccountId::from("SIM-001");
         let client_order_id = ClientOrderId::from("O-PG-FEE-FLIP");
@@ -4269,6 +4280,11 @@ mod serial_tests {
             unreachable!()
         };
         source.commission = None;
+
+        if automatic {
+            assert!(database.supports_atomic_position_fee_settlement());
+            source.info = Some([(DEFERRED_COMMISSION_KEY.into(), "true".into())].into());
+        }
         sell.apply(OrderEventAny::Filled(source.clone())).unwrap();
         database.update_order(sell.last_event()).unwrap();
         let (closing, opening) = source
@@ -4278,10 +4294,16 @@ mod serial_tests {
         let second = Position::new(&instrument, opening.clone());
         let before = [first, second];
         for position in &before {
-            database.add_position(position).unwrap();
-            database
-                .add_position_snapshot(&PositionSnapshot::from_replay_state(position, None))
-                .unwrap();
+            if automatic {
+                database
+                    .add_position_with_oms(position, OmsType::Hedging)
+                    .unwrap();
+            } else {
+                database.add_position(position).unwrap();
+                database
+                    .add_position_snapshot(&PositionSnapshot::from_replay_state(position, None))
+                    .unwrap();
+            }
         }
 
         // A FIFO recovery read drains all previously queued writes. Verify

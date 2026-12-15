@@ -72,6 +72,7 @@ pub struct StubExecutionClient {
     reported_option_instrument: Option<InstrumentId>,
     allows_reconciliation_overfill: bool,
     requires_durable_execution_facts: bool,
+    deferred_instrument: Option<InstrumentId>,
     submit_order_error: Option<String>,
     submit_order_list_error: Option<String>,
 }
@@ -110,6 +111,7 @@ impl StubExecutionClient {
             reported_option_instrument: None,
             allows_reconciliation_overfill: false,
             requires_durable_execution_facts: false,
+            deferred_instrument: None,
             submit_order_error: None,
             submit_order_list_error: None,
         }
@@ -173,6 +175,13 @@ impl StubExecutionClient {
     #[must_use]
     pub fn with_durable_execution_facts(mut self) -> Self {
         self.requires_durable_execution_facts = true;
+        self
+    }
+
+    /// Selects the instrument allowed to report cash executions before fees.
+    #[must_use]
+    pub fn with_deferred_instrument(mut self, instrument: InstrumentId) -> Self {
+        self.deferred_instrument = Some(instrument);
         self
     }
 
@@ -288,6 +297,10 @@ impl ExecutionClient for StubExecutionClient {
 
     fn requires_authoritative_fills(&self) -> bool {
         self.requires_durable_execution_facts
+    }
+
+    fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
+        self.deferred_instrument
     }
 
     fn requires_durable_execution_facts(&self) -> bool {

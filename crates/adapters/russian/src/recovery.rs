@@ -551,7 +551,7 @@ fn verify_deferred_position_fragments<'a>(
     Ok(())
 }
 
-fn match_fill_with_cache(
+pub(crate) fn match_fill_with_cache(
     cache: &Cache,
     actual: &OrderFilled,
     expected: &FillReport,

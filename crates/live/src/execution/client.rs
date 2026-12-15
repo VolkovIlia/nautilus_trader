@@ -38,6 +38,7 @@ use std::{
 use async_trait::async_trait;
 use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
+    cache::OrderReleaseCheck,
     clients::{
         ExecutionClient, ExecutionReportTask, ExecutionStartupAccount, RetainedExecutionRecovery,
     },
@@ -685,6 +686,18 @@ impl ExecutionClient for LiveExecutionClient {
             .allows_reconciliation_overfill(order, report)
     }
 
+    fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        self.client.borrow().order_release_check()
+    }
+
+    fn requires_durable_execution_facts(&self) -> bool {
+        self.client.borrow().requires_durable_execution_facts()
+    }
+
+    fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
+        self.client.borrow().deferred_cash_fill_instrument()
+    }
+
     fn requires_authoritative_fills(&self) -> bool {
         self.client.borrow().requires_authoritative_fills()
     }
@@ -707,7 +720,7 @@ mod tests {
         GenerateFillReportsBuilder, GenerateOrderStatusReportBuilder,
         GenerateOrderStatusReportsBuilder, GeneratePositionStatusReportsBuilder,
     };
-    use nautilus_model::instruments::stubs::crypto_perpetual_ethusdt;
+    use nautilus_model::{instruments::stubs::crypto_perpetual_ethusdt, orders::Order};
     use rstest::rstest;
 
     use super::*;
@@ -764,6 +777,20 @@ mod tests {
                     VenueOrderId::from("CURRENT"),
                 ],
             )]))
+        }
+
+        fn requires_durable_execution_facts(&self) -> bool {
+            true
+        }
+
+        fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
+            Some(InstrumentId::from("CNY.REPORT"))
+        }
+
+        fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+            Some(Box::new(|_, order| {
+                order.instrument_id() == InstrumentId::from("CNY.REPORT")
+            }))
         }
 
         fn is_connected(&self) -> bool {
@@ -900,6 +927,34 @@ mod tests {
             _info: Option<Params>,
         ) -> anyhow::Result<()> {
             Ok(())
+        }
+    }
+
+    #[rstest]
+    fn facade_preserves_durable_fills_and_local_release_check() {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{enums::OrderType, orders::builder::OrderTestBuilder};
+
+        let client = LiveExecutionClient::new(Box::new(ReportExecutionClient::default()));
+        let id = client.client_id();
+        let instrument = InstrumentId::from("CNY.REPORT");
+        assert_eq!(client.deferred_cash_fill_instrument(), Some(instrument));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+        engine.register_client(Box::new(client)).unwrap();
+        assert!(engine.validate_live_execution_fact_backing().is_err());
+
+        for (symbol, allowed) in [("CNY.REPORT", true), ("OTHER.REPORT", false)] {
+            let order = OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(InstrumentId::from(symbol))
+                .quantity(Quantity::from(1))
+                .build();
+            assert_eq!(cache.borrow().can_release_order(Some(id), &order), allowed);
         }
     }
 

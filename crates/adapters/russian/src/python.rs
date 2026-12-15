@@ -2074,13 +2074,14 @@ impl TBankSandboxExecutionClientConfig {
         let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
         let config = &self.reconciliation;
         py.detach(|| {
-            OrderJournal::read_execution_facts(
+            let book = TermsBook::new(self.terms.clone()).map_err(to_pyruntime_err)?;
+            OrderJournal::read_sandbox_execution_facts(
                 &config.journal_path,
                 &config.broker_account,
-                None,
                 &cmd,
                 &config.instruments,
                 include_opening,
+                &book,
             )
             .map_err(to_pyruntime_err)
         })

@@ -41,9 +41,7 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
     position::PositionReplayEvent,
-    reports::{
-        ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport, PositionStatusReport,
-    },
+    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, MarginBalance},
 };
 use rust_decimal::Decimal;
@@ -581,16 +579,13 @@ fn native_inventory(
             OrderEventAny::Filled(fill) if fill.trade_id == fact.trade_id => Some(fill),
             _ => None,
         });
+        let actual = fills.next().context("missing native class execution")?;
         anyhow::ensure!(
-            fills.next().is_some_and(|fill| {
-                fill.last_px == fact.last_px
-                    && fill.last_qty == fact.last_qty
-                    && fill.ts_event == fact.ts_event
-                    && fill.account_id == account
-                    && fill.commission.map(FillCommission::Final) == Some(fact.commission)
-            }) && fills.next().is_none(),
-            "native class execution or commission differs for {id}"
+            fills.next().is_none(),
+            "duplicate native class execution for {id}"
         );
+        let expected = fact.clone().into_final_report()?;
+        crate::recovery::match_fill_with_cache(&cache, actual, &expected)?;
     }
     Ok(native.cloned())
 }
@@ -766,6 +761,14 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn requires_durable_execution_facts(&self) -> bool {
         true
+    }
+    fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
+        (!self.derivative_recovery
+            && matches!(
+                self.scope.verified.manifest.family,
+                InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
+            ))
+        .then_some(self.scope.instrument())
     }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
         instrument == self.scope.instrument()
@@ -1261,7 +1264,16 @@ impl ExecutionClient for ClassExecutionClient {
                     }
                     log::warn!("T-Bank class submission needs recovery: {e:#}");
                 }
-                publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
+                publish_order(
+                    &client,
+                    &mut owner,
+                    &scope,
+                    account,
+                    id,
+                    ClassPublication::Submit(request),
+                    &sender,
+                )
+                .await
             }
             .await;
 
@@ -1305,7 +1317,18 @@ impl ExecutionClient for ClassExecutionClient {
         let Some(pending) = query.reserve(&self.queries)? else {
             return Ok(());
         };
-        self.schedule_order(ClassOrderAction::Query(pending))
+        let cache = self.cache.try_borrow()?;
+        let cached = cache.try_order_owned(&cmd.client_order_id)?;
+        anyhow::ensure!(
+            cached.trader_id() == self.trader
+                && cached.strategy_id() == cmd.strategy_id
+                && cached.instrument_id() == cmd.instrument_id
+                && cached.account_id() == Some(self.account)
+                && cache.client_id(&cmd.client_order_id) == Some(&self.id),
+            "class query cache identity mismatch"
+        );
+        drop(cache);
+        self.schedule_order(ClassOrderAction::Query(pending, Box::new(cached)))
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.command_scope().run([Request::from(&cmd)], |dispatch| {
@@ -1365,7 +1388,7 @@ impl ClassQuery {
 }
 
 enum ClassOrderAction {
-    Query(Arc<ClassQuery>),
+    Query(Arc<ClassQuery>, Box<OrderAny>),
     Cancel(Vec<CancelOrder>, Dispatch),
 }
 
@@ -1511,7 +1534,16 @@ impl ClassExecutionClient {
                 for update in retained_replacement_updates(owner.journal(), request, &cached)? {
                     send(&sender, ExecutionEvent::Order(update))?;
                 }
-                publish_order(&client, &mut owner, &scope, account, id, request, &sender).await
+                publish_order(
+                    &client,
+                    &mut owner,
+                    &scope,
+                    account,
+                    id,
+                    ClassPublication::Existing(request),
+                    &sender,
+                )
+                .await
             }
             .await;
 
@@ -1574,7 +1606,7 @@ impl ClassExecutionClient {
             let result = async {
                 let mut owner = owner.lock().await;
                 let requests = match action {
-                    ClassOrderAction::Query(query) => {
+                    ClassOrderAction::Query(query, cached) => {
                         let request = owner.journal().current_query_request(query.0, query.1)?;
                         drop(query);
                         anyhow::ensure!(
@@ -1584,7 +1616,7 @@ impl ClassExecutionClient {
                                 .is_some_and(|item| item.instrument() == scope.instrument()),
                             "retained order outside class scope"
                         );
-                        vec![request]
+                        vec![ClassPublication::Query(request, cached)]
                     }
                     ClassOrderAction::Cancel(commands, dispatch) => {
                         let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
@@ -1598,16 +1630,25 @@ impl ClassExecutionClient {
                             {
                                 log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
                             }
-                            requests.push(request);
+                            requests.push(ClassPublication::Existing(request));
                         }
                         requests
                     }
                 };
 
-                for request in requests {
-                    if let Err(e) =
-                        publish_order(&client, &mut owner, &scope, account, id, request, &sender)
-                            .await
+                for publication in requests {
+                    let request = publication.request();
+
+                    if let Err(e) = publish_order(
+                        &client,
+                        &mut owner,
+                        &scope,
+                        account,
+                        id,
+                        publication,
+                        &sender,
+                    )
+                    .await
                     {
                         log::warn!("T-Bank class order {request} needs reconciliation: {e:#}");
                     }
@@ -1905,15 +1946,74 @@ fn bond_economics(
     })
 }
 
+enum ClassPublication {
+    Submit(UUID4),
+    Query(UUID4, Box<OrderAny>),
+    Existing(UUID4),
+}
+
+impl ClassPublication {
+    fn request(&self) -> UUID4 {
+        match self {
+            Self::Submit(id) | Self::Query(id, _) | Self::Existing(id) => *id,
+        }
+    }
+
+    fn publish_partial(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+        scope: &ClassScope,
+        id: ClientId,
+        report: OrderStatusReport,
+        sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<()> {
+        let request = self.request();
+        let needs_acceptance = match self {
+            Self::Submit(_) => true,
+            Self::Query(_, order) => order.status() == OrderStatus::Submitted,
+            Self::Existing(_) => false,
+        };
+
+        // A sparse status can acknowledge the submission, but cannot supply
+        // trades. Futures require point evidence from a settled operation.
+        if scope.verified.manifest.family == InstrumentFamily::Future
+            || !journal.has_complete_execution_prefix(request)?
+        {
+            if needs_acceptance {
+                send(
+                    sender,
+                    ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
+                )?;
+            }
+            return Ok(());
+        }
+        let facts = journal.class_execution_facts(request, &scope.verified, &scope.book)?;
+
+        if let Self::Query(_, order) = self {
+            crate::recovery::verify_active_fact_prefix(order, order.trader_id(), &report, &facts)?;
+        }
+        crate::execution_client::publish_partial(
+            report,
+            ExecutionFactBatch {
+                client_id: id,
+                facts,
+            },
+            needs_acceptance,
+            sender,
+        )
+    }
+}
+
 async fn publish_order(
     client: &TBankClient,
     owner: &mut SandboxOrderClient,
     scope: &ClassScope,
     account: AccountId,
     id: ClientId,
-    request: UUID4,
+    publication: ClassPublication,
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
+    let request = publication.request();
     let resting = owner
         .journal()
         .order(request)
@@ -1931,9 +2031,11 @@ async fn publish_order(
         .order(request)
         .context("missing retained class order")?;
     let report = reports::order_report(account, order, &observation)?;
-    if !observation.status.is_terminal()
-        && (order.instruction() != OrderInstruction::LimitDay || observation.lots_executed > 0)
-    {
+    if report.order_status == OrderStatus::PartiallyFilled {
+        return publication.publish_partial(owner.journal(), scope, id, report, sender);
+    }
+
+    if !observation.status.is_terminal() && order.instruction() != OrderInstruction::LimitDay {
         return send(
             sender,
             ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
@@ -2432,6 +2534,196 @@ mod tests {
             }
         }
         assert_eq!(journal.pending(), vec![request]);
+    }
+
+    #[rstest::rstest]
+    #[case::bond(InstrumentFamily::Bond, 1, 990_000_000_000)]
+    #[case::yuan(InstrumentFamily::Currency, 10, 990_000_000)]
+    #[case::option(InstrumentFamily::Option, 1, 99_000_000_000)]
+    fn class_partial_stages_survive_restart_before_final_fee(
+        #[case] family: InstrumentFamily,
+        #[case] lot: u32,
+        #[case] amount_nanos: i128,
+    ) {
+        use nautilus_model::{financial::ExactMoney, reports::FillCommission};
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{
+                BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture,
+            },
+        };
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = family;
+        verified.manifest.mapping.lot_size = lot;
+        terms.money.lot_size = Decimal::from(lot);
+        terms.money.quotation = match family {
+            InstrumentFamily::Currency => QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            },
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Bond => terms.money.quotation,
+            _ => unreachable!(),
+        };
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("partial"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(3 * lot),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            asset_wallet: None,
+            max_age_ns: 100,
+            max_pages: 1,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "one".into(),
+            lots: 1,
+            execution_at: 13.into(),
+            price: ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos,
+            },
+        };
+        let mut partial = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 3,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![stage.clone()],
+            observed_at: 14.into(),
+            order_date: Some(12.into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(partial.clone()).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        partial.stages.clear();
+        partial.observed_at = 15.into();
+        journal.observe(partial.clone()).unwrap();
+        let facts = journal
+            .class_execution_facts(request, &scope.verified, &scope.book)
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].commission, FillCommission::Unknown);
+        assert_eq!(facts[0].last_px.as_decimal(), Decimal::from(99));
+        assert_eq!(facts[0].last_qty.as_decimal(), Decimal::from(lot));
+        assert_eq!(facts[0].ts_event, nautilus_core::UnixNanos::from(13_u64));
+        verify_partial_publication(&journal, &scope, &order, &partial);
+
+        let mut invalid = stage.clone();
+        invalid.price.amount_nanos *= 2;
+        let check = |value| {
+            reports::sandbox_class_facts(
+                facts[0].account_id,
+                &order,
+                &partial,
+                &[value],
+                &scope.verified,
+                scope
+                    .book
+                    .resolve(order.instrument(), 11.into(), 11.into())
+                    .unwrap(),
+            )
+        };
+        assert!(check(invalid).is_err());
+        let mut invalid = stage.clone();
+        invalid.price.currency = Currency::USD();
+        assert!(check(invalid).is_err());
+        let mut invalid = stage;
+        invalid.price.amount_nanos += 1;
+        assert!(check(invalid).is_err());
+        partial.lots_executed = 2;
+        partial.observed_at = 16.into();
+        journal.observe(partial.clone()).unwrap();
+        assert!(
+            journal
+                .class_execution_facts(request, &scope.verified, &scope.book)
+                .is_err()
+        );
+        verify_partial_publication(&journal, &scope, &order, &partial);
+    }
+
+    fn verify_partial_publication(
+        journal: &crate::order_journal::OrderJournal,
+        scope: &ClassScope,
+        order: &PreparedOrder,
+        partial: &crate::orders::BrokerOrderObservation,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::Price,
+        };
+
+        let id = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let request = order.request_id();
+        let report = reports::order_report(account, order, partial).unwrap();
+        let mut cached = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(order.instrument())
+            .client_order_id(order.client_order_id())
+            .side(OrderSide::Buy)
+            .quantity(report.quantity)
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        cached
+            .apply(TestOrderEventStubs::submitted(&cached, account))
+            .unwrap();
+        cached
+            .apply(TestOrderEventStubs::accepted(
+                &cached,
+                account,
+                report.venue_order_id,
+            ))
+            .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+
+        for source in [
+            ClassPublication::Submit(request),
+            ClassPublication::Query(request, Box::new(cached.clone())),
+            ClassPublication::Existing(request),
+        ] {
+            source
+                .publish_partial(journal, scope, id, report.clone(), &sender)
+                .unwrap();
+
+            if matches!(source, ClassPublication::Submit(_)) {
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    ExecutionEvent::Report(ExecutionReport::Order(_))
+                ));
+            }
+
+            if partial.lots_executed == 1 {
+                let ExecutionEvent::Report(ExecutionReport::Facts(batch)) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected exact partial execution");
+                };
+                assert_eq!(batch.facts.len(), 1);
+                assert_eq!(batch.facts[0].last_qty, report.filled_qty);
+            }
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[rstest::rstest]

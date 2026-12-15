@@ -40,7 +40,7 @@ use nautilus_common::{
     },
     live::{block_on_nautilus_with, get_runtime},
     logging::{log_task_awaiting, log_task_started, log_task_stopped},
-    messages::execution::ExecutionFactBatch,
+    messages::execution::{DEFERRED_COMMISSION_KEY, ExecutionFactBatch},
     signal::Signal,
 };
 use nautilus_core::{UUID4, UnixNanos};
@@ -2244,8 +2244,10 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         })
     }
 
-    // As with account-and-position settlement, the capability remains gated
-    // until the database integration and restart tests have passed.
+    fn supports_atomic_position_fee_settlement(&self) -> bool {
+        true
+    }
+
     fn commit_position_fee_settlement(
         &self,
         positions: &[&Position],
@@ -2349,7 +2351,15 @@ fn position_last_event(position: &Position) -> anyhow::Result<OrderFilled> {
 }
 
 fn requires_persisted_position_replay(position: &Position) -> bool {
-    position.requires_replay_state() || position.replay_events.len() > position.events.len()
+    // The fee transaction compares the entire predecessor. Subsequent fills
+    // must continue updating replay after the commission has been finalized.
+    position.requires_replay_state()
+        || position.replay_events.len() > position.events.len()
+        || position.events.iter().any(|fill| {
+            fill.info
+                .as_ref()
+                .is_some_and(|info| info.contains_key(&Ustr::from(DEFERRED_COMMISSION_KEY)))
+        })
 }
 
 fn position_replay_snapshot(position: &Position) -> Option<Box<PositionSnapshot>> {

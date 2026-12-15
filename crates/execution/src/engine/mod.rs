@@ -66,8 +66,8 @@ use nautilus_common::{
         ExecutionReport,
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
-            EXECUTION_FACT_TOPIC, ExecutionFactBatch, ModifyOrder, QueryAccount, QueryOrder,
-            SubmitOrder, SubmitOrderList, TradingCommand,
+            DEFERRED_COMMISSION_KEY, EXECUTION_FACT_TOPIC, ExecutionFactBatch, ModifyOrder,
+            QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
         },
     },
     msgbus::{
@@ -1216,7 +1216,7 @@ impl ExecutionEngine {
 
     /// Publish confirmed observations and reconcile final-fee executions for
     /// already accepted native orders. Nonfinal fees may add exposure to a
-    /// supported open equity cycle without recording an estimated commission.
+    /// supported position without recording an estimated commission.
     ///
     /// # Errors
     /// Returns an error if it encounters an unregistered source, foreign account, or invalid
@@ -2510,8 +2510,8 @@ impl ExecutionEngine {
         }
     }
 
-    // Admit equity fills, including retained NETTING reversals and first
-    // virtual HEDGING reversals. Never reverse a reduce-only order.
+    // Equity fills retain their existing reversal support. Other cash instruments
+    // require explicit account-scoped admission and may only open or reduce longs.
     fn apply_observed_quantity_without_fee(
         &mut self,
         client_id: ClientId,
@@ -2546,22 +2546,42 @@ impl ExecutionEngine {
                 return;
             };
 
-            if !matches!(instrument, InstrumentAny::Equity(_))
-                || !cache.account(&fact.account_id).is_some_and(|account| {
-                    matches!(&*account, AccountAny::Cash(_) | AccountAny::Margin(_))
-                        && if account.calculated_account_state() {
-                            !cache.has_backing()
-                        } else {
-                            cache.supports_atomic_position_fee_settlement()
-                        }
-                })
+            let Some(account) = cache.account(&fact.account_id) else {
+                return;
+            };
+            let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
+            let equity = matches!(instrument, InstrumentAny::Equity(_));
+
+            if !equity
+                && !(matches!(
+                    instrument,
+                    InstrumentAny::Bond(_)
+                        | InstrumentAny::CurrencyPair(_)
+                        | InstrumentAny::Commodity(_)
+                        | InstrumentAny::OptionContract(_)
+                ) && matches!(&*account, AccountAny::Cash(_))
+                    && !account.calculated_account_state()
+                    && oms_type == OmsType::Netting
+                    && !order.strategy_id().is_external()
+                    && (order.is_buy() || order.is_reduce_only())
+                    && self.clients.get(&client_id).is_some_and(|adapter| {
+                        adapter.account_id == fact.account_id
+                            && adapter.requires_durable_execution_facts()
+                            && adapter.deferred_cash_fill_instrument() == Some(fact.instrument_id)
+                    }))
             {
-                // Calculated accounts can settle deferred fees in memory.
-                // Persistent accounts remain fenced until the account/position
-                // write protocol guarantees recovery of fee posting evidence.
                 return;
             }
-            let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
+
+            if !matches!(&*account, AccountAny::Cash(_) | AccountAny::Margin(_))
+                || if account.calculated_account_state() {
+                    cache.has_backing()
+                } else {
+                    !cache.supports_atomic_position_fee_settlement()
+                }
+            {
+                return;
+            }
             let indexed = if oms_type == OmsType::Hedging {
                 match cache.hedging_flip_position_ids(order_id) {
                     Ok(Some(ids)) => Some(ids[1]),
@@ -2614,6 +2634,10 @@ impl ExecutionEngine {
                     && cache.resolve_oms_type(order.strategy_id(), Some(client_id))
                         == OmsType::Netting;
 
+                if !equity && position.is_short() {
+                    return;
+                }
+
                 if (!position.is_open() && (!retained_netting || order.is_reduce_only()))
                     || position.account_id != fact.account_id
                     || position.instrument_id != fact.instrument_id
@@ -2664,7 +2688,7 @@ impl ExecutionEngine {
                 true,
                 position_id,
                 None,
-                None,
+                Some([(DEFERRED_COMMISSION_KEY.into(), "true".into())].into()),
             )
         };
         // Only this path may apply a quantity-only fill: it has already
@@ -5805,7 +5829,15 @@ impl ExecutionEngine {
                     && order.venue_order_id() == Some(fill.venue_order_id)
                     && fill.currency == instrument.quote_currency()
                     && fill.causation_id.is_none()
-                    && fill.info.is_none()
+                    && if allow_nonfinal {
+                        fill.info.as_ref().is_some_and(|info| {
+                            info.len() == 1
+                                && info.get(&Ustr::from(DEFERRED_COMMISSION_KEY))
+                                    == Some(&Ustr::from("true"))
+                        })
+                    } else {
+                        fill.info.is_none()
+                    }
                     && !is_synthetic_position_fill(&cache, fill)
                     && !is_fill_price_restatement(&order, fill),
                 "native event conflicts with fact-gated order or carries synthetic/correction metadata"
@@ -9304,6 +9336,109 @@ mod tests {
     // Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
     // every event republished on the fill-declined topics
     #[rstest]
+    #[case::opt_in(true, true, OmsType::Netting, true)]
+    #[case::wrong_instrument(false, true, OmsType::Netting, false)]
+    #[case::no_fact_gate(true, false, OmsType::Netting, false)]
+    #[case::hedging(true, true, OmsType::Hedging, false)]
+    fn deferred_cash_fill_requires_scoped_netting_and_posts_fee_once(
+        #[case] scoped: bool,
+        #[case] gated: bool,
+        #[case] oms: OmsType,
+        #[case] applied: bool,
+    ) {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let scope = if scoped {
+            instrument.id()
+        } else {
+            InstrumentId::from("OTHER.SIM")
+        };
+        let mut client = stubs::StubExecutionClient::new(
+            client_id,
+            account_id,
+            instrument.id().venue,
+            oms,
+            None,
+        )
+        .with_deferred_instrument(scope);
+
+        if gated {
+            client = client.with_durable_execution_facts();
+        }
+        engine.register_client(Box::new(client)).unwrap();
+        engine
+            .cache
+            .borrow_mut()
+            .claim_order_clients(&[(order_id, client_id)])
+            .unwrap();
+        let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        let mut fact = ExecutionFillFact {
+            account_id,
+            instrument_id: instrument.id(),
+            venue_order_id: VenueOrderId::from("V-NACK"),
+            trade_id: TradeId::from("T-DEFERRED"),
+            order_side: OrderSide::Buy,
+            last_qty: Quantity::from(40),
+            last_px: Price::from("1.00000"),
+            commission: FillCommission::Unknown,
+            liquidity_side: LiquiditySide::Taker,
+            client_order_id: Some(order_id),
+            venue_position_id: None,
+            ts_event: at,
+            ts_init: at,
+        };
+        let observe = |engine: &mut ExecutionEngine, fact: &ExecutionFillFact| {
+            engine
+                .observe_execution_facts(&ExecutionFactBatch {
+                    client_id,
+                    facts: vec![fact.clone()],
+                })
+                .unwrap();
+            engine.execution_fact_application_state(client_id, fact)
+        };
+        let state = observe(&mut engine, &fact);
+
+        if !applied {
+            assert_eq!(state, ExecutionFactApplicationState::Pending);
+            assert!(
+                engine
+                    .cache
+                    .borrow()
+                    .order(&order_id)
+                    .unwrap()
+                    .filled_qty()
+                    .is_zero()
+            );
+            return;
+        }
+        assert_eq!(state, ExecutionFactApplicationState::FeePending);
+        assert_eq!(observe(&mut engine, &fact), state);
+        fact.commission = FillCommission::Final(Money::from("0.12 USD"));
+        fact.ts_init = (at.as_u64() + 1).into();
+
+        for _ in 0..2 {
+            assert_eq!(
+                observe(&mut engine, &fact),
+                ExecutionFactApplicationState::Settled
+            );
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.filled_qty(), fact.last_qty);
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(order.trade_ids().len(), 1);
+            let account = cache.account(&account_id).unwrap();
+            assert_eq!(
+                account.balance(None).unwrap().total,
+                Money::from("1000000 USD")
+            );
+        }
+    }
+
+    #[rstest]
     fn fact_gated_native_events_cannot_bypass_admission() {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
         let (mut engine, instrument, _) = nack_engine();
@@ -9396,6 +9531,9 @@ mod tests {
             .unwrap();
         engine.project_reconciliation_fill(&fill);
         engine.project_reconciliation_fill_with_snapshot(&fill, None);
+        let mut marked = fill.clone();
+        marked.info = Some([(DEFERRED_COMMISSION_KEY.into(), "true".into())].into());
+        engine.process(&OrderEventAny::Filled(marked));
         let mut forged = fill.clone();
         forged.last_px = Price::from("1.10000");
         engine.process(&OrderEventAny::Filled(forged));

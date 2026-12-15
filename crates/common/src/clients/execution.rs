@@ -208,6 +208,13 @@ pub trait ExecutionClient {
         false
     }
 
+    /// Optional instrument for quantity-only fills on a broker-reported cash account.
+    /// Requires durable execution facts and native netting. Final fees must arrive
+    /// as a stronger observation of the same execution.
+    fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
+        None
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
     /// Single-venue clients should use the default behavior. Routing execution providers can

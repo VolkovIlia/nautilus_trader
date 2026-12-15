@@ -85,6 +85,10 @@ impl ExecutionFactBatch {
 /// Dedicated observation topic, separate from authoritative fill reconciliation.
 pub const EXECUTION_FACT_TOPIC: &str = "events.execution.fill_facts";
 
+/// Fill metadata marking a quantity applied before the definitive commission.
+/// Position projections retain this marker even after fee settlement.
+pub const DEFERRED_COMMISSION_KEY: &str = "execution.deferred_commission.v1";
+
 /// Execution report variants for reconciliation.
 #[derive(Clone, Debug)]
 pub enum ExecutionReport {

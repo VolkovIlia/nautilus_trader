@@ -1149,6 +1149,8 @@ mod tests {
         journal.admit_submit(order).unwrap();
         let mut observation = observation;
 
+        let mut pending = Vec::new();
+
         if sparse {
             let partial = BrokerOrderObservation {
                 status: BrokerOrderStatus::Partial,
@@ -1162,6 +1164,14 @@ mod tests {
             assert!(journal.settlement_observation(request).is_err());
             drop(journal);
             journal = OrderJournal::reopen(&path, "account").unwrap();
+            pending = journal
+                .class_execution_facts(
+                    request,
+                    &verified,
+                    &TermsBook::new(vec![terms.clone()]).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(pending.len(), 1);
             observation.stages.clear();
         }
         journal.observe(observation).unwrap();
@@ -1249,6 +1259,9 @@ mod tests {
             assert_eq!(cash, 1_003_000_000_000);
             assert_eq!(units, Decimal::from(3));
             assert_eq!(fills.len(), 2);
+            if sparse {
+                assert!(pending[0].same_execution(&fact(&fills[0])));
+            }
             let offline = journal.retained_fill_reports(&query).unwrap();
             assert!(offline.iter().map(fact).eq(fills.iter().map(fact)));
             assert_eq!(fills[0].last_px, Price::from("99.00"));

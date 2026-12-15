@@ -1341,11 +1341,28 @@ stays fixed across later coupon credits. It does not identify the exact
 terminal event time. The fresh broker observation supplies `ts_init`.
 
 Use `retained_execution_facts` on either execution config to inspect
-confirmed trades while a spot commission is still pending. The method reads
+confirmed trades while a commission is still pending. The method reads
 an unlocked journal and checks the configured instruments. Rust exposes
 `OrderJournal::read_execution_facts`. The time bounds include both endpoints
 and apply to trade time. Set `include_opening=True` to include verified
 executions from the opening cash history.
+
+For class sandbox orders, Rust exposes
+`OrderJournal::read_sandbox_execution_facts` with the dated terms book.
+The sandbox config supplies it automatically in Python. Complete trade
+stages for bonds, deliverable currency and metals, and options can establish
+quantity before the broker reports the final fee. Sparse updates never
+supply an inferred trade. Futures still require settlement evidence.
+Reading retained stages after a restart does not establish that the account
+is safe to resume with a partially filled order.
+
+LiveNode forwards the adapter's durable storage requirement and local
+order release check to the execution engine. Early quantity posting for
+these class orders requires a broker-reported cash account, netting,
+and a buy or reduce-only order on the selected instrument. PostgreSQL
+persists the position replay state for deferred fills and settles the
+fee against the stored predecessor in one transaction. This does not
+enable persistent fee settlement for calculated account balances.
 
 ```python
 for fact in execution_config.retained_execution_facts():

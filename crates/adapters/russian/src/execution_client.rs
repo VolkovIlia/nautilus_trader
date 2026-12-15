@@ -88,7 +88,7 @@ pub(crate) fn publish_execution_facts(
 
 // A fresh submission needs the broker's acceptance before the authoritative
 // partial trades. Never move a pending cancellation back to an active state.
-fn publish_partial(
+pub(crate) fn publish_partial(
     report: OrderStatusReport,
     batch: ExecutionFactBatch,
     needs_acceptance: bool,

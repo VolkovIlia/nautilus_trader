@@ -308,7 +308,20 @@ fn sandbox_trade_price(
     family: InstrumentFamily,
     terms: &DatedTerms,
 ) -> anyhow::Result<Decimal> {
-    let wire_price = trade.price.value.decimal()?;
+    sandbox_native_price(
+        trade.price.value.decimal()?,
+        &trade.price.currency,
+        family,
+        terms,
+    )
+}
+
+fn sandbox_native_price(
+    wire_price: Decimal,
+    currency: &str,
+    family: InstrumentFamily,
+    terms: &DatedTerms,
+) -> anyhow::Result<Decimal> {
     let cash_currency = terms.money.currency.code.as_str();
     let native_price = match (family, terms.money.quotation) {
         (
@@ -316,7 +329,7 @@ fn sandbox_trade_price(
             QuoteConvention::CurrencyPerUnit,
         ) => {
             anyhow::ensure!(
-                trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                currency.eq_ignore_ascii_case(cash_currency),
                 "trade price currency mismatch"
             );
             wire_price
@@ -326,7 +339,7 @@ fn sandbox_trade_price(
             QuoteConvention::CurrencyPerQuoteNominal { quote_nominal },
         ) => {
             anyhow::ensure!(
-                trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                currency.eq_ignore_ascii_case(cash_currency),
                 "FX price currency mismatch"
             );
             wire_price
@@ -343,7 +356,7 @@ fn sandbox_trade_price(
         ) => {
             anyhow::ensure!(
                 terms.money.currency == nominal_currency
-                    && trade.price.currency.eq_ignore_ascii_case(cash_currency),
+                    && currency.eq_ignore_ascii_case(cash_currency),
                 "unsupported bond settlement denomination"
             );
             wire_price
@@ -353,7 +366,7 @@ fn sandbox_trade_price(
         }
         (InstrumentFamily::Future, QuoteConvention::Points { .. }) => {
             anyhow::ensure!(
-                trade.price.currency.eq_ignore_ascii_case("pt."),
+                currency.eq_ignore_ascii_case("pt."),
                 "missing futures point quotation"
             );
             wire_price
@@ -1256,7 +1269,6 @@ pub fn execution_fill_facts(
     verified: &VerifiedInstrument,
     matched: Option<&MatchedCosts>,
 ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-    use nautilus_model::reports::{ExecutionFillFact, FillCommission};
     verify_execution_prefix(order, obs, stages)?;
     anyhow::ensure!(
         (matches!(
@@ -1291,10 +1303,81 @@ pub fn execution_fill_facts(
             );
         }
     }
+    stage_facts(account, order, obs, stages, &final_fees, |stage| {
+        order.native_stage_quote(stage.price)
+    })
+}
+
+/// Confirmed class trades can precede both the terminal operation and its fee debit.
+/// Only cash-denominated order stages have the same price evidence as settlement.
+pub(crate) fn sandbox_class_facts(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+) -> anyhow::Result<Vec<ExecutionFillFact>> {
+    let mapping = &verified.manifest.mapping;
+    let family = verified.manifest.family;
+    verify_execution_prefix(order, obs, stages)?;
+    terms.money.validate()?;
+    anyhow::ensure!(
+        account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
+            && matches!(
+                family,
+                InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
+            )
+            && mapping.instrument == order.instrument()
+            && mapping.uid == order.uid()
+            && i64::from(mapping.lot_size) == order.native_units(1)?
+            && terms.instrument == mapping.instrument
+            && terms.id == order.terms_id()
+            && terms.id == verified.terms_id
+            && terms.money.price_increment == verified.min_price_increment
+            && terms.money.lot_size == Decimal::from(mapping.lot_size)
+            && (order.instruction() != OrderInstruction::LimitFok
+                || obs.lots_executed == order.lots()),
+        "invalid sandbox class execution scope"
+    );
+    stage_facts(account, order, obs, stages, &HashMap::new(), |stage| {
+        let wire = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
+        let native = sandbox_native_price(wire, stage.price.currency.code.as_str(), family, terms)?;
+        anyhow::ensure!(
+            native.checked_rem(terms.money.price_increment) == Some(Decimal::ZERO)
+                && order
+                    .native_price()
+                    .is_some_and(|limit| match order.side() {
+                        OrderSide::Buy => native <= limit,
+                        OrderSide::Sell => native >= limit,
+                    }),
+            "class trade outside price grid or order limit"
+        );
+
+        if family == InstrumentFamily::Bond {
+            let clean = terms
+                .money
+                .consideration(native, Decimal::ONE, QuantityUnit::Native)?;
+            anyhow::ensure!(clean == stage.price, "inexact bond stage quotation");
+        }
+        Ok(native)
+    })
+}
+
+fn stage_facts(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    final_fees: &HashMap<TradeId, Money>,
+    quote: impl Fn(&BrokerFillStage) -> anyhow::Result<Decimal>,
+) -> anyhow::Result<Vec<ExecutionFillFact>> {
+    use nautilus_model::reports::FillCommission;
+
     let mut facts = Vec::with_capacity(stages.len());
     for stage in stages {
         let trade_id = TradeId::new_checked(&stage.trade_id)?;
-        let px = order.native_stage_quote(stage.price)?;
+        let px = quote(stage)?;
         let commission = final_fees
             .get(&trade_id)
             .copied()

@@ -19,6 +19,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
+    financial::TermsBook,
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
 };
@@ -748,7 +749,7 @@ impl OrderJournal {
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.execution_facts_for_scope(cmd, None, false)?
+        self.execution_facts_for_scope(cmd, None, false, None)?
             .into_iter()
             .map(ExecutionFillFact::into_final_report)
             .collect()
@@ -765,7 +766,7 @@ impl OrderJournal {
         cmd: &GenerateFillReports,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.execution_facts_for_scope(cmd, Some(instruments), true)?
+        self.execution_facts_for_scope(cmd, Some(instruments), true, None)?
             .into_iter()
             .map(ExecutionFillFact::into_final_report)
             .collect()
@@ -920,6 +921,51 @@ impl OrderJournal {
             cmd,
             Some(instruments),
             include_opening,
+            None,
+        )
+    }
+
+    pub(crate) fn class_execution_facts(
+        &self,
+        id: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+        book: &TermsBook,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let order = self.order(id).context("unknown class execution")?;
+        let obs = self.latest(id).context("missing class observation")?;
+        let stages = self.complete_execution_prefix(id)?;
+        let terms = book.resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
+        anyhow::ensure!(
+            self.production_instrument.is_none() && self.private_trades_for(id)?.is_empty(),
+            "unexpected class execution source"
+        );
+        crate::reports::sandbox_class_facts(
+            self.report_account()?,
+            order,
+            obs,
+            &stages,
+            verified,
+            terms,
+        )
+    }
+
+    /// Read sandbox executions including complete class stages awaiting settlement.
+    ///
+    /// # Errors
+    /// Returns an error if journal evidence, inventory or dated terms do not match.
+    pub fn read_sandbox_execution_facts(
+        path: &Path,
+        account: &str,
+        cmd: &GenerateFillReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+        include_opening: bool,
+        terms: &TermsBook,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        Self::reopen(path, account)?.execution_facts_for_scope(
+            cmd,
+            Some(instruments),
+            include_opening,
+            Some(terms),
         )
     }
 
@@ -928,6 +974,7 @@ impl OrderJournal {
         cmd: &GenerateFillReports,
         instruments: Option<&[crate::provider::VerifiedInstrument]>,
         include_opening: bool,
+        terms: Option<&TermsBook>,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         crate::reports::validate_fill_window(cmd)?;
         self.verify_private_recovery_inventory()?;
@@ -1016,7 +1063,18 @@ impl OrderJournal {
             } else if let Some(costs) = &entry.costs {
                 crate::reports::fill_reports(account, order, obs, costs)?
             } else if let Some(verified) = inventory.get(&order.instrument()) {
-                facts.extend(self.spot_execution_facts(account, id, verified)?);
+                if let Some(book) = terms
+                    && matches!(
+                        verified.manifest.family,
+                        crate::provider::InstrumentFamily::Bond
+                            | crate::provider::InstrumentFamily::Currency
+                            | crate::provider::InstrumentFamily::Option
+                    )
+                {
+                    facts.extend(self.class_execution_facts(id, verified, book)?);
+                } else {
+                    facts.extend(self.spot_execution_facts(account, id, verified)?);
+                }
                 continue;
             } else {
                 // A window can exclude known executions. Sparse detail cannot
