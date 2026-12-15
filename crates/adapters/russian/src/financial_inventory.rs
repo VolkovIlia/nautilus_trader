@@ -350,7 +350,7 @@ mod tests {
             currency_rows: vec![],
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
-            bond_dirty_mark: None,
+            bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
         let mut portfolio = FinancialPayload::Portfolio {
@@ -429,7 +429,7 @@ mod tests {
             currency_rows: vec![],
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
-            bond_dirty_mark: None,
+            bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
         let portfolio = FinancialPayload::Portfolio {

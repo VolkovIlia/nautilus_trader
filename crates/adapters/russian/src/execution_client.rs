@@ -484,12 +484,21 @@ impl TBankReconciliationClient {
         Ok(())
     }
 
+    fn has_production_bonds(&self) -> bool {
+        self.production_order_scope.is_some()
+            && self
+                .instruments
+                .iter()
+                .any(|issue| issue.manifest.family == InstrumentFamily::Bond)
+    }
+
     fn stage_opening_account(
         &self,
         trader: TraderId,
         history: &crate::history_recovery::ReconciledSpotHistory,
         balance: AccountBalance,
         at: UnixNanos,
+        observation: Option<(&crate::accounts::AccountObservation, u64)>,
     ) -> anyhow::Result<ExecutionStartupAccount> {
         use nautilus_model::{accounts::CashAccount, instruments::Instrument};
 
@@ -510,7 +519,7 @@ impl TBankReconciliationClient {
             instruments.insert(instrument.id(), instrument);
         }
         let positions = history.native_positions_for_account(self.account, trader, &instruments)?;
-        let account = AccountState::new(
+        let mut account = AccountState::new(
             self.account,
             AccountType::Cash,
             vec![balance],
@@ -521,6 +530,10 @@ impl TBankReconciliationClient {
             at,
             Some(currency),
         );
+
+        if let Some((inventory, max_age)) = observation {
+            history.attach_bond_values(&mut account, &self.instruments, inventory, max_age, &[])?;
+        }
         let mut definitions: Vec<_> = instruments.into_iter().collect();
         definitions.sort_unstable_by_key(|(id, _)| *id);
         Ok(ExecutionStartupAccount {
@@ -1021,7 +1034,7 @@ impl TBankReconciliationClient {
         mode: &SandboxMode,
         financial_source: FinancialSource,
         history: &crate::history_recovery::ReconciledSpotHistory,
-    ) -> anyhow::Result<(AccountBalance, UnixNanos)> {
+    ) -> anyhow::Result<(AccountBalance, crate::accounts::AccountObservation)> {
         let broker = owner
             .verify_active_recovery_inventory(&self.instruments, financial_source, mode.max_age_ns)
             .await?;
@@ -1043,7 +1056,7 @@ impl TBankReconciliationClient {
             self.private_health.borrow().is_healthy(),
             "private generation changed during active recovery"
         );
-        Ok((balance, broker.portfolio_window.received_at))
+        Ok((balance, broker))
     }
 }
 
@@ -1400,7 +1413,13 @@ impl ExecutionClient for TBankReconciliationClient {
                         balance.total.as_decimal() == cash,
                         "opening cash differs from confirmed history"
                     );
-                    Some(self.stage_opening_account(mode.trader, &history, balance, at)?)
+                    Some(self.stage_opening_account(
+                        mode.trader,
+                        &history,
+                        balance,
+                        at,
+                        Some((&broker, mode.max_age_ns)),
+                    )?)
                 };
                 drop(owner);
                 anyhow::ensure!(
@@ -1837,6 +1856,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let cut = crate::automatic_recovery::CashCut::capture(owner.journal(), balance);
             (native, positions, orders, evidence, active, cut)
         };
+        let report_bonds = self.has_production_bonds();
         let pages = self.max_pages;
         let cash = Arc::clone(&self.recovery_cash_cut);
         let inner = Arc::clone(&self.inner);
@@ -1861,14 +1881,22 @@ impl ExecutionClient for TBankReconciliationClient {
                         Ok(())
                     };
                     verify(&owner)?;
-                    let (balance,at) = if active {
+                    let (balance,event) = if active {
                         owner.refresh_active_cash(&instruments, financial_source, &positions,
-                            native_balance, max_age, pages).await?
+                            &native, max_age, pages).await?
                     } else {
-                        owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?
+                        let (balance,at) = owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?;
+                        let event = if report_bonds {
+                            Some(owner.production_cash_history_event(
+                                &native, &instruments, &positions, balance, max_age, pages,
+                            ).await?)
+                        } else {
+                            crate::recovery::cash_refresh_event(&native,balance,at)?
+                        };
+                        (balance,event)
                     };
                     verify(&owner)?;
-                    if let Some(event)=crate::recovery::cash_refresh_event(&native,balance,at)?{
+                    if let Some(event) = event {
                         sender.send(ExecutionEvent::Account(event))
                             .map_err(|_|anyhow::anyhow!("account state receiver closed"))?;
                     }
@@ -2239,7 +2267,9 @@ impl ExecutionClient for TBankReconciliationClient {
         };
         let mut owner = self.inner.lock().await;
         let requests = owner.journal().requests();
-        if requests.is_empty() {
+        let report_bonds = self.has_production_bonds();
+
+        if requests.is_empty() && !report_bonds {
             return Ok(None);
         }
         let financial_source = self
@@ -2275,14 +2305,31 @@ impl ExecutionClient for TBankReconciliationClient {
                     &facts,
                     &owner.journal().active_execution_venues()?,
                 )?;
-            let (balance, at) = self
+            let (balance, inventory) = self
                 .verified_active_cash(&mut owner, mode, financial_source, &history)
                 .await?;
             let cache = mode.cache.try_borrow()?;
             let account = cache
                 .account(&self.account)
                 .context("native cash account unavailable")?;
-            return crate::recovery::cash_refresh_event(&account, balance, at);
+            let mut event = crate::recovery::reported_cash_event(
+                &account,
+                balance,
+                inventory.portfolio_window.received_at,
+                report_bonds,
+            )?;
+
+            if report_bonds && let Some(state) = event.as_mut() {
+                history.attach_bond_values(
+                    state,
+                    &self.instruments,
+                    &inventory,
+                    mode.max_age_ns,
+                    &facts,
+                )?;
+                owner.retain_spot_coupons(&history)?;
+            }
+            return Ok(event);
         }
 
         let native = {
@@ -2304,7 +2351,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )
             .await?;
 
-        if native.cash == cash {
+        if native.cash == cash && !report_bonds {
             return Ok(None);
         }
 
@@ -2322,8 +2369,8 @@ impl ExecutionClient for TBankReconciliationClient {
                 .context("missing verified instrument for retained cash")?;
             facts.extend(owner.retained_execution_facts(request, verified)?);
         }
-        let history = owner
-            .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
+        let (history, inventory) = owner
+            .reconcile_spot_snapshot(&self.instruments, self.max_pages, mode.max_age_ns)
             .await?;
         owner
             .journal()
@@ -2355,6 +2402,25 @@ impl ExecutionClient for TBankReconciliationClient {
         let account = cache
             .account(&self.account)
             .context("native cash account unavailable")?;
+
+        if report_bonds {
+            let mut event = crate::recovery::reported_cash_event(
+                &account,
+                cash,
+                inventory.portfolio_window.received_at,
+                true,
+            )?
+            .context("missing startup bond event")?;
+            history.attach_bond_values(
+                &mut event,
+                &self.instruments,
+                &inventory,
+                mode.max_age_ns,
+                &facts,
+            )?;
+            owner.retain_spot_coupons(&history)?;
+            return Ok(Some(event));
+        }
         crate::recovery::cash_refresh_event(&account, cash, history.as_of)
     }
 
@@ -3372,7 +3438,7 @@ mod tests {
         let locked = Money::from_decimal_exact(Decimal::ZERO, currency).unwrap();
         let balance = AccountBalance::new(total, locked, total);
         let startup = client
-            .stage_opening_account(TraderId::from("TEST-001"), &history, balance, at)
+            .stage_opening_account(TraderId::from("TEST-001"), &history, balance, at, None)
             .unwrap();
 
         let opening = history

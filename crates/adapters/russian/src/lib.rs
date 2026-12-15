@@ -34,6 +34,7 @@ pub mod reports;
 pub mod tbank;
 
 mod automatic_recovery;
+mod bond_valuation;
 mod bracket;
 mod class_execution;
 mod class_recovery;

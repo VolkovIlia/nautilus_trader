@@ -10,10 +10,7 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
-    financial::{
-        ExactMoney, FinancialPosition, PositionTreatment, QuantityUnit, ReportedBondValuation,
-        TermsBook,
-    },
+    financial::{QuantityUnit, ReportedBondValuation, TermsBook},
     identifiers::{AccountId, InstrumentId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
@@ -520,6 +517,7 @@ impl ClassScope {
                         == Some(realized_net),
                 "bond accounting diverged from verified cash"
             );
+            let mark = after.bond_marks.get(&self.instrument());
             Some(ReportedBondValuation {
                 account,
                 instrument: self.instrument(),
@@ -537,10 +535,15 @@ impl ClassScope {
                     .into(),
                 remaining_dirty_basis,
                 realized_net,
+                accrued_mark: if units.is_zero() {
+                    Some(0)
+                } else {
+                    mark.map(|amounts| amounts.accrued)
+                },
                 dirty_mark: if units.is_zero() {
                     Some(0)
                 } else {
-                    after.bond_dirty_mark
+                    mark.map(|amounts| amounts.dirty)
                 },
             })
         } else {
@@ -672,110 +675,26 @@ impl ClassScope {
     }
 }
 
-// Replay only the reconciled operation set. The dated position owns cost allocation,
-// including the last residual on a partial close. It never mutates broker cash.
 fn bond_basis(
     executions: &[SandboxSettlement],
     terms: &TermsBook,
     posted_income: i128,
 ) -> anyhow::Result<(i128, i128)> {
-    let mut trades = Vec::new();
-
-    for settlement in executions {
-        let interest = settlement
-            .accrued_interest
-            .context("missing bond interest")?;
-        let quantity = settlement
-            .fills
-            .iter()
-            .try_fold(Decimal::ZERO, |sum, fill| {
-                sum.checked_add(fill.last_qty.as_decimal())
-                    .context("bond quantity overflow")
-            })?;
-        let per_unit = Decimal::try_from_i128_with_scale(interest.amount_nanos, 9)?
-            .checked_div(quantity)
-            .context("invalid bond quantity")?;
-        let mut payment = 0_i128;
-
-        for fill in &settlement.fills {
-            let money = terms
+    crate::bond_valuation::settled_basis(
+        executions.iter().map(|row| {
+            (
+                row.fills.as_slice(),
+                row.reported_payment,
+                row.accrued_interest,
+            )
+        }),
+        |fill| {
+            Ok(terms
                 .resolve(fill.instrument_id, fill.ts_event, fill.ts_event)?
-                .money;
-            let quantity = fill.last_qty.as_decimal();
-            let delta = if fill.order_side == OrderSide::Buy {
-                quantity
-            } else {
-                -quantity
-            };
-            let dirty = money
-                .bond_consideration(
-                    fill.last_px.as_decimal(),
-                    delta,
-                    QuantityUnit::Native,
-                    per_unit,
-                )?
-                .dirty()?;
-            anyhow::ensure!(
-                dirty.currency == interest.currency && fill.commission.currency == dirty.currency,
-                "bond currency mismatch"
-            );
-            payment = payment
-                .checked_sub(dirty.amount_nanos)
-                .context("bond consideration overflow")?;
-            trades.push((fill, money, delta, per_unit));
-        }
-        anyhow::ensure!(
-            payment == settlement.reported_payment.amount_nanos,
-            "bond replay payment mismatch"
-        );
-    }
-    trades.sort_unstable_by_key(|(fill, ..)| (fill.ts_event, fill.trade_id));
-    let mut realized = posted_income;
-    let mut position = None;
-    for (fill, money, delta, accrued) in trades {
-        let prior = position.take().unwrap_or_else(|| {
-            FinancialPosition::empty(fill.instrument_id, PositionTreatment::Bond, money.currency)
-        });
-        let mut fee = fill.commission.as_decimal();
-        fee.rescale(9);
-        anyhow::ensure!(
-            fee.scale() == 9 && fee == fill.commission.as_decimal(),
-            "inexact bond fee"
-        );
-        let (next, _) = prior.prepare_fill(
-            money,
-            fill.trade_id.as_str(),
-            fill.ts_event,
-            delta,
-            fill.last_px.as_decimal(),
-            Some(accrued),
-            ExactMoney {
-                currency: money.currency,
-                amount_nanos: fee.mantissa(),
-            },
-        )?;
-        anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
-        if next.quantity().is_zero() {
-            realized = realized
-                .checked_add(next.realized(money.currency))
-                .context("bond realized overflow")?;
-        } else {
-            position = Some(next);
-        }
-    }
-
-    if let Some(position) = position {
-        let basis = position
-            .clean_basis()
-            .checked_add(position.accrued_basis())
-            .context("dirty basis overflow")?;
-        realized = realized
-            .checked_add(position.realized(position.currency()))
-            .context("bond realized overflow")?;
-        Ok((basis, realized))
-    } else {
-        Ok((0, realized))
-    }
+                .money)
+        },
+        posted_income,
+    )
 }
 
 fn exact_ledger(
@@ -862,6 +781,7 @@ pub(crate) fn clock() -> UnixNanos {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::financial::ExactMoney;
     use rstest::rstest;
 
     use super::*;

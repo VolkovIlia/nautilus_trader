@@ -350,7 +350,7 @@ mod tests {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
             }),
-            bond_dirty_mark: None,
+            bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
         (profile, snapshot, now)

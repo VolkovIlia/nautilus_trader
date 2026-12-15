@@ -11,8 +11,9 @@ use nautilus_core::{
 };
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
+    accounts::AccountAny,
     enums::OrderSide,
-    events::OrderSubmitted,
+    events::{AccountState, OrderSubmitted},
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
     orders::OrderAny,
@@ -763,6 +764,21 @@ impl SandboxOrderClient {
         max_pages: usize,
         max_age_ns: u64,
     ) -> anyhow::Result<crate::history_recovery::ReconciledSpotHistory> {
+        let (history, _) = self
+            .reconcile_spot_snapshot(verified, max_pages, max_age_ns)
+            .await?;
+        Ok(history)
+    }
+
+    pub(crate) async fn reconcile_spot_snapshot(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(
+        crate::history_recovery::ReconciledSpotHistory,
+        crate::accounts::AccountObservation,
+    )> {
         let access = self.account_access().await?;
         let opened_at = access
             .opened_at
@@ -874,7 +890,8 @@ impl SandboxOrderClient {
         )?;
         history.verify_replay(&next)?;
         history.as_of = next_cut;
-        Ok(history)
+        self.journal.verify_spot_coupons(&history)?;
+        Ok((history, final_inventory))
     }
 
     pub(crate) async fn retain_rest_spot_baseline(
@@ -926,6 +943,23 @@ impl SandboxOrderClient {
         local_positions: &std::collections::HashMap<InstrumentId, rust_decimal::Decimal>,
         max_age_ns: u64,
     ) -> anyhow::Result<(AccountBalance, UnixNanos)> {
+        let (balance, at, _) = self
+            .refresh_cash_snapshot(verified, financial_source, local_positions, max_age_ns)
+            .await?;
+        Ok((balance, at))
+    }
+
+    pub(crate) async fn refresh_cash_snapshot(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        financial_source: FinancialSource,
+        local_positions: &std::collections::HashMap<InstrumentId, rust_decimal::Decimal>,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(
+        AccountBalance,
+        UnixNanos,
+        crate::accounts::AccountObservation,
+    )> {
         anyhow::ensure!(
             self.account_access().await?.full_access,
             "sandbox full access required"
@@ -950,7 +984,7 @@ impl SandboxOrderClient {
         )?;
         financial_source.verify_inventory(&self.journal, &after, false)?;
         after.verify_positions(local_positions)?;
-        Ok((balance, at))
+        Ok((balance, at, after))
     }
 
     pub(crate) async fn refresh_active_cash(
@@ -958,10 +992,10 @@ impl SandboxOrderClient {
         verified: &[crate::provider::VerifiedInstrument],
         financial_source: FinancialSource,
         local_positions: &std::collections::HashMap<InstrumentId, rust_decimal::Decimal>,
-        native_balance: AccountBalance,
+        native: &AccountAny,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<(AccountBalance, UnixNanos)> {
+    ) -> anyhow::Result<(AccountBalance, Option<AccountState>)> {
         let production = self.environment() == Environment::Production;
         let active = self.journal.active_execution_venues()?;
         anyhow::ensure!(
@@ -973,7 +1007,16 @@ impl SandboxOrderClient {
                 .latest(*id)
                 .is_some_and(|observation| observation.lots_executed > 0)
         });
-        let expected = if partial || !production || self.journal.production_scope().len() > 1 {
+        let report_bonds = production
+            && verified
+                .iter()
+                .any(|issue| issue.manifest.family == crate::provider::InstrumentFamily::Bond);
+        let mut valuation = None;
+        let expected = if report_bonds
+            || partial
+            || !production
+            || self.journal.production_scope().len() > 1
+        {
             let mut facts = Vec::new();
 
             for id in self.journal.requests() {
@@ -995,28 +1038,50 @@ impl SandboxOrderClient {
                 &history.positions == local_positions,
                 "historical positions differ from native active cash scope"
             );
-            history.cash_nanos
+            let expected = history.cash_nanos;
+
+            if report_bonds {
+                valuation = Some((history, facts));
+            }
+            expected
         } else {
-            native_total_nanos(native_balance)?
+            native_total_nanos(crate::recovery::reported_rub_balance(native)?)?
         };
         let observation = self
             .verify_active_recovery_inventory(verified, financial_source, max_age_ns)
             .await?;
         observation.verify_positions(local_positions)?;
-        Ok((
-            observation.recovery_cash_balance(expected)?,
+        let balance = observation.recovery_cash_balance(expected)?;
+        let mut event = crate::recovery::reported_cash_event(
+            native,
+            balance,
             observation.portfolio_window.received_at,
-        ))
+            valuation.is_some(),
+        )?;
+
+        if let (Some((history, facts)), Some(event)) = (valuation, event.as_mut()) {
+            history.attach_bond_values(event, verified, &observation, max_age_ns, &facts)?;
+            self.journal.retain_spot_coupons(&history)?;
+        }
+        Ok((balance, event))
     }
 
-    pub(crate) async fn verify_production_cash_history(
-        &self,
+    pub(crate) fn retain_spot_coupons(
+        &mut self,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        self.journal.retain_spot_coupons(history)
+    }
+
+    pub(crate) async fn production_cash_history_event(
+        &mut self,
+        native: &AccountAny,
         instruments: &[crate::provider::VerifiedInstrument],
         local_positions: &std::collections::HashMap<InstrumentId, rust_decimal::Decimal>,
         balance: AccountBalance,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<UnixNanos> {
+    ) -> anyhow::Result<AccountState> {
         anyhow::ensure!(
             self.client.environment() == Environment::Production
                 && self.journal.pending().is_empty(),
@@ -1032,8 +1097,8 @@ impl SandboxOrderClient {
                 .context("missing verified cash history instrument")?;
             facts.extend(self.retained_execution_facts(id, instrument)?);
         }
-        let history = self
-            .reconcile_spot_history(instruments, max_pages, max_age_ns)
+        let (history, inventory) = self
+            .reconcile_spot_snapshot(instruments, max_pages, max_age_ns)
             .await?;
         self.journal
             .rest_spot_baseline()
@@ -1045,7 +1110,16 @@ impl SandboxOrderClient {
                     == rust_decimal::Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
             "production cash or holdings changed during history verification"
         );
-        Ok(history.as_of)
+        let mut event = crate::recovery::reported_cash_event(
+            native,
+            balance,
+            inventory.portfolio_window.received_at,
+            true,
+        )?
+        .context("missing verified cash event")?;
+        history.attach_bond_values(&mut event, instruments, &inventory, max_age_ns, &facts)?;
+        self.journal.retain_spot_coupons(&history)?;
+        Ok(event)
     }
 
     /// Verify the broker-side inventory of a retained account with active

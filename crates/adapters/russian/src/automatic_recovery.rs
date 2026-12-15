@@ -23,8 +23,8 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
-    enums::OrderStatus,
-    financial::ExactMoney,
+    enums::{InstrumentClass, OrderStatus},
+    financial::{ExactMoney, ReportedBondValuation},
     identifiers::{AccountId, ClientId, ClientOrderId, TraderId},
     orders::Order,
     types::AccountBalance,
@@ -190,7 +190,7 @@ impl AutoRecovery {
     pub(crate) fn install(self, clock: &Rc<RefCell<dyn Clock>>, name: &str) -> anyhow::Result<()> {
         let busy = Arc::new(AtomicBool::new(false));
         let cursor = Cell::new(0_usize);
-        let last_coupon_poll = Cell::new(None::<u64>);
+        let last_bond_poll = Cell::new(None::<u64>);
         let has_production_bond = self.production
             && self
                 .instruments
@@ -213,15 +213,34 @@ impl AutoRecovery {
                 return;
             };
             let at = event.ts_event.as_u64();
-            let poll_coupons = has_production_bond
-                && last_coupon_poll
+            let held = has_production_bond
+                && self.cache.try_borrow().is_ok_and(|cache| {
+                    cache
+                        .positions_open(None, None, None, Some(&self.account), None)
+                        .iter()
+                        .any(|position| {
+                            self.instruments.iter().any(|row| {
+                                row.manifest.family == crate::provider::InstrumentFamily::Bond
+                                    && row.manifest.mapping.instrument == position.instrument_id
+                            })
+                        })
+                });
+            // Allow time to renew an open mark. Flat accounts only need a slow cash
+            // check for late coupons, with history requested on a balance change.
+            let cadence = if held {
+                (self.max_age / 2).clamp(3_000_000_000, 60_000_000_000)
+            } else {
+                60_000_000_000
+            };
+            let poll_bonds = has_production_bond
+                && last_bond_poll
                     .get()
-                    .is_some_and(|last| at.saturating_sub(last) >= 60_000_000_000);
-            if has_production_bond && (last_coupon_poll.get().is_none() || poll_coupons) {
-                last_coupon_poll.set(Some(at));
+                    .is_some_and(|last| at.saturating_sub(last) >= cadence);
+            if has_production_bond && (last_bond_poll.get().is_none() || poll_bonds) {
+                last_bond_poll.set(Some(at));
             }
 
-            if let Err(e) = self.tick(lease, &cursor, poll_coupons, has_production_bond) {
+            if let Err(e) = self.tick(lease, &cursor, poll_bonds, has_production_bond) {
                 log::debug!("T-Bank automatic recovery deferred: {e:#}");
             }
         });
@@ -240,14 +259,14 @@ impl AutoRecovery {
         &self,
         lease: Busy,
         cursor: &Cell<usize>,
-        poll_coupons: bool,
+        poll_bonds: bool,
         has_production_bond: bool,
     ) -> anyhow::Result<()> {
         let owner = self.owner.try_lock().context("sandbox command lane busy")?;
         let requests = owner.journal().requests();
         let pending = CashCut::pending_orders(owner.journal());
 
-        if requests.is_empty() && !poll_coupons {
+        if requests.is_empty() && !poll_bonds {
             return Ok(());
         }
         anyhow::ensure!(
@@ -356,12 +375,32 @@ impl AutoRecovery {
                 .as_ref()
                 .is_some_and(|cut| cut.matches(&requests, &pending, &native_balance));
 
-            if !poll_coupons && !changed {
+            if !poll_bonds && !changed {
                 return Ok(());
             }
             changed
         } else {
             false
+        };
+        let renew_marks = poll_bonds
+            && self.instruments.iter().any(|row| {
+                row.manifest.family == crate::provider::InstrumentFamily::Bond
+                    && positions
+                        .get(&row.manifest.mapping.instrument)
+                        .is_some_and(|qty| !qty.is_zero())
+            });
+        let prior_values = if renew_marks && !new_cash_cut && target.is_none() {
+            let cache = self.cache.try_borrow()?;
+            let prior = native.last_event().context("missing prior account event")?;
+            cache
+                .positions(None, None, None, Some(&self.account), None)
+                .iter()
+                .filter(|position| position.instrument_class == InstrumentClass::Bond)
+                .map(|position| ReportedBondValuation::resolve(&prior, position, prior.ts_event))
+                .collect::<Option<Vec<_>>>()
+                .filter(|values| values.iter().any(|value| !value.quantity.is_zero()))
+        } else {
+            None
         };
         drop(owner);
         let inner = Arc::clone(&self.owner);
@@ -414,16 +453,16 @@ impl AutoRecovery {
                             let pending = CashCut::pending_orders(owner.journal());
                             let synchronized = cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?
                                 .as_ref().is_some_and(|cut|cut.matches(&requests, &pending, &native_balance));
-                            if complete && !synchronized {
+                            if complete && (!synchronized || poll_bonds) {
                                 evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
-                                let (balance, at) = owner.refresh_active_cash(
-                                    &instruments, financial_source, &positions, native_balance, max_age, pages,
+                                let (balance, event) = owner.refresh_active_cash(
+                                    &instruments, financial_source, &positions, &native, max_age, pages,
                                 ).await?;
                                 anyhow::ensure!(CashCut::pending_orders(owner.journal()) == pending,
                                     "active orders changed during cash refresh");
                                 evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
                                 anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
-                                if let Some(event) = recovery::cash_refresh_event(&native, balance, at)? {
+                                if let Some(event) = event {
                                     sender.send(ExecutionEvent::Account(event))
                                         .map_err(|_| anyhow::anyhow!("account state receiver closed"))?;
                                 }
@@ -450,22 +489,22 @@ impl AutoRecovery {
                         }
                     } else {
                         evidence.verify_applied(owner.journal(), account, trader, &snapshots)?;
-                        let (balance, at) = owner.refresh_cash(
+                        let (balance, at, inventory) = owner.refresh_cash_snapshot(
                             &instruments, financial_source, &positions, max_age,
                         ).await?;
-                        let verify_history = has_production_bond && (new_cash_cut || balance != native_balance);
-                        let at = if verify_history {
-                            owner.verify_production_cash_history(
-                                &instruments, &positions, balance, max_age, pages,
-                            ).await?
+                        let verify_history = has_production_bond && (new_cash_cut || balance != native_balance || (renew_marks && prior_values.is_none()));
+                        let event = if verify_history {
+                            Some(owner.production_cash_history_event(
+                                &native, &instruments, &positions, balance, max_age, pages,
+                            ).await?)
+                        } else if let Some(values) = prior_values {
+                            Some(crate::bond_valuation::renew_marks(&native, balance, at, &inventory, max_age, values)?)
                         } else {
-                            at
+                            recovery::cash_refresh_event(&native, balance, at)?
                         };
                         anyhow::ensure!(health.is_healthy(), "private generation changed during cash refresh");
 
-                        if let Some(event) = recovery::reported_cash_event(
-                            &native, balance, at, verify_history,
-                        )? {
+                        if let Some(event) = event {
                             sender.send(ExecutionEvent::Account(event))
                                 .map_err(|_|anyhow::anyhow!("account state receiver closed"))?;
                         }

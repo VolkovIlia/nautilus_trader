@@ -2412,6 +2412,11 @@ def check_mixed_portfolio(portfolio):
     assert [portfolio.net_exposure(i).as_decimal() for i in instruments] == marks
     assert portfolio.net_exposures()[reporting_currency].as_decimal() == sum(marks)
     assert portfolio.mark_values()[reporting_currency].as_decimal() == sum(marks)
+    clean_value, accrued = portfolio.bond_mark_values(mixed_account)
+    assert clean_value.currency == accrued.currency == reporting_currency
+    assert clean_value.as_decimal() == marks[1] - 5
+    assert accrued.as_decimal() == 5
+    assert portfolio.bond_mark_values(other_account) is None
     equity = portfolio.equity(venue=mixed_venue)
     assert equity == portfolio.equity(account_id=mixed_account)
     assert equity[reporting_currency].as_decimal() * 10**9 == int(expected_equity)

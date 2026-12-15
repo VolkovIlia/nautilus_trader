@@ -56,6 +56,7 @@ from nautilus_trader.model import AccountId
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import Money
 from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderRejected
@@ -322,6 +323,25 @@ class ClassCycle(Strategy):
         if self.result is not None:
             self.handle.stop()
 
+    def _check_bond_equity(self, wallet: Money, exposure: Money) -> None:
+        components = self.portfolio.bond_mark_values(self.account)
+        if components is None:
+            raise RuntimeError("missing clean and accrued bond values")
+        clean, accrued = components
+        if clean.as_decimal() + accrued.as_decimal() != exposure.as_decimal():
+            raise RuntimeError("inconsistent dirty bond value")
+        snapshot = self.portfolio.build_snapshot(self.account)
+        equity = self.portfolio.equity(self.instrument.venue, account_id=self.account)
+        expected = wallet.as_decimal() + exposure.as_decimal()
+
+        if (
+            snapshot is None
+            or snapshot.is_stale
+            or snapshot.total_equity != [equity[exposure.currency]]
+            or equity[exposure.currency].as_decimal() != expected
+        ):
+            raise RuntimeError("bond equity differs from wallet plus dirty exposure")
+
     def capture_state(self) -> dict[str, Any] | None:
         """
         Capture a detached checkpoint on the node thread.
@@ -373,6 +393,7 @@ class ClassCycle(Strategy):
             if exposure is not None and unrealized is not None and total is not None:
                 if total.as_decimal() != realized.as_decimal() + unrealized.as_decimal():
                     raise RuntimeError("inconsistent bond portfolio totals")
+                self._check_bond_equity(account.balances()[exposure.currency].total, exposure)
                 print(
                     "BOND_PORTFOLIO_RUB",
                     realized.as_decimal(),

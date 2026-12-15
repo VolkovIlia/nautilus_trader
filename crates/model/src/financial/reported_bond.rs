@@ -43,6 +43,8 @@ pub struct ReportedBondValuation {
     pub realized_net: i128,
     /// Entire position including accrued interest. Missing marks never imply zero.
     pub dirty_mark: Option<i128>,
+    /// Accrued portion of the entire mark. Absent on legacy account events.
+    pub accrued_mark: Option<i128>,
 }
 
 impl ReportedBondValuation {
@@ -64,6 +66,7 @@ impl ReportedBondValuation {
             "remaining_dirty_basis": self.remaining_dirty_basis.to_string(),
             "realized_net": self.realized_net.to_string(),
             "dirty_mark": self.dirty_mark.map(|amount| amount.to_string()),
+            "accrued_mark": self.accrued_mark.map(|amount| amount.to_string()),
         })
     }
 
@@ -71,7 +74,12 @@ impl ReportedBondValuation {
     /// No identifier from external JSON is interned during lookup.
     #[must_use]
     pub fn resolve(event: &AccountState, position: &Position, now: UnixNanos) -> Option<Self> {
-        let v = event.info.as_ref()?.get(Self::KEY)?;
+        let value = event.info.as_ref()?.get(Self::KEY)?;
+        // Single-issue events from existing journals use a direct row.
+        let v = match value.get("instruments") {
+            Some(rows) => rows.get(position.instrument_id.to_string())?,
+            None => value,
+        };
         let last = position.events.last()?;
         let currency = position.settlement_currency;
         let quantity = Decimal::from_str_exact(v["quantity"].as_str()?).ok()?;
@@ -81,6 +89,11 @@ impl ReportedBondValuation {
         let dirty_mark = match v.get("dirty_mark")? {
             Value::Null => None,
             value => Some(value.as_str()?.parse::<i128>().ok()?),
+        };
+
+        let accrued_mark = match v.get("accrued_mark") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_str()?.parse::<i128>().ok()?),
         };
 
         if !event.is_reported
@@ -101,6 +114,16 @@ impl ReportedBondValuation {
             || quantity < Decimal::ZERO
             || remaining_dirty_basis < 0
             || (quantity.is_zero() != (remaining_dirty_basis == 0))
+            || accrued_mark.is_some_and(|accrued| {
+                accrued < 0
+                    || dirty_mark.is_none_or(|dirty| {
+                        if quantity.is_zero() {
+                            accrued != 0
+                        } else {
+                            accrued >= dirty
+                        }
+                    })
+            })
             || dirty_mark.is_some_and(|mark| mark < 0 || quantity.is_zero() != (mark == 0))
         {
             return None;
@@ -116,6 +139,7 @@ impl ReportedBondValuation {
             valid_until,
             remaining_dirty_basis,
             realized_net: v["realized_net"].as_str()?.parse().ok()?,
+            accrued_mark: accrued_mark.filter(|_| quantity.is_zero() || now <= valid_until),
             dirty_mark: dirty_mark.filter(|_| quantity.is_zero() || now <= valid_until),
         })
     }

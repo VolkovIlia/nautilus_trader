@@ -1,0 +1,761 @@
+//! Exact bond cost and income for reconciled T-Bank account events.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use anyhow::Context;
+use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_model::{
+    accounts::{Account, AccountAny},
+    enums::{AccountType, OrderSide},
+    events::AccountState,
+    financial::{
+        ExactMoney, FinancialPosition, MarginRates, MoneyTerms, PositionTreatment, QuantityUnit,
+        QuoteConvention, ReportedBondValuation,
+    },
+    reports::{ExecutionFillFact, FillCommission, FillReport},
+    types::{AccountBalance, Currency},
+};
+use rust_decimal::Decimal;
+use serde_json::json;
+
+use crate::{
+    accounts::AccountObservation,
+    history_recovery::ReconciledSpotHistory,
+    provider::{InstrumentFamily, VerifiedInstrument},
+};
+
+// Replay only the reconciled operation set. The dated position owns cost allocation,
+// including the last residual on a partial close. It never mutates broker cash.
+pub(crate) fn settled_basis<'a>(
+    executions: impl IntoIterator<Item = (&'a [FillReport], ExactMoney, Option<ExactMoney>)>,
+    terms: impl Fn(&FillReport) -> anyhow::Result<MoneyTerms>,
+    posted_income: i128,
+) -> anyhow::Result<(i128, i128)> {
+    let mut trades = Vec::new();
+
+    for (fills, reported_payment, accrued) in executions {
+        let interest = accrued.context("missing bond interest")?;
+        anyhow::ensure!(
+            interest.currency == reported_payment.currency && interest.amount_nanos >= 0,
+            "invalid bond accrued interest"
+        );
+        let quantity = fills.iter().try_fold(Decimal::ZERO, |sum, fill| {
+            sum.checked_add(fill.last_qty.as_decimal())
+                .context("bond quantity overflow")
+        })?;
+        let per_unit = Decimal::try_from_i128_with_scale(interest.amount_nanos, 9)?
+            .checked_div(quantity)
+            .context("invalid bond quantity")?;
+        let mut payment = 0_i128;
+
+        for fill in fills {
+            let money = terms(fill)?;
+            let quantity = fill.last_qty.as_decimal();
+            let delta = if fill.order_side == OrderSide::Buy {
+                quantity
+            } else {
+                -quantity
+            };
+            let dirty = money
+                .bond_consideration(
+                    fill.last_px.as_decimal(),
+                    delta,
+                    QuantityUnit::Native,
+                    per_unit,
+                )?
+                .dirty()?;
+            anyhow::ensure!(
+                dirty.currency == interest.currency && fill.commission.currency == dirty.currency,
+                "bond currency mismatch"
+            );
+            payment = payment
+                .checked_sub(dirty.amount_nanos)
+                .context("bond consideration overflow")?;
+            trades.push((fill, money, delta, per_unit));
+        }
+        anyhow::ensure!(
+            payment == reported_payment.amount_nanos,
+            "bond replay payment mismatch"
+        );
+    }
+    trades.sort_unstable_by_key(|(fill, ..)| (fill.ts_event, fill.trade_id));
+    let mut realized = posted_income;
+    let mut position = None;
+    for (fill, money, delta, accrued) in trades {
+        let prior = position.take().unwrap_or_else(|| {
+            FinancialPosition::empty(fill.instrument_id, PositionTreatment::Bond, money.currency)
+        });
+        let mut fee = fill.commission.as_decimal();
+        fee.rescale(9);
+        anyhow::ensure!(
+            fee.scale() == 9 && fee == fill.commission.as_decimal(),
+            "inexact bond fee"
+        );
+        let (next, _) = prior.prepare_fill(
+            money,
+            fill.trade_id.as_str(),
+            fill.ts_event,
+            delta,
+            fill.last_px.as_decimal(),
+            Some(accrued),
+            ExactMoney {
+                currency: money.currency,
+                amount_nanos: fee.mantissa(),
+            },
+        )?;
+        anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
+        if next.quantity().is_zero() {
+            realized = realized
+                .checked_add(next.realized(money.currency))
+                .context("bond realized overflow")?;
+        } else {
+            position = Some(next);
+        }
+    }
+
+    if let Some(position) = position {
+        let basis = position
+            .clean_basis()
+            .checked_add(position.accrued_basis())
+            .context("dirty basis overflow")?;
+        realized = realized
+            .checked_add(position.realized(position.currency()))
+            .context("bond realized overflow")?;
+        Ok((basis, realized))
+    } else {
+        Ok((0, realized))
+    }
+}
+
+// The caller has matched the journal cut and all native holdings against a
+// fresh inventory. A mark-only event does not certify a new history replay.
+pub(crate) fn renew_marks(
+    native: &AccountAny,
+    balance: AccountBalance,
+    at: UnixNanos,
+    inventory: &AccountObservation,
+    max_age_ns: u64,
+    values: Vec<ReportedBondValuation>,
+) -> anyhow::Result<AccountState> {
+    let account = Account::id(native);
+    let window = inventory.portfolio_window;
+    let deadline = window
+        .started_at
+        .as_u64()
+        .checked_add(max_age_ns)
+        .context("mark expiry overflow")?;
+    anyhow::ensure!(
+        inventory.account == account.get_issuers_id()
+            && window.started_at <= window.received_at
+            && window.received_at <= at
+            && at.as_u64() <= deadline
+            && crate::recovery::reported_rub_balance(native)? == balance,
+        "bond mark refresh changed account, balance or observation window"
+    );
+    let mut rows = BTreeMap::new();
+
+    for mut value in values {
+        anyhow::ensure!(
+            value.account == account && value.observed_at <= window.started_at,
+            "bond mark predates reconciled basis"
+        );
+        let quantity = inventory
+            .holdings
+            .iter()
+            .find(|row| row.instrument == value.instrument)
+            .map_or(0, |row| row.quantity);
+        anyhow::ensure!(
+            value.quantity == Decimal::from(quantity),
+            "bond quantity changed during mark refresh"
+        );
+        value.observed_at = at;
+        value.valid_until = deadline.into();
+        let mark = inventory.bond_marks.get(&value.instrument);
+        value.accrued_mark = if value.quantity.is_zero() {
+            Some(0)
+        } else {
+            mark.map(|amounts| amounts.accrued)
+        };
+        value.dirty_mark = if value.quantity.is_zero() {
+            Some(0)
+        } else {
+            mark.map(|amounts| amounts.dirty)
+        };
+        anyhow::ensure!(
+            rows.insert(value.instrument.to_string(), value.to_value())
+                .is_none(),
+            "duplicate bond valuation"
+        );
+    }
+    let info = Params::new(
+        [(
+            ReportedBondValuation::KEY.to_owned(),
+            json!({"instruments":rows}),
+        )]
+        .into_iter()
+        .collect(),
+    );
+    Ok(AccountState::new(
+        account,
+        AccountType::Cash,
+        vec![balance],
+        vec![],
+        true,
+        UUID4::new(),
+        at,
+        at,
+        Some(Currency::RUB()),
+    )
+    .with_info(Some(info)))
+}
+
+// The account cash total includes all instruments and external transfers.
+// Attribute each issue only from its own confirmed operations and coupons.
+impl ReconciledSpotHistory {
+    pub(crate) fn attach_bond_values(
+        &self,
+        event: &mut AccountState,
+        verified: &[VerifiedInstrument],
+        inventory: &AccountObservation,
+        max_age_ns: u64,
+        retained: &[ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        if !self
+            .executions
+            .iter()
+            .any(|execution| execution.bond_cash.is_some())
+        {
+            return Ok(());
+        }
+        let currency = Currency::RUB();
+        let observed_at = event.ts_event;
+        let window = inventory.portfolio_window;
+        anyhow::ensure!(
+            self.account == event.account_id.get_issuers_id()
+                && inventory.account == self.account
+                && event.is_reported
+                && event.base_currency == Some(currency)
+                && self.as_of <= observed_at
+                && window.started_at <= window.received_at
+                && window.received_at <= observed_at
+                && matches!(event.balances.as_slice(), [wallet] if wallet.currency == currency
+                    && wallet.total.as_decimal() == Decimal::try_from_i128_with_scale(self.cash_nanos, 9)?),
+            "bond valuation account or observation mismatch"
+        );
+        inventory.verify_positions(&self.positions)?;
+        let deadline = window
+            .started_at
+            .as_u64()
+            .checked_add(max_age_ns)
+            .context("bond mark expiry overflow")?;
+        let mut fills = HashMap::new();
+        let mut pending = HashSet::new();
+        let mut retained_bonds = HashMap::new();
+        let issues: HashSet<_> = verified
+            .iter()
+            .filter(|item| item.manifest.family == InstrumentFamily::Bond)
+            .map(|item| item.manifest.mapping.instrument)
+            .collect();
+
+        for fact in retained
+            .iter()
+            .filter(|fact| issues.contains(&fact.instrument_id))
+        {
+            anyhow::ensure!(
+                retained_bonds.insert(fact.trade_id, fact).is_none(),
+                "duplicate retained bond trade"
+            );
+        }
+
+        for fact in self.opening_execution_facts(event.account_id, verified)? {
+            if !issues.contains(&fact.instrument_id) {
+                continue;
+            }
+            let mut fill = fact.into_final_report()?;
+
+            if let Some(actual) = retained_bonds.remove(&fill.trade_id) {
+                // Operations may truncate the OrderState time to milliseconds.
+                // Keep the exact native ordering, including ties on partial fills.
+                anyhow::ensure!(
+                    actual.account_id == fill.account_id
+                        && actual.instrument_id == fill.instrument_id
+                        && actual.venue_order_id == fill.venue_order_id
+                        && actual.order_side == fill.order_side
+                        && actual.last_qty == fill.last_qty
+                        && actual.last_px == fill.last_px
+                        && crate::orders::operation_trade_time_matches(
+                            fill.ts_event,
+                            actual.ts_event,
+                            true
+                        ),
+                    "retained bond trade conflicts with confirmed history"
+                );
+                fill.ts_event = actual.ts_event;
+
+                if !matches!(actual.commission, FillCommission::Final(_)) {
+                    pending.insert(fill.instrument_id);
+                }
+            }
+            anyhow::ensure!(
+                fills.insert(fill.trade_id, fill).is_none(),
+                "duplicate bond trade"
+            );
+        }
+        anyhow::ensure!(
+            retained_bonds.is_empty(),
+            "retained bond executions missing from history"
+        );
+        let mut rows = BTreeMap::new();
+
+        for issue in verified
+            .iter()
+            .filter(|item| item.manifest.family == InstrumentFamily::Bond)
+        {
+            let instrument = issue.manifest.mapping.instrument;
+            let mut executions = Vec::new();
+            let mut net = self.bond_income(instrument)?;
+            let income = net;
+            let mut quantity = Decimal::ZERO;
+
+            for execution in self
+                .executions
+                .iter()
+                .filter(|row| row.instrument_id == instrument)
+            {
+                let amounts = execution
+                    .bond_cash
+                    .context("missing bond operation payment")?;
+                let dirty = amounts.dirty()?;
+                let payment = if execution.side == OrderSide::Buy {
+                    -dirty
+                } else {
+                    dirty
+                };
+                net = net
+                    .checked_add(payment)
+                    .and_then(|v| v.checked_sub(execution.commission_nanos))
+                    .context("bond settlement balance overflow")?;
+                let mut legs = Vec::new();
+
+                for trade in &execution.trades {
+                    let fill = fills
+                        .remove(&trade.id)
+                        .context("missing settled bond trade")?;
+                    let units = fill.last_qty.as_decimal();
+                    quantity = quantity
+                        .checked_add(if execution.side == OrderSide::Buy {
+                            units
+                        } else {
+                            -units
+                        })
+                        .context("bond position overflow")?;
+                    legs.push(fill);
+                }
+                executions.push((
+                    legs,
+                    ExactMoney {
+                        currency,
+                        amount_nanos: payment,
+                    },
+                    ExactMoney {
+                        currency,
+                        amount_nanos: amounts.accrued_nanos,
+                    },
+                ));
+            }
+            let Some(last) = executions
+                .iter()
+                .flat_map(|(legs, ..)| legs)
+                .max_by_key(|fill| (fill.ts_event, fill.trade_id))
+            else {
+                continue;
+            };
+            // An aggregate debit cannot finalize an active order's pending
+            // commissions. Other fully settled issues remain independently valued.
+            if pending.contains(&instrument) {
+                continue;
+            }
+            // Only unchanged fixed RUB nominal and one security per lot are
+            // admitted here. Broker executions provide the historical clean
+            // price and accrual. Never substitute today's reference interest.
+            let money = MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::try_new(
+                    1,
+                    u32::from(issue.manifest.mapping.price_precision),
+                )?,
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal: issue.production_bond_nominal()?,
+                    nominal_currency: currency,
+                    nominal_fx: None,
+                },
+            };
+            let (remaining_dirty_basis, realized_net) = settled_basis(
+                executions
+                    .iter()
+                    .map(|(legs, payment, interest)| (legs.as_slice(), *payment, Some(*interest))),
+                |_| Ok(money),
+                income,
+            )?;
+            anyhow::ensure!(
+                last.ts_event <= self.as_of
+                    && quantity == self.positions.get(&instrument).copied().unwrap_or_default()
+                    && net.checked_add(remaining_dirty_basis) == Some(realized_net),
+                "bond basis differs from confirmed operations"
+            );
+            let mark = inventory
+                .bond_marks
+                .get(&instrument)
+                .filter(|_| deadline >= observed_at.as_u64());
+            let value = ReportedBondValuation {
+                account: event.account_id,
+                instrument,
+                currency,
+                quantity,
+                last_trade: last.trade_id,
+                last_fill_at: last.ts_event,
+                observed_at,
+                valid_until: UnixNanos::from(deadline).max(observed_at),
+                remaining_dirty_basis,
+                realized_net,
+                dirty_mark: if quantity.is_zero() {
+                    Some(0)
+                } else {
+                    mark.map(|amounts| amounts.dirty)
+                },
+                accrued_mark: if quantity.is_zero() {
+                    Some(0)
+                } else {
+                    mark.map(|amounts| amounts.accrued)
+                },
+            };
+            anyhow::ensure!(
+                rows.insert(instrument.to_string(), value.to_value())
+                    .is_none(),
+                "duplicate reported bond"
+            );
+        }
+        anyhow::ensure!(fills.is_empty(), "unattributed bond executions");
+        let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
+        info.insert(
+            ReportedBondValuation::KEY.to_owned(),
+            json!({"instruments":rows}).into(),
+        );
+        event.info = Some(Params::from_shared(info));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
+    use nautilus_core::UUID4;
+    use nautilus_model::{
+        accounts::{AccountAny, CashAccount},
+        enums::{AccountType, OmsType, OrderType},
+        financial::TermsBook,
+        identifiers::{AccountId, InstrumentId, Symbol, TraderId, VenueOrderId},
+        instruments::{Bond, InstrumentAny},
+        types::Money,
+    };
+    use nautilus_portfolio::portfolio::Portfolio;
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{
+        accounts::{ObservationWindow, decode},
+        history_recovery::{HistoricalSpotOrder, replay_production},
+    };
+
+    #[rstest]
+    #[case::clean(1011, true)]
+    #[case::dirty(1020, true)]
+    #[case::partial_interest(1015, false)]
+    fn mixed_bond_account_reconciles_cost_income_and_marks(
+        #[case] bond_total: i64,
+        #[case] priced: bool,
+    ) {
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
+        let mut verified = Vec::new();
+        let mut instruments = HashMap::new();
+        let mut securities = Vec::new();
+        let mut rows = Vec::new();
+        let date = "1970-01-01T00:00:00.000000010Z";
+        let mut operations = vec![
+            json!({
+                "id":"deposit","type":"OPERATION_TYPE_INPUT","payment":rub(2000)
+            }),
+            json!({
+                "id":"coupon","type":"OPERATION_TYPE_COUPON","payment":rub(10),
+                "instrumentUid":"A", "positionUid":"pos-A"
+            }),
+        ];
+
+        for (uid, clean, accrued) in [("A", 499, 2), ("B", 510, 3)] {
+            let (mut issue, mut terms) = crate::orders::tests::bond_fixture();
+            let id = InstrumentId::new(Symbol::from(uid), "MOEX".into());
+            terms.instrument = id;
+            issue.manifest.mapping.instrument = id;
+            issue.manifest.mapping.uid = uid.into();
+            issue.manifest.position_uid = format!("pos-{uid}");
+            let book = TermsBook::new(vec![terms]).unwrap();
+            let bond = Bond::new(
+                id,
+                Symbol::from(uid),
+                1.into(),
+                100.into(),
+                2.into(),
+                2.into(),
+                2,
+                &book,
+            )
+            .unwrap();
+            instruments.insert(id, InstrumentAny::Bond(bond));
+            securities.push(json!({"instrumentUid":uid,"positionUid":issue.manifest.position_uid,"balance":"1"}));
+            rows.push(
+                json!({"instrumentUid":uid,"positionUid":issue.manifest.position_uid,
+                "instrumentType":"bond","quantity":{"units":"1"},
+                "currentPrice":rub(clean+1),"currentNkd":rub(accrued+2)}),
+            );
+            operations.push(json!({"id":uid,"type":"OPERATION_TYPE_BUY",
+                "instrumentUid":uid,"positionUid":issue.manifest.position_uid,
+                "quantity":"1","quantityDone":"1","commission":rub(-1),
+                "payment":rub(-clean-accrued),"accruedInt":rub(accrued),
+                "tradesInfo":{"trades":[{"num":format!("trade-{uid}"),
+                "quantity":"1","price":rub(clean),"date":date}]}}));
+            operations.push(json!({"id":format!("fee-{uid}"),"parentOperationId":uid,
+                "type":"OPERATION_TYPE_BROKER_FEE","payment":rub(-1)}));
+            verified.push(issue);
+        }
+
+        for op in &mut operations {
+            op["brokerAccountId"] = json!("account");
+            op["state"] = json!("OPERATION_STATE_EXECUTED");
+            op["date"] = json!(date);
+        }
+        // A broker can report accrued interest below the currency display precision.
+        rows[0]["currentNkd"]["nano"] = json!(1);
+        let mut bonds = rub(bond_total);
+        let mut equity = rub(994 + bond_total);
+
+        if bond_total == 1020 {
+            bonds["nano"] = json!(1);
+            equity["nano"] = json!(1);
+        }
+        let window = ObservationWindow {
+            started_at: 20.into(),
+            received_at: 21.into(),
+        };
+        let inventory = decode(
+            "account",
+            json!({"accountId":"account","money":[rub(994)],"securities":securities}),
+            json!({"accountId":"account","positions":rows,"totalAmountShares":rub(0),
+                "totalAmountEtf":rub(0),"totalAmountCurrencies":rub(994),
+                "totalAmountBonds":bonds,"totalAmountPortfolio":equity}),
+            &verified,
+            (window, window),
+        )
+        .unwrap();
+        let mut history = replay_production(
+            "account",
+            1.into(),
+            19.into(),
+            operations,
+            &inventory,
+            &verified,
+        )
+        .unwrap();
+
+        for uid in ["A", "B"] {
+            history.orders.insert(
+                uid.into(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from(uid),
+                    request_id: format!("request-{uid}"),
+                    order_type: OrderType::Limit,
+                    placed_at: 9.into(),
+                },
+            );
+        }
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let currency = Currency::RUB();
+        let mut event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![inventory.recovery_cash_balance(history.cash_nanos).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            22.into(),
+            22.into(),
+            Some(currency),
+        );
+        history
+            .attach_bond_values(&mut event, &verified, &inventory, 10, &[])
+            .unwrap();
+        let event: AccountState =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        let positions = history
+            .native_positions_for_account(account, TraderId::from("TEST-001"), &instruments)
+            .unwrap();
+        let mut facts = history.opening_execution_facts(account, &verified).unwrap();
+        let pending_issue = facts[0].instrument_id;
+        facts[0].commission = FillCommission::Unknown;
+        let mut partial = event.clone();
+        history
+            .attach_bond_values(&mut partial, &verified, &inventory, 10, &facts)
+            .unwrap();
+
+        for position in &positions {
+            assert_eq!(
+                ReportedBondValuation::resolve(&partial, position, 25.into()).is_some(),
+                position.instrument_id != pending_issue
+            );
+        }
+        let prior = partial.info.clone();
+        facts[0].ts_event = 11.into();
+        assert!(
+            history
+                .attach_bond_values(&mut partial, &verified, &inventory, 10, &facts)
+                .is_err()
+        );
+        assert_eq!(partial.info, prior);
+        let values = positions
+            .iter()
+            .map(|position| {
+                let value = ReportedBondValuation::resolve(&event, position, 35.into()).unwrap();
+                assert!(value.dirty_mark.is_none());
+                value
+            })
+            .collect::<Vec<_>>();
+        let mut fresh = inventory.clone();
+        fresh.portfolio_window = ObservationWindow {
+            started_at: 35.into(),
+            received_at: 36.into(),
+        };
+        let native = AccountAny::Cash(CashAccount::new(event.clone(), false, false));
+        let mut changed = fresh.clone();
+        changed.holdings[0].quantity += 1;
+        assert!(
+            renew_marks(
+                &native,
+                event.balances[0],
+                37.into(),
+                &changed,
+                10,
+                values.clone()
+            )
+            .is_err()
+        );
+
+        for mark in fresh.bond_marks.values_mut() {
+            mark.dirty += 1_000_000_000;
+        }
+        let renewed = renew_marks(
+            &native,
+            event.balances[0],
+            37.into(),
+            &fresh,
+            10,
+            values.clone(),
+        )
+        .unwrap();
+        assert!(renew_marks(&native, event.balances[0], 46.into(), &fresh, 10, values).is_err());
+
+        for position in &positions {
+            let before = ReportedBondValuation::resolve(&event, position, 25.into()).unwrap();
+            let after = ReportedBondValuation::resolve(&renewed, position, 38.into()).unwrap();
+            assert_eq!(before.realized_net, after.realized_net);
+            assert_eq!(before.remaining_dirty_basis, after.remaining_dirty_basis);
+            assert_eq!(
+                before.dirty_mark.map(|amount| amount + 1_000_000_000),
+                after.dirty_mark
+            );
+            assert_eq!(after.valid_until, UnixNanos::from(45));
+        }
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(event, false, false)))
+            .unwrap();
+
+        for instrument in instruments.into_values() {
+            cache.add_instrument(instrument).unwrap();
+        }
+
+        for position in positions {
+            cache
+                .add_position_without_order(&position, OmsType::Netting)
+                .unwrap();
+        }
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(25.into());
+        let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
+        let a = InstrumentId::from("A.MOEX");
+        let b = InstrumentId::from("B.MOEX");
+
+        assert_eq!(
+            portfolio.bond_mark_values(&account),
+            priced.then(|| (
+                Money::from("1011 RUB"),
+                Money::from_str_exact("9.000000001 RUB").unwrap()
+            ))
+        );
+        let snapshot = portfolio.build_snapshot(&account).unwrap();
+        assert_eq!(snapshot.is_stale, !priced);
+        assert_eq!(snapshot.realized_pnls, vec![Money::from("8 RUB")]);
+
+        if priced {
+            assert_eq!(
+                snapshot.total_equity,
+                vec![Money::from_str_exact("2014.000000001 RUB").unwrap()]
+            );
+            assert_eq!(
+                snapshot.unrealized_pnls,
+                vec![Money::from_str_exact("6.000000001 RUB").unwrap()]
+            );
+            assert_eq!(
+                portfolio.mark_values(&a.venue, Some(&account))[&currency],
+                Money::from_str_exact("1020.000000001 RUB").unwrap()
+            );
+            assert_eq!(
+                portfolio.equity(&a.venue, Some(&account))[&currency],
+                Money::from_str_exact("2014.000000001 RUB").unwrap()
+            );
+            assert_eq!(
+                portfolio
+                    .total_pnls(&a.venue, Some(&account), None)
+                    .unwrap()[&currency],
+                Money::from_str_exact("14.000000001 RUB").unwrap()
+            );
+        } else {
+            assert_eq!(snapshot.unpriced_instruments, vec![a, b]);
+            assert_eq!(
+                portfolio.missing_price_instruments(&a.venue, Some(&account)),
+                vec![a, b]
+            );
+        }
+        assert_eq!(portfolio.realized_pnl(&a), Some(Money::from("9 RUB")));
+        assert_eq!(portfolio.realized_pnl(&b), Some(Money::from("-1 RUB")));
+        assert_eq!(
+            portfolio.net_exposure(&a, None, Some(&account), None),
+            priced.then(|| Money::from_str_exact("504.000000001 RUB").unwrap())
+        );
+        assert_eq!(
+            portfolio.net_exposure(&b, None, Some(&account), None),
+            priced.then(|| Money::from("516 RUB"))
+        );
+        assert_eq!(
+            portfolio.total_pnl(&a),
+            priced.then(|| Money::from_str_exact("12.000000001 RUB").unwrap())
+        );
+        assert_eq!(
+            portfolio.total_pnl(&b),
+            priced.then(|| Money::from("2 RUB"))
+        );
+    }
+}

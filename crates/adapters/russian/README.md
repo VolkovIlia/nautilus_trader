@@ -172,7 +172,7 @@ The native BacktestEngine now supports explicit scheduled module deadlines even 
 
 ### Checked native bond definition
 
-The model exports `instruments::Bond` as a distinct checked Rust definition with `InstrumentClass::Bond`, explicit activation/maturity, identity, lot and quoted tick. Its consideration method checks both trade and settlement terms, allows outstanding nominal revisions, and refuses changes to currency, lot or tick without a new definition. `VerifiedInstrument::bond_definition` revalidates retained T-Bank nominal/identity evidence before construction; activation and maturity still require an independent source. Current observations cannot be used for earlier trades. Same-currency, integral bonds only; settlement at or after maturity is refused pending a redemption lifecycle. This type is deliberately not yet an `InstrumentAny` variant and cannot enter the matching engine, account or portfolio until clean-percent matching and dirty cash settlement are wired end to end. No equity surrogate, production trading or coupon/redemption cash posting is enabled.
+The model exports `instruments::Bond` as a distinct checked Rust definition with `InstrumentClass::Bond`, explicit activation/maturity, identity, lot and quoted tick. Its consideration method checks both trade and settlement terms, allows outstanding nominal revisions, and refuses changes to currency, lot or tick without a new definition. `VerifiedInstrument::bond_definition` revalidates retained T-Bank nominal/identity evidence before construction; activation and maturity still require an independent source. Current observations cannot be used for earlier trades. Same-currency, integral bonds only; settlement at or after maturity is refused pending a redemption lifecycle. Use `InstrumentAny::Bond` for native matching and portfolio accounting. The broker-reported route below requires independently confirmed operations for cash postings.
 
 ### Settled bond fill and valuation boundary
 
@@ -762,8 +762,27 @@ A missing or stale mark, a mismatch with the broker's bond total, an isolated
 price override or an unsupported conversion leaves open-position valuation
 unavailable. Query the account for a new observation. A missing mark does
 not invalidate settled income. These queries require no extra strategy
-callbacks. The dedicated sandbox account does not establish valuation support
-for a production account holding several issues.
+callbacks. In a strategy, `self.portfolio.bond_mark_values(account_id)`
+returns `(clean, accrued)` as two `Money` values, or `None` without a complete
+breakdown. Their sum gives the dirty bond value. The Rust method takes an
+`&AccountId`. For aggregate equity, check `snapshot.is_stale` and
+`snapshot.unpriced_instruments` before using the result.
+
+The production cash client values each eligible fixed-nominal RUB issue in
+the reconciliation scope, including holdings outside the order scope. It
+matches the sum of clean or dirty values to the broker bond total and checks
+the entire portfolio against cash and securities. Missing final fees defer
+valuation of the affected issue. With unchanged holdings, wallet and journal,
+automatic refresh reuses settled cost and income and replaces the marks.
+A balance change or an explicit account query requires history reconciliation.
+Before the first local order, a new confirmed coupon can extend the journal
+baseline only if earlier operations, orders and holdings are unchanged and
+the coupon exactly accounts for the cash increase. After local trading starts,
+the journal stores subsequent credits separately from the opening wallet.
+A replay that drops a confirmed credit or changes its issue or amount blocks
+reconciliation. Multi-issue coverage has
+been exercised with synthetic broker observations. The dedicated sandbox
+account covers one issue.
 
 ```bash
 python/.venv/bin/python examples/live/russian/sandbox_class_live.py \

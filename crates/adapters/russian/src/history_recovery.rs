@@ -61,6 +61,49 @@ pub(crate) struct BondCouponPosting {
     amount_nanos: i128,
 }
 
+// Opening history owns the original wallet. Subsequent receipts must remain
+// immutable even when the journal has advanced beyond that opening cut.
+pub(crate) fn verify_coupon_postings(
+    prior: &[BondCouponPosting],
+    since: UnixNanos,
+    next: &[BondCouponPosting],
+    as_of: UnixNanos,
+    mut cash: i128,
+) -> anyhow::Result<i128> {
+    anyhow::ensure!(since <= as_of, "coupon history moved backwards");
+    let mut baseline_coupons: HashMap<_, _> = prior
+        .iter()
+        .map(|posting| (posting.operation_id.as_str(), posting))
+        .collect();
+
+    let mut seen = HashSet::new();
+
+    for posting in next {
+        anyhow::ensure!(
+            seen.insert(&posting.operation_id) && posting.at <= as_of,
+            "duplicate or future coupon credit"
+        );
+
+        if let Some(prior) = baseline_coupons.remove(posting.operation_id.as_str()) {
+            anyhow::ensure!(prior == posting, "confirmed coupon changed");
+        } else {
+            anyhow::ensure!(
+                posting.at >= since && posting.amount_nanos > 0,
+                "invalid new broker coupon"
+            );
+            cash = cash
+                .checked_add(posting.amount_nanos)
+                .context("coupon cash overflow")?;
+        }
+    }
+    anyhow::ensure!(
+        baseline_coupons.is_empty(),
+        "broker history omitted a confirmed coupon"
+    );
+
+    Ok(cash)
+}
+
 /// Independently queried broker order identity and order terms.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -96,6 +139,16 @@ fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
 }
 
 impl ReconciledSpotHistory {
+    pub(crate) fn bond_income(&self, instrument: InstrumentId) -> anyhow::Result<i128> {
+        self.bond_coupons
+            .iter()
+            .filter(|row| row.instrument_id == instrument)
+            .try_fold(0_i128, |sum, row| {
+                sum.checked_add(row.amount_nanos)
+                    .context("bond coupon total overflow")
+            })
+    }
+
     pub(crate) fn verify_replay(&self, next: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.account == next.account
@@ -108,6 +161,17 @@ impl ReconciledSpotHistory {
             "sandbox execution history changed between reconciliation cuts"
         );
         Ok(())
+    }
+
+    pub(crate) fn verify_coupon_extension(&self, next: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.executions == next.executions
+                && self.orders == next.orders
+                && self.positions == next.positions
+                && self.bond_coupons.len() < next.bond_coupons.len(),
+            "coupon credit changed opening trades or positions"
+        );
+        self.verify_retained_extension(next, &[], &HashSet::new())
     }
 
     pub(crate) fn verify_retained_extension(
@@ -132,30 +196,13 @@ impl ReconciledSpotHistory {
             retained.len() == facts.len(),
             "duplicate retained trade identity"
         );
-        let mut cash = self.cash_nanos;
-        let mut baseline_coupons: HashMap<_, _> = self
-            .bond_coupons
-            .iter()
-            .map(|posting| (posting.operation_id.as_str(), posting))
-            .collect();
-
-        for posting in &next.bond_coupons {
-            if let Some(prior) = baseline_coupons.remove(posting.operation_id.as_str()) {
-                anyhow::ensure!(prior == posting, "confirmed opening coupon changed");
-            } else {
-                anyhow::ensure!(
-                    posting.at >= self.as_of && posting.amount_nanos > 0,
-                    "invalid new broker coupon"
-                );
-                cash = cash
-                    .checked_add(posting.amount_nanos)
-                    .context("coupon cash overflow")?;
-            }
-        }
-        anyhow::ensure!(
-            baseline_coupons.is_empty(),
-            "broker history omitted a confirmed coupon"
-        );
+        let mut cash = verify_coupon_postings(
+            &self.bond_coupons,
+            self.as_of,
+            &next.bond_coupons,
+            next.as_of,
+            self.cash_nanos,
+        )?;
 
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
@@ -1051,7 +1098,7 @@ mod tests {
             currency_rows: vec![],
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
-            bond_dirty_mark: None,
+            bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
         let operations = vec![
@@ -1124,6 +1171,58 @@ mod tests {
         baseline
             .verify_retained_extension(&history, &[fact], &HashSet::new())
             .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coupon.jsonl");
+        let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+        let mut before = history.clone();
+        let credit = before.bond_coupons.pop().unwrap();
+        before.as_of = credit.at;
+        before.cash_nanos -= credit.amount_nanos;
+        journal.retain_rest_spot_baseline(before.clone()).unwrap();
+        let mut conflict = history.clone();
+        conflict.cash_nanos += 1;
+        assert!(journal.retain_rest_spot_baseline(conflict).is_err());
+        let mut duplicate = history.clone();
+        duplicate.cash_nanos += credit.amount_nanos;
+        duplicate.bond_coupons.push(credit);
+        assert!(journal.retain_rest_spot_baseline(duplicate).is_err());
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let mut journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
+        before.as_of = history.as_of;
+        assert!(journal.retain_rest_spot_baseline(before).is_err());
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+
+        // A confirmed credit after local trading must not disappear or change
+        // attribution on restart, even if the cash total remains unchanged.
+        journal
+            .admit_submit(crate::orders::tests::prepared())
+            .unwrap();
+        let mut later = history.clone();
+        let mut posting = later.bond_coupons[0].clone();
+        posting.operation_id = "next-coupon".into();
+        posting.at = end;
+        later.cash_nanos += posting.amount_nanos;
+        later.bond_coupons.push(posting);
+        later.as_of = UnixNanos::from(end.as_u64() + 1);
+        journal.retain_spot_coupons(&later).unwrap();
+        drop(journal);
+        let len = path.metadata().unwrap().len();
+        let mut journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
+        journal.retain_spot_coupons(&later).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), len);
+        let mut omitted = history.clone();
+        omitted.as_of = later.as_of;
+        assert!(journal.verify_spot_coupons(&omitted).is_err());
+        let mut revised = later.clone();
+        revised.bond_coupons[1].instrument_id = InstrumentId::from("OTHER.MOEX");
+        assert!(journal.retain_spot_coupons(&revised).is_err());
+        assert_eq!(
+            journal.rest_spot_baseline().unwrap().cash_nanos,
+            history.cash_nanos
+        );
+        journal.verify_spot_coupons(&later).unwrap();
+
         let mut wrong = operations;
         wrong[1]["accruedInt"] = money("2", 340_000_000);
         assert!(replay_production("account", open, end, wrong, &inventory, &[verified]).is_err());
@@ -1270,7 +1369,7 @@ mod tests {
             currency_rows: vec![],
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
-            bond_dirty_mark: None,
+            bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
         let mut operations = vec![

@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     common::segment,
     financial_stream::{FinancialObservation, FinancialPayload},
+    history_recovery::{BondCouponPosting, ReconciledSpotHistory, verify_coupon_postings},
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
     reports::MatchedCosts,
@@ -58,6 +59,12 @@ enum Record {
     PrivateState(PrivateOrderState),
     PrivateFinancial(FinancialObservation),
     RestSpotBaseline(Box<crate::history_recovery::ReconciledSpotHistory>),
+    RestSpotCouponCredit(Box<crate::history_recovery::ReconciledSpotHistory>),
+    RestSpotCoupons {
+        account: String,
+        as_of: UnixNanos,
+        postings: Vec<BondCouponPosting>,
+    },
     Costs {
         request_id: UUID4,
         matched: MatchedCosts,
@@ -197,6 +204,7 @@ pub struct OrderJournal {
     execution_conflict: Option<ExecutionConflictEvidence>,
     verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
     rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
+    retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
     replacements: HashMap<UUID4, UUID4>,
@@ -247,6 +255,7 @@ impl OrderJournal {
             execution_conflict: None,
             verified_fee_correction: None,
             rest_spot_baseline: None,
+            retained_coupons: None,
             entries: HashMap::new(),
             clients: HashMap::new(),
             replacements: HashMap::new(),
@@ -402,6 +411,53 @@ impl OrderJournal {
         self.rest_spot_baseline.as_deref()
     }
 
+    fn confirmed_coupons(&self) -> Option<(UnixNanos, &[BondCouponPosting])> {
+        let baseline = self.rest_spot_baseline.as_ref()?;
+        Some(match &self.retained_coupons {
+            Some((at, rows)) => (*at, rows),
+            None => (baseline.as_of, &baseline.bond_coupons),
+        })
+    }
+
+    pub(crate) fn verify_spot_coupons(
+        &self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let Some((at, prior)) = self.confirmed_coupons() else {
+            return Ok(());
+        };
+
+        if prior.is_empty() && history.bond_coupons.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(history.account == self.account, "coupon account changed");
+        verify_coupon_postings(prior, at, &history.bond_coupons, history.as_of, 0)?;
+        Ok(())
+    }
+
+    pub(crate) fn retain_spot_coupons(
+        &mut self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        self.verify_spot_coupons(history)?;
+
+        if self.entries.is_empty() {
+            return self.retain_rest_spot_baseline(history.clone());
+        }
+        let (_, prior) = self
+            .confirmed_coupons()
+            .context("missing coupon baseline")?;
+
+        if history.bond_coupons.len() == prior.len() {
+            return Ok(());
+        }
+        self.commit(Record::RestSpotCoupons {
+            account: history.account.clone(),
+            as_of: history.as_of,
+            postings: history.bond_coupons.clone(),
+        })
+    }
+
     pub(crate) fn retain_rest_spot_baseline(
         &mut self,
         history: crate::history_recovery::ReconciledSpotHistory,
@@ -413,6 +469,9 @@ impl OrderJournal {
         );
 
         if let Some(prior) = &self.rest_spot_baseline {
+            if history.bond_coupons.len() > prior.bond_coupons.len() {
+                return self.commit(Record::RestSpotCouponCredit(Box::new(history)));
+            }
             prior.verify_replay(&history)?;
             anyhow::ensure!(
                 prior.orders == history.orders,
@@ -1511,6 +1570,35 @@ impl OrderJournal {
                     "invalid production instrument scope extension"
                 );
             }
+            Record::RestSpotCoupons {
+                account,
+                as_of,
+                postings,
+            } => {
+                self.require_consistent_executions()?;
+                let (since, prior) = self
+                    .confirmed_coupons()
+                    .context("missing coupon baseline")?;
+                anyhow::ensure!(
+                    !self.entries.is_empty()
+                        && account == &self.account
+                        && postings.len() > prior.len(),
+                    "invalid retained coupon history"
+                );
+                verify_coupon_postings(prior, since, postings, *as_of, 0)?;
+            }
+            Record::RestSpotCouponCredit(history) => {
+                self.require_consistent_executions()?;
+                let prior = self
+                    .rest_spot_baseline
+                    .as_ref()
+                    .context("missing opening history")?;
+                anyhow::ensure!(
+                    self.entries.is_empty(),
+                    "coupon baseline after local orders"
+                );
+                prior.verify_coupon_extension(history)?;
+            }
             Record::RestSpotBaseline(history) => {
                 self.require_consistent_executions()?;
                 anyhow::ensure!(
@@ -2084,7 +2172,12 @@ impl OrderJournal {
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
             }
-            Record::RestSpotBaseline(history) => {
+            Record::RestSpotCoupons {
+                as_of, postings, ..
+            } => {
+                self.retained_coupons = Some((as_of, postings));
+            }
+            Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
                 self.rest_spot_baseline = Some(history);
             }
             Record::Submit(order) => {

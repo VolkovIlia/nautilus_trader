@@ -70,6 +70,8 @@ pub struct BondAccountSnapshot {
     pub realized_nanos: i128,
     pub unrealized_nanos: i128,
     pub exposures: Vec<BondExposure>,
+    /// Marked components before netting trade-date and settled quantities.
+    pub bond_values: crate::mixed::MixedBondValues,
 }
 
 fn add(a: i128, b: i128) -> anyhow::Result<i128> {
@@ -154,6 +156,7 @@ pub fn value_account(
         );
     }
     let mut values = BTreeMap::new();
+    let mut bond_values = crate::mixed::MixedBondValues::default();
     let mut used = HashSet::new();
 
     for (position_id, position) in projection.positions() {
@@ -168,11 +171,17 @@ pub fn value_account(
         let mark = index.get(&id).context("missing open bond mark")?;
         used.insert(id);
         projection.validate_bond_mark(book, position_id, &mark.quote)?;
-        let value = exact(
-            mark.bond
-                .consideration(book, &mark.quote, qty, QuantityUnit::Native)?
-                .dirty()?,
-            currency,
+        let amounts = mark
+            .bond
+            .consideration(book, &mark.quote, qty, QuantityUnit::Native)?;
+        let value = exact(amounts.dirty()?, currency)?;
+        bond_values.settled_clean_nanos = add(
+            bond_values.settled_clean_nanos,
+            exact(amounts.clean, currency)?,
+        )?;
+        bond_values.settled_accrued_nanos = add(
+            bond_values.settled_accrued_nanos,
+            exact(amounts.accrued, currency)?,
         )?;
         entry.settled_quantity = entry
             .settled_quantity
@@ -194,17 +203,25 @@ pub fn value_account(
             "mark predates confirmed trade"
         );
         let entry = values.entry(id).or_insert_with(|| exposure(id));
-        let magnitude = exact(
-            mark.bond
-                .consideration(book, &mark.quote, pending.delta.abs(), QuantityUnit::Native)?
-                .dirty()?,
-            currency,
+        let amounts = mark.bond.consideration(
+            book,
+            &mark.quote,
+            pending.delta.abs(),
+            QuantityUnit::Native,
         )?;
-        let marked = if pending.delta > Decimal::ZERO {
-            magnitude
-        } else {
-            sub(0, magnitude)?
+        let signed = |money| {
+            let value = exact(money, currency)?;
+            if pending.delta > Decimal::ZERO {
+                Ok(value)
+            } else {
+                sub(0, value)
+            }
         };
+        let marked = signed(amounts.dirty()?)?;
+        bond_values.pending_clean_nanos =
+            add(bond_values.pending_clean_nanos, signed(amounts.clean)?)?;
+        bond_values.pending_accrued_nanos =
+            add(bond_values.pending_accrued_nanos, signed(amounts.accrued)?)?;
         let consideration = exact(
             pending
                 .quote
@@ -275,6 +292,7 @@ pub fn value_account(
         realized_nanos: realized,
         unrealized_nanos: unrealized,
         exposures: values.into_values().collect(),
+        bond_values,
     })
 }
 

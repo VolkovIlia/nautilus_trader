@@ -103,6 +103,7 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
+    dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
     mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
     dated_mixed_observation_accounts: AHashMap<AccountId, AHashSet<InstrumentId>>,
@@ -196,6 +197,24 @@ enum MarkValueMode {
     Premium,
 }
 
+// Broker bond marks and credited cash can be finer than display precision.
+// Preserve native units only in the currencies carrying those amounts.
+#[derive(Default)]
+struct MarkCoverage {
+    has_positions: bool,
+    exact: AHashSet<Currency>,
+}
+
+impl MarkCoverage {
+    fn money(&self, amount: Decimal, currency: Currency) -> CorrectnessResult<Money> {
+        if self.exact.contains(&currency) {
+            Money::from_decimal_exact(amount, currency)
+        } else {
+            Money::from_decimal(amount, currency)
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnrealizedPnlError {
     MissingInput,
@@ -246,6 +265,7 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
+            dated_bond_values: AHashMap::new(),
             mixed_instrument_values: AHashMap::new(),
             dated_futures_observation_accounts: AHashMap::new(),
             dated_mixed_observation_accounts: AHashMap::new(),
@@ -286,6 +306,7 @@ impl PortfolioState {
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
         self.mixed_instrument_values.clear();
+        self.dated_bond_values.clear();
         self.dated_snapshot_revisions.clear();
         // Explicit account registration is configuration retained across backtest resets.
         self.pre_position_fill_events.clear();
@@ -936,6 +957,9 @@ impl Portfolio {
         state
             .dated_snapshot_revisions
             .insert(account_id, exact.revision);
+        state
+            .dated_bond_values
+            .insert(account_id, (exact.currency, exact.bond_values));
         drop(state);
         drop(account);
         drop(cache);
@@ -1527,6 +1551,80 @@ impl Portfolio {
         Some(total_pnls)
     }
 
+    /// Return the account's clean bond value and accrued interest, in that order.
+    ///
+    /// Includes signed unsettled trades in dated simulations. Both amounts are in
+    /// the reporting currency. Missing or expired observations return `None`
+    /// for the whole account, including legacy marks without a breakdown.
+    #[must_use]
+    pub fn bond_mark_values(&self, account_id: &AccountId) -> Option<(Money, Money)> {
+        let now = self.clock.borrow().timestamp_ns();
+        let state = self.inner.borrow();
+        let (currency, clean, accrued) = if state.bond_snapshot_accounts.contains(account_id)
+            || state.mixed_snapshot_accounts.contains(account_id)
+        {
+            let snapshot = state.current_dated_snapshot(*account_id, now)?;
+
+            if snapshot.is_stale {
+                return None;
+            }
+            let &(currency, marks) = state.dated_bond_values.get(account_id)?;
+            (
+                currency,
+                marks
+                    .settled_clean_nanos
+                    .checked_add(marks.pending_clean_nanos)?,
+                marks
+                    .settled_accrued_nanos
+                    .checked_add(marks.pending_accrued_nanos)?,
+            )
+        } else {
+            let cache = self.cache.borrow();
+            let account = cache.account(account_id)?;
+            let event = account.events_ref().last()?;
+
+            if account.calculated_account_state()
+                || !event.is_reported
+                || event.account_id != *account_id
+            {
+                return None;
+            }
+            let reported = event.info.as_ref()?.get(ReportedBondValuation::KEY)?;
+            let expected = match reported.get("instruments") {
+                Some(rows) => rows.as_object()?.len(),
+                None => 1,
+            };
+            let mut seen = AHashSet::new();
+            let currency = event.base_currency?;
+            let mut clean = 0_i128;
+            let mut accrued = 0_i128;
+
+            for position in cache.positions(None, None, None, Some(account_id), None) {
+                if position.instrument_class != InstrumentClass::Bond {
+                    continue;
+                }
+                let row = ReportedBondValuation::resolve(event, &position, now)?;
+
+                if row.currency != currency || !seen.insert(row.instrument) {
+                    return None;
+                }
+                let interest = row.accrued_mark?;
+                clean = clean.checked_add(row.dirty_mark?.checked_sub(interest)?)?;
+                accrued = accrued.checked_add(interest)?;
+            }
+
+            if seen.is_empty() || seen.len() != expected {
+                return None;
+            }
+            (currency, clean, accrued)
+        };
+        let money = |nanos| {
+            Money::from_decimal_exact(Decimal::try_from_i128_with_scale(nanos, 9).ok()?, currency)
+                .ok()
+        };
+        Some((money(clean)?, money(accrued)?))
+    }
+
     /// Returns the per-currency mark-to-market value of open positions at the given venue.
     ///
     /// For each open position the valuation uses the portfolio's internal price
@@ -1577,7 +1675,7 @@ impl Portfolio {
                 .unwrap_or_default();
         }
 
-        let (mut equity, is_margin) = {
+        let (mut equity, is_margin, reported_currency) = {
             let cache = self.cache.borrow();
             let account = match account_id {
                 Some(id) => cache.account(id),
@@ -1597,7 +1695,21 @@ impl Portfolio {
                         .into_iter()
                         .map(|(c, m)| (c, m.as_decimal()))
                         .collect();
-                    (equity, matches!(&*account, AccountAny::Margin(_)))
+                    let reported_currency = account
+                        .events_ref()
+                        .last()
+                        .filter(|event| {
+                            event.is_reported
+                                && event.info.as_ref().is_some_and(|info| {
+                                    info.contains_key(ReportedBondValuation::KEY)
+                                })
+                        })
+                        .and_then(|event| event.base_currency);
+                    (
+                        equity,
+                        matches!(&*account, AccountAny::Margin(_)),
+                        reported_currency,
+                    )
                 }
                 None => return IndexMap::new(),
             }
@@ -1610,25 +1722,24 @@ impl Portfolio {
             } else {
                 self.clear_missing_price_state(*venue, account_id.copied());
             }
-        } else if self.accumulate_mark_values(
+            return decimal_map_to_money(equity, Money::from_decimal_native).unwrap_or_default();
+        }
+        let mut coverage = self.accumulate_mark_values(
             *venue,
             account_id,
             &mut equity,
             &mut unpriced,
             MarkValueMode::Equity,
-        ) {
+        );
+
+        if coverage.has_positions {
             self.update_missing_price_state(*venue, account_id.copied(), &unpriced);
         } else {
             self.clear_missing_price_state(*venue, account_id.copied());
         }
-
-        let amount_to_money = if is_margin {
-            Money::from_decimal_native
-        } else {
-            Money::from_decimal
-        };
-
-        decimal_map_to_money(equity, amount_to_money).unwrap_or_default()
+        coverage.exact.extend(reported_currency);
+        decimal_map_to_money(equity, |amount, currency| coverage.money(amount, currency))
+            .unwrap_or_default()
     }
 
     /// Builds a [`PortfolioSnapshot`] for the given account at the current clock time.
@@ -1869,6 +1980,7 @@ impl Portfolio {
         for venue in open_venues.iter().chain(&variation_venues) {
             let mut values = IndexMap::new();
             let mut venue_unpriced = AHashSet::new();
+            let mut coverage = MarkCoverage::default();
 
             match account {
                 AccountAny::Margin(_) => {
@@ -1880,7 +1992,7 @@ impl Portfolio {
                     );
                 }
                 AccountAny::Cash(_) | AccountAny::Betting(_) | AccountAny::Wallet(_) => {
-                    self.accumulate_mark_values(
+                    coverage = self.accumulate_mark_values(
                         *venue,
                         Some(&account_id),
                         &mut values,
@@ -1900,7 +2012,10 @@ impl Portfolio {
                 continue;
             }
 
-            for money in decimal_map_to_money(values, Money::from_decimal)?.into_values() {
+            for money in
+                decimal_map_to_money(values, |amount, currency| coverage.money(amount, currency))?
+                    .into_values()
+            {
                 checked_add_money_map(&mut equity, money, "snapshot equity")?;
             }
         }
@@ -2095,13 +2210,17 @@ impl Portfolio {
         let mut values: IndexMap<Currency, Decimal> = IndexMap::new();
         let mut unpriced: AHashSet<InstrumentId> = AHashSet::new();
 
-        if self.accumulate_mark_values(venue, account_id, &mut values, &mut unpriced, mode) {
+        let coverage =
+            self.accumulate_mark_values(venue, account_id, &mut values, &mut unpriced, mode);
+
+        if coverage.has_positions {
             self.update_missing_price_state(venue, account_id.copied(), &unpriced);
         } else {
             self.clear_missing_price_state(venue, account_id.copied());
         }
 
-        decimal_map_to_money(values, Money::from_decimal).unwrap_or_default()
+        decimal_map_to_money(values, |amount, currency| coverage.money(amount, currency))
+            .unwrap_or_default()
     }
 
     fn accumulate_margin_equity(
@@ -2247,9 +2366,6 @@ impl Portfolio {
         has_variation
     }
 
-    // Returns `true` if at least one open position was seen (priced or not),
-    // `false` if the venue is flat. Unpriced instruments are written to
-    // `unpriced` for the caller to flow into `update_missing_price_state`.
     fn accumulate_mark_values(
         &self,
         venue: Venue,
@@ -2257,14 +2373,18 @@ impl Portfolio {
         values: &mut IndexMap<Currency, Decimal>,
         unpriced: &mut AHashSet<InstrumentId>,
         mode: MarkValueMode,
-    ) -> bool {
+    ) -> MarkCoverage {
         let cache = self.cache.borrow();
         let mut positions = cache.positions_open(Some(&venue), None, None, account_id, None);
 
         if positions.is_empty() {
-            return false;
+            return MarkCoverage::default();
         }
 
+        let mut coverage = MarkCoverage {
+            has_positions: true,
+            exact: AHashSet::new(),
+        };
         let valuation_account = account_id.map_or_else(
             || {
                 cache
@@ -2369,12 +2489,16 @@ impl Portfolio {
                 (Decimal::ONE, cost_currency)
             };
 
+            if position.instrument_class == InstrumentClass::Bond && currency == cost_currency {
+                coverage.exact.insert(currency);
+            }
+
             // Sum exact Decimals; the caller rounds once so sub-precision positions survive
             let value = notional.as_decimal() * xrate * sign;
             *values.entry(currency).or_insert(Decimal::ZERO) += value;
         }
 
-        true
+        coverage
     }
 
     #[must_use]
@@ -3636,8 +3760,8 @@ impl Portfolio {
         if account.calculated_account_state() {
             return None;
         }
-        let state = account.last_event()?;
-        ReportedBondValuation::resolve(&state, position, self.clock.borrow().timestamp_ns())
+        let state = account.events_ref().last()?;
+        ReportedBondValuation::resolve(state, position, self.clock.borrow().timestamp_ns())
     }
 
     fn calculate_unrealized_pnl_result(
@@ -6179,6 +6303,7 @@ mod tests {
             remaining_dirty_basis: 2_382_000_000_000,
             realized_net: -748_830_000,
             dirty_mark: Some(2_381_940_000_000),
+            accrued_mark: Some(5_940_000_000),
         };
         let cash = Money::from("2000 RUB");
         let event = AccountState::new(
@@ -6281,7 +6406,12 @@ mod tests {
                 .realized_pnl_for_account(&instrument, Some(&account_id), Some(Currency::USD()))
                 .is_none()
         );
+        assert_eq!(
+            portfolio.bond_mark_values(&account_id),
+            Some((Money::from("2376 RUB"), Money::from("5.94 RUB")))
+        );
         clock.borrow_mut().set_time(31.into());
+        assert_eq!(portfolio.bond_mark_values(&account_id), None);
         assert!(portfolio.unrealized_pnl(&instrument).is_none());
         assert!(
             portfolio
@@ -6457,6 +6587,10 @@ mod tests {
             .record_bond_snapshot(account_id, &projection, &book, &[mark], 0)
             .unwrap();
         assert_eq!(snapshot.equity_nanos, 2_020_320_000_000);
+        assert_eq!(
+            portfolio.bond_mark_values(&account_id),
+            Some((Money::from("1600 RUB"), Money::from("30 RUB")))
+        );
         assert_eq!(portfolio.snapshots(&account_id).len(), 2);
         assert_eq!(
             portfolio.build_snapshot(&account_id).unwrap().total_equity,
@@ -6814,12 +6948,28 @@ mod tests {
         {
             let mut state = portfolio.inner.borrow_mut();
             state.mixed_snapshot_accounts.insert(id);
+            state.dated_bond_values.insert(
+                id,
+                (
+                    Currency::RUB(),
+                    crate::mixed::MixedBondValues {
+                        settled_clean_nanos: 80_000_000_000,
+                        settled_accrued_nanos: 2_000_000_000,
+                        pending_clean_nanos: -40_000_000_000,
+                        pending_accrued_nanos: -1_000_000_000,
+                    },
+                ),
+            );
             state.dated_snapshot_revisions.insert(id, 1);
             state
                 .mixed_position_revisions
                 .insert(id, ("dataset".into(), 1));
             push_bounded(&mut state.portfolio_snapshots, id, event, 2);
         }
+        assert_eq!(
+            portfolio.bond_mark_values(&id),
+            Some((Money::from("40 RUB"), Money::from("1 RUB")))
+        );
         assert!(portfolio.build_snapshot(&id).is_some());
         assert_eq!(
             portfolio.equity(&id.get_issuer(), None)[&Currency::RUB()],
@@ -6830,6 +6980,7 @@ mod tests {
             .borrow_mut()
             .mixed_position_revisions
             .insert(id, ("dataset".into(), 2));
+        assert_eq!(portfolio.bond_mark_values(&id), None);
         assert!(portfolio.build_snapshot(&id).is_none());
         assert!(portfolio.equity(&id.get_issuer(), None).is_empty());
         assert_eq!(portfolio.snapshots(&id).len(), 1);

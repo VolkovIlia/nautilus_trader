@@ -18,7 +18,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
 | BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
-| Portfolio          | [Portfolio](../../portfolio/src/portfolio/mixed_snapshots.rs) publishes mixed valuations and feeds standard equity returns and total PnL.                                                 | Extend the dated bond breakdown from backtest results to live reports. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                         |
+| Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) handles historical and forward bars. The supervised broker example retains lifecycle and probe hooks.                     | Run identical strategy configuration apart from clock, data, account and execution bindings on all three environments. Include open orders and positions across restart.                                 |
 | OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Prove local OCO and bracket acceptance and restart against sandbox. Production contingent orders, OUO and broker-side lists remain unsupported.                                                          |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
@@ -289,7 +289,14 @@ At a scheduled valuation, standard Rust and Python portfolio queries expose
 realized, unrealized and total PnL by instrument and account in RUB.
 `net_exposure` uses the magnitude of the signed instrument value and
 `net_exposures` sums those magnitudes. `mark_values` sums signed values,
-including accrued interest on bonds and derivative notionals. `equity`
+including accrued interest on bonds and derivative notionals.
+`bond_mark_values(account_id)` returns a pair of money amounts for the
+whole account, clean value first and accrued interest second. The pair
+includes signed pending trades at a current simulation sample. A stale
+sample, a subsequent fill or a legacy sample without components makes
+the breakdown unavailable. Broker accounts require a reconciled position
+and a current mark for every bond. Amounts retain sub-kopeck precision.
+`equity`
 includes the financial result of futures without adding their notional.
 The report stores `instrument_values` as decimal strings in RUB nanounits.
 Currency-level corporate losses reduce account realized PnL. FX on cash
@@ -430,6 +437,10 @@ against a fresh instrument observation and the purchase estimate. The
 broker's executed operation determines the aggregate dirty payment.
 Offline tests cover multiple issues, stale and changed references, remaining
 reserves, split executions and recovery of buy and sell replacements.
+Portfolio tests replay two issues with different accruals and a coupon on one
+issue through reported account events. They check cost, exposure, equity,
+PnL, expiry and renewal. Journal tests reject duplicate credits, missing
+prior postings and a cash discrepancy of one nanoruble.
 Broker acceptance of multiple issues, multiple lots and replacements
 and actual coupon posting remain open.
 

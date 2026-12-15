@@ -330,6 +330,12 @@ impl Portfolio {
         }
         let last = samples.last().context("missing mixed samples")?.0;
 
+        if let Some(values) = last.bond_values {
+            state.dated_bond_values.insert(id, (last.currency, values));
+        } else {
+            state.dated_bond_values.remove(&id);
+        }
+
         if let Some(rows) = &last.instrument_values {
             state.mixed_instrument_values.insert(id, rows.clone());
         } else {
