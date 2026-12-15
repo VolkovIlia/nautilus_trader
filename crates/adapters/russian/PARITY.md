@@ -1553,6 +1553,14 @@ order. A fill during replacement requires the new venue identity before
 the fill can be applied. An empty cancellation may be reported before the
 broker confirms release of the reservation.
 
+If shutdown interrupts a class limit modification before dispatch,
+LiveNode can restore the original working order. The latest native pending
+event must identify the command. The refreshed broker report must confirm
+the same unfilled order, and the original journal must contain neither
+that command nor an unresolved replacement. The engine records one
+`OrderModifyDenied` linked to the command. Recovery never resends it.
+A changed venue ID still requires the complete confirmed replacement chain.
+
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for
 these class orders requires netting and a buy or reduce-only order on

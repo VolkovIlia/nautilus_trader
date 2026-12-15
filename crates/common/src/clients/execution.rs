@@ -583,6 +583,20 @@ pub trait ExecutionClient {
         Ok(Vec::new())
     }
 
+    /// Confirms from durable records that a pending modification never reached dispatch.
+    /// An unchanged venue report alone cannot prove this.
+    ///
+    /// # Errors
+    /// Returns an error if the dispatch history cannot be checked.
+    fn retained_modify_undispatched(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+        _command_id: nautilus_core::UUID4,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Returns the exact journaled submission caused by a local release.
     /// Only consulted alongside a refreshed retained broker report.
     ///

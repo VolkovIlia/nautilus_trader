@@ -1874,6 +1874,21 @@ impl OrderJournal {
         ids
     }
 
+    // Replacement preparation is durably recorded under the command ID
+    // before any RPC. Even abandoned attempts remain in the journal.
+    pub(crate) fn modify_undispatched(
+        &self,
+        id: ClientOrderId,
+        venue: VenueOrderId,
+        command_id: UUID4,
+    ) -> bool {
+        self.order(command_id).is_none()
+            && self.unconfirmed_replacement().is_none()
+            && self
+                .request_for_client(id)
+                .is_some_and(|request| self.request_for_venue(venue.as_str()) == Some(request))
+    }
+
     pub(crate) fn unconfirmed_replacement(&self) -> Option<UUID4> {
         self.unconfirmed_replacement
     }

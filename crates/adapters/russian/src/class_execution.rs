@@ -1108,6 +1108,24 @@ impl ExecutionClient for ClassExecutionClient {
         )
     }
 
+    fn retained_modify_undispatched(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        command_id: nautilus_core::UUID4,
+    ) -> anyhow::Result<bool> {
+        let owner = self.owner.try_lock()?;
+        let journal = owner.journal();
+        Ok(order.trader_id() == self.trader
+            && report.account_id == self.account
+            && report.instrument_id == self.scope.instrument()
+            && journal.modify_undispatched(
+                order.client_order_id(),
+                report.venue_order_id,
+                command_id,
+            ))
+    }
+
     fn retained_release_submission(
         &self,
         report: &OrderStatusReport,
@@ -4223,6 +4241,11 @@ mod tests {
             order_date: Some(12.into()),
         };
         journal.observe(working.clone()).unwrap();
+        let venue = order.venue_order_id().unwrap();
+        assert!(journal.modify_undispatched(id, venue, revision));
+        assert!(!journal.modify_undispatched(id, venue, target));
+        assert!(!journal.modify_undispatched(ClientOrderId::from("unknown"), venue, revision));
+        assert!(!journal.modify_undispatched(id, VenueOrderId::from("wrong"), revision));
         let peer = UUID4::new();
         let revised = prepare(revision, id, 99, 15);
 
@@ -4244,6 +4267,8 @@ mod tests {
         } else {
             journal.admit_replace(target, revised).unwrap();
         }
+        assert!(!journal.modify_undispatched(id, venue, revision));
+        assert!(!journal.modify_undispatched(id, venue, UUID4::new()));
         journal
             .observe(BrokerOrderObservation {
                 request_id: revision,

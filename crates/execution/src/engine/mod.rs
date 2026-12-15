@@ -1519,6 +1519,43 @@ impl ExecutionEngine {
                     "closed native order {id} conflicts with retained broker lifecycle"
                 );
 
+                if order.status() == OrderStatus::PendingUpdate
+                    && report.order_status == OrderStatus::Accepted
+                    && order.order_type() == OrderType::Limit
+                    && order.filled_qty().is_zero()
+                    && order.venue_order_id() == Some(report.venue_order_id)
+                    && let OrderEventAny::PendingUpdate(marker) = order.last_event()
+                    && let Some(command_id) = marker.causation_id
+                    && order.has_pending_command(OrderStatus::PendingUpdate, command_id)
+                    && client
+                        .client
+                        .retained_modify_undispatched(order, report, command_id)?
+                {
+                    let mut denial = OrderModifyDenied::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        id,
+                        "Modification interrupted before dispatch".into(),
+                        UUID4::new(),
+                        ts_now,
+                        ts_now,
+                        order.venue_order_id(),
+                        order.account_id(),
+                    );
+                    denial.causation_id = Some(command_id);
+                    let event = OrderEventAny::ModifyDenied(denial);
+                    let mut trial = order.clone();
+                    trial.apply(event.clone())?;
+                    anyhow::ensure!(
+                        trial.status() == OrderStatus::Accepted
+                            && !trial.has_pending_update_command()
+                            && !trial.has_pending_cancel_command(),
+                        "ambiguous interrupted modification for {id}"
+                    );
+                    planned.push((id, event, OrderStatus::Accepted));
+                }
+
                 if order.status() == OrderStatus::Submitted
                     && report.order_status != OrderStatus::Rejected
                 {
@@ -9899,6 +9936,74 @@ mod tests {
                 .len(),
             count
         );
+    }
+
+    #[rstest]
+    fn retained_unchanged_report_alone_cannot_resolve_pending_modify() {
+        let (mut engine, instrument, _) = nack_engine();
+        let client = ClientId::from("SIM");
+        let account = AccountId::from("SIM-001");
+        let id = ClientOrderId::from("O-NACK");
+        let venue = VenueOrderId::from("V-NACK");
+        engine
+            .register_client(Box::new(stubs::StubExecutionClient::new(
+                client,
+                account,
+                instrument.id().venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+        engine
+            .cache
+            .borrow_mut()
+            .claim_order_clients(&[(id, client)])
+            .unwrap();
+        let order = engine.cache.borrow().order(&id).unwrap().cloned();
+        let at = order.ts_last();
+        let command = UUID4::new();
+        let mut marker = OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            Some(account),
+            UUID4::new(),
+            at,
+            at,
+            false,
+            Some(venue),
+        );
+        marker.causation_id = Some(command);
+        engine
+            .cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingUpdate(marker))
+            .unwrap();
+        let report = OrderStatusReport::new(
+            account,
+            instrument.id(),
+            Some(id),
+            venue,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            OrderStatus::Accepted,
+            order.quantity(),
+            order.filled_qty(),
+            order.ts_accepted().unwrap_or(at),
+            at,
+            at,
+            None,
+        )
+        .with_price(order.price().unwrap());
+        engine
+            .recover_retained_order_acceptance(client, &[report], &[])
+            .unwrap();
+        let cache = engine.cache.borrow();
+        let retained = cache.order(&id).unwrap();
+        assert_eq!(retained.status(), OrderStatus::PendingUpdate);
+        assert!(retained.has_pending_command(OrderStatus::PendingUpdate, command));
     }
 
     #[rstest]
