@@ -2272,6 +2272,43 @@ impl OrderJournal {
         Ok(())
     }
 
+    pub(crate) fn verify_class_replacement(
+        &self,
+        target: UUID4,
+        revised: &PreparedOrder,
+    ) -> anyhow::Result<()> {
+        let pending = self.pending();
+        anyhow::ensure!(
+            self.rest_spot_baseline.is_some()
+                && pending.len() > 1
+                && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
+                && pending.contains(&target)
+                && revised.production_bond_nominal().is_none(),
+            "invalid sandbox class replacement group"
+        );
+        let original = self
+            .order(target)
+            .context("missing class replacement target")?;
+        revised.validate_replacement(original)?;
+
+        self.verify_working_limits(&pending)?;
+
+        for id in pending {
+            self.verify_class_peer(id)?;
+            let peer = self.order(id).context("missing class replacement peer")?;
+            anyhow::ensure!(
+                peer.instrument() == revised.instrument()
+                    && peer.uid() == revised.uid()
+                    && peer.side() == revised.side()
+                    && peer.terms_id() == revised.terms_id()
+                    && peer.native_units(1)? == revised.native_units(1)?
+                    && peer.production_bond_nominal().is_none(),
+                "incompatible class replacement peer"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_class_peer(&self, id: UUID4) -> anyhow::Result<()> {
         let intent = self.order(id).context("missing class peer")?;
         anyhow::ensure!(

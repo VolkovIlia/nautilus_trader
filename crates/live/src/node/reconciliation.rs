@@ -82,7 +82,12 @@ impl LiveNode {
                 return;
             }
 
-            let result = self.exec_manager.check_inflight_orders();
+            let result = self.exec_manager.check_inflight_orders_with(|id, order| {
+                self.exec_clients
+                    .iter()
+                    .find(|client| client.client_id() == id)
+                    .is_some_and(|client| client.is_order_command_active(order))
+            });
             self.process_reconciliation_events(&result.events);
             for cmd in result.queries {
                 AsyncRunner::handle_exec_command(cmd);

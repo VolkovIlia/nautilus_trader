@@ -682,7 +682,11 @@ burst of commands or submit an atomic list. A status query for a matching
 local order awaiting admission or broker acknowledgement shares the
 submission worker's initial status read. A pending change or cancellation
 can cover a query only for the same native command and venue order ID.
-Once the worker exits, queries require a retained request as usual.
+LiveNode defers inflight retries while the routed client is handling that
+exact submission, modification or cancellation. The cash and class clients
+check the live worker and the cached order identity. Other orders keep
+their own retry budgets. When the worker exits, normal polling resumes
+for unresolved orders, even if a durable intent remains.
 
 The recovery timer, native account query and restart reconciliation verify each retained request,
 its venue identity, execution facts, positions and wallet. The account
@@ -697,7 +701,8 @@ unrecognized order or changed wallet prevents further admission. The
 recovery budget of 128 pending orders is an upper bound. Large inventories
 can exceed the configured observation deadline. A replacement needs room
 for both request IDs until the broker outcome is known. Linked and locally
-released orders and class accounts do not use concurrent admission.
+released orders require exclusive admission. Class accounts use the
+single-instrument checks described below.
 Offline restart and wallet tests cover both environments. Broker acceptance
 under concurrent fills remains outstanding.
 
@@ -725,10 +730,10 @@ interest and dated terms again. The replacement request carries points.
 Production recovery requests currency and requires an exact clean RUB
 price per security. A mismatched price leaves the replacement unresolved.
 
-The single-instrument sandbox client supports one unfilled DAY limit
-on a RUB bond. It verifies the current nominal, lot size, accrued interest,
-settlement currency and dated terms. The sole confirmed reservation can be
-reused. A larger purchase also requires broker buy capacity for the entire
+The single-instrument sandbox client supports changing an unfilled DAY
+limit on a RUB bond. It verifies the current nominal, lot size, accrued interest,
+settlement currency and dated terms. When only one order is active, the
+client can reuse its confirmed reservation. A larger purchase also requires broker buy capacity for the entire
 revised quantity. A sale requires sufficient holdings and free cash for
 the fee. A changed price must move away from the market. The sandbox
 queries the successor in points and validates the exact price against
@@ -768,10 +773,26 @@ new total in native units and the price per quote nominal. For example,
 when the lot size is 1,000 CNY, a two-lot replacement uses quantity 2,000.
 The client checks the retained quote nominal against the refreshed broker
 definition and verifies the RUB wire price per unit. It reconciles both
-wallets and the delivery position before reusing the original reservation.
+wallets and the delivery position. A sole working order can reuse its block.
 A larger buy requires broker capacity for the entire new quantity. A sale
 requires the full asset quantity and free RUB for the commission.
 The price may stay unchanged when resizing or move away from the market.
+
+For sandbox bonds, submission and modification also refresh the accrued
+interest used by the next risk check. This matters when an execution
+command holds the account lock across a scheduled refresh. The instrument
+observation keeps its broker verification time. An expired quote still
+blocks the next request.
+
+With several sandbox limits on the same bond, currency or metal, modify
+one order at a time. Each order must be a confirmed, independent, unfilled
+DAY limit of the same strategy and side. The entire revised purchase must
+fit free RUB. Total funds must cover the revised group including fees.
+For sales, the sum of the revised quantity and other reservations must fit
+the verified position, with free RUB covering all fees. The client refreshes
+each request and verifies the exact active set before sending the change.
+During restart, the journal retains the original and successor identities
+alongside the other working orders until the broker outcome is known.
 
 The T-Bank cash client and the sandbox bond, currency and metal routes
 accept a single change in a batch under the same conditions as an
@@ -1563,8 +1584,9 @@ A sandbox class account can hold several independent DAY limits on its
 verified instrument. Submit the next order after the previous acceptance
 and account update. All working limits must belong to the same strategy
 and side for additional admission. A pending cancellation, a local
-release, a targeted reduction or a replacement requires exclusive
-admission. To modify one working limit, first cancel its peers. Position
+release or a targeted reduction requires exclusive admission. See
+[changing a working limit](#changing-a-working-limit) for grouped
+replacements on bonds, currencies and metals. Position
 queries include confirmed partial executions. Fill queries still require
 final commissions for all selected trades. Restart requires the original
 native cache, a matching order and a stable broker inventory. The client

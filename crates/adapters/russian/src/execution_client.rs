@@ -473,30 +473,38 @@ pub struct TBankReconciliationClient {
 // Until the broker acknowledges the request, the submission worker owns
 // both admission and the initial status read. Share that outcome with probes.
 // Its weak handle expires on every exit, including cancellation and errors.
-fn submission_covers_query(
+pub(crate) fn submission_owns_order(
     pending: &Weak<SubmitOrder>,
     account: AccountId,
-    query: &QueryOrder,
     cached: &OrderAny,
 ) -> bool {
     pending.upgrade().is_some_and(|submit| {
-        query.venue_order_id.is_none()
-            && cached.venue_order_id().is_none()
+        cached.venue_order_id().is_none()
             && match cached.status() {
                 OrderStatus::Initialized | OrderStatus::Released => cached.account_id().is_none(),
                 OrderStatus::Submitted => cached.account_id() == Some(account),
                 _ => false,
             }
             && cached.init_id() == submit.order_init.event_id
-            && cached.client_order_id() == query.client_order_id
-            && cached.strategy_id() == query.strategy_id
-            && cached.instrument_id() == query.instrument_id
-            && cached.trader_id() == query.trader_id
-            && query.client_order_id == submit.client_order_id
-            && query.strategy_id == submit.strategy_id
-            && query.trader_id == submit.trader_id
-            && query.instrument_id == submit.instrument_id
+            && cached.client_order_id() == submit.client_order_id
+            && cached.strategy_id() == submit.strategy_id
+            && cached.instrument_id() == submit.instrument_id
+            && cached.trader_id() == submit.trader_id
     })
+}
+
+pub(crate) fn submission_covers_query(
+    pending: &Weak<SubmitOrder>,
+    account: AccountId,
+    query: &QueryOrder,
+    cached: &OrderAny,
+) -> bool {
+    query.venue_order_id.is_none()
+        && cached.client_order_id() == query.client_order_id
+        && cached.strategy_id() == query.strategy_id
+        && cached.instrument_id() == query.instrument_id
+        && cached.trader_id() == query.trader_id
+        && submission_owns_order(pending, account, cached)
 }
 
 pub(crate) fn cancel_all_targets(
@@ -1391,6 +1399,11 @@ impl ExecutionClient for TBankReconciliationClient {
                 )
             })
         }))
+    }
+
+    fn is_order_command_active(&self, order: &OrderAny) -> bool {
+        submission_owns_order(&self.submission.borrow(), self.account, order)
+            || self.dispatches.covers_query(self.account, order)
     }
 
     fn retain_unresolved_submissions(&self) -> bool {

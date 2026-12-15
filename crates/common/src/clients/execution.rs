@@ -149,6 +149,14 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Whether a local worker still owns dispatch and status resolution for
+    /// this exact order command. Live reconciliation defers timeout retries
+    /// while the worker is active. A retained request alone is insufficient.
+    /// Implementations must not block or perform I/O.
+    fn is_order_command_active(&self, _order: &OrderAny) -> bool {
+        false
+    }
+
     /// Returns whether unacknowledged orders require venue evidence before local closure.
     ///
     /// `LiveNode` registers this requirement with the live execution manager automatically.

@@ -18,6 +18,13 @@ show the outcomes of these checks.
 
 ## In-flight checks
 
+Before consuming a retry, `LiveNode` asks the routed execution client whether it is still
+processing the specific command. Clients that implement `ExecutionClient::is_order_command_active`
+can defer the check while a worker is dispatching the command or reading its initial outcome.
+The default implementation returns false. The T-Bank clients match the cached order to a live
+worker. When that worker exits, the next due check resumes the existing retry budget if the
+order is still unresolved. Other orders continue through their own checks.
+
 After exhausting the configured retries, the in-flight checker resolves timed-out orders as follows,
 unless the order has never been accepted and submission retention applies:
 
@@ -29,7 +36,7 @@ unless the order has never been accepted and submission retention applies:
   for later venue evidence.
 
 For orders that have never been accepted, `SubmissionRecoveryPolicy::RetainUnresolved` requires
-retention, as does Polymarket regardless of the configured policy. Retention stops automatic
+retention. Polymarket and T-Bank also require it under `ResolveLocally`. Retention stops automatic
 per-order recovery queries while allowing later venue evidence to resolve the order. See
 [Submission recovery](#submission-recovery) for the retention rules.
 
@@ -54,14 +61,14 @@ local policy resolutions from venue-reported outcomes.
 
 Exhausted unacknowledged submissions stay unresolved, with further automatic per-order recovery queries
 stopped. Select `ResolveLocally` to close them through the local resolution rules instead. Clients can also
-require retention when `ResolveLocally` is selected. Polymarket enables this protection automatically.
+require retention when `ResolveLocally` is selected. Polymarket and T-Bank enable this protection automatically.
 
 The policy also selects how [in-flight checks](#in-flight-checks) resolve a pending cancel or update on an
 accepted order.
 
 Retained submissions also affect the [node shutdown result](../live.md#submission-recovery-at-shutdown).
 Rust `LiveNode::stop` and `run`, and hosted runs, report unresolved client order IDs after teardown
-when submission recovery is incomplete at the `delay_post_stop` boundary. This includes Polymarket
+when submission recovery is incomplete at the `delay_post_stop` boundary. This includes Polymarket and T-Bank
 without an explicit opt-in. Exhaustion diagnostics and successful teardown do not establish a venue
 outcome or position flatness.
 

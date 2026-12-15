@@ -387,6 +387,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().get_account()
     }
 
+    fn is_order_command_active(&self, order: &OrderAny) -> bool {
+        self.client.borrow().is_order_command_active(order)
+    }
+
     fn retain_unresolved_submissions(&self) -> bool {
         self.client.borrow().retain_unresolved_submissions()
     }

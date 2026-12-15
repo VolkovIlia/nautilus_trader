@@ -54,7 +54,8 @@ use crate::{
     execution::SandboxOrderClient,
     execution_client::{
         TBankSandboxExecutionConfig, cancel_all_targets, retained_replacement_updates,
-        single_modification, validate_cancel_batch, validate_cancel_targets,
+        single_modification, submission_covers_query, submission_owns_order, validate_cancel_batch,
+        validate_cancel_targets,
     },
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
@@ -116,6 +117,7 @@ pub(crate) struct ClassExecutionClient {
     dispatches: Dispatches,
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
+    submission: RefCell<Weak<SubmitOrder>>,
     cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
@@ -251,6 +253,7 @@ impl ClassExecutionClient {
             dispatches: Dispatches::default(),
             commands: Arc::default(),
             queries: ClassQueries::default(),
+            submission: RefCell::default(),
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
@@ -705,6 +708,29 @@ struct LifecyclePoll {
     pending: RefCell<Option<PendingLifecycleCut>>,
 }
 
+// A command holds the broker owner through admission and publication.
+// The lifecycle timer cannot refresh the shared quote during this interval.
+// Carry forward the verified observation, including its original timestamp.
+fn retain_bond_reference(
+    reference: &RwLock<VerifiedInstrument>,
+    verified: &VerifiedInstrument,
+) -> anyhow::Result<()> {
+    if verified.manifest.family != InstrumentFamily::Bond {
+        return Ok(());
+    }
+    let mut previous = reference
+        .write()
+        .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))?;
+    anyhow::ensure!(
+        previous.manifest.mapping.instrument == verified.manifest.mapping.instrument
+            && previous.manifest.mapping.uid == verified.manifest.mapping.uid
+            && previous.observed_at <= verified.observed_at,
+        "bond reference identity or time changed"
+    );
+    *previous = verified.clone();
+    Ok(())
+}
+
 impl LifecyclePoll {
     fn tick(&self) -> anyhow::Result<()> {
         let admission = self.admission.state();
@@ -759,10 +785,7 @@ impl LifecyclePoll {
 
                     if scope.verified.manifest.family == InstrumentFamily::Bond {
                         scope.verified = scope.verified.refreshed(&client, &scope.book).await?;
-                        *bond_reference
-                            .write()
-                            .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
-                            scope.verified.clone();
+                        retain_bond_reference(&bond_reference, &scope.verified)?;
                     }
                     scope.reconcile(&client, &mut owner, account).await
                 }
@@ -956,6 +979,11 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .map(|account| account.cloned())
     }
+    fn is_order_command_active(&self, order: &OrderAny) -> bool {
+        submission_owns_order(&self.submission.borrow(), self.account, order)
+            || self.dispatches.covers_query(self.account, order)
+    }
+
     fn retain_unresolved_submissions(&self) -> bool {
         true
     }
@@ -1418,6 +1446,10 @@ impl ExecutionClient for ClassExecutionClient {
         let account = self.account;
         let id = self.id;
 
+        let bond_reference = Arc::clone(&self.bond_reference);
+        let cmd = Arc::new(cmd);
+        *self.submission.borrow_mut() = Arc::downgrade(&cmd);
+
         self.tasks.spawn(async move {
             let _command = command;
             let mut owner = owner.lock().await;
@@ -1437,7 +1469,7 @@ impl ExecutionClient for ClassExecutionClient {
                 if let Some(entry) = &entry {
                     verify_class_entry(entry, &cut.orders)?;
                 }
-                let mut order = prepare(
+                let (mut order, verified) = prepare(
                     &client,
                     &owner,
                     &scope,
@@ -1447,6 +1479,8 @@ impl ExecutionClient for ClassExecutionClient {
                     release_id.is_some(),
                 )
                 .await?;
+
+                retain_bond_reference(&bond_reference, &verified)?;
 
                 if let Some(entry) = entry {
                     order.reduction = Some((
@@ -1563,10 +1597,23 @@ impl ExecutionClient for ClassExecutionClient {
             cached.trader_id() == self.trader
                 && cached.strategy_id() == cmd.strategy_id
                 && cached.instrument_id() == cmd.instrument_id
-                && cached.account_id() == Some(self.account)
                 && cache.client_id(&cmd.client_order_id) == Some(&self.id),
             "class query cache identity mismatch"
         );
+
+        if submission_covers_query(&self.submission.borrow(), self.account, &cmd, &cached) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            cached.account_id() == Some(self.account),
+            "class query account mismatch"
+        );
+
+        if cmd.venue_order_id == cached.venue_order_id()
+            && self.dispatches.covers_query(self.account, &cached)
+        {
+            return Ok(());
+        }
         drop(cache);
         let query = ClassQuery(cmd.client_order_id, cmd.venue_order_id);
         let Some(pending) = self.queries.reserve(query)? else {
@@ -1732,6 +1779,23 @@ impl ClassExecutionClient {
                 && cached.has_pending_command(OrderStatus::PendingUpdate, cmd.command_id),
             "class modification differs from pending native request"
         );
+        let mut group = vec![cached.clone()];
+
+        for peer in cache.orders_open_refs(None, None, None, Some(&self.account), None) {
+            let id = peer.client_order_id();
+            if id == cmd.client_order_id {
+                continue;
+            }
+            anyhow::ensure!(
+                cache.client_id(&id) == Some(&self.id)
+                    && peer.strategy_id() == cmd.strategy_id
+                    && peer.status() == OrderStatus::Accepted
+                    && !peer.has_pending_cancel_command()
+                    && !peer.has_pending_update_command(),
+                "unstable class replacement peer"
+            );
+            group.push(cache.try_order_owned(&id)?);
+        }
         let economics = match self.scope.verified.manifest.family {
             InstrumentFamily::Bond => Some(self.reported_bond_modify_economics(&cmd, &cached)?),
             InstrumentFamily::Currency if self.scope.asset_wallet.is_some() => None,
@@ -1755,6 +1819,7 @@ impl ClassExecutionClient {
         let owner = Arc::clone(&self.owner);
         let admission = Arc::clone(&self.admission);
         let account = self.account;
+        let bond_reference = Arc::clone(&self.bond_reference);
         let id = self.id;
 
         self.tasks.spawn(async move {
@@ -1770,6 +1835,7 @@ impl ClassExecutionClient {
                 let target =
                     owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
                 let verified = scope.verified.refreshed(&client, &scope.book).await?;
+                retain_bond_reference(&bond_reference, &verified)?;
                 let at = clock();
                 let terms = scope.book.resolve(cmd.instrument_id, at, at)?;
                 let original = owner
@@ -1784,6 +1850,41 @@ impl ClassExecutionClient {
                     at,
                     scope.max_age_ns,
                 )?;
+
+                let pending = owner.journal().pending();
+                anyhow::ensure!(
+                    pending.len() == group.len(),
+                    "class replacement inventory changed"
+                );
+
+                if group.len() > 1 {
+                    owner.journal().verify_class_replacement(target, &revised)?;
+                    anyhow::ensure!(
+                        group
+                            .iter()
+                            .all(|order| crate::recovery::standalone_day_limit(order)
+                                && order.exec_algorithm_id().is_none()
+                                && order.filled_qty().is_zero()),
+                        "class replacement requires independent unfilled limits"
+                    );
+                    verify_class_peers(
+                        owner.journal(),
+                        cmd.trader_id,
+                        &revised,
+                        &group,
+                        &cut.orders,
+                        &cut.facts,
+                        units,
+                    )?;
+                    verify_group_cash(
+                        owner.journal(),
+                        target,
+                        &revised,
+                        &verified,
+                        terms,
+                        &cut.balances,
+                    )?;
+                }
 
                 if let Some(admitted) = economics {
                     verify_bond_replacement(
@@ -1809,6 +1910,11 @@ impl ClassExecutionClient {
                     check_class_buy_capacity(&client, &revised, false).await?;
                 }
 
+                for id in &pending {
+                    if *id != target {
+                        owner.recover(*id).await?;
+                    }
+                }
                 let observed = owner.recover(target).await?;
                 let original = owner
                     .journal()
@@ -1816,12 +1922,23 @@ impl ClassExecutionClient {
                     .context("missing original class order")?;
                 let report = reports::order_report(account, original, &observed)?;
                 crate::recovery::verify_order_report_identity(&cached, cmd.trader_id, &report)?;
-                owner.journal().verify_working_limits(&[target])?;
                 let active = owner.active_requests().await?;
-                anyhow::ensure!(
-                    ClassScope::working_intent(owner.journal(), &active)?.request_id() == target,
-                    "broker inventory changed before class modification"
-                );
+
+                if group.len() > 1 {
+                    owner.journal().verify_class_replacement(target, &revised)?;
+                    anyhow::ensure!(
+                        owner.journal().pending() == pending
+                            && active == pending.iter().map(ToString::to_string).collect(),
+                        "broker inventory changed before class modification"
+                    );
+                } else {
+                    owner.journal().verify_working_limits(&[target])?;
+                    anyhow::ensure!(
+                        ClassScope::working_intent(owner.journal(), &active)?.request_id()
+                            == target,
+                        "broker inventory changed before class modification"
+                    );
+                }
                 client
                     .trading_status(&verified.manifest.mapping)
                     .await?
@@ -2044,10 +2161,23 @@ fn verify_class_peers(
             .filter(|fact| fact.venue_order_id == report.venue_order_id)
             .cloned()
             .collect();
-        anyhow::ensure!(
-            crate::recovery::verify_active_fact_prefix(peer, trader, report, &prefix)?,
-            "class peer fill not applied to native order"
-        );
+        let complete = crate::recovery::verify_active_fact_prefix(peer, trader, report, &prefix)?;
+
+        if id == order.client_order_id() {
+            // The broker still reports the original as accepted while the
+            // native target is pending update. Count only the revised size.
+            anyhow::ensure!(
+                peer.is_pending_update()
+                    && peer.has_pending_command(OrderStatus::PendingUpdate, order.request_id())
+                    && !peer.has_pending_cancel_command()
+                    && report.order_status == OrderStatus::Accepted
+                    && report.filled_qty.is_zero()
+                    && prefix.is_empty(),
+                "class replacement command mismatch"
+            );
+            continue;
+        }
+        anyhow::ensure!(complete, "class peer fill not applied to native order");
 
         if order.side() == OrderSide::Sell {
             reserved = reserved
@@ -2077,7 +2207,7 @@ async fn prepare(
     cut: &ClassCut,
     peers: &[OrderAny],
     released: bool,
-) -> anyhow::Result<PreparedOrder> {
+) -> anyhow::Result<(PreparedOrder, VerifiedInstrument)> {
     anyhow::ensure!(
         owner
             .journal()
@@ -2153,7 +2283,7 @@ async fn prepare(
         "broker inventory changed before class submission"
     );
     cut.require_fresh(clock(), scope.max_age_ns)?;
-    Ok(order)
+    Ok((order, verified))
 }
 
 async fn check_class_buy_capacity(
@@ -2185,6 +2315,46 @@ async fn check_class_buy_capacity(
     Ok(())
 }
 
+// With several limits the broker's block cannot be attributed to one
+// request. Require free funds for the revised buy and cover the entire
+// resulting group, including fees on sales, at the same valuation.
+fn verify_group_cash(
+    journal: &crate::order_journal::OrderJournal,
+    target: UUID4,
+    revised: &PreparedOrder,
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+    balances: &[AccountBalance],
+) -> anyhow::Result<()> {
+    let rub = balances
+        .first()
+        .filter(|row| row.currency == Currency::RUB())
+        .context("missing class settlement wallet")?;
+    let proposed = class_cash_requirement(revised, verified, terms, None)?;
+    let mut required = proposed;
+
+    for id in journal.pending() {
+        if id != target {
+            let peer = journal
+                .order(id)
+                .context("missing class replacement peer")?;
+            required = required
+                .checked_add(class_cash_requirement(peer, verified, terms, None)?)
+                .context("class replacement cash overflow")?;
+        }
+    }
+    let available = if revised.side() == OrderSide::Buy {
+        rub.total
+    } else {
+        rub.free
+    };
+    anyhow::ensure!(
+        rub.free.as_decimal() >= proposed && available.as_decimal() >= required,
+        "insufficient funds for class replacement group"
+    );
+    Ok(())
+}
+
 fn verify_deliverable_replacement(
     revised: &PreparedOrder,
     verified: &VerifiedInstrument,
@@ -2208,7 +2378,7 @@ fn verify_deliverable_replacement(
                 if nominal == quote_nominal),
         "deliverable instrument or wallet mismatch"
     );
-    // Reconciliation attributes the sole reservation to the order being replaced.
+    // Grouped replacements also pass the free cash and aggregate checks.
     let required = class_cash_requirement(revised, verified, terms, None)?;
     if revised.side() == OrderSide::Buy {
         anyhow::ensure!(
@@ -2246,7 +2416,7 @@ fn verify_bond_replacement(
             .native_price()
             .context("missing replacement limit")?,
     )?;
-    // Class reconciliation already attributed the sole block to this request.
+    // A single buy may reuse its block. Groups also pass verify_group_cash.
     let available = if revised.side() == OrderSide::Buy {
         wallet.total
     } else {
@@ -2704,6 +2874,106 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    fn command_refresh_preserves_bond_quote_age_and_identity() {
+        let (mut verified, _) = crate::orders::tests::bond_fixture();
+        let stale = verified.clone();
+        let reference = RwLock::new(stale.clone());
+        verified.observed_at = 21.into();
+        verified.source["instrument"]["aciValue"]["nano"] = json!(1);
+        retain_bond_reference(&reference, &verified).unwrap();
+        assert!(retain_bond_reference(&reference, &stale).is_err());
+        let mut other = verified.clone();
+        other.manifest.mapping.uid = "other".into();
+        assert!(retain_bond_reference(&reference, &other).is_err());
+        let retained = reference.read().unwrap();
+        assert_eq!(retained.observed_at, verified.observed_at);
+        assert_eq!(
+            retained.bond_accrued().unwrap(),
+            Decimal::new(2_000_000_001, 9)
+        );
+    }
+
+    fn check_replacement_group(
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+        revised: &PreparedOrder,
+    ) {
+        use nautilus_model::types::Money;
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        let target = UUID4::new();
+        let peer = UUID4::new();
+
+        for (request, id) in [
+            (target, revised.client_order_id()),
+            (peer, ClientOrderId::from("peer")),
+        ] {
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                id,
+                verified,
+                terms,
+                revised.side(),
+                OrderInstruction::LimitDay,
+                Decimal::from(revised.native_units(1).unwrap()),
+                revised.native_price(),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            journal.admit_submit(order).unwrap();
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: request,
+                    venue_order_id: format!("venue-{id}"),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 1,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: 13.into(),
+                    order_date: Some(12.into()),
+                })
+                .unwrap();
+        }
+        let requirement = |order| class_cash_requirement(order, verified, terms, None).unwrap();
+        let proposed = requirement(revised);
+        let other = requirement(journal.order(peer).unwrap());
+        let money = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
+        let check = |total, locked| {
+            let wallet = AccountBalance::new(money(total), money(locked), money(total - locked));
+            verify_group_cash(&journal, target, revised, verified, terms, &[wallet])
+        };
+        let total = proposed + other;
+        check(total, Decimal::ZERO).unwrap();
+        assert!(check(proposed, Decimal::ZERO).is_err());
+        assert!(check(total, proposed).is_err());
+        journal.verify_class_replacement(target, revised).unwrap();
+        journal.admit_replace(target, revised.clone()).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(
+            journal.unconfirmed_replacement(),
+            Some(revised.request_id())
+        );
+        assert_eq!(
+            journal.request_for_client(ClientOrderId::from("peer")),
+            Some(peer)
+        );
+        assert_eq!(journal.pending().len(), 3);
+    }
+
+    #[rstest::rstest]
     #[case::yuan("CNY", 1, 1000, 12)]
     #[case::gold("XAU", 1, 1, 12000)]
     #[case::non_unit_nominal("CNY", 100, 1000, 1200)]
@@ -2743,6 +3013,7 @@ mod tests {
                 5,
             )
             .unwrap();
+            check_replacement_group(&verified, &terms, &order);
             let check = |cash, locked, qty, reserved, units| {
                 verify_deliverable_replacement(
                     &order,
@@ -2815,6 +3086,7 @@ mod tests {
                 5,
             )
             .unwrap();
+            check_replacement_group(&verified, &terms, &revised);
             let admitted = bond_economics(&verified, &terms, side, qty, price).unwrap();
             let check = |reference: &VerifiedInstrument, balance, units| {
                 verify_bond_replacement(&revised, reference, &terms, &admitted, &[balance], units)
@@ -3072,6 +3344,7 @@ mod tests {
     fn working_class_peers_require_matching_native_orders_and_free_title(#[case] side: OrderSide) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
+            events::OrderPendingUpdate,
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         };
 
@@ -3163,6 +3436,39 @@ mod tests {
                     Decimal::from(held),
                 )
             };
+        let revised = prepare("first", side, OrderInstruction::LimitDay);
+        assert!(verify(&journal, &revised, &peers, 6).is_err());
+        let mut changing = peers.clone();
+        let mut marker = OrderPendingUpdate::new(
+            trader,
+            peers[0].strategy_id(),
+            revised.instrument(),
+            revised.client_order_id(),
+            Some(account),
+            UUID4::new(),
+            14.into(),
+            14.into(),
+            false,
+            peers[0].venue_order_id(),
+        );
+        marker.causation_id = Some(revised.request_id());
+        changing[0]
+            .apply(OrderEventAny::PendingUpdate(marker))
+            .unwrap();
+        verify(&journal, &revised, &changing, 4).unwrap();
+        assert_eq!(
+            verify(&journal, &revised, &changing, 3).is_ok(),
+            side == OrderSide::Buy
+        );
+        assert!(
+            verify(
+                &journal,
+                &prepare("first", side, OrderInstruction::LimitDay),
+                &changing,
+                6
+            )
+            .is_err()
+        );
         verify(&journal, &next, &peers, 6).unwrap();
         assert_eq!(
             verify(&journal, &next, &peers, 5).is_ok(),
@@ -3254,7 +3560,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn class_recovery_only_publishes_the_confirmed_pending_replacement_once() {
+    fn class_recovery_only_publishes_the_confirmed_pending_replacement_once(
+        #[values(false, true)] grouped: bool,
+    ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
             events::OrderPendingUpdate,
@@ -3272,7 +3580,7 @@ mod tests {
         let id = ClientOrderId::from("working");
         let target = UUID4::new();
         let revision = UUID4::new();
-        let prepare = |request, price, at: u64| {
+        let prepare = |request, id, price, at: u64| {
             PreparedOrder::prepare(
                 "account",
                 request,
@@ -3291,7 +3599,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut journal =
             OrderJournal::create(&dir.path().join("replace.jsonl"), "account").unwrap();
-        let original = prepare(target, 100_i32, 11);
+        let original = prepare(target, id, 100_i32, 11);
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(original.instrument())
             .client_order_id(id)
@@ -3329,6 +3637,7 @@ mod tests {
             cached.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             cached
         };
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
         journal.admit_submit(original).unwrap();
         let working = BrokerOrderObservation {
             request_id: target,
@@ -3342,9 +3651,27 @@ mod tests {
             order_date: Some(12.into()),
         };
         journal.observe(working.clone()).unwrap();
-        journal
-            .admit_replace(target, prepare(revision, 99, 15))
-            .unwrap();
+        let peer = UUID4::new();
+        let revised = prepare(revision, id, 99, 15);
+
+        if grouped {
+            journal
+                .admit_submit(prepare(peer, ClientOrderId::from("other"), 98, 11))
+                .unwrap();
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: peer,
+                    venue_order_id: "peer".into(),
+                    ..working.clone()
+                })
+                .unwrap();
+            journal.verify_class_replacement(target, &revised).unwrap();
+            journal.admit_replace(target, revised).unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen(&dir.path().join("replace.jsonl"), "account").unwrap();
+        } else {
+            journal.admit_replace(target, revised).unwrap();
+        }
         journal
             .observe(BrokerOrderObservation {
                 request_id: revision,
@@ -3375,6 +3702,16 @@ mod tests {
             })
             .unwrap();
         journal.confirm_replace(revision).unwrap();
+
+        if grouped {
+            drop(journal);
+            journal = OrderJournal::reopen(&dir.path().join("replace.jsonl"), "account").unwrap();
+            assert_eq!(
+                journal.pending().into_iter().collect::<HashSet<_>>(),
+                HashSet::from([peer, revision])
+            );
+            assert_eq!(journal.latest(peer).unwrap().venue_order_id, "peer");
+        }
         assert!(recover(&journal, pending(UUID4::new()), client, &report).is_err());
         assert!(recover(&journal, cached.clone(), ClientId::from("OTHER"), &report).is_err());
         let mut conflict = report.clone();

@@ -2090,6 +2090,13 @@ impl ExecutionManager {
     /// Under `RetainUnresolved`, a pending cancel or update on an accepted order generates
     /// command rejections which restore its prior status.
     pub fn check_inflight_orders(&mut self) -> InflightCheckResult {
+        self.check_inflight_orders_with(|_, _| false)
+    }
+
+    pub(crate) fn check_inflight_orders_with(
+        &mut self,
+        active: impl Fn(ClientId, &OrderAny) -> bool,
+    ) -> InflightCheckResult {
         let mut result = InflightCheckResult::default();
         let now = dst::time::Instant::now();
         let threshold = Duration::from_millis(self.config().inflight_threshold_ms);
@@ -2118,6 +2125,18 @@ impl ExecutionManager {
 
             if self.order_query_pending.contains(&client_order_id) {
                 continue;
+            }
+
+            // Admission and initial status reads may span several polling
+            // intervals. Only the routed client can defer this order's check.
+            {
+                let cache = self.cache();
+                if let Some(client) = cache.client_id(&client_order_id)
+                    && let Some(order) = cache.order_ref(&client_order_id)
+                    && active(*client, &order)
+                {
+                    continue;
+                }
             }
 
             let Some(check) = self.order_inflight_checks.get_mut(&client_order_id) else {
@@ -8168,6 +8187,60 @@ mod tests {
 
         assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
         assert!(!manager.order_recon_retries.contains_key(&client_order_id));
+    }
+
+    #[rstest]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_inflight_worker_defers_only_its_order_until_dispatch_ends() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock,
+            cache.clone(),
+            ExecutionManagerConfig {
+                inflight_threshold_ms: 100,
+                inflight_max_retries: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let client = ClientId::from("TEST");
+        let active = ClientOrderId::from("O-ACTIVE");
+        let peer = ClientOrderId::from("O-PEER");
+
+        for id in [active, peer] {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(id)
+                .instrument_id(crypto_perpetual_ethusdt().id())
+                .quantity(Quantity::from("10.0"))
+                .price(Price::from("100.0"))
+                .build();
+            let submitted = TestOrderEventStubs::submitted(&order, AccountId::from("TEST-001"));
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(client), false)
+                .unwrap();
+            cache.borrow_mut().update_order(&submitted).unwrap();
+            manager.register_inflight(id, UUID4::new());
+        }
+        dst::time::sleep(Duration::from_millis(101)).await;
+
+        for _ in 0..4 {
+            let result = manager.check_inflight_orders_with(|route, order| {
+                route == client && order.client_order_id() == active
+            });
+            assert!(result.events.is_empty());
+            assert_eq!(manager.order_recon_retries[&active], 0);
+        }
+        assert_eq!(manager.order_recon_retries[&peer], 1);
+        let resumed = manager.check_inflight_orders();
+        assert_eq!(resumed.queries.len(), 1);
+        assert!(resumed.events.is_empty());
+        assert_eq!(manager.order_recon_retries[&active], 1);
     }
 
     #[rstest]
