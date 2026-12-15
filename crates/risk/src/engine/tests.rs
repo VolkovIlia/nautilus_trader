@@ -433,3 +433,122 @@ fn test_mixed_batch_routing_is_exclusive(mut engine: RiskEngine, #[case] scenari
         }
     }
 }
+
+#[rstest]
+#[case::independent("valid")]
+#[case::separate_accounts("owner")]
+#[case::unsupported_owner("legacy")]
+#[case::changed_terms("quantity")]
+#[case::wrong_list("identity")]
+#[case::missing_list("missing")]
+#[case::wrong_order("order")]
+#[case::contingent("linked")]
+fn test_mixed_list_checks_every_leg_before_dispatch(
+    mut engine: RiskEngine,
+    #[case] scenario: &str,
+) {
+    use nautilus_model::{
+        identifiers::OrderListId, instruments::stubs::gbpusd_sim, orders::OrderList,
+    };
+
+    let routed = Rc::new(RefCell::new(Vec::new()));
+    let received = Rc::clone(&routed);
+    let route: MixedSubmissionsRoute = Rc::new(move |_, commands| {
+        received.borrow_mut().push(commands.to_vec());
+        Ok(())
+    });
+    let mut orders = Vec::new();
+
+    for (name, pair) in [("O-001", audusd_sim()), ("O-002", gbpusd_sim())] {
+        let id = pair.id();
+        engine
+            .cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CurrencyPair(pair))
+            .unwrap();
+
+        if scenario == "legacy" {
+            engine
+                .register_mixed_submit_route(id, Rc::new(|_, _| unreachable!()))
+                .unwrap();
+        } else {
+            let owner: MixedSubmissionsRoute = if scenario == "owner" && !orders.is_empty() {
+                Rc::new(|_, _| unreachable!())
+            } else {
+                Rc::clone(&route)
+            };
+            engine.register_mixed_submissions_route(id, owner).unwrap();
+        }
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .order_list_id(OrderListId::from("LIST-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("100"))
+            .price(Price::from("1.00000"))
+            .build();
+        engine
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, true)
+            .unwrap();
+        orders.push(order);
+    }
+    let list = OrderList::from_orders(&orders, 1.into());
+
+    if scenario != "missing" {
+        engine
+            .cache
+            .borrow_mut()
+            .add_order_list(list.clone())
+            .unwrap();
+    }
+    let mut cmd = SubmitOrderList::new(
+        orders[0].trader_id(),
+        None,
+        orders[0].strategy_id(),
+        list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        1.into(),
+        None,
+    );
+    let parent = cmd.command_id;
+    match scenario {
+        "identity" => cmd.order_inits[1].order_list_id = Some(OrderListId::from("OTHER")),
+        "quantity" => cmd.order_inits[1].quantity = Quantity::from(200),
+        "order" => cmd.order_list.client_order_ids.reverse(),
+        "linked" => cmd.order_inits[1].contingency_type = Some(ContingencyType::Oco),
+        _ => {}
+    }
+    let (handler, saved) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+    msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+    engine.execute(TradingCommand::SubmitOrderList(cmd));
+    let events = saved.get_messages();
+    let batches = routed.borrow();
+
+    if scenario == "valid" {
+        assert!(events.is_empty());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 2);
+        assert_ne!(batches[0][0].command_id, batches[0][1].command_id);
+        for (command, order) in batches[0].iter().zip(orders) {
+            assert_eq!(command.causation_id, Some(parent));
+            assert_eq!(&command.order_init, order.init_event());
+        }
+    } else {
+        assert!(batches.is_empty());
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, OrderEventAny::Denied(_)))
+        );
+    }
+}

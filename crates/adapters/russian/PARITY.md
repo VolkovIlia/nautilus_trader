@@ -1073,7 +1073,34 @@ them with broker order and trade history. Resolve the discrepancy before
 reconnecting. A restart with the same unresolved release keeps the block.
 Never resubmit a stop based solely on a missing local acknowledgement.
 
-### Direct order lists
+### Independent order lists in mixed replay
+
+Use the standard strategy API for an independent group of DAY or GTD
+limits in a configured mixed BacktestEngine or BacktestNode. For example,
+a Python strategy can submit a stock limit and an OFZ limit together.
+
+```python
+self.submit_order_list([stock_order, bond_order])
+```
+
+The equivalent Rust call is
+`self.submit_order_list(vec![stock_order, bond_order], None, None, None)?`.
+Supply the configured client ID if the replay uses one. The instruments
+must belong to the same registered mixed account. Omit the position ID
+to open an independent position cycle for each leg. The cache indexes
+each cycle as `P-<client_order_id>`. A supplied position ID targets a
+single instrument and cannot reserve the same cycle twice.
+
+RiskEngine checks ownership, list membership and each monetary limit.
+The replay stages fees, title, cash and margin for the whole list before
+reserving one submission slot per leg. An admission failure denies every
+leg without committing reservations. After acceptance, fills, amendments
+and cancellations are independent. Checkpoint recovery restores the list
+in submission order together with its individual order histories and
+submission budget. Reduce-only, emulated, contingent and algorithmic
+orders are outside this direct mixed replay route.
+
+### Direct order lists at T-Bank
 
 The T-Bank clients reject direct `SubmitOrderList` commands before dispatch.
 `ExecutionEngine` denies each eligible order so the strategy can observe
@@ -1103,6 +1130,28 @@ policy = OrderEmulatorConfig(serialize_oco_releases=True)
 backtest = BacktestEngineConfig(emulator=policy)
 live = LiveNodeConfig(emulator=policy)
 ```
+
+Route MOEX data explicitly when building the node. The emulator subscribes
+by venue on startup and recovery. A strategy subscription with a client ID
+does not configure this route. Assign MOEX to the streaming client even
+when a separate MOEX ISS history client is registered.
+
+```python
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.live import RoutingConfig
+
+builder = builder.with_emulator_config(policy).add_data_client(
+    None,
+    TBankDataClientFactory(),
+    data_config,
+    routing=RoutingConfig(venues=["MOEX"]),
+)
+```
+
+In Rust, use `LiveNodeBuilder::add_data_client_with_routing` with
+`RoutingConfig { default: false, venues: Some(vec!["MOEX".into()]) }`.
+Check the quote subscription after restart. An emulated order in the
+cache alone does not confirm that the feed is delivering prices.
 
 In Rust, pass `OrderEmulatorConfig::builder().serialize_oco_releases(true).build()`
 to the engine configuration builder's `emulator` method or to

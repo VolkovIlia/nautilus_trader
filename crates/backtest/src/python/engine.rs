@@ -2957,6 +2957,10 @@ class CancelStrategy(MixedStrategy):
     def on_time_event(self, event):
         if event.name == "submit":
             order = self.order_factory.limit(instruments[0], buy, two, prices[0], **duration(7))
+            if self.mode == "list":
+                second = self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
+                self.submit_order_list([order, second])
+                return
             self.submit_order(order, position_id=positions[0])
             if self.mode != "single":
                 second = self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
@@ -3005,7 +3009,7 @@ def run_cancel(mode, start, **kwargs):
     assert not strategy.cache.orders_open(instrument_id=instruments[0])
     return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
 
-for mode in ("single", "batch", "all"):
+for mode in ("single", "batch", "all", "list"):
     for boundary in (4, 5):
         node, initial, baseline = run_cancel(mode, 1, mixed_checkpoint_at=boundary)
         saved, fingerprint = node.take_mixed_strategy_checkpoint("cancel")
@@ -3029,6 +3033,12 @@ class BatchStrategy(MixedStrategy):
 
     def on_time_event(self, event):
         if event.name == "submit":
+            if self.listed:
+                self.submit_order_list([
+                    self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
+                    for _ in range(2)
+                ])
+                return
             for position in (positions[0], new_cycle):
                 order = self.order_factory.limit(instruments[0], buy, quantity, lower_price, **duration(7))
                 self.submit_order(order, position_id=position)
@@ -3054,7 +3064,7 @@ class BatchStrategy(MixedStrategy):
     def on_order_modify_denied(self, event):
         self.denied.append((event.ts_event, str(event.reason)))
 
-def run_batch(mode, start, **kwargs):
+def run_batch(mode, start, listed=False, **kwargs):
     rate = 1 if mode == "rate" else 2
     maximum = {"notional": 150, "collateral": 600}.get(mode, 200)
     risk = RiskEngineConfig(max_order_modify_rate=f"{rate}/00:00:01",
@@ -3068,6 +3078,7 @@ def run_batch(mode, start, **kwargs):
     node.build()
     strategy = BatchStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
     strategy.mode = mode
+    strategy.listed = listed
     node.add_strategy("batch", strategy)
     result, = node.run()
     if mode == "accepted":
@@ -3096,6 +3107,15 @@ for mode in ("accepted", "notional", "rate", "duplicate", "collateral"):
         assert initial.fills == resumed.fills
         assert replayed == baseline
         node.dispose()
+
+node, initial, baseline = run_batch("accepted", 1, listed=True, mixed_checkpoint_at=4)
+saved, fingerprint = node.take_mixed_strategy_checkpoint("batch")
+node.dispose()
+node, resumed, replayed = run_batch("accepted", 4, listed=True,
+    mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+assert initial.fills == resumed.fills
+assert replayed == baseline
+node.dispose()
 
 class BondBatchStrategy(BatchStrategy):
     def on_time_event(self, event):
@@ -3347,6 +3367,63 @@ for boundary, opening, remaining, capacity in ((3, [0] * 4, 5, 4), (4, [1] * 4, 
     assert replayed == baseline
     node.dispose()
 
+class ListStrategy(WorkingStrategy):
+    def on_time_event(self, event):
+        if event.name == "extra":
+            super().on_time_event(event)
+            return
+        orders = [
+            self.order_factory.limit(instrument, buy, two if i == 0 else quantity, price, **duration(7))
+            for i, (instrument, price) in enumerate(zip(instruments, prices))
+        ]
+        self.submit_order_list(orders)
+
+def run_list(mode, start, **kwargs):
+    rate = 3 if mode == "rate" else 4
+    limits = {str(instruments[-1]): 1} if mode == "notional" else {}
+    risk = RiskEngineConfig(max_order_submit_rate=f"{rate}/00:00:01", max_notional_per_order=limits)
+    config = BacktestRunConfig(
+        id="list", venues=[], data=[], start=start, end=10, raise_exception=True,
+        engine=BacktestEngineConfig(risk_engine=risk),
+        mixed_strategy=(working_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = ListStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    node.add_strategy("list", strategy)
+    result, = node.run()
+    group, = strategy.cache.order_lists()
+    orders = [strategy.cache.order(key) for key in group.client_order_ids()]
+    assert [o.instrument_id for o in orders] == list(instruments)
+    assert all(o.order_list_id == group.id for o in orders)
+    if mode == "accepted":
+        assert strategy.accepted == list(map(str, instruments)), strategy.denials
+        assert len(strategy.fills) == len(set(strategy.fills)) == 5
+        assert len(strategy.denials) == 1 and "exceeded mixed submission rate" in strategy.denials[0]
+        assert len({strategy.cache.position_id(key) for key in group.client_order_ids()}) == 4
+        assert all(strategy.cache.position_id(key) is not None for key in group.client_order_ids())
+        assert [strategy.portfolio.net_position(i) for i in instruments] == [2, 1, 1, 1]
+    else:
+        reason = "exceeded mixed submission rate" if mode == "rate" else "maximum monetary notional"
+        assert len(strategy.denials) == 4 and all(reason in s for s in strategy.denials), strategy.denials
+        assert all(strategy.cache.position_id(key) is None for key in group.client_order_ids())
+        assert all(o.filled_qty.as_decimal() == 0 for o in orders)
+        assert strategy.accepted == [str(instruments[0])]
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+for mode in ("rate", "notional"):
+    node, _, _ = run_list(mode, 1)
+    node.dispose()
+
+for boundary in (3, 4):
+    node, initial, baseline = run_list("accepted", 1, mixed_checkpoint_at=boundary)
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("list")
+    node.dispose()
+    node, restored, replayed = run_list("accepted", boundary,
+        mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+    assert initial.fills == restored.fills
+    assert replayed == baseline
+    node.dispose()
 "#
                 ),
                 Some(&globals),

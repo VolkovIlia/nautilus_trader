@@ -80,6 +80,9 @@ struct ReportedBondModification {
     economics: BondModifyEconomics,
 }
 
+/// Synchronous admission of independent orders against one mixed account.
+pub type MixedSubmissionsRoute = Rc<dyn Fn(&mut RiskEngine, &[SubmitOrder]) -> anyhow::Result<()>>;
+
 /// Synchronous modification route for a registered mixed backtest.
 pub type MixedModifyRoute = Rc<dyn Fn(&mut RiskEngine, &ModifyOrder) -> anyhow::Result<()>>;
 
@@ -120,7 +123,7 @@ pub struct RiskEngine {
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     bond_modify_routes: AHashMap<InstrumentId, ReportedBondModification>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
-    mixed_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
+    mixed_submit_routes: AHashMap<InstrumentId, MixedSubmissionsRoute>,
     mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
     command_count: u64,
     event_count: u64,
@@ -690,6 +693,26 @@ impl RiskEngine {
         &mut self,
         instrument: InstrumentId,
         route: BondSubmitRoute,
+    ) -> anyhow::Result<()> {
+        self.register_mixed_submissions_route(
+            instrument,
+            Rc::new(move |risk, commands| {
+                let [command] = commands else {
+                    anyhow::bail!("mixed route supports individual submissions only");
+                };
+                route(risk, command)
+            }),
+        )
+    }
+
+    /// Register the same owner for every instrument that can share a list.
+    ///
+    /// # Errors
+    /// Returns an error if the instrument is unsupported or the route conflicts.
+    pub fn register_mixed_submissions_route(
+        &mut self,
+        instrument: InstrumentId,
+        route: MixedSubmissionsRoute,
     ) -> anyhow::Result<()> {
         use nautilus_model::enums::InstrumentClass;
         anyhow::ensure!(
@@ -1262,6 +1285,31 @@ impl RiskEngine {
         self.reserve_mixed_budget(account_id, instrument, at, &prior, notional, allowed)
     }
 
+    /// Reserve submission capacity once all list members have passed their
+    /// own monetary limits and the owner has staged their combined collateral.
+    ///
+    /// # Errors
+    /// Returns an error if trading is inactive, the budget is invalid or capacity is exhausted.
+    pub fn admit_mixed_runtime_list(
+        &mut self,
+        account: AccountId,
+        at: UnixNanos,
+        prior: &FuturesCollateral,
+        amounts: &[(InstrumentId, ExactMoney)],
+        allowed: &[InstrumentId],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.trading_state == TradingState::Active && !amounts.is_empty(),
+            "mixed lists require active trading and at least one order"
+        );
+        self.validate_mixed_budget(account, at, prior, amounts, Some(allowed))?;
+        anyhow::ensure!(
+            self.throttler_submit.try_reserve(amounts.len()),
+            "exceeded mixed submission rate"
+        );
+        Ok(())
+    }
+
     /// Admit a staged reduce-only order against the original committed cycle.
     /// The caller must enforce title and collateral reservations before this call.
     ///
@@ -1309,7 +1357,7 @@ impl RiskEngine {
         notional: ExactMoney,
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
-        self.validate_mixed_budget(account_id, instrument, at, prior, notional, allowed)?;
+        self.validate_mixed_budget(account_id, at, prior, &[(instrument, notional)], allowed)?;
         anyhow::ensure!(
             self.throttler_submit.try_reserve(1),
             "exceeded mixed submission rate"
@@ -1372,7 +1420,13 @@ impl RiskEngine {
                 .all(|value| value.amount_nanos > 0 && value.currency == largest.currency),
             "invalid mixed modification notionals"
         );
-        self.validate_mixed_budget(account_id, instrument, at, prior, *largest, Some(allowed))?;
+        self.validate_mixed_budget(
+            account_id,
+            at,
+            prior,
+            &[(instrument, *largest)],
+            Some(allowed),
+        )?;
         anyhow::ensure!(
             self.throttler_modify.try_reserve(notionals.len()),
             "exceeded mixed modification rate"
@@ -1383,41 +1437,46 @@ impl RiskEngine {
     fn validate_mixed_budget(
         &self,
         account_id: AccountId,
-        instrument: InstrumentId,
         at: UnixNanos,
         prior: &FuturesCollateral,
-        notional: ExactMoney,
+        amounts: &[(InstrumentId, ExactMoney)],
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.clock.borrow().timestamp_ns() == at && notional.amount_nanos > 0,
+            self.clock.borrow().timestamp_ns() == at && !amounts.is_empty(),
             "invalid mixed runtime risk state or economics"
         );
-
-        if let Some(maximum) = self.max_notional_per_order.get(&instrument) {
-            let value = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
-            anyhow::ensure!(
-                *maximum > Decimal::ZERO && value <= *maximum,
-                "mixed order exceeds maximum monetary notional"
-            );
-        }
-        {
-            let cache = self.cache.borrow();
-            let account = cache.try_account(&account_id)?;
-            let isolated = if let Some(ids) = allowed {
-                ids.contains(&instrument) && cache.is_isolated_mixed_account(&account_id, ids)
-            } else {
-                cache
-                    .orders(None, None, None, Some(&account_id), None)
+        // All legs share one pre-admission wallet, including its existing reservations.
+        let cache = self.cache.borrow();
+        let account = cache.try_account(&account_id)?;
+        let isolated = if let Some(ids) = allowed {
+            cache.is_isolated_mixed_account(&account_id, ids)
+        } else {
+            cache
+                .orders(None, None, None, Some(&account_id), None)
+                .is_empty()
+                && cache
+                    .positions(None, None, None, Some(&account_id), None)
                     .is_empty()
-                    && cache
-                        .positions(None, None, None, Some(&account_id), None)
-                        .is_empty()
-            };
+        };
+        anyhow::ensure!(
+            account.is_margin_account() && isolated,
+            "mixed explicit runtime requires exclusive margin account"
+        );
+
+        for &(instrument, notional) in amounts {
             anyhow::ensure!(
-                account.is_margin_account() && isolated,
-                "mixed explicit runtime requires exclusive margin account"
+                notional.amount_nanos > 0 && allowed.is_none_or(|ids| ids.contains(&instrument)),
+                "invalid mixed runtime instrument or notional"
             );
+
+            if let Some(maximum) = self.max_notional_per_order.get(&instrument) {
+                let value = Decimal::try_from_i128_with_scale(notional.amount_nanos, 9)?;
+                anyhow::ensure!(
+                    *maximum > Decimal::ZERO && value <= *maximum,
+                    "mixed order exceeds maximum monetary notional"
+                );
+            }
             // Foreign notional is admitted only for an explicitly registered
             // spot instrument whose quote, settlement and wallet currencies agree.
             // Per-instrument notional ceilings are denominated in quote currency.
@@ -1434,23 +1493,23 @@ impl RiskEngine {
                     "foreign mixed notional requires registered spot and native wallet"
                 );
             }
-            let native = account
-                .balance(Some(prior.cash.currency))
-                .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
-            let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
-            let locked = Decimal::try_from_i128_with_scale(
-                prior
-                    .required
-                    .amount_nanos
-                    .min(prior.cash.amount_nanos)
-                    .max(0),
-                9,
-            )?;
-            anyhow::ensure!(
-                native.total.as_decimal() == total && native.locked.as_decimal() == locked,
-                "native mixed wallet diverges from reservation owner"
-            );
         }
+        let native = account
+            .balance(Some(prior.cash.currency))
+            .ok_or_else(|| anyhow::anyhow!("missing mixed wallet"))?;
+        let total = Decimal::try_from_i128_with_scale(prior.cash.amount_nanos, 9)?;
+        let locked = Decimal::try_from_i128_with_scale(
+            prior
+                .required
+                .amount_nanos
+                .min(prior.cash.amount_nanos)
+                .max(0),
+            9,
+        )?;
+        anyhow::ensure!(
+            native.total.as_decimal() == total && native.locked.as_decimal() == locked,
+            "native mixed wallet diverges from reservation owner"
+        );
         Ok(())
     }
 
@@ -1464,7 +1523,7 @@ impl RiskEngine {
             .get(&command.instrument_id)
             .cloned()
         {
-            if let Err(e) = route(self, &command) {
+            if let Err(e) = route(self, std::slice::from_ref(&command)) {
                 self.deny_command(
                     TradingCommand::SubmitOrder(command),
                     &format!("Mixed admission failed: {e:#}"),
@@ -1693,11 +1752,98 @@ impl RiskEngine {
         .then_some((position_side, position_quantity))
     }
 
+    fn mixed_list_commands(
+        &self,
+        command: &SubmitOrderList,
+        route: &MixedSubmissionsRoute,
+    ) -> anyhow::Result<Vec<SubmitOrder>> {
+        let list = &command.order_list;
+        list.validate()?;
+        let cache = self.cache.try_borrow()?;
+        let stored = cache.try_order_list(&list.id)?;
+        anyhow::ensure!(
+            list.len() == command.order_inits.len()
+                && list.instrument_id == command.instrument_id
+                && list.strategy_id == command.strategy_id
+                && stored.instrument_id == list.instrument_id
+                && stored.strategy_id == list.strategy_id
+                && stored.ts_init == list.ts_init
+                && stored.client_order_ids == list.client_order_ids
+                && list.ts_init == command.ts_init
+                && command.order_inits[0].instrument_id == list.instrument_id
+                && command.params.is_none()
+                && command.exec_algorithm_id.is_none(),
+            "mixed order list differs from cache or has unsupported routing"
+        );
+        let mut orders = Vec::with_capacity(list.len());
+
+        for (id, init) in list.client_order_ids.iter().zip(&command.order_inits) {
+            let cached = cache.try_order_owned(id)?;
+            anyhow::ensure!(
+                init.client_order_id == *id
+                    && init.instrument_id.venue == list.instrument_id.venue
+                    && init.trader_id == command.trader_id
+                    && init.strategy_id == command.strategy_id
+                    && init.order_list_id == Some(list.id)
+                    && init.contingency_type.is_none()
+                    && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+                    && init.parent_order_id.is_none()
+                    && init.emulation_trigger.is_none()
+                    && init.exec_algorithm_id.is_none()
+                    && !init.reduce_only
+                    && cached.init_event() == init
+                    && cached.status() == OrderStatus::Initialized
+                    && cache.client_id(id).copied() == command.client_id
+                    && cache.position_id(id).copied() == command.position_id
+                    && (command.position_id.is_none() || init.instrument_id == list.instrument_id)
+                    && self
+                        .mixed_submit_routes
+                        .get(&init.instrument_id)
+                        .is_some_and(|owner| Rc::ptr_eq(owner, route)),
+                "mixed list requires independent orders with the same account owner"
+            );
+            let mut child = SubmitOrder::new(
+                command.trader_id,
+                command.client_id,
+                command.strategy_id,
+                init.instrument_id,
+                *id,
+                init.clone(),
+                None,
+                command.position_id,
+                None,
+                UUID4::new(),
+                command.ts_init,
+                command.correlation_id,
+            );
+            child.causation_id = Some(command.command_id);
+            orders.push(child);
+        }
+        Ok(orders)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "keep the native list admission checks and atomic decision together"
     )]
     fn handle_submit_order_list(&mut self, command: SubmitOrderList) {
+        if let Some(route) = self
+            .mixed_submit_routes
+            .get(&command.instrument_id)
+            .cloned()
+        {
+            if let Err(e) = self
+                .mixed_list_commands(&command, &route)
+                .and_then(|orders| route(self, &orders))
+            {
+                self.deny_command(
+                    TradingCommand::SubmitOrderList(command),
+                    &format!("Mixed list admission failed: {e:#}"),
+                );
+            }
+            return;
+        }
+
         let contains_bond = self.is_dated_instrument(command.instrument_id)
             || command
                 .order_inits
@@ -1711,6 +1857,7 @@ impl RiskEngine {
                             .instrument(&order.instrument_id())
                             .is_some_and(|instrument| {
                                 instrument.instrument_class() == InstrumentClass::Bond
+                                    || self.has_mixed_submit_route(order.instrument_id())
                                     || self.has_futures_submit_route(order.instrument_id())
                             })
                     })

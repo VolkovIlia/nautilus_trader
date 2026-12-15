@@ -50,9 +50,11 @@ use nautilus_model::{
         PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead, RightKind, Side,
         TerminalSettlement, TermsBook, VariationFormula,
     },
-    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue,
+    },
     instruments::{Bond, Instrument, InstrumentAny},
-    orders::Order,
+    orders::{Order, OrderList},
     types::{Currency, Money},
 };
 use nautilus_portfolio::{
@@ -128,6 +130,12 @@ pub enum MixedRuntimeTreatment {
         limit: PublishedBondQuote,
         source_sha256: String,
     },
+}
+
+// A list without an explicit position opens an independent cycle per leg.
+// Use the same key during reservation and native cache publication.
+fn list_position(id: ClientOrderId) -> anyhow::Result<PositionId> {
+    Ok(PositionId::new_checked(format!("P-{id}"))?)
 }
 
 pub(crate) struct MixedRuntimeInstruction<'a> {
@@ -1162,6 +1170,8 @@ struct MixedRuntimeCheckpoint {
     revision: u64,
     at: UnixNanos,
     orders: Vec<MixedOrderMirrorCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lists: Vec<OrderList>,
     #[serde(default)]
     risk: Option<DatedRiskCheckpoint>,
 }
@@ -2626,7 +2636,21 @@ impl DatedMixedModule {
         let orders = cache
             .try_borrow()?
             .capture_mixed_order_mirrors(self.account, ids)?;
-        self.validate_runtime_mirrors(&state.committed, &orders)?;
+        let mut list_ids = BTreeSet::new();
+
+        for mirror in &orders {
+            if let Some(OrderEventAny::Initialized(init)) = mirror.events.first()
+                && let Some(id) = init.order_list_id
+            {
+                list_ids.insert(id);
+            }
+        }
+        let cache = cache.try_borrow()?;
+        let lists = list_ids
+            .into_iter()
+            .map(|id| cache.try_order_list(&id).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
+        self.validate_runtime_mirrors(&state.committed, &orders, &lists)?;
         let admitted = state
             .committed
             .notifications
@@ -2651,6 +2675,7 @@ impl DatedMixedModule {
             revision: state.committed.projection.revision(),
             at,
             orders,
+            lists,
         };
         let bytes = serde_json::to_vec(&package)?;
         anyhow::ensure!(
@@ -2672,12 +2697,38 @@ impl DatedMixedModule {
         &self,
         ledger: &Ledger,
         mirrors: &[MixedOrderMirrorCheckpoint],
+        lists: &[OrderList],
     ) -> anyhow::Result<()> {
         use nautilus_model::orders::OrderAny;
         let mut active = BTreeSet::new();
         let mut histories = BTreeMap::new();
+        let mut members = BTreeMap::new();
+        let mut list_ids = BTreeSet::new();
+
+        for list in lists {
+            list.validate()?;
+            anyhow::ensure!(list_ids.insert(list.id), "duplicate mixed order list");
+            for (index, id) in list.client_order_ids.iter().enumerate() {
+                anyhow::ensure!(
+                    members.insert(*id, (list, index)).is_none(),
+                    "duplicate mixed list member"
+                );
+            }
+        }
+
+        let mut offsets = BTreeMap::new();
 
         for notification in &ledger.notifications {
+            if let OrderEventAny::Accepted(event) = &notification.event
+                && let Some((list, index)) = members.get(&event.client_order_id)
+            {
+                let offset = offsets.entry(list.id).or_insert(0);
+                anyhow::ensure!(
+                    *offset == *index && list.ts_init <= event.ts_event,
+                    "mixed order list acceptance mismatch"
+                );
+                *offset += 1;
+            }
             histories
                 .entry(notification.event.client_order_id())
                 .or_insert_with(Vec::new)
@@ -2687,6 +2738,18 @@ impl DatedMixedModule {
         for mirror in mirrors {
             let order = OrderAny::from_events(mirror.events.clone())?;
             let id = order.client_order_id();
+            let member = members.remove(&id);
+            anyhow::ensure!(
+                member.map(|(list, _)| list.id) == order.order_list_id()
+                    && member.is_none_or(|(list, index)| {
+                        list.strategy_id == order.strategy_id()
+                            && list.instrument_id.venue == order.instrument_id().venue
+                            && (index != 0 || list.instrument_id == order.instrument_id())
+                            && order.init_event().ts_init <= list.ts_init
+                            && mirror.position_id.is_some()
+                    }),
+                "mixed mirror order list mismatch"
+            );
             let history = histories
                 .remove(&id)
                 .context("unknown or duplicate mixed order mirror")?;
@@ -2806,7 +2869,9 @@ impl DatedMixedModule {
             }
         }
         anyhow::ensure!(
-            histories.is_empty() && active.iter().eq(ledger.runtime_orders.keys()),
+            members.is_empty()
+                && histories.is_empty()
+                && active.iter().eq(ledger.runtime_orders.keys()),
             "mixed runtime mirrors differ from recorded orders"
         );
         Ok(())
@@ -2857,7 +2922,7 @@ impl DatedMixedModule {
             published == ledger.notifications.len(),
             "unpublished recovered notifications"
         );
-        self.validate_runtime_mirrors(&ledger, &package.orders)?;
+        self.validate_runtime_mirrors(&ledger, &package.orders, &package.lists)?;
         Ok((package, ledger, samples, next_sample, published))
     }
 
@@ -2942,6 +3007,13 @@ impl DatedMixedModule {
         let MixedRuntimeCache { cache, ids, risk } =
             mirror.as_ref().context("missing mixed runtime cache")?;
         let mut cache = cache.try_borrow_mut()?;
+        anyhow::ensure!(
+            package
+                .lists
+                .iter()
+                .all(|list| !cache.order_list_exists(&list.id)),
+            "mixed recovery order list already exists"
+        );
         {
             let account = cache
                 .account_for_venue(&self.venue)
@@ -3002,6 +3074,9 @@ impl DatedMixedModule {
                 &modified,
             )?;
         cache.restore_mixed_order_mirrors(self.account, ids, &package.orders)?;
+        for list in package.lists {
+            cache.add_order_list(list)?;
+        }
         state.committed = ledger;
         state.samples = samples;
         state.next_sample = next_sample;
@@ -3694,9 +3769,25 @@ impl DatedMixedModule {
         }
 
         if apply {
-            cache
-                .try_borrow_mut()?
-                .apply_mixed_order_observations(self.account, ids, &events)
+            let mut cache = cache.try_borrow_mut()?;
+            cache.apply_mixed_order_observations(self.account, ids, &events)?;
+
+            for event in &events {
+                if let OrderEventAny::Accepted(accepted) = event
+                    && cache.position_id(&accepted.client_order_id).is_none()
+                    && cache
+                        .order(&accepted.client_order_id)
+                        .is_some_and(|order| order.order_list_id().is_some())
+                {
+                    cache.add_position_id(
+                        &list_position(accepted.client_order_id)?,
+                        &accepted.instrument_id.venue,
+                        &accepted.client_order_id,
+                        &accepted.strategy_id,
+                    )?;
+                }
+            }
+            Ok(())
         } else {
             cache
                 .try_borrow()?
@@ -3880,19 +3971,48 @@ impl DatedMixedModule {
         let first = instructions.first().context("empty mixed command")?;
         let command = &first.command;
         let modifying = first.modification.is_some();
+        let list = command.order_init.order_list_id.filter(|_| !modifying);
         anyhow::ensure!(
-            (modifying || instructions.len() == 1)
+            (modifying || list.is_some() || instructions.len() == 1)
                 && instructions.iter().all(|item| {
-                    item.command.instrument_id == command.instrument_id
-                        && item.modification.is_some() == modifying
+                    item.modification.is_some() == modifying
+                        && if modifying {
+                            item.command.instrument_id == command.instrument_id
+                        } else {
+                            item.command.order_init.order_list_id == list
+                        }
                 }),
-            "mixed batch requires modifications for a single instrument"
+            "mixed batch contains inconsistent instructions"
         );
+
+        if let Some(id) = list {
+            let mirror = self.runtime_cache.try_borrow()?;
+            let cache = mirror
+                .as_ref()
+                .context("missing mixed list owner")?
+                .cache
+                .try_borrow()?;
+            let stored = cache.try_order_list(&id)?;
+            anyhow::ensure!(
+                stored
+                    .client_order_ids
+                    .iter()
+                    .copied()
+                    .eq(instructions.iter().map(|item| item.command.client_order_id))
+                    && instructions
+                        .iter()
+                        .all(|item| !item.command.order_init.reduce_only),
+                "mixed submission must cover the entire independent list"
+            );
+        }
         let mut state = self
             .state
             .try_borrow_mut()
             .context("mixed state is borrowed")?;
-        self.check_runtime(&state, command.instrument_id, at)?;
+
+        for item in instructions {
+            self.check_runtime(&state, item.command.instrument_id, at)?;
+        }
         let prior =
             state
                 .committed
@@ -3918,6 +4038,19 @@ impl DatedMixedModule {
                 &prior,
                 &notionals,
                 allowed.context("missing mixed modify scope")?,
+            )?;
+        } else if list.is_some() {
+            let amounts: Vec<_> = instructions
+                .iter()
+                .map(|item| item.command.instrument_id)
+                .zip(notionals)
+                .collect();
+            risk.admit_mixed_runtime_list(
+                self.account,
+                at,
+                &prior,
+                &amounts,
+                allowed.context("missing mixed list scope")?,
             )?;
         } else {
             let notional = notionals[0];
@@ -4077,17 +4210,28 @@ impl DatedMixedModule {
                 "mixed native order differs from command"
             );
         }
-        // The reservation lanes require an absolute deadline. Preserve the
-        // original DAY initialization in the cache and all strategy callbacks.
-        let mut dated;
-        let command = if command.order_init.time_in_force == TimeInForce::Day {
-            dated = command.clone();
+        // The financial lanes consume individual GTD reservations. Keep the
+        // original list and DAY instructions in the native cache and callbacks.
+        let mut dated = command.clone();
+        if dated.order_init.order_list_id.take().is_some() && dated.position_id.is_none() {
+            let position = list_position(dated.client_order_id)?;
+            let cache = mirror
+                .as_ref()
+                .context("missing mixed list cache")?
+                .cache
+                .try_borrow()?;
+            anyhow::ensure!(
+                modification.is_none() && cache.orders_for_position(&position).is_empty(),
+                "mixed list position already in use"
+            );
+            dated.position_id = Some(position);
+        }
+
+        if dated.order_init.time_in_force == TimeInForce::Day {
             dated.order_init.time_in_force = TimeInForce::Gtd;
             dated.order_init.expire_time = Some(expiry);
-            &dated
-        } else {
-            command
-        };
+        }
+        let command = &dated;
         let (notional, mut observed) = match treatment {
             MixedRuntimeTreatment::Futures(formula) => {
                 let order = lane.submit_mixed_intent(

@@ -66,7 +66,7 @@ use nautilus_model::{
     position::Position,
 };
 use nautilus_portfolio::portfolio::is_snapshot_timer;
-use nautilus_risk::engine::RiskEngine;
+use nautilus_risk::engine::{MixedSubmissionsRoute, RiskEngine};
 use nautilus_system::{
     config::NautilusKernelConfig,
     kernel::NautilusKernel,
@@ -1172,26 +1172,27 @@ impl BacktestEngine {
             );
         }
         self.register_mixed_runtime_cache(runtime, definitions)?;
+        let submit = runtime.clone();
+        let source = evidence.clone();
+        let admission: MixedSubmissionsRoute = Rc::new(move |risk, commands| {
+            let at = risk.clock().try_borrow()?.timestamp_ns();
+            let mut instructions = Vec::with_capacity(commands.len());
+
+            for command in commands {
+                instructions.push(MixedRuntimeInstruction {
+                    command: command.clone(),
+                    modification: None,
+                    evidence: source(command, at)?,
+                });
+            }
+            submit.submit_from_risk(risk, &instructions)
+        });
+
         for id in ids {
-            let submit = runtime.clone();
-            let source = evidence.clone();
             self.kernel
                 .risk_engine
                 .borrow_mut()
-                .register_mixed_submit_route(
-                    id,
-                    Rc::new(move |risk, cmd| {
-                        let at = risk.clock().try_borrow()?.timestamp_ns();
-                        submit.submit_from_risk(
-                            risk,
-                            &[MixedRuntimeInstruction {
-                                command: cmd.clone(),
-                                modification: None,
-                                evidence: source(cmd, at)?,
-                            }],
-                        )
-                    }),
-                )?;
+                .register_mixed_submissions_route(id, Rc::clone(&admission))?;
             let modify = runtime.clone();
             let source = evidence.clone();
             self.kernel
