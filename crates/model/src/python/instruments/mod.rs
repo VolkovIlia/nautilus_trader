@@ -350,6 +350,7 @@ macro_rules! impl_instrument_utc_getters {
 
 impl_instrument_common_pymethods!(BettingInstrument);
 impl_instrument_common_pymethods!(BinaryOption);
+impl_instrument_common_pymethods!(Bond);
 impl_instrument_common_pymethods!(Cfd);
 impl_instrument_common_pymethods!(Commodity);
 impl_instrument_common_pymethods!(CryptoFuture);
@@ -423,6 +424,7 @@ impl_instrument_getter!(
     is_inverse,
     BettingInstrument,
     BinaryOption,
+    Bond,
     Cfd,
     Commodity,
     CurrencyPair,
@@ -441,6 +443,7 @@ impl_instrument_getter!(
     is_quanto,
     BettingInstrument,
     BinaryOption,
+    Bond,
     Cfd,
     Commodity,
     CryptoFuture,
@@ -461,6 +464,7 @@ impl_instrument_getter!(
 impl_instrument_isin_getter!(
     BettingInstrument,
     BinaryOption,
+    Bond,
     Cfd,
     Commodity,
     CryptoFuture,
@@ -491,6 +495,7 @@ impl_instrument_getter!(
     Decimal,
     margin_init,
     BettingInstrument,
+    Bond,
     IndexInstrument,
 );
 impl_instrument_getter!(
@@ -499,6 +504,7 @@ impl_instrument_getter!(
     Decimal,
     margin_maint,
     BettingInstrument,
+    Bond,
     IndexInstrument,
 );
 impl_instrument_getter!(
@@ -506,6 +512,7 @@ impl_instrument_getter!(
     py_max_notional,
     Option<Money>,
     max_notional,
+    Bond,
     Equity,
     FuturesContract,
     FuturesSpread,
@@ -518,6 +525,7 @@ impl_instrument_getter!(
     py_max_price,
     Option<Price>,
     max_price,
+    Bond,
     IndexInstrument
 );
 impl_instrument_getter!(
@@ -525,6 +533,7 @@ impl_instrument_getter!(
     py_max_quantity,
     Option<Quantity>,
     max_quantity,
+    Bond,
     IndexInstrument,
 );
 impl_instrument_getter!(
@@ -532,6 +541,7 @@ impl_instrument_getter!(
     py_min_notional,
     Option<Money>,
     min_notional,
+    Bond,
     Equity,
     FuturesContract,
     FuturesSpread,
@@ -544,6 +554,7 @@ impl_instrument_getter!(
     py_min_price,
     Option<Price>,
     min_price,
+    Bond,
     IndexInstrument
 );
 impl_instrument_getter!(
@@ -551,6 +562,7 @@ impl_instrument_getter!(
     py_min_quantity,
     Option<Quantity>,
     min_quantity,
+    Bond,
     IndexInstrument,
 );
 impl_instrument_getter!(
@@ -560,6 +572,7 @@ impl_instrument_getter!(
     multiplier,
     BettingInstrument,
     BinaryOption,
+    Bond,
     Cfd,
     Commodity,
     Equity,
@@ -578,8 +591,45 @@ impl_instrument_getter!(
     OptionSpread,
 );
 
+impl_instrument_getter!(
+    "price_precision",
+    py_price_precision,
+    u8,
+    price_precision,
+    Bond
+);
+impl_instrument_getter!(
+    "size_precision",
+    py_size_precision,
+    u8,
+    size_precision,
+    Bond
+);
+impl_instrument_getter!(
+    "size_increment",
+    py_size_increment,
+    Quantity,
+    size_increment,
+    Bond
+);
+impl_instrument_getter!(
+    "settlement_currency",
+    py_settlement_currency,
+    Currency,
+    settlement_currency,
+    Bond
+);
+impl_instrument_getter!(
+    "base_currency",
+    py_base_currency,
+    Option<Currency>,
+    base_currency,
+    Bond
+);
+
 pub mod betting;
 pub mod binary_option;
+pub mod bond;
 pub mod cfd;
 pub mod commodity;
 pub mod crypto_future;

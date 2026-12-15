@@ -198,6 +198,29 @@ bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"))
 amounts = bond.consideration_nanos(terms_json, quote_json, Decimal(provider.mappings[0][4]))
 ```
 
+A Python strategy can inspect the resulting native `Bond` through the usual
+instrument properties, including `price_precision`, `size_increment` and the
+optional listing `isin`. Legacy definitions without an ISIN return `None`.
+Use `maturity_at` for contractual maturity. It does not set a trading expiry.
+Use `make_price_from_decimal`, `make_qty_from_decimal` and
+`next_price_from_decimal` for decimal inputs. Quantities count individual bonds.
+The `lot_size` property is a `Decimal`.
+
+```python
+from nautilus_trader.model import Bond, OrderSide
+
+restored = Bond.from_dict(bond.to_dict(), terms_json)
+cash_nanos, settled_units = restored.order_requirements(
+    terms_json, quote_json, OrderSide.BUY, restored.lot_size, fee_bound_nanos
+)
+```
+
+Supply the original published terms and a fee bound in settlement currency
+nanounits. A buy requires dirty consideration plus the fee bound. A sell
+requires the fee bound and settled bonds. This calculation neither reserves
+funds nor submits an order. Generic `notional_value` rejects bonds because
+a clean percentage alone cannot establish the nominal and accrued interest.
+
 Rust exposes [TBankClient::bond_accrual_snapshot and
 TBankInstrumentUniverse::bond_mark](src/provider/accrual.rs). The latter
 replays the retained responses offline and returns a native `Bond` and

@@ -200,6 +200,13 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
         895_280_000_000_000,
     )
 
+    # The calendar can round to kopecks while the exact amount is 228.3325 RUB.
+    rounded = json.loads(json.dumps(snapshot))
+    rounded["reference"]["instrument"]["aciValue"]["nano"] = 530_000_000
+    rounded["calendar"]["accruedInterests"][0]["value"] = {"units": "228", "nano": 330_000_000}
+    with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
+        provider.bond_mark(instrument_id, json.dumps(rounded), Decimal(99))
+
     for change in ({"available_at": 100}, {"available_at": 120}, {"uid": "another"}):
         with pytest.raises(ValueError, match=r"chronology|missing published terms|identity"):
             provider.bond_mark(instrument_id, json.dumps(snapshot | change), Decimal(99))
@@ -224,6 +231,103 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
     for change in ({"available_at": 103}, {"settlement_at": 120}):
         with pytest.raises(ValueError, match=r"quotation chronology|missing published terms"):
             restored.consideration_nanos(terms, json.dumps(quote | change), Decimal(10))
+
+
+@pytest.mark.parametrize("perpetual", [False, True])
+def test_native_bond_instrument_api_and_catalog(tmp_path: Path, perpetual: bool) -> None:
+    """
+    Preserve bond identity, ticks and dated economics in the catalog.
+    """
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "SU26238RMFS4",
+        "isin": "RU000A1038V6",
+        "classCode": "TQOB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "nominal": {"currency": "rub", "units": "1000"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "perpetualFlag": perpetual,
+        "minPriceIncrement": {"nano": 50_000_000},
+    }
+
+    if not perpetual:
+        row["maturityDate"] = "1971-01-01T00:00:00Z"
+
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    instrument_id = provider.id_by_uid("share-uid")
+    instrument = provider.load_reference(instrument_id, json.dumps({"instrument": row}), 101)
+    assert isinstance(instrument, Bond)
+    terms = provider.bond_terms_json
+    fields = instrument.to_dict()
+    assert fields["type"] == "Bond"
+    restored = Bond.from_dict(fields, terms)
+    assert fields == instrument.to_dict()
+    assert restored == instrument
+    assert hash(restored) == hash(instrument)
+    with pytest.raises(ValueError, match="expected a Bond"):
+        Bond.from_dict(fields | {"type": "Equity"}, terms)
+    with pytest.raises(ValueError, match="disagrees"):
+        Bond.from_dict(fields | {"lot_size": "20"}, terms)
+    with pytest.raises(ValueError, match="ISIN"):
+        Bond.from_dict(fields | {"isin": "invalid"}, terms)
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([instrument])
+    (stored,) = catalog.instruments([str(instrument_id)])
+    assert isinstance(stored, Bond)
+    assert stored.to_dict() == fields
+    assert stored.isin == "RU000A1038V6"
+    assert stored.symbol == instrument_id.symbol
+    assert stored.venue == instrument_id.venue
+    assert stored.quote_currency == stored.settlement_currency == Currency.from_str("RUB")
+    assert stored.base_currency is None
+    assert not stored.is_inverse
+    assert not stored.is_quanto
+    assert stored.activation_ns == 1
+    assert stored.expiration_ns is None
+    assert stored.maturity_at == (None if perpetual else 31_536_000_000_000_000)
+    assert stored.price_precision == 2
+    assert stored.size_precision == 0
+    assert stored.size_increment == stored.multiplier == Quantity.from_int(1)
+    assert stored.lot_size == Decimal(10)
+    assert stored.make_qty(10) == stored.make_qty_from_decimal(Decimal("10.9"), round_down=True)
+    assert stored.make_price(99.25) == stored.make_price_from_decimal(Decimal("99.25"))
+    assert stored.next_bid_prices(99.27, 2) == [Decimal("99.25"), Decimal("99.20")]
+    assert stored.next_ask_prices(99.27, 2) == [Decimal("99.30"), Decimal("99.35")]
+    limit = Decimal("99.249999999999999999")
+    assert stored.next_price_from_decimal(OrderSide.BUY, limit) == Price.from_str("99.20")
+    assert stored.next_price_from_decimal(OrderSide.SELL, limit) == Price.from_str("99.25")
+    with pytest.raises(ValueError, match="dated nominal"):
+        stored.notional_value(stored.make_qty(10), stored.make_price(99.25))
+
+    quote = {
+        "instrument": str(instrument_id),
+        "terms_id": json.loads(terms)[0]["id"],
+        "trade_at": 102,
+        "settlement_at": 110,
+        "available_at": 102,
+        "accrual_source_sha256": "b" * 64,
+        "clean_percent": "99.25",
+        "accrued_per_bond": "12.34",
+    }
+
+    payload = json.dumps(quote)
+    assert stored.order_requirements(terms, payload, OrderSide.BUY, Decimal(10), 123) == (
+        10_048_400_000_123,
+        Decimal(0),
+    )
+    assert stored.order_requirements(terms, payload, OrderSide.SELL, Decimal(10), 123) == (
+        123,
+        Decimal(10),
+    )
+    with pytest.raises(ValueError, match="whole board lots"):
+        stored.order_requirements(terms, payload, OrderSide.BUY, Decimal(9), 123)
+    with pytest.raises(ValueError, match="nonnegative"):
+        stored.order_requirements(terms, payload, OrderSide.BUY, Decimal(10), -1)
+
+    if not perpetual:
+        late = json.dumps(quote | {"settlement_at": stored.maturity_at})
+        with pytest.raises(ValueError, match="lifecycle"):
+            stored.order_requirements(terms, late, OrderSide.BUY, Decimal(10), 0)
 
 
 def currency_listing(code: str, nominal: int) -> dict:

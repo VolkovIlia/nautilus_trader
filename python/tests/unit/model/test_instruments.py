@@ -26,6 +26,7 @@ from tests.providers import TestInstrumentProvider
 from nautilus_trader.model import AssetClass
 from nautilus_trader.model import BettingInstrument
 from nautilus_trader.model import BinaryOption
+from nautilus_trader.model import Bond
 from nautilus_trader.model import Cfd
 from nautilus_trader.model import Commodity
 from nautilus_trader.model import CryptoFuture
@@ -58,6 +59,7 @@ from nautilus_trader.model import Venue
 GENERIC_INSTRUMENT_TYPES = (
     BettingInstrument,
     BinaryOption,
+    Bond,
     Cfd,
     Commodity,
     CryptoFuture,

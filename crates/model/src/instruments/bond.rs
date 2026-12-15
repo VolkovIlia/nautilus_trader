@@ -34,7 +34,7 @@ use crate::{
 };
 
 /// Contractual maturity. Preserve the original timestamp encoding for dated bonds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BondMaturity {
     Perpetual,
     #[serde(untagged)]
@@ -52,11 +52,11 @@ impl BondMaturity {
 
 /// A dated bond definition, independent of changing outstanding nominal.
 /// No default calendar, current accrued interest or redemption price is inferred.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "BondWire")]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.model", frozen, from_py_object)
+    pyo3::pyclass(module = "nautilus_trader.model", frozen, eq, hash, from_py_object)
 )]
 #[cfg_attr(
     feature = "python",
@@ -67,13 +67,15 @@ pub struct Bond {
     raw_symbol: Symbol,
     currency: Currency,
     #[serde(skip_serializing_if = "Option::is_none")]
-    nominal_currency: Option<Currency>,
+    nominal_currency: Option<Box<Currency>>,
     lot_size: Decimal,
     price_increment: Price,
     activation_at: UnixNanos,
     maturity_at: BondMaturity,
     effective_at: UnixNanos,
     available_at: UnixNanos,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isin: Option<Ustr>,
 }
 
 // Deserialization restores structural identity only; it never proves the
@@ -91,6 +93,7 @@ struct BondWire {
     maturity_at: BondMaturity,
     effective_at: UnixNanos,
     available_at: UnixNanos,
+    isin: Option<Ustr>,
 }
 
 impl TryFrom<BondWire> for Bond {
@@ -101,13 +104,17 @@ impl TryFrom<BondWire> for Bond {
             id: wire.id,
             raw_symbol: wire.raw_symbol,
             currency: wire.currency,
-            nominal_currency: wire.nominal_currency.filter(|c| *c != wire.currency),
+            nominal_currency: wire
+                .nominal_currency
+                .filter(|c| *c != wire.currency)
+                .map(Box::new),
             lot_size: wire.lot_size,
             price_increment: wire.price_increment,
             activation_at: wire.activation_at,
             maturity_at: wire.maturity_at,
             effective_at: wire.effective_at,
             available_at: wire.available_at,
+            isin: wire.isin,
         };
         bond.validate_structure()?;
         Ok(bond)
@@ -217,19 +224,50 @@ impl Bond {
             id,
             raw_symbol,
             currency: money.currency,
-            nominal_currency: (nominal_currency != money.currency).then_some(nominal_currency),
+            nominal_currency: (nominal_currency != money.currency)
+                .then(|| Box::new(nominal_currency)),
             lot_size: money.lot_size,
             price_increment: increment,
             activation_at,
             maturity_at,
             effective_at,
             available_at,
+            isin: None,
         };
         bond.validate_structure()?;
         Ok(bond)
     }
 
+    /// Attach the optional security identifier from a verified listing.
+    ///
+    /// # Errors
+    /// Returns an error if the identifier is malformed or conflicts with an existing one.
+    pub fn with_isin(mut self, isin: &str) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.isin.is_none_or(|current| current.as_str() == isin),
+            "conflicting bond ISIN"
+        );
+        Self::validate_isin(isin)?;
+        self.isin = Some(Ustr::from(isin));
+        Ok(self)
+    }
+
+    fn validate_isin(isin: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            isin.len() == 12
+                && isin
+                    .bytes()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()),
+            "invalid bond ISIN"
+        );
+        Ok(())
+    }
+
     fn validate_structure(&self) -> anyhow::Result<()> {
+        if let Some(isin) = self.isin {
+            Self::validate_isin(isin.as_str())?;
+        }
+
         anyhow::ensure!(
             !self.activation_at.is_zero()
                 && self.activation_at <= self.effective_at
@@ -261,7 +299,7 @@ impl Bond {
     /// economics.
     pub fn validate_definition(&self, book: &TermsBook) -> anyhow::Result<()> {
         self.validate_structure()?;
-        let rebuilt = Self::new_with_maturity(
+        let mut rebuilt = Self::new_with_maturity(
             self.id,
             self.raw_symbol,
             self.activation_at,
@@ -271,6 +309,8 @@ impl Bond {
             self.price_increment.precision,
             book,
         )?;
+        // The economic publication does not contain reference identifiers.
+        rebuilt.isin = self.isin;
         anyhow::ensure!(
             &rebuilt == self,
             "bond definition disagrees with published terms"
@@ -296,7 +336,10 @@ impl Bond {
     /// Currency of outstanding principal. Legacy definitions used settlement currency.
     #[must_use]
     pub fn nominal_currency(&self) -> Currency {
-        self.nominal_currency.unwrap_or(self.currency)
+        self.nominal_currency
+            .as_deref()
+            .copied()
+            .unwrap_or(self.currency)
     }
 
     #[must_use]
@@ -651,7 +694,7 @@ impl Instrument for Bond {
         self.currency
     }
     fn isin(&self) -> Option<Ustr> {
-        None
+        self.isin
     }
     fn option_kind(&self) -> Option<OptionKind> {
         None
@@ -1016,6 +1059,41 @@ mod tests {
             bond.consideration(&changed, &quote, Decimal::ONE, QuantityUnit::Native)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    fn bond_isin_is_optional_and_survives_native_and_legacy_serialization() {
+        let terms = terms();
+        let id = terms.instrument;
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let legacy = Bond::new(
+            id,
+            Symbol::from("OFZ"),
+            1_u64.into(),
+            100_u64.into(),
+            2_u64.into(),
+            2_u64.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let old_json = serde_json::to_value(&legacy).unwrap();
+        assert!(old_json.get("isin").is_none());
+        let restored: Bond = serde_json::from_value(old_json).unwrap();
+        assert!(restored.isin().is_none());
+        assert!(restored.clone().with_isin("bad").is_err());
+        let bond = restored.with_isin("RU000A1038V6").unwrap();
+        assert!(bond.clone().with_isin("RU000A1038V7").is_err());
+        let encoded = serde_json::to_value(&bond).unwrap();
+        let decoded: Bond = serde_json::from_value(encoded.clone()).unwrap();
+        decoded.validate_definition(&book).unwrap();
+        assert_eq!(decoded, bond);
+        let instrument = decoded.into_any();
+        assert_eq!(instrument.isin().unwrap().as_str(), "RU000A1038V6");
+        assert!(!instrument.same_definition(&legacy.into_any()));
+        let mut malformed = encoded;
+        malformed["isin"] = serde_json::json!("RU000A1038V ");
+        assert!(serde_json::from_value::<Bond>(malformed).is_err());
     }
 
     #[rstest::rstest]

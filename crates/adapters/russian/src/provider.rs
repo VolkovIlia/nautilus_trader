@@ -529,7 +529,7 @@ impl VerifiedInstrument {
             retained.min_price_increment == self.min_price_increment,
             "bond observation tick changed"
         );
-        Bond::new_with_maturity(
+        let bond = Bond::new_with_maturity(
             self.manifest.mapping.instrument,
             Symbol::from(self.manifest.ticker.as_str()),
             activation_at,
@@ -538,7 +538,12 @@ impl VerifiedInstrument {
             self.observed_at,
             self.manifest.mapping.price_precision,
             book,
-        )
+        )?;
+
+        match &self.manifest.isin {
+            Some(isin) => bond.with_isin(isin),
+            None => Ok(bond),
+        }
     }
 }
 
@@ -1364,6 +1369,8 @@ impl InstrumentProvider for TBankInstrumentProvider {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use nautilus_model::instruments::Instrument;
+
     use super::*;
 
     pub(crate) fn manifest() -> InstrumentManifest {
@@ -1839,6 +1846,7 @@ pub(crate) mod tests {
             .bond_definition(&book, 1_u64.into(), 20_u64.into())
             .unwrap();
         assert_eq!(bond.id(), manifest.mapping.instrument);
+        assert_eq!(bond.isin().unwrap().as_str(), "RU0009029540");
         assert_eq!(bond.lot_size(), Decimal::from(10));
         assert!(
             verified
