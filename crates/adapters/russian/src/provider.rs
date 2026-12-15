@@ -23,7 +23,7 @@ use nautilus_model::{
     data::QuoteTick,
     financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
     identifiers::{InstrumentId, Symbol},
-    instruments::{Bond, BondMaturity, Equity, InstrumentAny},
+    instruments::{Bond, BondMaturity, Equity, Instrument, InstrumentAny},
     types::{Currency, Price},
 };
 use rust_decimal::Decimal;
@@ -504,6 +504,16 @@ impl VerifiedInstrument {
         activation_at: UnixNanos,
         maturity_at: BondMaturity,
     ) -> anyhow::Result<Bond> {
+        self.bond_available_at(book, activation_at, maturity_at, self.observed_at)
+    }
+
+    fn bond_available_at(
+        &self,
+        book: &TermsBook,
+        activation_at: UnixNanos,
+        maturity_at: BondMaturity,
+        available_at: UnixNanos,
+    ) -> anyhow::Result<Bond> {
         let perpetual = self.source["instrument"]["perpetualFlag"]
             .as_bool()
             .unwrap_or(false);
@@ -518,7 +528,7 @@ impl VerifiedInstrument {
         let terms = book.resolve(
             self.manifest.mapping.instrument,
             self.observed_at,
-            self.observed_at,
+            available_at,
         )?;
         anyhow::ensure!(
             terms.id == self.terms_id,
@@ -535,7 +545,7 @@ impl VerifiedInstrument {
             activation_at,
             maturity_at,
             self.observed_at,
-            self.observed_at,
+            available_at,
             self.manifest.mapping.price_precision,
             book,
         )?;
@@ -1350,6 +1360,65 @@ impl TBankInstrumentUniverse {
     }
 }
 
+// Compare the entire refresh before replacing a store or sending events.
+// A clock correction between requests must not rewind the catalog.
+pub(crate) fn validate_refresh<'a>(
+    store: &InstrumentStore,
+    items: impl Iterator<Item = &'a InstrumentAny>,
+) -> anyhow::Result<()> {
+    for item in items {
+        if let Some(previous) = store.find(&item.id()) {
+            anyhow::ensure!(
+                item.ts_event() >= previous.ts_event() && item.ts_init() > previous.ts_init(),
+                "non-monotonic instrument refresh for {}",
+                item.id()
+            );
+        }
+    }
+    Ok(())
+}
+
+// A connected provider publishes the entire selection at once. Preserve
+// the individual observation times, but never backdate availability to
+// the first reference request in a serial batch.
+fn prepare_publication(
+    verified: &VerifiedInstrument,
+    item: &mut InstrumentAny,
+    book: &TermsBook,
+    now: UnixNanos,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        item.ts_init() <= now && verified.observed_at <= now,
+        "clock moved backwards while loading instruments"
+    );
+    let current = book.resolve(verified.manifest.mapping.instrument, now, now)?;
+    anyhow::ensure!(
+        current.id == verified.terms_id,
+        "terms changed while loading instruments"
+    );
+    anyhow::ensure!(
+        item.expiration_ns().is_none_or(|expiry| now < expiry),
+        "instrument expired while loading definitions"
+    );
+
+    match item {
+        InstrumentAny::Equity(equity) => equity.ts_init = now,
+        InstrumentAny::CurrencyPair(pair) => pair.ts_init = now,
+        InstrumentAny::Commodity(commodity) => commodity.ts_init = now,
+        InstrumentAny::OptionContract(option) => option.ts_init = now,
+        InstrumentAny::FuturesContract(future) => future.ts_init = now,
+        InstrumentAny::Bond(bond) => {
+            let activation = bond.activation_ns().context("missing bond activation")?;
+            let maturity = bond
+                .maturity_at()
+                .map_or(BondMaturity::Perpetual, BondMaturity::Dated);
+            *bond = verified.bond_available_at(book, activation, maturity, now)?;
+        }
+        _ => anyhow::bail!("unsupported T-Bank instrument definition"),
+    }
+    Ok(())
+}
+
 /// Native instrument provider for an explicitly selected T-Bank universe.
 #[derive(Debug)]
 pub struct TBankInstrumentProvider {
@@ -1395,16 +1464,11 @@ impl TBankInstrumentProvider {
         }
         let now = get_atomic_clock_realtime().get_time_ns();
 
-        for (verified, _) in &staged {
-            let current =
-                self.universe
-                    .book
-                    .resolve(verified.manifest.mapping.instrument, now, now)?;
-            anyhow::ensure!(
-                current.id == verified.terms_id,
-                "terms changed while loading instruments"
-            );
+        for (verified, item) in &mut staged {
+            prepare_publication(verified, item, &self.universe.book, now)?;
         }
+
+        validate_refresh(&self.store, staged.iter().map(|(_, item)| item))?;
 
         if ids.is_none() {
             self.store.clear();
@@ -1519,6 +1583,22 @@ pub(crate) mod tests {
         row["shareType"] = json!("SHARE_TYPE_COMMON");
         row["realExchange"] = json!("REAL_EXCHANGE_MOEX");
         row
+    }
+
+    #[rstest::rstest]
+    fn publication_preserves_observation_and_rejects_clock_regression() {
+        let observed = UnixNanos::from(10);
+        let available = UnixNanos::from(15);
+        let verified = verify(share(), &manifest(), &terms(), observed).unwrap();
+        let book = TermsBook::new(vec![terms()]).unwrap();
+        let mut item = live_instruments::definition(&verified, &book, None)
+            .unwrap()
+            .instrument;
+        prepare_publication(&verified, &mut item, &book, available).unwrap();
+        assert_eq!(item.ts_event(), observed);
+        assert_eq!(item.ts_init(), available);
+        assert!(prepare_publication(&verified, &mut item, &book, observed).is_err());
+        assert_eq!(item.ts_init(), available);
     }
 
     #[rstest::rstest]
@@ -1998,6 +2078,16 @@ pub(crate) mod tests {
                 .bond_definition(&book, 1_u64.into(), 10_u64.into())
                 .is_err()
         );
+        let mut published = InstrumentAny::Bond(bond);
+        prepare_publication(&verified, &mut published, &book, 15_u64.into()).unwrap();
+        assert_eq!(published.ts_event(), observed);
+        assert_eq!(published.ts_init(), UnixNanos::from(15));
+        assert!(prepare_publication(&verified, &mut published, &book, 20_u64.into()).is_err());
+        let InstrumentAny::Bond(published) = published else {
+            panic!("expected bond");
+        };
+        published.validate_definition(&book).unwrap();
+        assert_eq!(published.isin().unwrap().as_str(), "RU0009029540");
         let mut changed = verified;
         changed.source["instrument"]["nominal"]["units"] = json!("800");
         assert!(

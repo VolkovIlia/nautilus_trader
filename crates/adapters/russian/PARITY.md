@@ -224,7 +224,15 @@ The Rust equivalents are `TBankInstrumentUniverse`, `TBankInstrumentProvider`
 and `TBankProviderDataConfig`.
 
 The provider returns a complete selection or fails before publishing a
-partial refresh. Data requests read the latest verified definitions. A reconnect
+partial refresh. In a connected selection, `ts_event` records when each
+broker reference was observed. All instruments share the same `ts_init`,
+taken after the last required response including futures margin and
+reference price. Use `ts_event` to assess the age of a reference and
+`ts_init` for availability in replay. A refresh that moves an observation
+backward or fails to advance availability for any selected instrument
+leaves the previous batch in place.
+
+Data requests read the latest verified definitions. A reconnect
 fetches new references. A strategy can refresh its selected definitions with
 the standard Python subscriptions.
 

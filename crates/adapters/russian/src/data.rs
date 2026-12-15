@@ -529,6 +529,7 @@ impl DataClient for RussianHistoryDataClient {
                 .definitions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
+            crate::provider::validate_refresh(&store, source.store().get_all().values())?;
             *store = std::mem::take(source.store_mut());
 
             for item in store.get_all().values() {

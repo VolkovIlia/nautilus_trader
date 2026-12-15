@@ -420,18 +420,24 @@ pub(crate) fn archived_future(
         verified.observed_at,
     )?;
     let mut result = definition(verified, book, Some(ratio))?;
-    attach_futures_margin(&mut result, amounts, [])?;
+    attach_futures_margin(&mut result, amounts, verified.observed_at, [])?;
     Ok(result.instrument)
 }
 
 fn attach_futures_margin(
     definition: &mut MarketDefinition,
     (buy, sell): (Decimal, Decimal),
+    available_at: UnixNanos,
     reference: impl IntoIterator<Item = (String, Value)>,
 ) -> anyhow::Result<()> {
     let InstrumentAny::FuturesContract(future) = &mut definition.instrument else {
         anyhow::bail!("expected a futures contract for fixed margin");
     };
+    anyhow::ensure!(
+        future.ts_init <= available_at && available_at < future.expiration_ns,
+        "futures margin outside contract observation window"
+    );
+    future.ts_init = available_at;
     let spec = json!({
         "instrument": future.id.to_string(),
         "currency": future.currency.code.as_str(),
@@ -487,11 +493,14 @@ impl DefinitionPurpose {
         now: UnixNanos,
     ) -> anyhow::Result<(&'static str, Price, UnixNanos)> {
         match (self, mark) {
+            (_, FuturesMark::Close(_, at) | FuturesMark::Bid(_, at)) if at > now => {
+                anyhow::bail!("future-dated futures reference price")
+            }
             (Self::Data, FuturesMark::Close(price, at)) => Ok(("close", price, at)),
             (Self::Data, FuturesMark::Bid(price, at)) => Ok(("bid", price, at)),
             (Self::Execution { max_age_ns }, FuturesMark::Bid(price, at)) => {
                 anyhow::ensure!(
-                    at <= now && now.as_u64() - at.as_u64() <= max_age_ns,
+                    now.as_u64() - at.as_u64() <= max_age_ns,
                     "stale futures quote for margin"
                 );
                 Ok(("bid", price, at))
@@ -541,6 +550,7 @@ pub(crate) async fn current_definition(
     attach_futures_margin(
         &mut result,
         amounts,
+        now,
         [
             ("margin_price_source".to_owned(), json!(source)),
             ("margin_price".to_owned(), json!(price.to_string())),
@@ -553,6 +563,29 @@ pub(crate) async fn current_definition(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn futures_margin_is_only_available_after_the_reference_and_before_expiry() {
+        let mut contract = nautilus_model::instruments::stubs::futures_contract_es(
+            Some(1_u64.into()),
+            Some(20_u64.into()),
+        );
+        contract.ts_event = 10_u64.into();
+        contract.ts_init = 10_u64.into();
+        let mut result = MarketDefinition {
+            instrument: InstrumentAny::FuturesContract(contract),
+            asset_wallet: None,
+        };
+        let amounts = (Decimal::ONE, Decimal::TEN);
+        assert!(attach_futures_margin(&mut result, amounts, 9_u64.into(), []).is_err());
+        assert!(attach_futures_margin(&mut result, amounts, 20_u64.into(), []).is_err());
+        attach_futures_margin(&mut result, amounts, 15_u64.into(), []).unwrap();
+        let InstrumentAny::FuturesContract(contract) = result.instrument else {
+            panic!("expected futures contract");
+        };
+        assert_eq!(contract.ts_event, UnixNanos::from(10));
+        assert_eq!(contract.ts_init, UnixNanos::from(15));
+    }
 
     #[rstest::rstest]
     fn futures_margin_requires_same_price_and_monetary_ticks() {
@@ -587,6 +620,22 @@ mod tests {
         let now = UnixNanos::from(100_u64);
         let price = Price::from("12.34");
         let execution = || DefinitionPurpose::Execution { max_age_ns: 10 };
+        let later = UnixNanos::from(101);
+        assert!(
+            DefinitionPurpose::Data
+                .reference(FuturesMark::Bid(price, later), now)
+                .is_err()
+        );
+        assert!(
+            DefinitionPurpose::Data
+                .reference(FuturesMark::Close(price, later), now)
+                .is_err()
+        );
+        assert!(
+            execution()
+                .reference(FuturesMark::Bid(price, later), now)
+                .is_err()
+        );
         assert!(
             DefinitionPurpose::Data
                 .reference(FuturesMark::Close(price, now), now)
