@@ -41,11 +41,22 @@ impl HistoricalCalendar {
     /// Validate an authenticated calendar and reject overlapping or future
     /// publications relative to the supplied information cutoff.
     pub fn validate(&self, as_of: UnixNanos) -> anyhow::Result<()> {
+        self.validate_schedule(as_of)?;
+        anyhow::ensure!(self.to <= as_of, "invalid historical calendar bounds");
+        Ok(())
+    }
+
+    /// Validate a published schedule, including sessions that have yet to close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if bounds are invalid, sessions overlap or evidence is unpublished.
+    pub fn validate_schedule(&self, as_of: UnixNanos) -> anyhow::Result<()> {
         crate::common::segment(&self.board)?;
         anyhow::ensure!(
             !self.from.is_zero()
                 && self.from < self.to
-                && self.to <= as_of
+                && !as_of.is_zero()
                 && self.sessions.len() <= 100_000,
             "invalid historical calendar bounds"
         );
@@ -81,12 +92,13 @@ impl HistoricalCalendar {
         as_of: UnixNanos,
         bars: &[Bar],
     ) -> anyhow::Result<CoverageReport> {
-        self.validate(as_of)?;
+        self.validate_schedule(as_of)?;
         anyhow::ensure!(
             mapping.bar_type.instrument_id() == self.instrument
                 && board == self.board
                 && self.from <= from
                 && from < to
+                && to <= as_of
                 && to <= self.to
                 && bars.len() <= 1_000_000,
             "calendar does not cover historical request"
@@ -195,6 +207,35 @@ mod tests {
             volume_multiplier: Decimal::ONE,
         }
     }
+    #[rstest::rstest]
+    fn published_schedule_only_assesses_elapsed_windows() {
+        let m = mapping();
+        let mut calendar = HistoricalCalendar {
+            instrument: m.bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: M.into(),
+            to: (8 * M).into(),
+            sessions: vec![TradingSession {
+                open: M.into(),
+                close: (8 * M).into(),
+                available_at: M.into(),
+                source_sha256: "a".repeat(64),
+            }],
+        };
+        let now = (3 * M).into();
+        assert!(calendar.validate(now).is_err());
+        calendar.validate_schedule(now).unwrap();
+        let report = calendar.assess(m, "TQBR", M.into(), now, now, &[]).unwrap();
+        assert_eq!(report.expected_full_slots, 2);
+        assert!(
+            calendar
+                .assess(m, "TQBR", M.into(), (4 * M).into(), now, &[])
+                .is_err()
+        );
+        calendar.sessions[0].available_at = (4 * M).into();
+        assert!(calendar.assess(m, "TQBR", M.into(), now, now, &[]).is_err());
+    }
+
     #[rstest::rstest]
     fn detects_missing_slots_but_not_lunch_break() {
         let m = mapping();

@@ -874,6 +874,58 @@ sessions, replacing only the order and trade readers is unsupported.
 Restart the client and reconcile all four streams together. REST-only
 clients without private readers do not register this endpoint.
 
+## Session coverage for historical requests
+
+Attach a `RussianTradingCalendar` to an explicit bar mapping in Python.
+In Rust, wrap the client configuration in `SessionDataConfig` and key each
+`CalendarPolicy` by native `BarType`. Both factories support calendars on
+fixed and dated mappings. The ISS factory also accepts a historical cache.
+For T-Bank, a configured instrument provider supplies the authoritative
+class code. Without a provider, use board-qualified native symbols. An
+unqualified symbol alone cannot independently establish a board.
+
+Each session is a half-open interval with UTC nanosecond bounds, the time
+the evidence became available and the source SHA-256. The caller must
+verify source authenticity, choose the relevant trading phases, normalize
+the source's end convention and exclude breaks. A schedule can contain
+aliases for the same interval. Select a single representation. Overlaps
+are rejected. An empty list asserts a known closure over the entire range.
+
+```python
+from nautilus_trader.adapters.russian import RussianTradingCalendar
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+
+calendar = RussianTradingCalendar(
+    mapping,
+    "TQBR",
+    open_ns,
+    close_ns,
+    [(open_ns, close_ns, received_ns, source_sha256)],
+    reject_outside_session=True,
+)
+data = TBankDataClientConfig(
+    [(mapping, uid)], "sandbox", token, provider=provider, calendars=[calendar]
+)
+coverage = calendar.assess(bars, board="TQBR", start_ns=start_ns, end_ns=end_ns, as_of_ns=as_of_ns)
+```
+
+A published session may end after the cutoff. The request must end by
+the cutoff, and each observed bar must already have been received.
+`HistoricalCalendar.validate_schedule` checks publication and consistency.
+`HistoricalCalendar.validate` additionally requires the entire calendar
+to have elapsed. Coverage uses the fixed UTC grid of supported intervals.
+Inspect `missing_full_slots`, `outside_session` and `partial_or_unaligned`
+separately. Each list contains close times in UTC nanoseconds.
+
+Both rejection flags default to false. An illiquid listing can legitimately
+have no trades for a full slot. Use `reject_missing_slots=True` only when
+the source should report every full slot. Strict historical failures finish
+the request without publishing the rejected bars. T-Bank reconnect repair
+requires complete, aligned data for the elapsed window and checks the
+overlap with the last observed candle. It never fills breaks with synthetic
+trades. A historical schedule alone cannot authorize an order or establish
+whether trading is currently suspended.
+
 ## Exchange sessions
 
 Trade, index and status streams, REST last prices, REST order books,

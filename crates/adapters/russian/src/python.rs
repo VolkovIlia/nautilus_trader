@@ -1,6 +1,6 @@
 //! Standalone async Python bindings; all transport and conversion remain in Rust.
 
-use std::path::PathBuf;
+use std::{collections::HashMap, path::PathBuf};
 
 use jiff::Timestamp;
 use nautilus_common::{
@@ -35,10 +35,11 @@ use rust_decimal::Decimal;
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
+    calendar::{CoverageReport, HistoricalCalendar, TradingSession},
     data::{
-        HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig, MoexDataClientFactory,
-        MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig, TBankDataClientFactory,
-        TBankDataConfig, TBankProviderDataConfig,
+        CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
+        MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
+        SessionDataConfig, TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig,
     },
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
@@ -1234,6 +1235,171 @@ impl PyTBankInstrumentProvider {
     }
 }
 
+/// Full slot counts and exceptional candle close times in UTC nanoseconds.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "RussianBarCoverage",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyRussianBarCoverage {
+    inner: CoverageReport,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyRussianBarCoverage {
+    #[getter]
+    fn expected_full_slots(&self) -> usize {
+        self.inner.expected_full_slots
+    }
+
+    #[getter]
+    fn observed_full_slots(&self) -> usize {
+        self.inner.observed_full_slots
+    }
+
+    #[getter]
+    fn missing_full_slots(&self) -> Vec<u64> {
+        self.inner
+            .missing_full_slots
+            .iter()
+            .map(|t| t.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn outside_session(&self) -> Vec<u64> {
+        self.inner
+            .outside_session
+            .iter()
+            .map(|t| t.as_u64())
+            .collect()
+    }
+
+    #[getter]
+    fn partial_or_unaligned(&self) -> Vec<u64> {
+        self.inner
+            .partial_or_unaligned
+            .iter()
+            .map(|t| t.as_u64())
+            .collect()
+    }
+}
+
+/// Published sessions for one native bar type. Session tuples contain open,
+/// exclusive close, publication time (UTC nanoseconds) and source SHA-256.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "RussianTradingCalendar",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+struct PyRussianTradingCalendar {
+    mapping: BarMapping,
+    policy: CalendarPolicy,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyRussianTradingCalendar {
+    #[new]
+    #[pyo3(signature=(mapping,board,start_ns,end_ns,sessions,*,reject_missing_slots=false,reject_outside_session=false))]
+    fn new(
+        mapping: PyRussianBarMapping,
+        board: String,
+        start_ns: u64,
+        end_ns: u64,
+        sessions: Vec<(u64, u64, u64, String)>,
+        reject_missing_slots: bool,
+        reject_outside_session: bool,
+    ) -> PyResult<Self> {
+        let calendar = HistoricalCalendar {
+            instrument: mapping.inner.bar_type.instrument_id(),
+            board,
+            from: start_ns.into(),
+            to: end_ns.into(),
+            sessions: sessions
+                .into_iter()
+                .map(
+                    |(open, close, available_at, source_sha256)| TradingSession {
+                        open: open.into(),
+                        close: close.into(),
+                        available_at: available_at.into(),
+                        source_sha256,
+                    },
+                )
+                .collect(),
+        };
+        calendar
+            .validate_schedule(get_atomic_clock_realtime().get_time_ns())
+            .map_err(to_pyvalue_err)?;
+        Ok(Self {
+            mapping: mapping.inner,
+            policy: CalendarPolicy {
+                calendar,
+                reject_missing_slots,
+                reject_outside_session,
+            },
+        })
+    }
+
+    /// Compare closed candles with known sessions at an explicit information cutoff.
+    #[pyo3(signature=(bars,*,board,start_ns,end_ns,as_of_ns))]
+    fn assess(
+        &self,
+        py: Python<'_>,
+        bars: Vec<Bar>,
+        board: &str,
+        start_ns: u64,
+        end_ns: u64,
+        as_of_ns: u64,
+    ) -> PyResult<PyRussianBarCoverage> {
+        let inner = py
+            .detach(move || {
+                self.policy.calendar.assess(
+                    self.mapping,
+                    board,
+                    start_ns.into(),
+                    end_ns.into(),
+                    as_of_ns.into(),
+                    &bars,
+                )
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok(PyRussianBarCoverage { inner })
+    }
+}
+
+fn calendar_policies(
+    calendars: Option<Vec<PyRussianTradingCalendar>>,
+) -> PyResult<HashMap<BarType, CalendarPolicy>> {
+    let mut result = HashMap::new();
+
+    for calendar in calendars.unwrap_or_default() {
+        if result
+            .insert(calendar.mapping.bar_type, calendar.policy)
+            .is_some()
+        {
+            return Err(to_pyvalue_err("duplicate calendar policy"));
+        }
+    }
+    Ok(result)
+}
+
+fn with_calendars(
+    base: Box<dyn ClientConfig>,
+    calendars: HashMap<BarType, CalendarPolicy>,
+) -> Box<dyn ClientConfig> {
+    if calendars.is_empty() {
+        base
+    } else {
+        Box::new(SessionDataConfig { base, calendars })
+    }
+}
+
 /// Configuration for the native T-Bank market-data client.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -1244,6 +1410,7 @@ impl PyTBankInstrumentProvider {
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    calendars: HashMap<BarType, CalendarPolicy>,
     provider: Option<PyTBankInstrumentProvider>,
     instruments: Vec<(BarMapping, String)>,
     environment: Environment,
@@ -1255,6 +1422,7 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
     fn from(config: TBankDataConfig) -> Self {
         Self {
             provider: None,
+            calendars: HashMap::new(),
             instruments: config.instruments,
             environment: config.environment,
             token: config.token,
@@ -1267,15 +1435,17 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
 #[pymethods]
 impl TBankDataClientConfig {
     #[new]
-    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None))]
+    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None))]
     fn new(
         instruments: Vec<(PyRussianBarMapping, String)>,
         environment: &str,
         token: String,
         timeout_secs: u64,
         provider: Option<PyTBankInstrumentProvider>,
+        calendars: Option<Vec<PyRussianTradingCalendar>>,
     ) -> PyResult<Self> {
         Ok(Self {
+            calendars: calendar_policies(calendars)?,
             provider,
             instruments: instruments
                 .into_iter()
@@ -1325,6 +1495,7 @@ impl TBankDataClientConfig {
     from_py_object
 )]
 struct PyMoexDataClientConfig {
+    calendars: HashMap<BarType, CalendarPolicy>,
     base: MoexDataConfig,
     dated: Option<(
         std::sync::Arc<TermsBook>,
@@ -1337,7 +1508,11 @@ struct PyMoexDataClientConfig {
 #[pymethods]
 impl PyMoexDataClientConfig {
     #[new]
-    #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false))]
+    #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false,calendars=None))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "independent ISS request, volume, cache and session settings"
+    )]
     fn new(
         instruments: Vec<(PyRussianBarMapping, PyMoexSecurity)>,
         timeout_secs: u64,
@@ -1346,6 +1521,7 @@ impl PyMoexDataClientConfig {
         volume_units: Option<Vec<String>>,
         cache_directory: Option<PathBuf>,
         offline: bool,
+        calendars: Option<Vec<PyRussianTradingCalendar>>,
     ) -> PyResult<Self> {
         if instruments.is_empty() || !(1..=1000).contains(&max_pages) {
             return Err(to_pyvalue_err(
@@ -1383,6 +1559,7 @@ impl PyMoexDataClientConfig {
             base,
             dated,
             history,
+            calendars: calendar_policies(calendars)?,
         })
     }
 }
@@ -2172,6 +2349,8 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         TBANK_VENUE = *TBANK_VENUE,
     );
     m.add_class::<PyRussianBarMapping>()?;
+    m.add_class::<PyRussianTradingCalendar>()?;
+    m.add_class::<PyRussianBarCoverage>()?;
     m.add_class::<PyMoexCandleHistory>()?;
     m.add_class::<PyMoexDataClientConfig>()?;
     m.add_class::<PyMoexDataClientFactory>()?;
@@ -2199,7 +2378,9 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         .map_err(to_pyruntime_err)?;
     registry
         .register_config_extractor("MoexDataClientConfig".to_owned(), |py, config| {
-            Ok(config.extract::<PyMoexDataClientConfig>(py)?.into_config())
+            let mut config = config.extract::<PyMoexDataClientConfig>(py)?;
+            let calendars = std::mem::take(&mut config.calendars);
+            Ok(with_calendars(config.into_config(), calendars))
         })
         .map_err(to_pyruntime_err)?;
     registry
@@ -2252,14 +2433,15 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 timeout_secs: config.timeout_secs,
             };
 
-            if let Some(provider) = config.provider {
-                Ok(Box::new(TBankProviderDataConfig {
+            let source: Box<dyn ClientConfig> = if let Some(provider) = config.provider {
+                Box::new(TBankProviderDataConfig {
                     base,
                     universe: provider.universe,
-                }) as Box<dyn ClientConfig>)
+                })
             } else {
-                Ok(Box::new(base) as Box<dyn ClientConfig>)
-            }
+                Box::new(base)
+            };
+            Ok(with_calendars(source, config.calendars))
         })
         .map_err(to_pyruntime_err)?;
     registry

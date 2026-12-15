@@ -19,7 +19,9 @@ __all__ = [
     "MoexDataClientFactory",
     "MoexHistoryClient",
     "MoexSecurity",
+    "RussianBarCoverage",
     "RussianBarMapping",
+    "RussianTradingCalendar",
     "TBankCandleHistory",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
@@ -77,6 +79,7 @@ class MoexDataClientConfig:
         volume_units: typing.Sequence[str] | None = None,
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
+        calendars: typing.Sequence[RussianTradingCalendar] | None = None,
     ) -> MoexDataClientConfig: ...
 
 @typing.final
@@ -122,6 +125,19 @@ class MoexSecurity:
     def __new__(cls, engine: str, market: str, board: str, secid: str) -> MoexSecurity: ...
 
 @typing.final
+class RussianBarCoverage:
+    @property
+    def expected_full_slots(self) -> int: ...
+    @property
+    def observed_full_slots(self) -> int: ...
+    @property
+    def missing_full_slots(self) -> list[int]: ...
+    @property
+    def outside_session(self) -> list[int]: ...
+    @property
+    def partial_or_unaligned(self) -> list[int]: ...
+
+@typing.final
 class RussianBarMapping:
     def __new__(
         cls,
@@ -130,6 +146,29 @@ class RussianBarMapping:
         size_precision: int,
         volume_multiplier: str,
     ) -> RussianBarMapping: ...
+
+@typing.final
+class RussianTradingCalendar:
+    def __new__(
+        cls,
+        mapping: RussianBarMapping,
+        board: str,
+        start_ns: int,
+        end_ns: int,
+        sessions: typing.Sequence[tuple[int, int, int, str]],
+        *,
+        reject_missing_slots: bool = False,
+        reject_outside_session: bool = False,
+    ) -> RussianTradingCalendar: ...
+    def assess(
+        self,
+        bars: typing.Sequence[model.Bar],
+        *,
+        board: str,
+        start_ns: int,
+        end_ns: int,
+        as_of_ns: int,
+    ) -> RussianBarCoverage: ...
 
 @typing.final
 class TBankCandleHistory:
@@ -174,6 +213,8 @@ class TBankDataClientConfig:
         token: str,
         timeout_secs: int = 30,
         provider: TBankInstrumentProvider | None = None,
+        *,
+        calendars: typing.Sequence[RussianTradingCalendar] | None = None,
     ) -> TBankDataClientConfig: ...
 
 @typing.final

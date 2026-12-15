@@ -350,6 +350,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn reconnect_during_a_published_session_checks_only_elapsed_slots() {
+        let now = UnixNanos::from(6 * STEP);
+        let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), true)
+            .unwrap()
+            .unwrap();
+        let mut schedule = HistoricalCalendar {
+            instrument: mapping().bar_type.instrument_id(),
+            board: "TQBR".to_owned(),
+            from: STEP.into(),
+            to: (9 * STEP).into(),
+            sessions: vec![TradingSession {
+                open: STEP.into(),
+                close: (9 * STEP).into(),
+                available_at: 1_u64.into(),
+                source_sha256: "b".repeat(64),
+            }],
+        };
+        let rows = vec![bar(2), bar(3), bar(4), bar(5)];
+        assert_eq!(
+            range
+                .verify(mapping(), Some(&schedule), rows.clone(), now)
+                .unwrap(),
+            rows[1..]
+        );
+        assert!(
+            range
+                .verify(
+                    mapping(),
+                    Some(&schedule),
+                    vec![bar(2), bar(4), bar(5)],
+                    now
+                )
+                .is_err()
+        );
+        schedule.sessions[0].available_at = (7 * STEP).into();
+        assert!(range.verify(mapping(), Some(&schedule), rows, now).is_err());
+    }
+
+    #[rstest::rstest]
     fn a_verified_break_needs_no_synthetic_bars() {
         let now = UnixNanos::from(6 * STEP);
         let range = Window::plan(mapping(), None, Some(bar(2)), &bar(6), false)

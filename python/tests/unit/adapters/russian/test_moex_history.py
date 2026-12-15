@@ -35,6 +35,8 @@ from nautilus_trader.adapters.russian import MoexDataClientFactory
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
 from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import RussianTradingCalendar
+from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BarType
@@ -275,6 +277,130 @@ async def test_live_node_delivers_iss_history_after_request_end(
         assert received == expected
         assert [bar.volume.as_decimal() for bar in received] == ([30, 300] if dated else [30])
         assert received[-1].ts_init > int(end.timestamp()) * 10**9
+    finally:
+        timeout.cancel()
+        node.dispose()
+
+
+def _ns(hours):
+    return int((START + hours * HOUR).timestamp()) * 10**9
+
+
+def _schedule(sessions, *, reject_outside_session=False):
+    return RussianTradingCalendar(
+        MAPPING,
+        "TQBR",
+        _ns(0),
+        _ns(5),
+        [(opening, close, _ns(0), "b" * 64) for opening, close in sessions],
+        reject_outside_session=reject_outside_session,
+    )
+
+
+def test_calendar_breaks_partial_sessions_and_cutoff() -> None:
+    """
+    Distinguish an untraded slot from a break and a short opening period.
+    """
+    calendar = _schedule([(_ns(0), _ns(2)), (_ns(3) + 1, _ns(5))])
+    bars = [_load(START + i * HOUR).replay()[0] for i in [0, 2, 3, 4]]
+    request = {"board": "TQBR", "start_ns": _ns(0), "end_ns": _ns(5), "as_of_ns": _ns(5) + 1000}
+    report = calendar.assess(bars, **request)
+    assert report.expected_full_slots == 3
+    assert report.observed_full_slots == 2
+    assert report.missing_full_slots == [_ns(2)]
+    assert report.outside_session == [_ns(3)]
+    assert report.partial_or_unaligned == [_ns(4)]
+    with pytest.raises(ValueError, match="information cutoff"):
+        calendar.assess(bars, **(request | {"as_of_ns": _ns(5)}))
+    with pytest.raises(ValueError, match="does not cover"):
+        calendar.assess(bars, **(request | {"board": "TQTF"}))
+    with pytest.raises(ValueError, match="does not cover"):
+        calendar.assess([], **(request | {"as_of_ns": _ns(4)}))
+
+
+def test_calendar_requires_source_and_unambiguous_sessions() -> None:
+    """
+    Reject malformed or overlapping evidence and duplicate policies for both factories.
+    """
+    with pytest.raises(ValueError, match="overlapping"):
+        _schedule([(_ns(0), _ns(2)), (_ns(1), _ns(4))])
+    with pytest.raises(ValueError, match="invalid"):
+        RussianTradingCalendar(
+            MAPPING,
+            "TQBR",
+            _ns(0),
+            _ns(5),
+            [(_ns(0), _ns(1), _ns(0), "invalid")],
+        )
+    calendar = _schedule([])
+    with pytest.raises(ValueError, match="duplicate calendar"):
+        MoexDataClientConfig([(MAPPING, SECURITY)], calendars=[calendar, calendar])
+    with pytest.raises(ValueError, match="duplicate calendar"):
+        TBankDataClientConfig(
+            [(MAPPING, "share-uid")],
+            "sandbox",
+            "test-token",
+            calendars=[calendar, calendar],
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strict", [True, False])
+async def test_live_node_calendar_policy_controls_outside_session_delivery(
+    tmp_path: Path,
+    strict: bool,
+) -> None:
+    """
+    Deliver out-of-session data only in audit mode.
+    """
+    history = _load()
+    history.publish_to_cache(tmp_path)
+    calendar = _schedule([(_ns(1), _ns(2))], reject_outside_session=strict)
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_id = self.request_bars(
+                BAR_TYPE,
+                start=START,
+                end=START + HOUR,
+                client_id=MOEX_ISS_CLIENT_ID,
+            )
+
+        def on_data_response(self, response):
+            completed.append((response.correlation_id, response.completed, response.failure_reason))
+            handle.stop()
+
+        def on_historical_bars(self, bars):
+            received.extend(bars)
+
+    config = MoexDataClientConfig(
+        [(MAPPING, SECURITY)],
+        cache_directory=tmp_path,
+        offline=True,
+        calendars=[calendar],
+    )
+
+    node = (
+        LiveNode.builder("MOEX-CALENDAR", TraderId("ISS-043"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, MoexDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    reader = Reader(StrategyConfig())
+    node.add_strategy(reader)
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+        reason = (
+            "historical bar request failed: historical calendar detected 1 outside-session bars"
+        )
+        assert completed == [(reader.request_id, True, reason if strict else None)]
+        assert received == ([] if strict else history.replay())
     finally:
         timeout.cancel()
         node.dispose()

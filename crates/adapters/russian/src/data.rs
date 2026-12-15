@@ -120,6 +120,31 @@ pub struct CalendarPolicy {
     pub reject_outside_session: bool,
 }
 
+/// Attach published sessions to fixed, dated, cached or provider-backed clients.
+#[derive(Debug)]
+pub struct SessionDataConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub calendars: HashMap<BarType, CalendarPolicy>,
+}
+
+impl ClientConfig for SessionDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl SessionDataConfig {
+    fn unwrap_config(
+        config: &dyn ClientConfig,
+    ) -> (&dyn ClientConfig, HashMap<BarType, CalendarPolicy>) {
+        if let Some(value) = config.as_any().downcast_ref::<Self>() {
+            (value.base.as_ref(), value.calendars.clone())
+        } else {
+            (config, HashMap::new())
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MoexCalendarDataConfig {
     pub base: MoexDatedDataConfig,
@@ -319,15 +344,21 @@ impl RussianHistoryDataClient {
                 "calendar instrument mismatch"
             );
 
-            if let Selection::Moex(_, security) = selection {
-                anyhow::ensure!(
-                    policy.calendar.board == security.board,
-                    "calendar ISS board mismatch"
-                );
-            }
+            let id = bar_type.instrument_id();
+            let board = match selection {
+                Selection::Moex(_, security) => Some(security.board.as_str()),
+                Selection::TBank(..) => match &self.instruments {
+                    Some(provider) => Some(provider.universe().class_code(id)?),
+                    None => id.symbol.as_str().rsplit_once('-').map(|(_, board)| board),
+                },
+            };
+            anyhow::ensure!(
+                board.is_none_or(|value| value == policy.calendar.board),
+                "calendar board mismatch"
+            );
             policy
                 .calendar
-                .validate(get_atomic_clock_realtime().get_time_ns())?;
+                .validate_schedule(get_atomic_clock_realtime().get_time_ns())?;
         }
         self.calendars = calendars;
         Ok(())
@@ -653,11 +684,12 @@ impl DataClient for RussianHistoryDataClient {
 
         if let Some(policy) = &calendar {
             let now = get_atomic_clock_realtime().get_time_ns();
-            policy.calendar.validate(now)?;
+            policy.calendar.validate_schedule(now)?;
             anyhow::ensure!(
                 policy.calendar.instrument == bar_type.instrument_id()
                     && calendar_board.as_deref() == Some(policy.calendar.board.as_str())
                     && policy.calendar.from <= start_ns
+                    && end_ns <= now
                     && end_ns <= policy.calendar.to,
                 "historical calendar does not cover request"
             );
@@ -1224,6 +1256,7 @@ impl DataClientFactory for MoexDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
         let (config, history_cache): (&dyn ClientConfig, _) = if let Some(value) =
             config.as_any().downcast_ref::<MoexCachedDataConfig>()
         {
@@ -1238,11 +1271,17 @@ impl DataClientFactory for MoexDataClientFactory {
             history_cache.is_none(),
             "historical disk cache requires Unix"
         );
-        let (config, calendars): (&dyn ClientConfig, _) =
+        let config: &dyn ClientConfig =
             if let Some(value) = config.as_any().downcast_ref::<MoexCalendarDataConfig>() {
-                (&value.base, value.calendars.clone())
+                for (bar_type, policy) in &value.calendars {
+                    anyhow::ensure!(
+                        calendars.insert(*bar_type, policy.clone()).is_none(),
+                        "duplicate calendar policy"
+                    );
+                }
+                &value.base
             } else {
-                (config, HashMap::new())
+                config
             };
         let (config, terms, units) =
             if let Some(dated) = config.as_any().downcast_ref::<MoexDatedDataConfig>() {
@@ -1309,6 +1348,7 @@ impl DataClientFactory for TBankDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
+        let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
         let (config, universe): (&dyn ClientConfig, _) =
             if let Some(value) = config.as_any().downcast_ref::<TBankProviderDataConfig>() {
                 (&value.base, Some(value.universe.clone()))
@@ -1326,11 +1366,17 @@ impl DataClientFactory for TBankDataClientFactory {
             history_cache.is_none(),
             "historical disk cache requires Unix"
         );
-        let (config, calendars): (&dyn ClientConfig, _) =
+        let config: &dyn ClientConfig =
             if let Some(value) = config.as_any().downcast_ref::<TBankCalendarDataConfig>() {
-                (&value.base, value.calendars.clone())
+                for (bar_type, policy) in &value.calendars {
+                    anyhow::ensure!(
+                        calendars.insert(*bar_type, policy.clone()).is_none(),
+                        "duplicate calendar policy"
+                    );
+                }
+                &value.base
             } else {
-                (config, HashMap::new())
+                config
             };
         let (config, terms) =
             if let Some(dated) = config.as_any().downcast_ref::<TBankDatedDataConfig>() {
@@ -1379,6 +1425,53 @@ mod tests {
 
     use super::*;
     use crate::provider::tests::listing;
+
+    #[rstest::rstest]
+    fn provider_calendar_requires_the_verified_class_code() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        set_data_event_sender(tx);
+        let (universe, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let market = universe.mappings().next().unwrap().clone();
+        let bar_type = "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"
+            .parse::<BarType>()
+            .unwrap();
+        let mapping = BarMapping {
+            bar_type,
+            price_precision: market.price_precision,
+            size_precision: market.size_precision,
+            volume_multiplier: market.lot_size.into(),
+        };
+        let transport =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let provider = TBankInstrumentProvider::new(transport.clone(), universe);
+        let mut client = RussianHistoryDataClient::new(
+            ClientId::from("TBANK"),
+            Provider::TBank(transport),
+            vec![Selection::TBank(mapping, market.uid)],
+            Some(provider),
+        )
+        .unwrap();
+        let policy = |board: &str| {
+            HashMap::from([(
+                bar_type,
+                CalendarPolicy {
+                    calendar: crate::calendar::HistoricalCalendar {
+                        instrument: market.instrument,
+                        board: board.into(),
+                        from: 1_u64.into(),
+                        to: 2_u64.into(),
+                        sessions: vec![],
+                    },
+                    reject_missing_slots: false,
+                    reject_outside_session: true,
+                },
+            )])
+        };
+        client.install_calendars(policy("TQBR")).unwrap();
+        assert!(client.install_calendars(policy("TQTF")).is_err());
+        assert_eq!(client.calendars[&bar_type].calendar.board, "TQBR");
+    }
 
     #[rstest::rstest]
     fn current_instrument_requests_preserve_correlation_and_scope() {

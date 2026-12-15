@@ -1321,6 +1321,10 @@ impl TBankInstrumentUniverse {
         self.manifests.iter().map(|m| &m.mapping)
     }
 
+    pub(crate) fn class_code(&self, id: InstrumentId) -> anyhow::Result<&str> {
+        Ok(&self.manifest(&id)?.class_code)
+    }
+
     pub(crate) fn historical_terms(&self) -> Option<Arc<TermsBook>> {
         self.listing_details
             .is_empty()
