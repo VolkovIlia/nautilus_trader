@@ -1544,6 +1544,15 @@ block must match both Portfolio and WithdrawLimits totals. The reserve
 must still cover the required margin. A mixed block with a nonzero
 guarantee smaller than the block prevents resume.
 
+For an unfilled class DAY order, the sandbox execution client publishes
+the reconciled account reservation before the strategy receives
+`OrderAccepted` or `OrderUpdated`. This also applies when a running client
+recovers a pending submission or replacement. The account and order events
+remain separate. Keep checking command admission before submitting another
+order. A fill during replacement requires the new venue identity before
+the fill can be applied. An empty cancellation may be reported before the
+broker confirms release of the reservation.
+
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for
 these class orders requires netting and a buy or reduce-only order on

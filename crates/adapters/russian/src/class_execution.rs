@@ -303,7 +303,7 @@ impl ClassExecutionClient {
             self.trader,
             self.client_id(),
             cut,
-            false,
+            InventoryCheck::Current,
         )?;
 
         if require_cash {
@@ -597,6 +597,13 @@ fn verify_class_working_orders(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum InventoryCheck<'a> {
+    Current,
+    PendingDelivery,
+    Replacement(&'a crate::order_journal::OrderJournal),
+}
+
 fn native_inventory(
     cache: &CacheView,
     scope: &ClassScope,
@@ -604,7 +611,7 @@ fn native_inventory(
     trader: TraderId,
     client: ClientId,
     cut: &ClassCut,
-    allow_pending_delivery: bool,
+    check: InventoryCheck<'_>,
 ) -> anyhow::Result<AccountAny> {
     let cache = cache.try_borrow()?;
     verify_class_working_orders(
@@ -614,7 +621,10 @@ fn native_inventory(
         account,
         &cut.orders,
         &cut.facts,
-        None,
+        match check {
+            InventoryCheck::Replacement(journal) => Some(journal),
+            _ => None,
+        },
     )?;
 
     for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
@@ -658,7 +668,9 @@ fn native_inventory(
             anyhow::ensure!(closed, "native option settlement is missing");
         } else {
             anyhow::ensure!(
-                allow_pending_delivery && !closed && units == delivery.signed_qty,
+                matches!(check, InventoryCheck::PendingDelivery)
+                    && !closed
+                    && units == delivery.signed_qty,
                 "native option exposure differs from broker settlement"
             );
         }
@@ -860,8 +872,8 @@ impl LifecyclePoll {
             );
             let cache = self.cache.try_borrow()?;
 
-            if journal.replacement_target(request).is_some()
-                && let Some(update) = pending_replacement_update(
+            let update = if journal.replacement_target(request).is_some() {
+                pending_replacement_update(
                     journal,
                     &cache,
                     self.trader,
@@ -869,7 +881,43 @@ impl LifecyclePoll {
                     report,
                     request,
                 )?
+            } else {
+                None
+            };
+
+            if report.order_status == OrderStatus::Accepted
+                && report.filled_qty.is_zero()
+                && (update.is_some()
+                    || cache.try_order(&client_order_id)?.status() == OrderStatus::Submitted)
             {
+                drop(cache);
+                let check = if update.is_some() {
+                    InventoryCheck::Replacement(journal)
+                } else {
+                    InventoryCheck::Current
+                };
+                let native = native_inventory(
+                    &self.cache,
+                    &self.scope,
+                    self.account,
+                    self.trader,
+                    self.client_id,
+                    cut,
+                    check,
+                )?;
+                let last = native
+                    .last_event()
+                    .context("missing native account state")?;
+                anyhow::ensure!(last.ts_event <= cut.at, "stale order reservation");
+                return publish_resting_order(
+                    report,
+                    update,
+                    cut.account_state(self.account, &self.scope),
+                    &self.sender,
+                );
+            }
+
+            if let Some(update) = update {
                 send(
                     &self.sender,
                     ExecutionEvent::Order(OrderEventAny::Updated(update)),
@@ -905,7 +953,11 @@ impl LifecyclePoll {
             self.trader,
             self.client_id,
             cut,
-            accepted_at.is_none(),
+            if accepted_at.is_none() {
+                InventoryCheck::PendingDelivery
+            } else {
+                InventoryCheck::Current
+            },
         )?;
         let last = native
             .last_event()
@@ -1577,7 +1629,7 @@ impl ExecutionClient for ClassExecutionClient {
                     &scope,
                     account,
                     id,
-                    ClassPublication::Submit(request),
+                    ClassPublication::Submit(request, native_units),
                     &sender,
                 )
                 .await
@@ -2021,9 +2073,56 @@ impl ClassExecutionClient {
                     .require_exchange_order(revised.instruction())?;
                 cut.require_fresh(clock(), scope.max_age_ns)?;
                 let request = owner.replace_class_limit(target, revised).await?;
-                for update in retained_replacement_updates(owner.journal(), request, &cached)? {
-                    send(&sender, ExecutionEvent::Order(update))?;
+                let updates = retained_replacement_updates(owner.journal(), request, &cached)?;
+                let [OrderEventAny::Updated(update)] = updates.as_slice() else {
+                    anyhow::bail!("expected one confirmed class replacement");
+                };
+
+                // The live order can fill between ReplaceOrder and the account read.
+                // Keep the fill path ordered by venue identity and execution facts.
+                if owner
+                    .journal()
+                    .latest(request)
+                    .is_some_and(|obs| obs.lots_executed == 0)
+                {
+                    let after = scope.reconcile(&client, &mut owner, account).await?;
+                    let report = after
+                        .orders
+                        .iter()
+                        .find(|row| {
+                            row.client_order_id == Some(cmd.client_order_id)
+                                && Some(row.venue_order_id) == update.venue_order_id
+                        })
+                        .context("replacement missing from reconciled orders")?;
+
+                    if report.order_status == OrderStatus::Accepted && report.filled_qty.is_zero() {
+                        after.require_fresh(clock(), scope.max_age_ns)?;
+                        after.verify_evidence(&native)?;
+                        anyhow::ensure!(
+                            after.units == units
+                                && after.facts.len() == cut.facts.len()
+                                && after
+                                    .facts
+                                    .iter()
+                                    .zip(&cut.facts)
+                                    .all(|(next, prior)| next.same_execution(prior)
+                                        && next.commission == prior.commission)
+                                && after.delivery == cut.delivery,
+                            "class executions changed during replacement"
+                        );
+                        publish_resting_order(
+                            report,
+                            Some(*update),
+                            after.account_state(account, &scope),
+                            &sender,
+                        )?;
+                        return publish_confirmed_order(id, report.clone(), Vec::new(), &sender);
+                    }
                 }
+                send(
+                    &sender,
+                    ExecutionEvent::Order(OrderEventAny::Updated(*update)),
+                )?;
                 publish_order(
                     &client,
                     &mut owner,
@@ -2674,7 +2773,7 @@ fn bond_economics(
 }
 
 enum ClassPublication {
-    Submit(UUID4),
+    Submit(UUID4, Decimal),
     Query(UUID4, Box<OrderAny>),
     Existing(UUID4),
     Cancel(UUID4),
@@ -2683,7 +2782,7 @@ enum ClassPublication {
 impl ClassPublication {
     fn request(&self) -> UUID4 {
         match self {
-            Self::Submit(id) | Self::Query(id, _) | Self::Existing(id) | Self::Cancel(id) => *id,
+            Self::Submit(id, _) | Self::Query(id, _) | Self::Existing(id) | Self::Cancel(id) => *id,
         }
     }
 
@@ -2733,7 +2832,7 @@ impl ClassPublication {
     ) -> anyhow::Result<()> {
         let request = self.request();
         let needs_acceptance = match self {
-            Self::Submit(_) => true,
+            Self::Submit(..) => true,
             Self::Query(_, order) => order.status() == OrderStatus::Submitted,
             Self::Existing(_) | Self::Cancel(_) => false,
         };
@@ -2847,11 +2946,21 @@ async fn publish_order(
                     return send(sender, ExecutionEvent::Account(state));
                 }
 
-                let facts = cut
+                let facts: Vec<_> = cut
                     .facts
                     .into_iter()
                     .filter(|fact| fact.client_order_id == report.client_order_id)
                     .collect();
+
+                if let ClassPublication::Submit(_, units) = publication
+                    && report.order_status == OrderStatus::Accepted
+                {
+                    anyhow::ensure!(
+                        facts.is_empty() && cut.units == units,
+                        "class position changed before acceptance"
+                    );
+                    return publish_resting_order(&report, None, state, sender);
+                }
                 publish_confirmed_order(id, report, facts, sender)?;
                 return send(sender, ExecutionEvent::Account(state));
             }
@@ -2976,6 +3085,40 @@ fn recover_submission(
         }
     }
     Ok(complete)
+}
+
+// A strategy can act synchronously on OrderAccepted or OrderUpdated.
+// Deliver the verified reservation first on the same execution channel.
+fn publish_resting_order(
+    report: &OrderStatusReport,
+    update: Option<OrderUpdated>,
+    state: AccountState,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        report.order_status == OrderStatus::Accepted
+            && report.filled_qty.is_zero()
+            && report.account_id == state.account_id
+            && state.ts_event >= report.ts_accepted,
+        "reservation differs from accepted order"
+    );
+    let event = if let Some(update) = update {
+        anyhow::ensure!(
+            update.account_id == Some(state.account_id)
+                && update.instrument_id == report.instrument_id
+                && Some(update.client_order_id) == report.client_order_id
+                && update.venue_order_id == Some(report.venue_order_id)
+                && update.price == report.price
+                && update.quantity == report.quantity
+                && state.ts_event >= update.ts_event,
+            "reservation differs from confirmed replacement"
+        );
+        ExecutionEvent::Order(OrderEventAny::Updated(update))
+    } else {
+        ExecutionEvent::Report(ExecutionReport::Order(Box::new(report.clone())))
+    };
+    send(sender, ExecutionEvent::Account(state))?;
+    send(sender, event)
 }
 
 fn publish_confirmed_order(
@@ -3932,6 +4075,62 @@ mod tests {
         assert!(!submission_wallet_applied(&state(15, 500), &changed, at));
     }
 
+    fn verify_revision_publication(report: &OrderStatusReport, update: OrderUpdated) {
+        use nautilus_model::types::Money;
+
+        let rub = Currency::RUB();
+        let money = |v: i32| Money::from_decimal_exact(Decimal::from(v), rub).unwrap();
+        let balance = AccountBalance::new(money(3000), money(2000), money(1000));
+        let at = update.ts_event.max(report.ts_accepted);
+        let state = AccountState::new(
+            report.account_id,
+            AccountType::Cash,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            at,
+            at,
+            Some(rub),
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let mut stale = state.clone();
+        stale.ts_event = 0.into();
+        assert!(publish_resting_order(report, Some(update), stale, &sender).is_err());
+        let mut other = state.clone();
+        other.account_id = AccountId::from("TBANK_SANDBOX-other");
+        assert!(publish_resting_order(report, Some(update), other, &sender).is_err());
+        let mut wrong = update;
+        wrong.venue_order_id = Some(VenueOrderId::from("previous"));
+        assert!(publish_resting_order(report, Some(wrong), state.clone(), &sender).is_err());
+        let mut partial = report.clone();
+        partial.order_status = OrderStatus::PartiallyFilled;
+        assert!(publish_resting_order(&partial, Some(update), state.clone(), &sender).is_err());
+        assert!(rx.try_recv().is_err());
+
+        publish_resting_order(report, None, state.clone(), &sender).unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), ExecutionEvent::Account(wallet)
+            if wallet.balances == [balance])
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Order(row))
+            if row.client_order_id == report.client_order_id)
+        );
+
+        publish_resting_order(report, Some(update), state, &sender).unwrap();
+        assert!(
+            matches!(rx.try_recv().unwrap(), ExecutionEvent::Account(wallet)
+            if wallet.balances == [balance])
+        );
+        assert!(
+            matches!(rx.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Updated(event))
+            if event.event_id == update.event_id)
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
     #[rstest::rstest]
     fn class_recovery_only_publishes_the_confirmed_pending_replacement_once(
         #[values(false, true)] grouped: bool,
@@ -4093,6 +4292,7 @@ mod tests {
         let update = recover(&journal, cached.clone(), client, &report)
             .unwrap()
             .unwrap();
+        verify_revision_publication(&report, update);
         cached.apply(OrderEventAny::Updated(update)).unwrap();
         assert_eq!(cached.venue_order_id(), Some(report.venue_order_id));
         assert_eq!(cached.price(), report.price);
@@ -4759,7 +4959,7 @@ mod tests {
         let sender = EventSender::from(tx);
 
         for source in [
-            ClassPublication::Submit(request),
+            ClassPublication::Submit(request, Decimal::ZERO),
             ClassPublication::Query(request, Box::new(cached.clone())),
             ClassPublication::Existing(request),
         ] {
@@ -4767,7 +4967,7 @@ mod tests {
                 .publish_partial(journal, scope, id, report.clone(), &sender)
                 .unwrap();
 
-            if matches!(source, ClassPublication::Submit(_)) {
+            if matches!(source, ClassPublication::Submit(..)) {
                 assert!(matches!(
                     rx.try_recv().unwrap(),
                     ExecutionEvent::Report(ExecutionReport::Order(_))
