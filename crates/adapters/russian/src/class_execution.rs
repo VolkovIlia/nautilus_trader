@@ -46,7 +46,6 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance},
 };
 use rust_decimal::Decimal;
-use serde_json::json;
 
 use crate::{
     class_recovery::{ClassCut, ClassScope, clock},
@@ -61,7 +60,7 @@ use crate::{
     orders::{OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports,
-    tbank::{Environment, TBankClient, integer},
+    tbank::{Environment, TBankClient},
 };
 
 // A failed submission may still have reached the broker. Keep the
@@ -1989,10 +1988,7 @@ impl ClassExecutionClient {
                     )?;
                 }
 
-                if revised.side() == OrderSide::Buy && revised.lots() > original.lots() {
-                    check_class_buy_capacity(&client, &revised, family == InstrumentFamily::Future)
-                        .await?;
-                }
+                crate::risk::check_class_capacity(&client, &revised, Some(original), terms).await?;
 
                 refresh_class_peers(&mut owner, Some(target)).await?;
                 let observed = owner.recover(target).await?;
@@ -2349,14 +2345,7 @@ async fn prepare(
         cut.units,
     )?;
 
-    if order.side() == OrderSide::Buy {
-        check_class_buy_capacity(
-            client,
-            &order,
-            verified.manifest.family == InstrumentFamily::Future,
-        )
-        .await?;
-    }
+    crate::risk::check_class_capacity(client, &order, None, terms).await?;
 
     if order.side() == OrderSide::Buy
         || !peers.is_empty()
@@ -2399,35 +2388,6 @@ async fn prepare(
     );
     cut.require_fresh(clock(), scope.max_age_ns)?;
     Ok((order, verified))
-}
-
-async fn check_class_buy_capacity(
-    client: &TBankClient,
-    order: &PreparedOrder,
-    future: bool,
-) -> anyhow::Result<()> {
-    let raw = client
-        .post(
-            "SandboxService",
-            "GetSandboxMaxLots",
-            json!({
-                "accountId": order.account(), "instrumentId": order.uid(),
-            }),
-        )
-        .await?;
-    let key = if future {
-        "buyMarginLimits"
-    } else {
-        "buyLimits"
-    };
-    anyhow::ensure!(
-        raw["currency"]
-            .as_str()
-            .is_some_and(|code| code.eq_ignore_ascii_case("RUB"))
-            && integer(&raw[key]["buyMaxLots"])? >= order.lots(),
-        "broker buy capacity insufficient"
-    );
-    Ok(())
 }
 
 struct ClassFunding<'a> {
@@ -3067,6 +3027,8 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[rstest::rstest]

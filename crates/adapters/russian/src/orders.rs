@@ -726,6 +726,37 @@ impl PreparedOrder {
         self.cash_price_nanos()?.map(wire_price).transpose()
     }
 
+    // GetMaxLots takes a price per security without a priceType. Use the
+    // clean monetary value, independent of order size, fees and accrued interest.
+    pub(crate) fn class_unit_limit(&self, terms: &DatedTerms) -> anyhow::Result<Value> {
+        use nautilus_model::financial::QuantityUnit;
+
+        self.validate()?;
+        anyhow::ensure!(
+            self.instrument == terms.instrument
+                && self.terms_id == terms.id
+                && terms.money.lot_size == Decimal::from(self.lot_size)
+                && terms.money.currency == Currency::RUB(),
+            "class lot limit terms differ from order"
+        );
+
+        if self.has_futures_tick()
+            || matches!(terms.money.quotation, QuoteConvention::Points { .. })
+        {
+            self.verify_futures_tick(terms)?;
+        }
+        let price = self.native_price.context("missing class limit price")?;
+        let amount = terms
+            .money
+            .consideration(price, Decimal::ONE, QuantityUnit::Lots)?;
+        let units = i128::from(self.lot_size);
+        anyhow::ensure!(
+            amount.amount_nanos % units == 0,
+            "inexact monetary price per security"
+        );
+        wire_price(amount.amount_nanos / units)
+    }
+
     fn cash_price_nanos(&self) -> anyhow::Result<Option<i128>> {
         let Some(nominal) = self.production_bond_nominal else {
             return Ok(self.price_nanos);

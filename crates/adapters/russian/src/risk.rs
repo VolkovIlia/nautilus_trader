@@ -1,7 +1,7 @@
-//! Broker lot limits for sandbox spot admission and production order previews.
+//! Broker lot limits for sandbox admission and production order previews.
 
 use anyhow::Context;
-use nautilus_model::{enums::OrderSide, types::Currency};
+use nautilus_model::{enums::OrderSide, financial::DatedTerms, types::Currency};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -79,6 +79,69 @@ pub(crate) fn verify(
     Ok(lots)
 }
 
+fn requires_class_capacity(
+    order: &PreparedOrder,
+    original: Option<&PreparedOrder>,
+) -> anyhow::Result<bool> {
+    if order.side() != OrderSide::Buy {
+        return Ok(false);
+    }
+    let Some(original) = original else {
+        return Ok(true);
+    };
+    let price = order.native_price().context("missing revised limit")?;
+    let prior = original.native_price().context("missing original limit")?;
+    Ok(order.lots() > original.lots() || price > prior || price.abs() > prior.abs())
+}
+
+fn class_limit_requests(
+    order: &PreparedOrder,
+    terms: &DatedTerms,
+) -> anyhow::Result<(OrderFunding, Vec<Value>)> {
+    anyhow::ensure!(order.side() == OrderSide::Buy, "expected class buy");
+    let price = order.class_unit_limit(terms)?;
+    let request = |price: &Value| json!({"accountId":order.account(),"instrumentId":order.uid(),"price":price});
+    let mut requests = vec![request(&price)];
+    let funding = if order.has_futures_tick() {
+        // Sandbox responses may be based on the point quote even where
+        // the monetary tick differs. Require both limits in that case.
+        let points = order.cash_limit()?.context("missing futures point price")?;
+
+        if points != price {
+            requests.push(request(&points));
+        }
+        OrderFunding::Margin
+    } else {
+        OrderFunding::OwnFunds
+    };
+    Ok((funding, requests))
+}
+
+pub(crate) async fn check_class_capacity(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    original: Option<&PreparedOrder>,
+    terms: &DatedTerms,
+) -> anyhow::Result<()> {
+    if !requires_class_capacity(order, original)? {
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        client.environment() == crate::tbank::Environment::Sandbox,
+        "expected sandbox class account"
+    );
+    let (funding, requests) = class_limit_requests(order, terms)?;
+
+    for body in requests {
+        let limits = client
+            .post("SandboxService", "GetSandboxMaxLots", body)
+            .await?;
+        verify(order, limits, Currency::RUB(), funding)?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn check_own_lots(
     client: &TBankClient,
     order: &PreparedOrder,
@@ -104,7 +167,152 @@ mod tests {
     use rust_decimal::Decimal;
 
     use super::*;
-    use crate::orders::tests::{fixture, prepared};
+    use crate::{
+        orders::tests::{bond_fixture, fixture, prepared},
+        provider::InstrumentFamily,
+    };
+
+    #[rstest::rstest]
+    #[case::bond(InstrumentFamily::Bond, 1000, 0)]
+    #[case::option(InstrumentFamily::Option, 100, 0)]
+    #[case::currency(InstrumentFamily::Currency, 1, 0)]
+    #[case::future(InstrumentFamily::Future, 2500, 100)]
+    fn class_capacity_uses_price_per_security_without_fees_or_accrual(
+        #[case] family: InstrumentFamily,
+        #[case] cash: i64,
+        #[case] points: i64,
+    ) {
+        use nautilus_model::financial::QuoteConvention;
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = family;
+        terms.money.quotation = match family {
+            InstrumentFamily::Bond => terms.money.quotation,
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Currency => QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            },
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            },
+            _ => unreachable!(),
+        };
+        verified.manifest.mapping.lot_size = 10;
+        terms.money.lot_size = Decimal::TEN;
+        let buy = |quantity, price| {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("capacity"),
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(quantity),
+                Some(Decimal::from(price)),
+                11.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let order = buy(20, 100);
+        let (funding, requests) = class_limit_requests(&order, &terms).unwrap();
+        let body = |price: i64| {
+            json!({"accountId":"account","instrumentId":"uid",
+            "price":{"units":price.to_string(),"nano":0}})
+        };
+
+        if points == 0 {
+            assert_eq!(funding, OrderFunding::OwnFunds);
+            assert_eq!(requests, vec![body(cash)]);
+        } else {
+            assert_eq!(funding, OrderFunding::Margin);
+            assert_eq!(requests, vec![body(cash), body(points)]);
+            assert!(requires_class_capacity(&buy(20, -101), Some(&buy(20, -100))).unwrap());
+            let mut changed = terms.clone();
+            changed.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+            assert!(class_limit_requests(&order, &changed).is_err());
+        }
+        assert!(requires_class_capacity(&order, None).unwrap());
+        assert!(requires_class_capacity(&buy(20, 101), Some(&order)).unwrap());
+        assert!(requires_class_capacity(&buy(30, 99), Some(&order)).unwrap());
+        assert!(!requires_class_capacity(&buy(20, 99), Some(&order)).unwrap());
+        let mut changed = terms.clone();
+        changed.id.push_str("-new");
+        assert!(class_limit_requests(&order, &changed).is_err());
+    }
+
+    #[rstest::rstest]
+    fn exact_lot_total_cannot_mask_a_fractional_nano_per_bond() {
+        use nautilus_model::financial::QuoteConvention;
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.mapping.lot_size = 10;
+        terms.money.lot_size = Decimal::TEN;
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::new(1, 6),
+            nominal_currency: Currency::RUB(),
+            nominal_fx: None,
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("bond"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::TEN,
+            Some(Decimal::new(1, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let err = class_limit_requests(&order, &terms).unwrap_err();
+        assert!(err.to_string().contains("inexact monetary price"));
+    }
+
+    #[rstest::rstest]
+    fn futures_capacity_checks_priced_lots_even_when_market_capacity_is_larger() {
+        use nautilus_model::financial::QuoteConvention;
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        verified.min_price_increment = Decimal::from(25);
+        terms.money.price_increment = verified.min_price_increment;
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::from(25),
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("future"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(7),
+            Some(Decimal::from(224_500)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let (funding, requests) = class_limit_requests(&order, &terms).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["price"], json!({"units":"224500","nano":0}));
+        let limits = |lots: i64| {
+            json!({"currency":"rub","buyMarginLimits":{
+            "buyMaxLots":lots.to_string(),"buyMaxMarketLots":"7"}})
+        };
+        assert!(verify(&order, limits(6), Currency::RUB(), funding).is_err());
+        assert_eq!(
+            verify(&order, limits(7), Currency::RUB(), funding).unwrap(),
+            7
+        );
+    }
+
     #[rstest::rstest]
     fn margin_capacity_never_substitutes_for_own_cash() {
         let order = prepared();
@@ -147,6 +355,8 @@ mod tests {
             5,
         )
         .unwrap();
+        assert!(!requires_class_capacity(&order, None).unwrap());
+        assert!(!requires_class_capacity(&order, Some(&order)).unwrap());
         let limits = json!({
             "currency": "rub", "sellLimits": {"sellMaxLots": "1"},
             "sellMarginLimits": {"sellMaxLots": "4"}, "buyMarginLimits": {"buyMaxLots": "900"},

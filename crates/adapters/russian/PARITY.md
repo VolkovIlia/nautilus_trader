@@ -1593,6 +1593,16 @@ Class sandbox accounts remain scoped to one instrument. DAY and IOC
 limits accept multiple whole lots. The account must own the full sale
 quantity. A purchase must fit both the broker lot limit and available
 cash, including collateral per futures lot or accrued interest for bonds.
+
+The sandbox requests `GetSandboxMaxLots` at the limit price on submission
+and when a replacement increases lots or absolute price. The broker must
+admit the full requested quantity. The price is per security in RUB,
+excluding fees and accrued interest. The futures request uses margin limits.
+When the point quote differs from the monetary value, both price checks
+must pass because the endpoint has no price unit selector. Other classes
+use own-funds limits. These checks do not authorize a more aggressive
+replacement or change the price sent to the order endpoint.
+
 A terminal order can have multiple trades. Reconciliation checks the
 executed quantity and remainder, matches each retained stage to a trade
 in the final operation, and books payment and bond interest once.
