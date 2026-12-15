@@ -1657,6 +1657,8 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     original = path.read_bytes()
     assert config.retained_order_status_reports() == []
     assert config.retained_fill_reports() == []
+    with pytest.raises(RuntimeError, match="verified opening history missing"):
+        config.retained_fill_reports(include_opening=True)
     with pytest.raises(RuntimeError, match="invalid T-Bank fill query"):
         config.retained_fill_reports(start_ns=20, end_ns=10)
     assert config.retained_order_status_reports(open_only=True) == []
@@ -1668,3 +1670,15 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     with pytest.raises(RuntimeError):
         other.retained_fill_reports()
     assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_opening_fills_require_verified_instruments_before_io(tmp_path: Path) -> None:
+    """
+    Reject an empty sandbox inventory before contacting the broker or opening a journal.
+    """
+    path = tmp_path / "opening.jsonl"
+    config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    with pytest.raises(RuntimeError, match="verified sandbox shares or funds"):
+        await config.reconcile_opening_fills()
+    assert not path.exists()

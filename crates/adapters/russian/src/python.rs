@@ -77,6 +77,7 @@ fn read_retained_orders(
     })
 }
 
+#[expect(clippy::too_many_arguments)]
 fn read_retained_fills(
     py: Python<'_>,
     config: &TBankReconciliationConfig,
@@ -85,6 +86,7 @@ fn read_retained_fills(
     venue_order_id: Option<VenueOrderId>,
     start_ns: Option<u64>,
     end_ns: Option<u64>,
+    include_opening: bool,
 ) -> PyResult<Vec<FillReport>> {
     let cmd = GenerateFillReports::new(
         UUID4::new(),
@@ -97,8 +99,23 @@ fn read_retained_fills(
         None,
     );
     py.detach(|| {
-        OrderJournal::read_fill_reports(&config.journal_path, &config.broker_account, anchor, &cmd)
-            .map_err(to_pyruntime_err)
+        if include_opening {
+            OrderJournal::read_fill_reports_with_opening(
+                &config.journal_path,
+                &config.broker_account,
+                anchor,
+                &cmd,
+                &config.instruments,
+            )
+        } else {
+            OrderJournal::read_fill_reports(
+                &config.journal_path,
+                &config.broker_account,
+                anchor,
+                &cmd,
+            )
+        }
+        .map_err(to_pyruntime_err)
     })
 }
 
@@ -1063,6 +1080,20 @@ impl TBankSandboxExecutionClientConfig {
         self.max_age_ns
     }
 
+    /// Reconcile sandbox shares and funds before any local orders.
+    /// Requires an existing, unlocked journal. Persists verified opening history.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn reconcile_opening_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.reconciliation.clone();
+        let max_age_ns = self.max_age_ns;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .reconcile_opening_fills(max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read the last durable status of each native order from an offline journal.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
@@ -1087,7 +1118,8 @@ impl TBankSandboxExecutionClientConfig {
 
     /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.
     /// Missing execution evidence or unresolved commissions fail the query.
-    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    /// Set `include_opening` to include verified cash executions predating the journal.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
     fn retained_fill_reports(
         &self,
         py: Python<'_>,
@@ -1095,6 +1127,7 @@ impl TBankSandboxExecutionClientConfig {
         venue_order_id: Option<VenueOrderId>,
         start_ns: Option<u64>,
         end_ns: Option<u64>,
+        include_opening: bool,
     ) -> PyResult<Vec<FillReport>> {
         read_retained_fills(
             py,
@@ -1104,6 +1137,7 @@ impl TBankSandboxExecutionClientConfig {
             venue_order_id,
             start_ns,
             end_ns,
+            include_opening,
         )
     }
 
@@ -1281,7 +1315,8 @@ impl PyTBankProductionExecutionClientConfig {
 
     /// Read reconciled local fills from an offline journal with inclusive trade-time bounds.
     /// Missing execution evidence or unresolved commissions fail the query.
-    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    /// Set `include_opening` to include verified cash executions predating the journal.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
     fn retained_fill_reports(
         &self,
         py: Python<'_>,
@@ -1289,6 +1324,7 @@ impl PyTBankProductionExecutionClientConfig {
         venue_order_id: Option<VenueOrderId>,
         start_ns: Option<u64>,
         end_ns: Option<u64>,
+        include_opening: bool,
     ) -> PyResult<Vec<FillReport>> {
         read_retained_fills(
             py,
@@ -1298,6 +1334,7 @@ impl PyTBankProductionExecutionClientConfig {
             venue_order_id,
             start_ns,
             end_ns,
+            include_opening,
         )
     }
 

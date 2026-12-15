@@ -228,6 +228,7 @@ pub struct OrderJournal {
     replacements: HashMap<UUID4, UUID4>,
     unconfirmed_replacement: Option<UUID4>,
     abandoned_replacements: HashSet<UUID4>,
+    opening_venues: HashMap<String, InstrumentId>,
     aliases: HashMap<String, UUID4>,
     cancellations: HashMap<UUID4, CancelEntry>,
     cancelled_targets: HashSet<UUID4>,
@@ -281,6 +282,7 @@ impl OrderJournal {
             replacements: HashMap::new(),
             unconfirmed_replacement: None,
             abandoned_replacements: HashSet::new(),
+            opening_venues: HashMap::new(),
             aliases: HashMap::new(),
             cancellations: HashMap::new(),
             cancelled_targets: HashSet::new(),
@@ -712,6 +714,23 @@ impl OrderJournal {
         Self::reopen_scoped(path, account, production_instrument)?.retained_fill_reports(cmd)
     }
 
+    /// Reopen a sandbox or production journal and include the verified opening executions.
+    /// Use the original production instrument anchor, or `None` for sandbox.
+    ///
+    /// # Errors
+    /// Returns an error if journal ownership or scope conflicts, the opening history
+    /// is missing, or a requested execution lacks verified evidence.
+    pub fn read_fill_reports_with_opening(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateFillReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<FillReport>> {
+        Self::reopen_scoped(path, account, production_instrument)?
+            .retained_fill_reports_with_opening(cmd, instruments)
+    }
+
     /// Returns fills for local orders with inclusive trade-time bounds.
     /// This does not refresh the account or include pre-journal history.
     ///
@@ -722,6 +741,44 @@ impl OrderJournal {
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.fill_reports_for_scope(cmd, None)
+    }
+
+    /// Include executions from the verified opening cash history alongside local fills.
+    /// The original verified instruments supply price and quantity precision.
+    ///
+    /// # Errors
+    /// Returns an error if opening history is missing, order identity is ambiguous,
+    /// execution evidence is incomplete or a query filter is invalid.
+    pub fn retained_fill_reports_with_opening(
+        &self,
+        cmd: &GenerateFillReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<FillReport>> {
+        self.fill_reports_for_scope(cmd, Some(instruments))
+    }
+
+    // Only the opening history has order evidence but no local request.
+    // Unknown venue IDs must not turn into successful empty queries.
+    pub(crate) fn opening_fill_query(&self, cmd: &GenerateFillReports) -> anyhow::Result<bool> {
+        let Some(venue) = cmd.venue_order_id else {
+            return Ok(false);
+        };
+        let Some(instrument) = self.opening_venues.get(venue.as_str()) else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            cmd.instrument_id.is_none_or(|id| id == *instrument),
+            "fill instrument mismatch"
+        );
+        Ok(true)
+    }
+
+    fn fill_reports_for_scope(
+        &self,
+        cmd: &GenerateFillReports,
+        instruments: Option<&[crate::provider::VerifiedInstrument]>,
+    ) -> anyhow::Result<Vec<FillReport>> {
         crate::reports::validate_fill_window(cmd)?;
         self.verify_private_recovery_inventory()?;
         anyhow::ensure!(
@@ -730,6 +787,27 @@ impl OrderJournal {
         );
         let account = self.report_account()?;
         let mut facts = Vec::new();
+
+        if let Some(instruments) = instruments {
+            let history = self
+                .rest_spot_baseline()
+                .context("verified opening history missing")?;
+            crate::reports::validate_fill_query(cmd, instruments)?;
+            let scope = crate::execution_client::reconciliation_ids(
+                instruments.iter().map(|item| &item.manifest),
+            )?;
+            anyhow::ensure!(
+                self.clients
+                    .values()
+                    .all(|id| scope.contains(&self.entries[id].order.instrument())),
+                "local fill outside verified inventory"
+            );
+            facts = history.opening_execution_facts(account, instruments)?;
+
+            if self.opening_fill_query(cmd)? {
+                return crate::reports::selected_fills(cmd, account, facts);
+            }
+        }
         let requests = if let Some(venue) = cmd.venue_order_id {
             let request = self
                 .request_for_venue(venue.as_str())
@@ -1950,13 +2028,10 @@ impl OrderJournal {
                     self.rest_spot_baseline.is_none()
                         && self.entries.is_empty()
                         && history.account == self.account
-                        && history.opened_at < history.as_of
-                        && history.executions.len() == history.orders.len()
-                        && history.executions.iter().all(|execution| {
-                            history.orders.contains_key(&execution.operation_id)
-                        }),
+                        && history.opened_at < history.as_of,
                     "invalid broker history baseline"
                 );
+                history.validate_opening_orders()?;
             }
             Record::Submit(order) => {
                 self.require_consistent_executions()?;
@@ -2099,6 +2174,11 @@ impl OrderJournal {
                     "abandoned replace appeared at broker"
                 );
                 obs.validate_retained(&entry.order)?;
+                anyhow::ensure!(
+                    !self.opening_venues.contains_key(&obs.venue_order_id),
+                    "venue order already belongs to opening history"
+                );
+
                 if let Some(evidence) = &entry.settlement {
                     // A later poll may add stages to an originally sparse response.
                     evidence.settlement(self.report_account()?, &entry.order, obs)?;
@@ -2551,6 +2631,14 @@ impl OrderJournal {
                 self.retained_coupons = Some((as_of, postings));
             }
             Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
+                self.opening_venues = history
+                    .executions
+                    .iter()
+                    .map(|execution| {
+                        let order = &history.orders[&execution.operation_id];
+                        (order.venue_order_id.to_string(), execution.instrument_id)
+                    })
+                    .collect();
                 self.rest_spot_baseline = Some(history);
             }
             Record::Submit(order) => {

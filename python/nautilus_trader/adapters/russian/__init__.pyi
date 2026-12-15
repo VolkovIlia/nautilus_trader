@@ -214,6 +214,8 @@ class TBankProductionExecutionClientConfig:
         venue_order_id: model.VenueOrderId | None = None,
         start_ns: int | None = None,
         end_ns: int | None = None,
+        *,
+        include_opening: bool = False,
     ) -> list[model.FillReport]: ...
     def create_journal(self) -> None: ...
 
@@ -285,6 +287,7 @@ class TBankSandboxExecutionClientConfig:
         max_operation_pages: int = 10,
         max_age_ns: int = ...,
     ) -> TBankSandboxExecutionClientConfig: ...
+    def reconcile_opening_fills(self) -> typing.Awaitable[list[model.FillReport]]: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
@@ -298,6 +301,8 @@ class TBankSandboxExecutionClientConfig:
         venue_order_id: model.VenueOrderId | None = None,
         start_ns: int | None = None,
         end_ns: int | None = None,
+        *,
+        include_opening: bool = False,
     ) -> list[model.FillReport]: ...
     def create_journal(self) -> None: ...
 

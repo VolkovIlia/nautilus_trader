@@ -310,6 +310,40 @@ impl ReconciledSpotHistory {
 
     // Opening position replay and bulk fill queries must use identical source
     // IDs, native units, prices and allocations of broker-reported commissions.
+    pub(crate) fn validate_opening_orders(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.orders.len() == self.executions.len(),
+            "historical order evidence incomplete"
+        );
+        let mut venues = HashSet::new();
+        let mut requests = HashSet::new();
+        let mut trades = HashSet::new();
+
+        for execution in &self.executions {
+            let order = self
+                .orders
+                .get(&execution.operation_id)
+                .context("missing historical order")?;
+            anyhow::ensure!(
+                venues.insert(order.venue_order_id)
+                    && !order.request_id.is_empty()
+                    && requests.insert(&order.request_id),
+                "duplicate or invalid historical order identity"
+            );
+            anyhow::ensure!(
+                !execution.trades.is_empty()
+                    && execution.trades.iter().all(|trade| {
+                        trades.insert(trade.id)
+                            && trade.units > 0
+                            && trade.price_nanos > 0
+                            && (self.opened_at..=self.as_of).contains(&trade.at)
+                    }),
+                "duplicate or invalid historical trade"
+            );
+        }
+        Ok(())
+    }
+
     fn opening_facts(
         &self,
         account_id: AccountId,
@@ -319,10 +353,7 @@ impl ReconciledSpotHistory {
             account_id.get_issuers_id() == self.account,
             "opening account mismatch"
         );
-        anyhow::ensure!(
-            self.orders.len() == self.executions.len(),
-            "historical order evidence incomplete"
-        );
+        self.validate_opening_orders()?;
         let mut ordered = Vec::new();
 
         for execution in &self.executions {

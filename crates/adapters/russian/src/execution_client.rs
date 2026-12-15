@@ -264,6 +264,70 @@ pub struct TBankReconciliationConfig {
     pub max_operation_pages: usize,
     pub instruments: Vec<VerifiedInstrument>,
 }
+
+impl TBankReconciliationConfig {
+    /// Verify and journal the sandbox opening inventory before the first local order.
+    /// Uses the same broker reconciliation as cash client startup, without trading.
+    ///
+    /// # Errors
+    /// Returns an error if the sandbox inventory is invalid, the journal is unavailable,
+    /// local intents or active orders exist, or broker history and balances cannot be reconciled.
+    pub async fn reconcile_opening_fills(
+        &self,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            !self.instruments.is_empty()
+                && self.instruments.iter().all(|item| matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund
+                )),
+            "opening reconciliation requires verified sandbox shares or funds"
+        );
+        reconciliation_ids(self.instruments.iter().map(|item| &item.manifest))?;
+        anyhow::ensure!(
+            (1..=100).contains(&self.max_operation_pages)
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid opening reconciliation budget"
+        );
+        let mut owner = SandboxOrderClient::reopen(
+            &self.journal_path,
+            &self.broker_account,
+            self.token.clone(),
+            self.timeout_secs,
+        )?;
+        let journal = owner.journal();
+        journal.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            journal.requests().is_empty(),
+            "opening reconciliation requires a journal without local orders"
+        );
+        owner.verify_no_stops().await?;
+        let inventory = owner.account_observation(&self.instruments).await?;
+        owner
+            .retain_rest_spot_baseline(
+                &self.instruments,
+                &inventory,
+                self.max_operation_pages,
+                max_age_ns,
+            )
+            .await?;
+        let cmd = GenerateFillReports::new(
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        owner
+            .journal()
+            .retained_fill_reports_with_opening(&cmd, &self.instruments)
+    }
+}
+
 impl ClientConfig for TBankReconciliationConfig {
     fn as_any(&self) -> &dyn Any {
         self
@@ -1050,15 +1114,22 @@ impl TBankReconciliationClient {
         Ok((orders, facts))
     }
 
-    async fn bulk_fills(&self, cmd: &GenerateFillReports) -> anyhow::Result<Vec<FillReport>> {
-        let mode = self
+    async fn bulk_fills(
+        &self,
+        owner: &mut SandboxOrderClient,
+        cmd: &GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let max_age_ns = self
             .sandbox
             .as_ref()
-            .context("missing execution account scope")?;
-        let mut owner = self.inner.lock().await;
-        let (_, mut facts) = self.refresh_execution_evidence(&mut owner).await?;
+            .map_or(self.observation_budget_ns, |mode| mode.max_age_ns);
+        anyhow::ensure!(
+            owner.journal().rest_spot_baseline().is_some(),
+            "verified opening history missing"
+        );
+        let (_, mut facts) = self.refresh_execution_evidence(owner).await?;
         let history = owner
-            .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
+            .reconcile_spot_history(&self.instruments, self.max_pages, max_age_ns)
             .await?;
         let baseline = owner
             .journal()
@@ -2088,10 +2159,14 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.ready()?;
         crate::reports::validate_fill_query(&cmd, &self.instruments)?;
-        let Some(venue) = cmd.venue_order_id else {
-            return self.bulk_fills(&cmd).await;
-        };
         let mut inner = self.inner.lock().await;
+        let Some(venue) = cmd.venue_order_id else {
+            return self.bulk_fills(&mut inner, &cmd).await;
+        };
+
+        if inner.journal().opening_fill_query(&cmd)? {
+            return self.bulk_fills(&mut inner, &cmd).await;
+        }
         let id = inner.retained_request(None, Some(venue))?;
         let order = inner
             .journal()
@@ -2785,7 +2860,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
     }
 }
 
-fn reconciliation_ids<'a>(
+pub(crate) fn reconciliation_ids<'a>(
     inventory: impl IntoIterator<Item = &'a InstrumentManifest>,
 ) -> anyhow::Result<HashSet<InstrumentId>> {
     let mut ids = HashSet::new();
@@ -3433,6 +3508,95 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
+    fn verify_opening_fill_queries(
+        history: &ReconciledSpotHistory,
+        instruments: &[VerifiedInstrument],
+        cmd: &GenerateFillReports,
+        expected: &FillReport,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let broker_account = &history.account;
+        let offline = dir.path().join("opening.jsonl");
+        let mut journal = OrderJournal::create(&offline, broker_account).unwrap();
+        assert!(
+            journal
+                .retained_fill_reports_with_opening(cmd, instruments)
+                .is_err()
+        );
+        let mut invalid_history = history.clone();
+        let mut duplicate = history.executions[0].clone();
+        duplicate.operation_id = "other".to_string();
+        invalid_history.executions.push(duplicate);
+        invalid_history
+            .orders
+            .insert("other".to_string(), history.orders["operation"].clone());
+        assert!(
+            journal
+                .retain_rest_spot_baseline(invalid_history.clone())
+                .is_err()
+        );
+        let other = invalid_history.orders.get_mut("other").unwrap();
+        other.venue_order_id = VenueOrderId::from("other");
+        other.request_id = "other-request".to_string();
+        assert!(journal.retain_rest_spot_baseline(invalid_history).is_err());
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&offline, broker_account).unwrap();
+        assert!(journal.retained_fill_reports(cmd).unwrap().is_empty());
+        let read = |cmd: &GenerateFillReports| {
+            journal.retained_fill_reports_with_opening(cmd, instruments)
+        };
+        let rows = read(cmd).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].trade_id, expected.trade_id);
+        assert_eq!(rows[0].commission, expected.commission);
+        assert_eq!(rows[0].client_order_id, expected.client_order_id);
+        assert!(
+            journal
+                .retained_fill_reports_with_opening(cmd, &[])
+                .is_err()
+        );
+        let mut selected = cmd.clone();
+        selected.start = Some(20.into());
+        selected.end = Some(20.into());
+        selected.venue_order_id = Some(VenueOrderId::from("order"));
+        assert!(journal.opening_fill_query(&selected).unwrap());
+        assert_eq!(read(&selected).unwrap().len(), 1);
+        assert!(journal.retained_fill_reports(&selected).is_err());
+        selected.start = Some(21.into());
+        selected.end = None;
+        assert!(read(&selected).unwrap().is_empty());
+        selected.instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(journal.opening_fill_query(&selected).is_err());
+        selected.instrument_id = None;
+        selected.venue_order_id = Some(VenueOrderId::from("unknown"));
+        assert!(read(&selected).is_err());
+
+        let production = dir.path().join("production.jsonl");
+        let anchor = Some(expected.instrument_id);
+        let mut journal = OrderJournal::create_scoped(&production, broker_account, anchor).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let read_production = |scope| {
+            OrderJournal::read_fill_reports_with_opening(
+                &production,
+                broker_account,
+                scope,
+                cmd,
+                instruments,
+            )
+        };
+        assert!(read_production(None).is_err());
+        let rows = read_production(anchor).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].account_id,
+            AccountId::from("TBANK_PRODUCTION-test-account")
+        );
+        assert_eq!(rows[0].trade_id, expected.trade_id);
+        assert_eq!(rows[0].commission, expected.commission);
+    }
+
     #[rstest]
     #[case("share", "SBER-TQBR.MOEX", "SBER")]
     #[case("fund", "SBMX-TQBR.MOEX", "SBMX")]
@@ -3544,6 +3708,7 @@ mod tests {
                 )
                 .is_err()
         );
+        verify_opening_fill_queries(&history, &client.instruments, &cmd, &fills[0]);
         let mut invalid = cmd;
         invalid.start = Some(31_u64.into());
         assert!(crate::reports::validate_fill_query(&invalid, &client.instruments).is_err());

@@ -1071,17 +1071,22 @@ for report in execution_config.retained_order_status_reports(instrument_id=instr
 ```
 
 Cash bulk fill queries require a verified opening baseline and reconciliation
-of subsequent trades. Venue-specific queries use retained order identity.
+of subsequent trades. Venue-specific queries identify local orders from
+the journal and opening trades from verified broker order identities.
+A query for an opening trade runs the same reconciliation as a bulk query.
+An unknown venue order or a mismatched instrument fails the request.
 Fill windows include both endpoints. A selected trade with unresolved fees
 cannot produce a final fill report. Partial execution facts preserve pending fees.
 
 After the node releases the journal, both execution configurations expose
 `retained_fill_reports()`. Rust provides `OrderJournal::read_fill_reports`
 and `OrderJournal::retained_fill_reports` with `GenerateFillReports`.
-These return native fills for local orders, excluding opening inventory
-and external trades. Each time bound is inclusive and applies to trade
-time. Use the broker trade ID and instrument to identify a fill across
-reads. A new report can have a different report ID.
+By default these return native fills for local orders. For the verified
+opening trades as well, pass `include_opening=True` or call
+`OrderJournal::read_fill_reports_with_opening` in Rust. This requires
+the complete verified instrument inventory and an opening baseline.
+Each time bound is inclusive and applies to trade time. Use the broker trade
+ID and instrument to identify a fill across reads. A new report can have a different report ID.
 
 ```python
 fills = execution_config.retained_fill_reports(
@@ -1091,6 +1096,24 @@ fills = execution_config.retained_fill_reports(
 )
 for fill in fills:
     print(fill.venue_order_id, fill.trade_id, fill.last_qty, fill.last_px, fill.commission)
+```
+
+For sandbox shares and funds, the usual cash client startup captures the
+opening baseline. To inspect the account before the first local order,
+call `TBankReconciliationConfig::reconcile_opening_fills` in Rust or the
+following async method on the sandbox execution config. Use an existing
+unlocked sandbox journal with no local orders. The reconciliation reads
+broker history and inventory and persists verified opening evidence.
+It cannot submit orders, and it does not grant trading readiness.
+
+```python
+opening = await execution_config.reconcile_opening_fills()
+for order_id in {fill.venue_order_id for fill in opening}:
+    trades = execution_config.retained_fill_reports(
+        venue_order_id=order_id,
+        include_opening=True,
+    )
+    print(order_id, [(trade.trade_id, trade.commission) for trade in trades])
 ```
 
 An optional `venue_order_id` selects one retained exchange order. Missing
