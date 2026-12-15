@@ -521,8 +521,10 @@ requires a configured profile, an allowed instrument and a DAY limit.
 BacktestEngine cycle, BacktestNode catalog replay, cancellation of an
 unfilled entry and offline registration in both LiveNode environments.
 The broker builder uses verified fixed-grid data mappings and checks the
-order scope and production strategy identity before building the node. Broker
-execution and restart of this specific cycle remain unverified.
+order scope and production strategy identity before building the node.
+Streaming BacktestEngine tests exercise stop and resume with resting,
+partially filled and filled entries at a risk halt and at the exit deadline.
+Broker execution and process restart of this specific cycle remain unverified.
 
 ### Broker-reported bond orders
 

@@ -99,6 +99,23 @@ Production requires the production execution factory, an explicit order
 scope, an operator risk profile for the Moscow trading day and a configured
 limit offset. The weekly launchers never switch to a real account.
 
+## Stopping and resuming a strategy
+
+Within a running node, `strategy.stop()` releases market subscriptions and
+discards the last quote. Existing orders can still fill while the strategy
+is stopped. Use `strategy.resume()` to restore polling and subscriptions.
+The strategy keeps its indicators, checks the broker cash account again
+and requests missing hourly bars. Historical bars older than two minutes
+only update indicators. A delayed signal cannot open a new position once
+the live exit deadline has passed.
+
+During the trading window, an entry halt or the exit deadline triggers
+cancellation of the strategy's outstanding limit buy on the next poll.
+The strategy waits for outstanding orders to clear and a fresh quote before
+selling the remaining position. This also covers a partial buy fill. A
+process restart additionally requires the original durable cache, journal
+and startup reconciliation.
+
 ## Forward paper run
 
 `weekly_live.py` uses the T-Bank Rust data client for bid/ask quotes and requests

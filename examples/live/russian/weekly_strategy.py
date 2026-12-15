@@ -182,7 +182,8 @@ class WeeklyCash(Strategy):
         self.quotes = 0
         self.bars = 0
         self.observed_sessions = set()
-        self.requested = False
+        self.bar_request_id: str | None = None
+        self.requested_close: datetime | None = None
         self.subscribed = False
         self.quote = None
         self.stop_node: Callable[[], None] = self.stop
@@ -192,6 +193,27 @@ class WeeklyCash(Strategy):
         """
         Use the configured data client for replay or closed live candles.
         """
+        for bar in self.weekly_config.warmup:
+            self.update_indicators(bar)
+        self._activate(initial=True)
+
+    def on_resume(self) -> None:
+        """
+        Restore subscriptions without repeating warmup or startup notifications.
+        """
+        self.requested_close = None
+        self._activate(initial=False)
+
+    def _must_stop(self) -> bool:
+        return self.failure is not None or (
+            self.denied_orders > 0 and self.weekly_config.account_id is not None
+        )
+
+    def _activate(self, *, initial: bool) -> None:
+        if self._must_stop():
+            self.stop_node()
+            return
+
         if self.weekly_config.live and self.weekly_config.account_id is not None:
             account = self.portfolio.account(**self.account_scope)
             cash = None if account is None else account.balance_total(RUB)
@@ -200,13 +222,10 @@ class WeeklyCash(Strategy):
                 self.stop_node()
                 return
 
-            if self.on_cash_ready is not None:
+            if initial and self.on_cash_ready is not None:
                 self.on_cash_ready(self.clock.utc_now(), cash.as_decimal())
 
         self.activated = True
-
-        for bar in self.weekly_config.warmup:
-            self.update_indicators(bar)
 
         if self.weekly_config.live:
             self.clock.set_timer(
@@ -229,13 +248,17 @@ class WeeklyCash(Strategy):
             return
 
         if self.weekly_config.live:
-            self.clock.cancel_timer("market-check")
+            if "market-check" in self.clock.timer_names():
+                self.clock.cancel_timer("market-check")
+
+            self.quote = None
 
             if self.subscribed:
                 self.unsubscribe_quotes(
                     self.weekly_config.instrument_id,
                     client_id=self.weekly_config.data_client,
                 )
+                self.subscribed = False
         else:
             self.unsubscribe_bars(
                 self.weekly_config.bar_type,
@@ -254,7 +277,7 @@ class WeeklyCash(Strategy):
         """
         Retain the latest broker quote.
         """
-        if quote.instrument_id != self.weekly_config.instrument_id:
+        if not self.is_running() or quote.instrument_id != self.weekly_config.instrument_id:
             return
 
         if self.quote is not None and quote.ts_event < self.quote.ts_event:
@@ -274,7 +297,7 @@ class WeeklyCash(Strategy):
         """
         Run the market check and stop the node if it fails.
         """
-        if self.denied_orders and self.weekly_config.account_id is not None:
+        if self._must_stop():
             self.stop_node()
             return
 
@@ -303,22 +326,26 @@ class WeeklyCash(Strategy):
                 )
                 self.subscribed = False
             return
-        symbol = self.weekly_config.instrument_id
 
+        exiting = self.risk_halted or self.clock.timestamp_ns() >= self.weekly_config.final_exit
+        if exiting:
+            self._cancel_resting_entry()
         self._refresh_quote()
 
-        if _whole_seconds_ns(now) >= self.weekly_config.final_exit:
-            self._cancel_resting_entry()
-            owned = self._owned_units()
-            quote = self.quote
-            if (
-                owned > 0
-                and quote is not None
-                and self.quote_fresh()
-                and not self._has_working_orders(symbol)
-            ):
-                self.place(OrderSide.SELL, owned, reference=quote.bid_price)
+        if exiting:
+            self._exit_on_quote()
+
         self._request_closed_bars(now)
+
+    def _exit_on_quote(self) -> None:
+        owned = self._owned_units()
+        if (
+            owned > 0
+            and self.quote is not None
+            and self.quote_fresh()
+            and not self._has_working_orders(self.weekly_config.instrument_id)
+        ):
+            self.place(OrderSide.SELL, owned, reference=self.quote.bid_price)
 
     def _refresh_quote(self) -> None:
         symbol = self.weekly_config.instrument_id
@@ -331,11 +358,13 @@ class WeeklyCash(Strategy):
 
     def _request_closed_bars(self, now: datetime, *, warmup_only: bool = False) -> None:
         close = now.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
+        recent = now - close <= timedelta(minutes=2)
 
         if (
-            self.requested
+            (self.bar_request_id is not None and self.is_pending_request(self.bar_request_id))
             or _whole_seconds_ns(close) <= self.last_bar
-            or (not warmup_only and now.minute >= 2)
+            or (recent and not warmup_only and not self.quote_fresh())
+            or (not recent and self.requested_close == close)
         ):
             return
 
@@ -348,25 +377,22 @@ class WeeklyCash(Strategy):
                 else datetime.fromtimestamp(self.weekly_config.first_trade // 1_000_000_000, tz=UTC)
             )
             start = warmup_anchor - timedelta(days=14)
-        self.requested = True
-        self.request_bars(
+        self.bar_request_id = self.request_bars(
             self.weekly_config.bar_type,
             start=start,
             end=close,
             client_id=self.weekly_config.data_client,
-            callback=self.request_complete,
         )
 
-    def request_complete(self, _request_id) -> None:
-        """
-        Allow the next candle request after the current one completes.
-        """
-        self.requested = False
+        self.requested_close = close
 
     def on_historical_bars(self, bars) -> None:
         """
         Warm up the indicators or process new closed candles.
         """
+        if not self.is_running() or self._must_stop():
+            return
+
         try:
             for bar in bars:
                 if bar.bar_type != self.weekly_config.bar_type or bar.ts_event <= self.last_bar:
@@ -433,7 +459,7 @@ class WeeklyCash(Strategy):
         """
         Process the bar and retain any strategy failure.
         """
-        if self.failure is not None:
+        if self._must_stop():
             return
         try:
             self.process_bar(bar)
@@ -475,7 +501,8 @@ class WeeklyCash(Strategy):
         date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
         if date.weekday() >= 5 or not time(10) <= date.time() <= time(18):
             return
-        finishing = bar.ts_event >= self.weekly_config.final_exit
+        decision_time = self.clock.timestamp_ns() if self.weekly_config.live else bar.ts_event
+        finishing = decision_time >= self.weekly_config.final_exit
         finishing |= date.weekday() == 4 and date.time() >= time(16)
         enter, exit_now = self.signals(bar, prior_upper)
         self._trade_bar(bar, enter, finishing or exit_now)

@@ -1231,6 +1231,126 @@ def test_weekly_day_cancel_unfilled_entry() -> None:
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("entry_status", "units"),
+    [
+        (OrderStatus.ACCEPTED, 10),
+        (OrderStatus.PARTIALLY_FILLED, 20),
+        (OrderStatus.FILLED, 10),
+    ],
+)
+@pytest.mark.parametrize("halted", [True, False], ids=["risk-halt", "deadline"])
+def test_weekly_resume_during_exit(entry_status: OrderStatus, units: int, halted: bool) -> None:
+    """
+    Resume native polling mid-hour, cancel residual buys and sell only executed units.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    second = 1_000_000_000
+    first = int(datetime(2026, 3, 16, 7, 15, tzinfo=UTC).timestamp()) * second
+    bid = Price.from_str("100.00")
+    ask = Price.from_str("100.10")
+    size = Quantity.from_str("10")
+    warmup = Bar(bar_type, bid, bid, bid, bid, size, first - second, first - second)
+    config = module["WeeklyCashConfig"](
+        instrument_id=equity.id,
+        account_id=AccountId("MOEX-001"),
+        live=True,
+        bar_type=bar_type,
+        signal="passive",
+        fast=1,
+        slow=2,
+        first_trade=first,
+        final_exit=first + (3600 if halted else 2) * second,
+        limit_offset_ticks=0,
+        warmup=[warmup],
+    )
+    strategy = module["WeeklyCash"](config)
+    ready = []
+    strategy.on_cash_ready = lambda at, cash: ready.append(cash)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    def advance(offset: int) -> None:
+        ts = first + offset * second
+        offer = ask if offset <= 1 else Price.from_str("100.20")
+        engine.clear_data()
+        engine.add_data([QuoteTick(equity.id, bid, offer, size, size, ts, ts)])
+        engine.run(streaming=True)
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5100), rub)],
+            liquidity_consumption=True,
+            bar_execution=False,
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        advance(0)
+        reference = bid if entry_status == OrderStatus.ACCEPTED else ask
+        strategy.place(OrderSide.BUY, Decimal(units), reference=reference)
+        advance(1)
+        (entry,) = engine.cache.orders()
+        assert entry.status == entry_status
+        assert strategy.quote_fresh()
+        strategy.stop()
+        assert strategy.clock.timer_count() == 0
+        assert not strategy.subscribed
+        assert strategy.quote is None
+        advance(2)
+        volume = Quantity.from_str("10000")
+        delayed = [
+            Bar(bar_type, bid, bid, bid, bid, volume, ts, ts) for ts in (first, first + second)
+        ]
+        strategy.on_historical_bars(delayed)
+        assert strategy.last_bar == warmup.ts_event
+        strategy.risk_halted = halted
+        strategy.resume()
+        assert strategy.clock.timer_names() == ["market-check"]
+        assert ready == [Decimal(5100)]
+        assert not strategy.channel.initialized
+        advance(3)
+        assert strategy.quote_fresh()
+        assert not engine.cache.orders_open()
+        assert len(engine.cache.orders()) == 1
+        advance(30)
+        advance(31)
+        advance(32)
+        advance(33)
+        assert not engine.cache.positions_open()
+
+        # The second bar carries a pre-deadline buy signal delivered after liquidation.
+        strategy.on_historical_bars(delayed)
+        assert strategy.last_bar == first + second
+        assert strategy.channel.initialized
+        advance(34)
+        engine.end()
+        assert strategy.failure is None
+        assert strategy.denied_orders == 0
+        entry, *exits = sorted(engine.cache.orders(), key=lambda order: order.ts_init)
+        if entry_status != OrderStatus.FILLED:
+            assert entry.status == OrderStatus.CANCELED
+
+        if entry_status == OrderStatus.ACCEPTED:
+            assert not exits
+        else:
+            (sale,) = exits
+            assert sale.status == OrderStatus.FILLED
+            assert sale.side == OrderSide.SELL
+            assert sale.is_reduce_only
+            assert sale.quantity == entry.filled_qty == size
+            assert sale.position_id == entry.position_id
+        assert not engine.cache.positions_open()
+    finally:
+        engine.dispose()
+
+
 def test_weekly_candidate_cannot_override_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
