@@ -2019,6 +2019,17 @@ and execution times. It cannot omit an earlier trade. This check does not
 map alternative trade IDs. A terminal response reporting fewer executed
 lots than the private stream blocks reconciliation.
 
+If a delayed IOC update conflicts with the cancellation before the fee
+is final, the account remains blocked. On startup or private stream recovery,
+the client can recheck a complete retained trade history against two fresh
+order and operation responses. A nonzero fee requires a matching debit.
+Both reads must confirm the same executions and individual commissions.
+Production requires all order stages on both reads. In sandbox, Operations
+can confirm trades omitted by the order endpoint. Missing retained trades,
+conflicting private evidence or changes to a previously reported nonzero
+fee prevent automatic recovery. The journal stores the verified costs
+and terminal observation together before clearing the conflict.
+
 For a single full sandbox fill, Operations may use the venue order ID
 as the trade ID while the private stream provides a different trade ID.
 Native fill reports and execution facts use the retained allocation ID.

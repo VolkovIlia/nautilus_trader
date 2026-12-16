@@ -117,6 +117,10 @@ enum Record {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
     },
+    RecheckedIocCosts {
+        observations: Box<[BrokerOrderObservation; 2]>,
+        matched: MatchedCosts,
+    },
     RecheckedProductionAcknowledgement {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
@@ -1783,6 +1787,70 @@ impl OrderJournal {
     // Accept only an earlier lifecycle step proved by the exact terminal
     // stages and their posted costs. Never infer trades from cumulative lots.
     fn is_confirmed_ioc_prefix(&self, state: &PrivateOrderState) -> bool {
+        self.request_for_venue(&state.venue_order_id)
+            .is_some_and(|request| self.matched_costs(request).is_some())
+            && self.matches_ioc_prefix(state)
+    }
+
+    // Without final costs this match only identifies a candidate for
+    // independent broker verification. It must not bypass quarantine.
+    pub(crate) fn pending_ioc_cost_review(
+        &self,
+    ) -> anyhow::Result<Option<ExecutionConflictReview>> {
+        let Some(ExecutionConflictEvidence::PrivateState(state)) = self.execution_conflict.as_ref()
+        else {
+            return Ok(None);
+        };
+
+        if !self.matches_ioc_prefix(state) {
+            return Ok(None);
+        }
+        let review = self
+            .execution_conflict_review()?
+            .context("missing IOC conflict")?;
+
+        if review.retained_costs.is_some() {
+            return Ok(None);
+        }
+        crate::reports::verify_execution_prefix(
+            &review.original_order,
+            &review.retained_observation,
+            &review.retained_stages,
+        )?;
+        let entry = self
+            .entries
+            .get(&review.request_id)
+            .context("missing pending IOC")?;
+
+        for trade in &review.retained_private_trades {
+            let stage = entry
+                .stages
+                .get(&trade.trade_id)
+                .context("unmatched private IOC trade")?;
+            anyhow::ensure!(
+                trade.quantity == entry.order.native_units(stage.lots)?
+                    && entry
+                        .order
+                        .private_stage_price_matches(trade.quote_nanos, stage)
+                    && execution_time_matches(trade.execution_at, stage.execution_at),
+                "private IOC trade differs from retained execution"
+            );
+        }
+        Ok(Some(review))
+    }
+
+    pub(crate) fn retain_rechecked_ioc_costs(
+        &mut self,
+        observations: [BrokerOrderObservation; 2],
+        matched: MatchedCosts,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::RecheckedIocCosts {
+            observations: Box::new(observations),
+            matched,
+        })
+    }
+
+    fn matches_ioc_prefix(&self, state: &PrivateOrderState) -> bool {
         use crate::orders::{BrokerOrderStatus, OrderInstruction};
 
         if !matches!(
@@ -1808,7 +1876,6 @@ impl OrderJournal {
             || obs.lots_executed == 0
             || entry.order.instruction() != OrderInstruction::LimitIoc
             || !entry.order.is_direct_immediate_limit()
-            || entry.costs.is_none()
             || state.request_id.as_deref() != Some(request.as_str())
             || state.created_at.is_none()
             || state.created_at != obs.order_date
@@ -3183,31 +3250,52 @@ impl OrderJournal {
                     "independent sandbox cost evidence differs from retained execution"
                 );
             }
-            Record::RecheckedProductionAcknowledgement {
+            Record::RecheckedIocCosts {
+                observations,
+                matched,
+            }
+            | Record::RecheckedProductionAcknowledgement {
                 observations,
                 matched,
             } => {
-                let review = self
-                    .delayed_production_acknowledgement_review()?
-                    .context("missing delayed production acknowledgement to recheck")?;
+                let review = if matches!(record, Record::RecheckedIocCosts { .. }) {
+                    let review = self
+                        .pending_ioc_cost_review()?
+                        .context("missing pending IOC cost evidence")?;
+                    let ExecutionConflictEvidence::PrivateState(state) = &review.contradiction
+                    else {
+                        anyhow::bail!("missing delayed IOC update");
+                    };
+                    anyhow::ensure!(
+                        observations[0].observed_at > state.received_at,
+                        "IOC verification predates private update"
+                    );
+                    review
+                } else {
+                    self.delayed_production_acknowledgement_review()?
+                        .context("missing delayed production acknowledgement to recheck")?
+                };
                 let original = &review.retained_observation;
                 let entry = self
                     .entries
                     .get(&review.request_id)
-                    .context("missing production order")?;
+                    .context("missing order during cost verification")?;
                 let [first, second] = observations.as_ref();
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(original)?;
+                    // Sandbox REST can omit trades. Both Operations reads
+                    // must still cover every retained stage.
                     anyhow::ensure!(
                         observation.order_date == original.order_date
-                            && observation.stages_complete()
-                            && observation.stages.len() == entry.stages.len()
+                            && (self.production_instrument.is_none()
+                                || (observation.stages_complete()
+                                    && observation.stages.len() == entry.stages.len()))
                             && observation
                                 .stages
                                 .iter()
                                 .all(|stage| entry.stages.get(&stage.trade_id) == Some(stage)),
-                        "independent production execution differs from retained execution"
+                        "independent execution differs from retained execution"
                     );
                     Self::verify_cost_coverage(entry, observation, matched)?;
                 }
@@ -3221,11 +3309,11 @@ impl OrderJournal {
                 anyhow::ensure!(
                     first.observed_at > original.observed_at
                         && second.observed_at > first.observed_at,
-                    "production acknowledgement needs two fresh broker observations"
+                    "cost verification needs two fresh broker observations"
                 );
                 anyhow::ensure!(
                     matched.operation_id == original.venue_order_id,
-                    "production fee refers to another order"
+                    "verified fee refers to another order"
                 );
 
                 if let Some(costs) = &review.retained_costs {
@@ -3532,6 +3620,7 @@ impl OrderJournal {
     }
 
     fn install(&mut self, record: Record) {
+        let rechecked_ioc = matches!(&record, Record::RecheckedIocCosts { .. });
         match record {
             Record::Header { .. } => {}
             Record::ExtendProductionScope { instruments } => {
@@ -3664,7 +3753,11 @@ impl OrderJournal {
             Record::RecheckedMarketAcknowledgement { .. } => {
                 self.execution_conflict = None;
             }
-            Record::RecheckedProductionAcknowledgement {
+            Record::RecheckedIocCosts {
+                observations,
+                matched,
+            }
+            | Record::RecheckedProductionAcknowledgement {
                 observations,
                 matched,
             } => {
@@ -3672,14 +3765,22 @@ impl OrderJournal {
                 let entry = self
                     .entries
                     .get_mut(&latest.request_id)
-                    .expect("validated production order");
+                    .expect("validated cost verification order");
 
                 if latest.status.is_terminal() {
                     entry.terminal_at.get_or_insert(latest.observed_at);
                 }
                 entry.latest = Some(latest);
                 entry.costs = Some(matched);
-                self.execution_conflict = None;
+                if let Some(ExecutionConflictEvidence::PrivateState(state)) =
+                    self.execution_conflict.take()
+                    && rechecked_ioc
+                {
+                    self.private_sessions.insert(
+                        state.session,
+                        (state.stream_id, state.ordinal, state.received_at),
+                    );
+                }
             }
             Record::VerifiedFeeCorrection(evidence) => {
                 self.verified_fee_correction = Some(*evidence);
@@ -3822,7 +3923,9 @@ impl OrderJournal {
                     || prior.lots_executed != obs.lots_executed
                     || prior.actual_commission != obs.actual_commission
             }),
-            Record::ConfirmReplace { .. } | Record::Costs { .. } => true,
+            Record::ConfirmReplace { .. }
+            | Record::Costs { .. }
+            | Record::RecheckedIocCosts { .. } => true,
             Record::PrivateState(state) => {
                 !state.provisional
                     && !self.is_obsolete_private_state(state)

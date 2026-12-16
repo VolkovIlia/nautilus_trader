@@ -499,10 +499,22 @@ impl SandboxOrderClient {
             return Ok(());
         }
 
+        if let Some(review) = self.journal.pending_ioc_cost_review()? {
+            let (observations, costs) = self
+                .recheck_order_costs(&review, instruments, max_pages)
+                .await?;
+            return self.journal.retain_rechecked_ioc_costs(observations, costs);
+        }
+
         if self.client.environment() == Environment::Production {
-            return self
-                .verify_delayed_production_acknowledgement(instruments, max_pages)
-                .await;
+            if let Some(review) = self.journal.delayed_production_acknowledgement_review()? {
+                let (observations, costs) = self
+                    .recheck_order_costs(&review, instruments, max_pages)
+                    .await?;
+                self.journal
+                    .retain_rechecked_production_acknowledgement(observations, costs)?;
+            }
+            return Ok(());
         }
         let Some(review) = self.journal.delayed_sandbox_acknowledgement_review()? else {
             return Ok(());
@@ -542,14 +554,13 @@ impl SandboxOrderClient {
             .retain_rechecked_sandbox_acknowledgement([first, second], costs)
     }
 
-    async fn verify_delayed_production_acknowledgement(
-        &mut self,
+    async fn recheck_order_costs(
+        &self,
+        review: &crate::order_journal::ExecutionConflictReview,
         instruments: &[crate::provider::VerifiedInstrument],
         max_pages: usize,
-    ) -> anyhow::Result<()> {
-        let Some(review) = self.journal.delayed_production_acknowledgement_review()? else {
-            return Ok(());
-        };
+    ) -> anyhow::Result<([BrokerOrderObservation; 2], crate::reports::MatchedCosts)> {
+        let production = self.client.environment() == Environment::Production;
         let order = &review.original_order;
         let verified = instruments
             .iter()
@@ -557,13 +568,15 @@ impl SandboxOrderClient {
                 row.manifest.mapping.instrument == order.instrument()
                     && row.manifest.mapping.uid == order.uid()
             })
-            .context("missing verified production execution instrument")?;
+            .context("missing verified execution instrument")?;
         let order_date = review
             .retained_observation
             .order_date
-            .context("missing retained production order date")?;
+            .context("missing retained order date")?;
         let mut query = order.query_body();
-        query["orderDate"] = serde_json::json!(order_date.to_datetime_utc().to_string());
+        if production {
+            query["orderDate"] = serde_json::json!(order_date.to_datetime_utc().to_string());
+        }
         let read = || async {
             let raw = self.client.order_state(query.clone()).await?;
             if order.is_direct_immediate_limit() {
@@ -581,16 +594,14 @@ impl SandboxOrderClient {
                 .actual_commission
                 .context("executed fee unavailable")?;
 
-            if let Some(debit) = &debit {
-                crate::reports::verify_sandbox_fee_debit(debit, commission)?;
-            } else {
-                anyhow::ensure!(
-                    commission.amount_nanos == 0,
-                    "production fee debit not posted"
-                );
-            }
-            let waived_fund_commission = verified.manifest.family
-                == crate::provider::InstrumentFamily::Fund
+            crate::reports::verify_fee_debit_scope(
+                order,
+                &observation.venue_order_id,
+                commission,
+                debit.as_ref(),
+            )?;
+            let waived_fund_commission = production
+                && verified.manifest.family == crate::provider::InstrumentFamily::Fund
                 && debit.is_none()
                 && operation
                     .get("commission")
@@ -605,19 +616,15 @@ impl SandboxOrderClient {
                 &review.retained_stages,
                 verified,
                 operation,
-                true,
+                production,
                 waived_fund_commission,
             )?;
             Ok::<_, anyhow::Error>((observation, costs))
         };
         let (first, costs) = read().await?;
         let (second, repeated) = read().await?;
-        anyhow::ensure!(
-            costs == repeated,
-            "production execution costs changed during recheck"
-        );
-        self.journal
-            .retain_rechecked_production_acknowledgement([first, second], costs)
+        anyhow::ensure!(costs == repeated, "execution costs changed during recheck");
+        Ok(([first, second], costs))
     }
 
     /// Restore the retained correction proof, or independently reread terminal

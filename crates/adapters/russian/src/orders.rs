@@ -4835,9 +4835,13 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::private_first(true, false)]
+    #[case::rest_first(false, false)]
+    #[case::late_fee(false, true)]
     fn cancelled_ioc_recovers_only_executed_lots(
         #[values(false, true)] production: bool,
-        #[values(false, true)] private_first: bool,
+        #[case] private_first: bool,
+        #[case] late_fee: bool,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         use nautilus_execution::engine::ExecutionEngine;
@@ -4960,12 +4964,93 @@ pub(crate) mod tests {
             assert!(journal.observe(lost).is_err());
             assert!(journal.latest(request).is_none());
         }
-        journal.observe(obs).unwrap();
-        if !private_first {
-            assert!(journal.observe_private_state(ack.clone()).is_err());
+
+        if late_fee {
+            let mut pending = obs.clone();
+            pending.actual_commission = if production { Some(cash(0)) } else { None };
+            journal.observe(pending).unwrap();
+            let late = if side == OrderSide::Buy {
+                PrivateOrderState {
+                    received_at: 18.into(),
+                    ..ack.clone()
+                }
+            } else {
+                partial.clone()
+            };
+            assert!(journal.observe_private_state(late.clone()).is_err());
+            assert!(journal.require_consistent_executions().is_err());
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(
+                &path,
+                "account",
+                production.then_some(terms.instrument),
+            )
+            .unwrap();
+            let review = journal.pending_ioc_cost_review().unwrap().unwrap();
+            assert!(review.retained_costs.is_none());
+            assert_eq!(review.retained_stages, stages);
+            let mut first = obs;
+            first.observed_at = 19.into();
+            let mut second = first.clone();
+            second.observed_at = 20.into();
+            let mut stale = first.clone();
+            stale.observed_at = 18.into();
+            let mut wrong_stage = second.clone();
+            wrong_stage.stages[0].price.amount_nanos += 1;
+            let mut wrong_fee = second.clone();
+            wrong_fee.actual_commission = Some(cash(500_000_001));
+
+            for pair in [
+                [stale, second.clone()],
+                [first.clone(), first.clone()],
+                [first.clone(), wrong_stage],
+                [first.clone(), wrong_fee],
+            ] {
+                assert!(
+                    journal
+                        .retain_rechecked_ioc_costs(pair, costs.clone())
+                        .is_err()
+                );
+                assert!(journal.require_consistent_executions().is_err());
+                assert!(journal.matched_costs(request).is_none());
+            }
+
+            let mut other = costs.clone();
+            other.operation_id = "another-order".into();
+            assert!(
+                journal
+                    .retain_rechecked_ioc_costs([first.clone(), second.clone()], other)
+                    .is_err()
+            );
+
+            if production {
+                let mut missing = first.clone();
+                missing.stages.clear();
+                assert!(
+                    journal
+                        .retain_rechecked_ioc_costs([missing, second.clone()], costs.clone())
+                        .is_err()
+                );
+            } else {
+                first.stages.clear();
+                second.stages.clear();
+            }
+            let progress = journal.order_progress();
+            journal
+                .retain_rechecked_ioc_costs([first, second], costs)
+                .unwrap();
+            assert!(journal.order_progress() > progress);
+            assert!(journal.require_consistent_executions().is_ok());
+            assert!(journal.observe_private_state(late).is_err());
+        } else {
+            journal.observe(obs).unwrap();
+            if !private_first {
+                assert!(journal.observe_private_state(ack.clone()).is_err());
+            }
+            journal.retain_costs(request, costs).unwrap();
         }
-        journal.retain_costs(request, costs).unwrap();
-        if !private_first {
+
+        if !private_first && !late_fee {
             journal.observe_private_state(ack).unwrap();
             let mut bad = partial.clone();
             bad.received_at = 16.into();
@@ -4994,7 +5079,7 @@ pub(crate) mod tests {
             left: 0,
             cancelled: 1,
             completion_at: Some(16.into()),
-            received_at: 19.into(),
+            received_at: 21.into(),
             ..partial
         };
         journal.observe_private_state(terminal).unwrap();

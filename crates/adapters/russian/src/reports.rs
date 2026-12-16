@@ -914,7 +914,7 @@ pub(crate) fn allocate_execution_commission(
         .collect()
 }
 
-fn verify_fee_debit_scope(
+pub(crate) fn verify_fee_debit_scope(
     order: &PreparedOrder,
     operation_id: &str,
     fee: ExactMoney,
@@ -1849,6 +1849,14 @@ mod tests {
         assert!(
             journal
                 .retain_working_spot_operation(id, &verified, op.clone(), Some(&foreign))
+                .is_err()
+        );
+
+        let mut pending = debit.clone();
+        pending["state"] = json!("OPERATION_STATE_PROGRESS");
+        assert!(
+            journal
+                .retain_working_spot_operation(id, &verified, op.clone(), Some(&pending))
                 .is_err()
         );
 
