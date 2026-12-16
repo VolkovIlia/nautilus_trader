@@ -3210,6 +3210,14 @@ impl Portfolio {
     ///
     /// Panics if calculation of PnL or updating the cache with a mutated account fails.
     pub fn initialize_positions(&mut self) {
+        {
+            let cache = self.cache.borrow();
+            let mut state = self.inner.borrow_mut();
+            for position in cache.positions_refs(None, None, None, None, None) {
+                restore_native_closes(&cache, &mut state, &position);
+            }
+        }
+
         self.inner.borrow_mut().unrealized_pnls.clear();
         let all_positions_open: Vec<Position>;
 
@@ -4454,7 +4462,7 @@ impl Portfolio {
             total_pnl = self.checked_add_realized_pnl(total_pnl, pnl, *instrument_id)?;
         }
 
-        match Money::from_decimal(total_pnl, currency) {
+        match Money::from_decimal_exact(total_pnl, currency) {
             Ok(money) => Some(money),
             Err(e) => {
                 log::error!("Cannot calculate realized PnL: {e}");
@@ -4470,6 +4478,11 @@ impl Portfolio {
         instrument_id: InstrumentId,
         allow_stale_xrate: bool,
     ) -> Option<Decimal> {
+        // Native commissions can be smaller than the currency display unit.
+        if pnl.currency == currency {
+            return Some(pnl.as_decimal());
+        }
+
         let xrate = if let Some(xrate) = self.calculate_xrate(
             instrument_id.venue,
             pnl.currency,
@@ -5646,6 +5659,57 @@ fn restore_cached_account(cache: &Rc<RefCell<Cache>>, account: AccountAny) -> Op
     cache.borrow_mut().cache_account_owned(account);
 
     last_event
+}
+
+// Restore only identified closes. General aggregate and legacy fee snapshots
+// cannot supply a reliable trade identity, and a current quote cannot establish
+// the account currency rate at the original close.
+fn restore_native_closes(cache: &Cache, state: &mut PortfolioState, position: &Position) {
+    let snapshots = cache.position_trade_snapshots(&position.id);
+    let current = ClosedPositionCycle::new(position.id, position);
+    let mut candidates = IndexMap::new();
+
+    for close in snapshots
+        .iter()
+        .chain(position.is_closed().then_some(position))
+    {
+        let cycle = ClosedPositionCycle::new(position.id, close);
+        if !close.is_closed()
+            || cycle.last_fill_id.is_none()
+            || state.invalidated_trade_snapshots.contains(&close.id)
+            || state.recorded_closes.contains_key(&cycle)
+            || (position.is_closed() && cycle == current && close.id != position.id)
+        {
+            continue;
+        }
+        let Some(pnl) = close.realized_pnl else {
+            continue;
+        };
+        let row = RecordedClose {
+            pnl,
+            conversion: None,
+            ts_event: close.ts_last,
+            fee_only_account: close
+                .events
+                .is_empty()
+                .then(|| trade_close_account(close, cycle, &position.replay_events)),
+        };
+        let entry = candidates.entry(cycle).or_insert(Some(row));
+        if entry
+            .as_ref()
+            .is_some_and(|prior| prior.ts_event != close.ts_last || prior.pnl != pnl)
+        {
+            *entry = None;
+        }
+    }
+
+    for (cycle, row) in candidates {
+        if let Some(row) = row {
+            state.recorded_closes.insert(cycle, row);
+        } else {
+            log::warn!("Conflicting retained closes for {}", position.id);
+        }
+    }
 }
 
 fn record_closed_position_pnl(

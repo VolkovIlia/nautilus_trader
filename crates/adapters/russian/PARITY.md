@@ -1571,8 +1571,17 @@ Use `portfolio.recorded_realized_pnl_amounts(currency)` in Rust or
 strategy. Each row contains a position ID, the close time in nanoseconds
 and a `Money` amount. Rows with equal close times keep ledger order.
 
-This applies to closes retained in the running portfolio. Recovering a
-historical rate after a cold restart requires original conversion evidence.
+During initialization Portfolio restores identified closed cycles from
+cached positions and their trade snapshots. When the live execution engine
+verifies retained fills and a position has a replay history across reopens,
+it rebuilds a missing NETTING archive even when the current position needs
+no financial repair. This does not reapply fills to cash or submit orders.
+
+Recovered amounts use their native currency. In that currency
+`realized_pnl` retains fractional commissions even when the caller
+explicitly selects the settlement currency. A current quote cannot
+establish a historical conversion. Aggregate frames without a closing
+fill identity cannot establish individual trade amounts.
 
 ## Local conditional orders
 

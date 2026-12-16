@@ -2446,6 +2446,7 @@ impl ExecutionEngine {
         }
 
         let mut repaired = Vec::new();
+        let mut archives = Vec::new();
         {
             let cache = self.cache.borrow();
             for id in ids {
@@ -2460,18 +2461,28 @@ impl ExecutionEngine {
                         "financial repair requires retained archived cycles"
                     );
                     repaired.push((position, prior));
+                } else if let Some(total) = prior
+                    && self.config.carry_replay_events_on_reopen
+                    && cache.position_snapshot_count(&id) == 0
+                {
+                    // A correct current cycle does not imply the in-memory NETTING
+                    // archive survived a restart. Replay has already validated exposure.
+                    archives.push((position, total));
                 }
             }
         }
 
-        if repaired.is_empty() {
-            return Ok(());
-        }
-        {
+        if !repaired.is_empty() {
             let positions: Vec<_> = repaired.iter().map(|(position, _)| position).collect();
             self.cache
                 .borrow_mut()
                 .update_positions_for_fee_settlement(&positions)?;
+        }
+
+        for (position, total) in archives {
+            self.cache
+                .borrow_mut()
+                .settle_position_snapshots(&position, Some(total));
         }
 
         for (position, prior) in repaired {

@@ -7779,6 +7779,96 @@ fn test_realized_pnl_overflow_marks_position_calculations_pending(
 }
 
 #[rstest]
+fn test_initialize_positions_restores_native_recorded_closes_without_repricing(
+    #[values(false, true)] replay_archive: bool,
+    mut simple_cache: Cache,
+    clock: VirtualClock,
+    instrument_audusd: InstrumentAny,
+) {
+    let account_id = AccountId::new("SIM-001");
+    let position_id = PositionId::new("P-RETAINED");
+    simple_cache
+        .add_instrument(instrument_audusd.clone())
+        .unwrap();
+    let fill = |side, price: &str, at: u64| {
+        let mut fill = make_fill_for_account(
+            &instrument_audusd,
+            account_id,
+            side,
+            Quantity::from(100),
+            Price::from(price),
+            position_id,
+        );
+        fill.event_id = uuid4();
+        fill.client_order_id = ClientOrderId::new(format!("O-{at}"));
+        fill.trade_id = TradeId::new(format!("T-{at}"));
+        fill.ts_event = at.into();
+        fill
+    };
+    let mut position = Position::new(&instrument_audusd, fill(OrderSide::Buy, "1.00", 1));
+    position.apply(&fill(OrderSide::Sell, "1.10", 2));
+    simple_cache
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
+    if !replay_archive {
+        simple_cache.snapshot_position(&position).unwrap();
+    }
+    position.apply(&fill(OrderSide::Buy, "1.00", 3));
+    position.apply(&fill(OrderSide::Sell, "0.95", 4));
+    simple_cache.update_position(&position).unwrap();
+    if replay_archive {
+        let (changed, prior) = position.repair_financial_projection().unwrap();
+        assert!(!changed);
+        assert_eq!(prior, Some(Money::from("10 USD")));
+        simple_cache.settle_position_snapshots(&position, prior);
+    }
+    simple_cache.set_mark_xrate(Currency::USD(), Currency::EUR(), 0.6);
+    let config = PortfolioConfig::builder()
+        .use_mark_xrates(true)
+        .equity_curve(false)
+        .build()
+        .unwrap();
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        Some(config),
+    );
+    let eur = Currency::EUR();
+    let balance = Money::from("1000 EUR");
+    portfolio.update_account(&AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(balance, Money::zero(eur), balance)],
+        vec![],
+        true,
+        uuid4(),
+        0.into(),
+        0.into(),
+        Some(eur),
+    ));
+
+    for _ in 0..2 {
+        portfolio.initialize_positions();
+        assert_eq!(
+            portfolio.recorded_realized_pnl_amounts(Currency::USD()),
+            vec![
+                (position_id, 2.into(), Money::from("10 USD")),
+                (position_id, 4.into(), Money::from("-5 USD")),
+            ]
+        );
+        assert!(portfolio.recorded_realized_pnl_amounts(eur).is_empty());
+        assert_eq!(
+            portfolio
+                .analyzer()
+                .trade_pnl_records(Some(&Currency::USD()))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+}
+
+#[rstest]
 #[case::known_at_close(Some("0.90"))]
 #[case::missing_at_close(None)]
 fn test_deferred_commission_preserves_close_xrate(
@@ -9127,6 +9217,30 @@ fn test_realized_pnl_for_closed_cached_netting_position_adds_unsnapshotted_final
     // The final cycle closed without being snapshotted, so no frame repeats it and every frame
     // contributes alongside it: 16.00 + 6.00 + 7.00.
     assert_eq!(pnl, Money::from("29.00 USD"));
+}
+
+#[rstest]
+fn test_realized_pnl_in_settlement_currency_preserves_fractional_commissions(
+    mut portfolio: Portfolio,
+    instrument_audusd: InstrumentAny,
+) {
+    portfolio.update_account(&get_margin_account(None));
+    let account_id = AccountId::new("SIM-001");
+    add_closed_netting_position_with_snapshots(
+        &portfolio,
+        &instrument_audusd,
+        account_id,
+        PositionId::new("P-FRACTIONAL-FEES"),
+        &[Money::from_str_exact("-0.68676 USD").unwrap()],
+        Money::from_str_exact("-0.25558 USD").unwrap(),
+    );
+
+    let pnl = portfolio.realized_pnl_for_account(
+        &instrument_audusd.id(),
+        Some(&account_id),
+        Some(Currency::USD()),
+    );
+    assert_eq!(pnl, Some(Money::from_str_exact("-0.94234 USD").unwrap()));
 }
 
 #[rstest]
