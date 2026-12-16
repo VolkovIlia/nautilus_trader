@@ -994,6 +994,20 @@ impl TBankReconciliationClient {
                 "replacement scope differs from native order"
             );
 
+            if order.contingency_type() == Some(ContingencyType::Oto) {
+                let owner = self
+                    .inner
+                    .try_lock()
+                    .context("bracket recovery in progress")?;
+                crate::bracket::verify_bracket_amendment(
+                    owner.journal(),
+                    &order,
+                    &cache,
+                    self.id,
+                    self.account,
+                )?;
+            }
+
             if order.is_sell()
                 && let Some(quantity) = cmd.quantity
                 && quantity > order.quantity()
@@ -2490,10 +2504,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let cache = mode.cache.try_borrow()?;
 
             for id in inner.journal().requests() {
-                let intent = inner
-                    .journal()
-                    .order(id)
-                    .context("missing retained cash intent")?;
+                let intent = inner.journal().submission_intent(id)?;
                 let order_id = intent.client_order_id();
                 if intent.direct_submission().is_some() || intent.bracket_submission.is_some() {
                     let order = cache.try_order_owned(&order_id)?;

@@ -2013,7 +2013,10 @@ impl SandboxOrderClient {
     where
         F: FnOnce() -> anyhow::Result<()> + Send,
     {
-        use nautilus_model::{events::OrderEventAny, financial::QuoteConvention, orders::Order};
+        use nautilus_model::{
+            enums::ContingencyType, events::OrderEventAny, financial::QuoteConvention,
+            orders::Order,
+        };
 
         let original = self
             .journal
@@ -2040,6 +2043,18 @@ impl SandboxOrderClient {
         }
         let revised =
             original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
+        let initial = self.journal.submission_intent(target)?;
+        let bracket = initial.bracket_submission.is_some();
+        anyhow::ensure!(
+            bracket == (cached.contingency_type() == Some(ContingencyType::Oto)),
+            "replacement bracket ownership mismatch"
+        );
+
+        if bracket {
+            initial.retained_event(cached)?;
+            revised.validate_replacement(initial)?;
+        }
+
         if revised.lots() > original.lots() {
             // Require capacity for the entire larger order without assuming
             // that a broker will immediately release the prior reservation.
@@ -2087,10 +2102,11 @@ impl SandboxOrderClient {
         self.verify_cash_session(
             &manifest.mapping,
             &revised,
-            cached
-                .events_ref()
-                .iter()
-                .any(|event| matches!(event, OrderEventAny::Released(_))),
+            bracket
+                || cached
+                    .events_ref()
+                    .iter()
+                    .any(|event| matches!(event, OrderEventAny::Released(_))),
         )
         .await?;
         let expected = if let Some((expected, _)) = working {

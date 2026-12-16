@@ -216,14 +216,47 @@ pub(crate) fn resolve_cash_order(
             );
 
             if bracket {
+                let initial = journal.submission_intent(request)?;
                 anyhow::ensure!(
                     admission.release_id.is_some()
                         && (opening.instruction() == orders::OrderInstruction::Market
                             || (opening.instruction() == orders::OrderInstruction::LimitDay
-                                && opening.bracket_submission.is_some()))
+                                && initial.bracket_submission.is_some()))
                         && cached.parent_order_id() == Some(position.opening_order_id),
                     "reduce-only sale requires a released sandbox bracket exit"
                 );
+                let parent = cache.try_order_owned(&position.opening_order_id)?;
+                crate::recovery::verify_cash_submission(
+                    initial,
+                    &parent,
+                    cache,
+                    command.trader_id,
+                    client,
+                    account,
+                )?;
+                anyhow::ensure!(
+                    parent.price().map(|price| price.as_decimal()) == opening.native_price(),
+                    "bracket exit differs from confirmed entry price"
+                );
+
+                if initial.request_id() != request {
+                    let observed = journal
+                        .latest(request)
+                        .context("unconfirmed bracket revision")?;
+                    let report = crate::reports::order_report(account, opening, observed)?;
+                    crate::recovery::verify_order_report_identity(
+                        &parent,
+                        command.trader_id,
+                        &report,
+                    )?;
+                    anyhow::ensure!(
+                        parent.venue_order_id() == Some(report.venue_order_id)
+                            && observed.status.is_terminal()
+                            && parent.filled_qty() == report.filled_qty
+                            && parent.filled_qty().is_positive(),
+                        "bracket exit differs from confirmed entry revision"
+                    );
+                }
             } else {
                 let entry = cache.try_order_owned(&position.opening_order_id)?;
                 let observed = journal.latest(request).context("unconfirmed cash entry")?;
@@ -254,6 +287,70 @@ pub(crate) fn resolve_cash_order(
         command.position_id = None;
     }
     Ok(admission)
+}
+
+pub(crate) fn verify_bracket_amendment(
+    journal: &OrderJournal,
+    order: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    let request = journal
+        .request_for_client(order.client_order_id())
+        .context("missing bracket amendment target")?;
+    let current = journal.order(request).context("missing working bracket")?;
+    let observed = journal
+        .latest(request)
+        .context("missing bracket observation")?;
+    let report = crate::reports::order_report(account, current, observed)?;
+    crate::recovery::verify_order_report_identity(order, order.trader_id(), &report)?;
+    let initial = journal.submission_intent(request)?;
+    let entry = initial
+        .bracket_submission
+        .as_ref()
+        .context("missing bracket protection")?;
+    anyhow::ensure!(
+        journal.production_instrument().is_none()
+            && order.venue_order_id() == Some(report.venue_order_id)
+            && observed.status == orders::BrokerOrderStatus::New
+            && observed.lots_executed == 0
+            && journal.pending() == [request]
+            && journal.unconfirmed_replacement().is_none()
+            && initial.instruction() == orders::OrderInstruction::LimitDay
+            && order.filled_qty().is_zero()
+            && order.quantity() == order.init_event().quantity
+            && matches!(
+                order.status(),
+                OrderStatus::Accepted | OrderStatus::PendingUpdate
+            )
+            && !order.has_pending_cancel_command(),
+        "expected an exclusive unfilled sandbox bracket limit"
+    );
+    crate::recovery::verify_cash_submission(
+        initial,
+        order,
+        cache,
+        order.trader_id(),
+        client,
+        account,
+    )?;
+
+    for exit in entry.exits {
+        let child = cache.try_order_owned(&exit.id)?;
+        anyhow::ensure!(
+            child.status() == OrderStatus::Initialized
+                && child.events_ref().len() == 1
+                && child.quantity() == order.quantity()
+                && child.is_reduce_only()
+                && child.emulation_trigger() == child.init_event().emulation_trigger
+                && child.trigger_price() == child.init_event().trigger_price
+                && child.venue_order_id().is_none()
+                && child.account_id().is_none(),
+            "bracket protection no longer held"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_bracket_entry(
@@ -335,7 +432,7 @@ fn resolve_bracket(
             && parent.emulation_trigger().is_none()
             && parent.init_event().emulation_trigger.is_none()
             && parent.init_event().trigger_instrument_id.is_none()
-            && parent.price() == parent.init_event().price
+            && (!entry || parent.price() == parent.init_event().price)
             && parent.order_side() == OrderSide::Buy
             && parent.time_in_force() == TimeInForce::Day
             && !parent.is_reduce_only()

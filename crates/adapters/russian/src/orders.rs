@@ -389,6 +389,16 @@ pub(crate) struct BracketSubmission {
     pub event: OrderSubmitted,
 }
 
+impl BracketSubmission {
+    fn contains_price(&self, price: Decimal) -> bool {
+        self.exits.iter().all(|exit| match exit.kind {
+            OrderType::StopMarket => exit.trigger.as_decimal() < price,
+            OrderType::MarketIfTouched => price < exit.trigger.as_decimal(),
+            _ => false,
+        })
+    }
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -757,8 +767,7 @@ impl PreparedOrder {
                     OrderInstruction::Market | OrderInstruction::LimitDay
                 ) && self
                     .native_price
-                    .is_none_or(|price| stop.trigger.as_decimal() < price
-                        && price < take.trigger.as_decimal())
+                    .is_none_or(|price| entry.contains_price(price))
                     && self.price_unit == PriceUnit::Currency
                     && self.side == OrderSide::Buy
                     && self.direct_submission.is_none()
@@ -1408,17 +1417,24 @@ impl PreparedOrder {
                 && self.reduction == original.reduction
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
-                && original.bracket_submission.is_none()
+                && original.bracket_submission.as_ref().is_none_or(|entry| {
+                    self.lots == original.lots
+                        && self.terms_id == original.terms_id
+                        && self
+                            .native_price
+                            .is_some_and(|price| entry.contains_price(price))
+                })
                 && (self.reduction.is_none() || self.lots <= original.lots)
                 && self.production_bond_nominal == original.production_bond_nominal
                 && self.futures_tick == original.futures_tick
                 && (self.price_unit != PriceUnit::Points || self.terms_id == original.terms_id)
                 && self.lot_size == original.lot_size
                 && self.price_unit == original.price_unit
-                && (self.price_unit != PriceUnit::Points
+                && ((self.price_unit != PriceUnit::Points
+                    && original.bracket_submission.is_none())
                     || self.price_nanos
                         == Some(ratio(
-                            self.native_price.context("missing points limit")?,
+                            self.native_price.context("missing replacement limit")?,
                             Decimal::ONE,
                             9
                         )?))
@@ -2862,6 +2878,141 @@ pub(crate) mod tests {
         );
     }
 
+    fn reprice_bracket(
+        cache: &mut Cache,
+        mut journal: OrderJournal,
+        path: &std::path::Path,
+        parent: &OrderAny,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+    ) -> OrderJournal {
+        use nautilus_model::orders::stubs::TestOrderEventStubs;
+
+        use crate::{
+            bracket::verify_bracket_amendment, execution_client::retained_replacement_updates,
+        };
+        let client = ClientId::from("TBANK");
+        let account = parent.account_id().unwrap();
+        let id = parent.client_order_id();
+        let mut prior = BrokerOrderObservation {
+            request_id: journal.request_for_client(id).unwrap(),
+            venue_order_id: "V-1".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(13.into()),
+        };
+        journal.observe(prior.clone()).unwrap();
+
+        for (price, venue) in [("100.15", "V-2"), ("100.05", "V-3")] {
+            let native = cache.order_owned(&id).unwrap();
+            verify_bracket_amendment(&journal, &native, cache, client, account).unwrap();
+            let command = ModifyOrder::new(
+                native.trader_id(),
+                Some(client),
+                native.strategy_id(),
+                native.instrument_id(),
+                id,
+                native.venue_order_id(),
+                None,
+                Some(Price::from(price)),
+                None,
+                UUID4::new(),
+                13.into(),
+                None,
+                None,
+            );
+            let original = journal.order(prior.request_id).unwrap();
+            let prepare = |cmd: &ModifyOrder| {
+                original.prepare_replacement(cmd, &native, verified, terms, 13.into(), 10)
+            };
+            let mut resize = command.clone();
+            resize.quantity = Some(Quantity::from(10));
+            assert!(prepare(&resize).is_err());
+            let mut crossed = command.clone();
+            crossed.price = Some(Price::from("98.00"));
+            let invalid = prepare(&crossed);
+            let revised = prepare(&command).unwrap();
+            assert_eq!(revised.lots(), 2);
+            let body = revised
+                .replace_body(original, &prior.venue_order_id)
+                .unwrap();
+            assert_eq!(body["orderId"], prior.venue_order_id);
+            assert_eq!(body["confirmMarginTrade"], false);
+            let mut forged = revised.clone();
+            forged.price_nanos = Some(97_000_000_000);
+            assert!(journal.admit_replace(prior.request_id, forged).is_err());
+
+            if prior.venue_order_id == "V-1" {
+                assert!(invalid.is_err());
+            } else {
+                // Only the journal has access to the first stop on a later revision.
+                assert!(
+                    journal
+                        .admit_replace(prior.request_id, invalid.unwrap())
+                        .is_err()
+                );
+            }
+            journal.admit_replace(prior.request_id, revised).unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen(path, "account").unwrap();
+            assert!(verify_bracket_amendment(&journal, &native, cache, client, account).is_err());
+            let next = BrokerOrderObservation {
+                request_id: command.command_id,
+                venue_order_id: venue.into(),
+                ..prior.clone()
+            };
+            journal.observe(next.clone()).unwrap();
+            assert!(journal.confirm_replace(next.request_id).is_err());
+            prior.status = BrokerOrderStatus::Cancelled;
+            journal.observe(prior).unwrap();
+            journal.confirm_replace(next.request_id).unwrap();
+            assert!(journal.verify_working_limits(&[next.request_id]).is_err());
+            assert!(verify_bracket_amendment(&journal, &native, cache, client, account).is_err());
+            let updates = retained_replacement_updates(&journal, next.request_id, &native).unwrap();
+            assert_eq!(updates.len(), 1);
+            let applied = cache.update_order(&updates[0]).unwrap();
+            assert_eq!(applied.price(), command.price);
+            assert_eq!(applied.quantity(), parent.quantity());
+            prior = next;
+        }
+        drop(journal);
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let mut restored = parent.clone();
+        let updates = retained_replacement_updates(&journal, prior.request_id, &restored).unwrap();
+        assert_eq!(updates.len(), 2);
+
+        for update in updates {
+            restored.apply(update).unwrap();
+        }
+        assert_eq!(restored.price(), Some(Price::from("100.05")));
+        assert!(
+            retained_replacement_updates(&journal, prior.request_id, &restored)
+                .unwrap()
+                .is_empty()
+        );
+        let mut snapshot = Cache::default();
+        snapshot
+            .add_order(restored.clone(), None, Some(client), false)
+            .unwrap();
+        let children = restored.linked_order_ids().unwrap();
+
+        for child in children {
+            snapshot
+                .add_order(cache.order_owned(child).unwrap(), None, Some(client), false)
+                .unwrap();
+        }
+        verify_bracket_amendment(&journal, &restored, &snapshot, client, account).unwrap();
+        let stop = snapshot.order_owned(&children[0]).unwrap();
+        let canceled = TestOrderEventStubs::canceled(&stop, account, None);
+        snapshot.update_order(&canceled).unwrap();
+        assert!(verify_bracket_amendment(&journal, &restored, &snapshot, client, account).is_err());
+        journal
+    }
+
     fn settle_cash_entry(
         cache: &Cache,
         journal: &mut OrderJournal,
@@ -2873,6 +3024,12 @@ pub(crate) mod tests {
 
         let id = parent.client_order_id();
         let request = journal.request_for_client(id).unwrap();
+        let venue = cache
+            .order(&id)
+            .unwrap()
+            .venue_order_id()
+            .unwrap()
+            .to_string();
         let initial =
             crate::recovery::reported_rub_balance(&cache.account(&account).unwrap()).unwrap();
         let pending = CashCut::capture(journal, initial);
@@ -2904,7 +3061,7 @@ pub(crate) mod tests {
         journal
             .observe(BrokerOrderObservation {
                 request_id: request,
-                venue_order_id: "V-1".into(),
+                venue_order_id: venue.clone(),
                 status: BrokerOrderStatus::Filled,
                 lots_requested: 2,
                 lots_executed: 2,
@@ -2920,7 +3077,7 @@ pub(crate) mod tests {
                 request,
                 MatchedCosts {
                     bond_cash: None,
-                    operation_id: "V-1".into(),
+                    operation_id: venue,
                     costs: vec![AllocatedTradeCost {
                         stage,
                         commission: fee,
@@ -3016,6 +3173,40 @@ pub(crate) mod tests {
         #[case] complete: bool,
         #[values(false, true)] limit: bool,
     ) {
+        run_cash_bracket(
+            bid,
+            leg,
+            restart,
+            partial,
+            terminal_bid,
+            complete,
+            if limit { Entry::Limit } else { Entry::Market },
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("98.00", 1)]
+    #[case("102.00", 2)]
+    fn cash_bracket_preserves_exits_after_two_replacements(#[case] bid: &str, #[case] leg: usize) {
+        run_cash_bracket(bid, leg, false, false, Some(bid), false, Entry::Repriced);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Entry {
+        Market,
+        Limit,
+        Repriced,
+    }
+
+    fn run_cash_bracket(
+        bid: &str,
+        leg: usize,
+        restart: bool,
+        partial: bool,
+        terminal_bid: Option<&str>,
+        complete: bool,
+        entry_kind: Entry,
+    ) {
         use nautilus_common::messages::execution::SubmitOrderList;
         use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
         use nautilus_model::{
@@ -3039,6 +3230,7 @@ pub(crate) mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = moex_cache(&verified, client);
+        let limit = !matches!(entry_kind, Entry::Market);
         let orders = cash_bracket(id, clock.clone(), limit.then(|| Price::from("100.25")));
         let list = OrderList::from_orders(&orders, 0.into());
         let command = SubmitOrderList::new(
@@ -3173,6 +3365,23 @@ pub(crate) mod tests {
             .borrow()
             .order_owned(&parent.client_order_id())
             .unwrap();
+
+        let accepted = if matches!(entry_kind, Entry::Repriced) {
+            journal = reprice_bracket(
+                &mut cache.borrow_mut(),
+                journal,
+                &path,
+                &accepted,
+                &verified,
+                &terms,
+            );
+            cache
+                .borrow()
+                .order_owned(&parent.client_order_id())
+                .unwrap()
+        } else {
+            accepted
+        };
         let instrument =
             crate::live_instruments::spot_instrument(&verified, Currency::RUB(), None).unwrap();
         let position_id = PositionId::from("P-ENTRY");
@@ -3335,7 +3544,7 @@ pub(crate) mod tests {
             .order_owned(&parent.client_order_id())
             .unwrap();
         crate::recovery::verify_cash_submission(
-            journal.order(request).unwrap(),
+            journal.submission_intent(request).unwrap(),
             &recovered,
             &cache.borrow(),
             parent.trader_id(),

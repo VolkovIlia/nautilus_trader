@@ -2297,7 +2297,7 @@ impl OrderJournal {
                     && !self.cancelled_targets.contains(&id)
                     && intent.instruction() == crate::orders::OrderInstruction::LimitDay
                     && intent.release_submission().is_none()
-                    && intent.bracket_submission.is_none(),
+                    && self.submission_intent(id)?.bracket_submission.is_none(),
                 "working orders must be independent unfilled DAY limits"
             );
 
@@ -2335,7 +2335,11 @@ impl OrderJournal {
                     == crate::orders::OrderInstruction::LimitDay
                     && order.reduction.is_none()
                     && order.release_submission().is_none()
-                    && order.bracket_submission.is_none()),
+                    && order.bracket_submission.is_none()
+                    && (self.replacement_target(order.request_id()).is_none()
+                        || self
+                            .submission_intent(order.request_id())
+                            .is_ok_and(|initial| initial.bracket_submission.is_none()))),
             "incompatible working cash orders on the same instrument"
         );
         Ok(())
@@ -2626,6 +2630,19 @@ impl OrderJournal {
                     .context("unknown replacement target")?;
                 order.validate_replacement(&original.order)?;
                 let pending = self.pending();
+                let initial = self.submission_intent(*target)?;
+
+                if initial.bracket_submission.is_some() {
+                    anyhow::ensure!(
+                        pending == [*target] && self.production_instrument.is_none(),
+                        "bracket replacement requires an exclusive sandbox entry"
+                    );
+                    // A successor carries no new submission. Recheck the original
+                    // exit levels on every later amendment and on journal replay.
+                    if initial.request_id() != *target {
+                        order.validate_replacement(initial)?;
+                    }
+                }
 
                 if matches!(record, Record::ReplaceWithPartialPeers { .. }) {
                     self.verify_class_replacement(*target, order)?;

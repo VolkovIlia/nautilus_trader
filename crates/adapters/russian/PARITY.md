@@ -1467,8 +1467,17 @@ By default the trigger also applies to a limit entry. Disabling entry emulation
 sends the limit to the venue and keeps both exits local. The limit must lie
 strictly between the stop and target. The sandbox client requires an active
 exchange session, a flat instrument and no other working orders. A working
-entry can be canceled. Replacement and concurrent admission are disabled
-while the bracket entry is working.
+entry can be canceled. Use the strategy's standard `modify_order` to lower
+the price of an unfilled DAY limit while both original exits are still held.
+The new price must stay above the stop. Quantity, lot size and dated terms
+must remain unchanged. Other submissions cannot share this working entry.
+
+Each replacement must reconcile the previous cancellation and the new
+broker order. After a restart, the execution client replays missing price
+updates in order and verifies both protective orders against the original
+submission. Exit admission checks the final venue ID, price and executed
+quantity against the confirmed revision. A pending replacement or a
+partially filled entry cannot be repriced.
 
 The buy triggers two local reduce-only orders. Both require the node
 and feed. OrderManager sizes the exits from the filled units. On startup,

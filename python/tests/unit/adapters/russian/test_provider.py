@@ -1634,6 +1634,8 @@ class _CashBracket(Strategy):
     execution_client: ClientId
     submitted: bool
     entry_price: Price | None
+    entry_id: ClientOrderId
+    amend: bool
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.equity.id)
@@ -1660,16 +1662,30 @@ class _CashBracket(Strategy):
             sl_trigger_price=Price.from_str("98.00"),
             sl_time_in_force=TimeInForce.DAY,
         )
+        self.entry_id = orders[0].client_order_id
         self.submit_order_list(orders, client_id=self.execution_client)
+
+    def on_order_accepted(self, event: OrderAccepted) -> None:
+        if self.amend and event.client_order_id == self.entry_id:
+            self.modify_order(self.entry_id, price=Price.from_str("99.90"))
+
+    def on_order_updated(self, event: OrderUpdated) -> None:
+        if (
+            self.amend
+            and event.client_order_id == self.entry_id
+            and event.price == Price.from_str("99.90")
+        ):
+            self.modify_order(self.entry_id, price=Price.from_str("99.85"))
 
 
 @pytest.mark.parametrize("bid", ["98.00", "102.00"])
 @pytest.mark.parametrize("require_closed", [False, True])
-@pytest.mark.parametrize("limit", [False, True])
+@pytest.mark.parametrize(("limit", "amend"), [(False, False), (True, False), (True, True)])
 def test_provider_equity_cash_bracket_closes_only_its_entry(
     bid: str,
     require_closed: bool,
     limit: bool,
+    amend: bool,
 ) -> None:
     """
     Run the native entry and its two protective orders across a full price reversal.
@@ -1702,7 +1718,8 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(
         )
         engine.add_instrument(equity)
         strategy = _CashBracket(StrategyConfig())
-        strategy.entry_price = Price.from_str("100.01") if limit else None
+        strategy.amend = amend
+        strategy.entry_price = Price.from_str("99.95" if amend else "100.01") if limit else None
         strategy.equity = equity
         strategy.execution_client = ClientId("MOEX")
         strategy.submitted = False
@@ -1710,7 +1727,11 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(
         size = Quantity.from_str("100")
         ticks = []
         reverse = "102.00" if bid == "98.00" else "98.00"
-        for ts, level in [(1000, "99.99"), (2000, bid), (3000, reverse)]:
+        levels = [(1000, "99.99"), (2000, bid), (3000, reverse)]
+        if amend:
+            levels[1:1] = [(1250, "99.89"), (1500, "99.84")]
+
+        for ts, level in levels:
             ask = Price.from_str(str(Decimal(level) + Decimal("0.01")))
             ticks.append(QuoteTick(equity.id, Price.from_str(level), ask, size, size, ts, ts))
         engine.add_data(ticks)
@@ -1723,7 +1744,16 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(
         (canceled,) = (o for o in exits if o.status == OrderStatus.CANCELED)
         assert parent.order_type == (OrderType.LIMIT if limit else OrderType.MARKET)
         assert not any(isinstance(event, OrderReleased) for event in parent.events())
-        if limit:
+        if amend:
+            assert parent.price == Price.from_str("99.85")
+            assert parent.ts_closed == 1500
+            assert [
+                event.price for event in parent.events() if isinstance(event, OrderUpdated)
+            ] == [
+                Price.from_str("99.90"),
+                Price.from_str("99.85"),
+            ]
+        elif limit:
             assert parent.price == strategy.entry_price
         assert parent.status == OrderStatus.FILLED
         assert parent.filled_qty.as_decimal() == 20
