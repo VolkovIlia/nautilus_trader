@@ -194,7 +194,7 @@ pub(crate) fn retained_replacement_updates(
 
     for (key, next) in revisions.into_iter().rev() {
         let now = get_atomic_clock_realtime().get_time_ns();
-        let event = OrderEventAny::Updated(OrderUpdated::new(
+        let mut update = OrderUpdated::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -210,8 +210,29 @@ pub(crate) fn retained_replacement_updates(
             None,
             None,
             false,
-        ));
+        );
+        // A cache prefix can precede the pending marker. If one is
+        // present, only its own successor may consume it. An unscoped
+        // OrderUpdated would also clear unrelated modification commands.
+        if projected.is_pending_update() {
+            anyhow::ensure!(
+                projected.has_pending_command(OrderStatus::PendingUpdate, key)
+                    && matches!(projected.last_event(), OrderEventAny::PendingUpdate(marker)
+                        if marker.causation_id == Some(key)
+                            && marker.account_id == Some(account)
+                            && marker.venue_order_id == projected.venue_order_id()),
+                "retained replacement differs from pending modification"
+            );
+            update.causation_id = Some(key);
+        }
+        let event = OrderEventAny::Updated(update);
         projected.apply(event.clone())?;
+        anyhow::ensure!(
+            projected.status() == OrderStatus::Accepted
+                && !projected.has_pending_update_command()
+                && !projected.has_pending_cancel_command(),
+            "retained replacement leaves unresolved commands"
+        );
         crate::recovery::verify_order_report_identity(&projected, cached.trader_id(), &next)?;
         updates.push(event);
     }

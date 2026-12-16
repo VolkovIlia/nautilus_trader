@@ -5262,8 +5262,41 @@ pub(crate) mod tests {
                     .current_query_request(ClientOrderId::from("foreign"), None)
                     .is_err()
             );
+
+            for cause in [None, Some(UUID4::new())] {
+                let mut events = native.events_ref().to_vec();
+                let Some(OrderEventAny::PendingUpdate(marker)) = events.last_mut() else {
+                    panic!("expected pending modification");
+                };
+                marker.causation_id = cause;
+                let other = OrderAny::from_events(events).unwrap();
+                assert!(retained_replacement_updates(&journal, request, &other).is_err());
+            }
+
+            let mut overlap = native.clone();
+            let mut other = pending;
+            other.event_id = UUID4::new();
+            other.causation_id = Some(UUID4::new());
+            overlap.apply(OrderEventAny::PendingUpdate(other)).unwrap();
+            assert!(retained_replacement_updates(&journal, request, &overlap).is_err());
+            let mut events = overlap.events_ref().to_vec();
+            let last = events.len() - 1;
+            events.swap(last - 1, last);
+            let reversed = OrderAny::from_events(events).unwrap();
+            assert!(retained_replacement_updates(&journal, request, &reversed).is_err());
+
+            let mut events = native.events_ref().to_vec();
+            let Some(OrderEventAny::PendingUpdate(marker)) = events.last_mut() else {
+                panic!("expected pending modification");
+            };
+            marker.venue_order_id = Some(VenueOrderId::from("other"));
+            let wrong_venue = OrderAny::from_events(events).unwrap();
+            assert!(retained_replacement_updates(&journal, request, &wrong_venue).is_err());
             let events = retained_replacement_updates(&journal, request, &native).unwrap();
             assert_eq!(events.len(), 1);
+            assert!(matches!(&events[0], OrderEventAny::Updated(update)
+                if update.causation_id == Some(request)));
+
             for event in events {
                 native.apply(event).unwrap();
             }

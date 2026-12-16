@@ -2482,6 +2482,13 @@ post-acceptance account state with matching balances and lifecycle
 postings. A stale response, a conflicting venue order ID or a pending
 cancellation cannot restore admission.
 
+When restoring a confirmed replacement chain, the T-Bank client checks
+any pending modification against the next command UUID, account and
+superseded venue ID. The update resolves only that command. An unrelated
+pending command or a missing command ID stops recovery before publication.
+A cache snapshot taken before the pending event can still recover the
+confirmed chain from the original acceptance.
+
 The same gate protects a lost DAY replacement response. The broker must
 confirm the old unfilled order was canceled and the replacement has a new
 venue ID. The client can publish one missing update for the matching
