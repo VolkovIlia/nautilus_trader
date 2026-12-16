@@ -10690,6 +10690,28 @@ fn make_cash_account_state(account_id: AccountId, total_usd: &str) -> AccountSta
 }
 
 #[rstest]
+fn execution_streams_ready_tracks_live_client_registration(mut cache: Cache) {
+    let client = ClientId::from("ALPHA");
+    let other = ClientId::from("BRAVO");
+    let ready = Rc::new(std::cell::Cell::new(false));
+    let state = ready.clone();
+    assert_eq!(cache.execution_streams_ready(client), None);
+    cache.add_client_account(client, AccountId::from("SIM-001"));
+    cache.set_execution_stream_check(client, Some(Box::new(move || state.get())));
+    assert_eq!(cache.execution_streams_ready(client), Some(false));
+    assert_eq!(cache.execution_streams_ready(other), None);
+    ready.set(true);
+    cache.clear_index();
+    cache.reset();
+    assert_eq!(cache.execution_streams_ready(client), Some(true));
+    cache.set_execution_stream_check(client, None);
+    assert_eq!(cache.execution_streams_ready(client), None);
+    cache.set_execution_stream_check(client, Some(Box::new(|| false)));
+    cache.remove_client_account(&client);
+    assert_eq!(cache.execution_streams_ready(client), None);
+}
+
+#[rstest]
 #[case::alpha_first(false)]
 #[case::bravo_first(true)]
 fn test_cache_client_accounts_survive_index_rebuild_and_reset(

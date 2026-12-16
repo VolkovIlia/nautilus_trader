@@ -2966,6 +2966,13 @@ mod tests {
             &[],
         ),
         cache_mutation(
+            // Client registration binds the current streams after restart.
+            // Readiness from an earlier connection must never be replayed.
+            "set_execution_stream_check",
+            CacheMutationRecoveryClass::SnapshotOwned,
+            &[],
+        ),
+        cache_mutation(
             // Client registration reinstalls the check. Readiness is evaluated
             // against the recovered account and the current connection.
             "set_order_release_check",

@@ -41,7 +41,7 @@ use rust_decimal::Decimal;
 
 use super::log_not_implemented;
 use crate::{
-    cache::OrderReleaseCheck,
+    cache::{ExecutionStreamCheck, OrderReleaseCheck},
     messages::execution::{
         BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, GenerateFillReports,
         GenerateFillReportsBuilder, GenerateOrderStatusReport, GenerateOrderStatusReports,
@@ -142,6 +142,12 @@ pub trait ExecutionClient {
     fn oms_type(&self) -> OmsType;
 
     fn get_account(&self) -> Option<AccountAny>;
+
+    /// Supplies a local stream readiness check for strategies at registration.
+    /// Clients without a private stream readiness signal leave this unset.
+    fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
+        None
+    }
 
     /// Supplies a non-blocking local check for the order emulator at registration.
     /// Returning false from the check leaves the order held for the next match.

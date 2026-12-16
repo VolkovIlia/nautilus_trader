@@ -29,7 +29,7 @@ use std::{
 use ahash::AHashSet;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
-    cache::{Cache, CacheSnapshotRef},
+    cache::{Cache, CacheSnapshotRef, ExecutionStreamCheck},
     clients::ExecutionClient,
     clock::{self, Clock, VirtualClock},
     messages::{
@@ -27331,6 +27331,20 @@ impl LifecycleExecutionClient {
 
 #[async_trait::async_trait(?Send)]
 impl ExecutionClient for LifecycleExecutionClient {
+    fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
+        let calls = Rc::downgrade(&self.calls);
+        let id = self.client_id;
+        let succeeds = self.error_message.is_none();
+        Some(Box::new(move || {
+            succeeds
+                && calls.upgrade().is_some_and(|events| {
+                    events.borrow().iter().rev().find(|(client, operation)| {
+                        *client == id && matches!(*operation, "connect" | "disconnect")
+                    }) == Some(&(id, "connect"))
+                })
+        }))
+    }
+
     fn requires_authoritative_fills(&self) -> bool {
         self.requires_authoritative_fills
     }
@@ -27426,6 +27440,44 @@ impl ExecutionClient for LifecycleExecutionClient {
         self.connected = false;
         Ok(())
     }
+}
+
+#[rstest]
+fn execution_streams_ready_follows_registration_and_replacement(
+    mut execution_engine: ExecutionEngine,
+    #[values(false, true)] default: bool,
+) {
+    let client_id = ClientId::from("SYN");
+    let cache = execution_engine.cache().clone();
+    let ready = || cache.borrow().execution_streams_ready(client_id);
+    let client = Box::new(LifecycleExecutionClient {
+        requires_authoritative_fills: false,
+        client_id,
+        error_message: None,
+        calls: Rc::default(),
+        connected: false,
+    });
+
+    if default {
+        execution_engine.register_default_client(client);
+    } else {
+        execution_engine.register_client(client).unwrap();
+    }
+    assert_eq!(ready(), Some(false));
+    poll_to_completion(execution_engine.connect()).unwrap();
+    assert_eq!(ready(), Some(true));
+    poll_to_completion(execution_engine.disconnect()).unwrap();
+    assert_eq!(ready(), Some(false));
+    execution_engine.register_default_client(Box::new(StubExecutionClient::new(
+        client_id,
+        AccountId::from("SYN-002"),
+        Venue::from("SYN"),
+        OmsType::Netting,
+        None,
+    )));
+    assert_eq!(ready(), None);
+    execution_engine.deregister_client(client_id).unwrap();
+    assert_eq!(ready(), None);
 }
 
 #[rstest]

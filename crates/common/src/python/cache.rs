@@ -112,6 +112,15 @@ impl PyCache {
         Ok(Self(Rc::new(RefCell::new(cache))))
     }
 
+    /// Return whether private execution streams are reconciled and current.
+    ///
+    /// Unknown clients and clients without a stream check return None.
+    /// This snapshot does not authorize an order or reserve the connection.
+    #[pyo3(name = "execution_streams_ready")]
+    fn py_execution_streams_ready(&self, client_id: ClientId) -> Option<bool> {
+        self.0.borrow().execution_streams_ready(client_id)
+    }
+
     /// Return the writer's observed health, or None without a reporting backing.
     #[pyo3(name = "persistence_healthy")]
     fn py_persistence_healthy(&self) -> Option<bool> {

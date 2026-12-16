@@ -16,7 +16,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::{CacheView, OrderReleaseCheck},
+    cache::{CacheView, ExecutionStreamCheck, OrderReleaseCheck},
     clients::{
         ClientConnectionIssue, ExecutionClient, ExecutionStartupAccount, PrivateStreamStage,
         RetainedExecutionRecovery,
@@ -1243,6 +1243,24 @@ impl ExecutionClient for TBankReconciliationClient {
         let cache = mode.cache.try_borrow().ok()?;
         cache.account(&self.account).map(|account| account.cloned())
     }
+    fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
+        self.sandbox.as_ref()?;
+        // Registration precedes connect. Follow replacement generations without
+        // extending the lifetime of the client or its stream supervisor.
+        let health = Rc::downgrade(&self.private_health);
+        let startup = Arc::downgrade(&self.startup_verified);
+        Some(Box::new(move || {
+            startup
+                .upgrade()
+                .is_some_and(|verified| verified.load(Ordering::Acquire))
+                && health.upgrade().is_some_and(|current| {
+                    current
+                        .try_borrow()
+                        .is_ok_and(|streams| streams.is_healthy())
+                })
+        }))
+    }
+
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
         let trader = self.sandbox.as_ref()?.trader;
 

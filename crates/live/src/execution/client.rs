@@ -38,7 +38,7 @@ use std::{
 use async_trait::async_trait;
 use indexmap::{IndexMap, map::Entry};
 use nautilus_common::{
-    cache::OrderReleaseCheck,
+    cache::{ExecutionStreamCheck, OrderReleaseCheck},
     clients::{
         ExecutionClient, ExecutionReportTask, ExecutionStartupAccount, RetainedExecutionRecovery,
     },
@@ -779,6 +779,10 @@ impl ExecutionClient for LiveExecutionClient {
             .allows_reconciliation_overfill(order, report)
     }
 
+    fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
+        self.client.borrow().execution_stream_check()
+    }
+
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
         self.client.borrow().order_release_check()
     }
@@ -946,6 +950,11 @@ mod tests {
 
         fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
             Some(InstrumentId::from("FUT.REPORT"))
+        }
+
+        fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
+            let ready = !self.fail;
+            Some(Box::new(move || ready))
         }
 
         fn order_release_check(&self) -> Option<OrderReleaseCheck> {
@@ -1141,6 +1150,16 @@ mod tests {
             .retained_original_acceptance(&order, &report)
             .unwrap();
         assert_eq!(calls.get(), 31);
+    }
+
+    #[rstest]
+    fn facade_preserves_execution_streams_ready(#[values(false, true)] fail: bool) {
+        let client = LiveExecutionClient::new(Box::new(ReportExecutionClient {
+            fail,
+            ..Default::default()
+        }));
+        let check = client.execution_stream_check().unwrap();
+        assert_eq!(check(), !fail);
     }
 
     #[rstest]

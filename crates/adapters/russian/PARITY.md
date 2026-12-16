@@ -1336,6 +1336,15 @@ succeeds. During startup and while a write
 is pending, manual requests are unsupported. Duplicate requests during
 recovery leave the current attempt in place.
 
+Strategies can query `self.cache.execution_streams_ready(client_id)` in
+Python or `cache.execution_streams_ready(client_id)` in Rust. For T-Bank
+cash clients with private streams, this returns false during startup,
+after a disconnect, during reconciliation and while writes are pending.
+It follows the current stream generation, including after a reconnect.
+An unknown client or a client without a check returns `None`.
+A true result describes stream readiness at the time of the call.
+Risk checks, order admission and account updates still apply.
+
 If positions and portfolio supplied the financial baseline, recovery
 requires new initial snapshots from both streams and fresh acknowledgements
 for orders and trades. Missing snapshots keep admission suspended. The

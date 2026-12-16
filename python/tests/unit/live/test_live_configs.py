@@ -737,3 +737,10 @@ def test_risk_persistence_guard_is_opt_in() -> None:
     assert Cache().persistence_healthy() is None
     assert not LiveRiskEngineConfig().require_healthy_persistence
     assert LiveRiskEngineConfig(require_healthy_persistence=True).require_healthy_persistence
+
+
+def test_execution_streams_ready_unknown_client() -> None:
+    """
+    Distinguish an unavailable stream check from a disconnected client.
+    """
+    assert Cache().execution_streams_ready(ClientId("EXEC-001")) is None

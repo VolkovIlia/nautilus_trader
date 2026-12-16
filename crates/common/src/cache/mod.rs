@@ -162,6 +162,10 @@ pub struct MixedOrderMirrorCheckpoint {
     pub client_id: Option<ClientId>,
 }
 
+/// Local view of a client's private execution streams, including reconciliation.
+/// Implementations must not block, perform I/O or retain the client.
+pub type ExecutionStreamCheck = Box<dyn Fn() -> bool>;
+
 /// A synchronous client readiness check before an emulated order is released.
 /// Checks must use local state only and must not mutate the cache.
 pub type OrderReleaseCheck = Box<dyn Fn(&Cache, &OrderAny) -> bool>;
@@ -196,6 +200,7 @@ pub struct Cache {
     yield_curves: AHashMap<String, YieldCurve>,
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
+    client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
     client_release_checks: AHashMap<ClientId, OrderReleaseCheck>,
     client_execution_settings: AHashMap<ClientId, (Venue, OmsType)>,
     client_routes: AHashMap<Venue, ClientId>,
@@ -317,6 +322,7 @@ impl Cache {
             yield_curves: AHashMap::new(),
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
+            client_stream_checks: AHashMap::new(),
             client_release_checks: AHashMap::new(),
             client_execution_settings: AHashMap::new(),
             client_routes: AHashMap::new(),
@@ -505,7 +511,32 @@ impl Cache {
     pub fn remove_client_account(&mut self, client_id: &ClientId) {
         self.client_accounts.remove(client_id);
         self.client_execution_settings.remove(client_id);
+        self.client_stream_checks.remove(client_id);
         self.client_release_checks.remove(client_id);
+    }
+
+    /// Replaces the local stream check when registering or replacing a client.
+    pub fn set_execution_stream_check(
+        &mut self,
+        client_id: ClientId,
+        check: Option<ExecutionStreamCheck>,
+    ) {
+        if let Some(check) = check {
+            self.client_stream_checks.insert(client_id, check);
+        } else {
+            self.client_stream_checks.remove(&client_id);
+        }
+    }
+
+    /// Returns whether private execution streams are reconciled and current.
+    ///
+    /// Returns `None` for unknown clients and clients without a stream check.
+    /// This snapshot does not authorize an order or reserve the connection.
+    #[must_use]
+    pub fn execution_streams_ready(&self, client_id: ClientId) -> Option<bool> {
+        self.client_stream_checks
+            .get(&client_id)
+            .map(|check| check())
     }
 
     /// Replaces the release check when registering or replacing a client.
