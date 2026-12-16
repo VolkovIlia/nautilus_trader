@@ -24,6 +24,7 @@ import struct
 import sys
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -1397,6 +1398,179 @@ def _dated_share_provider(change: int, tick: str = "0.01") -> TBankInstrumentPro
         for name, effective, expiry, lot in [("old", 1, change, "10"), ("new", change, None, "1")]
     ]
     return TBankInstrumentProvider([json.dumps(manifest)], json.dumps(terms))
+
+
+def _trade_minute(directory, start, rows, *, received=None):
+    minute = int(start.timestamp()) // 60
+    identity = ["Sandbox", "SBER-TQBR.MOEX", "share-uid", minute]
+    key = hashlib.sha256(
+        json.dumps(
+            ["russian-history/v1", "tbank-exchange-trades", identity],
+            separators=(",", ":"),
+        ).encode(),
+    ).hexdigest()
+    receipt = (minute + 1) * 60 * 10**9 if received is None else received
+    data = json.dumps({"key": key, "received": receipt, "trades": rows}).encode()
+    digest = hashlib.sha256(data).hexdigest()
+    path = directory / f"{digest}.tbhist"
+    path.write_bytes(data)
+    (directory / f"{key}.history-index").write_text(digest)
+    return path
+
+
+def _trade_row(at: datetime) -> dict:
+    return {
+        "instrumentUid": "share-uid",
+        "price": {"units": "100", "nano": 250_000_000},
+        "quantity": "3",
+        "time": at.isoformat(),
+        "direction": "TRADE_DIRECTION_BUY",
+        "tradeSource": "TRADE_SOURCE_EXCHANGE",
+    }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_cached_trades_preserve_occurrences_and_apply_terms_at_execution(
+    tmp_path: Path,
+) -> None:
+    """
+    Replay a lot change within one minute and keep equal observations distinct.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    change = start + timedelta(seconds=30)
+    end = start + timedelta(minutes=1)
+    provider = _dated_share_provider(int(change.timestamp()) * 10**9)
+    instrument_id = InstrumentId.from_str("SBER-TQBR.MOEX")
+    row = _trade_row(change)
+    _trade_minute(tmp_path, start, [row, _trade_row(start), row])
+    client = TBankHistoryClient("sandbox", "test-token")
+    options = {"cache_directory": tmp_path, "offline": True}
+    with pytest.raises(RuntimeError, match="trade cache miss"):
+        await client.trades(provider, instrument_id, start, end, **options)
+    empty = _trade_minute(tmp_path, end, [])
+    ticks = await client.trades(provider, instrument_id, start, end, **options)
+    assert [tick.size.as_decimal() for tick in ticks] == [30, 3, 3]
+    assert all(tick.price.as_decimal() == Decimal("100.25") for tick in ticks)
+    assert len({tick.trade_id for tick in ticks}) == 3
+    assert len({tick.ts_init for tick in ticks}) == 1
+    assert ticks[0].ts_event < ticks[1].ts_event == ticks[2].ts_event
+    assert all(str(tick.trade_id).startswith("TBH-") for tick in ticks)
+
+    (tail,) = await client.trades(provider, instrument_id, change, change, limit=1, **options)
+    assert tail.trade_id == ticks[-1].trade_id
+    assert await client.trades(provider, instrument_id, end, end, **options) == []
+    empty.write_bytes(empty.read_bytes() + b" ")
+    with pytest.raises(RuntimeError, match="digest mismatch"):
+        await client.trades(provider, instrument_id, start, end, limit=1, **options)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("alter", "reason"),
+    [
+        ({"instrumentUid": "other"}, "UID"),
+        ({"tradeSource": "TRADE_SOURCE_DEALER"}, "source"),
+        ({"quantity": "0"}, "quantity"),
+        ({"time": "2026-03-16T07:01:00Z"}, "outside"),
+        ({"price": {"units": "100", "nano": 1}}, "tick grid"),
+    ],
+)
+async def test_cached_trade_rejects_invalid_evidence(
+    tmp_path: Path,
+    alter: dict,
+    reason: str,
+) -> None:
+    """
+    Validate the indexed data even when the file digest matches.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    provider = _dated_share_provider(int(start.timestamp()) * 10**9)
+    _trade_minute(tmp_path, start, [_trade_row(start) | alter])
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match=reason):
+        await client.trades(
+            provider,
+            InstrumentId.from_str("SBER-TQBR.MOEX"),
+            start,
+            start,
+            cache_directory=tmp_path,
+            offline=True,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complete", [True, False])
+async def test_live_node_offline_trade_receipt_and_complete_batch(
+    tmp_path: Path,
+    complete: bool,
+) -> None:
+    """
+    Never return partial history when a cached minute is incomplete.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    provider = _dated_share_provider(int(end.timestamp()) * 10**9)
+    _trade_minute(tmp_path, start, [_trade_row(start)])
+    receipt = None if complete else int(end.timestamp()) * 10**9
+    _trade_minute(tmp_path, end, [_trade_row(end)], received=receipt)
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    bars = BarType.from_str(f"{instrument}-1-MINUTE-LAST-EXTERNAL")
+
+    config = TBankDataClientConfig(
+        [(RussianBarMapping(bars, 2, 0, "10"), "share-uid")],
+        "sandbox",
+        "test-token",
+        provider=provider,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_id = self.request_trades(
+                instrument,
+                start=start,
+                end=end,
+                client_id=TBANK_CLIENT_ID,
+            )
+
+        def on_data_response(self, response):
+            completed.append((response.correlation_id, response.completed, response.failure_reason))
+            handle.stop()
+
+        def on_historical_trades(self, trades):
+            received.extend(trades)
+
+    node = (
+        LiveNode.builder("TBANK-TRADES", TraderId("CACHE-002"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    reader = Reader(StrategyConfig())
+    node.add_strategy(reader)
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+        (result,) = completed
+        assert result[:2] == (reader.request_id, True)
+        if complete:
+            assert result[2] is None
+            assert [tick.size.as_decimal() for tick in received] == [30, 3]
+        else:
+            assert "receipt mismatch" in result[2]
+            assert received == []
+    finally:
+        timeout.cancel()
+        node.dispose()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")

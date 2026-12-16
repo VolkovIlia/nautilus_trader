@@ -442,6 +442,10 @@ impl RussianHistoryDataClient {
             "offline history client does not support live market requests"
         );
 
+        self.historical_mapping(instrument)
+    }
+
+    fn historical_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
         if let Some(source) = &self.instruments {
             return source
                 .universe()
@@ -839,8 +843,10 @@ impl DataClient for RussianHistoryDataClient {
         let mappings = request
             .instrument_ids
             .iter()
-            .map(|id| self.market_mapping(*id))
+            .map(|id| self.historical_mapping(*id))
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let history = self.history_cache.clone();
+        let terms = self.historical_terms.clone();
         let client = client.clone();
         let sender = self.sender.clone();
         let cancel = self.tasks.cancellation_token();
@@ -852,6 +858,7 @@ impl DataClient for RussianHistoryDataClient {
                 () = cancel.cancelled() => return,
                 result = client.historical_trades(
                     &mappings, from, to, request.limit.map(|n| n.get()),
+                    terms.as_deref(), history.as_ref(),
                 ) => result,
             };
 

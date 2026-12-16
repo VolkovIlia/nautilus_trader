@@ -301,6 +301,17 @@ class TBankHistoryClient:
         *,
         max_requests: int,
     ) -> typing.Awaitable[list[model.Bar]]: ...
+    def trades(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId,
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        limit: int | None = None,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> typing.Awaitable[list[model.TradeTick]]: ...
     def history(
         self,
         instrument_id: str,

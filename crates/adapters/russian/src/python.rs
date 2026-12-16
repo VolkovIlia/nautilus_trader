@@ -1001,6 +1001,48 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Request exchange trades in an inclusive UTC interval, optionally from completed cached minutes.
+    #[pyo3(signature = (provider, instrument_id, start, end, *, limit=None, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit instrument, interval, limit and cache policy"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.TradeTick]]", imports = ("typing", "nautilus_trader.model")))]
+    fn trades<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+        start: Timestamp,
+        end: Timestamp,
+        limit: Option<usize>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let market = provider
+            .universe
+            .mapping(instrument_id)
+            .cloned()
+            .ok_or_else(|| to_pyvalue_err("trade instrument outside provider inventory"))?;
+        let terms = provider.universe.historical_terms();
+        let policy = history_cache_policy("T-Bank", cache_directory, offline)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (ticks, _) = client
+                .historical_trades(
+                    &[market],
+                    start,
+                    end,
+                    limit,
+                    terms.as_deref(),
+                    policy.as_ref(),
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            Python::attach(|py| ticks.into_py_any(py))
+        })
+    }
+
     /// Fetch fully contained bars and retain all source responses for offline verification.
     #[pyo3(signature = (instrument_id, mapping, start, end, *, max_requests, cache_directory=None, offline=false))]
     #[expect(

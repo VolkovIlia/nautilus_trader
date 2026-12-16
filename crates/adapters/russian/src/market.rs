@@ -4,6 +4,8 @@
 //! stable trade IDs. The data client assigns local historical observation IDs.
 //! Prices remain in the instrument's quote units.
 
+mod trades;
+
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
@@ -12,6 +14,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
     enums::{MarketStatusAction, OrderSide, RecordFlag},
+    financial::TermsBook,
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
@@ -22,6 +25,7 @@ use serde_json::{Value, json};
 use crate::{
     BarMapping,
     common::segment,
+    data::HistoricalCachePolicy,
     orders::OrderInstruction,
     tbank::{Quotation, TBankClient, integer},
 };
@@ -122,7 +126,7 @@ pub struct MarketLastPrice {
 }
 
 /// Provider direction, without inferring an aggressor where it is unavailable.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, serde::Serialize)]
 pub enum TradeDirection {
     #[serde(rename = "TRADE_DIRECTION_BUY")]
     Buy,
@@ -218,7 +222,7 @@ struct LastPrices {
     last_prices: Vec<WireLastPrice>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WireTrade {
     instrument_uid: String,
@@ -439,29 +443,48 @@ fn trade_window(
 }
 
 fn decode_trades(
-    value: Value,
+    rows: &[WireTrade],
     mapping: &MarketMapping,
     from: Timestamp,
     to: Timestamp,
     received: UnixNanos,
+    terms: Option<&TermsBook>,
+    requested: std::ops::RangeInclusive<Timestamp>,
 ) -> anyhow::Result<Vec<AnonymousTrade>> {
-    let wire: Trades = serde_json::from_value(value)?;
-    let mut result = Vec::with_capacity(wire.trades.len());
-    for row in wire.trades {
-        mapping.identity(&row.instrument_uid)?;
-        anyhow::ensure!(
-            row.time >= from && row.time < to,
-            "trade outside requested interval"
-        );
-        anyhow::ensure!(
-            row.trade_source.as_deref() == Some("TRADE_SOURCE_EXCHANGE"),
-            "unexpected trade source"
-        );
-        let event = timestamp(row.time, received)?;
+    let mut result = Vec::with_capacity(rows.len());
+    for row in rows {
+        let event = row.validate(mapping, from, to, received)?;
+        if !requested.contains(&row.time) {
+            continue;
+        }
+        let mut dated;
+        let binding = if let Some(book) = terms {
+            let money = book.resolve(mapping.instrument, event, event)?.money;
+            anyhow::ensure!(
+                row.price.decimal()?.checked_rem(money.price_increment) == Some(Decimal::ZERO),
+                "trade price is off published tick grid"
+            );
+            dated = mapping.clone();
+            dated.lot_size = money
+                .lot_size
+                .normalize()
+                .to_string()
+                .parse()
+                .context("invalid dated trade lot size")?;
+            dated.price_precision = dated
+                .price_precision
+                .max(u8::try_from(money.price_increment.normalize().scale())?);
+            dated.size_precision = dated
+                .size_precision
+                .max(u8::try_from(money.quantity_increment.normalize().scale())?);
+            &dated
+        } else {
+            mapping
+        };
         result.push(AnonymousTrade {
             instrument: mapping.instrument,
-            price: mapping.price(&row.price)?,
-            quantity: mapping.quantity(&row.quantity)?,
+            price: binding.price(&row.price)?,
+            quantity: binding.quantity(&row.quantity)?,
             direction: row.direction,
             ts_event: event,
             ts_init: received,
@@ -471,8 +494,29 @@ fn decode_trades(
     Ok(result)
 }
 
-// A multi-instrument batch becomes available only once all members have
-// been verified. Equal exchange times retain the request and source order.
+impl WireTrade {
+    fn validate(
+        &self,
+        mapping: &MarketMapping,
+        from: Timestamp,
+        to: Timestamp,
+        received: UnixNanos,
+    ) -> anyhow::Result<UnixNanos> {
+        mapping.identity(&self.instrument_uid)?;
+        anyhow::ensure!(
+            self.time >= from && self.time < to,
+            "trade outside requested interval"
+        );
+        anyhow::ensure!(
+            self.trade_source.as_deref() == Some("TRADE_SOURCE_EXCHANGE"),
+            "unexpected trade source"
+        );
+        anyhow::ensure!(integer(&self.quantity)? > 0, "invalid trade quantity");
+        self.price.decimal()?;
+        timestamp(self.time, received)
+    }
+}
+
 fn prepare_batch(
     ticks: &mut Vec<TradeTick>,
     limit: Option<usize>,
@@ -563,6 +607,24 @@ impl TBankClient {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<Vec<AnonymousTrade>> {
+        let page = self.trade_page(mapping, from, to).await?;
+        decode_trades(
+            &page.wire.trades,
+            mapping,
+            page.start,
+            page.end,
+            page.received,
+            None,
+            from..=to,
+        )
+    }
+
+    async fn trade_page(
+        &self,
+        mapping: &MarketMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<trades::Page> {
         mapping.validate()?;
         let now = get_atomic_clock_realtime().get_time_ns().to_datetime_utc();
         let (start, end) = trade_window(from, to, now)?;
@@ -577,24 +639,35 @@ impl TBankClient {
         let received = get_atomic_clock_realtime().get_time_ns();
         // Reject an expired first bucket if the request crossed a minute boundary.
         trade_window(from, to, received.to_datetime_utc())?;
-        let mut rows = decode_trades(value, mapping, start, end, received)?;
-        let first = try_datetime_to_unix_nanos(from)?;
-        let last = try_datetime_to_unix_nanos(to)?;
-        rows.retain(|row| (first..=last).contains(&row.ts_event));
-        Ok(rows)
+        Ok(trades::Page {
+            start,
+            end,
+            received,
+            wire: serde_json::from_value(value)?,
+        })
     }
 
-    pub(crate) async fn historical_trades(
+    /// Return exchange observations ordered by event time with a common receipt clock.
+    /// Cached minutes retain raw lots and are converted using the terms at each trade.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a requested minute is unavailable, an identity or price
+    /// disagrees, or the request exceeds the batch budget.
+    pub async fn historical_trades(
         &self,
         mappings: &[MarketMapping],
         from: Timestamp,
         to: Timestamp,
         limit: Option<usize>,
+        terms: Option<&TermsBook>,
+        history: Option<&HistoricalCachePolicy>,
     ) -> anyhow::Result<(Vec<TradeTick>, UnixNanos)> {
+        let mut budget = trades::Budget::new(mappings, from, to, limit)?;
         let mut ticks = Vec::new();
 
         for mapping in mappings {
-            let trades = self.recent_trades(mapping, from, to).await?;
+            let trades = budget.read(self, mapping, from, to, terms, history).await?;
             ticks.extend(crate::market_stream::historical_ticks(
                 &mapping.uid,
                 trades,
@@ -827,11 +900,13 @@ mod tests {
             "direction":"TRADE_DIRECTION_BUY","tradeSource":"TRADE_SOURCE_EXCHANGE"});
         let rows = json!({"trades":[row.clone(), row]});
         let result = decode_trades(
-            rows,
+            &serde_json::from_value::<Trades>(rows).unwrap().trades,
             &mapping(),
             "2025-02-03T06:59:00Z".parse().unwrap(),
             "2025-02-03T07:00:01Z".parse().unwrap(),
             received(),
+            None,
+            Timestamp::MIN..=Timestamp::MAX,
         )
         .unwrap();
         assert_eq!(result.len(), 2);
@@ -863,11 +938,15 @@ mod tests {
             row["tradeSource"] = json!(source);
             assert!(
                 decode_trades(
-                    json!({"trades":[row.clone()]}),
+                    &serde_json::from_value::<Trades>(json!({"trades":[row.clone()]}))
+                        .unwrap()
+                        .trades,
                     &mapping(),
                     "2025-02-03T06:59:00Z".parse().unwrap(),
                     "2025-02-03T07:00:01Z".parse().unwrap(),
-                    received()
+                    received(),
+                    None,
+                    Timestamp::MIN..=Timestamp::MAX
                 )
                 .is_err()
             );

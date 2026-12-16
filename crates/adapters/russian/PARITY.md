@@ -1254,15 +1254,37 @@ and excessive clock skew stop publication. Recovered bars keep their original ex
 close and historical receipt time. The pending live bar becomes available
 only after validation. Each bar follows the standard live callback path.
 
-Use `request_trades` with a UTC start in the current minute or one of the
-preceding 59 minutes and an optional end. The client requests whole minutes,
-then keeps only events in the inclusive interval. An expired first minute
-fails the request. The client requests the exchange source for up to 16
-configured instruments. A single instrument may specify a limit to keep
-the most recent observations. Verified rows arrive in event order through
-`on_historical_trades` with one batch availability timestamp. A failed
-member fails the request before any trades are delivered. The cache keeps
-newer live trades ahead of older history.
+Use `request_trades` with an explicit UTC start and an optional end. The
+client requests whole minutes, then keeps only trades in the inclusive
+interval. The exchange feed covers the current minute and the preceding
+59 minutes. A missing minute outside that range fails the request.
+The client accepts up to 16 configured instruments. A single instrument
+may specify a limit to keep the most recent observations. Verified rows
+arrive in event order through `on_historical_trades` with one batch
+availability timestamp. A failed member fails the request before any
+trades are delivered. The cache keeps newer live trades ahead of older history.
+
+On Unix, set `cache_directory` on `TBankDataClientConfig` to retain completed
+exchange minutes, including empty responses. The first observation wins.
+The current minute remains ephemeral even if the request crosses a minute
+boundary. Pass `offline=True` to replay previously captured minutes without
+network fallback. Supply explicit bounds when replaying. The same index is
+available from the Python history client and Rust `TBankClient::historical_trades`.
+
+```python
+ticks = await history_client.trades(
+    provider, instrument_id, start, end, cache_directory=directory, offline=True
+)
+```
+
+The cache binds each minute to the environment, native ID and UID. It stores
+exchange observations in lots. Dated providers resolve lot size, price precision
+and tick grid at each trade's exchange timestamp. A fixed mapping applies its
+configured lot throughout. Requests are bounded by 1,440 instrument-minutes,
+one million rows and 128 MiB of cached data. A cache hit replays an observation
+and cannot establish that the venue later published no further trades.
+The response timestamp reflects availability of the assembled batch. Keep
+original exchange timestamps when writing observations to the catalog.
 
 Historical `TBH-` identifiers hash the instrument UID, exchange timestamp,
 exact price and quantity, side and occurrence number within matching rows.

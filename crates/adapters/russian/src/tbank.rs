@@ -97,7 +97,7 @@ fn take_archive_field<'a>(rest: &mut &'a [u8], limit: usize) -> anyhow::Result<&
 }
 
 #[cfg(unix)]
-fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec<u8>> {
     use std::{fs, io::Read};
     anyhow::ensure!(
         digest.len() == 64
@@ -121,6 +121,71 @@ fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec
         "T-Bank archive digest mismatch"
     );
     Ok(bytes)
+}
+
+#[cfg(unix)]
+pub(crate) fn persist_archive(directory: &std::path::Path, bytes: &[u8]) -> anyhow::Result<String> {
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    anyhow::ensure!(
+        bytes.len() <= MAX_ARCHIVE_BYTES,
+        "T-Bank archive exceeds budget"
+    );
+    let digest = evidence_digest(bytes);
+    let dir = fs::File::open(directory)?;
+    anyhow::ensure!(
+        dir.metadata()?.is_dir(),
+        "T-Bank archive destination must be a directory"
+    );
+    let target = directory.join(format!("{digest}.tbhist"));
+    let (temporary, mut file) = (0..128)
+        .find_map(|_| {
+            let path = directory.join(format!(
+                ".tbhist-{}-{}.tmp",
+                std::process::id(),
+                NONCE.fetch_add(1, Ordering::Relaxed)
+            ));
+
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(file) => Some(Ok((path, file))),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .context("T-Bank archive temporary filename exhausted")??;
+    let result = (|| -> anyhow::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        match fs::hard_link(&temporary, &target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                anyhow::ensure!(
+                    read_archive(directory, &digest)? == bytes,
+                    "existing T-Bank archive differs"
+                );
+            }
+            Err(e) => return Err(e.into()),
+        }
+        dir.sync_all()?;
+        Ok(())
+    })();
+    let cleanup = fs::remove_file(&temporary);
+    result?;
+    cleanup?;
+    dir.sync_all()?;
+    Ok(digest)
 }
 
 #[cfg(unix)]
@@ -239,63 +304,8 @@ impl CandleHistory {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<String> {
-        use std::{
-            fs,
-            io::Write,
-            os::unix::fs::OpenOptionsExt,
-            sync::atomic::{AtomicU64, Ordering},
-        };
-        static NONCE: AtomicU64 = AtomicU64::new(0);
-        let (digest, bytes) = self.to_archive(environment, instrument, mapping, from, to)?;
-        let dir = fs::File::open(directory)?;
-        anyhow::ensure!(
-            dir.metadata()?.is_dir(),
-            "T-Bank archive destination must be a directory"
-        );
-        let target = directory.join(format!("{digest}.tbhist"));
-        let (temporary, mut file) = (0..128)
-            .find_map(|_| {
-                let path = directory.join(format!(
-                    ".tbhist-{}-{}.tmp",
-                    std::process::id(),
-                    NONCE.fetch_add(1, Ordering::Relaxed)
-                ));
-
-                match fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&path)
-                {
-                    Ok(file) => Some(Ok((path, file))),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
-                    Err(e) => Some(Err(e)),
-                }
-            })
-            .context("T-Bank archive temporary filename exhausted")??;
-        let result = (|| -> anyhow::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-
-            match fs::hard_link(&temporary, &target) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    anyhow::ensure!(
-                        read_archive(directory, &digest)? == bytes,
-                        "existing T-Bank archive differs"
-                    );
-                }
-                Err(e) => return Err(e.into()),
-            }
-            dir.sync_all()?;
-            Ok(())
-        })();
-        let cleanup = fs::remove_file(&temporary);
-        result?;
-        cleanup?;
-        dir.sync_all()?;
-        Ok(digest)
+        let (_, bytes) = self.to_archive(environment, instrument, mapping, from, to)?;
+        persist_archive(directory, &bytes)
     }
 
     /// Load and validate a previously retained archive without network access.
@@ -494,7 +504,7 @@ pub struct TBankClient {
     execution_pacer: crate::common::RequestPacer,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub(crate) struct Quotation {
     #[serde(default)]
     units: Option<Value>,
