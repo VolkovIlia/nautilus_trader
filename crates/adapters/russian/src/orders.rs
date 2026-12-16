@@ -3334,6 +3334,18 @@ pub(crate) mod tests {
         }
         verify_bracket_amendment(&journal, &restored, &snapshot, client, account).unwrap();
 
+        let capture = |cache: &Cache| {
+            crate::recovery::capture_retained_orders(
+                &journal,
+                cache,
+                account,
+                restored.trader_id(),
+                client,
+                None,
+            )
+        };
+        capture(&snapshot).unwrap();
+
         for (quantity, trigger) in [
             (restored.quantity() + Quantity::from(10), None),
             (Quantity::from(5), None),
@@ -3354,6 +3366,12 @@ pub(crate) mod tests {
             changed
                 .update_order(&resize_child(children[0], quantity, trigger))
                 .unwrap();
+            assert!(
+                capture(&changed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unconfirmed bracket protection resize")
+            );
             let error = verify_bracket_amendment(&journal, &restored, &changed, client, account)
                 .unwrap_err();
             assert!(
@@ -3365,6 +3383,7 @@ pub(crate) mod tests {
         let stop = snapshot.order_owned(&children[0]).unwrap();
         let canceled = TestOrderEventStubs::canceled(&stop, account, None);
         snapshot.update_order(&canceled).unwrap();
+        assert!(capture(&snapshot).is_err());
         assert!(verify_bracket_amendment(&journal, &restored, &snapshot, client, account).is_err());
         journal
     }

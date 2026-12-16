@@ -2114,8 +2114,9 @@ impl ExecutionClient for TBankReconciliationClient {
                     || intent.list_submission().is_some()
                 {
                     let order = cache.try_order_owned(&order_id)?;
-                    crate::recovery::verify_cash_submission(
-                        intent,
+                    crate::recovery::verify_retained_cash_submission(
+                        inner.journal(),
+                        id,
                         &order,
                         &cache,
                         mode.trader,
@@ -2276,8 +2277,9 @@ impl ExecutionClient for TBankReconciliationClient {
             "missing bracket submission"
         );
         let cache = mode.cache.try_borrow()?;
-        crate::recovery::verify_cash_submission(
-            intent,
+        crate::recovery::verify_retained_cash_submission(
+            journal,
+            request,
             order,
             &cache,
             mode.trader,

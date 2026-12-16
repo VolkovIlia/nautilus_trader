@@ -316,10 +316,6 @@ pub(crate) fn verify_bracket_amendment(
     let report = crate::reports::order_report(account, current, observed)?;
     crate::recovery::verify_order_report_identity(order, order.trader_id(), &report)?;
     let initial = journal.submission_intent(request)?;
-    let entry = initial
-        .bracket_submission
-        .as_ref()
-        .context("missing bracket protection")?;
     anyhow::ensure!(
         journal.production_instrument().is_none()
             && order.venue_order_id() == Some(report.venue_order_id)
@@ -337,15 +333,28 @@ pub(crate) fn verify_bracket_amendment(
             && !order.has_pending_cancel_command(),
         "expected an exclusive unfilled sandbox bracket limit"
     );
-    crate::recovery::verify_cash_submission(
-        initial,
+    anyhow::ensure!(
+        initial.bracket_submission.is_some(),
+        "missing bracket protection"
+    );
+    crate::recovery::verify_retained_cash_submission(
+        journal,
+        request,
         order,
         cache,
         order.trader_id(),
         client,
         account,
-    )?;
+    )
+}
 
+pub(crate) fn verify_held_protection(
+    journal: &OrderJournal,
+    request: UUID4,
+    entry: &orders::BracketSubmission,
+    order: &OrderAny,
+    cache: &Cache,
+) -> anyhow::Result<()> {
     // Only confirmed parent reductions can explain a local child resize.
     // Price-only replacements do not create a new eligible quantity.
     let mut reductions = Vec::new();

@@ -139,6 +139,31 @@ pub(crate) fn original_acceptance(
     )))
 }
 
+pub(crate) fn verify_retained_cash_submission(
+    journal: &OrderJournal,
+    request: UUID4,
+    order: &OrderAny,
+    cache: &Cache,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    let intent = journal.submission_intent(request)?;
+    verify_cash_submission(intent, order, cache, trader, client, account)?;
+
+    // Use the broker revision even when the cached parent lags reconciliation.
+    // After a fill or cancellation OrderManager may already have activated,
+    // resized or canceled the exits independently of any entry amendment.
+    if let Some(entry) = &intent.bracket_submission
+        && journal
+            .latest(request)
+            .is_none_or(|o| o.status == crate::orders::BrokerOrderStatus::New)
+    {
+        crate::bracket::verify_held_protection(journal, request, entry, order, cache)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_cash_submission(
     intent: &crate::orders::PreparedOrder,
     order: &OrderAny,
@@ -773,14 +798,7 @@ pub(crate) fn capture_retained_orders(
             "new command already has a retained broker intent"
         );
         let order = cache.try_order_owned(&order_id)?;
-        verify_cash_submission(
-            journal.submission_intent(id)?,
-            &order,
-            cache,
-            trader,
-            client,
-            account,
-        )?;
+        verify_retained_cash_submission(journal, id, &order, cache, trader, client, account)?;
         anyhow::ensure!(
             cache.client_id(&order_id) == Some(&client)
                 && order.trader_id() == trader
