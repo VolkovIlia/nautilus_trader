@@ -32,6 +32,54 @@ impl HistoryCache {
         &self.directory
     }
 
+    /// Keep filesystem work (including fsync and archive validation) off the
+    /// runtime workers driving live market and execution streams.
+    #[cfg(unix)]
+    pub(crate) async fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Self) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let cache = self.clone();
+        tokio::task::spawn_blocking(move || work(&cache))
+            .await
+            .context("historical cache worker failed")?
+    }
+
+    /// The network future is polled only on a miss. A concurrent publisher
+    /// can win during the fetch, so validate its observation like any hit.
+    #[cfg(unix)]
+    pub(crate) async fn resolve<T: Send + 'static>(
+        &self,
+        key: String,
+        load: impl Fn(&Self, &str) -> anyhow::Result<T> + Send + 'static,
+        fetch: impl Future<Output = anyhow::Result<T>>,
+        persist: impl FnOnce(&Self, &T) -> anyhow::Result<String> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let (hit, key, load) = self
+            .blocking(move |cache| {
+                let hit = cache
+                    .lookup(&key)?
+                    .map(|hash| load(cache, &hash))
+                    .transpose()?;
+                Ok((hit, key, load))
+            })
+            .await?;
+
+        if let Some(history) = hit {
+            return Ok(history);
+        }
+        let history = fetch.await?;
+        self.blocking(move |cache| {
+            let hash = persist(cache, &history)?;
+            let winner = cache.publish(&key, &hash)?;
+            if winner == hash {
+                return Ok(history);
+            }
+            load(cache, &winner)
+        })
+        .await
+    }
+
     /// Namespace and canonical request fields must include provider identity,
     /// environment, mapping and exact time bounds.
     pub fn key<T: serde::Serialize>(namespace: &str, request: &T) -> anyhow::Result<String> {
@@ -126,6 +174,68 @@ impl HistoryCache {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn historical_cache_workers_preserve_first_observation_during_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(dir.path().to_path_buf()).unwrap();
+        let key = HistoryCache::key("moex", &42).unwrap();
+        let runtime = std::thread::current().id();
+        let load = move |_: &HistoryCache, hash: &str| {
+            assert_ne!(runtime, std::thread::current().id());
+            Ok(hash.to_owned())
+        };
+        let persist = move |_: &HistoryCache, value: &String| {
+            assert_ne!(runtime, std::thread::current().id());
+            Ok(value.clone())
+        };
+        let fetch = async {
+            assert_eq!(runtime, std::thread::current().id());
+            let winner = cache
+                .resolve(key.clone(), load, async { Ok("a".repeat(64)) }, persist)
+                .await?;
+            assert_eq!(winner, "a".repeat(64));
+            Ok("b".repeat(64))
+        };
+        let actual = cache
+            .resolve(key.clone(), load, fetch, persist)
+            .await
+            .unwrap();
+        assert_eq!(actual, "a".repeat(64));
+        let hit = cache
+            .resolve(
+                key,
+                load,
+                async { anyhow::bail!("unexpected fetch") },
+                persist,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hit, actual);
+    }
+
+    #[tokio::test]
+    async fn cancelling_historical_cache_fetch_does_not_publish() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(dir.path().to_path_buf()).unwrap();
+        let key = HistoryCache::key("tbank", &42).unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let request = cache.resolve(
+            key.clone(),
+            |_, hash| Ok(hash.to_owned()),
+            async {
+                entered.send(()).unwrap();
+                std::future::pending().await
+            },
+            |_, value| Ok(value.clone()),
+        );
+        tokio::select! {
+            result = request => panic!("unexpected completion {result:?}"),
+            ready = waiting => ready.unwrap(),
+        }
+        assert!(cache.lookup(&key).unwrap().is_none());
+    }
+
     #[rstest::rstest]
     fn request_identity_and_first_writer_are_stable() {
         let directory = tempfile::tempdir().unwrap();

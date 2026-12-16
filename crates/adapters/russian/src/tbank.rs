@@ -1595,46 +1595,38 @@ impl TBankClient {
         validate_history_range(mapping, from, to, max_requests)?;
         let key = history_key(self.environment, instrument, mapping, from, to)?;
 
-        if let Some(hash) = cache.lookup(&key)? {
-            return CandleHistory::load(
-                cache.directory(),
-                &hash,
-                self.environment,
-                instrument,
-                mapping,
-                from,
-                to,
-            );
-        }
-        anyhow::ensure!(!offline, "offline T-Bank historical cache miss");
-        anyhow::ensure!(
-            to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
-            "cannot cache an unfinished T-Bank history range"
-        );
-        let history = self
-            .history(instrument, mapping, from, to, max_requests)
-            .await?;
-        let hash = history.persist(
-            cache.directory(),
-            self.environment,
-            instrument,
-            mapping,
-            from,
-            to,
-        )?;
-        let winner = cache.publish(&key, &hash)?;
-        if winner == hash {
-            return Ok(history);
-        }
-        CandleHistory::load(
-            cache.directory(),
-            &winner,
-            self.environment,
-            instrument,
-            mapping,
-            from,
-            to,
-        )
+        let environment = self.environment;
+        let source = instrument.to_owned();
+        let target = source.clone();
+        cache
+            .resolve(
+                key,
+                move |cache, hash| {
+                    CandleHistory::load(
+                        cache.directory(),
+                        hash,
+                        environment,
+                        &source,
+                        mapping,
+                        from,
+                        to,
+                    )
+                },
+                async {
+                    anyhow::ensure!(!offline, "offline T-Bank historical cache miss");
+                    anyhow::ensure!(
+                        to.as_nanosecond()
+                            <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+                        "cannot cache an unfinished T-Bank history range"
+                    );
+                    self.history(instrument, mapping, from, to, max_requests)
+                        .await
+                },
+                move |cache, history| {
+                    history.persist(cache.directory(), environment, &target, mapping, from, to)
+                },
+            )
+            .await
     }
 
     /// Resolve dated terms before cache lookup and revalidate every retained

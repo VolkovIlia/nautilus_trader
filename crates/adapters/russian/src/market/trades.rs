@@ -174,6 +174,28 @@ impl Budget {
         self.load(cache, &winner, &page.key, minute)
     }
 
+    // Only one minute at a time can outlive a cancelled request. Transfer
+    // the remaining budget back before admitting the next archive operation.
+    #[cfg(unix)]
+    async fn archive<T: Send + 'static>(
+        &mut self,
+        cache: &HistoryCache,
+        work: impl FnOnce(&mut Self, &HistoryCache) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let mut budget = Self {
+            rows: self.rows,
+            bytes: self.bytes,
+        };
+        let (value, remaining) = cache
+            .blocking(move |cache| {
+                let value = work(&mut budget, cache)?;
+                Ok((value, budget))
+            })
+            .await?;
+        *self = remaining;
+        Ok(value)
+    }
+
     pub(super) async fn read(
         &mut self,
         client: &TBankClient,
@@ -196,8 +218,17 @@ impl Budget {
             #[cfg(unix)]
             if let Some(policy) = history {
                 let expected = key(environment, mapping, minute)?;
-                if let Some(hash) = policy.cache.lookup(&expected)? {
-                    pages.insert(minute, self.load(&policy.cache, &hash, &expected, minute)?);
+                let hit = self
+                    .archive(&policy.cache, move |budget, cache| {
+                        cache
+                            .lookup(&expected)?
+                            .map(|hash| budget.load(cache, &hash, &expected, minute))
+                            .transpose()
+                    })
+                    .await?;
+
+                if let Some(page) = hit {
+                    pages.insert(minute, page);
                     continue;
                 }
                 anyhow::ensure!(!policy.offline, "offline T-Bank trade cache miss");
@@ -224,7 +255,10 @@ impl Budget {
                     && minute < open
                     && minute < bucket(page.received.to_datetime_utc())
                 {
-                    self.publish(&policy.cache, minute, page)?
+                    self.archive(&policy.cache, move |budget, cache| {
+                        budget.publish(cache, minute, page)
+                    })
+                    .await?
                 } else {
                     page
                 };
@@ -279,6 +313,41 @@ mod tests {
             end,
             received: try_datetime_to_unix_nanos(end).unwrap(),
         }
+    }
+
+    #[tokio::test]
+    async fn trade_archive_workers_share_one_byte_budget() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = HistoryCache::new(directory.path().to_path_buf()).unwrap();
+        let mut pages = page().split(Environment::Sandbox, &mapping()).unwrap();
+        let (first, empty) = pages.pop_first().unwrap();
+        let (next, trades) = pages.pop_first().unwrap();
+        let key = trades.key.clone();
+        let size = serde_json::to_vec(&trades).unwrap().len();
+        let mut budget = Budget {
+            rows: MAX_ROWS,
+            bytes: serde_json::to_vec(&empty).unwrap().len() + size - 1,
+        };
+        budget
+            .archive(&cache, move |budget, cache| {
+                budget.publish(cache, first, empty)
+            })
+            .await
+            .unwrap();
+        assert_eq!(budget.bytes, size - 1);
+        let result = budget
+            .archive(&cache, move |budget, cache| {
+                budget.publish(cache, next, trades)
+            })
+            .await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("byte budget exhausted")
+        );
+        assert!(cache.lookup(&key).unwrap().is_none());
     }
 
     #[rstest::rstest]

@@ -399,31 +399,34 @@ impl MoexIssClient {
             "invalid cached ISS request"
         );
         let key = history_key(security, mapping, from, to)?;
-        if let Some(hash) = cache.lookup(&key)? {
-            let history = IssHistory::load(cache.directory(), &hash, security, mapping, from, to)?;
-            anyhow::ensure!(
-                history.pages.len() <= max_pages,
-                "cached ISS page budget exceeded"
-            );
-            return Ok(history);
-        }
-        anyhow::ensure!(!offline, "offline ISS historical cache miss");
-        anyhow::ensure!(
-            to.as_nanosecond() <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
-            "cannot cache an unfinished ISS history range"
-        );
-        let history = self.history(security, mapping, from, to, max_pages).await?;
-        let hash = history.persist(cache.directory(), security, mapping, from, to)?;
-        let winner = cache.publish(&key, &hash)?;
-        if winner == hash {
-            return Ok(history);
-        }
-        let history = IssHistory::load(cache.directory(), &winner, security, mapping, from, to)?;
-        anyhow::ensure!(
-            history.pages.len() <= max_pages,
-            "cached ISS page budget exceeded"
-        );
-        Ok(history)
+        let source = security.clone();
+        let target = source.clone();
+        cache
+            .resolve(
+                key,
+                move |cache, hash| {
+                    let history =
+                        IssHistory::load(cache.directory(), hash, &source, mapping, from, to)?;
+                    anyhow::ensure!(
+                        history.pages.len() <= max_pages,
+                        "cached ISS page budget exceeded"
+                    );
+                    Ok(history)
+                },
+                async {
+                    anyhow::ensure!(!offline, "offline ISS historical cache miss");
+                    anyhow::ensure!(
+                        to.as_nanosecond()
+                            <= i128::from(get_atomic_clock_realtime().get_time_ns().as_u64()),
+                        "cannot cache an unfinished ISS history range"
+                    );
+                    self.history(security, mapping, from, to, max_pages).await
+                },
+                move |cache, history| {
+                    history.persist(cache.directory(), &target, mapping, from, to)
+                },
+            )
+            .await
     }
 
     /// Resolve dated terms before reading any cache entries. Every segment
