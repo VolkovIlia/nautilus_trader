@@ -2019,6 +2019,15 @@ and execution times. It cannot omit an earlier trade. This check does not
 map alternative trade IDs. A terminal response reporting fewer executed
 lots than the private stream blocks reconciliation.
 
+For terminal share, fund and production bond fills, the client reads the
+account operations for the order interval, including commissions. A fee
+row can arrive before its parent, on another page or without an instrument
+UID. The client joins it by the executed operation ID and requires one
+matching executed debit for a nonzero commission. A conflicting instrument,
+duplicate debit, ambiguous trade match or incomplete pagination blocks
+publication of the fill. The configured page budget covers the entire
+account interval. Retained final costs remain reusable on restart.
+
 If a delayed IOC update conflicts with the cancellation before the fee
 is final, the account remains blocked. On startup or private stream recovery,
 the client can recheck a complete retained trade history against two fresh

@@ -924,9 +924,12 @@ pub(crate) fn verify_fee_debit_scope(
         anyhow::ensure!(
             debit.get("parentOperationId").and_then(Value::as_str) == Some(operation_id)
                 && debit.get("brokerAccountId").and_then(Value::as_str) == Some(order.account())
+                && debit
+                    .get("instrumentUid")
+                    .is_none_or(|uid| uid == order.uid())
                 && debit.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
                 && debit.get("state").and_then(Value::as_str) == Some("OPERATION_STATE_EXECUTED"),
-            "sandbox fee debit scope mismatch",
+            "broker fee debit scope mismatch",
         );
         verify_sandbox_fee_debit(debit, fee)?;
     } else {
@@ -1053,7 +1056,7 @@ fn spot_operation_trades(
     Ok(stages)
 }
 
-pub(crate) fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> anyhow::Result<()> {
+fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> anyhow::Result<()> {
     let debit: WireMoney = serde_json::from_value(
         row.get("payment")
             .context("sandbox fee debit payment missing")?

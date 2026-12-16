@@ -48,14 +48,12 @@ pub(crate) async fn terminal_operation_stages(
         .actual_commission
         .context("executed fee unavailable")?;
 
-    if let Some(debit) = fee_debit.as_ref() {
-        crate::reports::verify_sandbox_fee_debit(debit, expected_fee)?;
-    } else {
-        anyhow::ensure!(
-            expected_fee.amount_nanos == 0,
-            "sandbox fee debit not found"
-        );
-    }
+    crate::reports::verify_fee_debit_scope(
+        order,
+        &observation.venue_order_id,
+        expected_fee,
+        fee_debit.as_ref(),
+    )?;
     crate::reports::sandbox_operation_stages(order, observation, verified, operation)
 }
 
@@ -73,40 +71,75 @@ pub(crate) async fn sandbox_operation_and_fee(
         max_pages,
     )
     .await?;
-    let mut matching = None;
-    let mut fee_debit = None;
-    let mut ids = HashSet::new();
+    select_operation_and_fee(order, observation, &[], rows)
+}
 
-    for row in rows {
+// A fee can precede its parent or appear on another page without an
+// instrument UID. Join only after collecting the entire account interval.
+// With no retained stages only the original venue identity is authoritative.
+fn select_operation_and_fee(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    mut rows: Vec<Value>,
+) -> anyhow::Result<(Value, Option<Value>)> {
+    let mut ids = HashSet::new();
+    let mut matching = None;
+
+    for (index, row) in rows.iter().enumerate() {
         let id = row
             .get("id")
             .and_then(Value::as_str)
             .context("operation ID missing")?;
         anyhow::ensure!(
-            !id.is_empty() && ids.insert(id.to_owned()),
+            !id.is_empty() && ids.insert(id),
             "invalid or duplicate operation ID"
         );
         anyhow::ensure!(
-            row.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
-            "operation account mismatch"
+            row["brokerAccountId"] == order.account() && row["state"] == "OPERATION_STATE_EXECUTED",
+            "operation account or state mismatch"
         );
+        let overlaps = row["instrumentUid"] == order.uid()
+            && row
+                .pointer("/tradesInfo/trades")
+                .and_then(Value::as_array)
+                .is_some_and(|trades| {
+                    trades
+                        .iter()
+                        .any(|trade| stages.iter().any(|stage| trade["num"] == stage.trade_id))
+                });
 
-        if id == observation.venue_order_id {
-            matching = Some(row);
-        } else if row.get("parentOperationId").and_then(Value::as_str)
-            == Some(observation.venue_order_id.as_str())
-            && row.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
-        {
+        if id == observation.venue_order_id || overlaps {
             anyhow::ensure!(
-                fee_debit.replace(row).is_none(),
-                "multiple sandbox fee debits for order"
+                matching.replace(index).is_none(),
+                "ambiguous operation authority"
             );
         }
     }
-    Ok((
-        matching.context("executed sandbox order operation missing")?,
-        fee_debit,
-    ))
+    let operation = rows.swap_remove(matching.context("executed order operation missing")?);
+    let mut fees = rows.into_iter().filter(|row| {
+        row["parentOperationId"] == operation["id"] && row["type"] == "OPERATION_TYPE_BROKER_FEE"
+    });
+    let debit = fees.next();
+    anyhow::ensure!(fees.next().is_none(), "multiple fee debits for order");
+    Ok((operation, debit))
+}
+
+fn verified_terminal_operation(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    rows: Vec<Value>,
+) -> anyhow::Result<(Value, Option<Value>)> {
+    let (operation, debit) = select_operation_and_fee(order, observation, stages, rows)?;
+    let fee = observation
+        .actual_commission
+        .context("executed fee unavailable")?;
+    let operation_id = operation["id"]
+        .as_str()
+        .context("missing executed operation ID")?;
+    crate::reports::verify_fee_debit_scope(order, operation_id, fee, debit.as_ref())?;
+    Ok((operation, debit))
 }
 
 /// Collect all pages within an explicit budget. Cursor repetition, duplicate
@@ -128,28 +161,15 @@ pub(crate) async fn terminal_costs(
         "terminal filled prefix required"
     );
     let production = client.environment() == crate::tbank::Environment::Production;
-    if production && order.production_bond_nominal().is_some() {
-        let (operation, debit) =
-            sandbox_operation_and_fee(client, order, observation, max_pages).await?;
-        let fee = observation
-            .actual_commission
-            .context("bond commission unavailable")?;
-
-        if let Some(debit) = &debit {
-            crate::reports::verify_sandbox_fee_debit(debit, fee)?;
-        } else {
-            anyhow::ensure!(fee.amount_nanos == 0, "bond fee debit has not posted");
-        }
-        return crate::reports::match_terminal_costs_at_precision(
-            order,
-            observation,
-            stages,
-            verified,
-            operation,
-            true,
-            false,
-        );
-    }
+    let rows = account_operations(
+        client,
+        order.account(),
+        operation_start(order),
+        observation.observed_at,
+        max_pages,
+    )
+    .await?;
+    let (operation, debit) = verified_terminal_operation(order, observation, stages, rows)?;
 
     if production
         && verified.manifest.family == crate::provider::InstrumentFamily::Fund
@@ -157,8 +177,10 @@ pub(crate) async fn terminal_costs(
             .actual_commission
             .is_some_and(|fee| fee.amount_nanos == 0)
     {
-        let (operation, debit) =
-            sandbox_operation_and_fee(client, order, observation, max_pages).await?;
+        anyhow::ensure!(
+            operation["id"] == observation.venue_order_id,
+            "fund operation identity mismatch"
+        );
         anyhow::ensure!(
             debit.is_none(),
             "zero fund commission conflicts with an executed debit"
@@ -171,6 +193,9 @@ pub(crate) async fn terminal_costs(
             let mut query = order.query_body();
             query["orderDate"] = json!(date.to_datetime_utc().to_string());
             let raw = client.order_state(query).await?;
+            if order.is_direct_immediate_limit() {
+                order.verify_immediate_limit(&raw)?;
+            }
             let confirmed = BrokerOrderObservation::decode(
                 order,
                 raw.clone(),
@@ -196,76 +221,15 @@ pub(crate) async fn terminal_costs(
             missing,
         );
     }
-    let mut cursor = String::new();
-    let mut cursors = HashSet::new();
-    let mut operation_ids = HashSet::new();
-    let mut matching = None;
-    let (service, method) = operations_rpc(client.environment());
-
-    for _ in 0..max_pages {
-        let mut body = json!({"accountId":order.account(),"instrumentId":order.uid(),
-            "from":operation_start(order).to_datetime_utc().to_string(),
-            "to":observation.observed_at.to_datetime_utc().to_string(),
-            "limit":PAGE_SIZE,"state":"OPERATION_STATE_EXECUTED",
-            "withoutCommissions":false,"withoutTrades":false});
-
-        if !cursor.is_empty() {
-            body["cursor"] = json!(cursor);
-        }
-        let page: Page = serde_json::from_value(client.post(service, method, body).await?)?;
-        anyhow::ensure!(
-            page.items.len() <= PAGE_SIZE as usize,
-            "oversized operation page"
-        );
-
-        for item in page.items {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .context("operation ID missing")?;
-            anyhow::ensure!(
-                !id.is_empty() && operation_ids.insert(id.to_owned()),
-                "duplicate operation ID"
-            );
-            anyhow::ensure!(
-                item.get("brokerAccountId").and_then(Value::as_str) == Some(order.account()),
-                "operation account mismatch"
-            );
-            // Other operations are retained as out of scope. Any overlapping
-            // trade ID must match the entire execution, never a partial join.
-            let trades = item.pointer("/tradesInfo/trades").and_then(Value::as_array);
-            let overlaps = trades.is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    row.get("num")
-                        .and_then(Value::as_str)
-                        .is_some_and(|id| stages.iter().any(|s| s.trade_id == id))
-                })
-            });
-
-            if overlaps {
-                anyhow::ensure!(matching.is_none(), "ambiguous operation authority");
-                matching = Some(crate::reports::match_terminal_costs_at_precision(
-                    order,
-                    observation,
-                    stages,
-                    verified,
-                    item,
-                    production,
-                    false,
-                )?);
-            }
-        }
-
-        if !page.has_next {
-            return matching.context("no complete matching executed operation");
-        }
-        anyhow::ensure!(
-            !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
-            "missing or repeated operations cursor"
-        );
-        cursor = page.next_cursor;
-    }
-    anyhow::bail!("operation coverage exceeds explicit page budget")
+    crate::reports::match_terminal_costs_at_precision(
+        order,
+        observation,
+        stages,
+        verified,
+        operation,
+        production,
+        false,
+    )
 }
 
 /// Read every executed operation from account opening through the requested cut.
@@ -358,4 +322,87 @@ pub(crate) async fn active_requests(
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[rstest::rstest]
+    #[case("venue", false)]
+    #[case("operation", true)]
+    fn terminal_costs_join_independent_debit_by_operation(
+        #[case] id: &str,
+        #[case] fee_first: bool,
+    ) {
+        let order = crate::orders::tests::prepared();
+        let (verified, _) = crate::orders::tests::fixture();
+        let observation = BrokerOrderObservation::decode(
+            &order,
+            json!({
+                "orderId":"venue","orderRequestId":order.request_id().to_string(),
+                "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+                "lotsRequested":"2","lotsExecuted":"2","direction":"ORDER_DIRECTION_BUY",
+                "orderType":"ORDER_TYPE_LIMIT","stages":[],
+                "executedCommission":{"currency":"rub","units":"1"}
+            }),
+            20.into(),
+        )
+        .unwrap();
+        let op = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid",
+            "positionUid":"pos","state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "quantity":"20","quantityDone":"20","commission":{"currency":"rub","units":"-1"},
+            "payment":{"currency":"rub","units":"-2000"},
+            "tradesInfo":{"trades":[{
+                "num":"trade","date":"1970-01-01T00:00:00.000000012Z",
+                "quantity":"20","price":{"currency":"rub","units":"100"}
+            }]}
+        });
+        let stages =
+            crate::reports::sandbox_operation_stages(&order, &observation, &verified, op.clone())
+                .unwrap();
+        let mut operation = op;
+        operation["id"] = json!(id);
+        let debit = json!({
+            "id":"fee","brokerAccountId":"account","parentOperationId":id,
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BROKER_FEE",
+            "payment":{"currency":"rub","units":"-1"}
+        });
+        let check = |rows| -> anyhow::Result<MatchedCosts> {
+            let (selected, _) = verified_terminal_operation(&order, &observation, &stages, rows)?;
+            crate::reports::match_terminal_costs(&order, &observation, &stages, &verified, selected)
+        };
+        let mut other = operation.clone();
+        other["id"] = json!("another");
+        assert!(check(vec![operation.clone(), other.clone(), debit.clone()]).is_err());
+        other["instrumentUid"] = json!("different");
+        let mut rows = vec![operation.clone(), other, debit.clone()];
+        if fee_first {
+            rows.reverse();
+        }
+        let matched = check(rows).unwrap();
+        assert_eq!(matched.operation_id, id);
+        assert_eq!(matched.costs[0].commission.amount_nanos, 1_000_000_000);
+        assert!(check(vec![operation.clone()]).is_err());
+        assert!(check(vec![operation.clone(), debit.clone(), debit.clone()]).is_err());
+        let mut second = debit.clone();
+        second["id"] = json!("second");
+        assert!(check(vec![operation.clone(), debit.clone(), second]).is_err());
+
+        for (field, invalid) in [
+            ("brokerAccountId", json!("foreign")),
+            ("instrumentUid", json!("different")),
+            ("state", json!("OPERATION_STATE_PROGRESS")),
+            ("type", json!("OPERATION_TYPE_BUY")),
+            ("parentOperationId", json!("foreign")),
+            ("payment", json!({"currency":"rub","units":"1"})),
+            ("payment", json!({"currency":"rub","units":"-2"})),
+            ("payment", json!({"currency":"usd","units":"-1"})),
+        ] {
+            let mut bad = debit.clone();
+            bad[field] = invalid;
+            assert!(check(vec![operation.clone(), bad]).is_err(), "{field}");
+        }
+    }
 }
