@@ -1563,7 +1563,7 @@ impl OrderJournal {
         };
         self.production_instrument.is_none()
             && (entry.order.instruction() == OrderInstruction::LimitDay
-                || entry.order.is_direct_immediate_limit())
+                || entry.order.is_cash_immediate_limit())
             && entry.order.price_unit() == PriceUnit::Currency
             && observation.status == BrokerOrderStatus::Filled
             && observation.lots_executed == entry.order.lots()
@@ -1707,7 +1707,7 @@ impl OrderJournal {
         };
         self.production_scope.contains(&entry.order.instrument())
             && (entry.order.instruction() == OrderInstruction::LimitDay
-                || entry.order.is_direct_immediate_limit())
+                || entry.order.is_cash_immediate_limit())
             && state.account == self.account
             && !state.provisional
             && state.request_id.as_deref() == Some(request.as_str())
@@ -1746,7 +1746,7 @@ impl OrderJournal {
         let Some(observation) = self.latest(request) else {
             return false;
         };
-        order.is_direct_immediate_limit()
+        order.is_cash_immediate_limit()
             && observation.status == BrokerOrderStatus::Cancelled
             && observation.lots_executed == 0
             && state.status == BrokerOrderStatus::New
@@ -1875,7 +1875,7 @@ impl OrderJournal {
         if obs.status != BrokerOrderStatus::Cancelled
             || obs.lots_executed == 0
             || entry.order.instruction() != OrderInstruction::LimitIoc
-            || !entry.order.is_direct_immediate_limit()
+            || !entry.order.is_cash_immediate_limit()
             || state.request_id.as_deref() != Some(request.as_str())
             || state.created_at.is_none()
             || state.created_at != obs.order_date
@@ -2861,6 +2861,7 @@ impl OrderJournal {
 
                 if let Some(event) = order
                     .direct_submission()
+                    .or_else(|| order.release_submission())
                     .or_else(|| order.list_submission().map(|(_, event)| event))
                     .or_else(|| order.bracket_submission.as_ref().map(|entry| entry.event))
                 {
@@ -2880,7 +2881,7 @@ impl OrderJournal {
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
                             && (order.instruction() == crate::orders::OrderInstruction::LimitDay
-                                || order.is_direct_immediate_limit() && self.pending().is_empty()),
+                                || order.is_cash_immediate_limit() && self.pending().is_empty()),
                         "production order falls outside the verified journal scope"
                     );
                     let pending = self.pending();

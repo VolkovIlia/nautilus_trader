@@ -3643,12 +3643,13 @@ def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str) -> None:
 
 
 class _ConditionalEntry(Strategy):
-    def configure(self, equity: Equity, at_start: bool) -> None:
+    def configure(self, equity: Equity, at_start: bool, tif: TimeInForce = TimeInForce.DAY) -> None:
         """
         Set the instrument and submission phase before registration.
         """
         self.equity = equity
         self.at_start = at_start
+        self.tif = tif
         self.submitted = False
         self.lifecycle: list[tuple[str, int]] = []
 
@@ -3672,7 +3673,7 @@ class _ConditionalEntry(Strategy):
             trigger_price=Price.from_str("100.00"),
             trigger_type=TriggerType.BID_ASK,
             emulation_trigger=TriggerType.BID_ASK,
-            time_in_force=TimeInForce.DAY,
+            time_in_force=self.tif,
         )
         self.submit_order(order)
 
@@ -3689,7 +3690,8 @@ class _ConditionalEntry(Strategy):
 
 
 @pytest.mark.parametrize("at_start", [False, True])
-def test_provider_equity_emulated_stop_limit(at_start: bool) -> None:
+@pytest.mark.parametrize("tif", [TimeInForce.DAY, TimeInForce.IOC, TimeInForce.FOK])
+def test_provider_equity_emulated_stop_limit(at_start: bool, tif: TimeInForce) -> None:
     """
     Run an ordinary MOEX strategy with a held stop and two quotes at the trigger.
     """
@@ -3707,7 +3709,7 @@ def test_provider_equity_emulated_stop_limit(at_start: bool) -> None:
         )
         engine.add_instrument(equity)
         strategy = _ConditionalEntry(StrategyConfig())
-        strategy.configure(equity, at_start)
+        strategy.configure(equity, at_start, tif)
         engine.add_strategy(strategy)
         size = Quantity.from_str("100")
         ticks = [
@@ -3720,6 +3722,7 @@ def test_provider_equity_emulated_stop_limit(at_start: bool) -> None:
         expected = [] if at_start else [("held", 1000)]
         assert strategy.lifecycle == [*expected, ("released", 2000), ("filled", 2000)]
         (order,) = engine.cache.orders()
+        assert order.time_in_force == tif
         history = order.events()
         assert [
             (type(e), e.ts_event)

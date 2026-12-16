@@ -529,7 +529,7 @@ impl SandboxOrderClient {
             .context("missing verified sandbox execution instrument")?;
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
-            if order.is_direct_immediate_limit() {
+            if order.is_cash_immediate_limit() {
                 order.verify_immediate_limit(&raw)?;
             }
             let observation = BrokerOrderObservation::decode(order, raw, now())?;
@@ -579,7 +579,7 @@ impl SandboxOrderClient {
         }
         let read = || async {
             let raw = self.client.order_state(query.clone()).await?;
-            if order.is_direct_immediate_limit() {
+            if order.is_cash_immediate_limit() {
                 order.verify_immediate_limit(&raw)?;
             }
             let observation = BrokerOrderObservation::decode(order, raw.clone(), now())?;
@@ -2188,13 +2188,16 @@ impl SandboxOrderClient {
                 .context("missing production cash risk profile")?;
 
             if order.instruction().is_immediate_limit() {
+                let account = self.account_id()?;
                 anyhow::ensure!(
                     risk.allow_immediate_limits
                         && risk.exposure.is_some()
-                        && order.is_direct_immediate_limit()
+                        && order.is_cash_immediate_limit()
                         && order
                             .direct_submission()
-                            .is_some_and(|event| event.strategy_id == strategy)
+                            .or_else(|| order.release_submission())
+                            .is_some_and(|event| event.strategy_id == strategy
+                                && event.account_id == account)
                         && self.journal.pending().is_empty(),
                     "immediate production limit requires explicit authorization and exclusive routing"
                 );
@@ -2574,7 +2577,7 @@ impl SandboxOrderClient {
         // IOC/FOK may already be cancelled when PostOrder returns, even
         // after an ambiguous response. Query once under the same journal
         // owner before consuming queued stream messages. Never resubmit.
-        if self.class_terms.is_none() && order.is_direct_immediate_limit() {
+        if self.class_terms.is_none() && order.is_cash_immediate_limit() {
             return self.recover(order.request_id()).await;
         }
         let raw = raw.context("T-Bank submission outcome unknown; recover original request")?;
@@ -3192,7 +3195,7 @@ impl SandboxOrderClient {
                 let terms = book.resolve(order.instrument(), prepared, prepared)?;
                 order.verify_class_limit(&raw, terms)?;
             }
-        } else if order.is_direct_immediate_limit() {
+        } else if order.is_cash_immediate_limit() {
             order.verify_immediate_limit(&raw)?;
         } else if replacement {
             order.verify_replacement_price(&raw)?;
@@ -3543,6 +3546,7 @@ mod tests {
         #[case] wire: &str,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
         #[values(false, true)] fund: bool,
+        #[values(false, true)] released: bool,
     ) {
         use nautilus_model::{
             enums::OrderType,
@@ -3590,7 +3594,14 @@ mod tests {
         drop(working_journal(&path, true));
         let mut owner = reopen_working(&path, true, strategy, 1);
         assert!(owner.journal.admit_submit(order.clone()).is_err());
-        let event = order.initial_submission_event(&cmd, account, None, 12.into());
+        let release_id = released.then(UUID4::new);
+        let event = order.initial_submission_event(&cmd, account, release_id, 12.into());
+        if released {
+            assert_eq!(event.causation_id, release_id);
+            let mut foreign = order.clone();
+            foreign.submission_event(&cmd, working_account(false), release_id, 12.into());
+            assert!(owner.journal.admit_submit(foreign).is_err());
+        }
         let body = order.request_body().unwrap();
         assert_eq!(body["timeInForce"], wire);
         assert_eq!(body["confirmMarginTrade"], false);
@@ -3746,10 +3757,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.time_in_force, tif);
-        assert_eq!(
-            crate::recovery::retained_submission(&owner.journal, &native, &report).unwrap(),
-            Some(event)
-        );
+        if released {
+            assert_eq!(
+                owner.retained_release_submission(&report).unwrap(),
+                Some(event)
+            );
+            let mut altered = report;
+            altered.time_in_force = TimeInForce::Day;
+            assert!(owner.retained_release_submission(&altered).is_err());
+        } else {
+            assert_eq!(
+                crate::recovery::retained_submission(&owner.journal, &native, &report).unwrap(),
+                Some(event)
+            );
+        }
     }
 
     #[rstest::rstest]

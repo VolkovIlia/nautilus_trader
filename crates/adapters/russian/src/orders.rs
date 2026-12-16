@@ -146,6 +146,11 @@ pub(crate) fn validate_local_release(
             && original.instrument_id == command.instrument_id
             && original.client_order_id == command.client_order_id
             && original.order_side == transformed.order_side
+            && original.reduce_only == transformed.reduce_only
+            && original.quote_quantity == transformed.quote_quantity
+            && (transformed.order_type != OrderType::Limit
+                || (original.time_in_force == transformed.time_in_force
+                    && original.post_only == transformed.post_only))
             && original.order_list_id == transformed.order_list_id
             && original.contingency_type == transformed.contingency_type
             && original.parent_order_id == transformed.parent_order_id
@@ -894,7 +899,7 @@ impl PreparedOrder {
                             && event.account_id
                                 == Environment::Production.account_id(&self.account)?
                             && (self.instruction == OrderInstruction::LimitDay
-                                || self.is_direct_immediate_limit())
+                                || self.is_cash_immediate_limit())
                             && self.short_strategy.is_none()
                             && (self.price_unit == PriceUnit::Currency
                                 || self.production_bond_nominal.is_some())))
@@ -1053,9 +1058,9 @@ impl PreparedOrder {
         Ok(Some(event))
     }
 
-    pub(crate) fn is_direct_immediate_limit(&self) -> bool {
+    pub(crate) fn is_cash_immediate_limit(&self) -> bool {
         self.instruction.is_immediate_limit()
-            && self.direct_submission.is_some()
+            && (self.direct_submission.is_some() != self.release_submission.is_some())
             && self.price_unit == PriceUnit::Currency
             && self.production_bond_nominal.is_none()
             && self.short_strategy.is_none()
@@ -1065,7 +1070,7 @@ impl PreparedOrder {
         // GetOrderState can omit timeInForce. The request ID binds
         // the retained instruction, but an explicit mismatch is fatal.
         anyhow::ensure!(
-            self.is_direct_immediate_limit()
+            self.is_cash_immediate_limit()
                 && raw
                     .get("timeInForce")
                     .is_none_or(|value| value == self.instruction.wire_time_in_force()),
@@ -2383,18 +2388,23 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
-    #[case(OrderType::LimitIfTouched, true, false, false)]
-    #[case(OrderType::MarketIfTouched, true, false, false)]
-    #[case(OrderType::StopLimit, false, false, false)]
-    #[case(OrderType::StopLimit, true, false, false)]
-    #[case(OrderType::StopMarket, true, false, false)]
-    #[case(OrderType::StopLimit, true, true, false)]
-    #[case(OrderType::StopLimit, true, false, true)]
+    #[case(OrderType::LimitIfTouched, true, false, false, TimeInForce::Day)]
+    #[case(OrderType::MarketIfTouched, true, false, false, TimeInForce::Day)]
+    #[case(OrderType::StopLimit, false, false, false, TimeInForce::Day)]
+    #[case(OrderType::StopLimit, true, false, false, TimeInForce::Day)]
+    #[case(OrderType::StopMarket, true, false, false, TimeInForce::Day)]
+    #[case(OrderType::StopLimit, true, true, false, TimeInForce::Day)]
+    #[case(OrderType::StopLimit, true, false, true, TimeInForce::Day)]
+    #[case(OrderType::StopLimit, true, false, false, TimeInForce::Ioc)]
+    #[case(OrderType::StopLimit, true, false, false, TimeInForce::Fok)]
+    #[case(OrderType::LimitIfTouched, true, false, false, TimeInForce::Ioc)]
+    #[case(OrderType::LimitIfTouched, true, false, false, TimeInForce::Fok)]
     fn emulated_moex_order_requires_release_and_risk_admission(
         #[case] kind: OrderType,
         #[case] restart: bool,
         #[case] cancel: bool,
         #[case] deny: bool,
+        #[case] tif: TimeInForce,
         #[values(false, true)] reconnect: bool,
     ) {
         let (verified, terms) = fixture();
@@ -2407,7 +2417,7 @@ pub(crate) mod tests {
             .instrument_id(id)
             .side(OrderSide::Buy)
             .quantity(Quantity::from(20))
-            .time_in_force(TimeInForce::Day)
+            .time_in_force(tif)
             .trigger_price(Price::from("100.00"))
             .emulation_trigger(TriggerType::BidAsk);
 
@@ -2551,6 +2561,40 @@ pub(crate) mod tests {
             );
         };
         let cached = cache.borrow().order_owned(&key).unwrap();
+        if tif != TimeInForce::Day {
+            let mut history = cached.events_ref().to_vec();
+            let OrderEventAny::Initialized(original) = &mut history[0] else {
+                panic!("missing original trigger");
+            };
+            original.time_in_force = TimeInForce::Day;
+            assert!(OrderAny::from_events(history.clone()).is_err());
+            // The live emulator prepends the held history without a database replay.
+            let release = history.pop().unwrap();
+            let mut inconsistent = OrderAny::try_from(released.order_init.clone()).unwrap();
+            let OrderAny::Limit(limit) = &mut inconsistent else {
+                panic!("expected a transformed limit");
+            };
+            assert_eq!(
+                history.pop().unwrap(),
+                OrderEventAny::Initialized(released.order_init.clone())
+            );
+            limit.prepend_events(history);
+            inconsistent.apply(release).unwrap();
+            assert!(validate_local_release(released, &inconsistent).is_err());
+            let mut production = released.clone();
+            assert!(
+                resolve_local_release(
+                    &mut production,
+                    &cached,
+                    &cache.borrow(),
+                    client,
+                    Environment::Production,
+                )
+                .unwrap()
+                .is_some()
+            );
+            assert_eq!(production.order_init.time_in_force, tif);
+        }
         let mut wire = released.clone();
         let mut altered = released.clone();
         altered.order_init.quantity = Quantity::from(10);
@@ -2634,7 +2678,13 @@ pub(crate) mod tests {
                 .is_err()
             );
             assert_eq!(body["orderType"], "ORDER_TYPE_LIMIT");
-            assert_eq!(body["timeInForce"], "TIME_IN_FORCE_DAY");
+            assert_eq!(cached.time_in_force(), tif);
+            assert_eq!(prepared.is_cash_immediate_limit(), tif != TimeInForce::Day);
+            assert_eq!(
+                body["timeInForce"],
+                prepared.instruction().wire_time_in_force()
+            );
+            prepared.validate().unwrap();
             assert_eq!(prepared.native_price(), Some(Decimal::new(10025, 2)));
         } else {
             assert_eq!(body["orderType"], "ORDER_TYPE_MARKET");

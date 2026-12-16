@@ -1841,8 +1841,14 @@ The native emulator releases a market or limit order through RiskEngine.
 Both T-Bank execution clients check the cached transformation and release
 events before removing trigger provenance from the outgoing limit request.
 All account, instrument and instruction restrictions still apply. In particular,
-production cash admission for local releases requires a DAY limit. A locally released market
-order cannot satisfy that constraint.
+production cash admission for local releases defaults to DAY limits.
+For a standalone stop-limit or limit-if-touched on a share or fund, set
+`time_in_force=TimeInForce.IOC` or `TimeInForce.FOK` on the original order.
+The emulator preserves that instruction through release. Production also
+requires the equity policy (`allow_immediate_limits=True` in Python),
+exposure limits and no working orders. The broker receives a limit only
+after the trigger. An unfilled cancellation does not rearm the stop.
+Locally released market orders remain unavailable in production.
 
 The [Python backtest](../../../python/tests/unit/adapters/russian/test_provider.py)
 checks one release and one fill across repeated quotes. Rust tests reconstruct
@@ -2036,7 +2042,7 @@ becomes ready. For a subsequent direct order, wait for the reported
 balance and position to reflect the fill and fees. A fill callback
 can precede the broker balance update.
 
-Sandbox DAY limits and direct share or fund IOC and FOK limits can execute
+Sandbox DAY limits and share or fund IOC and FOK limits can execute
 before the private NEW acknowledgement arrives. The journal keeps the fill
 when the request, account and venue order match a single complete
 allocation confirmed by Operations. This
@@ -2047,7 +2053,7 @@ cache. Recovery checks order state and costs twice before appending the
 verification record. Different fees, stages or order dates keep the
 account blocked. This recovery does not cover partial or multi-stage fills.
 
-A direct IOC can execute in several trades before the venue cancels
+An IOC can execute in several trades before the venue cancels
 the remainder. The canceled order report retains the executed quantity.
 After the journal confirms all trades and costs, a queued NEW or partial
 update cannot reopen the order. The order and request IDs, creation time,
