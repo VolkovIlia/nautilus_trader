@@ -705,8 +705,8 @@ impl PostgresCacheDatabase {
         // Share the fence with the producer, while the writer also checks
         // commands already admitted to the FIFO before a settlement failed.
         let mut buffer = WriteBuffer {
-            settlement_fence,
             write_failed,
+            settlement_fence,
             ..WriteBuffer::default()
         };
 
