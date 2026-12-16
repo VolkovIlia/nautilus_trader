@@ -2579,6 +2579,7 @@ class _CashBracket(Strategy):
     entry_price: Price | None
     entry_id: ClientOrderId
     amend: bool
+    shrink: bool
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.equity.id)
@@ -2618,17 +2619,25 @@ class _CashBracket(Strategy):
             and event.client_order_id == self.entry_id
             and event.price == Price.from_str("99.90")
         ):
-            self.modify_order(self.entry_id, price=Price.from_str("99.85"))
+            self.modify_order(
+                self.entry_id,
+                quantity=Quantity.from_int(10) if self.shrink else None,
+                price=Price.from_str("99.85"),
+            )
 
 
 @pytest.mark.parametrize("bid", ["98.00", "102.00"])
 @pytest.mark.parametrize("require_closed", [False, True])
-@pytest.mark.parametrize(("limit", "amend"), [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    ("limit", "amend", "shrink"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+)
 def test_provider_equity_cash_bracket_closes_only_its_entry(
     bid: str,
     require_closed: bool,
     limit: bool,
     amend: bool,
+    shrink: bool,
 ) -> None:
     """
     Run the native entry and its two protective orders across a full price reversal.
@@ -2662,6 +2671,7 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(
         engine.add_instrument(equity)
         strategy = _CashBracket(StrategyConfig())
         strategy.amend = amend
+        strategy.shrink = shrink
         strategy.entry_price = Price.from_str("99.95" if amend else "100.01") if limit else None
         strategy.equity = equity
         strategy.execution_client = ClientId("MOEX")
@@ -2699,7 +2709,8 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(
         elif limit:
             assert parent.price == strategy.entry_price
         assert parent.status == OrderStatus.FILLED
-        assert parent.filled_qty.as_decimal() == 20
+        assert parent.filled_qty.as_decimal() == (10 if shrink else 20)
+        assert parent.quantity == parent.filled_qty
         assert closed.filled_qty == parent.filled_qty
         assert closed.is_reduce_only
         assert closed.position_id == parent.position_id

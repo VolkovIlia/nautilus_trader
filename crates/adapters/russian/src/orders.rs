@@ -1380,10 +1380,22 @@ impl PreparedOrder {
                 && cached.order_list_id() == cached.init_event().order_list_id
                 && !cached.is_reduce_only()
                 && quantity < cached.quantity();
+            let bracket_reduction = cached.contingency_type() == Some(ContingencyType::Oto)
+                && cached.order_list_id().is_some()
+                && cached.order_list_id() == cached.init_event().order_list_id
+                && cached.is_buy()
+                && !cached.is_reduce_only()
+                && matches!(
+                    verified.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund
+                )
+                && cached.account_id() == Some(Environment::Sandbox.account_id(&self.account)?)
+                && quantity < cached.quantity();
             anyhow::ensure!(
                 cached.parent_order_id().is_none()
-                    && cached.contingency_type().is_none()
-                    && (cached.order_list_id().is_none() || list_reduction)
+                    && (bracket_reduction
+                        || (cached.contingency_type().is_none()
+                            && (cached.order_list_id().is_none() || list_reduction)))
                     && cached.exec_algorithm_id().is_none()
                     && (!cached.is_reduce_only() || quantity < cached.quantity()),
                 "cannot resize linked orders or enlarge a reduce-only sale"
@@ -1430,7 +1442,7 @@ impl PreparedOrder {
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
                 && original.bracket_submission.as_ref().is_none_or(|entry| {
-                    self.lots == original.lots
+                    self.lots <= original.lots
                         && self.terms_id == original.terms_id
                         && self
                             .native_price
@@ -2891,7 +2903,8 @@ pub(crate) mod tests {
         );
     }
 
-    fn reprice_bracket(
+    fn amend_bracket(
+        entry: Entry,
         cache: &mut Cache,
         mut journal: OrderJournal,
         path: &std::path::Path,
@@ -2920,7 +2933,11 @@ pub(crate) mod tests {
         };
         journal.observe(prior.clone()).unwrap();
 
-        for (price, venue) in [("100.15", "V-2"), ("100.05", "V-3")] {
+        for (i, (price, venue)) in [("100.15", "V-2"), ("100.05", "V-3")]
+            .into_iter()
+            .enumerate()
+        {
+            let reduce = matches!(entry, Entry::Reduced(step) if i == step);
             let native = cache.order_owned(&id).unwrap();
             verify_bracket_amendment(&journal, &native, cache, client, account).unwrap();
             let command = ModifyOrder::new(
@@ -2930,8 +2947,8 @@ pub(crate) mod tests {
                 native.instrument_id(),
                 id,
                 native.venue_order_id(),
-                None,
-                Some(Price::from(price)),
+                reduce.then(|| Quantity::from(10)),
+                (!(reduce && i == 0)).then(|| Price::from(price)),
                 None,
                 UUID4::new(),
                 13.into(),
@@ -2943,17 +2960,23 @@ pub(crate) mod tests {
                 original.prepare_replacement(cmd, &native, verified, terms, 13.into(), 10)
             };
             let mut resize = command.clone();
-            resize.quantity = Some(Quantity::from(10));
+            resize.quantity = Some(Quantity::from(if native.quantity() == Quantity::from(10) {
+                20
+            } else {
+                30
+            }));
             assert!(prepare(&resize).is_err());
             let mut crossed = command.clone();
             crossed.price = Some(Price::from("98.00"));
             let invalid = prepare(&crossed);
             let revised = prepare(&command).unwrap();
-            assert_eq!(revised.lots(), 2);
+            let lots = if reduce { 1 } else { prior.lots_requested };
+            assert_eq!(revised.lots(), lots);
             let body = revised
                 .replace_body(original, &prior.venue_order_id)
                 .unwrap();
             assert_eq!(body["orderId"], prior.venue_order_id);
+            assert_eq!(body["quantity"], lots.to_string());
             assert_eq!(body["confirmMarginTrade"], false);
             let mut forged = revised.clone();
             forged.price_nanos = Some(97_000_000_000);
@@ -2963,19 +2986,50 @@ pub(crate) mod tests {
                 assert!(invalid.is_err());
             } else {
                 // Only the journal has access to the first stop on a later revision.
+                let crossed = invalid.unwrap();
+                let result = if reduce {
+                    journal.admit_bracket_reduction(
+                        prior.request_id,
+                        crossed,
+                        parent.order_list_id().unwrap(),
+                        parent.init_id(),
+                    )
+                } else {
+                    journal.admit_replace(prior.request_id, crossed)
+                };
+                assert!(result.is_err());
+            }
+
+            if reduce {
+                let list = parent.order_list_id().unwrap();
                 assert!(
                     journal
-                        .admit_replace(prior.request_id, invalid.unwrap())
+                        .admit_replace(prior.request_id, revised.clone())
                         .is_err()
                 );
+                assert!(
+                    journal
+                        .admit_bracket_reduction(
+                            prior.request_id,
+                            revised.clone(),
+                            list,
+                            UUID4::new()
+                        )
+                        .is_err()
+                );
+                journal
+                    .admit_bracket_reduction(prior.request_id, revised, list, parent.init_id())
+                    .unwrap();
+            } else {
+                journal.admit_replace(prior.request_id, revised).unwrap();
             }
-            journal.admit_replace(prior.request_id, revised).unwrap();
             drop(journal);
             journal = OrderJournal::reopen(path, "account").unwrap();
             assert!(verify_bracket_amendment(&journal, &native, cache, client, account).is_err());
             let next = BrokerOrderObservation {
                 request_id: command.command_id,
                 venue_order_id: venue.into(),
+                lots_requested: lots,
                 ..prior.clone()
             };
             journal.observe(next.clone()).unwrap();
@@ -2988,8 +3042,11 @@ pub(crate) mod tests {
             let updates = retained_replacement_updates(&journal, next.request_id, &native).unwrap();
             assert_eq!(updates.len(), 1);
             let applied = cache.update_order(&updates[0]).unwrap();
-            assert_eq!(applied.price(), command.price);
-            assert_eq!(applied.quantity(), parent.quantity());
+            assert_eq!(applied.price(), command.price.or(native.price()));
+            assert_eq!(
+                applied.quantity(),
+                command.quantity.unwrap_or(native.quantity())
+            );
             prior = next;
         }
         drop(journal);
@@ -3001,6 +3058,14 @@ pub(crate) mod tests {
         for update in updates {
             restored.apply(update).unwrap();
         }
+        assert_eq!(
+            restored.quantity(),
+            Quantity::from(if matches!(entry, Entry::Reduced(_)) {
+                10
+            } else {
+                20
+            })
+        );
         assert_eq!(restored.price(), Some(Price::from("100.05")));
         assert!(
             retained_replacement_updates(&journal, prior.request_id, &restored)
@@ -3062,9 +3127,10 @@ pub(crate) mod tests {
             amount_nanos: 10_000_000,
             currency: rub,
         };
+        let lots = journal.order(request).unwrap().lots();
         let stage = BrokerFillStage {
             trade_id: "T-ENTRY".into(),
-            lots: 2,
+            lots,
             price: ExactMoney {
                 amount_nanos: 100_000_000_000,
                 currency: rub,
@@ -3076,8 +3142,8 @@ pub(crate) mod tests {
                 request_id: request,
                 venue_order_id: venue.clone(),
                 status: BrokerOrderStatus::Filled,
-                lots_requested: 2,
-                lots_executed: 2,
+                lots_requested: lots,
+                lots_executed: lots,
                 actual_commission: Some(fee),
                 stages: vec![stage.clone()],
                 observed_at: 15.into(),
@@ -3099,7 +3165,11 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(!ready(&pending, journal, cache));
-        let cash = "2999.99 RUB".parse::<Money>().unwrap();
+        let cash = match lots {
+            1 => Money::from("3999.99 RUB"),
+            2 => Money::from("2999.99 RUB"),
+            _ => panic!("unexpected fill size"),
+        };
         let balance = AccountBalance::new_checked(cash, Money::zero(rub), cash).unwrap();
         let settled = CashCut::capture(journal, balance);
         assert!(!ready(&settled, journal, cache));
@@ -3204,11 +3274,32 @@ pub(crate) mod tests {
         run_cash_bracket(bid, leg, false, false, Some(bid), false, Entry::Repriced);
     }
 
+    #[rstest::rstest]
+    #[case("98.00", 1)]
+    #[case("102.00", 2)]
+    fn cash_bracket_releases_only_reduced_fills(
+        #[case] bid: &str,
+        #[case] leg: usize,
+        #[values(0, 1)] step: usize,
+        #[values(false, true)] restart: bool,
+    ) {
+        run_cash_bracket(
+            bid,
+            leg,
+            restart,
+            false,
+            Some(bid),
+            false,
+            Entry::Reduced(step),
+        );
+    }
+
     #[derive(Clone, Copy)]
     enum Entry {
         Market,
         Limit,
         Repriced,
+        Reduced(usize),
     }
 
     fn run_cash_bracket(
@@ -3232,7 +3323,8 @@ pub(crate) mod tests {
         use crate::bracket::resolve_cash_order;
 
         let defer = terminal_bid.is_some();
-        let settle = defer && !partial && !restart;
+        let reduced = matches!(entry_kind, Entry::Reduced(_));
+        let settle = defer && !partial && (!restart || reduced);
 
         let (verified, terms) = fixture();
         let id = terms.instrument;
@@ -3379,8 +3471,9 @@ pub(crate) mod tests {
             .order_owned(&parent.client_order_id())
             .unwrap();
 
-        let accepted = if matches!(entry_kind, Entry::Repriced) {
-            journal = reprice_bracket(
+        let accepted = if matches!(entry_kind, Entry::Repriced | Entry::Reduced(_)) {
+            journal = amend_bracket(
+                entry_kind,
                 &mut cache.borrow_mut(),
                 journal,
                 &path,
@@ -3404,7 +3497,7 @@ pub(crate) mod tests {
             Some(TradeId::from("T-ENTRY")),
             Some(position_id),
             Some(Price::from("100.00")),
-            Some(Quantity::from(if partial { 10 } else { 20 })),
+            Some(Quantity::from(if partial || reduced { 10 } else { 20 })),
             None,
             Some(if settle {
                 "0.01 RUB".parse().unwrap()
@@ -3594,7 +3687,11 @@ pub(crate) mod tests {
         let body = prepared.request_body().unwrap();
         assert_eq!(
             body["quantity"],
-            if partial && !complete { "1" } else { "2" }
+            if reduced || (partial && !complete) {
+                "1"
+            } else {
+                "2"
+            }
         );
         assert_eq!(body["confirmMarginTrade"], false);
         assert!(

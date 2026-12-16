@@ -2420,11 +2420,21 @@ impl SandboxOrderClient {
 
         let target = original.request_id();
         let initial = self.journal.submission_intent(target)?;
+        if let Some(entry) = &initial.bracket_submission {
+            initial.retained_event(cached)?;
+            revised.validate_replacement(initial)?;
+            anyhow::ensure!(
+                self.environment() == Environment::Sandbox
+                    && self.class_terms.is_none()
+                    && revised.lots() <= original.lots(),
+                "cannot enlarge a sandbox bracket entry"
+            );
+            return Ok((revised.lots() < original.lots()).then_some((entry.list, cached.init_id())));
+        }
+
         if initial.list_submission().is_none() {
             anyhow::ensure!(
-                cached.order_list_id().is_none()
-                    || initial.bracket_submission.is_some()
-                    || initial.release_submission().is_some(),
+                cached.order_list_id().is_none() || initial.release_submission().is_some(),
                 "unexpected list identity"
             );
             return Ok(None);
@@ -2525,11 +2535,6 @@ impl SandboxOrderClient {
             bracket == (cached.contingency_type() == Some(ContingencyType::Oto)),
             "replacement bracket ownership mismatch"
         );
-
-        if bracket {
-            initial.retained_event(cached)?;
-            revised.validate_replacement(initial)?;
-        }
 
         if revised.lots() > original.lots() {
             // Require capacity for the entire larger order without assuming
@@ -2683,7 +2688,15 @@ impl SandboxOrderClient {
         self.apply_short_consent(&revised, &mut body)?;
 
         if let Some((list, init)) = reduction {
-            if self.class_terms.is_some() {
+            if self
+                .journal
+                .submission_intent(target)?
+                .bracket_submission
+                .is_some()
+            {
+                self.journal
+                    .admit_bracket_reduction(target, revised, list, init)?;
+            } else if self.class_terms.is_some() {
                 self.journal
                     .admit_class_list_reduction(target, revised, list, init)?;
             } else {

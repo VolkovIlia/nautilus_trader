@@ -243,8 +243,10 @@ pub(crate) fn resolve_cash_order(
                     account,
                 )?;
                 anyhow::ensure!(
-                    parent.price().map(|price| price.as_decimal()) == opening.native_price(),
-                    "bracket exit differs from confirmed entry price"
+                    parent.price().map(|price| price.as_decimal()) == opening.native_price()
+                        && parent.quantity().as_decimal()
+                            == opening.native_units(opening.lots())?.into(),
+                    "bracket exit differs from confirmed entry terms"
                 );
 
                 if initial.request_id() != request {
@@ -327,7 +329,7 @@ pub(crate) fn verify_bracket_amendment(
             && journal.unconfirmed_replacement().is_none()
             && initial.instruction() == orders::OrderInstruction::LimitDay
             && order.filled_qty().is_zero()
-            && order.quantity() == order.init_event().quantity
+            && order.quantity() <= order.init_event().quantity
             && matches!(
                 order.status(),
                 OrderStatus::Accepted | OrderStatus::PendingUpdate
@@ -349,7 +351,7 @@ pub(crate) fn verify_bracket_amendment(
         anyhow::ensure!(
             child.status() == OrderStatus::Initialized
                 && child.events_ref().len() == 1
-                && child.quantity() == order.quantity()
+                && child.quantity() == order.init_event().quantity
                 && child.is_reduce_only()
                 && child.emulation_trigger() == child.init_event().emulation_trigger
                 && child.trigger_price() == child.init_event().trigger_price
@@ -468,6 +470,7 @@ fn resolve_bracket(
     let first = cache.try_order_owned(&a)?;
     let second = cache.try_order_owned(&b)?;
     for (id, sibling, leg) in [(a, b, &first), (b, a, &second)] {
+        // Held children keep their original size until the parent fills.
         let init = leg.init_event();
         anyhow::ensure!(
             cache.client_id(&id) == Some(&client)
@@ -491,7 +494,8 @@ fn resolve_bracket(
                 && leg.account_id().is_none()
                 && leg.venue_order_id().is_none()
                 && leg.filled_qty().is_zero()
-                && init.quantity == parent.quantity()
+                && init.quantity == parent.init_event().quantity
+                && parent.quantity() <= parent.init_event().quantity
                 && matches!(
                     init.emulation_trigger,
                     Some(TriggerType::Default | TriggerType::BidAsk | TriggerType::LastPrice)

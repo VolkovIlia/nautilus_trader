@@ -1641,13 +1641,19 @@ strictly between the stop and target. The sandbox client requires an active
 exchange session, a flat instrument and no other working orders. A working
 entry can be canceled. Use the strategy's standard `modify_order` to lower
 the price of an unfilled DAY limit while both original exits are still held.
-The new price must stay above the stop. Quantity, lot size and dated terms
-must remain unchanged. Other submissions cannot share this working entry.
+The new price must stay above the stop. You can also reduce the unfilled
+entry in whole lots, with or without a price change. For example, use
+`self.modify_order(entry_id, quantity=Quantity.from_int(10))` to reduce
+a 20-unit entry to one 10-unit lot. The entry cannot grow again. Lot size
+and dated terms must remain unchanged. Other submissions cannot share
+this working entry. Older clients cannot replay a journal containing
+a `ReduceBracketEntry` record.
 
 Each replacement must reconcile the previous cancellation and the new
 broker order. After a restart, the execution client replays missing price
-updates in order and verifies both protective orders against the original
-submission. Exit admission checks the final venue ID, price and executed
+and quantity updates in order and verifies both protective orders against
+the original submission. The held exits keep their original instructions
+until the entry fills. Exit admission checks the final venue ID, price and executed
 quantity against the confirmed revision. A pending replacement or a
 partially filled entry cannot be repriced.
 

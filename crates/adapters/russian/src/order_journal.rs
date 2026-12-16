@@ -71,6 +71,12 @@ enum Record {
         list: OrderListId,
         init: UUID4,
     },
+    ReduceBracketEntry {
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
+    },
     ReduceClassListMember {
         target: UUID4,
         order: PreparedOrder,
@@ -1966,6 +1972,21 @@ impl OrderJournal {
         })
     }
 
+    pub(crate) fn admit_bracket_reduction(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::ReduceBracketEntry {
+            target,
+            order,
+            list,
+            init,
+        })
+    }
+
     pub(crate) fn admit_class_list_reduction(
         &mut self,
         target: UUID4,
@@ -2655,6 +2676,7 @@ impl OrderJournal {
             }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
+            | Record::ReduceBracketEntry { target, order, .. }
             | Record::ReduceClassListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 self.require_consistent_executions()?;
@@ -2715,6 +2737,24 @@ impl OrderJournal {
                                 && initial.production_bond_nominal().is_none())
                             && order.terms_id() == initial.terms_id(),
                         "replacement changes retained list scope or terms"
+                    );
+                }
+
+                if let Record::ReduceBracketEntry { list, init, .. } = record {
+                    let entry = initial
+                        .bracket_submission
+                        .as_ref()
+                        .context("missing original bracket entry")?;
+                    anyhow::ensure!(
+                        entry.list == *list
+                            && entry.event.causation_id == Some(*init)
+                            && order.lots() < original.order.lots(),
+                        "invalid bracket entry reduction"
+                    );
+                } else if initial.bracket_submission.is_some() {
+                    anyhow::ensure!(
+                        order.lots() == original.order.lots(),
+                        "replacement changes retained bracket size"
                     );
                 }
 
@@ -3311,6 +3351,7 @@ impl OrderJournal {
             }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
+            | Record::ReduceBracketEntry { target, order, .. }
             | Record::ReduceClassListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 let request = order.request_id();
