@@ -33,6 +33,7 @@ from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
+from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.backtest import BacktestDataConfig
@@ -2842,6 +2843,44 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
+    """
+    Query a closed journal without a token and reject mismatched or truncated records.
+    """
+    path = tmp_path / "offline.jsonl"
+    journal = TBankOrderJournal(path, "demo-42")
+    with pytest.raises(RuntimeError):
+        journal.read_order_status_reports()
+    assert not path.exists()
+    TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]").create_journal()
+    original = path.read_bytes()
+    mode = path.stat().st_mode
+    path.chmod(0o400)
+    try:
+        assert journal.read_order_status_reports() == []
+        assert journal.read_order_status_reports(open_only=True) == []
+        assert journal.read_fill_reports() == []
+        with pytest.raises(RuntimeError, match="invalid retained order query"):
+            journal.read_order_status_reports(start_ns=20, end_ns=10)
+        with pytest.raises(RuntimeError, match="invalid T-Bank fill query"):
+            journal.read_fill_reports(start_ns=20, end_ns=10)
+        with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+            TBankOrderJournal(path, "other").read_order_status_reports()
+        with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+            TBankOrderJournal(
+                path,
+                "demo-42",
+                production_instrument=InstrumentId.from_str("SBER-TQBR.MOEX"),
+            ).read_fill_reports()
+        assert path.read_bytes() == original
+    finally:
+        path.chmod(mode)
+    path.write_bytes(original[:-1])
+    with pytest.raises(RuntimeError, match="truncated journal tail"):
+        journal.read_order_status_reports()
+    assert path.read_bytes() == original[:-1]
 
 
 def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) -> None:

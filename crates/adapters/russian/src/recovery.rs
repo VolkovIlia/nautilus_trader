@@ -34,21 +34,19 @@ pub(crate) fn retained_submission(
     journal.require_consistent_executions()?;
     let request = journal
         .request_for_client(order.client_order_id())
-        .context("missing retained sandbox request")?;
-    let intent = journal
-        .order(request)
-        .context("missing retained sandbox intent")?;
+        .context("missing retained request")?;
+    let intent = journal.order(request).context("missing retained intent")?;
     let Some(event) = intent.retained_event(order)? else {
         return Ok(None);
     };
     let observed = journal
         .latest(request)
-        .context("missing sandbox order status")?;
+        .context("missing retained order status")?;
     let mut expected = order_report(event.account_id, intent, observed)?;
     expected.report_id = report.report_id;
     anyhow::ensure!(
         &expected == report,
-        "broker report differs from retained sandbox submission"
+        "broker report differs from retained submission"
     );
     Ok(Some(event))
 }
@@ -675,7 +673,14 @@ pub(crate) fn capture_retained_orders(
             "new command already has a retained broker intent"
         );
         let order = cache.try_order_owned(&order_id)?;
-        verify_cash_submission(intent, &order, cache, trader, client, account)?;
+        verify_cash_submission(
+            journal.submission_intent(id)?,
+            &order,
+            cache,
+            trader,
+            client,
+            account,
+        )?;
         anyhow::ensure!(
             cache.client_id(&order_id) == Some(&client)
                 && order.trader_id() == trader

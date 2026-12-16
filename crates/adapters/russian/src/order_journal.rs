@@ -358,8 +358,32 @@ impl OrderJournal {
         account: &str,
         production_instrument: Option<InstrumentId>,
     ) -> anyhow::Result<Self> {
+        Self::load_scoped(path, account, production_instrument, &open_options())
+    }
+
+    // Offline queries use exactly the writer's validation and lock, but
+    // require only read access and never create or append to the file.
+    fn read_scoped(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Self> {
+        Self::load_scoped(
+            path,
+            account,
+            production_instrument,
+            OpenOptions::new().read(true),
+        )
+    }
+
+    fn load_scoped(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        options: &OpenOptions,
+    ) -> anyhow::Result<Self> {
         segment(account)?;
-        let file = open_options().open(path)?;
+        let file = options.open(path)?;
         file.try_lock().context("journal already owned")?;
         let size = file.metadata()?.len();
         anyhow::ensure!(size > 0 && size <= MAX_BYTES, "invalid journal size");
@@ -653,8 +677,7 @@ impl OrderJournal {
         production_instrument: Option<InstrumentId>,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        Self::reopen_scoped(path, account, production_instrument)?
-            .retained_order_status_reports(cmd)
+        Self::read_scoped(path, account, production_instrument)?.retained_order_status_reports(cmd)
     }
 
     /// Return the most recent durable observation per native order without a broker RPC.
@@ -724,7 +747,7 @@ impl OrderJournal {
         production_instrument: Option<InstrumentId>,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        Self::reopen_scoped(path, account, production_instrument)?.retained_fill_reports(cmd)
+        Self::read_scoped(path, account, production_instrument)?.retained_fill_reports(cmd)
     }
 
     /// Reopen a sandbox or production journal and include the verified opening executions.
@@ -740,7 +763,7 @@ impl OrderJournal {
         cmd: &GenerateFillReports,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
-        Self::reopen_scoped(path, account, production_instrument)?
+        Self::read_scoped(path, account, production_instrument)?
             .retained_fill_reports_with_opening(cmd, instruments)
     }
 
@@ -989,7 +1012,7 @@ impl OrderJournal {
         instruments: &[crate::provider::VerifiedInstrument],
         include_opening: bool,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        Self::reopen_scoped(path, account, production_instrument)?.execution_facts_for_scope(
+        Self::read_scoped(path, account, production_instrument)?.execution_facts_for_scope(
             cmd,
             Some(instruments),
             include_opening,
@@ -1033,7 +1056,7 @@ impl OrderJournal {
         include_opening: bool,
         terms: &TermsBook,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        Self::reopen(path, account)?.execution_facts_for_scope(
+        Self::read_scoped(path, account, None)?.execution_facts_for_scope(
             cmd,
             Some(instruments),
             include_opening,
@@ -1897,6 +1920,15 @@ impl OrderJournal {
         self.replacements.get(&request_id).copied()
     }
 
+    // A replacement has a new request ID, but only the original submit
+    // owns the initialization event. Links point to earlier admitted IDs.
+    pub(crate) fn submission_intent(&self, mut request: UUID4) -> anyhow::Result<&PreparedOrder> {
+        while let Some(previous) = self.replacement_target(request) {
+            request = previous;
+        }
+        self.order(request).context("missing initial order intent")
+    }
+
     pub(crate) fn admit_replace(
         &mut self,
         target: UUID4,
@@ -2511,11 +2543,22 @@ impl OrderJournal {
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 let mut shared = false;
 
-                if self.production_instrument.is_some() {
+                if let Some(event) = order
+                    .direct_submission()
+                    .or_else(|| order.list_submission().map(|(_, event)| event))
+                {
+                    let environment = if self.production_instrument.is_some() {
+                        crate::tbank::Environment::Production
+                    } else {
+                        crate::tbank::Environment::Sandbox
+                    };
                     anyhow::ensure!(
-                        order.direct_submission().is_none() && order.list_submission().is_none(),
-                        "sandbox submission in production journal"
+                        event.account_id == environment.account_id(&self.account)?,
+                        "submission account differs from journal environment"
                     );
+                }
+
+                if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
@@ -4144,6 +4187,7 @@ mod tests {
         );
         assert_eq!(journal.request_for_venue("original"), Some(a));
         assert_eq!(journal.request_for_venue("replacement"), Some(b));
+        assert_eq!(journal.submission_intent(b).unwrap(), &original);
         let reports = journal.retained_order_status_reports(&query).unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].client_order_id, Some(original.client_order_id()));

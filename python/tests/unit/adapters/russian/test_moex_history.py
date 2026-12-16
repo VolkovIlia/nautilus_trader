@@ -262,6 +262,8 @@ async def test_live_node_delivers_iss_history_after_request_end(
         **options,
     )
 
+    assert config.cache_directory == tmp_path
+    assert config.offline is True
     node = (
         LiveNode.builder("MOEX-ISS", TraderId("ISS-042"), Environment.SANDBOX)
         .with_reconciliation(False)
@@ -295,6 +297,63 @@ def _schedule(sessions, *, reject_outside_session=False):
         [(opening, close, _ns(0), "b" * 64) for opening, close in sessions],
         reject_outside_session=reject_outside_session,
     )
+
+
+def test_data_config_readback_preserves_calendar_policy() -> None:
+    """
+    Recover the configured sessions from both native data client configurations.
+    """
+    calendar = _schedule([(_ns(0), _ns(2))])
+    instruments = [(MAPPING, SECURITY)]
+    plain = MoexDataClientConfig(instruments)
+    assert plain.calendars is None
+    assert plain.cache_directory is None
+    assert plain.terms_json is None
+    assert plain.volume_units is None
+    assert plain.offline is False
+
+    moex = MoexDataClientConfig(
+        instruments,
+        timeout_secs=12,
+        max_pages=7,
+        terms_json=_dated_terms(),
+        volume_units=["lots"],
+        calendars=[calendar],
+    )
+
+    assert moex.timeout_secs == 12
+    assert moex.max_pages == 7
+    assert moex.terms_json == _dated_terms()
+    assert moex.volume_units == ["lots"]
+    assert isinstance(moex.instruments[0][0], RussianBarMapping)
+    assert isinstance(moex.instruments[0][1], MoexSecurity)
+    with pytest.raises(ValueError, match="duplicate ISS volume mapping"):
+        MoexDataClientConfig(
+            instruments * 2,
+            terms_json=_dated_terms(),
+            volume_units=["lots", "native"],
+        )
+
+    tbank = TBankDataClientConfig(
+        [(MAPPING, "share-uid")],
+        "sandbox",
+        "test-token",
+        calendars=moex.calendars,
+    )
+
+    for source in (moex, tbank):
+        calendars = source.calendars
+        assert calendars is not None
+        restored = calendars.pop()
+        assert len(source.calendars) == 1
+        report = restored.assess(
+            [],
+            board="TQBR",
+            start_ns=_ns(0),
+            end_ns=_ns(5),
+            as_of_ns=_ns(5) + 1000,
+        )
+        assert report.missing_full_slots == [_ns(1), _ns(2)]
 
 
 def test_calendar_breaks_partial_sessions_and_cutoff() -> None:

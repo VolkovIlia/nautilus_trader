@@ -1453,26 +1453,28 @@ impl PyRussianTradingCalendar {
     }
 }
 
-fn calendar_policies(
+fn checked_calendars(
     calendars: Option<Vec<PyRussianTradingCalendar>>,
-) -> PyResult<HashMap<BarType, CalendarPolicy>> {
-    let mut result = HashMap::new();
-
-    for calendar in calendars.unwrap_or_default() {
-        if result
-            .insert(calendar.mapping.bar_type, calendar.policy)
-            .is_some()
-        {
+) -> PyResult<Option<Vec<PyRussianTradingCalendar>>> {
+    let mut seen = std::collections::HashSet::new();
+    for calendar in calendars.iter().flatten() {
+        if !seen.insert(calendar.mapping.bar_type) {
             return Err(to_pyvalue_err("duplicate calendar policy"));
         }
     }
-    Ok(result)
+    Ok(calendars)
 }
 
 fn with_calendars(
     base: Box<dyn ClientConfig>,
-    calendars: HashMap<BarType, CalendarPolicy>,
+    calendars: Option<Vec<PyRussianTradingCalendar>>,
 ) -> Box<dyn ClientConfig> {
+    let calendars: HashMap<_, _> = calendars
+        .unwrap_or_default()
+        .into_iter()
+        .map(|calendar| (calendar.mapping.bar_type, calendar.policy))
+        .collect();
+
     if calendars.is_empty() {
         base
     } else {
@@ -1490,7 +1492,7 @@ fn with_calendars(
     from_py_object
 )]
 pub struct TBankDataClientConfig {
-    calendars: HashMap<BarType, CalendarPolicy>,
+    calendars: Option<Vec<PyRussianTradingCalendar>>,
     provider: Option<PyTBankInstrumentProvider>,
     instruments: Vec<(BarMapping, String)>,
     environment: Environment,
@@ -1502,7 +1504,7 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
     fn from(config: TBankDataConfig) -> Self {
         Self {
             provider: None,
-            calendars: HashMap::new(),
+            calendars: None,
             instruments: config.instruments,
             environment: config.environment,
             token: config.token,
@@ -1525,7 +1527,7 @@ impl TBankDataClientConfig {
         calendars: Option<Vec<PyRussianTradingCalendar>>,
     ) -> PyResult<Self> {
         Ok(Self {
-            calendars: calendar_policies(calendars)?,
+            calendars: checked_calendars(calendars)?,
             provider,
             instruments: instruments
                 .into_iter()
@@ -1562,6 +1564,11 @@ impl TBankDataClientConfig {
     fn timeout_secs(&self) -> u64 {
         self.timeout_secs
     }
+
+    #[getter]
+    fn calendars(&self) -> Option<Vec<PyRussianTradingCalendar>> {
+        self.calendars.clone()
+    }
 }
 
 /// Board-specific ISS history for `LiveNode`. Dated terms require one explicit
@@ -1574,8 +1581,9 @@ impl TBankDataClientConfig {
     frozen,
     from_py_object
 )]
-struct PyMoexDataClientConfig {
-    calendars: HashMap<BarType, CalendarPolicy>,
+pub struct MoexDataClientConfig {
+    terms_json: Option<String>,
+    calendars: Option<Vec<PyRussianTradingCalendar>>,
     base: MoexDataConfig,
     dated: Option<(
         std::sync::Arc<TermsBook>,
@@ -1586,7 +1594,7 @@ struct PyMoexDataClientConfig {
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl PyMoexDataClientConfig {
+impl MoexDataClientConfig {
     #[new]
     #[pyo3(signature=(instruments,timeout_secs=30,max_pages=40,*,terms_json=None,volume_units=None,cache_directory=None,offline=false,calendars=None))]
     #[expect(
@@ -1617,7 +1625,9 @@ impl PyMoexDataClientConfig {
 
                 for ((mapping, _), unit) in instruments.iter().zip(units) {
                     let unit = iss_volume_unit(&unit)?;
-                    volume_units.insert(mapping.inner.bar_type, unit);
+                    if volume_units.insert(mapping.inner.bar_type, unit).is_some() {
+                        return Err(to_pyvalue_err("duplicate ISS volume mapping"));
+                    }
                 }
                 Some((std::sync::Arc::new(terms), volume_units))
             }
@@ -1637,14 +1647,77 @@ impl PyMoexDataClientConfig {
         };
         Ok(Self {
             base,
+            terms_json: terms_json.map(str::to_owned),
             dated,
             history,
-            calendars: calendar_policies(calendars)?,
+            calendars: checked_calendars(calendars)?,
         })
+    }
+    #[getter]
+    fn instruments(&self) -> Vec<(PyRussianBarMapping, PyMoexSecurity)> {
+        self.base
+            .instruments
+            .iter()
+            .map(|(mapping, security)| {
+                (
+                    PyRussianBarMapping { inner: *mapping },
+                    PyMoexSecurity {
+                        inner: security.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn timeout_secs(&self) -> u64 {
+        self.base.timeout_secs
+    }
+
+    #[getter]
+    fn max_pages(&self) -> usize {
+        self.base.max_pages
+    }
+
+    #[getter]
+    fn terms_json(&self) -> Option<&str> {
+        self.terms_json.as_deref()
+    }
+
+    #[getter]
+    fn volume_units(&self) -> Option<Vec<&'static str>> {
+        let (_, units) = self.dated.as_ref()?;
+        self.base
+            .instruments
+            .iter()
+            .map(|(mapping, _)| {
+                Some(match units.get(&mapping.bar_type)? {
+                    IssVolumeUnit::Native => "native",
+                    IssVolumeUnit::Lots => "lots",
+                })
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn cache_directory(&self) -> Option<PathBuf> {
+        self.history
+            .as_ref()
+            .map(|history| history.cache.directory().to_path_buf())
+    }
+
+    #[getter]
+    fn offline(&self) -> bool {
+        self.history.as_ref().is_some_and(|history| history.offline)
+    }
+
+    #[getter]
+    fn calendars(&self) -> Option<Vec<PyRussianTradingCalendar>> {
+        self.calendars.clone()
     }
 }
 
-impl PyMoexDataClientConfig {
+impl MoexDataClientConfig {
     fn into_config(self) -> Box<dyn ClientConfig> {
         if let Some((terms, volume_units)) = self.dated {
             let base = MoexDatedDataConfig {
@@ -1771,6 +1844,83 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
+/// Offline T-Bank journal queries without a broker connection or token.
+/// Each call exclusively locks an existing journal and releases it on return.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOrderJournal",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankOrderJournal {
+    path: PathBuf,
+    account: String,
+    production_instrument: Option<InstrumentId>,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOrderJournal {
+    /// Supply the original first production instrument, or omit it for sandbox.
+    #[new]
+    #[pyo3(signature = (journal_path, broker_account, *, production_instrument=None))]
+    fn new(
+        journal_path: PathBuf,
+        broker_account: String,
+        production_instrument: Option<InstrumentId>,
+    ) -> Self {
+        Self {
+            path: journal_path,
+            account: broker_account,
+            production_instrument,
+        }
+    }
+
+    /// Read each local order's latest status. Bounds select terminal observations.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
+    fn read_order_status_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        open_only: bool,
+    ) -> PyResult<Vec<OrderStatusReport>> {
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, open_only);
+        py.detach(|| {
+            OrderJournal::read_order_status_reports(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+                &cmd,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read final local fills with inclusive trade-time bounds. Excludes opening history.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    fn read_fill_reports(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Vec<FillReport>> {
+        let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
+        py.detach(|| {
+            OrderJournal::read_fill_reports(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+                &cmd,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+}
+
 /// Checked, non-atomic positions and portfolio observations from one sandbox account.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -1893,7 +2043,6 @@ impl PyTBankSandboxAccount {
 )]
 pub struct TBankSandboxExecutionClientConfig {
     derivative_recovery: bool,
-    #[pyo3(get)]
     max_short_lots: Option<i64>,
     reconciliation: TBankReconciliationConfig,
     terms: Vec<DatedTerms>,
@@ -1903,6 +2052,11 @@ pub struct TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    #[getter]
+    fn max_short_lots(&self) -> Option<i64> {
+        self.max_short_lots
+    }
+
     /// Derive fixed-grid bar and quote mappings from the verified execution inventory.
     #[expect(
         clippy::needless_pass_by_value,
@@ -2548,7 +2702,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRussianTradingCalendar>()?;
     m.add_class::<PyRussianBarCoverage>()?;
     m.add_class::<PyMoexCandleHistory>()?;
-    m.add_class::<PyMoexDataClientConfig>()?;
+    m.add_class::<MoexDataClientConfig>()?;
     m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
@@ -2557,6 +2711,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;
     m.add_class::<PyTBankProductionExecutionClientFactory>()?;
     m.add_class::<TBankSandboxExecutionClientConfig>()?;
@@ -2574,7 +2729,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
         .map_err(to_pyruntime_err)?;
     registry
         .register_config_extractor("MoexDataClientConfig".to_owned(), |py, config| {
-            let mut config = config.extract::<PyMoexDataClientConfig>(py)?;
+            let mut config = config.extract::<MoexDataClientConfig>(py)?;
             let calendars = std::mem::take(&mut config.calendars);
             Ok(with_calendars(config.into_config(), calendars))
         })

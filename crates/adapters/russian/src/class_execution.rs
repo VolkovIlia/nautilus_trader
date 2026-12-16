@@ -4335,6 +4335,7 @@ mod tests {
     #[rstest::rstest]
     fn class_recovery_only_publishes_the_confirmed_pending_replacement_once(
         #[values(false, true)] grouped: bool,
+        #[values(false, true)] retained: bool,
     ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
@@ -4372,7 +4373,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut journal =
             OrderJournal::create(&dir.path().join("replace.jsonl"), "account").unwrap();
-        let original = prepare(target, id, 100_i32, 11);
+        let mut original = prepare(target, id, 100_i32, 11);
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(original.instrument())
             .client_order_id(id)
@@ -4382,9 +4383,19 @@ mod tests {
             .time_in_force(TimeInForce::Day)
             .build();
         let trader = order.trader_id();
-        order
-            .apply(TestOrderEventStubs::submitted(&order, account))
-            .unwrap();
+        let submitted = if retained {
+            let cmd =
+                SubmitOrder::from_order(&order, trader, Some(client), None, target, 10.into());
+            OrderEventAny::Submitted(original.initial_submission_event(
+                &cmd,
+                account,
+                None,
+                12.into(),
+            ))
+        } else {
+            TestOrderEventStubs::submitted(&order, account)
+        };
+        order.apply(submitted).unwrap();
         order
             .apply(TestOrderEventStubs::accepted(
                 &order,
@@ -4491,6 +4502,16 @@ mod tests {
                 HashSet::from([peer, revision])
             );
             assert_eq!(journal.latest(peer).unwrap().venue_order_id, "peer");
+        }
+
+        if retained {
+            let mut events = cached.events_ref().to_vec();
+            let OrderEventAny::Submitted(submission) = &mut events[1] else {
+                panic!("expected original submission");
+            };
+            submission.event_id = UUID4::new();
+            let conflicting = OrderAny::from_events(events).unwrap();
+            assert!(recover(&journal, conflicting, client, &report).is_err());
         }
         assert!(recover(&journal, pending(UUID4::new()), client, &report).is_err());
         assert!(recover(&journal, cached.clone(), ClientId::from("OTHER"), &report).is_err());
@@ -4813,7 +4834,7 @@ mod tests {
             if side == OrderSide::Sell {
                 order.short_strategy = Some(native.strategy_id());
             }
-            let event = order.sandbox_submission_event(&cmd, account, None, 12.into());
+            let event = order.initial_submission_event(&cmd, account, None, 12.into());
             assert_eq!(event.causation_id, Some(native.init_id()));
             assert!(order.retained_event(&build()).is_err());
             (native, event)

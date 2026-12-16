@@ -474,7 +474,7 @@ impl Batch {
                 }
             };
             let request = order.request_id();
-            let submitted = order.sandbox_submission_event(cmd, self.account, release_id, clock());
+            let submitted = order.initial_submission_event(cmd, self.account, release_id, clock());
 
             if index == 0 {
                 order.list_tail = commands[1..]

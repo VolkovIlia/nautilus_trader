@@ -38,6 +38,7 @@ __all__ = [
     "TBankDataClientFactory",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
+    "TBankOrderJournal",
     "TBankProductionExecutionClientConfig",
     "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",

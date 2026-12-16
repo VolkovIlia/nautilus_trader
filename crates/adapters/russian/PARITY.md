@@ -75,6 +75,12 @@ The strategy receives closed bars in `on_historical_bars`. Omit the cache
 and offline arguments for direct ISS requests. ISS supplies historical
 candles only. Configure instrument definitions and streaming data separately.
 
+The frozen Python configuration exposes `instruments`, `timeout_secs`,
+`max_pages`, `terms_json`, `volume_units`, `cache_directory`, `offline` and
+`calendars`. To reuse the session policies for the same bar types, pass
+`calendars=config.calendars` to `TBankDataClientConfig`. Reading either
+calendar list returns a copy in configuration order.
+
 For changes in terms, pass `terms_json` and one entry in `volume_units` per
 mapping, in order. Use `"native"` for instrument quantities or `"lots"` for
 volumes requiring the applicable lot multiplier. Offline mode requires
@@ -1536,6 +1542,30 @@ for report in execution_config.retained_order_status_reports(instrument_id=instr
     print(report.client_order_id, report.order_status, report.ts_last)
 ```
 
+For offline inspection without a token or a verified execution config,
+Python exposes the same Rust order and fill readers through
+`TBankOrderJournal`. Each call opens an existing file for reading,
+checks its scope and records under the exclusive lock, then releases
+the lock. Use the broker account string, without the Nautilus issuer
+prefix. For production, supply the original first instrument in the
+order scope. Omit `production_instrument` for sandbox journals.
+
+```python
+from nautilus_trader.adapters.russian import TBankOrderJournal
+
+journal = TBankOrderJournal(
+    journal_path,
+    broker_account,
+    production_instrument=order_scope[0],
+)
+orders = journal.read_order_status_reports(instrument_id=instrument_id)
+fills = journal.read_fill_reports(instrument_id=instrument_id)
+```
+
+The reader only returns local journal orders and settled fills.
+Use the verified execution configuration for opening history or
+execution facts with pending commissions.
+
 Cash bulk fill queries require a verified opening baseline and reconciliation
 of subsequent trades. Venue-specific queries identify local orders from
 the journal and opening trades from verified broker order identities.
@@ -1667,19 +1697,27 @@ to the native quote, including zero and negative points. This notional
 does not move the cash balance. Legacy futures orders without retained
 tick data still require terminal settlement evidence.
 
-For standalone sandbox orders, the client journals the original
-`OrderSubmitted` event before dispatch. This covers DAY and IOC limits
-on the class routes above, plus market orders and DAY, IOC and FOK
-limits for shares and funds. The existing admission rules for each
-instrument still apply. Bracket entries and emulator releases retain
-their own lifecycle. Production journals reject sandbox submissions.
+### Recovering a standalone submission
 
-If the native cache still shows `Initialized` on restart, the execution
-engine can replay the event after verifying the initialization ID,
-route, original order terms and broker report. A reduce-only sale must
-still target its original position. A mismatch stops recovery before
-publication. The engine never retries the broker submission. Older
-journals without this evidence still need the native submission event.
+The client journals the original `OrderSubmitted` event before dispatch.
+For production cash accounts this covers DAY limits on shares, funds and
+bonds in the configured scope. Sandbox accounts also support market orders
+and IOC and FOK limits on shares and funds. The other sandbox classes
+support DAY and IOC limits. Bracket entries and emulator releases retain
+their own lifecycle.
+
+Keep the original native cache and journal together. On startup, if the
+cache still shows `Initialized`, the execution engine can replay the
+submission after verifying its initialization ID, route, original terms
+and broker report. A reduce-only sale must still target its original
+position. After replacement the client checks the submission against
+the initial request and the current terms against the confirmed revision.
+The journal rejects submissions from the other environment.
+
+A mismatch stops recovery before publication. The engine never retries
+the broker submission. Older journals without this evidence still need
+the native submission event. Recovery does not authorize new orders.
+Production admission continues to require a configured risk profile.
 
 Restart with one partially filled DAY limit requires the original native
 cache, a complete trade prefix, and an executed operation covering exactly

@@ -131,6 +131,7 @@ pub(crate) fn retained_replacement_updates(
         journal.request_for_client(id) == Some(request),
         "replacement is not confirmed"
     );
+    journal.submission_intent(request)?.retained_event(cached)?;
     let account = cached
         .account_id()
         .context("missing native replacement account")?;
@@ -2553,11 +2554,10 @@ impl ExecutionClient for TBankReconciliationClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         let owner = self.inner.try_lock()?;
-        if owner.environment() != crate::tbank::Environment::Sandbox {
-            return Ok(None);
-        }
         anyhow::ensure!(
-            order.order_list_id().is_none(),
+            report.account_id == self.account
+                && owner.account_id()? == self.account
+                && order.order_list_id().is_none(),
             "expected standalone cash order"
         );
         crate::recovery::retained_submission(owner.journal(), order, report)
@@ -3708,6 +3708,180 @@ mod tests {
                     .contains("requires live mode")
             );
         }
+    }
+
+    #[rstest]
+    #[case::share(InstrumentFamily::Share)]
+    #[case::fund(InstrumentFamily::Fund)]
+    #[case::bond(InstrumentFamily::Bond)]
+    fn recover_production_submission_in_its_original_scope(#[case] family: InstrumentFamily) {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{enums::TimeInForce, orders::OrderTestBuilder};
+
+        use crate::{
+            orders::{
+                BrokerOrderObservation, BrokerOrderStatus, PreparedOrder,
+                tests::{bond_fixture, fixture},
+            },
+            tbank::Environment as BrokerEnvironment,
+        };
+
+        let (mut verified, terms) = if family == InstrumentFamily::Bond {
+            bond_fixture()
+        } else {
+            fixture()
+        };
+        verified.manifest.family = family;
+        let instrument = terms.instrument;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("production.jsonl");
+        let account = BrokerEnvironment::Production.account_id("account").unwrap();
+        let client = ClientId::from("TBANK");
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(verified.manifest.mapping.lot_size))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let id = native.client_order_id();
+        let mut cache = Cache::default();
+        cache
+            .add_order(native.clone(), None, Some(client), false)
+            .unwrap();
+        let mut command = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(instrument)).unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        let admission = crate::bracket::resolve_cash_order(
+            &mut command,
+            &native,
+            &cache,
+            client,
+            account,
+            BrokerEnvironment::Production,
+            &journal,
+        )
+        .unwrap();
+        let mut intent =
+            PreparedOrder::from_command("account", &command, &verified, &terms, 11.into(), 5)
+                .unwrap();
+
+        if family == InstrumentFamily::Bond {
+            intent = intent
+                .with_production_bond_nominal(Decimal::from(1000))
+                .unwrap();
+        }
+        let event = admission.submission_event(&mut intent, &command, account, 12.into());
+        assert_eq!(event.causation_id, Some(native.init_id()));
+        let mut sandbox =
+            OrderJournal::create(&dir.path().join("sandbox.jsonl"), "account").unwrap();
+        assert!(sandbox.admit_submit(intent.clone()).is_err());
+        assert!(sandbox.requests().is_empty());
+        journal.admit_submit(intent.clone()).unwrap();
+        let observed = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 1,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        journal.observe(observed.clone()).unwrap();
+        drop(journal);
+        let before = std::fs::read(&path).unwrap();
+        let config = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "test-token".to_owned().into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let owner = SandboxOrderClient::reopen_production(
+            &path,
+            "account",
+            config.token.clone(),
+            1,
+            instrument,
+            None,
+        )
+        .unwrap();
+        // A recovery-only configuration must still reject a new working order.
+        assert!(
+            owner
+                .verify_working_scope(
+                    &[intent.request_id()],
+                    &[(intent.request_id(), native.clone())],
+                    Some(instrument),
+                )
+                .is_err()
+        );
+        let adapter = TBankReconciliationClient::from_owner(client, &config, owner).unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        engine.register_client(Box::new(adapter)).unwrap();
+        let report = crate::reports::order_report(account, &intent, &observed).unwrap();
+        let mut conflict = report.clone();
+        conflict.venue_order_id = VenueOrderId::from("other");
+        assert!(
+            engine
+                .recover_retained_order_acceptance(client, &[conflict], &[])
+                .is_err()
+        );
+        assert_eq!(cache.borrow().order(&id).unwrap().events_ref().len(), 1);
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, std::slice::from_ref(&report), &[])
+                .unwrap();
+            let cache = cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.events_ref().len(), 3);
+            assert_eq!(order.events_ref()[1], OrderEventAny::Submitted(event));
+            assert_eq!(order.account_id(), Some(account));
+        }
+        let query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            20.into(),
+            true,
+            Some(instrument),
+            None,
+            None,
+            None,
+            None,
+        );
+        let read =
+            |anchor| OrderJournal::read_order_status_reports(&path, "account", anchor, &query);
+        assert!(read(Some(instrument)).is_err());
+        drop(engine);
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+        assert!(read(None).is_err());
+        assert!(read(Some(InstrumentId::from("OTHER.MOEX"))).is_err());
+        let mut rows = read(Some(instrument)).unwrap();
+        assert_eq!(rows.len(), 1);
+        rows[0].report_id = report.report_id;
+        assert_eq!(rows[0], report);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[rstest]

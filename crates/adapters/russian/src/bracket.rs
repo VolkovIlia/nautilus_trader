@@ -33,7 +33,7 @@ impl CashAdmission {
     ) -> OrderSubmitted {
         order.reduction = self.reduction;
         if self.retain_direct {
-            order.sandbox_submission_event(command, account, None, at)
+            order.initial_submission_event(command, account, None, at)
         } else {
             order.submission_event(command, account, self.release_id, at)
         }
@@ -124,10 +124,14 @@ pub(crate) fn resolve_cash_order(
     };
 
     // Check the native command before normalizing reduce-only and position routing.
-    let retain_direct = environment == Environment::Sandbox && !bracket && release.is_none();
+    let retain_direct = !bracket && release.is_none();
     if retain_direct {
+        let in_scope = match environment {
+            Environment::Sandbox => journal.production_instrument().is_none(),
+            Environment::Production => journal.production_scope().contains(&command.instrument_id),
+        };
         anyhow::ensure!(
-            journal.production_instrument().is_none()
+            in_scope
                 && account == environment.account_id(journal.account())?
                 && cached.init_event() == &command.order_init
                 && cached.events_ref().len() == 1

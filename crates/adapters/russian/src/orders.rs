@@ -732,13 +732,20 @@ impl PreparedOrder {
                     && (self.list_submission.is_none()
                         || (self.reduction.is_none()
                             && self.instruction == OrderInstruction::LimitDay))
-                    && event.account_id == Environment::Sandbox.account_id(&self.account)?
+                    && (event.account_id == Environment::Sandbox.account_id(&self.account)?
+                        || (self.direct_submission.is_some()
+                            && event.account_id
+                                == Environment::Production.account_id(&self.account)?
+                            && self.instruction == OrderInstruction::LimitDay
+                            && self.short_strategy.is_none()
+                            && (self.price_unit == PriceUnit::Currency
+                                || self.production_bond_nominal.is_some())))
                     && event.client_order_id == self.client_order_id
                     && event.instrument_id == self.instrument
                     && event.ts_event == event.ts_init
                     && event.ts_event >= self.prepared_at
                     && event.causation_id.is_some_and(|id| id != event.event_id),
-                "invalid retained sandbox submission"
+                "invalid retained submission"
             );
         }
 
@@ -816,7 +823,7 @@ impl PreparedOrder {
         event
     }
 
-    pub(crate) fn sandbox_submission_event(
+    pub(crate) fn initial_submission_event(
         &mut self,
         command: &SubmitOrder,
         account: AccountId,
@@ -839,7 +846,7 @@ impl PreparedOrder {
             (Some((list, event)), None) => (Some(list), event),
             (None, Some(event)) => (None, event),
             (None, None) => return Ok(None),
-            _ => anyhow::bail!("ambiguous retained sandbox submission"),
+            _ => anyhow::bail!("ambiguous retained submission"),
         };
         let init = order.init_event();
         let (kind, tif) = self.instruction.native_type();
@@ -873,7 +880,7 @@ impl PreparedOrder {
                 && order.emulation_trigger().is_none()
                 && order.is_reduce_only() == self.reduction.is_some()
                 && order.exec_algorithm_id().is_none(),
-            "native order differs from retained sandbox submission"
+            "native order differs from retained submission"
         );
         Ok(Some(event))
     }
@@ -1302,6 +1309,9 @@ impl PreparedOrder {
         self.validate()?;
         anyhow::ensure!(
             self.request_id != original.request_id
+                && self.direct_submission.is_none()
+                && self.list_submission.is_none()
+                && self.release_submission.is_none()
                 && self.account == original.account
                 && self.client_order_id == original.client_order_id
                 && self.instrument == original.instrument
@@ -2475,7 +2485,7 @@ pub(crate) mod tests {
 
         if environment == Environment::Production {
             let mut foreign = entry.clone();
-            foreign.sandbox_submission_event(
+            foreign.initial_submission_event(
                 &buy,
                 Environment::Sandbox.account_id("account").unwrap(),
                 None,
@@ -2608,10 +2618,9 @@ pub(crate) mod tests {
             PreparedOrder::from_command("account", &wire, &verified, &terms, 17.into(), 10)
                 .unwrap();
         let event = admission.submission_event(&mut intent, &wire, account, 18.into());
-        assert_eq!(
-            intent.direct_submission(),
-            (environment == Environment::Sandbox).then_some(event)
-        );
+        assert_eq!(intent.direct_submission(), Some(event));
+        assert_eq!(event.account_id, account);
+        assert_eq!(event.causation_id, Some(sale.init_id()));
         assert!(cache.borrow().order(&key).unwrap().is_reduce_only());
         assert_eq!(intent.request_body().unwrap()["confirmMarginTrade"], false);
         let request = intent.request_id();

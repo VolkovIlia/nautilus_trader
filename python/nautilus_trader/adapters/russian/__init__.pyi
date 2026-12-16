@@ -27,6 +27,7 @@ __all__ = [
     "TBankDataClientFactory",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
+    "TBankOrderJournal",
     "TBankProductionExecutionClientConfig",
     "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",
@@ -69,6 +70,22 @@ class MoexCandleHistory:
 
 @typing.final
 class MoexDataClientConfig:
+    @property
+    def instruments(self) -> list[tuple[RussianBarMapping, MoexSecurity]]: ...
+    @property
+    def timeout_secs(self) -> int: ...
+    @property
+    def max_pages(self) -> int: ...
+    @property
+    def terms_json(self) -> str | None: ...
+    @property
+    def volume_units(self) -> list[str] | None: ...
+    @property
+    def cache_directory(self) -> pathlib.Path | None: ...
+    @property
+    def offline(self) -> bool: ...
+    @property
+    def calendars(self) -> list[RussianTradingCalendar] | None: ...
     def __new__(
         cls,
         instruments: typing.Sequence[tuple[RussianBarMapping, MoexSecurity]],
@@ -206,6 +223,8 @@ class TBankDataClientConfig:
     def environment(self) -> str: ...
     @property
     def timeout_secs(self) -> int: ...
+    @property
+    def calendars(self) -> list[RussianTradingCalendar] | None: ...
     def __new__(
         cls,
         instruments: typing.Sequence[tuple[RussianBarMapping, str]],
@@ -360,6 +379,30 @@ class TBankInstrumentProvider:
             | model.OptionContract
         ]
     ]: ...
+
+@typing.final
+class TBankOrderJournal:
+    def __new__(
+        cls,
+        journal_path: str | os.PathLike | pathlib.Path,
+        broker_account: str,
+        *,
+        production_instrument: model.InstrumentId | None = None,
+    ) -> TBankOrderJournal: ...
+    def read_order_status_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        open_only: bool = False,
+    ) -> list[model.OrderStatusReport]: ...
+    def read_fill_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        venue_order_id: model.VenueOrderId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> list[model.FillReport]: ...
 
 @typing.final
 class TBankProductionExecutionClientConfig:
