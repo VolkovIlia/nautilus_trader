@@ -1098,61 +1098,9 @@ impl TBankReconciliationClient {
         &self,
         inner: &mut SandboxOrderClient,
     ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
-        inner.reconcile_replacement().await?;
-        let before = inner.active_requests().await?;
-        let mut active = HashSet::new();
-        let mut seen = HashSet::new();
-        let mut facts = Vec::new();
-        let mut orders = Vec::new();
-        let requests = inner.journal().requests();
-        for id in requests {
-            let obs = inner.recover(id).await?;
-            let order = inner
-                .journal()
-                .order(id)
-                .context("missing retained order")?;
-            let report = crate::reports::order_report(self.account, order, &obs)?;
-            if report.order_status.is_open() {
-                active.insert(id.to_string());
-            }
-            let instrument_id = report.instrument_id;
-            orders.push(report);
-
-            if obs.lots_executed == 0 {
-                continue;
-            }
-            let verified = self
-                .instruments
-                .iter()
-                .find(|v| v.manifest.mapping.instrument == instrument_id)
-                .context("missing verified recovery instrument")?;
-            // Final cost evidence is obtained against exactly the refreshed
-            // observation. Active partial executions keep their unknown fees.
-            if obs.status.is_terminal() {
-                inner
-                    .fills_for_observation(self.account, id, &obs, verified, self.max_pages)
-                    .await?;
-            }
-
-            for fact in inner
-                .active_spot_facts(id, verified, self.max_pages)
-                .await?
-            {
-                anyhow::ensure!(
-                    seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
-                    "duplicate retained broker execution"
-                );
-                facts.push(fact);
-            }
-        }
-        let after = inner.active_requests().await?;
-        anyhow::ensure!(
-            before == after && after == active,
-            "active broker inventory incomplete or changed"
-        );
-        inner.journal().verify_private_recovery_inventory()?;
-
-        Ok((orders, facts))
+        inner
+            .refresh_execution_evidence(self.account, &self.instruments, self.max_pages)
+            .await
     }
 
     async fn bulk_fills(

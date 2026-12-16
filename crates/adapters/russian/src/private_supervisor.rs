@@ -21,6 +21,7 @@ use crate::{
     execution::SandboxOrderClient,
     financial_stream::FinancialStream,
     order_journal::FinancialSource,
+    orders::BrokerOrderObservation,
     private_stream::{PrivateOrderStream, PrivateTradeStream},
     provider::VerifiedInstrument,
 };
@@ -387,47 +388,82 @@ impl RestPrivateRecovery {
         owner
             .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
             .await?;
-        owner.reconcile_replacement().await?;
         owner.verify_no_stops().await?;
         let before = owner.account_observation(&self.instruments).await?;
-        let active = owner.active_requests().await?;
-        let mut retained = std::collections::HashSet::new();
-
-        for id in owner.journal().requests() {
-            let observation = owner.recover(id).await?;
-            if !observation.status.is_terminal() {
-                retained.insert(id.to_string());
-            } else if observation.lots_executed > 0 {
-                let intent = owner
-                    .journal()
-                    .order(id)
-                    .context("missing retained order")?;
-                let verified = self
-                    .instruments
-                    .iter()
-                    .find(|i| i.manifest.mapping.instrument == intent.instrument())
-                    .context("missing retained order instrument")?;
+        let (_, facts) = owner
+            .refresh_execution_evidence(self.account, &self.instruments, self.max_pages)
+            .await?;
+        let active = owner.journal().active_execution_venues()?;
+        let pending = owner.journal().pending();
+        let working = pending
+            .iter()
+            .map(|id| {
                 owner
-                    .fills_for_observation(self.account, id, &observation, verified, self.max_pages)
-                    .await?;
+                    .journal()
+                    .latest(*id)
+                    .cloned()
+                    .context("missing working order")
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let history = owner
+            .reconcile_spot_history(&self.instruments, self.max_pages, self.max_age)
+            .await?;
+        owner
+            .journal()
+            .rest_spot_baseline()
+            .context("missing opening history during private recovery")?
+            .verify_retained_extension(&history, &facts, &active)?;
+
+        let after = if active.is_empty() {
+            let (_, _, inventory) = owner
+                .refresh_cash_snapshot(
+                    &self.instruments,
+                    FinancialSource::Rest,
+                    &history.positions,
+                    self.max_age,
+                )
+                .await?;
+            inventory
+        } else {
+            let inventory = owner
+                .verify_active_recovery_inventory(
+                    &self.instruments,
+                    FinancialSource::Rest,
+                    self.max_age,
+                )
+                .await?;
+            inventory.verify_positions(&history.positions)?;
+
+            for prior in working {
+                verify_working_order(&prior, owner.journal().latest(prior.request_id))?;
             }
-        }
-        let after = owner.account_observation(&self.instruments).await?;
-        anyhow::ensure!(
-            active == retained && owner.active_requests().await? == active,
-            "broker active inventory changed during reconnection"
-        );
-        owner.verify_no_stops().await?;
+            inventory
+        };
+        after.recovery_cash_balance(history.cash_nanos)?;
         before.verify_convergence(
             &after,
             get_atomic_clock_realtime().get_time_ns(),
             self.max_age,
             self.max_age,
         )?;
-        FinancialSource::Rest.verify_inventory(owner.journal(), &after, true)?;
-        owner.journal().verify_private_recovery_inventory()?;
         Ok(())
     }
+}
+
+// A cancellation or a further fill can race the history replay. Comparing
+// only active IDs misses partial fills and offsetting changes to balances.
+fn verify_working_order(
+    prior: &BrokerOrderObservation,
+    current: Option<&BrokerOrderObservation>,
+) -> anyhow::Result<()> {
+    let current = current.context("working order missing after private recovery")?;
+    let mut expected = prior.clone();
+    expected.observed_at = current.observed_at;
+    anyhow::ensure!(
+        &expected == current,
+        "working order changed during private recovery"
+    );
+    Ok(())
 }
 
 async fn retain_financial(
@@ -448,6 +484,34 @@ async fn retain_financial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[rstest::rstest]
+    fn private_recovery_requires_unchanged_working_evidence() {
+        use crate::orders::BrokerOrderStatus;
+        let prior = BrokerOrderObservation {
+            request_id: nautilus_core::UUID4::new(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 4,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        let mut next = prior.clone();
+        next.observed_at = 15.into();
+        verify_working_order(&prior, Some(&next)).unwrap();
+        assert!(verify_working_order(&prior, None).is_err());
+        next.lots_executed = 2;
+        assert!(verify_working_order(&prior, Some(&next)).is_err());
+        next.lots_executed = 1;
+        next.status = BrokerOrderStatus::Cancelled;
+        assert!(verify_working_order(&prior, Some(&next)).is_err());
+        next = prior.clone();
+        next.venue_order_id = "other".into();
+        assert!(verify_working_order(&prior, Some(&next)).is_err());
+    }
+
     #[rstest::rstest]
     fn generation_lease_clears_health_on_drop() {
         let health = PrivateHealth::default();

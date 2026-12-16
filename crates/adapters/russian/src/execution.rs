@@ -1312,6 +1312,63 @@ impl SandboxOrderClient {
         Ok((balance, at, after))
     }
 
+    // Bulk reports and stream recovery must resolve the same execution
+    // prefixes, including sandbox partial fills missing from GetOrderState.
+    pub(crate) async fn refresh_execution_evidence(
+        &mut self,
+        account: AccountId,
+        instruments: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
+        self.reconcile_replacement().await?;
+        let before = self.active_requests().await?;
+        let mut active = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut facts = Vec::new();
+        let mut orders = Vec::new();
+        let requests = self.journal().requests();
+        for id in requests {
+            let obs = self.recover(id).await?;
+            let order = self.journal().order(id).context("missing retained order")?;
+            let report = crate::reports::order_report(account, order, &obs)?;
+            if report.order_status.is_open() {
+                active.insert(id.to_string());
+            }
+            let instrument_id = report.instrument_id;
+            orders.push(report);
+
+            if obs.lots_executed == 0 {
+                continue;
+            }
+            let verified = instruments
+                .iter()
+                .find(|v| v.manifest.mapping.instrument == instrument_id)
+                .context("missing verified recovery instrument")?;
+            // Final cost evidence is obtained against exactly the refreshed
+            // observation. Active partial executions keep their unknown fees.
+            if obs.status.is_terminal() {
+                self.fills_for_observation(account, id, &obs, verified, max_pages)
+                    .await?;
+            }
+
+            for fact in self.active_spot_facts(id, verified, max_pages).await? {
+                anyhow::ensure!(
+                    seen.insert((fact.account_id, fact.instrument_id, fact.trade_id)),
+                    "duplicate retained broker execution"
+                );
+                facts.push(fact);
+            }
+        }
+        let after = self.active_requests().await?;
+        anyhow::ensure!(
+            before == after && after == active,
+            "active broker inventory incomplete or changed"
+        );
+        self.journal().verify_private_recovery_inventory()?;
+
+        Ok((orders, facts))
+    }
+
     pub(crate) async fn refresh_active_cash(
         &mut self,
         verified: &[crate::provider::VerifiedInstrument],

@@ -1278,7 +1278,12 @@ reconciliation. An accepted request immediately suspends order admission.
 The supervisor reopens both streams together after the normal retry delay.
 A connected event reports transport availability. Order admission also
 requires successful reconciliation of the broker inventory and journal
-and completion of pending private writes. During startup and while a write
+and completion of pending private writes. The supervisor replays account
+operations against the opening history and execution facts, including
+partial fills. It checks positions, cash and withdrawal limits, verifies
+reservations for working orders and rejects changes to a working order
+during replay. A mismatch keeps admission suspended until reconciliation
+succeeds. During startup and while a write
 is pending, manual requests are unsupported. Duplicate requests during
 recovery leave the current attempt in place.
 
