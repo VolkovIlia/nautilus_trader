@@ -810,11 +810,12 @@ mod tests {
     fn cash_amendment_waits_for_exact_revision_and_cash_after_reopen(
         #[values(false, true)] production: bool,
         #[values(false, true)] fund: bool,
+        #[values(false, true)] shrink: bool,
     ) {
         use nautilus_common::messages::execution::ModifyOrder;
         use nautilus_model::{
             events::OrderPendingUpdate,
-            types::{Money, Price},
+            types::{Money, Price, Quantity},
         };
 
         use crate::{
@@ -855,8 +856,8 @@ mod tests {
                 order.instrument_id(),
                 order.client_order_id(),
                 order.venue_order_id(),
-                None,
-                Some(Price::from("100.00")),
+                shrink.then(|| Quantity::from(10)),
+                (!shrink).then(|| Price::from("100.00")),
                 None,
                 UUID4::new(),
                 14.into(),
@@ -933,7 +934,7 @@ mod tests {
                 request_id: request,
                 venue_order_id: "NEW".into(),
                 status: BrokerOrderStatus::New,
-                lots_requested: 2,
+                lots_requested: if shrink { 1 } else { 2 },
                 lots_executed: 0,
                 actual_commission: None,
                 stages: vec![],
@@ -950,10 +951,14 @@ mod tests {
         let [OrderEventAny::Updated(update)] = updates.as_slice() else {
             panic!("expected a confirmed cash replacement")
         };
+        assert_eq!(
+            update.quantity,
+            Quantity::from(if shrink { 10 } else { 20 })
+        );
         let wallet = AccountBalance::new(
             Money::from("5000 RUB"),
-            Money::from("4005 RUB"),
-            Money::from("995 RUB"),
+            Money::from(if shrink { "3007.50 RUB" } else { "4005 RUB" }),
+            Money::from(if shrink { "1992.50 RUB" } else { "995 RUB" }),
         );
         let previous = AccountBalance::new(
             Money::from("5000 RUB"),

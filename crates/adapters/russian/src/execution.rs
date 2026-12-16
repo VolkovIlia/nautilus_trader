@@ -2461,8 +2461,8 @@ impl SandboxOrderClient {
         if queued.is_some() {
             self.verify_cash_group_scope(command.instrument_id, command.strategy_id)?;
             anyhow::ensure!(
-                working.is_some() && revised.lots() == original.lots(),
-                "cash amendment requires working price-only limits"
+                working.is_some() && revised.lots() <= original.lots(),
+                "cash batch requires working limits without quantity increases"
             );
         }
 
@@ -2476,8 +2476,8 @@ impl SandboxOrderClient {
             let next =
                 retained.prepare_replacement(change, peer, &verified, terms, at, max_age_ns)?;
             anyhow::ensure!(
-                next.lots() == retained.lots(),
-                "batch cannot resize a queued limit"
+                next.lots() <= retained.lots(),
+                "cash batch cannot enlarge a queued limit"
             );
         }
         let initial = self.journal.submission_intent(target)?;

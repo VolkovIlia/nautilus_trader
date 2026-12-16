@@ -457,6 +457,8 @@ impl Worker {
 }
 
 fn verify_member(cmd: &ModifyOrder, order: &OrderAny) -> anyhow::Result<()> {
+    let quantity = cmd.quantity.unwrap_or(order.quantity());
+    let shrinking = quantity < order.quantity();
     anyhow::ensure!(
         order.client_order_id() == cmd.client_order_id
             && order.instrument_id() == cmd.instrument_id
@@ -471,23 +473,24 @@ fn verify_member(cmd: &ModifyOrder, order: &OrderAny) -> anyhow::Result<()> {
             && !order.is_reduce_only()
             && order.exec_algorithm_id().is_none()
             && recovery::independent_day_limit(order)
-            && cmd.quantity.is_none_or(|qty| qty == order.quantity())
-            && cmd.price.is_some()
-            && cmd.price != order.price(),
-        "cash batch requires pending independent price changes"
+            && !quantity.is_zero()
+            && quantity <= order.quantity()
+            && (!shrinking || order.order_list_id().is_none())
+            && (shrinking || (cmd.price.is_some() && cmd.price != order.price())),
+        "cash batch requires independent price changes or smaller standalone orders"
     );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::events::OrderPendingUpdate;
+    use nautilus_model::{events::OrderPendingUpdate, identifiers::OrderListId};
 
     use super::*;
     use crate::recovery::tests::{working_journal, working_pair_on};
 
     #[rstest::rstest]
-    fn cash_batch_requires_distinct_pending_price_changes() {
+    fn cash_batch_checks_pending_prices_and_standalone_reductions() {
         let dir = tempfile::tempdir().unwrap();
         let mut journal = working_journal(&dir.path().join("batch.jsonl"), false);
         let mut pair = working_pair_on(&mut journal, true, true);
@@ -527,8 +530,19 @@ mod tests {
             order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
             verify_member(&cmd, order).unwrap();
             let mut invalid = cmd.clone();
-            invalid.quantity = Some(Quantity::from(10));
+            invalid.quantity = Some(Quantity::from(30));
             assert!(verify_member(&invalid, order).is_err());
+            invalid.quantity = Some(Quantity::from(0));
+            assert!(verify_member(&invalid, order).is_err());
+            let mut shrink = cmd.clone();
+            shrink.quantity = Some(Quantity::from(10));
+            verify_member(&shrink, order).unwrap();
+            shrink.price = None;
+            verify_member(&shrink, order).unwrap();
+            let mut linked = order.clone();
+            linked.set_order_list_id(OrderListId::from("GROUP"));
+            assert!(verify_member(&shrink, &linked).is_err());
+            verify_member(&cmd, &linked).unwrap();
             invalid = cmd.clone();
             invalid.price = order.price();
             assert!(verify_member(&invalid, order).is_err());
@@ -550,6 +564,13 @@ mod tests {
             None,
         );
         validate_modify_batch(&batch).unwrap();
+        let mut mixed = batch.clone();
+        mixed.modifies[0].price = None;
+        assert!(validate_modify_batch(&mixed).is_err());
+        mixed.modifies[0].quantity = Some(Quantity::from(10));
+        validate_modify_batch(&mixed).unwrap();
+        mixed.modifies[0].trigger_price = Some(Price::from("100.00"));
+        assert!(validate_modify_batch(&mixed).is_err());
         batch.modifies[1].client_order_id = first.client_order_id;
         assert!(validate_modify_batch(&batch).is_err());
         batch.modifies[1] = commands[1].clone();

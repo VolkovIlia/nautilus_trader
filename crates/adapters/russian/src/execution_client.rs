@@ -261,7 +261,8 @@ pub(crate) fn validate_modify_batch(batch: &BatchModifyOrders) -> anyhow::Result
                     && requests.insert(cmd.command_id)
                     && ids.insert(cmd.client_order_id)
                     && (batch.modifies.len() == 1
-                        || (cmd.price.is_some() && cmd.trigger_price.is_none()))),
+                        || ((cmd.price.is_some() || cmd.quantity.is_some())
+                            && cmd.trigger_price.is_none()))),
         "invalid T-Bank modification batch"
     );
     Ok(())

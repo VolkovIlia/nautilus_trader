@@ -43,6 +43,7 @@ impl Snapshot {
             if commands.len() > 1 {
                 anyhow::ensure!(
                     !order.is_reduce_only()
+                        && cmd.price.is_some()
                         && cmd.quantity.is_none_or(|qty| qty == order.quantity())
                         && crate::recovery::independent_day_limit(&order)
                         && order.exec_algorithm_id().is_none(),

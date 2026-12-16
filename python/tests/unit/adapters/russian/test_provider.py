@@ -2403,6 +2403,96 @@ def test_cash_amendment_reserves_both_price_increases(
         node.dispose()
 
 
+@pytest.mark.parametrize("family", ["share", "fund"])
+def test_cash_batch_shrinks_standalone_limits_and_releases_reserves(family: str) -> None:
+    """
+    Reduce two orders, preserving the first price and lowering the second.
+    """
+    equity = _cash_equity(family)
+    rub = Currency.from_str("RUB")
+    locked = {}
+
+    class Resize(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            account = self.cache.account_for_venue(equity.id.venue)
+            locked[quote.ts_init] = account.balance_locked(rub).as_decimal()
+
+            if quote.ts_init == 1000:
+                for price in ("100.00", "99.00"):
+                    self.submit_order(
+                        self.order_factory.limit(
+                            equity.id,
+                            OrderSide.BUY,
+                            Quantity.from_int(20),
+                            Price.from_str(price),
+                            time_in_force=TimeInForce.DAY,
+                        ),
+                    )
+            elif quote.ts_init == 1500:
+                first, second = sorted(
+                    self.cache.orders_open(),
+                    key=lambda o: o.price,
+                    reverse=True,
+                )
+                self.modify_orders(
+                    [
+                        (first.client_order_id, Quantity.from_int(10), None, None),
+                        (
+                            second.client_order_id,
+                            Quantity.from_int(10),
+                            Price.from_str("98.00"),
+                            None,
+                        ),
+                    ],
+                )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(Resize(StrategyConfig()))
+        size = Quantity.from_int(100)
+        ticks = []
+
+        for ts, ask in [
+            (1000, "101.00"),
+            (1500, "101.00"),
+            (1600, "101.00"),
+            (2000, "99.99"),
+            (3000, "97.99"),
+        ]:
+            bid = Price.from_str(str(Decimal(ask) - Decimal("0.01")))
+            ticks.append(QuoteTick(equity.id, bid, Price.from_str(ask), size, size, ts, ts))
+        engine.add_data(ticks)
+        engine.run()
+        assert locked[1500] == Decimal(3980)
+        assert locked[1600] == Decimal(1980)
+        first, second = sorted(engine.cache.orders(), key=lambda order: order.ts_closed)
+        assert [first.price, second.price] == [Price.from_str("100.00"), Price.from_str("98.00")]
+        for order in (first, second):
+            assert order.order_list_id is None
+            assert order.status == OrderStatus.FILLED
+            assert order.filled_qty == Quantity.from_int(10)
+            assert sum(isinstance(e, OrderUpdated) for e in order.events()) == 1
+        (position,) = engine.cache.positions_open()
+        assert position.quantity.as_decimal() == 20
+        account = engine.cache.account_for_venue(equity.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal(3020)
+        assert account.balance_locked(rub).as_decimal() == 0
+    finally:
+        engine.dispose()
+
+
 class _CashBracket(Strategy):
     equity: Equity
     execution_client: ClientId

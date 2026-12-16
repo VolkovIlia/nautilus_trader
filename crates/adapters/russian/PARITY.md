@@ -933,21 +933,26 @@ in RUB and the broker's cash buy limit. Option sales and default futures
 sales may only reduce an existing long position. A targeted reduce-only order must remain on its original
 netting position, cannot grow and requires exclusive admission.
 
-### Changing multiple working prices
+### Changing multiple working limits
 
 Use the standard Rust or Python `Strategy.modify_orders` method for
 shares and funds, or for a single-instrument sandbox account trading a
 bond, deliverable currency, metal, future or option.
-Pass a distinct client order ID and
-new limit price for each unfilled independent DAY order. In Python,
-each entry is `(client_order_id, None, price, None)`. Use one strategy,
-instrument and side. Keep quantities unchanged. Lower buy prices or
-raise sale prices.
+Pass a distinct client order ID for each unfilled independent DAY order.
+Use one strategy, instrument and side. Lower buy prices or raise sale prices.
+In Python, pass `(client_order_id, None, price, None)` for a price change.
+
+For shares and funds submitted individually with `submit_order`, you can
+also reduce the total quantity in whole lots. Pass the new positive quantity
+in native units as the second field. Leave the third field as `None` to
+keep the current limit price. A batch may mix reductions and price changes.
+Orders submitted with `submit_order_list` retain their initial quantities.
+Other instrument classes support price changes only in a batch.
 
 For production shares and funds, [enable order lists](README.md#production-cash-admission)
 before using multiple changes. A single replacement retains its existing
 permissions. Production bond changes are limited to one per call.
-Before each cash replacement the client checks the remaining prices,
+Before each cash replacement the client checks the remaining prices and quantities,
 the working orders and the trading session. Free RUB must cover the
 new purchase and all working commissions without credit for the prior
 block. A sale keeps its existing title reservation. Future proceeds
