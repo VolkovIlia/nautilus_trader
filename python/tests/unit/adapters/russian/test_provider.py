@@ -2404,7 +2404,8 @@ def test_cash_amendment_reserves_both_price_increases(
 
 
 @pytest.mark.parametrize("family", ["share", "fund"])
-def test_cash_batch_shrinks_standalone_limits_and_releases_reserves(family: str) -> None:
+@pytest.mark.parametrize("as_list", [False, True])
+def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: bool) -> None:
     """
     Reduce two orders, preserving the first price and lowering the second.
     """
@@ -2421,16 +2422,22 @@ def test_cash_batch_shrinks_standalone_limits_and_releases_reserves(family: str)
             locked[quote.ts_init] = account.balance_locked(rub).as_decimal()
 
             if quote.ts_init == 1000:
-                for price in ("100.00", "99.00"):
-                    self.submit_order(
-                        self.order_factory.limit(
-                            equity.id,
-                            OrderSide.BUY,
-                            Quantity.from_int(20),
-                            Price.from_str(price),
-                            time_in_force=TimeInForce.DAY,
-                        ),
+                orders = [
+                    self.order_factory.limit(
+                        equity.id,
+                        OrderSide.BUY,
+                        Quantity.from_int(20),
+                        Price.from_str(price),
+                        time_in_force=TimeInForce.DAY,
                     )
+                    for price in ("100.00", "99.00")
+                ]
+
+                if as_list:
+                    self.submit_order_list(orders)
+                else:
+                    for order in orders:
+                        self.submit_order(order)
             elif quote.ts_init == 1500:
                 first, second = sorted(
                     self.cache.orders_open(),
@@ -2479,8 +2486,9 @@ def test_cash_batch_shrinks_standalone_limits_and_releases_reserves(family: str)
         assert locked[1600] == Decimal(1980)
         first, second = sorted(engine.cache.orders(), key=lambda order: order.ts_closed)
         assert [first.price, second.price] == [Price.from_str("100.00"), Price.from_str("98.00")]
+        assert first.order_list_id == second.order_list_id
+        assert (first.order_list_id is not None) == as_list
         for order in (first, second):
-            assert order.order_list_id is None
             assert order.status == OrderStatus.FILLED
             assert order.filled_qty == Quantity.from_int(10)
             assert sum(isinstance(e, OrderUpdated) for e in order.events()) == 1

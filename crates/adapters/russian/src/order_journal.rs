@@ -20,7 +20,7 @@ use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
     financial::TermsBook,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, VenueOrderId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
 };
 use serde::{Deserialize, Serialize};
@@ -64,6 +64,12 @@ enum Record {
     Replace {
         target: UUID4,
         order: PreparedOrder,
+    },
+    ReduceCashListMember {
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
     },
     ReplaceWithPartialPeers {
         target: UUID4,
@@ -1937,6 +1943,23 @@ impl OrderJournal {
         self.commit(Record::Replace { target, order })
     }
 
+    // A generic replacement cannot change list quantity. Bind a reduction
+    // to both the original list member and the current broker predecessor.
+    pub(crate) fn admit_cash_list_reduction(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::ReduceCashListMember {
+            target,
+            order,
+            list,
+            init,
+        })
+    }
+
     pub(crate) fn admit_class_replace(
         &mut self,
         target: UUID4,
@@ -2610,6 +2633,7 @@ impl OrderJournal {
                 );
             }
             Record::Replace { target, order }
+            | Record::ReduceCashListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 self.require_consistent_executions()?;
 
@@ -2632,14 +2656,33 @@ impl OrderJournal {
                 let pending = self.pending();
                 let initial = self.submission_intent(*target)?;
 
+                if let Record::ReduceCashListMember { list, init, .. } = record {
+                    let (expected, submitted) = initial
+                        .list_submission()
+                        .context("missing cash list submission for reduction")?;
+                    anyhow::ensure!(
+                        *list == expected
+                            && submitted.causation_id == Some(*init)
+                            && initial.price_unit() == crate::orders::PriceUnit::Currency
+                            && initial.production_bond_nominal().is_none()
+                            && initial.short_strategy.is_none()
+                            && order.lots() < original.order.lots(),
+                        "invalid cash list quantity reduction"
+                    );
+                } else if initial.list_submission().is_some() {
+                    anyhow::ensure!(
+                        order.lots() == original.order.lots(),
+                        "replacement changes retained list size"
+                    );
+                }
+
                 if initial.list_submission().is_some() {
                     anyhow::ensure!(
                         (self.production_instrument.is_none()
                             || self.production_scope.contains(&initial.instrument())
                                 && initial.production_bond_nominal().is_none())
-                            && order.lots() == initial.lots()
                             && order.terms_id() == initial.terms_id(),
-                        "replacement changes retained list size or terms"
+                        "replacement changes retained list scope or terms"
                     );
                 }
 
@@ -3233,6 +3276,7 @@ impl OrderJournal {
                 );
             }
             Record::Replace { target, order }
+            | Record::ReduceCashListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 let request = order.request_id();
                 self.replacements.insert(request, target);

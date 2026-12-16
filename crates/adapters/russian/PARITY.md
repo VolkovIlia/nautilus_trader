@@ -912,10 +912,13 @@ where applicable. For covered sales, the proposed quantity and remaining lots
 of other orders must fit the verified holdings. Free RUB must cover the
 fees for all outstanding sales.
 
-For independent DAY limits sent with `Strategy.submit_order_list`, change
-only the price of an unfilled member. Keep its quantity and dated terms
-unchanged. The sandbox client checks the original list ID, initialization
-and submission events of every working list member before each change.
+For independent DAY limits sent with `Strategy.submit_order_list`, an
+unfilled share or fund order can be reduced in whole lots. Keep the dated
+terms unchanged. Other classes allow price changes only for list members.
+The client checks the original list ID, initialization and submission
+events against the original quantity. It checks the current quantity
+against the confirmed broker request. Each reduction records the original
+list ID and initialization ID before dispatch.
 It follows prior confirmed replacements back to that submission, even
 when only one member remains. A changed price must move away from the
 market. Broker confirmation of list amendments is still pending.
@@ -942,12 +945,13 @@ Pass a distinct client order ID for each unfilled independent DAY order.
 Use one strategy, instrument and side. Lower buy prices or raise sale prices.
 In Python, pass `(client_order_id, None, price, None)` for a price change.
 
-For shares and funds submitted individually with `submit_order`, you can
-also reduce the total quantity in whole lots. Pass the new positive quantity
+For shares and funds submitted with `submit_order` or `submit_order_list`,
+you can also reduce the total quantity in whole lots. Pass the new positive quantity
 in native units as the second field. Leave the third field as `None` to
 keep the current limit price. A batch may mix reductions and price changes.
-Orders submitted with `submit_order_list` retain their initial quantities.
 Other instrument classes support price changes only in a batch.
+After a list reduction, subsequent price changes retain the reduced size.
+Older clients cannot reopen a journal containing a list reduction.
 
 For production shares and funds, [enable order lists](README.md#production-cash-admission)
 before using multiple changes. A single replacement retains its existing

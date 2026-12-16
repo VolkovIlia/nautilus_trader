@@ -475,9 +475,9 @@ fn verify_member(cmd: &ModifyOrder, order: &OrderAny) -> anyhow::Result<()> {
             && recovery::independent_day_limit(order)
             && !quantity.is_zero()
             && quantity <= order.quantity()
-            && (!shrinking || order.order_list_id().is_none())
+            && order.order_list_id() == order.init_event().order_list_id
             && (shrinking || (cmd.price.is_some() && cmd.price != order.price())),
-        "cash batch requires independent price changes or smaller standalone orders"
+        "cash batch requires independent price changes or quantity reductions"
     );
     Ok(())
 }
@@ -541,8 +541,10 @@ mod tests {
             verify_member(&shrink, order).unwrap();
             let mut linked = order.clone();
             linked.set_order_list_id(OrderListId::from("GROUP"));
-            assert!(verify_member(&shrink, &linked).is_err());
+            verify_member(&shrink, &linked).unwrap();
             verify_member(&cmd, &linked).unwrap();
+            let id = journal.request_for_client(cmd.client_order_id).unwrap();
+            assert!(!recovery::retained_day_limit(&journal, id, &linked));
             invalid = cmd.clone();
             invalid.price = order.price();
             assert!(verify_member(&invalid, order).is_err());

@@ -564,6 +564,7 @@ fn deny(commands: &[Arc<SubmitOrder>], sender: &EventSender<ExecutionEvent>) {
 mod tests {
     use nautilus_common::clock::VirtualClock;
     use nautilus_execution::engine::ExecutionEngine;
+    use nautilus_model::identifiers::OrderListId;
 
     use super::*;
     use crate::{
@@ -577,6 +578,7 @@ mod tests {
         #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
         #[values(1, 2)] dispatched: usize,
         #[values(false, true)] production: bool,
+        #[values(None, Some(0), Some(1))] reduce_at: Option<usize>,
     ) {
         let (mut verified, terms) = fixture();
         verified.manifest.family = family;
@@ -732,6 +734,10 @@ mod tests {
         drop(engine);
         drop(inner);
         let mut target = legs[0].command_id;
+        let mut stale = cache
+            .borrow()
+            .try_order_owned(&legs[0].client_order_id)
+            .unwrap();
 
         for (index, price) in ["100.20", "100.15"].into_iter().enumerate() {
             let at = 16 + index as u64 * 5;
@@ -739,6 +745,7 @@ mod tests {
                 .borrow()
                 .try_order_owned(&legs[0].client_order_id)
                 .unwrap();
+            let reducing = reduce_at == Some(index);
             let command = ModifyOrder::new(
                 trader,
                 Some(client),
@@ -746,7 +753,7 @@ mod tests {
                 order.instrument_id(),
                 order.client_order_id(),
                 order.venue_order_id(),
-                None,
+                reducing.then(|| Quantity::from(10)),
                 Some(Price::from(price)),
                 None,
                 UUID4::new(),
@@ -763,7 +770,11 @@ mod tests {
             let mut resized = legs[0].as_ref().clone();
             resized.command_id = UUID4::new();
             resized.order_init.order_list_id = None;
-            resized.order_init.quantity = Quantity::from(10);
+            resized.order_init.quantity = if order.quantity() == Quantity::from(20) {
+                Quantity::from(10)
+            } else {
+                Quantity::from(20)
+            };
             resized.order_init.price = command.price;
             let invalid = PreparedOrder::from_command(
                 "account",
@@ -789,7 +800,50 @@ mod tests {
                 )
                 .unwrap();
             let request = revised.request_id();
-            journal.admit_replace(target, revised).unwrap();
+            let list = order.order_list_id().unwrap();
+            let init = order.init_id();
+            let lots = revised.lots();
+            assert!(
+                journal
+                    .admit_cash_list_reduction(
+                        target,
+                        revised.clone(),
+                        OrderListId::from("OTHER"),
+                        init
+                    )
+                    .is_err()
+            );
+            assert!(
+                journal
+                    .admit_cash_list_reduction(target, revised.clone(), list, UUID4::new())
+                    .is_err()
+            );
+
+            if reducing {
+                assert!(journal.admit_replace(target, revised.clone()).is_err());
+                journal
+                    .admit_cash_list_reduction(target, revised, list, init)
+                    .unwrap();
+            } else {
+                assert!(
+                    journal
+                        .admit_cash_list_reduction(target, revised.clone(), list, init)
+                        .is_err()
+                );
+                journal.admit_replace(target, revised).unwrap();
+            }
+            drop(journal);
+            let mut journal = OrderJournal::reopen_scoped(
+                &config.journal_path,
+                "account",
+                production.then_some(terms.instrument),
+            )
+            .unwrap();
+            assert_eq!(journal.unconfirmed_replacement(), Some(request));
+            assert_eq!(
+                journal.request_for_client(order.client_order_id()),
+                Some(target)
+            );
             let mut old = journal.latest(target).unwrap().clone();
             old.status = BrokerOrderStatus::Cancelled;
             old.observed_at = (at + 1).into();
@@ -799,7 +853,7 @@ mod tests {
                     request_id: request,
                     venue_order_id: format!("replacement-{index}"),
                     status: BrokerOrderStatus::New,
-                    lots_requested: 2,
+                    lots_requested: lots,
                     lots_executed: 0,
                     actual_commission: None,
                     stages: vec![],
@@ -817,6 +871,26 @@ mod tests {
             let revised = cache.borrow_mut().update_order(&updates[0]).unwrap();
             assert_eq!(revised.price(), Some(Price::from(price)));
             assert_eq!(revised.order_list_id(), order.order_list_id());
+            assert_eq!(revised.init_event().quantity, Quantity::from(20));
+            let expected = if reduce_at.is_some_and(|step| index >= step) {
+                10
+            } else {
+                20
+            };
+            assert_eq!(revised.quantity(), Quantity::from(expected));
+            assert!(!recovery::retained_day_limit(
+                owner.journal(),
+                target,
+                &order
+            ));
+
+            if reducing {
+                assert!(!recovery::retained_day_limit(
+                    owner.journal(),
+                    request,
+                    &order
+                ));
+            }
             assert!(
                 retained_replacement_updates(owner.journal(), request, &revised)
                     .unwrap()
@@ -853,6 +927,27 @@ mod tests {
 
             if dispatched == 2 {
                 assert!(working.contains(&legs[1].command_id.to_string()));
+            }
+
+            if index == 1 {
+                // Both confirmations may be durable while the native cache
+                // still points at the original venue order.
+                let missing =
+                    retained_replacement_updates(owner.journal(), request, &stale).unwrap();
+                assert_eq!(missing.len(), 2);
+                for event in missing {
+                    stale.apply(event).unwrap();
+                }
+                assert_eq!(stale.order_list_id(), Some(list));
+                assert_eq!(stale.init_id(), init);
+                assert_eq!(stale.venue_order_id(), revised.venue_order_id());
+                assert_eq!(stale.quantity(), revised.quantity());
+                assert_eq!(stale.price(), revised.price());
+                assert!(
+                    retained_replacement_updates(owner.journal(), request, &stale)
+                        .unwrap()
+                        .is_empty()
+                );
             }
             target = request;
         }

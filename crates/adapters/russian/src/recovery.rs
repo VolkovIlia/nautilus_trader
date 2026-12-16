@@ -1080,7 +1080,12 @@ pub(crate) fn retained_day_limit(journal: &OrderJournal, request: UUID4, order: 
         Some((list, _)) => {
             independent_day_limit(order)
                 && order.order_list_id() == Some(list)
-                && order.quantity() == order.init_event().quantity
+                && journal.request_for_client(order.client_order_id()) == Some(request)
+                && journal.order(request).is_some_and(|active| {
+                    active
+                        .native_units(active.lots())
+                        .is_ok_and(|units| order.quantity().as_decimal() == units.into())
+                })
                 && intent
                     .retained_event(order)
                     .is_ok_and(|event| event.is_some())

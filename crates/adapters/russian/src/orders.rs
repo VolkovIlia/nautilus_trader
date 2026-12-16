@@ -1374,7 +1374,14 @@ impl PreparedOrder {
             anyhow::ensure!(
                 cached.parent_order_id().is_none()
                     && cached.contingency_type().is_none()
-                    && cached.order_list_id().is_none()
+                    && (cached.order_list_id().is_none()
+                        || matches!(
+                            verified.manifest.family,
+                            InstrumentFamily::Share | InstrumentFamily::Fund
+                        ) && crate::recovery::independent_day_limit(cached)
+                            && cached.order_list_id() == cached.init_event().order_list_id
+                            && !cached.is_reduce_only()
+                            && quantity < cached.quantity())
                     && cached.exec_algorithm_id().is_none()
                     && (!cached.is_reduce_only() || quantity < cached.quantity()),
                 "cannot resize linked orders or enlarge a reduce-only sale"

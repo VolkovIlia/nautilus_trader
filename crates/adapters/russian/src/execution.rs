@@ -21,7 +21,7 @@ use nautilus_model::{
     enums::OrderSide,
     events::{AccountState, OrderSubmitted},
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, VenueOrderId},
     orders::OrderAny,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
@@ -2410,6 +2410,45 @@ impl SandboxOrderClient {
         Ok(obs)
     }
 
+    fn cash_list_reduction(
+        &self,
+        original: &PreparedOrder,
+        revised: &PreparedOrder,
+        cached: &OrderAny,
+    ) -> anyhow::Result<Option<(OrderListId, UUID4)>> {
+        use nautilus_model::orders::Order;
+
+        let target = original.request_id();
+        let initial = self.journal.submission_intent(target)?;
+        if initial.list_submission().is_none() {
+            anyhow::ensure!(
+                cached.order_list_id().is_none()
+                    || initial.bracket_submission.is_some()
+                    || initial.release_submission().is_some(),
+                "unexpected cash list identity"
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            crate::recovery::retained_day_limit(&self.journal, target, cached)
+                && revised.terms_id() == initial.terms_id(),
+            "cash list amendment differs from retained member"
+        );
+
+        if original.lots() == revised.lots() {
+            return Ok(None);
+        }
+        self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
+        anyhow::ensure!(
+            revised.lots() < original.lots(),
+            "cannot enlarge a cash list member"
+        );
+        let list = cached
+            .order_list_id()
+            .context("missing cash list identity")?;
+        Ok(Some((list, cached.init_id())))
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn replace<F>(
         &mut self,
@@ -2457,6 +2496,7 @@ impl SandboxOrderClient {
         }
         let revised =
             original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
+        let reduction = self.cash_list_reduction(&original, &revised, cached)?;
 
         if queued.is_some() {
             self.verify_cash_group_scope(command.instrument_id, command.strategy_id)?;
@@ -2475,6 +2515,7 @@ impl SandboxOrderClient {
             self.journal.verify_cash_peer(&original, retained)?;
             let next =
                 retained.prepare_replacement(change, peer, &verified, terms, at, max_age_ns)?;
+            self.cash_list_reduction(retained, &next, peer)?;
             anyhow::ensure!(
                 next.lots() <= retained.lots(),
                 "cash batch cannot enlarge a queued limit"
@@ -2604,7 +2645,8 @@ impl SandboxOrderClient {
             estimate.as_ref(),
         )?;
         admit()?;
-        self.dispatch_replacement(target, revised, body).await
+        self.dispatch_replacement(target, revised, body, reduction)
+            .await
     }
 
     pub(crate) async fn replace_class_limit(
@@ -2627,7 +2669,7 @@ impl SandboxOrderClient {
             .latest(target)
             .context("missing original observation")?;
         let body = revised.replace_body(original, &observed.venue_order_id)?;
-        self.dispatch_replacement(target, revised, body).await
+        self.dispatch_replacement(target, revised, body, None).await
     }
 
     async fn dispatch_replacement(
@@ -2635,10 +2677,15 @@ impl SandboxOrderClient {
         target: UUID4,
         revised: PreparedOrder,
         mut body: serde_json::Value,
+        reduction: Option<(OrderListId, UUID4)>,
     ) -> anyhow::Result<UUID4> {
         self.apply_short_consent(&revised, &mut body)?;
 
-        if self.class_terms.is_some() {
+        if let Some((list, init)) = reduction {
+            anyhow::ensure!(self.class_terms.is_none(), "expected cash execution client");
+            self.journal
+                .admit_cash_list_reduction(target, revised, list, init)?;
+        } else if self.class_terms.is_some() {
             self.journal.admit_class_replace(target, revised)?;
         } else {
             self.journal.admit_replace(target, revised)?;
@@ -3161,6 +3208,106 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn production_cash_list_reduction_requires_scope_and_current_member(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_model::{
+            events::OrderEventAny,
+            identifiers::ClientId,
+            orders::{Order, stubs::TestOrderEventStubs},
+            types::Quantity,
+        };
+
+        use crate::{
+            order_list,
+            orders::{BrokerOrderStatus, tests::fixture},
+            recovery::tests::{reopen_with_limits, working_account, working_journal},
+        };
+
+        let (verified, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let account = working_account(true);
+        let (cache, cmd) = order_list::tests::cash_limits(client, terms.instrument, side);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        drop(working_journal(&path, true));
+        let mut owner = reopen_with_limits(&path, true, cmd.strategy_id, 3, 2, 40);
+        owner.risk.as_mut().unwrap().allow_order_lists = true;
+        let legs = order_list::cash_commands(&cache, &owner, client, cmd.trader_id, &cmd).unwrap();
+        let leg = &legs[0];
+        let mut wire = leg.clone();
+        wire.order_init.order_list_id = None;
+        let mut original =
+            PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 5).unwrap();
+        let submitted = original.submission_event(leg, account, None, 12.into());
+        let mut order = cache.try_order_owned(&leg.client_order_id).unwrap();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account,
+                VenueOrderId::from("V1"),
+            ))
+            .unwrap();
+        owner.journal.admit_submit(original.clone()).unwrap();
+        owner
+            .journal
+            .observe(BrokerOrderObservation {
+                request_id: original.request_id(),
+                venue_order_id: "V1".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(13.into()),
+            })
+            .unwrap();
+        let prepare = |units| {
+            let change = ModifyOrder::new(
+                cmd.trader_id,
+                Some(client),
+                cmd.strategy_id,
+                cmd.instrument_id,
+                leg.client_order_id,
+                order.venue_order_id(),
+                Some(Quantity::from(units)),
+                None,
+                None,
+                UUID4::new(),
+                14.into(),
+                None,
+                None,
+            );
+            original.prepare_replacement(&change, &order, &verified, &terms, 15.into(), 5)
+        };
+        assert!(prepare(30).is_err());
+        assert!(prepare(15).is_err());
+        let revised = prepare(10).unwrap();
+        assert_eq!(revised.native_price(), original.native_price());
+        owner.risk.as_mut().unwrap().allow_order_lists = false;
+        assert!(
+            owner
+                .cash_list_reduction(&original, &revised, &order)
+                .is_err()
+        );
+        owner.risk.as_mut().unwrap().allow_order_lists = true;
+        assert_eq!(
+            owner
+                .cash_list_reduction(&original, &revised, &order)
+                .unwrap(),
+            Some((order.order_list_id().unwrap(), order.init_id()))
+        );
+        order.set_order_list_id(OrderListId::from("OTHER"));
+        assert!(
+            owner
+                .cash_list_reduction(&original, &revised, &order)
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     fn production_cash_list_reserves_all_remaining_requests(
