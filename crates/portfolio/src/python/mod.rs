@@ -26,7 +26,7 @@ use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
     accounts::AccountAny,
     events::PortfolioSnapshot,
-    identifiers::{AccountId, InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, PositionId, Venue},
     python::account::account_any_to_pyobject,
     types::{Currency, Money, Price},
 };
@@ -410,6 +410,20 @@ impl PyPortfolio {
     #[pyo3(name = "snapshots")]
     fn py_snapshots(&self, account_id: AccountId) -> Vec<PortfolioSnapshot> {
         self.0.borrow().snapshots(&account_id)
+    }
+
+    /// Returns position IDs, close times in nanoseconds and exact amounts in the requested currency.
+    #[pyo3(name = "recorded_realized_pnl_amounts")]
+    fn py_recorded_realized_pnl_amounts(
+        &self,
+        currency: Currency,
+    ) -> Vec<(PositionId, u64, Money)> {
+        self.0
+            .borrow()
+            .recorded_realized_pnl_amounts(currency)
+            .into_iter()
+            .map(|(id, ts, pnl)| (id, ts.as_u64(), pnl))
+            .collect()
     }
 
     #[pyo3(name = "realized_pnl", signature = (instrument_id, account_id=None, target_currency=None))]

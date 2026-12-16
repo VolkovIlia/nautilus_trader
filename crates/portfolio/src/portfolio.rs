@@ -140,14 +140,58 @@ impl ClosedPositionCycle {
 
 struct RecordedClose {
     pnl: Money,
-    pnl_converted: Option<Money>,
+    conversion: Option<(Currency, Decimal)>,
     ts_event: UnixNanos,
     fee_only_account: Option<AccountId>,
 }
 
+#[derive(Clone, Copy)]
+enum CloseRevision {
+    Commission,
+    FillVoid,
+}
+
 impl RecordedClose {
-    fn matches(&self, position: &Position) -> bool {
-        position.realized_pnl == Some(self.pnl) && position.ts_last == self.ts_event
+    fn refresh(
+        &mut self,
+        cycle: ClosedPositionCycle,
+        position: &Position,
+        revision: CloseRevision,
+    ) -> bool {
+        let Some(pnl) = position.realized_pnl else {
+            return false;
+        };
+
+        if position.ts_last != self.ts_event || pnl.currency != self.pnl.currency {
+            return false;
+        }
+
+        if matches!(revision, CloseRevision::FillVoid) {
+            return pnl == self.pnl;
+        }
+
+        // A corrected amount for the same close keeps its original exchange rate,
+        // including the absence of a rate when the close was recorded.
+        self.pnl = pnl;
+        self.fee_only_account = (position.events.is_empty() && cycle.last_fill_id.is_some())
+            .then(|| trade_close_account(position, cycle, &position.replay_events));
+        true
+    }
+
+    fn converted_pnl(&self, position_id: PositionId) -> Option<Money> {
+        let (currency, rate) = self.conversion?;
+        let Some(amount) = self.pnl.as_decimal().checked_mul(rate) else {
+            log::warn!("Cannot convert realized PnL for {position_id}: decimal overflow");
+            return None;
+        };
+
+        match Money::from_decimal(amount.round_dp(u32::from(currency.precision)), currency) {
+            Ok(amount) => Some(amount),
+            Err(e) => {
+                log::warn!("Cannot record account-currency realized PnL for {position_id}: {e}");
+                None
+            }
+        }
     }
 }
 
@@ -338,8 +382,8 @@ impl PortfolioState {
         let mut analyzer = PortfolioAnalyzer::new();
         for (cycle, close) in &self.recorded_closes {
             analyzer.record_trade(&cycle.position_id, close.ts_event, &close.pnl);
-            if let Some(pnl) = &close.pnl_converted {
-                analyzer.record_trade(&cycle.position_id, close.ts_event, pnl);
+            if let Some(pnl) = close.converted_pnl(cycle.position_id) {
+                analyzer.record_trade(&cycle.position_id, close.ts_event, &pnl);
             }
         }
 
@@ -3370,9 +3414,42 @@ impl Portfolio {
         );
     }
 
+    /// Returns exact realized amounts recorded in the given currency, ordered by close time.
+    ///
+    /// Each row contains the position ID, close timestamp and native or converted amount.
+    /// Equal timestamps retain ledger order. Missing conversions produce no row in the
+    /// requested currency.
+    #[must_use]
+    pub fn recorded_realized_pnl_amounts(
+        &self,
+        currency: Currency,
+    ) -> Vec<(PositionId, UnixNanos, Money)> {
+        let inner = self.inner.borrow();
+        let mut rows = Vec::new();
+
+        for (cycle, close) in &inner.recorded_closes {
+            let amount = if close.pnl.currency == currency {
+                close.pnl
+            } else if close
+                .conversion
+                .is_some_and(|(target, _)| target == currency)
+                && let Some(converted) = close.converted_pnl(cycle.position_id)
+            {
+                converted
+            } else {
+                continue;
+            };
+            rows.push((cycle.position_id, close.ts_event, amount));
+        }
+        rows.sort_by_key(|(_, ts, _)| *ts);
+        rows
+    }
+
     /// Returns realized PnLs recorded during portfolio event processing.
     ///
     /// Each record is `(position_id, ts_event, realized_pnl)`, in ascending timestamp order.
+    /// Commission updates preserve the original conversion for the same close,
+    /// including when no conversion was available.
     /// Fill voids discard prior records for revised or removed closes.
     /// Unaffected closes retain their close-time
     /// base-currency conversion. Rebuilt closes that need a new conversion use the rate
@@ -5598,7 +5675,13 @@ fn record_closed_position_pnl(
             && adjustment.reason.is_some_and(|reason| matches!(reason.as_str(),
                 "execution commission finalized" | "execution financial projection repaired")))
     {
-        reconcile_recorded_closes(&cache_ref, &mut state, config, &position);
+        reconcile_recorded_closes(
+            &cache_ref,
+            &mut state,
+            config,
+            &position,
+            CloseRevision::Commission,
+        );
     }
     update_recorded_close(&cache_ref, &mut state, config, &position);
 }
@@ -5643,7 +5726,7 @@ fn update_recorded_close(
     if let Some(voided) = position.fill_voids.last()
         && state.processed_fill_voids.get(&position.id) != Some(&voided.event.event_id)
     {
-        reconcile_recorded_closes(cache, state, config, position);
+        reconcile_recorded_closes(cache, state, config, position, CloseRevision::FillVoid);
         state
             .processed_fill_voids
             .insert(position.id, voided.event.event_id);
@@ -5671,7 +5754,7 @@ fn record_close(
 
         RecordedClose {
             pnl,
-            pnl_converted: converted_realized_pnl(cache, config, position, account_id, pnl),
+            conversion: realized_pnl_conversion(cache, config, position, account_id, pnl),
             ts_event: position.ts_last,
             fee_only_account: (position.events.is_empty() && cycle.last_fill_id.is_some())
                 .then_some(account_id),
@@ -5684,6 +5767,7 @@ fn reconcile_recorded_closes(
     state: &mut PortfolioState,
     config: PortfolioConfig,
     position: &Position,
+    revision: CloseRevision,
 ) {
     let replayed = match position.replay_closed_cycles() {
         Ok(replayed) => replayed,
@@ -5736,7 +5820,7 @@ fn reconcile_recorded_closes(
         cycle.position_id != position.id
             || surviving
                 .get(cycle)
-                .is_some_and(|snapshot| close.matches(snapshot))
+                .is_some_and(|snapshot| close.refresh(*cycle, snapshot, revision))
             || cycle
                 .last_fill_id
                 .is_some_and(|id| !replayed_fill_ids.contains(&id))
@@ -5905,13 +5989,13 @@ fn trade_close_account(
         .unwrap_or(position.account_id)
 }
 
-fn converted_realized_pnl(
+fn realized_pnl_conversion(
     cache_ref: &Cache,
     config: PortfolioConfig,
     position: &Position,
     account_id: AccountId,
     realized_pnl: Money,
-) -> Option<Money> {
+) -> Option<(Currency, Decimal)> {
     let position_id = position.id;
     let account = cache_ref.account(&account_id)?;
     let base_currency = account.base_currency()?;
@@ -5941,14 +6025,7 @@ fn converted_realized_pnl(
         return None;
     };
 
-    let amount = (realized_pnl.as_decimal() * xrate).round_dp(u32::from(base_currency.precision));
-    match Money::from_decimal(amount, base_currency) {
-        Ok(amount) => Some(amount),
-        Err(e) => {
-            log::warn!("Cannot record account-currency realized PnL for {position_id}: {e}");
-            None
-        }
-    }
+    Some((base_currency, xrate))
 }
 
 fn update_account(
@@ -6698,6 +6775,18 @@ mod tests {
         portfolio.reset();
         assert!(portfolio.snapshots(&account_id).is_empty());
         assert!(portfolio.try_analyzer().is_err());
+    }
+
+    #[rstest]
+    fn test_recorded_close_conversion_overflow_preserves_native_pnl() {
+        let close = RecordedClose {
+            pnl: Money::from("10.00 USD"),
+            conversion: Some((Currency::RUB(), Decimal::MAX)),
+            ts_event: UnixNanos::default(),
+            fee_only_account: None,
+        };
+        assert_eq!(close.converted_pnl(PositionId::new("P-OVERFLOW")), None);
+        assert_eq!(close.pnl, Money::from("10.00 USD"));
     }
 
     #[rstest]

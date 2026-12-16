@@ -969,6 +969,21 @@ impl<'a> PortfolioApi<'a> {
         self.portfolio.borrow().is_completely_net_flat()
     }
 
+    /// Returns exact realized amounts in the requested currency, ordered by close time.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the portfolio is already mutably borrowed.
+    #[must_use]
+    pub fn recorded_realized_pnl_amounts(
+        &self,
+        currency: Currency,
+    ) -> Vec<(PositionId, UnixNanos, Money)> {
+        self.portfolio
+            .borrow()
+            .recorded_realized_pnl_amounts(currency)
+    }
+
     /// Returns realized PnLs recorded during portfolio event processing.
     ///
     /// Each record is `(position_id, ts_event, realized_pnl)`.
@@ -1199,6 +1214,10 @@ mod tests {
         assert!(api.is_net_flat(&instrument_id));
         assert!(api.is_completely_net_flat());
         assert!(api.recorded_realized_pnls().is_empty());
+        assert!(
+            api.recorded_realized_pnl_amounts(Currency::RUB())
+                .is_empty()
+        );
 
         let _statistics = api.statistics();
     }

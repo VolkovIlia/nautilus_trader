@@ -1557,6 +1557,23 @@ This limit is independent of order admission, settlement and the historical
 conversion recorded at a trade close. Dated bond, futures and mixed account
 snapshots retain their own valuation rules.
 
+## Corrections to realized profit and loss
+
+When a deferred execution commission or financial reconciliation changes
+the realized amount of the same recorded close, Portfolio uses the rate
+captured for that close. The source currency, cycle and close timestamp
+must still match. If the original conversion was unavailable, a later
+quote cannot create an account-currency result for that correction.
+The native amount remains available even if conversion overflows.
+
+Use `portfolio.recorded_realized_pnl_amounts(currency)` in Rust or
+`self.portfolio.recorded_realized_pnl_amounts(currency)` from a Python
+strategy. Each row contains a position ID, the close time in nanoseconds
+and a `Money` amount. Rows with equal close times keep ledger order.
+
+This applies to closes retained in the running portfolio. Recovering a
+historical rate after a cold restart requires original conversion evidence.
+
 ## Local conditional orders
 
 Use the standard strategy order factory. For example, submit

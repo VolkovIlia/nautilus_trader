@@ -7779,6 +7779,169 @@ fn test_realized_pnl_overflow_marks_position_calculations_pending(
 }
 
 #[rstest]
+#[case::known_at_close(Some("0.90"))]
+#[case::missing_at_close(None)]
+fn test_deferred_commission_preserves_close_xrate(
+    #[case] initial: Option<&str>,
+    #[values(false, true)] use_mark: bool,
+    #[values(OrderSide::Buy, OrderSide::Sell)] fee_side: OrderSide,
+    mut simple_cache: Cache,
+    clock: VirtualClock,
+    instrument_audusd: InstrumentAny,
+) {
+    let usd = Currency::USD();
+    let eur = Currency::EUR();
+    let account_id = AccountId::new("SIM-001");
+    let config = PortfolioConfig::builder()
+        .use_mark_xrates(use_mark)
+        .equity_curve(false)
+        .build()
+        .unwrap();
+    simple_cache
+        .add_instrument(instrument_audusd.clone())
+        .unwrap();
+
+    let pair = default_fx_ccy(Symbol::from("USD/EUR"), Some(instrument_audusd.id().venue));
+    let id = pair.id;
+    simple_cache
+        .add_instrument(InstrumentAny::CurrencyPair(pair))
+        .unwrap();
+    let set_rate = |cache: &mut Cache, price: &str, at: u64| {
+        if use_mark {
+            cache.set_mark_xrate(usd, eur, price.parse().unwrap());
+        } else {
+            cache
+                .add_quote(QuoteTick::new(
+                    id,
+                    Price::from(price),
+                    Price::from(price),
+                    Quantity::from(1),
+                    Quantity::from(1),
+                    at.into(),
+                    at.into(),
+                ))
+                .unwrap();
+        }
+    };
+
+    if let Some(rate) = initial {
+        set_rate(&mut simple_cache, rate, 0);
+    }
+
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        Some(config),
+    );
+
+    let balance = Money::from("1000.00 EUR");
+    portfolio.update_account(&AccountState::new(
+        account_id,
+        AccountType::Cash,
+        vec![AccountBalance::new(balance, Money::zero(eur), balance)],
+        vec![],
+        true,
+        uuid4(),
+        0.into(),
+        0.into(),
+        Some(eur),
+    ));
+
+    let position_id = PositionId::new("P-HISTORICAL-USD");
+    let qty = Quantity::from("10");
+    let mut buy = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Buy,
+        qty,
+        Price::from("1.00000"),
+        position_id,
+    );
+    let mut sell = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Sell,
+        qty,
+        Price::from("2.00000"),
+        position_id,
+    );
+    buy.commission = None;
+    sell.commission = None;
+    let (client_order_id, trade_id) = if fee_side == OrderSide::Buy {
+        (buy.client_order_id, buy.trade_id)
+    } else {
+        (sell.client_order_id, sell.trade_id)
+    };
+    let mut position = Position::new(&instrument_audusd, buy);
+    position.apply(&sell);
+
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_position(&position, OmsType::Hedging)
+        .unwrap();
+    portfolio.update_position(&PositionEvent::PositionClosed(get_close_position(
+        &position,
+    )));
+    let at = position.ts_last;
+    let original = portfolio.recorded_realized_pnls();
+    assert_eq!(original[&usd], vec![(position_id, at, 10.0)]);
+    assert_eq!(
+        original.get(&eur).cloned(),
+        initial.map(|_| vec![(position_id, at, 9.0)])
+    );
+
+    set_rate(&mut portfolio.cache().borrow_mut(), "0.50", 1);
+    position
+        .finalize_execution_commission(client_order_id, trade_id, Money::from("1.00 USD"))
+        .unwrap();
+    portfolio
+        .cache()
+        .borrow_mut()
+        .update_position(&position)
+        .unwrap();
+
+    for reason in [
+        "execution commission finalized",
+        "execution financial projection repaired",
+    ] {
+        let adjustment = PositionAdjusted::new(
+            position.trader_id,
+            position.strategy_id,
+            position.instrument_id,
+            position.id,
+            account_id,
+            PositionAdjustmentType::Commission,
+            None,
+            None,
+            Some(reason.into()),
+            uuid4(),
+            sell.ts_event,
+            sell.ts_init,
+        );
+        portfolio.update_position(&PositionEvent::PositionAdjusted(adjustment));
+        let corrected = portfolio.recorded_realized_pnls();
+        assert_eq!(
+            portfolio.recorded_realized_pnl_amounts(usd),
+            vec![(position_id, at, Money::from("9.00 USD"))]
+        );
+        assert_eq!(
+            portfolio.recorded_realized_pnl_amounts(eur),
+            initial.map_or_else(Vec::new, |_| vec![(
+                position_id,
+                at,
+                Money::from("8.10 EUR")
+            )])
+        );
+        assert_eq!(corrected[&usd], vec![(position_id, at, 9.0)]);
+        assert_eq!(
+            corrected.get(&eur).cloned(),
+            initial.map(|_| vec![(position_id, at, 8.1)])
+        );
+    }
+}
+
+#[rstest]
 fn test_position_event_captures_realized_pnl_xrate_for_historical_currency(
     mut simple_cache: Cache,
     clock: VirtualClock,

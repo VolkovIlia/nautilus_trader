@@ -216,6 +216,23 @@ def _engine_with_fills() -> BacktestEngine:
     return engine
 
 
+def test_recorded_realized_pnl_amounts_preserve_money_and_close_time() -> None:
+    """
+    Return exact amounts with the position and the exchange close timestamp.
+    """
+    usd = Currency.from_str("USD")
+    engine = _engine_with_fills()
+    try:
+        assert engine.portfolio.recorded_realized_pnl_amounts(usd) == []
+        engine.run()
+        (position,) = engine.cache.positions()
+        (row,) = engine.portfolio.recorded_realized_pnl_amounts(usd)
+        assert row == (position.id, position.ts_closed, Money.from_decimal_exact(Decimal(20), usd))
+        assert engine.portfolio.recorded_realized_pnl_amounts(Currency.from_str("RUB")) == []
+    finally:
+        engine.dispose()
+
+
 def test_registered_statistic_reaches_statistics_and_backtest_result() -> None:
     """
     Test registered statistic reaches statistics and backtest result.
