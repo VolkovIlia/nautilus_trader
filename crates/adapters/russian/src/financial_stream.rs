@@ -596,8 +596,10 @@ const HEARTBEAT: Duration = Duration::from_secs(15);
 async fn receive<T: 'static>(stream: &mut Streaming<T>) -> anyhow::Result<T> {
     tokio::time::timeout(HEARTBEAT, stream.message())
         .await
+        .context(crate::grpc::Interrupted)
         .context("financial heartbeat timeout")?
-        .map_err(|status| anyhow::anyhow!("financial stream error: {:?}", status.code()))?
+        .map_err(|status| crate::grpc::stream_error(&status))?
+        .context(crate::grpc::Interrupted)
         .context("financial stream ended")
 }
 
@@ -758,9 +760,9 @@ impl FinancialStream {
                 )),
                 Ok(Err(e)) => Err(e),
                 Err(_) if self.gate.ordinal > 1 => Err(MissingInitialSnapshot.into()),
-                Err(e) => {
-                    Err(anyhow::Error::new(e).context("initial financial snapshot timed out"))
-                }
+                Err(e) => Err(anyhow::Error::new(e)
+                    .context(crate::grpc::Interrupted)
+                    .context("initial financial snapshot timed out")),
             }
         } else {
             self.read_observation().await

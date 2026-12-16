@@ -17,7 +17,10 @@ use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
     cache::{CacheView, OrderReleaseCheck},
-    clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
+    clients::{
+        ClientConnectionIssue, ExecutionClient, ExecutionStartupAccount, PrivateStreamStage,
+        RetainedExecutionRecovery,
+    },
     clock::Clock,
     factories::{ClientConfig, ExecutionClientFactory},
     live::{runner::try_get_exec_event_sender, sender::EventSender},
@@ -68,6 +71,58 @@ use crate::{
 
 mod amendment;
 mod submission;
+
+fn private_failure(stage: PrivateStreamStage, e: anyhow::Error) -> anyhow::Error {
+    if e.is::<ClientConnectionIssue>() {
+        return e;
+    }
+    let issue = if e.is::<crate::grpc::Interrupted>() {
+        ClientConnectionIssue::PrivateStreamInterrupted(stage)
+    } else if e.is::<MissingInitialSnapshot>() {
+        ClientConnectionIssue::MissingPrivateSnapshot(stage)
+    } else {
+        ClientConnectionIssue::PrivateStreamVerification(stage)
+    };
+    e.context(issue)
+}
+
+async fn open_reader<T>(
+    stage: PrivateStreamStage,
+    open: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    open.await.map_err(|e| private_failure(stage, e))
+}
+
+// A confirmed subscription with heartbeats but no snapshot is distinct
+// from a failed reader. Only the former can participate in REST recovery.
+async fn initial_snapshot<T>(
+    stage: PrivateStreamStage,
+    read: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<Option<T>> {
+    match read.await {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(e) if e.is::<MissingInitialSnapshot>() => Ok(None),
+        Err(e) => Err(private_failure(stage, e)),
+    }
+}
+
+// Only the read-only subscription handshake may be repeated. Drop the
+// entire failed group before waiting, even if some readers were confirmed.
+async fn private_handshake<T, F>(mut open: impl FnMut() -> F) -> anyhow::Result<T>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    match open().await {
+        Err(e) if e.is::<crate::grpc::Interrupted>() => {
+            if let Some(issue) = e.downcast_ref::<ClientConnectionIssue>() {
+                log::warn!("{issue}, reopening private streams once");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            open().await
+        }
+        result => result,
+    }
+}
 
 /// Publish journal-backed execution facts independently of terminal fee
 /// reconciliation. Unknown fees stay unknown on the observation channel.
@@ -1335,31 +1390,49 @@ impl ExecutionClient for TBankReconciliationClient {
                 self.private_tasks.is_empty(),
                 "previous private generation still active"
             );
-            let (mut trades, mut orders, mut positions, mut portfolio) = {
-                let owner = self.inner.lock().await;
-                tokio::try_join!(
-                    owner.private_stream(),
-                    owner.private_order_stream(),
-                    owner.financial_stream(true),
-                    owner.financial_stream(false)
-                )?
-            };
-            orders
-                .acknowledge()
-                .await
-                .context("T-Bank OrderStateStream acknowledgement failed")?;
-            trades
-                .acknowledge(&orders)
-                .await
-                .context("T-Bank TradesStream handshake failed")?;
+            let (trades, orders, mut positions, mut portfolio) = private_handshake(|| {
+                Box::pin(async {
+                    let (mut trades, mut orders, positions, portfolio) = {
+                        let owner = self.inner.lock().await;
+                        tokio::try_join!(
+                            open_reader(PrivateStreamStage::OpenTrades, owner.private_stream()),
+                            open_reader(
+                                PrivateStreamStage::OpenOrders,
+                                owner.private_order_stream()
+                            ),
+                            open_reader(
+                                PrivateStreamStage::OpenPositions,
+                                owner.financial_stream(true)
+                            ),
+                            open_reader(
+                                PrivateStreamStage::OpenPortfolio,
+                                owner.financial_stream(false)
+                            )
+                        )?
+                    };
+                    open_reader(PrivateStreamStage::ConfirmOrders, orders.acknowledge()).await?;
+                    open_reader(
+                        PrivateStreamStage::ConfirmTrades,
+                        trades.acknowledge(&orders),
+                    )
+                    .await?;
+                    Ok((trades, orders, positions, portfolio))
+                })
+            })
+            .await?;
 
-            let (initial_positions, initial_portfolio) =
-                tokio::join!(positions.next_observation(), portfolio.next_observation(),);
-            let (financial_source, financial_streams, production_positions) = match (
-                initial_positions,
-                initial_portfolio,
-            ) {
-                (Ok(initial_positions), Ok(initial_portfolio)) => {
+            let snapshots = tokio::try_join!(
+                initial_snapshot(
+                    PrivateStreamStage::InitialPositions,
+                    positions.next_observation()
+                ),
+                initial_snapshot(
+                    PrivateStreamStage::InitialPortfolio,
+                    portfolio.next_observation()
+                ),
+            )?;
+            let (financial_source, financial_streams, production_positions) = match snapshots {
+                (Some(initial_positions), Some(initial_portfolio)) => {
                     let mut owner = self.inner.lock().await;
                     owner.retain_financial(initial_positions)?;
                     owner.retain_financial(initial_portfolio)?;
@@ -1369,27 +1442,28 @@ impl ExecutionClient for TBankReconciliationClient {
                         None,
                     )
                 }
-                (Err(positions_error), Err(portfolio_error))
-                    if positions_error.is::<MissingInitialSnapshot>()
-                        && portfolio_error.is::<MissingInitialSnapshot>() =>
-                {
+                (None, None) => {
                     log::warn!(
-                        "T-Bank sandbox financial streams sent no initial snapshots; reconciling REST inventory"
+                        "T-Bank financial streams sent no initial snapshots, reconciling REST inventory"
                     );
                     (FinancialSource::Rest(orders.session()), None, None)
                 }
-                (Ok(positions), Err(e))
-                    if self.production_order_scope.is_some()
-                        && e.is::<MissingInitialSnapshot>() =>
-                {
-                    (
-                        FinancialSource::Rest(orders.session()),
-                        None,
-                        Some(positions),
-                    )
+                (Some(positions), None) if self.production_order_scope.is_some() => (
+                    FinancialSource::Rest(orders.session()),
+                    None,
+                    Some(positions),
+                ),
+                (None, Some(_)) => {
+                    return Err(private_failure(
+                        PrivateStreamStage::InitialPositions,
+                        MissingInitialSnapshot.into(),
+                    ));
                 }
-                (Err(e), _) | (_, Err(e)) => {
-                    return Err(e.context("T-Bank sandbox initial financial inventory unavailable"));
+                (Some(_), None) => {
+                    return Err(private_failure(
+                        PrivateStreamStage::InitialPortfolio,
+                        MissingInitialSnapshot.into(),
+                    ));
                 }
             };
             // Do not reuse health across generations: a delayed old task drop
@@ -3472,6 +3546,100 @@ mod tests {
         production_risk::CashPositionLimits,
         provider::tests::manifest,
     };
+
+    #[rstest]
+    #[case(tonic::Code::Unavailable, 2)]
+    #[case(tonic::Code::PermissionDenied, 1)]
+    #[case(tonic::Code::Unauthenticated, 1)]
+    #[case(tonic::Code::Unknown, 1)]
+    #[tokio::test]
+    async fn private_handshake_bounds_retries_and_redacts_provider_errors(
+        #[case] code: tonic::Code,
+        #[case] expected: usize,
+    ) {
+        let mut attempts = 0;
+        let error = private_handshake(|| {
+            attempts += 1;
+            open_reader(PrivateStreamStage::ConfirmOrders, async {
+                let status = tonic::Status::new(code, "secret");
+                Err::<(), _>(crate::grpc::stream_error(&status).context("secret"))
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, expected);
+        let message = ClientConnectionIssue::describe_failure(ClientId::from("TEST"), &error);
+        assert!(message.contains("confirming order subscription"));
+        assert_eq!(message.contains("interrupted"), expected == 2);
+        assert!(!message.contains("secret"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn private_handshake_replaces_interrupted_group() {
+        let mut attempts = 0;
+        let group = private_handshake(|| {
+            attempts += 1;
+            let generation = attempts;
+            async move {
+                if generation == 1 {
+                    return Err(private_failure(
+                        PrivateStreamStage::OpenTrades,
+                        anyhow::anyhow!("disconnected").context(crate::grpc::Interrupted),
+                    ));
+                }
+                Ok(generation)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(group, 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn private_snapshot_failure_does_not_wait_for_idle_peer_or_allow_rest() {
+        let failed = initial_snapshot(PrivateStreamStage::InitialPortfolio, async {
+            Err::<(), _>(anyhow::anyhow!("timeout").context(crate::grpc::Interrupted))
+        });
+        let idle = initial_snapshot(
+            PrivateStreamStage::InitialPositions,
+            std::future::pending::<anyhow::Result<()>>(),
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::try_join!(failed, idle)
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::PrivateStreamInterrupted(
+                PrivateStreamStage::InitialPortfolio
+            ))
+        );
+        let absent = initial_snapshot(PrivateStreamStage::InitialPortfolio, async {
+            Err::<(), _>(MissingInitialSnapshot.into())
+        })
+        .await
+        .unwrap();
+        assert!(absent.is_none());
+    }
+
+    #[rstest]
+    fn private_snapshot_diagnostics_preserve_clock_errors() {
+        let stage = PrivateStreamStage::InitialPositions;
+        let clock = private_failure(stage, ClientConnectionIssue::ClockRegressed.into());
+        assert_eq!(
+            clock.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::ClockRegressed)
+        );
+        let missing = private_failure(stage, MissingInitialSnapshot.into());
+        assert_eq!(
+            missing.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::MissingPrivateSnapshot(stage))
+        );
+    }
 
     #[rstest]
     fn only_a_live_matching_submission_covers_an_inflight_query(

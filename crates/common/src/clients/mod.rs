@@ -33,6 +33,36 @@ pub use execution::{
 };
 use nautilus_model::identifiers::ClientId;
 
+/// Startup operation for a private execution stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PrivateStreamStage {
+    /// Opening the order state stream.
+    #[error("opening order stream")]
+    OpenOrders,
+    /// Opening the execution stream.
+    #[error("opening trade stream")]
+    OpenTrades,
+    /// Opening the positions stream.
+    #[error("opening positions stream")]
+    OpenPositions,
+    /// Opening the portfolio stream.
+    #[error("opening portfolio stream")]
+    OpenPortfolio,
+    /// Verifying the order subscription.
+    #[error("confirming order subscription")]
+    ConfirmOrders,
+    /// Verifying the trade subscription.
+    #[error("confirming trade subscription")]
+    ConfirmTrades,
+    /// Receiving the initial positions.
+    #[error("reading initial positions")]
+    InitialPositions,
+    /// Receiving the initial portfolio.
+    #[error("reading initial portfolio")]
+    InitialPortfolio,
+}
+
 /// Connection diagnostics safe to expose through engine errors.
 ///
 /// Keep all text static. Provider messages and arbitrary error context may
@@ -40,6 +70,15 @@ use nautilus_model::identifiers::ClientId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClientConnectionIssue {
+    /// A transport interruption or timeout during private stream startup.
+    #[error("private stream interrupted while {0}")]
+    PrivateStreamInterrupted(PrivateStreamStage),
+    /// The subscription or its initial data could not be verified.
+    #[error("private stream verification failed while {0}")]
+    PrivateStreamVerification(PrivateStreamStage),
+    /// The broker acknowledged the subscription without a required snapshot.
+    #[error("missing private snapshot while {0}")]
+    MissingPrivateSnapshot(PrivateStreamStage),
     /// An exchange timestamp exceeded the local wait budget.
     #[error("broker event exceeds clock skew limit: lead={lead_ns}ns, limit={limit_ms}ms")]
     BrokerClockSkew {

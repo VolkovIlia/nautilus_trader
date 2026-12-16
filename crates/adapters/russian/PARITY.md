@@ -1309,6 +1309,18 @@ trades and any required financial streams. The loss of any reader
 invalidates the group. A deliberate client shutdown releases the handle
 without publishing a transport failure.
 
+During startup, the execution client opens four readers and verifies the
+order and trade subscriptions. If the transport breaks at this stage, it
+drops the group, waits 500 ms and tries once more within the node's
+connection deadline. Authentication and protocol failures stop startup.
+This retry never submits orders or repeats reconciliation.
+
+Once initial financial reads begin, a failed reader aborts startup without
+waiting for its peer. An acknowledged stream sending only heartbeats
+remains subject to the existing snapshot and REST reconciliation rules.
+Connection errors identify the affected stream and stage without
+including provider messages or credentials.
+
 A strategy can call
 `self.reconnect_socket(event.client_id, event.endpoint)` after startup
 reconciliation. An accepted request immediately suspends order admission.

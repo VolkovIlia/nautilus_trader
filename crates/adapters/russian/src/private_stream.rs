@@ -449,10 +449,10 @@ impl PrivateTradeStream {
             let result = async {
                 let response = tokio::time::timeout(self.heartbeat_timeout, self.stream.message())
                     .await
+                    .context(crate::grpc::Interrupted)
                     .context("private trade acknowledgement timeout")?
-                    .map_err(|status| {
-                        anyhow::anyhow!("private trade stream error: {:?}", status.code())
-                    })?
+                    .map_err(|status| crate::grpc::stream_error(&status))?
+                    .context(crate::grpc::Interrupted)
                     .context("private trade stream ended before acknowledgement")?;
                 let received =
                     stream_init_time(response.ping.as_ref().and_then(|ping| ping.time)).await?;
@@ -980,8 +980,10 @@ impl PrivateOrderStream {
         let result = async {
             let response = tokio::time::timeout(Duration::from_secs(15), self.stream.message())
                 .await
+                .context(crate::grpc::Interrupted)
                 .context("private order acknowledgement timeout")?
-                .map_err(|s| anyhow::anyhow!("private order stream error: {:?}", s.code()))?
+                .map_err(|status| crate::grpc::stream_error(&status))?
+                .context(crate::grpc::Interrupted)
                 .context("private order stream ended before acknowledgement")?;
             anyhow::ensure!(
                 response.ack.is_some() && response.state.is_none() && response.ping.is_none(),
