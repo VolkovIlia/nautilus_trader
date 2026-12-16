@@ -183,6 +183,61 @@ impl Debug for ExecutionEngine {
     }
 }
 
+// A settled frame can represent multiple closes. Compare the expanded trades
+// in order, ignoring the random IDs assigned to snapshot copies.
+fn archive_needs_recovery(cache: &Cache, position: &Position) -> anyhow::Result<bool> {
+    let retained = cache.position_trade_snapshots(&position.id);
+    if retained.is_empty() {
+        return Ok(true);
+    }
+
+    let cycles = position.replay_closed_cycles()?;
+    let mut expected = cycles.iter();
+    let mut matched = 0;
+    let mut current = position.is_closed().then_some(position);
+
+    for snapshot in &retained {
+        if expected.any(|cycle| same_close(snapshot, cycle)) {
+            matched += 1;
+            continue;
+        }
+
+        // A final snapshot may duplicate the closed position still in cache.
+        anyhow::ensure!(
+            current
+                .take()
+                .is_some_and(|cycle| same_close(snapshot, cycle)),
+            "retained NETTING archive conflicts with replay for {}",
+            position.id
+        );
+    }
+
+    Ok(matched < cycles.len())
+}
+
+fn same_close(snapshot: &Position, cycle: &Position) -> bool {
+    snapshot.is_closed()
+        && snapshot.account_id == cycle.account_id
+        && snapshot.instrument_id == cycle.instrument_id
+        && snapshot.strategy_id == cycle.strategy_id
+        && snapshot.ts_opened == cycle.ts_opened
+        && snapshot.ts_closed == cycle.ts_closed
+        && snapshot.ts_last == cycle.ts_last
+        && snapshot.realized_pnl == cycle.realized_pnl
+        && snapshot.commissions == cycle.commissions
+        && snapshot.fee_only_fill_id() == cycle.fee_only_fill_id()
+        && snapshot.events.len() == cycle.events.len()
+        && snapshot.events.iter().zip(&cycle.events).all(|(a, b)| {
+            a.event_id == b.event_id
+                && a.trade_id == b.trade_id
+                && a.client_order_id == b.client_order_id
+                && a.order_side == b.order_side
+                && a.last_qty == b.last_qty
+                && a.last_px == b.last_px
+                && a.commission == b.commission
+        })
+}
+
 // Verify every link on a copy. No update reaches the cache until all
 // reports and execution quantities in this recovery pass agree.
 fn project_retained_updates(
@@ -2445,6 +2500,13 @@ impl ExecutionEngine {
             }
         }
 
+        self.repair_verified_positions(ids)
+    }
+
+    fn repair_verified_positions(
+        &self,
+        ids: impl IntoIterator<Item = PositionId>,
+    ) -> anyhow::Result<()> {
         let mut repaired = Vec::new();
         let mut archives = Vec::new();
         {
@@ -2463,10 +2525,13 @@ impl ExecutionEngine {
                     repaired.push((position, prior));
                 } else if let Some(total) = prior
                     && self.config.carry_replay_events_on_reopen
-                    && cache.position_snapshot_count(&id) == 0
+                    && archive_needs_recovery(&cache, &position)?
                 {
-                    // A correct current cycle does not imply the in-memory NETTING
-                    // archive survived a restart. Replay has already validated exposure.
+                    // Replacing an anchored prefix could reuse a durable blob index.
+                    anyhow::ensure!(
+                        self.snapshot_anchorer.is_none() || cache.position_snapshot_count(&id) == 0,
+                        "incomplete anchored NETTING archive for {id}"
+                    );
                     archives.push((position, total));
                 }
             }
@@ -9988,6 +10053,140 @@ mod tests {
         assert_eq!(projected.venue_order_id(), Some(final_id));
         assert_eq!(order.venue_order_id(), Some(old));
         assert_eq!(order.quantity(), Quantity::from(100));
+    }
+
+    fn reopened_position(id: PositionId, fills: u64) -> Position {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let fill = |n: u64| {
+            let mut fill = OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .position_id(id)
+                .last_qty(Quantity::from(100))
+                .last_px(Price::from("1.00000"))
+                .build();
+            fill.event_id = UUID4::new();
+            fill.trade_id = TradeId::new(format!("T-{n}"));
+            fill.client_order_id = ClientOrderId::new(format!("O-{n}"));
+            fill.ts_event = n.into();
+            if n.is_multiple_of(2) {
+                fill.order_side = OrderSide::Sell;
+                fill.last_px = Price::from("1.10000");
+            } else {
+                fill.order_side = OrderSide::Buy;
+            }
+            fill
+        };
+        let mut position = Position::new(&instrument, fill(1));
+        for n in 2..=fills {
+            position.apply(&fill(n));
+        }
+        position
+    }
+
+    #[rstest]
+    #[case::missing_tail(&[0])]
+    #[case::missing_start(&[1, 2])]
+    #[case::missing_middle(&[0, 2])]
+    #[case::complete(&[0, 1, 2])]
+    fn recovered_financial_archive_matches_cycles_before_rebuilding(#[case] retained: &[usize]) {
+        let (mut engine, _, _) = nack_engine();
+        engine.config.carry_replay_events_on_reopen = true;
+        let id = PositionId::from("P-ARCHIVE");
+        let position = reopened_position(id, 7);
+        let cycles = position.replay_closed_cycles().unwrap();
+        assert_eq!(cycles.len(), 3);
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            for &i in retained {
+                cache.snapshot_position(&cycles[i]).unwrap();
+            }
+        }
+
+        for _ in 0..2 {
+            engine.repair_verified_positions([id]).unwrap();
+            let cache = engine.cache.borrow();
+            let actual = cache.position_trade_snapshots(&id);
+            assert_eq!(actual.len(), 3);
+            for (close, expected) in actual.iter().zip(&cycles) {
+                assert_eq!(
+                    close.events.last().unwrap().event_id,
+                    expected.events.last().unwrap().event_id
+                );
+                assert_eq!(close.realized_pnl, expected.realized_pnl);
+            }
+            assert_eq!(
+                cache.position_snapshot_revision(&id),
+                u64::from(retained.len() < 3)
+            );
+            assert_eq!(cache.position(&id).unwrap().quantity, position.quantity);
+        }
+    }
+
+    #[rstest]
+    fn recovered_financial_archive_preserves_anchored_closes() {
+        let (mut engine, _, _) = nack_engine();
+        engine.config.carry_replay_events_on_reopen = true;
+        engine.set_snapshot_anchorer(Some(Rc::new(|_| Ok(()))));
+        let id = PositionId::from("P-ANCHORED");
+        let position = reopened_position(id, 8);
+        let cycles = position.replay_closed_cycles().unwrap();
+        let anchor = {
+            let mut cache = engine.cache.borrow_mut();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            cache.snapshot_position_encoded(&cycles[0]).unwrap()
+        };
+
+        assert!(engine.repair_verified_positions([id]).is_err());
+        {
+            let mut cache = engine.cache.borrow_mut();
+            assert_eq!(cache.position_snapshot_count(&id), 1);
+            for cycle in &cycles[1..] {
+                cache.snapshot_position_encoded(cycle).unwrap();
+            }
+            cache.snapshot_position_encoded(&position).unwrap();
+        }
+
+        engine.repair_verified_positions([id]).unwrap();
+        let mut cache = engine.cache.borrow_mut();
+        assert_eq!(cache.position_snapshot_revision(&id), 0);
+        assert_eq!(cache.position_snapshot_count(&id), 4);
+        assert_eq!(
+            cache.load_snapshot_blob(&anchor.blob_ref).unwrap(),
+            Some(anchor.blob)
+        );
+    }
+
+    #[rstest]
+    #[case::duplicate(&[0, 0])]
+    #[case::reordered(&[1, 0])]
+    #[case::conflict(&[0, 3])]
+    fn recovered_financial_archive_rejects_conflicts_atomically(#[case] retained: &[usize]) {
+        let (mut engine, _, _) = nack_engine();
+        engine.config.carry_replay_events_on_reopen = true;
+        let first = PositionId::from("P-FIRST");
+        let second = PositionId::from("P-SECOND");
+        let position = reopened_position(second, 7);
+        let mut cycles = position.replay_closed_cycles().unwrap();
+        let mut conflict = cycles[1].clone();
+        conflict.realized_pnl = Some(Money::from("99 USD"));
+        cycles.push(conflict);
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache
+                .add_position(&reopened_position(first, 7), OmsType::Netting)
+                .unwrap();
+            cache.add_position(&position, OmsType::Netting).unwrap();
+            for &i in retained {
+                cache.snapshot_position(&cycles[i]).unwrap();
+            }
+        }
+
+        assert!(engine.repair_verified_positions([first, second]).is_err());
+        let cache = engine.cache.borrow();
+        assert_eq!(cache.position_snapshot_count(&first), 0);
+        assert_eq!(cache.position_snapshot_count(&second), retained.len());
+        assert_eq!(cache.position_snapshot_revision(&second), 0);
     }
 
     #[rstest]

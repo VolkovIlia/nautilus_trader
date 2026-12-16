@@ -1574,8 +1574,14 @@ and a `Money` amount. Rows with equal close times keep ledger order.
 During initialization Portfolio restores identified closed cycles from
 cached positions and their trade snapshots. When the live execution engine
 verifies retained fills and a position has a replay history across reopens,
-it rebuilds a missing NETTING archive even when the current position needs
-no financial repair. This does not reapply fills to cash or submit orders.
+it rebuilds missing NETTING history even when the current position needs
+no financial repair. An incomplete archive can be rebuilt if its closes
+match replay in order. The engine compares individual executions even
+when several closes have the same profit. Duplicate, reordered or
+conflicting closes stop recovery. With a snapshot anchorer configured,
+a partially retained archive requires the original frames before startup
+can proceed. Complete archives preserve their frame identities. Recovery
+does not reapply fills to cash or submit orders.
 
 Recovered amounts use their native currency. In that currency
 `realized_pnl` retains fractional commissions even when the caller
