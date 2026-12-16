@@ -302,6 +302,21 @@ observation time before relying on a definition. This refresh cannot approve
 a new listing or change a pinned lot or price grid. Rust clients use
 `SubscribeInstrument` and `SubscribeInstruments` through the same data engine.
 
+For a selection built from listings, the provider checks the broker's
+asset UID alongside the FIGI and listing identifiers. It also checks
+share class and nominal, and the original bond nominal, bond type,
+amortization, floating coupon flag and coupon frequency. Monetary
+comparisons use exact amounts and currency codes. A compact legacy share
+response can omit the class marker when neither source specifies an asset
+UID or nominal. Changes in accrued interest and trading availability do
+not by themselves change the contract.
+
+A conflict rejects the refresh before publication. Review the revised
+reference and dated terms before building a new selection. The same
+checks apply when loading archived references and when refreshing a
+verified instrument for execution. A comparison can detect a change
+without determining its cause or adjusting open positions.
+
 Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
 observation time. Use `provider.load_futures_reference(response_json, observed_at_ns, quote)`

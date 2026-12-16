@@ -119,6 +119,62 @@ SHARE = {
 }
 
 
+@pytest.mark.parametrize(
+    ("field", "replacement"),
+    [
+        ("shareType", "SHARE_TYPE_PREFERRED"),
+        ("nominal", {"currency": "rub", "units": "30"}),
+        ("assetUid", "different-asset"),
+    ],
+)
+def test_share_refresh_rejects_revised_security_terms(field: str, replacement: object) -> None:
+    """
+    Reject a changed share class, nominal or asset under the same listing ID.
+    """
+    row = SHARE | {"assetUid": "asset", "nominal": {"currency": "rub", "units": "3"}}
+    provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
+    same = row | {"nominal": {"currency": "rub", "units": "3", "nano": 0}, "buyAvailableFlag": True}
+    assert provider.load_reference(equity.id, json.dumps({"instrument": same}), 101).id == equity.id
+
+    with pytest.raises(ValueError, match="conflicts with catalog listing"):
+        provider.load_reference(
+            equity.id,
+            json.dumps({"instrument": row | {field: replacement}}),
+            102,
+        )
+
+
+@pytest.mark.parametrize("flag", ["amortizationFlag", "floatingCouponFlag"])
+def test_bond_refresh_preserves_repayment_and_coupon_terms(flag: str) -> None:
+    """
+    Allow current accrual changes while requiring the original contract.
+    """
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "TEST",
+        "classCode": "TQCB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "nominal": {"currency": "rub", "units": "1000"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+        "amortizationFlag": False,
+        "floatingCouponFlag": False,
+    }
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    instrument_id = provider.mappings[0][0]
+    updated = row | {"aciValue": {"currency": "rub", "units": "2"}}
+    assert (
+        provider.load_reference(instrument_id, json.dumps({"instrument": updated}), 101).id
+        == instrument_id
+    )
+
+    with pytest.raises(ValueError, match="conflicts with catalog listing"):
+        provider.load_reference(
+            instrument_id,
+            json.dumps({"instrument": updated | {flag: True}}),
+            102,
+        )
+
+
 def test_broker_fx_requires_explicit_account_age_and_single_source() -> None:
     """
     Reject ambiguous or incomplete FX sources before starting network I/O.

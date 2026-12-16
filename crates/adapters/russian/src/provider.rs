@@ -443,17 +443,25 @@ impl VerifiedInstrument {
         client: &TBankClient,
         book: &TermsBook,
     ) -> anyhow::Result<Self> {
+        let expected = listing_details(self.manifest.family, &self.source["instrument"])?;
         let current = client.verify_instrument(&self.manifest, book).await?;
-        current.check_details(&listing_details(
-            self.manifest.family,
-            &self.source["instrument"],
-        ))?;
+        current.check_details(&expected)?;
         Ok(current)
     }
 
-    fn check_details(&self, expected: &Value) -> anyhow::Result<()> {
+    fn check_details(&self, expected: &ListingDetails) -> anyhow::Result<()> {
+        let row = &self.source["instrument"];
+        let current = listing_details(self.manifest.family, row)?;
+        // Compact legacy references lack all three share-specific fields.
+        let legacy_share = self.manifest.family == InstrumentFamily::Share
+            && current.asset_uid.is_none()
+            && current.nominal.is_none()
+            && row.get("shareType").is_none();
         anyhow::ensure!(
-            *expected == listing_details(self.manifest.family, &self.source["instrument"]),
+            current.figi == expected.figi
+                && current.asset_uid == expected.asset_uid
+                && current.nominal == expected.nominal
+                && (legacy_share || current.contract == expected.contract),
             "broker definition conflicts with catalog listing"
         );
         Ok(())
@@ -813,13 +821,37 @@ fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<V
 }
 
 // These fields affect the native definition but are absent from MoneyTerms.
-fn listing_details(family: InstrumentFamily, row: &Value) -> Value {
+#[derive(Clone, Debug)]
+struct ListingDetails {
+    figi: Option<String>,
+    asset_uid: Option<String>,
+    contract: Value,
+    nominal: Option<(String, Decimal)>,
+}
+
+fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<ListingDetails> {
+    let money = match family {
+        InstrumentFamily::Share => row.get("nominal"),
+        InstrumentFamily::Bond => row.get("initialNominal"),
+        _ => None,
+    };
+    let nominal = match money {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let money: WireMoney = serde_json::from_value(value.clone())?;
+            Some((money.currency.to_ascii_uppercase(), money.value.decimal()?))
+        }
+    };
     let details = match family {
         InstrumentFamily::Currency => row["nominal"]["currency"].clone(),
         InstrumentFamily::Bond => json!([
             row["placementDate"],
             row["maturityDate"],
-            row["perpetualFlag"]
+            row["perpetualFlag"],
+            row["amortizationFlag"],
+            row["floatingCouponFlag"],
+            row["couponQuantityPerYear"],
+            row["bondType"]
         ]),
         InstrumentFamily::Future => json!([row["basicAsset"], row["assetType"]]),
         InstrumentFamily::Option => json!([
@@ -829,12 +861,21 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> Value {
             row["style"],
             row["strikePrice"]
         ]),
-        InstrumentFamily::Share | InstrumentFamily::Fund => Value::Null,
+        InstrumentFamily::Share => row["shareType"].clone(),
+        InstrumentFamily::Fund => Value::Null,
     };
-    json!([
-        row["figi"].as_str().filter(|value| !value.is_empty()),
-        details
-    ])
+    Ok(ListingDetails {
+        figi: row["figi"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+        asset_uid: row["assetUid"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned),
+        contract: details,
+        nominal,
+    })
 }
 
 // A security or broker position can span several listings, even on one board.
@@ -857,7 +898,7 @@ pub struct TBankInstrumentUniverse {
     ids: HashMap<String, InstrumentId>,
     catalog: Arc<InstrumentCatalog>,
     securities: Arc<SecurityIndex>,
-    listing_details: HashMap<InstrumentId, (UnixNanos, Value)>,
+    listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
     broker_fx_environment: Option<Environment>,
 }
 
@@ -1146,7 +1187,7 @@ impl TBankInstrumentUniverse {
             manifest.verify_reference(json!({"instrument":row}), &universe.book, observed_at)?;
             universe.listing_details.insert(
                 manifest.mapping.instrument,
-                (observed_at, listing_details(manifest.family, row)),
+                (observed_at, listing_details(manifest.family, row)?),
             );
         }
         Ok(universe)
@@ -1697,12 +1738,81 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::share_class("shareType", json!("SHARE_TYPE_PREFERRED"))]
+    #[case::asset("assetUid", json!("changed"))]
+    #[case::nominal("nominal", json!({"currency":"rub","units":"30"}))]
+    #[case::nominal_currency("nominal", json!({"currency":"usd","units":"3"}))]
+    fn share_refresh_pins_contract_across_trading_status_changes(
+        #[case] key: &str,
+        #[case] replacement: Value,
+    ) {
+        let mut row = listing();
+        row["assetUid"] = json!("original");
+        row["nominal"] = json!({"currency":"rub","units":"3"});
+        let (universe, equities) =
+            TBankInstrumentUniverse::from_shares(vec![row.clone()], 10.into()).unwrap();
+        let id = equities[0].id;
+        row["nominal"] = json!({"currency":"RUB","units":3,"nano":0});
+        row["buyAvailableFlag"] = json!(false);
+        row["tradingStatus"] = json!("SECURITY_TRADING_STATUS_BREAK_IN_TRADING");
+        universe
+            .load_reference(id, json!({"instrument":row}), 11.into())
+            .unwrap();
+        let mut changed = row.clone();
+        changed[key] = replacement;
+        assert!(
+            universe
+                .load_reference(id, json!({"instrument":changed}), 12.into())
+                .is_err()
+        );
+        universe
+            .load_reference(id, json!({"instrument":row}), 13.into())
+            .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::repayment("amortizationFlag", json!(true))]
+    #[case::coupon("floatingCouponFlag", json!(true))]
+    #[case::schedule("couponQuantityPerYear", json!(4))]
+    #[case::initial_nominal("initialNominal", json!({"currency":"rub","units":"500"}))]
+    #[case::bond_type("bondType", json!("BOND_TYPE_STRUCTURAL"))]
+    fn bond_refresh_pins_terms_but_allows_accrual_changes(
+        #[case] key: &str,
+        #[case] replacement: Value,
+    ) {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["amortizationFlag"] = json!(false);
+        row["floatingCouponFlag"] = json!(false);
+        row["couponQuantityPerYear"] = json!(2);
+        row["initialNominal"] = json!({"currency":"rub","units":"1000"});
+        row["nominal"] = row["initialNominal"].clone();
+        let universe = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Bond, row.clone())],
+            10.into(),
+        )
+        .unwrap();
+        let id = universe.manifests[0].mapping.instrument;
+        row["aciValue"] = json!({"currency":"rub","units":"4"});
+        universe
+            .archived_reference(id, json!({"instrument":row}), 11.into())
+            .unwrap();
+        row[key] = replacement;
+        assert!(
+            universe
+                .archived_reference(id, json!({"instrument":row}), 12.into())
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     fn contract_refresh_rejects_strike_and_direction_changes() {
         let row = json!({
             "basicAsset":"SBER", "assetType":"TYPE_SECURITY", "direction":"OPTION_DIRECTION_CALL",
             "style":"OPTION_STYLE_EUROPEAN", "strikePrice":{"currency":"rub","units":"300"}
         });
-        let expected = listing_details(InstrumentFamily::Option, &row);
+        let expected = listing_details(InstrumentFamily::Option, &row).unwrap();
         let mut current = verify(share(), &manifest(), &terms(), 20_u64.into()).unwrap();
         current.manifest.family = InstrumentFamily::Option;
         current.source["instrument"] = row.clone();
