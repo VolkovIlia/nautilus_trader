@@ -3042,13 +3042,25 @@ impl RiskEngine {
         }
 
         let effective_price = if matches!(order, OrderAny::Limit(_) | OrderAny::StopLimit(_)) {
-            self.cache
+            let usable = self.market_price_filter();
+            let quote = self
+                .cache
                 .borrow()
                 .quote(&instrument.id())
-                .map_or(price, |quote| match order.order_side() {
+                .copied()
+                .filter(|q| usable(q.ts_event));
+
+            match quote {
+                Some(quote) => match order.order_side() {
                     OrderSide::Buy => price.min(quote.ask_price),
                     OrderSide::Sell => price.max(quote.bid_price),
-                })
+                },
+                None if self.config.max_market_price_age_ns.is_some() => {
+                    self.deny_no_market_price(instrument.id(), order, check);
+                    return Err(());
+                }
+                None => price,
+            }
         } else {
             price
         };
@@ -3103,6 +3115,20 @@ impl RiskEngine {
         increase
     }
 
+    fn market_price_filter(&self) -> impl Fn(UnixNanos) -> bool {
+        let window = self
+            .config
+            .max_market_price_age_ns
+            .map(|limit| (self.clock.borrow().timestamp_ns(), limit.get()));
+        move |at: UnixNanos| {
+            window.is_none_or(|(now, limit)| {
+                now.as_u64()
+                    .checked_sub(at.as_u64())
+                    .is_some_and(|age| age <= limit)
+            })
+        }
+    }
+
     fn market_order_price(
         &self,
         instrument_id: InstrumentId,
@@ -3113,14 +3139,21 @@ impl RiskEngine {
             OrderSide::Sell => PriceType::Bid,
         };
 
+        let usable = self.market_price_filter();
         let cache = self.cache.borrow();
-
-        if let Some(price) = cache.price(&instrument_id, price_type) {
-            return Some(price);
+        if let Some(quote) = cache.quote(&instrument_id)
+            && usable(quote.ts_event)
+        {
+            return Some(match order_side {
+                OrderSide::Buy => quote.ask_price,
+                OrderSide::Sell => quote.bid_price,
+            });
         }
 
-        if let Some(price) = cache.price(&instrument_id, PriceType::Last) {
-            return Some(price);
+        if let Some(trade) = cache.trade(&instrument_id)
+            && usable(trade.ts_event)
+        {
+            return Some(trade.price);
         }
 
         let bar_price = |price_type| {
@@ -3134,6 +3167,7 @@ impl RiskEngine {
                 .filter_map(|bar_type| {
                     cache
                         .bar(bar_type)
+                        .filter(|bar| usable(bar.ts_event))
                         .map(|bar| (bar.ts_init, *bar_type, bar.close))
                 })
                 .max_by_key(|(ts_init, bar_type, _)| (*ts_init, *bar_type))
@@ -3944,10 +3978,12 @@ impl AccountRisk<'_> {
         trigger_type: TriggerType,
         trailing_offset: Decimal,
     ) -> Result<Option<Price>, String> {
+        let usable = self.engine.market_price_filter();
         let cache = self.engine.cache.borrow();
 
         if trigger_type != TriggerType::BidAsk
             && let Some(trade) = cache.trade(&self.instrument.id())
+            && usable(trade.ts_event)
         {
             return trailing_stop_calculate_with_last(
                 self.instrument.price_increment(),
@@ -3964,6 +4000,7 @@ impl AccountRisk<'_> {
             trigger_type,
             TriggerType::BidAsk | TriggerType::LastOrBidAsk
         ) && let Some(quote) = cache.quote(&self.instrument.id())
+            && usable(quote.ts_event)
         {
             return trailing_stop_calculate_with_bid_ask(
                 self.instrument.price_increment(),

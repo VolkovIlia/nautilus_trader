@@ -1482,6 +1482,39 @@ admission. Cancellation remains available. A status sample cannot guarantee
 the phase will remain unchanged until the broker receives the order.
 Ordinary sandbox submissions keep their existing admission policy.
 
+## Market price age in RiskEngine
+
+Use the same age limit in live and backtest risk configurations to bound
+the age of cached market inputs at the time of an order check.
+
+```python
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.live import LiveRiskEngineConfig, LiveNodeConfig
+from nautilus_trader.risk import RiskEngineConfig
+
+limit = 5_000_000_000
+backtest = BacktestEngineConfig(risk_engine=RiskEngineConfig(max_market_price_age_ns=limit))
+live = LiveNodeConfig(risk_engine=LiveRiskEngineConfig(max_market_price_age_ns=limit))
+```
+
+Both Rust configuration builders accept `max_market_price_age_ns` as a
+positive `NonZeroU64`. The setting is optional and applies across the
+engine. With the limit enabled, the engine compares exchange event time
+with the clock at the check. It accepts prices exactly at the boundary
+and excludes future events. An old price received recently is still old.
+
+For a market order or an unpriced market-to-limit order the engine tries
+the appropriate side of the quote, the last trade, an external bar for
+that side, then an external last-price bar. It skips expired inputs.
+A trailing order without an explicit price or trigger uses fresh inputs
+allowed by its trigger type. Converting a quote-denominated limit or
+stop-limit quantity requires a fresh quote for non-inverse instruments.
+The engine rejects the check if no eligible price is available.
+
+The default preserves existing price selection. This setting does not
+expire cache entries, validate currency conversion paths, replace the
+emulator's trigger checks or override a configured risk bypass.
+
 ## Local conditional orders
 
 Use the standard strategy order factory. For example, submit

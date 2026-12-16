@@ -15,7 +15,7 @@
 
 //! Python bindings for risk engine configuration.
 
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, num::NonZeroU64, str::FromStr};
 
 use ahash::AHashMap;
 use nautilus_common::throttler::RateLimit;
@@ -106,6 +106,8 @@ impl RiskEngineConfig {
         max_notional_per_order = None,
         full_position_exit_venues = None,
         debug = None,
+        *,
+        max_market_price_age_ns = None,
     ))]
     fn py_new(
         bypass: Option<bool>,
@@ -114,7 +116,14 @@ impl RiskEngineConfig {
         max_notional_per_order: Option<HashMap<String, Py<PyAny>>>,
         full_position_exit_venues: Option<Vec<Venue>>,
         debug: Option<bool>,
+        max_market_price_age_ns: Option<u64>,
     ) -> PyResult<Self> {
+        let age = max_market_price_age_ns
+            .map(|n| {
+                NonZeroU64::new(n)
+                    .ok_or_else(|| to_pyvalue_err("max_market_price_age_ns must be positive"))
+            })
+            .transpose()?;
         let default = Self::default();
 
         let max_order_submit = match max_order_submit_rate {
@@ -139,9 +148,16 @@ impl RiskEngineConfig {
             .max_order_modify(max_order_modify)
             .max_notional_per_order(max_notional_per_order)
             .full_position_exit_venues(full_position_exit_venues)
+            .maybe_max_market_price_age_ns(age)
             .debug(debug.unwrap_or(default.debug))
             .build()
             .map_err(to_pyvalue_err)
+    }
+
+    #[getter]
+    #[pyo3(name = "max_market_price_age_ns")]
+    fn py_max_market_price_age_ns(&self) -> Option<u64> {
+        self.max_market_price_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]

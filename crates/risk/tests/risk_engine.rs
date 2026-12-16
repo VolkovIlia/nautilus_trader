@@ -215,6 +215,7 @@ fn test_deny_order_exceeding_max_notional(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     };
 
@@ -367,6 +368,7 @@ fn config_fixture(
         max_order_submit,
         max_order_modify,
         max_notional_per_order,
+        max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     }
 }
@@ -510,6 +512,7 @@ fn get_risk_engine(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     });
     let clock = clock.unwrap_or(Rc::new(RefCell::new(VirtualClock::new())));
@@ -531,6 +534,7 @@ fn get_risk_engine_for_full_position_exit(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        max_market_price_age_ns: None,
         full_position_exit_venues: [venue].into_iter().collect(),
     };
     get_risk_engine(cache, Some(config), None, false)
@@ -2717,6 +2721,220 @@ fn test_submit_market_order_preserves_price_precedence(
     );
 
     assert_max_notional_denied(&process_order_event_handler, expected_notional);
+}
+
+fn risk_with_price_age(cache: Cache, now: u64) -> RiskEngine {
+    let mut clock = VirtualClock::new();
+    clock.advance_time(UnixNanos::from(now), true);
+    let config = RiskEngineConfig::builder()
+        .max_market_price_age_ns(std::num::NonZeroU64::new(10).unwrap())
+        .build()
+        .unwrap();
+    get_risk_engine(
+        Some(Rc::new(RefCell::new(cache))),
+        Some(config),
+        Some(Rc::new(RefCell::new(clock))),
+        false,
+    )
+}
+
+#[rstest]
+#[case::trailing_last(TriggerType::LastPrice, 11, true)]
+#[case::trailing_last_expired(TriggerType::LastPrice, 12, false)]
+#[case::trailing_quote(TriggerType::BidAsk, 12, true)]
+#[case::trailing_quote_expired(TriggerType::BidAsk, 13, false)]
+#[case::trailing_fallback(TriggerType::LastOrBidAsk, 12, true)]
+#[case::trailing_all_expired(TriggerType::LastOrBidAsk, 13, false)]
+#[case::quote_quantity(TriggerType::Default, 12, true)]
+#[case::quote_quantity_expired(TriggerType::Default, 13, false)]
+fn test_market_price_age_for_derived_prices(
+    #[case] trigger: TriggerType,
+    #[case] now: u64,
+    #[case] allowed: bool,
+    instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let instrument_id = instrument_eth_usdt.id();
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument_eth_usdt).unwrap();
+    cache
+        .add_account(AccountAny::Margin(margin_account_with_usdt_balance(
+            "10000 USDT",
+            "0 USDT",
+            "10000 USDT",
+        )))
+        .unwrap();
+    cache
+        .add_quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("102.00"),
+            Quantity::from("10.000"),
+            Quantity::from("11.000"),
+            2.into(),
+            5.into(),
+        ))
+        .unwrap();
+    cache
+        .add_trade(TradeTick::new(
+            instrument_id,
+            Price::from("110.00"),
+            Quantity::from("12.000"),
+            AggressorSide::Buy,
+            TradeId::from("T-RISK"),
+            1.into(),
+            5.into(),
+        ))
+        .unwrap();
+    let order = if trigger == TriggerType::Default {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quote_quantity(true)
+            .price(Price::from("102.00"))
+            .quantity(Quantity::from("102.000"))
+            .build()
+    } else {
+        OrderTestBuilder::new(OrderType::TrailingStopMarket)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("10.000"))
+            .trailing_offset(dec!(2))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .trigger_type(trigger)
+            .build()
+    };
+    cache.add_order(order.clone(), None, None, true).unwrap();
+    let mut risk = risk_with_price_age(cache, now);
+    // The trade-derived stop exceeds this cap, the fresh bid/ask fallback does not.
+    if trigger == TriggerType::LastOrBidAsk {
+        risk.set_max_notional_per_order(instrument_id, dec!(1050));
+    }
+    let command = submit_order_command(&order);
+    risk.execute(command.clone());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    if allowed {
+        assert!(events.is_empty());
+        assert_eq!(commands, vec![command]);
+    } else {
+        assert!(commands.is_empty());
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_type(), OrderEventType::Denied);
+        assert_eq!(
+            events[0].message(),
+            Some(Ustr::from(
+                &OrderDeniedReason::MarketPriceUnavailable {
+                    order_type: order.order_type(),
+                    instrument_id,
+                }
+                .to_string()
+            ))
+        );
+    }
+}
+
+#[rstest]
+#[case::quote_boundary(11, Some("750050.00 USD"))]
+#[case::trade_boundary(12, Some("500000.00 USD"))]
+#[case::side_bar_boundary(13, Some("250000.00 USD"))]
+#[case::last_bar_boundary(14, Some("125000.00 USD"))]
+#[case::all_stale(15, None)]
+#[case::future_prices(0, None)]
+fn test_market_order_price_age_and_fallback(
+    #[case] now: u64,
+    #[case] expected_notional: Option<&str>,
+    strategy_id_ema_cross: StrategyId,
+    client_id_binance: ClientId,
+    trader_id: TraderId,
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    cash_account_state_million_usd: AccountState,
+    mut simple_cache: Cache,
+) {
+    simple_cache
+        .add_instrument(instrument_audusd.clone())
+        .unwrap();
+    simple_cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+
+    simple_cache
+        .add_quote(QuoteTick::new(
+            instrument_audusd.id(),
+            Price::from("0.75000"),
+            Price::from("0.75005"),
+            Quantity::from("1"),
+            Quantity::from("1"),
+            UnixNanos::from(1),
+            UnixNanos::from(5),
+        ))
+        .unwrap();
+    simple_cache
+        .add_trade(TradeTick::new(
+            instrument_audusd.id(),
+            Price::from("0.50000"),
+            Quantity::from("1"),
+            AggressorSide::Buy,
+            TradeId::new("T-001"),
+            UnixNanos::from(2),
+            UnixNanos::from(5),
+        ))
+        .unwrap();
+    simple_cache
+        .add_bar(market_bar(
+            instrument_audusd.id(),
+            PriceType::Ask,
+            1,
+            "0.25000",
+            3,
+        ))
+        .unwrap();
+    simple_cache
+        .add_bar(market_bar(
+            instrument_audusd.id(),
+            PriceType::Last,
+            1,
+            "0.12500",
+            4,
+        ))
+        .unwrap();
+
+    let mut risk_engine = risk_with_price_age(simple_cache, now);
+    risk_engine
+        .set_max_notional_per_order(instrument_audusd.id(), Decimal::from_i64(100_000).unwrap());
+    submit_market_order(
+        &mut risk_engine,
+        instrument_audusd.id(),
+        OrderType::Market,
+        OrderSide::Buy,
+        "1000000",
+        trader_id,
+        client_id_binance,
+        strategy_id_ema_cross,
+    );
+
+    if let Some(notional) = expected_notional {
+        assert_max_notional_denied(&process_order_event_handler, notional);
+    } else {
+        let messages = get_process_order_event_handler_messages(&process_order_event_handler);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_type(), OrderEventType::Denied);
+        assert_eq!(
+            messages[0].message().unwrap(),
+            Ustr::from(
+                &OrderDeniedReason::MarketPriceUnavailable {
+                    order_type: OrderType::Market,
+                    instrument_id: instrument_audusd.id(),
+                }
+                .to_string()
+            )
+        );
+    }
 }
 
 #[rstest]
@@ -12467,6 +12685,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         max_order_submit: RateLimit::new(100, DurationNanos::from_secs(1)),
         max_order_modify: RateLimit::new(50, DurationNanos::from_secs(1)),
         max_notional_per_order: AHashMap::new(),
+        max_market_price_age_ns: None,
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
     };
 
@@ -12534,6 +12753,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: config_notionals,
+        max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     };
 

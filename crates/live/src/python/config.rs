@@ -19,7 +19,7 @@
 //! configuration values and reporting invalid inputs as Python exceptions. Includes routing,
 //! instrument-provider, plugin, and queue-monitor settings used when constructing a live node.
 
-use std::{collections::HashMap, hash::BuildHasher, time::Duration};
+use std::{collections::HashMap, hash::BuildHasher, num::NonZeroU64, time::Duration};
 
 use nautilus_common::{
     cache::CacheConfig, enums::Environment, logging::logger::LoggerConfig,
@@ -334,7 +334,7 @@ impl LiveDataEngineConfig {
 impl LiveRiskEngineConfig {
     /// Configuration for live risk engines.
     #[new]
-    #[pyo3(signature = (bypass=None, max_order_submit_rate=None, max_order_modify_rate=None, max_notional_per_order=None, full_position_exit_venues=None, debug=None))]
+    #[pyo3(signature = (bypass=None, max_order_submit_rate=None, max_order_modify_rate=None, max_notional_per_order=None, full_position_exit_venues=None, debug=None, *, max_market_price_age_ns=None))]
     fn py_new(
         bypass: Option<bool>,
         max_order_submit_rate: Option<String>,
@@ -342,7 +342,14 @@ impl LiveRiskEngineConfig {
         max_notional_per_order: Option<HashMap<String, Py<PyAny>>>,
         full_position_exit_venues: Option<Vec<Venue>>,
         debug: Option<bool>,
+        max_market_price_age_ns: Option<u64>,
     ) -> PyResult<Self> {
+        let age = max_market_price_age_ns
+            .map(|n| {
+                NonZeroU64::new(n)
+                    .ok_or_else(|| to_pyvalue_err("max_market_price_age_ns must be positive"))
+            })
+            .transpose()?;
         let default = Self::default();
         let max_order_submit_rate =
             max_order_submit_rate.unwrap_or_else(|| default.max_order_submit_rate.clone());
@@ -378,9 +385,16 @@ impl LiveRiskEngineConfig {
             max_order_modify_rate,
             max_notional_per_order,
             full_position_exit_venues,
+            max_market_price_age_ns: age,
             debug: debug.unwrap_or(default.debug),
             qsize: default.qsize,
         })
+    }
+
+    #[getter]
+    #[pyo3(name = "max_market_price_age_ns")]
+    fn py_max_market_price_age_ns(&self) -> Option<u64> {
+        self.max_market_price_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]

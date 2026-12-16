@@ -716,3 +716,14 @@ def test_calendar_time_zone_config_rejects_unknown_zone() -> None:
     """
     with pytest.raises(ValueError, match="Not/A_Zone"):
         LiveDataEngineConfig(time_bars_time_zone="Not/A_Zone")
+
+
+def test_market_price_age_policy() -> None:
+    """
+    Reject zero and preserve an explicit nanosecond limit.
+    """
+    assert LiveRiskEngineConfig().max_market_price_age_ns is None
+    with pytest.raises(ValueError, match="max_market_price_age_ns"):
+        LiveRiskEngineConfig(max_market_price_age_ns=0)
+    config = LiveRiskEngineConfig(max_market_price_age_ns=5_000_000_001)
+    assert config.max_market_price_age_ns == 5_000_000_001

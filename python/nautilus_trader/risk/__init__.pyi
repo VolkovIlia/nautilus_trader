@@ -49,6 +49,8 @@ class PositionSizer:
 @typing.final
 class RiskEngineConfig:
     @property
+    def max_market_price_age_ns(self) -> int | None: ...
+    @property
     def bypass(self) -> bool: ...
     @property
     def max_order_submit_rate(self) -> str: ...
@@ -68,4 +70,6 @@ class RiskEngineConfig:
         max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
         full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
         debug: bool | None = None,
+        *,
+        max_market_price_age_ns: int | None = None,
     ) -> RiskEngineConfig: ...

@@ -171,3 +171,14 @@ def test_risk_engine_config_repr() -> None:
     assert "RiskEngineConfig" in repr_str
     assert "bypass: true" in repr_str
     assert "debug: true" in repr_str
+
+
+def test_market_price_age_policy() -> None:
+    """
+    Reject zero and preserve an explicit nanosecond limit.
+    """
+    assert RiskEngineConfig().max_market_price_age_ns is None
+    with pytest.raises(ValueError, match="max_market_price_age_ns"):
+        RiskEngineConfig(max_market_price_age_ns=0)
+    config = RiskEngineConfig(max_market_price_age_ns=5_000_000_001)
+    assert config.max_market_price_age_ns == 5_000_000_001

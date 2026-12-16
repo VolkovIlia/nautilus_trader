@@ -3179,6 +3179,65 @@ class _BuyBaseUnits(Strategy):
             )
 
 
+@pytest.mark.parametrize(
+    ("limit", "expected"),
+    [(None, OrderStatus.FILLED), (500, OrderStatus.FILLED), (499, OrderStatus.DENIED)],
+)
+def test_market_price_age_on_delivered_currency(
+    limit: int | None,
+    expected: OrderStatus,
+) -> None:
+    """
+    Run one strategy against a delayed quote and check both cash balances.
+    """
+    from nautilus_trader.live import LiveRiskEngineConfig
+    from nautilus_trader.risk import RiskEngineConfig
+
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    pair = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    assert isinstance(pair, CurrencyPair)
+    rub = Currency.from_str("RUB")
+    kzt = Currency.from_str("KZT")
+    live = LiveNodeConfig(risk_engine=LiveRiskEngineConfig(max_market_price_age_ns=limit))
+    assert live.risk_engine.max_market_price_age_ns == limit
+    policy = RiskEngineConfig(max_market_price_age_ns=limit)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, risk_engine=policy))
+    try:
+        engine.add_venue(
+            venue=pair.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[
+                Money.from_decimal_exact(Decimal(2000), rub),
+                Money.from_decimal_exact(Decimal(0), kzt),
+            ],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(pair)
+        strategy = _BuyBaseUnits(StrategyConfig())
+        strategy.pair = pair
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10_000)
+        bid = Price.from_str("18.4500")
+        ask = Price.from_str("18.4525")
+        engine.add_data([QuoteTick(pair.id, bid, ask, size, size, 500, 1000)])
+        engine.run()
+        (order,) = engine.cache.orders()
+        assert order.status == expected
+        account = engine.cache.account_for_venue(pair.id.venue)
+        assert account is not None
+        filled = expected == OrderStatus.FILLED
+        assert account.balance_total(kzt).as_decimal() == (
+            Decimal(10_000) if filled else Decimal(0)
+        )
+        assert account.balance_total(rub).as_decimal() == (
+            Decimal("154.75") if filled else Decimal(2000)
+        )
+    finally:
+        engine.dispose()
+
+
 def test_currency_pair_cash_and_xrate_in_native_backtest() -> None:
     """
     Settle delivered units and RUB through the ordinary strategy and cash account.

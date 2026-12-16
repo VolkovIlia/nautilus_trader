@@ -15,6 +15,8 @@
 
 //! Provides a configuration for `RiskEngine` instances.
 
+use std::num::NonZeroU64;
+
 use ahash::{AHashMap, AHashSet};
 use nautilus_common::{
     config::{ConfigError, ConfigErrorCollector, ConfigResult},
@@ -57,6 +59,10 @@ pub struct RiskEngineConfig {
     /// Maximum notional per order by instrument, in each instrument's quote currency.
     #[builder(default)]
     pub max_notional_per_order: AHashMap<InstrumentId, Decimal>,
+    /// Maximum exchange event age for market prices used in order risk checks.
+    /// Covers market orders, implicit trailing prices and quote quantity conversion.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_market_price_age_ns: Option<NonZeroU64>,
     /// Venues whose execution clients enforce whole-position conditional exits.
     ///
     /// Validated exits skip bounds that apply only to their placeholder quantity and notional.
