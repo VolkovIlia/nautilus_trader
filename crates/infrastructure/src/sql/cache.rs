@@ -183,6 +183,7 @@ mod tests {
                 .unwrap()
                 .contains("acknowledgement receiver dropped")
         );
+        assert!(buffer.write_failed.load(Ordering::Acquire));
         assert!(buffer.settlement_fence.load(Ordering::Acquire));
     }
 
@@ -262,7 +263,43 @@ mod tests {
         acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
         receiver.await.unwrap().unwrap();
         assert!(buffer.first_write_failure.is_none());
+        assert!(!buffer.write_failed.load(Ordering::Acquire));
         assert!(!buffer.settlement_fence.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn test_persistence_health_latches_worker_failure_without_fencing_ordinary_writes() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut buffer = WriteBuffer::default();
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence)),
+            write_failed: Arc::clone(&buffer.write_failed),
+            handle: tokio::spawn(async {}),
+        };
+        database
+            .add("failed".into(), Bytes::from_static(b"value"))
+            .unwrap();
+        assert_eq!(database.persistence_healthy(), Some(true));
+        let _ = handle_query(
+            rx.recv().await,
+            &mut buffer,
+            Duration::ZERO,
+            &database.pool,
+            &database.trader_id,
+        )
+        .await;
+        drain_buffer(&database.pool, &database.trader_id, &mut buffer).await;
+        assert_eq!(database.persistence_healthy(), Some(false));
+        assert!(!buffer.settlement_fence.load(Ordering::Acquire));
+        database
+            .add("later".into(), Bytes::from_static(b"second"))
+            .unwrap();
+        assert_eq!(database.persistence_healthy(), Some(false));
     }
 
     #[tokio::test]
@@ -358,6 +395,7 @@ mod tests {
             pool,
             trader_id,
             tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
             handle,
         };
 
@@ -426,6 +464,7 @@ mod tests {
             pool,
             trader_id: TraderId::from("TRADER-001"),
             tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
             handle,
         };
 
@@ -450,9 +489,11 @@ mod tests {
             pool,
             trader_id: TraderId::from("TRADER-001"),
             tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
             handle,
         };
 
+        assert_eq!(database.persistence_healthy(), Some(false));
         let instrument_id = InstrumentId::from("AUD/USD.SIM");
         let book_type = BookType::L2_MBP;
         let book = OrderBook::new(instrument_id, book_type);
@@ -523,6 +564,7 @@ pub struct PostgresCacheDatabase {
     pub pool: PgPool,
     trader_id: TraderId,
     tx: DatabaseWriter,
+    write_failed: Arc<AtomicBool>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -606,6 +648,8 @@ impl PostgresCacheDatabase {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let settlement_fence = Arc::new(AtomicBool::new(false));
         let writer_fence = Arc::clone(&settlement_fence);
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let failure = Arc::clone(&write_failed);
 
         let handle = get_runtime().spawn(async move {
             Box::pin(Self::process_commands(
@@ -613,6 +657,7 @@ impl PostgresCacheDatabase {
                 writer_pool,
                 trader_id,
                 writer_fence,
+                failure,
             ))
             .await;
         });
@@ -620,6 +665,7 @@ impl PostgresCacheDatabase {
             pool,
             trader_id,
             tx: DatabaseWriter(tx, settlement_fence),
+            write_failed,
             handle,
         })
     }
@@ -652,6 +698,7 @@ impl PostgresCacheDatabase {
         pool: PgPool,
         trader_id: TraderId,
         settlement_fence: Arc<AtomicBool>,
+        write_failed: Arc<AtomicBool>,
     ) {
         log_task_started(CACHE_PROCESS);
 
@@ -659,6 +706,7 @@ impl PostgresCacheDatabase {
         // commands already admitted to the FIFO before a settlement failed.
         let mut buffer = WriteBuffer {
             settlement_fence,
+            write_failed,
             ..WriteBuffer::default()
         };
 
@@ -884,6 +932,9 @@ struct WriteBuffer {
     order_replacements: OrderReplacements,
     // Sticky until an explicit successful destructive cache reset.
     first_write_failure: Option<String>,
+    // A destructive flush cannot establish that the in-memory trader was
+    // reconciled. Keep the risk signal latched for this writer's lifetime.
+    write_failed: Arc<AtomicBool>,
     // Fee failures have a stronger policy than ordinary best-effort writes:
     // stale financial projections may not overwrite the durable receipt.
     settlement_fence: Arc<AtomicBool>,
@@ -1142,6 +1193,7 @@ fn acknowledge_fee_settlement(
             .first_write_failure
             .get_or_insert_with(|| format!("{e:#}"));
         // Fence the producer before reporting the failure to its caller.
+        buffer.write_failed.store(true, Ordering::Release);
         buffer.settlement_fence.store(true, Ordering::Release);
     }
 
@@ -1151,6 +1203,7 @@ fn acknowledge_fee_settlement(
         buffer
             .first_write_failure
             .get_or_insert_with(|| message.to_owned());
+        buffer.write_failed.store(true, Ordering::Release);
         buffer.settlement_fence.store(true, Ordering::Release);
         log::error!("{message}");
     }
@@ -1332,6 +1385,10 @@ pub async fn get_pg_cache_database(trader_id: TraderId) -> anyhow::Result<Postgr
 
 #[async_trait::async_trait]
 impl CacheDatabaseAdapter for PostgresCacheDatabase {
+    fn persistence_healthy(&self) -> Option<bool> {
+        Some(!self.tx.0.is_closed() && !self.write_failed.load(Ordering::Acquire))
+    }
+
     fn close(&mut self) -> anyhow::Result<()> {
         let pool = self.pool.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2418,6 +2475,7 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
             buffer
                 .first_write_failure
                 .get_or_insert_with(|| format!("{e:#}"));
+            buffer.write_failed.store(true, Ordering::Release);
             log::error!("Error on query: {e:?}");
         }
     }

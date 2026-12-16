@@ -182,3 +182,11 @@ def test_market_price_age_policy() -> None:
         RiskEngineConfig(max_market_price_age_ns=0)
     config = RiskEngineConfig(max_market_price_age_ns=5_000_000_001)
     assert config.max_market_price_age_ns == 5_000_000_001
+
+
+def test_risk_persistence_guard_is_opt_in() -> None:
+    """
+    Verify that requiring a healthy cache writer is optional.
+    """
+    assert not RiskEngineConfig().require_healthy_persistence
+    assert RiskEngineConfig(require_healthy_persistence=True).require_healthy_persistence

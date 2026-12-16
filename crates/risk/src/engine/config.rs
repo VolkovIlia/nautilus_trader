@@ -59,6 +59,11 @@ pub struct RiskEngineConfig {
     /// Maximum notional per order by instrument, in each instrument's quote currency.
     #[builder(default)]
     pub max_notional_per_order: AHashMap<InstrumentId, Decimal>,
+    /// Restrict admission to validated reducing exits when the cache writer
+    /// has failed or its health is unavailable. Disabled by default.
+    #[builder(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_healthy_persistence: bool,
     /// Maximum exchange event age for market prices used in order risk checks.
     /// Covers market orders, implicit trailing prices, quote quantity conversion
     /// and every exchange rate used to check funding in the account currency.

@@ -99,6 +99,7 @@ fn coerce_max_notional_per_order(
 impl RiskEngineConfig {
     /// Configuration for `RiskEngine` instances.
     #[new]
+    #[expect(clippy::too_many_arguments)]
     #[pyo3(signature = (
         bypass = None,
         max_order_submit_rate = None,
@@ -108,6 +109,7 @@ impl RiskEngineConfig {
         debug = None,
         *,
         max_market_price_age_ns = None,
+        require_healthy_persistence = false,
     ))]
     fn py_new(
         bypass: Option<bool>,
@@ -117,6 +119,7 @@ impl RiskEngineConfig {
         full_position_exit_venues: Option<Vec<Venue>>,
         debug: Option<bool>,
         max_market_price_age_ns: Option<u64>,
+        require_healthy_persistence: bool,
     ) -> PyResult<Self> {
         let age = max_market_price_age_ns
             .map(|n| {
@@ -148,10 +151,17 @@ impl RiskEngineConfig {
             .max_order_modify(max_order_modify)
             .max_notional_per_order(max_notional_per_order)
             .full_position_exit_venues(full_position_exit_venues)
+            .require_healthy_persistence(require_healthy_persistence)
             .maybe_max_market_price_age_ns(age)
             .debug(debug.unwrap_or(default.debug))
             .build()
             .map_err(to_pyvalue_err)
+    }
+
+    #[getter]
+    #[pyo3(name = "require_healthy_persistence")]
+    const fn py_require_healthy_persistence(&self) -> bool {
+        self.require_healthy_persistence
     }
 
     #[getter]

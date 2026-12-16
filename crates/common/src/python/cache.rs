@@ -112,6 +112,12 @@ impl PyCache {
         Ok(Self(Rc::new(RefCell::new(cache))))
     }
 
+    /// Return the writer's observed health, or None without a reporting backing.
+    #[pyo3(name = "persistence_healthy")]
+    fn py_persistence_healthy(&self) -> Option<bool> {
+        self.0.borrow().persistence_healthy()
+    }
+
     #[pyo3(name = "reset")]
     fn py_reset(&mut self) {
         self.0.borrow_mut().reset();

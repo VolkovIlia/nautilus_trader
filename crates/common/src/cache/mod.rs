@@ -1325,6 +1325,13 @@ impl Cache {
         self.database.is_some()
     }
 
+    /// Returns the backing writer's observed health, or None without a reporting backing.
+    /// This does not wait for outstanding writes or confirm a durable commit.
+    #[must_use]
+    pub fn persistence_healthy(&self) -> Option<bool> {
+        self.database.as_ref()?.persistence_healthy()
+    }
+
     /// Whether the installed backing can acknowledge durable execution fact commits.
     #[must_use]
     pub fn supports_durable_execution_facts(&self) -> bool {

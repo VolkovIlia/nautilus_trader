@@ -49,6 +49,8 @@ class PositionSizer:
 @typing.final
 class RiskEngineConfig:
     @property
+    def require_healthy_persistence(self) -> bool: ...
+    @property
     def max_market_price_age_ns(self) -> int | None: ...
     @property
     def bypass(self) -> bool: ...
@@ -72,4 +74,5 @@ class RiskEngineConfig:
         debug: bool | None = None,
         *,
         max_market_price_age_ns: int | None = None,
+        require_healthy_persistence: bool = False,
     ) -> RiskEngineConfig: ...

@@ -100,6 +100,8 @@ pub type MixedModifyRoute = Rc<dyn Fn(&mut RiskEngine, &ModifyOrder) -> anyhow::
 pub type MixedModificationsRoute =
     Rc<dyn Fn(&mut RiskEngine, &[ModifyOrder]) -> anyhow::Result<()>>;
 
+const PERSISTENCE_UNAVAILABLE: &str = "Cache persistence failed or unavailable";
+
 /// Effective controls for a dedicated backtest using synchronous dated reservations.
 /// Admission times are reconstructed from the acknowledged order journal.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -584,6 +586,12 @@ impl RiskEngine {
 
     fn config_as_map(&self) -> IndexMap<String, String> {
         let mut map = IndexMap::new();
+        if self.config.require_healthy_persistence {
+            map.insert(
+                "require_healthy_persistence".to_string(),
+                "true".to_string(),
+            );
+        }
         map.insert("bypass".to_string(), self.config.bypass.to_string());
         map.insert(
             "max_order_submit_rate".to_string(),
@@ -623,6 +631,31 @@ impl RiskEngine {
         }
 
         self.release_reservations();
+
+        // Apply before bypass and custom financial routes. A failed
+        // writer cannot establish durable state for additional exposure.
+        if self.persistence_restricted() {
+            match &command {
+                TradingCommand::SubmitOrder(submit) if self.is_persistence_exit(submit) => {}
+                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
+                    self.deny_command(command, PERSISTENCE_UNAVAILABLE);
+                    return;
+                }
+                TradingCommand::ModifyOrder(change) => {
+                    let order = Self::get_existing_order(&self.cache, change);
+                    self.deny_modify_order(order.as_ref(), change, PERSISTENCE_UNAVAILABLE);
+                    return;
+                }
+                TradingCommand::ModifyOrders(batch) => {
+                    for change in &batch.modifies {
+                        let order = Self::get_existing_order(&self.cache, change);
+                        self.deny_modify_order(order.as_ref(), change, PERSISTENCE_UNAVAILABLE);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
 
         match command {
             TradingCommand::SubmitOrder(submit_order) => self.handle_submit_order(submit_order),
@@ -823,6 +856,10 @@ impl RiskEngine {
         fee_bound: ExactMoney,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
+            !self.persistence_restricted() || self.is_persistence_exit(command),
+            PERSISTENCE_UNAVAILABLE
+        );
+        anyhow::ensure!(
             self.trading_state == TradingState::Active,
             "bond submissions require active trading state"
         );
@@ -903,6 +940,10 @@ impl RiskEngine {
         account_id: AccountId,
         economics: BondOrderEconomics,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.persistence_restricted() || self.is_persistence_exit(command),
+            PERSISTENCE_UNAVAILABLE
+        );
         anyhow::ensure!(
             self.trading_state == TradingState::Active
                 && command.ts_init <= self.clock.borrow().timestamp_ns()
@@ -1264,6 +1305,7 @@ impl RiskEngine {
         order: FuturesOrderIntent,
     ) -> anyhow::Result<FuturesCollateral> {
         use nautilus_model::financial::QuantityUnit;
+        anyhow::ensure!(!self.persistence_restricted(), PERSISTENCE_UNAVAILABLE);
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
             "futures reservations require active trading state"
@@ -1435,6 +1477,7 @@ impl RiskEngine {
         notional: ExactMoney,
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.persistence_restricted(), PERSISTENCE_UNAVAILABLE);
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
             "invalid mixed runtime risk state or economics"
@@ -1455,6 +1498,7 @@ impl RiskEngine {
         amounts: &[(InstrumentId, ExactMoney)],
         allowed: &[InstrumentId],
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.persistence_restricted(), PERSISTENCE_UNAVAILABLE);
         anyhow::ensure!(
             self.trading_state == TradingState::Active && !amounts.is_empty(),
             "mixed lists require active trading and at least one order"
@@ -1483,6 +1527,10 @@ impl RiskEngine {
         allowed: Option<&[InstrumentId]>,
     ) -> anyhow::Result<()> {
         use nautilus_common::messages::execution::futures::FuturesCommandLane;
+        anyhow::ensure!(
+            !self.persistence_restricted() || self.is_persistence_exit(command),
+            PERSISTENCE_UNAVAILABLE
+        );
         anyhow::ensure!(
             self.trading_state != TradingState::Halted
                 && projection.scope().environment == "backtest",
@@ -1561,6 +1609,7 @@ impl RiskEngine {
         notionals: &[ExactMoney],
         allowed: &[InstrumentId],
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.persistence_restricted(), PERSISTENCE_UNAVAILABLE);
         anyhow::ensure!(
             self.trading_state == TradingState::Active,
             "mixed modifications require active trading"
@@ -1853,6 +1902,22 @@ impl RiskEngine {
         ) && order.trigger_price().is_some()
             && order.is_reduce_only()
             && order.quantity().is_positive()
+    }
+
+    fn persistence_restricted(&self) -> bool {
+        self.config.require_healthy_persistence
+            && self.cache.borrow().persistence_healthy() != Some(true)
+    }
+
+    fn is_persistence_exit(&self, command: &SubmitOrder) -> bool {
+        let cache = self.cache.borrow();
+        cache.order(&command.client_order_id).is_some_and(|order| {
+            order.init_event() == &command.order_init
+                && order.trader_id() == command.trader_id
+                && order.strategy_id() == command.strategy_id
+                && !order.is_quote_quantity()
+                && self.is_reducing_submission(command, &order)
+        })
     }
 
     fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {

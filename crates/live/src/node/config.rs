@@ -202,6 +202,11 @@ pub struct LiveRiskEngineConfig {
     /// Entries map instrument ID strings to decimal notional strings.
     #[builder(default)]
     pub max_notional_per_order: HashMap<String, String>,
+    /// Restrict admission to validated reducing exits when the cache writer
+    /// has failed or its health is unavailable. Disabled by default.
+    #[builder(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub require_healthy_persistence: bool,
     /// Maximum exchange event age for market prices used in order risk checks.
     /// Covers market orders, implicit trailing prices, quote quantity conversion
     /// and every exchange rate used to check funding in the account currency.
@@ -259,6 +264,7 @@ impl From<LiveRiskEngineConfig> for RiskEngineConfig {
             .expect("validate_runtime_support must run before RiskEngineConfig conversion"),
             max_notional_per_order,
             full_position_exit_venues,
+            require_healthy_persistence: config.require_healthy_persistence,
             max_market_price_age_ns: config.max_market_price_age_ns,
             debug: config.debug,
         }
@@ -1650,6 +1656,7 @@ mean_dispatch_ns_clear = 700
                 "ETHUSDT.BINANCE".to_string(),
                 "1000.5".to_string(),
             )]),
+            require_healthy_persistence: true,
             max_market_price_age_ns: NonZeroU64::new(1_000_000_001),
             full_position_exit_venues: vec![Venue::from("BINANCE")],
             debug: true,
@@ -1657,6 +1664,7 @@ mean_dispatch_ns_clear = 700
         };
 
         let converted: RiskEngineConfig = config.into();
+        assert!(converted.require_healthy_persistence);
         assert_eq!(
             converted.max_market_price_age_ns,
             NonZeroU64::new(1_000_000_001)

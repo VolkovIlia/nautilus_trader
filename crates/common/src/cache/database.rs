@@ -160,6 +160,12 @@ pub trait CacheDatabaseFactory: Debug + Send + Sync {
 
 #[async_trait::async_trait]
 pub trait CacheDatabaseAdapter {
+    /// Returns the writer's observed health without blocking on storage.
+    /// Unsupported backings return None. True does not acknowledge queued writes.
+    fn persistence_healthy(&self) -> Option<bool> {
+        None
+    }
+
     /// Closes the cache database connection.
     ///
     /// # Errors

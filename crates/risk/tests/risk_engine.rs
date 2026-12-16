@@ -215,6 +215,7 @@ fn test_deny_order_exceeding_max_notional(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     };
@@ -368,6 +369,7 @@ fn config_fixture(
         max_order_submit,
         max_order_modify,
         max_notional_per_order,
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     }
@@ -512,6 +514,7 @@ fn get_risk_engine(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     });
@@ -534,6 +537,7 @@ fn get_risk_engine_for_full_position_exit(
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: AHashMap::new(),
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: [venue].into_iter().collect(),
     };
@@ -4877,6 +4881,228 @@ fn reducing_command(
         ts_init,
         None,
     )
+}
+
+#[rstest]
+#[case::exit(true, "1.000", true, true)]
+#[case::over_close(true, "3.000", true, false)]
+#[case::new_exposure(false, "1.000", true, false)]
+#[case::unidentified(true, "1.000", false, false)]
+fn test_persistence_guard_requires_identified_reducing_exit(
+    #[case] reduce_only: bool,
+    #[case] quantity: &str,
+    #[case] identified: bool,
+    #[case] allowed: bool,
+    client_id_binance: ClientId,
+    instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    simple_cache
+        .add_instrument(instrument_eth_usdt.clone())
+        .unwrap();
+    simple_cache.add_quote(quote_ethusdt_binance()).unwrap();
+    add_margin_account_for_close_position(&mut simple_cache);
+    let id = PositionId::from("P-STORAGE");
+    add_position_for_close_position(
+        &mut simple_cache,
+        &instrument_eth_usdt,
+        Quantity::from("2.000"),
+        id,
+        PositionSide::Long,
+    );
+    let order = reducing_order(
+        instrument_eth_usdt.id(),
+        ClientOrderId::from("O-STORAGE"),
+        OrderSide::Sell,
+        Quantity::from(quantity),
+        reduce_only,
+    );
+    simple_cache
+        .add_order(order.clone(), Some(id), Some(client_id_binance), false)
+        .unwrap();
+    let config = RiskEngineConfig::builder()
+        .require_healthy_persistence(true)
+        .build()
+        .unwrap();
+    let mut engine = get_risk_engine(
+        Some(Rc::new(RefCell::new(simple_cache))),
+        Some(config),
+        None,
+        false,
+    );
+    let command = reducing_command(
+        order.trader_id(),
+        client_id_binance,
+        order.strategy_id(),
+        &order,
+        identified.then_some(id),
+        UnixNanos::default(),
+    );
+    engine.execute(TradingCommand::SubmitOrder(command));
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    assert_eq!(sent.len(), usize::from(allowed));
+    assert_eq!(events.len(), usize::from(!allowed));
+    if !allowed {
+        assert!(events[0].message().unwrap().contains("Cache persistence"));
+    }
+}
+
+#[rstest]
+fn test_persistence_guard_covers_direct_mixed_admission(instrument_eth_usdt: InstrumentAny) {
+    use nautilus_model::financial::{ExactMoney, FuturesCollateral};
+
+    let config = RiskEngineConfig::builder()
+        .require_healthy_persistence(true)
+        .build()
+        .unwrap();
+    let mut engine = get_risk_engine(None, Some(config), None, false);
+    let account = AccountId::from("SIM-001");
+    let instrument = instrument_eth_usdt.id();
+    let now = engine.clock().borrow().timestamp_ns();
+    let zero = ExactMoney {
+        currency: Currency::USDT(),
+        amount_nanos: 0,
+    };
+    let value = ExactMoney {
+        amount_nanos: 1_000_000_000,
+        ..zero
+    };
+    let prior = FuturesCollateral {
+        cash: value,
+        position_initial: zero,
+        position_maintenance: zero,
+        fx_margin_credit: zero,
+        eligible_order_margin: zero,
+        order_reserve: zero,
+        cash_order_reserve: zero,
+        premium_reserve: zero,
+        bond_order_reserve: zero,
+        bond_settlement_reserve: zero,
+        required: zero,
+    };
+
+    for result in [
+        engine.admit_mixed_runtime_order(account, instrument, now, prior, value, None),
+        engine.admit_mixed_runtime_list(
+            account,
+            now,
+            &prior,
+            &[(instrument, value)],
+            &[instrument],
+        ),
+        engine.admit_mixed_runtime_modification(
+            account,
+            instrument,
+            now,
+            &prior,
+            value,
+            &[instrument],
+        ),
+    ] {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Cache persistence failed or unavailable"
+        );
+    }
+}
+
+#[rstest]
+fn test_persistence_guard_blocks_lists_and_modifications_even_in_bypass(
+    instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    let orders = ["O-A", "O-B"].map(|id| {
+        reducing_order(
+            instrument_eth_usdt.id(),
+            ClientOrderId::from(id),
+            OrderSide::Buy,
+            Quantity::from("1.000"),
+            false,
+        )
+    });
+
+    for order in &orders {
+        simple_cache
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+    let config = RiskEngineConfig::builder()
+        .bypass(true)
+        .require_healthy_persistence(true)
+        .build()
+        .unwrap();
+    let mut engine = get_risk_engine(
+        Some(Rc::new(RefCell::new(simple_cache))),
+        Some(config),
+        None,
+        false,
+    );
+    let trader = orders[0].trader_id();
+    let strategy = orders[0].strategy_id();
+    let instrument = orders[0].instrument_id();
+    let at = UnixNanos::default();
+    let list = OrderList::new(
+        OrderListId::new("OL-STORAGE"),
+        instrument,
+        strategy,
+        orders.iter().map(Order::client_order_id).collect(),
+        at,
+    );
+    engine.execute(TradingCommand::SubmitOrderList(SubmitOrderList::new(
+        trader,
+        None,
+        strategy,
+        list,
+        orders.iter().map(|o| o.init_event().clone()).collect(),
+        None,
+        None,
+        None,
+        UUID4::new(),
+        at,
+        None,
+    )));
+    let changes: Vec<_> = orders
+        .iter()
+        .map(|o| modify_command(o, Some(Quantity::from("2.000")), None, None))
+        .collect();
+    let single = modify_command(&orders[0], Some(Quantity::from("3.000")), None, None);
+    let ids = [
+        single.command_id,
+        changes[0].command_id,
+        changes[1].command_id,
+    ];
+    engine.execute(TradingCommand::ModifyOrder(single));
+    engine.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        trader,
+        None,
+        strategy,
+        instrument,
+        changes,
+        UUID4::new(),
+        at,
+        None,
+        None,
+    )));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(events.len(), 5);
+    assert!(
+        events
+            .iter()
+            .all(|e| e.message().unwrap().contains("Cache persistence"))
+    );
+
+    for (event, id) in events[2..].iter().zip(ids) {
+        let OrderEventAny::ModifyDenied(denied) = event else {
+            panic!("expected modify denial")
+        };
+        assert_eq!(denied.causation_id, Some(id));
+    }
 }
 
 #[rstest]
@@ -12698,6 +12924,7 @@ fn test_set_trading_state_publishes_trading_state_changed_event() {
         max_order_submit: RateLimit::new(100, DurationNanos::from_secs(1)),
         max_order_modify: RateLimit::new(50, DurationNanos::from_secs(1)),
         max_notional_per_order: AHashMap::new(),
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: [Venue::from("BINANCE")].into_iter().collect(),
     };
@@ -12766,6 +12993,7 @@ fn test_reset_restores_trading_state_and_config_notionals() {
         max_order_submit: RateLimit::new(10, DurationNanos::new(1000)),
         max_order_modify: RateLimit::new(5, DurationNanos::new(1000)),
         max_notional_per_order: config_notionals,
+        require_healthy_persistence: false,
         max_market_price_age_ns: None,
         full_position_exit_venues: AHashSet::new(),
     };

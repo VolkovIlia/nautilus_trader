@@ -155,6 +155,22 @@ For queued backings, persistence attempts can fail at writer-channel admission o
 worker. Both failures are logged. Cache success confirms the cache operation, not queue admission or
 durable storage. Restored state can therefore differ from the running cache.
 
+Set `require_healthy_persistence=True` on `LiveRiskEngineConfig` or `RiskEngineConfig` to
+restrict new exposure when the backing writer fails. The default is disabled.
+`cache.persistence_healthy()` returns `None` if no reporting backing is installed.
+PostgreSQL reports `False` after a detected worker write failure, an uncertain
+financial commit, or closure of the writer queue. A successful later write does
+not clear the failure. Restart with a fresh connection and reconcile broker
+state, the execution journal and the cache before resuming.
+
+With the option enabled, a failed or unavailable writer blocks submissions,
+lists and modifications at RiskEngine admission, including in bypass mode.
+A single reduce-only order can proceed through the remaining checks if it
+matches a known open position and stays within its quantity. Cancellations
+and account queries remain available. This check cannot retract dispatched
+commands or detect a failure before the writer reports it. A healthy signal
+does not guarantee that outstanding writes have committed.
+
 :::note[Shut down on persistence errors]
 To request a normal shutdown when a persistence error is logged, set `shutdown_on_error=True` in
 [`LiveNodeConfig`](live.md#shutdown-on-error) or

@@ -20,6 +20,7 @@ import re
 
 import pytest
 
+from nautilus_trader.common import Cache
 from nautilus_trader.common import CacheConfig
 from nautilus_trader.common import LoggerConfig
 from nautilus_trader.common import MessageBusConfig
@@ -727,3 +728,12 @@ def test_market_price_age_policy() -> None:
         LiveRiskEngineConfig(max_market_price_age_ns=0)
     config = LiveRiskEngineConfig(max_market_price_age_ns=5_000_000_001)
     assert config.max_market_price_age_ns == 5_000_000_001
+
+
+def test_risk_persistence_guard_is_opt_in() -> None:
+    """
+    Verify that requiring a healthy cache writer is optional.
+    """
+    assert Cache().persistence_healthy() is None
+    assert not LiveRiskEngineConfig().require_healthy_persistence
+    assert LiveRiskEngineConfig(require_healthy_persistence=True).require_healthy_persistence
