@@ -76,6 +76,7 @@ impl TBankClient {
                 }),
             )
             .await?;
+        provider.retain_live_details([&verified])?;
         Ok(BondAccrualSnapshot {
             environment: self.environment(),
             uid,

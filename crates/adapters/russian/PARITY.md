@@ -317,6 +317,14 @@ checks apply when loading archived references and when refreshing a
 verified instrument for execution. A comparison can detect a change
 without determining its cause or adjusting open positions.
 
+For explicit manifests without catalog rows, the first successful live
+verification of each instrument establishes these details. Rust universe
+clones, repeated Python `load` calls, subscription workers and account
+checks using the same selection share that evidence. A failed batch adds
+no new details. Historical replay uses the retained response and dated
+terms independently. Reconstructing the selection starts a new verification
+scope, so this check alone cannot detect revisions across process restarts.
+
 Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded
 observation time. Use `provider.load_futures_reference(response_json, observed_at_ns, quote)`

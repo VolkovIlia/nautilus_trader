@@ -148,8 +148,10 @@ impl Observation {
         ]
         .map(|method| (method, verification))
         .into();
+        let account_id = environment.account_id(&self.first.account)?;
+        provider.retain_live_details([&item])?;
         Ok(InstrumentCapabilities {
-            account_id: environment.account_id(&self.first.account)?,
+            account_id,
             instrument_id,
             uid: manifest.mapping.uid.clone(),
             board: manifest.class_code.clone(),
@@ -286,6 +288,23 @@ mod tests {
                 last,
             },
         )
+    }
+
+    #[rstest::rstest]
+    fn manifest_refresh_pins_only_valid_capability_observations() {
+        let (catalog, mut invalid) = observed(InstrumentFamily::Share, &listing());
+        let universe = TBankInstrumentUniverse::new(catalog.manifests, catalog.book).unwrap();
+        invalid.last.full_access = true;
+        assert!(invalid.report(&universe, Environment::Sandbox, 6).is_err());
+        let mut row = listing();
+        row["assetUid"] = json!("confirmed");
+        let (_, valid) = observed(InstrumentFamily::Share, &row);
+        valid.report(&universe, Environment::Sandbox, 6).unwrap();
+        let (_, changed) = observed(InstrumentFamily::Share, &listing());
+        let err = changed
+            .report(&universe, Environment::Sandbox, 6)
+            .unwrap_err();
+        assert!(err.to_string().contains("previous live reference"));
     }
 
     #[rstest::rstest]

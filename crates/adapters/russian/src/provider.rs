@@ -9,7 +9,7 @@ mod capabilities;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub use accrual::BondAccrualSnapshot;
@@ -821,7 +821,7 @@ fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<V
 }
 
 // These fields affect the native definition but are absent from MoneyTerms.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ListingDetails {
     figi: Option<String>,
     asset_uid: Option<String>,
@@ -899,6 +899,7 @@ pub struct TBankInstrumentUniverse {
     catalog: Arc<InstrumentCatalog>,
     securities: Arc<SecurityIndex>,
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
+    live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
     broker_fx_environment: Option<Environment>,
 }
 
@@ -984,6 +985,7 @@ impl TBankInstrumentUniverse {
             book,
             positions,
             listing_details: HashMap::new(),
+            live_details: Arc::default(),
             broker_fx_environment: None,
         })
     }
@@ -1208,6 +1210,37 @@ impl TBankInstrumentUniverse {
         Ok(())
     }
 
+    // Explicit manifests lack the catalog's contract details. Keep the first
+    // successful live selection across client clones, never across archives.
+    fn retain_live_details<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a VerifiedInstrument>,
+    ) -> anyhow::Result<()> {
+        if !self.listing_details.is_empty() {
+            return Ok(());
+        }
+        let staged = items
+            .into_iter()
+            .map(|item| {
+                let details = listing_details(item.manifest.family, &item.source["instrument"])?;
+                Ok((item.manifest.mapping.instrument, details))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut retained = self
+            .live_details
+            .lock()
+            .map_err(|_| anyhow::anyhow!("T-Bank live reference lock poisoned"))?;
+
+        for (id, current) in &staged {
+            anyhow::ensure!(
+                retained.get(id).is_none_or(|previous| previous == current),
+                "broker definition conflicts with previous live reference for {id}"
+            );
+        }
+        retained.extend(staged);
+        Ok(())
+    }
+
     /// Reconstructs one instrument from a retained broker response at its observation time.
     /// No current broker information is introduced into historical replay.
     ///
@@ -1274,6 +1307,7 @@ impl TBankInstrumentUniverse {
             self.check_listing(&item)?;
             verified.push(item);
         }
+        self.retain_live_details(&verified)?;
         Ok(verified)
     }
 
@@ -1543,6 +1577,8 @@ impl TBankInstrumentProvider {
         }
 
         validate_refresh(&self.store, staged.iter().map(|(_, item)| item))?;
+        self.universe
+            .retain_live_details(staged.iter().map(|(verified, _)| verified))?;
 
         if ids.is_none() {
             self.store.clear();
@@ -1657,6 +1693,63 @@ pub(crate) mod tests {
         row["shareType"] = json!("SHARE_TYPE_COMMON");
         row["realExchange"] = json!("REAL_EXCHANGE_MOEX");
         row
+    }
+
+    #[rstest::rstest]
+    #[case("figi", json!("different"))]
+    #[case("assetUid", json!("other"))]
+    #[case("shareType", json!("SHARE_TYPE_PREFERRED"))]
+    #[case("shareType", Value::Null)]
+    #[case("nominal", json!({"currency":"rub","units":"5"}))]
+    fn manifest_refresh_pins_live_contract_only(#[case] field: &str, #[case] change: Value) {
+        let universe = TBankInstrumentUniverse::new(
+            vec![manifest()],
+            Arc::new(TermsBook::new(vec![terms()]).unwrap()),
+        )
+        .unwrap();
+        let worker = universe.clone();
+        let mut item = verify(
+            json!({"instrument":listing()}),
+            &manifest(),
+            &terms(),
+            10.into(),
+        )
+        .unwrap();
+        universe.retain_live_details([&item]).unwrap();
+        item.source["instrument"]["buyAvailableFlag"] = json!(false);
+        worker.retain_live_details([&item]).unwrap();
+        item.source["instrument"][field] = change;
+        assert!(worker.retain_live_details([&item]).is_err());
+        assert!(universe.historical_terms().is_some());
+        universe
+            .load_reference(item.manifest.mapping.instrument, item.source, 5.into())
+            .unwrap();
+    }
+
+    #[rstest::rstest]
+    fn manifest_refresh_pins_no_prefix_of_conflicting_batch() {
+        let mut other = listing();
+        other["ticker"] = json!("OTHER");
+        other["uid"] = json!("second");
+        other["positionUid"] = json!("position-two");
+        let (catalog, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing(), other.clone()], 10.into())
+                .unwrap();
+        let universe = TBankInstrumentUniverse::new(catalog.manifests, catalog.book).unwrap();
+        let reference = |index: usize, row: Value| {
+            universe.manifests[index]
+                .verify_reference(json!({"instrument":row}), &universe.book, 11.into())
+                .unwrap()
+        };
+        let first = reference(0, listing());
+        let mut changed = first.clone();
+        changed.source["instrument"]["assetUid"] = json!("different");
+        let mut second = reference(1, other);
+        universe.retain_live_details([&first]).unwrap();
+        assert!(universe.retain_live_details([&second, &changed]).is_err());
+        second.source["instrument"]["assetUid"] = json!("new");
+        universe.retain_live_details([&second, &first]).unwrap();
+        assert!(universe.retain_live_details([&changed]).is_err());
     }
 
     #[rstest::rstest]
