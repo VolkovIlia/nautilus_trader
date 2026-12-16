@@ -5593,6 +5593,24 @@ impl ExecutionEngine {
             _ => None,
         };
 
+        Self::fallback_client(
+            account,
+            Self::instrument_id_for_command(command),
+            registered,
+            route,
+            default,
+        )
+    }
+
+    // Emulated orders need the same fallback before the original stop is
+    // consumed. Resolve from borrowed identities without copying a command.
+    pub(crate) fn fallback_client(
+        account: Option<AccountId>,
+        instrument: Option<InstrumentId>,
+        registered: impl Fn(ClientId) -> bool,
+        route: impl Fn(Venue) -> Option<ClientId>,
+        default: Option<ClientId>,
+    ) -> Option<ClientId> {
         if let Some(account) = account {
             let issuer = account.get_issuer();
             let id = ClientId::from(issuer.as_str());
@@ -5606,7 +5624,7 @@ impl ExecutionEngine {
                 return Some(id);
             }
         }
-        Self::instrument_id_for_command(command)
+        instrument
             .and_then(|instrument| route(instrument.venue))
             .filter(|id| registered(*id))
             .or(default)

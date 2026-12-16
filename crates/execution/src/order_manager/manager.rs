@@ -35,6 +35,7 @@ use nautilus_model::{
 };
 
 use super::OrderManagerAction;
+use crate::engine::ExecutionEngine;
 
 struct OuoResize {
     requested: Quantity,
@@ -89,11 +90,35 @@ impl OrderManager {
     }
 
     pub(crate) fn can_release_order(&self, order: &OrderAny) -> bool {
-        let client_id = self
-            .submit_order_commands
-            .get(&order.client_order_id())
-            .and_then(|cmd| cmd.client_id);
-        self.cache.borrow().can_release_order(client_id, order)
+        let cache = self.cache.borrow();
+        let Some(command) = self.submit_order_commands.get(&order.client_order_id()) else {
+            return cache.can_release_order(None, order);
+        };
+        let requested = command.client_id;
+        if !cache.has_execution_stream_checks()
+            || requested.is_some_and(|id| {
+                cache.account_id_for_client(&id).is_some() || cache.is_external_exec_client(&id)
+            })
+        {
+            return cache.can_release_order(requested, order);
+        }
+
+        // A missing or unregistered command client can fall back to a
+        // different route at risk admission. Check it before transforming
+        // the order, while preserving any hold on the original client.
+        let original = requested.or_else(|| cache.client_id(&order.client_order_id()).copied());
+        let routed = ExecutionEngine::fallback_client(
+            order.account_id(),
+            Some(command.instrument_id),
+            |id| cache.account_id_for_client(&id).is_some(),
+            |venue| cache.client_route_for_venue(&venue).copied(),
+            cache.default_client_id(),
+        );
+
+        if original.is_some() && original != routed && !cache.can_release_order(original, order) {
+            return false;
+        }
+        cache.can_release_order(routed.or(original), order)
     }
 
     /// Caches a submit order command for later processing.

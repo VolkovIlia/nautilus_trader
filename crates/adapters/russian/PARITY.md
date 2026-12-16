@@ -1828,6 +1828,15 @@ feed outage. The next valid price must independently satisfy its trigger.
 Monitor the feed and the node. This check is separate from the data
 client's `max_book_age_ns` at receipt and from broker admission checks.
 
+When a private execution stream is unavailable or still reconciling,
+OrderEmulator retains the local order, its original command and trigger.
+Both sandbox and production cash clients also wait for a free command
+lane and a reconciled cash balance with no outstanding broker orders.
+An unregistered client ID can fall back to another execution route.
+The emulator checks that route before transforming the local order.
+Restoring the connection alone cannot release a stop. A later price update
+must still meet its trigger and freshness conditions.
+
 The native emulator releases a market or limit order through RiskEngine.
 Both T-Bank execution clients check the cached transformation and release
 events before removing trigger provenance from the outgoing limit request.

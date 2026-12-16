@@ -2395,6 +2395,7 @@ pub(crate) mod tests {
         #[case] restart: bool,
         #[case] cancel: bool,
         #[case] deny: bool,
+        #[values(false, true)] reconnect: bool,
     ) {
         let (verified, terms) = fixture();
         let id = terms.instrument;
@@ -2501,6 +2502,26 @@ pub(crate) mod tests {
         let touched = matches!(kind, OrderType::LimitIfTouched | OrderType::MarketIfTouched);
         emulator.on_quote_tick(quote(if touched { "100.10" } else { "99.99" }));
         assert!(execution.get_messages().is_empty());
+
+        if reconnect {
+            cache
+                .borrow_mut()
+                .set_execution_stream_check(client, Some(Box::new(|| false)));
+            emulator.on_quote_tick(quote("100.00"));
+            assert!(execution.get_messages().is_empty());
+            assert!(events.get_messages().is_empty());
+            assert_eq!(
+                cache.borrow().order(&key).unwrap().status(),
+                OrderStatus::Emulated
+            );
+            assert!(emulator.get_submit_order_commands().contains_key(&key));
+            cache
+                .borrow_mut()
+                .set_execution_stream_check(client, Some(Box::new(|| true)));
+            emulator.on_quote_tick(quote(if touched { "100.10" } else { "99.99" }));
+            assert!(execution.get_messages().is_empty());
+            assert!(events.get_messages().is_empty());
+        }
 
         if cancel {
             emulator.cancel_order(&held);
@@ -2736,6 +2757,64 @@ pub(crate) mod tests {
             assert!(denied.reason.contains("direct order list"));
         }
         assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[rstest::rstest]
+    fn production_release_requires_client_and_stream_readiness() {
+        use nautilus_common::{cache::CacheView, factories::ExecutionClientFactory};
+        use nautilus_model::identifiers::TraderId;
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let (verified, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cash_cache(
+            &verified,
+            client,
+            AccountId::from("TBANK_PRODUCTION-account"),
+        );
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .trigger_price(Price::from("100.00"))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".to_owned(),
+                token: "test-token".to_owned().into(),
+                journal_path: dir.path().join("production.jsonl"),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            instrument: terms.instrument,
+            terms: vec![terms],
+            additional_instruments: vec![],
+            max_age_ns: 10,
+        };
+        config.create_journal().unwrap();
+        let adapter = TBankProductionExecutionFactory
+            .create(
+                TraderId::from("TRADER-001"),
+                "TBANK",
+                &config,
+                CacheView::new(cache.clone()),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap();
+        let check = adapter.order_release_check().unwrap();
+        assert!(!check(&cache.borrow(), &order));
+        assert!(!adapter.execution_stream_check().unwrap()());
+        drop(adapter);
+        assert!(!check(&cache.borrow(), &order));
     }
 
     #[rstest::rstest]

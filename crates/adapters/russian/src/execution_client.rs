@@ -1264,9 +1264,6 @@ impl ExecutionClient for TBankReconciliationClient {
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
         let trader = self.sandbox.as_ref()?.trader;
 
-        if self.production_order_scope.is_some() {
-            return None;
-        }
         let client = self.id;
         let account = self.account;
         let health = Rc::clone(&self.private_health);

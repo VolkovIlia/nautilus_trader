@@ -562,15 +562,20 @@ impl Cache {
     /// This does not replace risk or execution admission.
     #[must_use]
     pub fn can_release_order(&self, client_id: Option<ClientId>, order: &OrderAny) -> bool {
-        if self.client_release_checks.is_empty() {
+        if self.client_release_checks.is_empty() && !self.has_execution_stream_checks() {
             return true;
         }
-        client_id
+        let client = client_id
             .as_ref()
             .or_else(|| self.client_id(&order.client_order_id()))
-            .or_else(|| self.client_id_for_venue(&order.instrument_id().venue))
-            .and_then(|id| self.client_release_checks.get(id))
-            .is_none_or(|check| check(self, order))
+            .or_else(|| self.client_id_for_venue(&order.instrument_id().venue));
+        client.is_none_or(|id| {
+            self.execution_streams_ready(*id) != Some(false)
+                && self
+                    .client_release_checks
+                    .get(id)
+                    .is_none_or(|check| check(self, order))
+        })
     }
 
     /// Registers an execution client's venue and OMS type.

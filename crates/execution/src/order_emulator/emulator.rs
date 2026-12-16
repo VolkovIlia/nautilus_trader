@@ -7242,6 +7242,88 @@ mod tests {
     }
 
     #[rstest]
+    #[case::explicit(Some("BROKER"), false)]
+    #[case::venue(None, false)]
+    #[case::unknown(Some("UNKNOWN"), false)]
+    #[case::default(None, true)]
+    fn execution_stream_hold_preserves_stop_until_next_matching_tick(
+        instrument: CryptoPerpetual,
+        #[case] requested: Option<&str>,
+        #[case] default: bool,
+        #[values(false, true)] limit: bool,
+        #[values(false, true)] immediate: bool,
+    ) {
+        let (_, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.stream_hold");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.stream_hold");
+        add_instrument_to_cache(&cache, &instrument);
+        let broker = ClientId::from("BROKER");
+        let ready = Rc::new(std::cell::Cell::new(false));
+        let state = Rc::clone(&ready);
+        let order = if limit {
+            create_stop_limit_order(&instrument, TriggerType::BidAsk)
+        } else {
+            create_stop_market_order(&instrument, TriggerType::BidAsk)
+        };
+        let id = order.client_order_id();
+        let mut command = create_submit_order(&instrument, &order);
+        command.client_id = requested.map(ClientId::from);
+        let crossed = create_quote_tick(&instrument, "5100.00", "5101.00");
+        {
+            let mut cache = cache.borrow_mut();
+            cache.add_client_account(broker, AccountId::from("BROKER-001"));
+            if default {
+                cache.set_default_client(broker);
+            } else {
+                cache.add_client_route(broker, instrument.id().venue);
+            }
+            cache.set_execution_stream_check(broker, Some(Box::new(move || state.get())));
+            cache
+                .add_order(order, None, command.client_id, false)
+                .unwrap();
+            if immediate {
+                cache.add_quote(crossed).unwrap();
+            }
+        }
+        emulator.borrow_mut().handle_submit_order(&command);
+        emulator.borrow_mut().on_quote_tick(crossed);
+        assert!(risk.get_messages().is_empty());
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        assert_eq!(
+            emulator.borrow().get_submit_order_commands().get(&id),
+            Some(&command)
+        );
+        assert!(
+            emulator
+                .borrow()
+                .get_matching_core(&instrument.id())
+                .unwrap()
+                .order_exists(id)
+        );
+
+        ready.set(true);
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5098.00", "5099.00"));
+        assert!(risk.get_messages().is_empty());
+        emulator.borrow_mut().on_quote_tick(crossed);
+        emulator.borrow_mut().on_quote_tick(crossed);
+        let commands = risk.get_messages();
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!("expected exactly one release");
+        };
+        assert_eq!(released.client_order_id, id);
+        assert_eq!(released.client_id, command.client_id);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Released
+        );
+    }
+
+    #[rstest]
     #[case::waiting_for_fill(false, false, Some("CLIENT"), 10, false, false)]
     #[case::fill_saved_before_activation(true, false, Some("CLIENT"), 10, false, false)]
     #[case::fill_saved_before_resize(true, true, Some("CLIENT"), 10, false, false)]
