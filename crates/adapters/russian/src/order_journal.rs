@@ -2590,6 +2590,7 @@ impl OrderJournal {
 
         for &id in pending {
             let intent = self.order(id).context("missing working order intent")?;
+            let initial = self.submission_intent(id)?;
             let obs = self.latest(id).context("unknown working order outcome")?;
             anyhow::ensure!(
                 obs.status == crate::orders::BrokerOrderStatus::New
@@ -2602,8 +2603,8 @@ impl OrderJournal {
                         .is_none_or(|state| state.status == obs.status && state.executed == 0)
                     && !self.cancelled_targets.contains(&id)
                     && intent.instruction() == crate::orders::OrderInstruction::LimitDay
-                    && intent.release_submission().is_none()
-                    && self.submission_intent(id)?.bracket_submission.is_none(),
+                    && initial.release_submission().is_none()
+                    && initial.bracket_submission.is_none(),
                 "working orders must be independent unfilled DAY limits"
             );
 
@@ -2645,7 +2646,8 @@ impl OrderJournal {
                     && (self.replacement_target(order.request_id()).is_none()
                         || self
                             .submission_intent(order.request_id())
-                            .is_ok_and(|initial| initial.bracket_submission.is_none()))),
+                            .is_ok_and(|initial| initial.bracket_submission.is_none()
+                                && initial.release_submission().is_none()))),
             "incompatible working cash orders on the same instrument"
         );
         Ok(())
@@ -2950,12 +2952,20 @@ impl OrderJournal {
                 if order.has_reprice_book() {
                     order.verify_reprice_account(self.report_account()?)?;
                     order.verify_reprice_inventory(&pending)?;
+                    let release = initial.release_submission();
+                    anyhow::ensure!(
+                        order.reprice_release_id() == release.and_then(|event| event.causation_id),
+                        "replacement book differs from original release"
+                    );
                     anyhow::ensure!(
                         matches!(record, Record::Replace { .. })
                             && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
                             && (initial.direct_submission().is_some()
                                 || initial.list_submission().is_some()
                                 || initial.bracket_submission.is_some()
+                                    && order.has_bound_reprice_book()
+                                || release.is_some()
+                                    && pending == [*target]
                                     && order.has_bound_reprice_book())
                             && initial.terms_id() == order.terms_id(),
                         "passive replacement requires an eligible cash order"

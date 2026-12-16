@@ -167,7 +167,7 @@ pub(crate) fn verify_retained_cash_submission(
 // A crash can leave the cache immediately before or after OrderSubmitted.
 // Compare the transformed initialization, since later revisions and partial
 // fills can change the working order without changing its original request.
-fn verify_cash_release(
+pub(crate) fn verify_cash_release(
     intent: &crate::orders::PreparedOrder,
     order: &OrderAny,
     submitted: OrderSubmitted,

@@ -1661,8 +1661,15 @@ Use `Strategy.modify_order` or `Strategy.modify_orders` for independent
 unfilled DAY limits, including members of a cash order list. Keep the
 quantity unchanged for each price change toward the market. Sandbox
 strategies can also modify an unfilled bracket entry individually while
-both exits are held. Other contingent orders, emulator releases, algorithms
-and reduce-only orders are excluded.
+both exits are held.
+
+After a standalone emulated DAY limit has been released and accepted,
+use a single `modify_order` on its original client order ID. The client
+checks the released terms and submission event against the journal.
+Each passive revision binds its book to the original release ID and
+current broker request. All successors remain exclusive until closure,
+including after a restart. Linked exits, algorithms and reduce-only orders
+are excluded from passive repricing.
 Before each batch dispatch, the client validates every remaining price
 moving toward the market against the same fresh book. The next dispatch
 requires a new book and a reconciled account. A later refusal leaves

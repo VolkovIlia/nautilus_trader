@@ -460,6 +460,9 @@ struct RepriceBook {
     // Older books were only admitted by the sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_id: Option<AccountId>,
+    // Replacements have no submission event of their own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release_id: Option<UUID4>,
     // Journal order is deterministic. A successor must replace exactly one
     // request in the inventory observed before this dispatch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1551,6 +1554,23 @@ impl PreparedOrder {
             .is_some_and(|book| book.account_id.is_some())
     }
 
+    pub(crate) fn bind_reprice_release(&mut self, release_id: UUID4) -> anyhow::Result<()> {
+        let book = self
+            .reprice_book
+            .as_mut()
+            .context("missing replacement book")?;
+        anyhow::ensure!(
+            book.account_id.is_some() && book.peers.is_empty() && book.release_id.is_none(),
+            "released limit requires an exclusive account-bound book"
+        );
+        book.release_id = Some(release_id);
+        Ok(())
+    }
+
+    pub(crate) fn reprice_release_id(&self) -> Option<UUID4> {
+        self.reprice_book.as_ref()?.release_id
+    }
+
     pub(crate) fn verify_reprice_account(&self, account: AccountId) -> anyhow::Result<()> {
         let book = self
             .reprice_book
@@ -1610,6 +1630,7 @@ impl PreparedOrder {
     ) {
         self.reprice_book = Some(Box::new(RepriceBook {
             account_id: Some(account_id),
+            release_id: None,
             peers: pending.iter().copied().filter(|id| *id != target).collect(),
             target,
             quote,

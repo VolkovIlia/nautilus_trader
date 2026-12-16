@@ -2680,7 +2680,16 @@ impl SandboxOrderClient {
             if initial.list_submission().is_some() {
                 self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
             }
-            let eligible = if initial.bracket_submission.is_some() {
+            let eligible = if let Some(submitted) = initial.release_submission() {
+                crate::recovery::verify_cash_release(initial, cached, submitted)?;
+                self.class_terms.is_none()
+                    && self.journal.pending() == [target]
+                    && crate::recovery::standalone_day_limit(cached)
+                    && cached.init_event().order_list_id.is_none()
+                    && cached.exec_algorithm_id().is_none()
+                    && cached.filled_qty().is_zero()
+                    && cached.account_id() == Some(self.account_id()?)
+            } else if initial.bracket_submission.is_some() {
                 self.environment() == Environment::Sandbox
                     && self.class_terms.is_none()
                     && self.journal.pending() == [target]
@@ -2697,7 +2706,8 @@ impl SandboxOrderClient {
                         crate::provider::InstrumentFamily::Share
                             | crate::provider::InstrumentFamily::Fund
                     )
-                    && initial.retained_event(cached)?.is_some()
+                    && (initial.release_submission().is_some()
+                        || initial.retained_event(cached)?.is_some())
                     && initial.terms_id() == revised.terms_id()
                     && !cached.is_reduce_only()
                     && revised.lots() == original.lots(),
@@ -2925,6 +2935,10 @@ impl SandboxOrderClient {
 
             if let Some(window) = reprice {
                 revised.retain_reprice_book(target, &pending, account, quote, sampled_at, window);
+                if let Some(event) = self.journal.submission_intent(target)?.release_submission() {
+                    revised
+                        .bind_reprice_release(event.causation_id.context("missing release ID")?)?;
+                }
             }
         }
         let checked_at = now();
@@ -3537,6 +3551,202 @@ mod tests {
     use nautilus_model::enums::TimeInForce;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn released_limit_repricing_preserves_exclusive_route(
+        #[values(false, true)] production: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::{OrderType, TriggerType},
+            events::{OrderEventAny, OrderReleased},
+            identifiers::ClientId,
+            orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            execution_client::retained_replacement_updates,
+            orders::{BrokerOrderStatus, OrderInstruction, tests::fixture},
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_account, working_journal},
+        };
+
+        let (mut verified, terms) = fixture();
+        let account = working_account(production);
+        let trigger = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .trigger_price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .client_order_id(trigger.client_order_id())
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let mut leg = native.init_event().clone();
+        leg.trigger_instrument_id = Some(terms.instrument);
+        let release = OrderReleased::new(
+            native.trader_id(),
+            native.strategy_id(),
+            terms.instrument,
+            native.client_order_id(),
+            Price::from("100.25"),
+            UUID4::new(),
+            10.into(),
+            10.into(),
+        );
+        let mut cached = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(trigger.init_event().clone()),
+            OrderEventAny::Initialized(leg),
+            OrderEventAny::Released(release),
+        ])
+        .unwrap();
+        let command = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(ClientId::from("TBANK")),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut original =
+            PreparedOrder::from_command("account", &command, &verified, &terms, 11.into(), 10)
+                .unwrap();
+        let submitted =
+            original.submission_event(&command, account, Some(release.event_id), 12.into());
+        cached.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        cached
+            .apply(TestOrderEventStubs::accepted(
+                &cached,
+                account,
+                VenueOrderId::from("V0"),
+            ))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("release.jsonl");
+        let mut journal = working_journal(&path, production);
+        let mut obs = BrokerOrderObservation {
+            request_id: original.request_id(),
+            venue_order_id: "V0".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 14.into(),
+            order_date: Some(13.into()),
+        };
+        journal.admit_submit(original).unwrap();
+        journal.observe(obs.clone()).unwrap();
+        drop(journal);
+
+        for step in 1..=2_u64 {
+            let at = 15 + step * 10;
+            verified.observed_at = at.into();
+            let mut owner = reopen_working(&path, production, native.strategy_id(), 2);
+            let target = obs.request_id;
+            let prior = owner.journal.order(target).unwrap();
+            assert!(owner.journal.verify_working_limits(&[target]).is_err());
+            let cents = if side == OrderSide::Buy {
+                10025 + step
+            } else {
+                10025 - step
+            };
+            let mut next = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                native.client_order_id(),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(20),
+                Some(Decimal::from(cents) / Decimal::from(100)),
+                at.into(),
+                10,
+            )
+            .unwrap();
+            assert!(
+                owner
+                    .cash_reprice_window(prior, &next, &cached, InstrumentFamily::Share, 10)
+                    .is_err()
+            );
+            owner.max_reprice_book_age_ns = Some(5);
+            owner.require_exchange_session = true;
+
+            for family in [InstrumentFamily::Share, InstrumentFamily::Fund] {
+                assert_eq!(
+                    owner
+                        .cash_reprice_window(prior, &next, &cached, family, 10)
+                        .unwrap(),
+                    Some(5)
+                );
+            }
+            assert!(
+                owner
+                    .cash_reprice_window(prior, &next, &cached, InstrumentFamily::Bond, 10)
+                    .is_err()
+            );
+            let bid = if side == OrderSide::Buy {
+                "100.30"
+            } else {
+                "100.20"
+            };
+            let ask = if side == OrderSide::Buy {
+                "100.31"
+            } else {
+                "100.21"
+            };
+            let quote = QuoteTick::new(
+                terms.instrument,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from(10),
+                Quantity::from(10),
+                at.into(),
+                at.into(),
+            );
+            next.retain_reprice_book(target, &[target], account, quote, at.into(), 5);
+            assert!(owner.journal.admit_replace(target, next.clone()).is_err());
+            let mut wrong = next.clone();
+            wrong.bind_reprice_release(UUID4::new()).unwrap();
+            assert!(owner.journal.admit_replace(target, wrong).is_err());
+            next.bind_reprice_release(release.event_id).unwrap();
+            let id = next.request_id();
+            owner.journal.admit_replace(target, next).unwrap();
+            drop(owner);
+            let mut owner = reopen_working(&path, production, native.strategy_id(), 2);
+            assert_eq!(owner.journal.unconfirmed_replacement(), Some(id));
+            obs.status = BrokerOrderStatus::Cancelled;
+            obs.observed_at = (at + 1).into();
+            owner.journal.observe(obs.clone()).unwrap();
+            obs.request_id = id;
+            obs.status = BrokerOrderStatus::New;
+            obs.venue_order_id = format!("V{step}");
+            obs.order_date = Some((at + 2).into());
+            obs.observed_at = (at + 3).into();
+            owner.journal.observe(obs.clone()).unwrap();
+            owner.journal.confirm_replace(id).unwrap();
+            assert!(owner.journal.verify_working_limits(&[id]).is_err());
+            let updates = retained_replacement_updates(&owner.journal, id, &cached).unwrap();
+            assert_eq!(updates.len(), 1);
+            cached.apply(updates.into_iter().next().unwrap()).unwrap();
+            assert_eq!(
+                cached.venue_order_id().unwrap().as_str(),
+                obs.venue_order_id
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case(TimeInForce::Ioc, "TIME_IN_FORCE_FILL_AND_KILL")]
