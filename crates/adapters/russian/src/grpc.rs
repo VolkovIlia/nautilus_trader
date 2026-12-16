@@ -354,6 +354,33 @@ impl Gate {
     }
 }
 
+// A broken transport can be reopened and reconciled. Protocol and
+// conversion failures must not be reclassified as recoverable gaps.
+#[derive(Debug)]
+pub(crate) struct Interrupted;
+
+impl Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank stream interrupted")
+    }
+}
+
+pub(crate) fn stream_error(status: &tonic::Status) -> anyhow::Error {
+    let error = anyhow::anyhow!("T-Bank stream failure: {:?}", status.code());
+
+    match status.code() {
+        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => {
+            error.context(Interrupted)
+        }
+        // Tonic retains a local error source for an unmapped HTTP/2 failure.
+        // An Unknown status received from the service has no such source.
+        tonic::Code::Unknown if std::error::Error::source(status).is_some() => {
+            error.context(Interrupted)
+        }
+        _ => error,
+    }
+}
+
 // Shared fixed-endpoint TLS transport.
 pub(crate) async fn open_stream<Req, Resp>(
     environment: Environment,
@@ -422,7 +449,7 @@ where
         .tls_config(ClientTlsConfig::new().with_enabled_roots())?
         .connect()
         .await
-        .map_err(|_| anyhow::anyhow!("T-Bank gRPC TLS connection failed"))?;
+        .map_err(|_| anyhow::anyhow!("T-Bank gRPC TLS connection failed").context(Interrupted))?;
     let mut client = Grpc::new(channel)
         .max_decoding_message_size(MAX_MESSAGE)
         .max_encoding_message_size(MAX_MESSAGE);
@@ -432,7 +459,7 @@ where
         client
             .ready()
             .await
-            .map_err(|_| anyhow::anyhow!("T-Bank gRPC channel unavailable"))?;
+            .map_err(|_| anyhow::anyhow!("T-Bank gRPC channel unavailable").context(Interrupted))?;
         client
             .server_streaming(
                 req,
@@ -440,9 +467,10 @@ where
                 ProstCodec::<Req, Resp>::default(),
             )
             .await
-            .map_err(|status| anyhow::anyhow!("T-Bank gRPC stream failed: {:?}", status.code()))
+            .map_err(|status| stream_error(&status))
     })
     .await
+    .context(Interrupted)
     .context("T-Bank gRPC open timeout")??;
     Ok(response.into_inner())
 }

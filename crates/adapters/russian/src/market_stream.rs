@@ -22,7 +22,9 @@ use tonic::Streaming;
 
 use crate::{
     BarMapping,
-    grpc::{SubscriptionIdentity, open_stream, stream_init_time, timestamp},
+    grpc::{
+        Interrupted, SubscriptionIdentity, open_stream, stream_error, stream_init_time, timestamp,
+    },
     market::{AnonymousTrade, MarketMapping, TradeDirection},
     tbank::Environment,
 };
@@ -217,6 +219,11 @@ pub(crate) enum Selection {
     Trades(MarketMapping),
 }
 impl Selection {
+    // Anonymous trades have no reliable overlap identity.
+    pub(crate) fn can_recover(&self, error: &anyhow::Error) -> bool {
+        matches!(self, Self::Candles(..)) && error.is::<Interrupted>()
+    }
+
     fn observation_timeout(&self, grace: Duration) -> anyhow::Result<Duration> {
         match self {
             Self::Candles(mapping, _) => {
@@ -542,17 +549,6 @@ pub(crate) fn historical_ticks(
     Ok(ticks)
 }
 
-// A broken transport can be reopened and reconciled. Protocol and
-// conversion failures must not be reclassified as recoverable gaps.
-#[derive(Debug)]
-pub(crate) struct Interrupted;
-
-impl Display for Interrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("T-Bank market stream interrupted")
-    }
-}
-
 // Only an acknowledged but silent stream can represent an exchange break.
 #[derive(Debug)]
 pub(crate) struct ObservationTimeout;
@@ -560,22 +556,6 @@ pub(crate) struct ObservationTimeout;
 impl Display for ObservationTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("T-Bank observation timeout")
-    }
-}
-
-fn stream_error(status: &tonic::Status) -> anyhow::Error {
-    let error = anyhow::anyhow!("T-Bank stream failure: {:?}", status.code());
-
-    match status.code() {
-        tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => {
-            error.context(Interrupted)
-        }
-        // Tonic retains a local error source for an unmapped HTTP/2 failure.
-        // An Unknown status received from the service has no such source.
-        tonic::Code::Unknown if std::error::Error::source(status).is_some() => {
-            error.context(Interrupted)
-        }
-        _ => error,
     }
 }
 
@@ -933,6 +913,26 @@ mod tests {
         };
         assert!(gate.accept(wrong_ping, received).is_err());
         assert!(gate.accept(trade(), received).is_err());
+    }
+
+    #[rstest::rstest]
+    fn only_candle_transport_interruptions_allow_a_new_session() {
+        let candles = Selection::Candles(bar_mapping(), "uid".into());
+        let trades = Selection::Trades(mapping());
+        let failure = stream_error(&tonic::Status::unavailable("sensitive details"));
+        assert!(!format!("{failure:#}").contains("sensitive details"));
+        assert!(candles.can_recover(&failure));
+        assert!(!trades.can_recover(&failure));
+
+        for status in [
+            tonic::Status::unauthenticated("invalid token"),
+            tonic::Status::permission_denied("forbidden"),
+            tonic::Status::unknown("service error"),
+            tonic::Status::invalid_argument("invalid request"),
+        ] {
+            assert!(!candles.can_recover(&stream_error(&status)));
+        }
+        assert!(!candles.can_recover(&anyhow::anyhow!("invalid candle")));
     }
 
     #[rstest::rstest]

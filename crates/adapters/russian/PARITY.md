@@ -1410,6 +1410,13 @@ the client retrieves missing completed bars from `GetCandles`. The same
 reconnect. The previous published bar must agree with history on time,
 OHLC and volume. A replay of this overlap is suppressed.
 
+If the initial connection fails before the first candle, recovery starts
+at the requested cursor or, by default, the time the subscription started.
+Transport interruptions during connection and streaming share a budget of
+three retries (2, 4 and 8 seconds) until a candle passes reconciliation.
+Authentication, permission and protocol errors terminate the subscription
+even during a reconnect.
+
 Without a calendar, the cursor must be less than 12 hours old and every
 intervening slot must be present. A [published calendar](#session-coverage-for-historical-requests)
 allows a cursor less than seven days old by default. To change the

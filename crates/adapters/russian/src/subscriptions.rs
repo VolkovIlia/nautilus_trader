@@ -35,9 +35,9 @@ use tokio_util::sync::CancellationToken;
 use self::snapshot::{Kind, Observation};
 use crate::{
     BarMapping,
-    grpc::SnapshotTimeout,
+    grpc::{Interrupted, SnapshotTimeout},
     market::{MarketMapping, MarketSnapshot},
-    market_stream::{Interrupted, MarketObservation, ObservationTimeout, Selection, interval},
+    market_stream::{MarketObservation, ObservationTimeout, Selection, interval},
     tbank::TBankClient,
 };
 
@@ -624,11 +624,14 @@ async fn run_feed(
             };
             let mut stream = match opened {
                 Ok(stream) => stream,
-                Err(e) if reconnect.needs_overlap => {
+                Err(e) if selection.can_recover(&e) => {
+                    if previous.is_none() {
+                        recovery.start.get_or_insert(joined);
+                    }
                     let Some(delay) = reconnect.delay(false) else {
                         return Err(e);
                     };
-                    log::warn!("T-Bank candle reconnect failed: {e:#}");
+                    log::warn!("T-Bank candle connection failed, retrying: {e:#}");
                     tokio::time::sleep(delay).await;
                     continue;
                 }
@@ -647,9 +650,7 @@ async fn run_feed(
                 };
                 let next = match observation {
                     Ok(next) => next,
-                    Err(e)
-                        if matches!(selection, Selection::Candles(..)) && e.is::<Interrupted>() =>
-                    {
+                    Err(e) if selection.can_recover(&e) => {
                         if previous.is_none() {
                             recovery.start.get_or_insert(joined);
                         }
