@@ -222,10 +222,11 @@ async def test_dated_iss_history_keeps_segment_identity_and_page_budget(tmp_path
 
 @pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
 @pytest.mark.asyncio
-@pytest.mark.parametrize("dated", [False, True])
+@pytest.mark.parametrize(("dated", "limit"), [(False, None), (True, None), (True, 1), (False, 3)])
 async def test_live_node_delivers_iss_history_after_request_end(
     tmp_path: Path,
     dated: bool,
+    limit: int | None,
 ) -> None:
     """
     Deliver late receipts through the native data client across a lot change.
@@ -249,7 +250,13 @@ async def test_live_node_delivers_iss_history_after_request_end(
 
     class Reader(Strategy):
         def on_start(self):
-            self.request_bars(BAR_TYPE, start=START, end=end, client_id=MOEX_ISS_CLIENT_ID)
+            self.request_bars(
+                BAR_TYPE,
+                start=START,
+                end=end,
+                limit=limit,
+                client_id=MOEX_ISS_CLIENT_ID,
+            )
 
         def on_historical_bars(self, bars):
             received.extend(bars)
@@ -276,8 +283,13 @@ async def test_live_node_delivers_iss_history_after_request_end(
     timeout = asyncio.get_running_loop().call_later(5, handle.stop)
     try:
         await node.run_async()
+        volumes = [30, 300] if dated else [30]
+
+        if limit is not None:
+            expected = expected[-limit:]
+            volumes = volumes[-limit:]
         assert received == expected
-        assert [bar.volume.as_decimal() for bar in received] == ([30, 300] if dated else [30])
+        assert [bar.volume.as_decimal() for bar in received] == volumes
         assert received[-1].ts_init > int(end.timestamp()) * 10**9
     finally:
         timeout.cancel()
@@ -406,15 +418,29 @@ def test_calendar_requires_source_and_unambiguous_sessions() -> None:
 @pytest.mark.skipif(sys.platform == "win32", reason="ISS disk cache requires Unix")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("limit", [None, 1])
 async def test_live_node_calendar_policy_controls_outside_session_delivery(
     tmp_path: Path,
     strict: bool,
+    limit: int | None,
 ) -> None:
     """
     Deliver out-of-session data only in audit mode.
     """
     history = _load()
     history.publish_to_cache(tmp_path)
+    options = {}
+    end = START + HOUR
+    expected = history.replay()
+
+    if limit is not None:
+        # The first bar is outside the session, even though only the second is requested.
+        second = _load(end, 3, "10")
+        second.publish_to_cache(tmp_path)
+        options = {"terms_json": _dated_terms(), "volume_units": ["lots"]}
+        expected = second.replay()
+        end += HOUR
+
     calendar = _schedule([(_ns(1), _ns(2))], reject_outside_session=strict)
     received = []
     completed = []
@@ -424,7 +450,8 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
             self.request_id = self.request_bars(
                 BAR_TYPE,
                 start=START,
-                end=START + HOUR,
+                end=end,
+                limit=limit,
                 client_id=MOEX_ISS_CLIENT_ID,
             )
 
@@ -440,6 +467,7 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
         cache_directory=tmp_path,
         offline=True,
         calendars=[calendar],
+        **options,
     )
 
     node = (
@@ -459,7 +487,7 @@ async def test_live_node_calendar_policy_controls_outside_session_delivery(
             "historical bar request failed: historical calendar detected 1 outside-session bars"
         )
         assert completed == [(reader.request_id, True, reason if strict else None)]
-        assert received == ([] if strict else history.replay())
+        assert received == ([] if strict else expected)
     finally:
         timeout.cancel()
         node.dispose()

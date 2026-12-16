@@ -39,7 +39,8 @@ use crate::{
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
-        SessionDataConfig, TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig,
+        SessionDataConfig, TBankCachedMarketDataConfig, TBankDataClientFactory, TBankDataConfig,
+        TBankProviderDataConfig,
     },
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
@@ -238,12 +239,15 @@ fn iss_volume_unit(unit: &str) -> PyResult<IssVolumeUnit> {
     }
 }
 
-fn iss_cache_policy(
+fn history_cache_policy(
+    source: &str,
     directory: Option<PathBuf>,
     offline: bool,
 ) -> PyResult<Option<HistoricalCachePolicy>> {
     if offline && directory.is_none() {
-        return Err(to_pyvalue_err("offline ISS requires a cache directory"));
+        return Err(to_pyvalue_err(format!(
+            "offline {source} requires a cache directory"
+        )));
     }
 
     if cfg!(not(unix)) && directory.is_some() {
@@ -355,7 +359,7 @@ impl PyMoexHistoryClient {
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
         let book = TermsBook::new(parse_terms(terms_json)?).map_err(to_pyvalue_err)?;
         let unit = iss_volume_unit(volume_unit)?;
-        let policy = iss_cache_policy(cache_directory, offline)?;
+        let policy = history_cache_policy("ISS", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let windows = match policy {
@@ -627,6 +631,29 @@ impl PyTBankCandleHistory {
             })
             .map_err(to_pyvalue_err)?;
         Ok((digest, PyBytes::new(py, &bytes)))
+    }
+
+    /// Index this observation in an existing Unix cache directory for `LiveNode`.
+    fn publish_to_cache(&self, py: Python<'_>, directory: PathBuf) -> PyResult<String> {
+        #[cfg(unix)]
+        {
+            py.detach(|| {
+                self.inner.publish_to_cache(
+                    &HistoryCache::new(directory)?,
+                    self.environment,
+                    &self.instrument_id,
+                    self.mapping,
+                    self.start,
+                    self.end,
+                )
+            })
+            .map_err(to_pyvalue_err)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (py, directory);
+            Err(to_pyvalue_err("historical disk cache requires Unix"))
+        }
     }
 
     /// Replay observed bars or explicitly model availability after the close.
@@ -1492,6 +1519,7 @@ fn with_calendars(
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    history: Option<HistoricalCachePolicy>,
     calendars: Option<Vec<PyRussianTradingCalendar>>,
     provider: Option<PyTBankInstrumentProvider>,
     instruments: Vec<(BarMapping, String)>,
@@ -1503,6 +1531,7 @@ pub struct TBankDataClientConfig {
 impl From<TBankDataConfig> for TBankDataClientConfig {
     fn from(config: TBankDataConfig) -> Self {
         Self {
+            history: None,
             provider: None,
             calendars: None,
             instruments: config.instruments,
@@ -1517,7 +1546,11 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
 #[pymethods]
 impl TBankDataClientConfig {
     #[new]
-    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None))]
+    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "independent market, session and cache settings"
+    )]
     fn new(
         instruments: Vec<(PyRussianBarMapping, String)>,
         environment: &str,
@@ -1525,8 +1558,16 @@ impl TBankDataClientConfig {
         timeout_secs: u64,
         provider: Option<PyTBankInstrumentProvider>,
         calendars: Option<Vec<PyRussianTradingCalendar>>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
     ) -> PyResult<Self> {
+        if offline && provider.is_some() {
+            return Err(to_pyvalue_err(
+                "offline T-Bank history cannot refresh a live instrument provider",
+            ));
+        }
         Ok(Self {
+            history: history_cache_policy("T-Bank", cache_directory, offline)?,
             calendars: checked_calendars(calendars)?,
             provider,
             instruments: instruments
@@ -1563,6 +1604,18 @@ impl TBankDataClientConfig {
     #[getter]
     fn timeout_secs(&self) -> u64 {
         self.timeout_secs
+    }
+
+    #[getter]
+    fn cache_directory(&self) -> Option<PathBuf> {
+        self.history
+            .as_ref()
+            .map(|history| history.cache.directory().to_path_buf())
+    }
+
+    #[getter]
+    fn offline(&self) -> bool {
+        self.history.as_ref().is_some_and(|history| history.offline)
     }
 
     #[getter]
@@ -1616,7 +1669,7 @@ impl MoexDataClientConfig {
                 "expected ISS instruments and a page budget in 1..=1000",
             ));
         }
-        let history = iss_cache_policy(cache_directory, offline)?;
+        let history = history_cache_policy("ISS", cache_directory, offline)?;
         let dated = match (terms_json, volume_units) {
             (None, None) => None,
             (Some(json), Some(units)) if units.len() == instruments.len() => {
@@ -2809,7 +2862,13 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 timeout_secs: config.timeout_secs,
             };
 
-            let source: Box<dyn ClientConfig> = if let Some(provider) = config.provider {
+            let source: Box<dyn ClientConfig> = if let Some(history) = config.history {
+                Box::new(TBankCachedMarketDataConfig {
+                    base,
+                    universe: config.provider.map(|provider| provider.universe),
+                    history,
+                })
+            } else if let Some(provider) = config.provider {
                 Box::new(TBankProviderDataConfig {
                     base,
                     universe: provider.universe,

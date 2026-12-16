@@ -123,6 +123,29 @@ fn read_archive(directory: &std::path::Path, digest: &str) -> anyhow::Result<Vec
     Ok(bytes)
 }
 
+#[cfg(unix)]
+fn history_key(
+    environment: Environment,
+    instrument: &str,
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+) -> anyhow::Result<String> {
+    crate::history_cache::HistoryCache::key(
+        "tbank",
+        &(
+            environment,
+            instrument,
+            mapping.bar_type.to_string(),
+            mapping.price_precision,
+            mapping.size_precision,
+            mapping.volume_multiplier.to_string(),
+            from.to_string(),
+            to.to_string(),
+        ),
+    )
+}
+
 impl CandleHistory {
     /// Encode the verified responses in the same format as the Unix file archive.
     /// Keep the returned SHA-256 separately from the bytes.
@@ -163,6 +186,44 @@ impl CandleHistory {
         );
         let digest = evidence_digest(&bytes);
         Ok((digest, bytes))
+    }
+
+    /// Index a verified observation for offline historical bar requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a page was received too early, evidence is invalid,
+    /// storage fails or another observation already exists for this request.
+    #[cfg(unix)]
+    pub fn publish_to_cache(
+        &self,
+        cache: &crate::history_cache::HistoryCache,
+        environment: Environment,
+        instrument: &str,
+        mapping: BarMapping,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<String> {
+        let now = get_atomic_clock_realtime().get_time_ns();
+        anyhow::ensure!(
+            self.evidence.iter().all(|page| page.received_at <= now
+                && i128::from(page.received_at.as_u64()) >= page.to.as_nanosecond()),
+            "T-Bank cache requires completed windows and non-future receipts"
+        );
+        let key = history_key(environment, instrument, mapping, from, to)?;
+        let hash = self.persist(
+            cache.directory(),
+            environment,
+            instrument,
+            mapping,
+            from,
+            to,
+        )?;
+        anyhow::ensure!(
+            cache.publish(&key, &hash)? == hash,
+            "conflicting T-Bank cache observation"
+        );
+        Ok(hash)
     }
 
     /// Write an immutable archive into a caller-owned directory. The archive
@@ -1522,19 +1583,7 @@ impl TBankClient {
     ) -> anyhow::Result<CandleHistory> {
         segment(instrument)?;
         validate_history_range(mapping, from, to, max_requests)?;
-        let key = crate::history_cache::HistoryCache::key(
-            "tbank",
-            &(
-                self.environment,
-                instrument,
-                mapping.bar_type.to_string(),
-                mapping.price_precision,
-                mapping.size_precision,
-                mapping.volume_multiplier.to_string(),
-                from.to_string(),
-                to.to_string(),
-            ),
-        )?;
+        let key = history_key(self.environment, instrument, mapping, from, to)?;
 
         if let Some(hash) = cache.lookup(&key)? {
             return CandleHistory::load(

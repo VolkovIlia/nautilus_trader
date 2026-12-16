@@ -71,11 +71,42 @@ builder = builder.add_data_client(None, MoexDataClientFactory(), config)
 ```
 
 In a strategy call `self.request_bars(bars, start=start, end=end, client_id=MOEX_ISS_CLIENT_ID)`.
-The strategy receives closed bars in `on_historical_bars`. Omit the cache
+For both ISS and T-Bank, pass `limit=N` to receive up to the latest N closed bars
+in chronological order in `on_historical_bars`. The client still needs explicit
+bounds and applies the page budget and calendar checks to the full window,
+including any segments before a change in lot size. Omit the cache
 and offline arguments for direct ISS requests. ISS supplies historical
 candles only. Configure instrument definitions and streaming data separately.
 
-The frozen Python configuration exposes `instruments`, `timeout_secs`,
+For T-Bank, bind the broker UID to the same mapping used by the archive.
+On Unix, an online request publishes the full verified interval to the configured
+directory even when a strategy requests only the latest bars. Reuse the same
+environment, UID, mapping, start and end for offline replay. To seed the cache
+from an independently verified archive, use the public history object.
+
+```python
+from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankDataClientFactory
+
+digest = tbank_history.publish_to_cache(directory)
+config = TBankDataClientConfig(
+    [(tbank_history.mapping, tbank_history.instrument_id)],
+    tbank_environment,
+    "offline-unused",
+    cache_directory=directory,
+    offline=True,
+)
+builder = builder.add_data_client(None, TBankDataClientFactory(), config)
+```
+
+Offline replay requires a fixed mapping. It rejects live instrument providers,
+live subscriptions and missing observations. Online requests with a provider
+use its published terms when available. Archive publication rejects conflicting
+observations and pages received before the requested interval closed.
+Keep the original digest separately for verification. A cache hit replays a
+particular observation and may omit later revisions.
+
+The frozen ISS configuration exposes `instruments`, `timeout_secs`,
 `max_pages`, `terms_json`, `volume_units`, `cache_directory`, `offline` and
 `calendars`. To reuse the session policies for the same bar types, pass
 `calendars=config.calendars` to `TBankDataClientConfig`. Reading either

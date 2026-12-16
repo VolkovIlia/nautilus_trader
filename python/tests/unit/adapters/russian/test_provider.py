@@ -16,10 +16,12 @@
 Exercise T-Bank instrument discovery, replay and native data-client registration.
 """
 
+import asyncio
 import hashlib
 import json
 import runpy
 import struct
+import sys
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -27,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankDataClientConfig
@@ -1225,14 +1228,11 @@ def test_schedule_archive_verifies_publication_and_request_offline() -> None:
         restore(altered, hashlib.sha256(altered).hexdigest(), **request)
 
 
-def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
-    """
-    Decode a portable TBHIST01 record independently of the Rust archive writer.
-    """
+def _candle_archive(receipt_offset: int = 123):
     bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
     start = datetime(2026, 3, 16, 7, tzinfo=UTC)
     end = datetime(2026, 3, 16, 7, 2, tzinfo=UTC)
-    received = int(end.timestamp()) * 1_000_000_000 + 123
+    received = int(end.timestamp()) * 1_000_000_000 + receipt_offset
     mapping = RussianBarMapping(bar_type, 2, 0, "10")
     metadata = json.dumps(
         [
@@ -1273,6 +1273,17 @@ def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) ->
         "end": end,
     }
 
+    return archive, digest, request, body, received
+
+
+def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
+    """
+    Decode a portable TBHIST01 record independently of the Rust archive writer.
+    """
+    archive, digest, request, body, received = _candle_archive()
+    start = request["start"]
+    end = request["end"]
+    bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
     history = TBankCandleHistory.from_archive(archive, digest, **request)
     assert history.receipts == [(received, hashlib.sha256(body).hexdigest())]
     assert history.instrument_id == "share-uid"
@@ -1304,6 +1315,104 @@ def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) ->
     ]:
         with pytest.raises(ValueError, match="request mismatch"):
             TBankCandleHistory.from_archive(archive, digest, **(request | change))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+def test_tbank_cache_rejects_conflicts_and_unfinished_pages(tmp_path: Path) -> None:
+    """
+    Refuse early receipts and conflicting publications for the same interval.
+    """
+    for offset, reason in [(-1, "completed windows"), (123, None), (124, "conflicting")]:
+        archive, digest, request, _, _ = _candle_archive(offset)
+        history = TBankCandleHistory.from_archive(archive, digest, **request)
+        if reason is None:
+            assert history.publish_to_cache(tmp_path) == digest
+            assert history.publish_to_cache(tmp_path) == digest
+        else:
+            with pytest.raises(ValueError, match=reason):
+                history.publish_to_cache(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+def test_tbank_offline_config_rejects_live_provider_and_missing_cache(tmp_path: Path) -> None:
+    """
+    A live provider would request definitions during connection.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    with pytest.raises(ValueError, match="cache directory"):
+        TBankDataClientConfig([], "sandbox", "test-token", offline=True)
+    with pytest.raises(ValueError, match="live instrument provider"):
+        TBankDataClientConfig(
+            [],
+            "sandbox",
+            "test-token",
+            provider=provider,
+            cache_directory=tmp_path,
+            offline=True,
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("uid", ["share-uid", "other-uid"])
+async def test_tbank_live_node_reads_only_matching_candle_archive(tmp_path: Path, uid: str) -> None:
+    """
+    Resolve a fixed mapping through LiveNode with a dummy token and no network fallback.
+    """
+    archive, digest, request, _, _ = _candle_archive()
+    history = TBankCandleHistory.from_archive(archive, digest, **request)
+    assert history.publish_to_cache(tmp_path) == digest
+
+    config = TBankDataClientConfig(
+        [(history.mapping, uid)],
+        "sandbox",
+        "test-token",
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    assert config.cache_directory == tmp_path
+    assert config.offline is True
+    received = []
+    completed = []
+
+    class Reader(Strategy):
+        def on_start(self):
+            self.request_id = self.request_bars(
+                BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"),
+                start=history.start,
+                end=history.end,
+                limit=1,
+                client_id=TBANK_CLIENT_ID,
+            )
+
+        def on_data_response(self, response):
+            completed.append((response.correlation_id, response.completed, response.failure_reason))
+            handle.stop()
+
+        def on_historical_bars(self, bars):
+            received.extend(bars)
+
+    node = (
+        LiveNode.builder("TBANK-CACHE", TraderId("CACHE-001"), Environment.SANDBOX)
+        .with_reconciliation(False)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    handle = node.handle()
+    reader = Reader(StrategyConfig())
+    node.add_strategy(reader)
+    timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+    try:
+        await node.run_async()
+        matched = uid == history.instrument_id
+        error = "historical bar request failed: offline T-Bank historical cache miss"
+        assert completed == [(reader.request_id, True, None if matched else error)]
+        assert received == (history.replay() if matched else [])
+    finally:
+        timeout.cancel()
+        node.dispose()
 
 
 @pytest.mark.asyncio
@@ -1654,15 +1763,35 @@ class _CashLimits(Strategy):
     equity: Equity
     execution_client: ClientId
     submitted: bool
+    amend: bool
+    members: list[ClientOrderId]
+    balances: dict[int, tuple[Decimal, Decimal]]
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.equity.id)
 
     def on_quote(self, quote: QuoteTick) -> None:
+        account = self.cache.account_for_venue(self.equity.id.venue)
+
+        self.balances[quote.ts_init] = (
+            account.balance_total().as_decimal(),
+            account.balance_locked().as_decimal(),
+        )
+
+        if self.amend and quote.ts_init == 1500:
+            self.modify_orders(
+                [
+                    (self.members[0], None, Price.from_str("100.00"), None),
+                    (self.members[1], None, Price.from_str("99.00"), None),
+                ],
+            )
+            return
+
         if self.submitted:
             return
 
         self.submitted = True
+        prices = ("98.00", "97.00") if self.amend else ("100.00", "99.00")
         orders = [
             self.order_factory.limit(
                 quote.instrument_id,
@@ -1671,16 +1800,13 @@ class _CashLimits(Strategy):
                 Price.from_str(price),
                 time_in_force=TimeInForce.DAY,
             )
-            for price in ("100.00", "99.00")
+            for price in prices
         ]
+        self.members = [order.client_order_id for order in orders]
         self.submit_order_list(orders, client_id=self.execution_client)
 
 
-@pytest.mark.parametrize("family", ["share", "fund"])
-def test_cash_order_list_preserves_membership_through_independent_fills(family: str) -> None:
-    """
-    Run one strategy against share and fund definitions with separate execution ticks.
-    """
+def _cash_equity(family: str) -> Equity:
     row = {**SHARE, "apiTradeAvailableFlag": True}
     if family == "fund":
         del row["shareType"]
@@ -1696,6 +1822,19 @@ def test_cash_order_list_preserves_membership_through_independent_fills(family: 
     provider = TBankInstrumentProvider.from_listings(json.dumps([[family, row]]), 100)
     equity = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
     assert isinstance(equity, Equity)
+    return equity
+
+
+@pytest.mark.parametrize("family", ["share", "fund"])
+@pytest.mark.parametrize("amend", [False, True])
+def test_cash_order_list_preserves_membership_through_independent_fills(
+    family: str,
+    amend: bool,
+) -> None:
+    """
+    Run one strategy against share and fund definitions with separate execution ticks.
+    """
+    equity = _cash_equity(family)
     rub = Currency.from_str("RUB")
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
 
@@ -1713,11 +1852,13 @@ def test_cash_order_list_preserves_membership_through_independent_fills(family: 
         strategy.equity = equity
         strategy.execution_client = ClientId("MOEX")
         strategy.submitted = False
+        strategy.amend = amend
+        strategy.balances = {}
         engine.add_strategy(strategy)
         size = Quantity.from_str("100")
         ticks = []
 
-        for ts, ask in [(1000, "101.00"), (2000, "99.99"), (3000, "98.99")]:
+        for ts, ask in [(1000, "101.00"), (1500, "101.00"), (2000, "99.99"), (3000, "98.99")]:
             bid = Price.from_str(str(Decimal(ask) - Decimal("0.01")))
             ticks.append(QuoteTick(equity.id, bid, Price.from_str(ask), size, size, ts, ts))
         engine.add_data(ticks)
@@ -1726,13 +1867,92 @@ def test_cash_order_list_preserves_membership_through_independent_fills(family: 
         assert first.order_list_id is not None
         assert first.order_list_id == second.order_list_id
         assert first.client_order_id != second.client_order_id
+        assert [first.client_order_id, second.client_order_id] == strategy.members
+        assert [first.price, second.price] == [Price.from_str("100.00"), Price.from_str("99.00")]
+        for order in (first, second):
+            assert sum(isinstance(e, OrderUpdated) for e in order.events()) == int(amend)
         assert first.status == second.status == OrderStatus.FILLED
         assert first.ts_closed == 2000
         assert second.ts_closed == 3000
         (position,) = engine.cache.positions_open()
         assert position.quantity.as_decimal() == 40
+        account = engine.cache.account_for_venue(equity.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal("1020.00")
+        assert account.balance_locked(rub).as_decimal() == 0
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("family", ["share", "fund"])
+@pytest.mark.parametrize("balance", ["3979.99", "3980.00"])
+def test_cash_amendment_reserves_both_price_increases(
+    tmp_path: Path,
+    chunk_size: int | None,
+    family: str,
+    balance: str,
+) -> None:
+    """
+    Reject both amendments when available cash is one kopek short of the aggregate.
+    """
+    equity = _cash_equity(family)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    size = Quantity.from_int(100)
+    bid = Price.from_str("100.99")
+    ask = Price.from_str("101.00")
+    catalog.write_quotes(
+        [QuoteTick(equity.id, bid, ask, size, size, ts, ts) for ts in (1000, 1500, 1600)],
+    )
+    rub = Currency.from_str("RUB")
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L1_MBP,
+                base_currency=rub,
+                starting_balances=[f"{balance} RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.QuoteTick,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=150,
+        end=1700,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = _CashLimits(StrategyConfig())
+        strategy.equity = equity
+        strategy.execution_client = ClientId("MOEX")
+        strategy.submitted = False
+        strategy.amend = True
+        strategy.balances = {}
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        approved = Decimal(balance) == Decimal(3980)
+        assert strategy.balances[1500] == (Decimal(balance), Decimal(3900))
+        assert strategy.balances[1600] == (Decimal(balance), Decimal(3980 if approved else 3900))
+        orders = [strategy.cache.order(member) for member in strategy.members]
+        assert [order.status for order in orders] == [OrderStatus.ACCEPTED] * 2
+        expected = ("100.00", "99.00") if approved else ("98.00", "97.00")
+        assert [order.price for order in orders] == [Price.from_str(p) for p in expected]
+    finally:
+        node.dispose()
 
 
 class _CashBracket(Strategy):

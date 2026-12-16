@@ -208,6 +208,21 @@ pub struct MoexCachedDataConfig {
     pub history: HistoricalCachePolicy,
 }
 
+/// Cache historical requests using the configured mappings or a live provider's dated terms.
+/// Offline clients require fixed mappings because providers refresh definitions on connect.
+#[derive(Clone, Debug)]
+pub struct TBankCachedMarketDataConfig {
+    pub base: TBankDataConfig,
+    pub universe: Option<TBankInstrumentUniverse>,
+    pub history: HistoricalCachePolicy,
+}
+
+impl ClientConfig for TBankCachedMarketDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TBankCachedDataConfig {
     pub base: TBankCalendarDataConfig,
@@ -637,10 +652,6 @@ impl DataClient for RussianHistoryDataClient {
         let to = request.end.context("explicit UTC end is required")?;
         anyhow::ensure!(from < to, "invalid historical window");
         anyhow::ensure!(
-            request.limit.is_none(),
-            "limit is unsupported; specify a bounded time window"
-        );
-        anyhow::ensure!(
             request.params.is_none(),
             "provider-specific request params are unsupported"
         );
@@ -739,6 +750,11 @@ impl DataClient for RussianHistoryDataClient {
                                 let history = client.dated_history(&uid, mapping, &book, from, to, TBANK_REQUEST_BUDGET).await?;
                                 Ok(history.into_iter().flat_map(|(_, segment)| segment.bars).collect())
                             } else {
+                                #[cfg(unix)]
+                                if let Some(policy) = &history_cache {
+                                    return Ok(client.cached_history(&policy.cache, &uid, mapping,
+                                        from, to, TBANK_REQUEST_BUDGET, policy.offline).await?.bars);
+                                }
                                 client.bars_range(&uid, mapping, from, to, TBANK_REQUEST_BUDGET).await
                             }
                         },
@@ -765,7 +781,11 @@ impl DataClient for RussianHistoryDataClient {
             };
 
             match result {
-                Ok(bars) if !cancel.is_cancelled() => {
+                Ok(mut bars) if !cancel.is_cancelled() => {
+                    // Check the entire requested window before selecting the latest closed bars.
+                    if let Some(limit) = request.limit {
+                        bars.drain(..bars.len().saturating_sub(limit.get()));
+                    }
                     let response = DataResponse::Bars(BarsResponse::new(
                         request.request_id, client_id, bar_type, bars,
                         // Both sources bound candle time. BarsResponse would filter by
@@ -1351,17 +1371,26 @@ impl DataClientFactory for TBankDataClientFactory {
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
         let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
-        let (config, universe): (&dyn ClientConfig, _) =
+        let (config, universe, history_cache): (&dyn ClientConfig, _, _) =
             if let Some(value) = config.as_any().downcast_ref::<TBankProviderDataConfig>() {
-                (&value.base, Some(value.universe.clone()))
+                (&value.base, Some(value.universe.clone()), None)
+            } else if let Some(value) = config
+                .as_any()
+                .downcast_ref::<TBankCachedMarketDataConfig>()
+            {
+                anyhow::ensure!(
+                    !value.history.offline || value.universe.is_none(),
+                    "offline T-Bank history cannot refresh a live instrument provider"
+                );
+                (
+                    &value.base,
+                    value.universe.clone(),
+                    Some(value.history.clone()),
+                )
+            } else if let Some(value) = config.as_any().downcast_ref::<TBankCachedDataConfig>() {
+                (&value.base, None, Some(value.history.clone()))
             } else {
-                (config, None)
-            };
-        let (config, history_cache): (&dyn ClientConfig, _) =
-            if let Some(value) = config.as_any().downcast_ref::<TBankCachedDataConfig>() {
-                (&value.base, Some(value.history.clone()))
-            } else {
-                (config, None)
+                (config, None, None)
             };
         #[cfg(not(unix))]
         anyhow::ensure!(
