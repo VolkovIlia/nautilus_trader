@@ -48,6 +48,7 @@ const MAX_RECONNECTS: u32 = 3;
 pub(crate) enum Consumer {
     Quote,
     Depth,
+    Deltas,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -126,7 +127,7 @@ impl Publication {
             self.last_event.is_none_or(|last| event >= last),
             "snapshot regressed across sessions"
         );
-        let ready = consumer == Consumer::Depth || snapshot.quote.is_some();
+        let ready = consumer != Consumer::Quote || snapshot.quote.is_some();
         // One initial snapshot may repeat the last book on every reconnect. Require
         // progress within this acknowledged session before restoring the retry budget.
         if ready
@@ -383,6 +384,7 @@ impl Subscriptions {
         let label = match consumer {
             Consumer::Quote => "quotes",
             Consumer::Depth => "depth",
+            Consumer::Deltas => "deltas",
         };
         let (control, publication) = self.publication(endpoint(label, mapping.instrument), true);
         let task = self.tasks.spawn_named(
@@ -779,6 +781,7 @@ fn publish(
     let data = match consumer {
         Consumer::Quote => Data::Quote(snapshot.quote.context("missing quote")?),
         Consumer::Depth => Data::BookDepth(Box::new(snapshot.depth)),
+        Consumer::Deltas => Data::BookDeltas(Box::new(snapshot.to_deltas()?)),
     };
     sender
         .send(DataEvent::Data(data))
@@ -1016,9 +1019,14 @@ fn unchanged_book(
         // Never accept a missed change or regress behind a prior session.
         return b.ts_event <= opened && floor.is_none_or(|at| b.ts_event >= at);
     };
+    same_book(last, current)
+}
+
+fn same_book(last: &MarketSnapshot, current: &MarketSnapshot) -> bool {
     // BookOrder equality uses only order_id, which is zero for L2 levels.
     let level = |order: &BookOrder| (order.side, order.price, order.size);
     let a = &last.depth;
+    let b = &current.depth;
     a.instrument_id == b.instrument_id
         && a.ts_event == b.ts_event
         && a.bids.iter().map(level).eq(b.bids.iter().map(level))
@@ -1052,6 +1060,8 @@ async fn run(
                     return;
                 };
                 let mut last: Option<MarketSnapshot> = None;
+                // An idle REST check never substitutes for the first stream image.
+                let mut streamed = false;
 
                 loop {
                     let snapshot = tokio::select! {
@@ -1063,13 +1073,17 @@ async fn run(
 
                     let gap = match snapshot {
                         Ok(Some(snapshot)) => {
-                            if last
-                                .as_ref()
-                                .is_some_and(|book| snapshot.depth.ts_event < book.depth.ts_event)
-                            {
-                                log::warn!("T-Bank book regressed behind idle observation");
-                                break;
+                            if let Some(previous) = &last {
+                                if snapshot.depth.ts_event < previous.depth.ts_event {
+                                    log::warn!("T-Bank book regressed behind idle observation");
+                                    break;
+                                }
+
+                                if streamed && same_book(previous, &snapshot) {
+                                    continue;
+                                }
                             }
+                            streamed = true;
                             last = Some(snapshot.clone());
 
                             if let Err(e) =
@@ -1410,6 +1424,134 @@ mod tests {
             .unwrap(),
             quote: None,
         }
+    }
+
+    #[rstest::rstest]
+    fn delta_stream_replaces_every_level_and_clears_an_empty_book() {
+        use nautilus_model::{
+            enums::{BookAction, BookType, OrderSide},
+            orderbook::OrderBook,
+            types::{Price, Quantity},
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let publication = Mutex::new(Publication::new(SocketStateSink::new(|_| {})));
+        let mapping = MarketMapping {
+            instrument: InstrumentId::from("SBER-TQBR.MOEX"),
+            uid: "verified-uid".into(),
+            price_precision: 2,
+            size_precision: 0,
+            lot_size: 10,
+        };
+        let order =
+            |side, price: &str| BookOrder::new(side, Price::from(price), Quantity::from(30), 0);
+        let mut book = OrderBook::new(mapping.instrument, BookType::L2_MBP);
+
+        for (at, bids, asks) in [
+            (
+                10_u64,
+                vec![
+                    order(OrderSide::Buy, "99.00"),
+                    order(OrderSide::Buy, "98.00"),
+                ],
+                vec![order(OrderSide::Sell, "100.00")],
+            ),
+            (11, vec![], vec![order(OrderSide::Sell, "101.00")]),
+            (12, vec![order(OrderSide::Buy, "98.00")], vec![]),
+            (13, vec![], vec![]),
+        ] {
+            let count = bids.len() + asks.len();
+            let snapshot = crate::market::native_snapshot(
+                &mapping,
+                bids,
+                asks,
+                10,
+                at.into(),
+                (at + 3).into(),
+            )
+            .unwrap();
+            let mut expected = OrderBook::new(mapping.instrument, BookType::L2_MBP);
+            expected.apply_depth(&snapshot.depth).unwrap();
+            publish(snapshot, Consumer::Deltas, &sender, &publication, &cancel).unwrap();
+            let DataEvent::Data(Data::BookDeltas(batch)) =
+                rx.try_recv().unwrap().dispatch(std::convert::identity)
+            else {
+                panic!("expected a snapshot batch");
+            };
+            assert_eq!(batch.instrument_id, mapping.instrument);
+            assert_eq!(batch.deltas.len(), count + 1);
+            for (index, delta) in batch.deltas.iter().enumerate() {
+                assert_eq!(
+                    delta.action,
+                    if index == 0 {
+                        BookAction::Clear
+                    } else {
+                        BookAction::Add
+                    }
+                );
+                assert_eq!(delta.sequence, 0);
+                assert_eq!(delta.ts_event, UnixNanos::from(at));
+                assert_eq!(delta.ts_init, UnixNanos::from(at + 3));
+                assert_ne!(delta.flags & RecordFlag::F_SNAPSHOT as u8, 0);
+                assert_eq!(delta.flags & RecordFlag::F_LAST as u8 != 0, index == count);
+            }
+            book.apply_deltas(&batch).unwrap();
+            assert_eq!(book.bids_as_map(None), expected.bids_as_map(None));
+            assert_eq!(book.asks_as_map(None), expected.asks_as_map(None));
+            assert_eq!(publication.lock().unwrap().state, Readiness::Ready);
+            assert!(rx.try_recv().is_err());
+        }
+
+        assert!(
+            publish(
+                snapshot(12),
+                Consumer::Deltas,
+                &sender,
+                &publication,
+                &cancel
+            )
+            .is_err()
+        );
+        cancel.cancel();
+        publish(
+            snapshot(14),
+            Consumer::Deltas,
+            &sender,
+            &publication,
+            &cancel,
+        )
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    fn repeated_book_identity_includes_all_levels_but_not_receipt_time() {
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Price, Quantity},
+        };
+
+        let mut first = snapshot(10);
+        for price in ["99.00", "98.00"] {
+            first.depth.bids.push(BookOrder::new(
+                OrderSide::Buy,
+                Price::from(price),
+                Quantity::from(20),
+                0,
+            ));
+        }
+        let mut next = first.clone();
+        next.depth.ts_init = 11.into();
+        assert!(same_book(&first, &next));
+        next.depth.bids[1].size = Quantity::from(30);
+        assert!(!same_book(&first, &next));
+        next.depth.bids.pop();
+        assert!(!same_book(&first, &next));
+        next = first.clone();
+        next.depth.ts_event = 11.into();
+        assert!(!same_book(&first, &next));
     }
 
     #[rstest::rstest]

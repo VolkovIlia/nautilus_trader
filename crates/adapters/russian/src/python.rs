@@ -859,6 +859,35 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Read a current exchange L2 snapshot. Depth is per side, from 1 to 50.
+    /// Counts and sequence are zero because the broker does not supply them.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderBookDepth]", imports = ("typing", "nautilus_trader.model")))]
+    #[pyo3(signature = (provider, instrument_id, depth=10))]
+    fn order_book_depth<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+        depth: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !(1..=50).contains(&depth) {
+            return Err(to_pyvalue_err("snapshot depth must be 1..=50"));
+        }
+        let mapping = provider
+            .universe
+            .mapping(instrument_id)
+            .cloned()
+            .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let snapshot = client
+                .order_book(&mapping, depth)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(snapshot.depth)
+        })
+    }
+
     /// Capture today's `BondBy` and `GetAccruedInterests` responses for `provider.bond_mark`.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
     fn bond_accrual_snapshot<'py>(

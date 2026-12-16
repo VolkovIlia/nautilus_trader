@@ -470,6 +470,24 @@ impl RussianHistoryDataClient {
         selected.context("unmapped T-Bank instrument")
     }
 
+    fn subscribe_l2(
+        &mut self,
+        instruments: &[InstrumentId],
+        book_type: BookType,
+        depth: Option<std::num::NonZeroUsize>,
+        params: Option<&Params>,
+        consumer: Consumer,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            book_type == BookType::L2_MBP && params.is_none(),
+            "only L2 exchange snapshots without provider params are supported"
+        );
+        let depth = depth.map_or(10, |n| n.get());
+        execute_instrument_subscriptions(instruments, |id| {
+            self.subscribe_stream(id, consumer, depth)
+        })
+    }
+
     fn subscribe_stream(
         &mut self,
         instrument: InstrumentId,
@@ -984,23 +1002,24 @@ impl DataClient for RussianHistoryDataClient {
         )
     }
 
-    fn subscribe_book_deltas(&mut self, _cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
+        self.subscribe_l2(
+            &cmd.instrument_ids,
+            cmd.book_type,
+            cmd.depth,
+            cmd.params.as_ref(),
+            Consumer::Deltas,
+        )
     }
 
     fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cmd.book_type == BookType::L2_MBP && cmd.params.is_none(),
-            "only L2 exchange snapshots without provider params are supported"
-        );
-        let depth = cmd.depth.map_or(10, |n| n.get());
-        anyhow::ensure!(
-            matches!(depth, 1 | 10 | 20 | 30 | 40 | 50),
-            "unsupported stream depth"
-        );
-        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
-            self.subscribe_stream(id, Consumer::Depth, depth)
-        })
+        self.subscribe_l2(
+            &cmd.instrument_ids,
+            cmd.book_type,
+            cmd.depth,
+            cmd.params.as_ref(),
+            Consumer::Depth,
+        )
     }
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
@@ -1176,8 +1195,15 @@ impl DataClient for RussianHistoryDataClient {
         )
     }
 
-    fn unsubscribe_book_deltas(&mut self, _cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.params.is_none(),
+            "provider-specific unsubscribe params are unsupported"
+        );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            self.streams.unsubscribe(id, Consumer::Deltas);
+            Ok(())
+        })
     }
 
     fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
@@ -1358,7 +1384,7 @@ impl DataClientFactory for MoexDataClientFactory {
     }
 }
 
-/// Registers a historical-only T-Bank client using the standard native factory interface.
+/// Registers a T-Bank client for historical requests and live subscriptions.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TBankDataClientFactory;
 
@@ -1515,6 +1541,60 @@ mod tests {
         client.install_calendars(policy("TQBR")).unwrap();
         assert!(client.install_calendars(policy("TQTF")).is_err());
         assert_eq!(client.calendars[&bar_type].calendar.board, "TQBR");
+    }
+
+    #[rstest::rstest]
+    fn book_delta_subscriptions_reject_invalid_or_offline_streams() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        set_data_event_sender(tx);
+        let (universe, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let id = universe.mappings().next().unwrap().instrument;
+        let transport =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let source = TBankInstrumentProvider::new(transport.clone(), universe);
+        let client_id = ClientId::from("TBANK");
+        let mut client = RussianHistoryDataClient::new(
+            client_id,
+            Provider::TBank(transport),
+            vec![],
+            Some(source),
+        )
+        .unwrap();
+        let command = SubscribeBookDeltas::new(
+            id,
+            BookType::L2_MBP,
+            Some(client_id),
+            Some(id.venue),
+            UUID4::new(),
+            25_u64.into(),
+            None,
+            true,
+            None,
+            None,
+        );
+        assert!(client.subscribe_book_deltas(command.clone()).is_err());
+        client.connected = true;
+
+        for kind in [BookType::L1_MBP, BookType::L3_MBO] {
+            let mut invalid = command.clone();
+            invalid.book_type = kind;
+            assert!(client.subscribe_book_deltas(invalid).is_err());
+        }
+        let mut invalid = command.clone();
+        invalid.depth = std::num::NonZeroUsize::new(5);
+        assert!(client.subscribe_book_deltas(invalid).is_err());
+        let mut invalid = command.clone();
+        invalid.params = Some(Params::new(
+            [("start_ns".to_owned(), json!(1))].into_iter().collect(),
+        ));
+        assert!(client.subscribe_book_deltas(invalid).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        client.history_cache = Some(HistoricalCachePolicy {
+            cache: crate::history_cache::HistoryCache::new(dir.path().to_owned()).unwrap(),
+            offline: true,
+        });
+        assert!(client.subscribe_book_deltas(command).is_err());
     }
 
     #[rstest::rstest]

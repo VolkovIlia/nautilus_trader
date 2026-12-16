@@ -50,6 +50,7 @@ from nautilus_trader.backtest import BacktestVenueConfig
 from nautilus_trader.common import Environment
 from nautilus_trader.common import netting_position_id
 from nautilus_trader.core import UUID4
+from nautilus_trader.data import DataEngineConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import LiveNode
@@ -59,6 +60,7 @@ from nautilus_trader.model import AccountType
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
+from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
@@ -74,6 +76,9 @@ from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderAccepted
+from nautilus_trader.model import OrderBook
+from nautilus_trader.model import OrderBookDeltas
+from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderModifyDenied
@@ -86,6 +91,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import QuoteTick
+from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
@@ -1538,6 +1544,126 @@ async def test_trade_history_keeps_original_receipts_and_event_time_limits(tmp_p
     assert history.replay() == observed
     with pytest.raises(RuntimeError, match="duplicate trade mapping"):
         await client.trade_history(provider, [instrument, instrument], start, end, **options)
+
+
+def test_order_book_depth_rejects_bad_requests_before_network_access() -> None:
+    """
+    Reject unsupported depth and missing provider mappings locally.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
+    for depth in (0, 51):
+        with pytest.raises(ValueError, match="snapshot depth"):
+            client.order_book_depth(provider, instrument, depth)
+    with pytest.raises(ValueError, match="unmapped"):
+        client.order_book_depth(provider, InstrumentId.from_str("OTHER.MOEX"))
+
+
+class _BookReplay(Strategy):
+    instrument_id: InstrumentId
+    seen: list[tuple[int, int, Price | None, Price | None]]
+
+    def on_start(self) -> None:
+        self.subscribe_book_deltas(self.instrument_id, BookType.L2_MBP, depth=10, managed=True)
+
+    def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
+        book = self.cache.order_book(self.instrument_id)
+        assert book is not None
+        assert deltas.is_snapshot
+        assert deltas.sequence == 0
+        self.seen.append(
+            (
+                deltas.ts_event,
+                self.clock.timestamp_ns(),
+                book.best_bid_price(),
+                book.best_ask_price(),
+            ),
+        )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_l2_book_snapshots_replace_stale_levels_in_backtest_node(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Preserve full L2 replacement boundaries across catalog chunks and one-sided books.
+    """
+    equity = _cash_equity("share")
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    book = OrderBook(equity.id, BookType.L2_MBP)
+    bid = Price.from_str("99.00")
+    ask = Price.from_str("100.00")
+    size = Quantity.from_int(20)
+    buy = BookOrder(OrderSide.BUY, bid, size, 0)
+    sell = BookOrder(OrderSide.SELL, ask, size, 0)
+    deltas = []
+
+    for ts, bids, asks in [(200, [buy], [sell]), (300, [], [sell]), (400, [], [])]:
+        depth = OrderBookDepth(
+            equity.id,
+            bids,
+            asks,
+            [0] * len(bids),
+            [0] * len(asks),
+            RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+            0,
+            ts,
+            ts + 10,
+        )
+
+        book.apply_depth(depth)
+        deltas.extend(book.to_deltas(depth.ts_event, depth.ts_init).deltas)
+    catalog.write_order_book_deltas(deltas)
+    assert catalog.query_order_book_deltas([str(equity.id)]) == deltas
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L2_MBP,
+                base_currency=Currency.from_str("RUB"),
+                starting_balances=["2000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.OrderBookDelta,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            data_engine=DataEngineConfig(buffer_deltas=True),
+        ),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = _BookReplay(StrategyConfig())
+        strategy.instrument_id = equity.id
+        strategy.seen = []
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        assert strategy.seen == [
+            (200, 210, bid, ask),
+            (300, 310, None, ask),
+            (400, 410, None, None),
+        ]
+    finally:
+        node.dispose()
 
 
 class _TradeReplay(Strategy):

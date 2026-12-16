@@ -265,6 +265,9 @@ class TBankHistoryClient:
         broker_fx_account: str | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def order_book_depth(
+        self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId, depth: int = 10
+    ) -> typing.Awaitable[model.OrderBookDepth]: ...
     def bond_accrual_snapshot(
         self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
     ) -> typing.Awaitable[str]: ...

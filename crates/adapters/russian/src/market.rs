@@ -12,10 +12,11 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BookOrder, OrderBookDepth, QuoteTick, TradeTick},
-    enums::{MarketStatusAction, OrderSide, RecordFlag},
+    data::{BookOrder, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    enums::{BookType, MarketStatusAction, OrderSide, RecordFlag},
     financial::TermsBook,
     identifiers::InstrumentId,
+    orderbook::OrderBook,
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -114,6 +115,19 @@ impl MarketMapping {
 pub struct MarketSnapshot {
     pub depth: OrderBookDepth,
     pub quote: Option<QuoteTick>,
+}
+
+impl MarketSnapshot {
+    /// Converts the complete observed depth into a single native L2 snapshot batch.
+    /// No intermediate price changes or exchange sequence numbers are inferred.
+    ///
+    /// # Errors
+    /// Returns an error if the depth cannot be applied to the book.
+    pub fn to_deltas(&self) -> anyhow::Result<OrderBookDeltas> {
+        let mut book = OrderBook::new(self.depth.instrument_id, BookType::L2_MBP);
+        book.apply_depth(&self.depth)?;
+        Ok(book.to_deltas(self.depth.ts_event, self.depth.ts_init))
+    }
 }
 
 /// Explicit exchange last price, not a fabricated trade.

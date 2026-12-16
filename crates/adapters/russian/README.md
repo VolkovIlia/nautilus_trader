@@ -66,7 +66,7 @@ The `provider` module implements the UID/board/currency/lot/tick cross-check pat
 
 ## DataClient live snapshots
 
-The T-Bank factory now admits native SubscribeQuotes and SubscribeBookDepth (L2_MBP) through bounded, independently owned fixed-depth streams. One quote and one depth consumer may coexist without sharing depth settings. Each new session waits for an exact ACK and consistent full book; up to three consecutive reconnects use bounded exponential delay. An advancing usable book after the first usable snapshot in a session restores the retry budget. Unsubscribe fences further enqueues (already queued messages can remain). Request failures are reported through DataRequestFailed. This is snapshot recovery, not historical gap repair. The engine's cached quote is not invalidated by this implementation; strategies must enforce freshness. No trade/candle streams, trading readiness, or live execution is claimed.
+The T-Bank factory supports native `SubscribeQuotes`, `SubscribeBookDepth` and `SubscribeBookDeltas` on independent fixed-depth streams. [Managed L2 books](PARITY.md#managed-l2-books) receive complete snapshot batches. Each new session waits for an exact acknowledgement and a consistent full book. Up to three consecutive reconnects use exponential delays. An advancing usable book after the first usable snapshot restores the retry budget. Unsubscribing stops further publication. Previously queued events may still arrive. Reconnection cannot reconstruct changes between snapshots, and cached quotes may be stale. Strategies must enforce freshness.
 
 ## Exchange candle and trade streams
 

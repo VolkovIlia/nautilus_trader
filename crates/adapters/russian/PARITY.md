@@ -1030,6 +1030,54 @@ precedes all successful `OrderUpdated` events. A checkpoint restores the
 confirmed changes, remaining reservations and rate usage. This batch behavior
 applies to the mixed backtest. The broker limitations above still apply.
 
+## Managed L2 books
+
+Use the standard strategy subscription to receive complete exchange books
+as native `OrderBookDeltas` batches. Pass `managed=True` to have the data
+engine maintain the book in the cache.
+
+```python
+def on_start(self):
+    self.subscribe_book_deltas(
+        self.instrument_id,
+        BookType.L2_MBP,
+        depth=10,
+        managed=True,
+        client_id=self.data_client_id,
+    )
+
+
+def on_book_deltas(self, deltas):
+    book = self.cache.order_book(deltas.instrument_id)
+    if book is not None:
+        self.log.info(f"{book.best_bid_price()} / {book.best_ask_price()}")
+
+
+def on_stop(self):
+    self.unsubscribe_book_deltas(self.instrument_id, client_id=self.data_client_id)
+```
+
+The same strategy can subscribe through Rust. The T-Bank stream supports
+1, 10, 20, 30, 40 or 50 levels per side and defaults to 10. Each observed
+snapshot starts with `Clear`, then one `Add` per visible level. All records
+carry `F_SNAPSHOT`. Only the final record carries `F_LAST`, including a lone
+`Clear` for an empty book. Sequence zero means unavailable. A reconnect
+replaces all levels with the next validated image. Within a stream session
+the client suppresses consecutive identical books with the same exchange
+timestamp. It preserves level changes even when timestamps match. Changes
+between images are unknown. Use a single managed source for each instrument.
+
+For a current REST snapshot, call
+`await client.order_book_depth(provider, instrument_id, depth=10)` with a
+`TBankHistoryClient` and a `TBankInstrumentProvider`. REST allows depths
+from 1 through 50. Rust exposes `TBankClient::order_book` and
+`MarketSnapshot::to_deltas`. To replay recorded observations from Python,
+apply each depth to an L2 `OrderBook` with `apply_depth` and write
+`book.to_deltas(depth.ts_event, depth.ts_init).deltas` to
+`ParquetDataCatalog.write_order_book_deltas`. Configure BacktestNode with
+`NautilusDataType.OrderBookDelta` and `DataEngineConfig(buffer_deltas=True)`
+to preserve the snapshot boundaries across catalog chunks.
+
 ## Live transport events
 
 The T-Bank data client publishes gRPC transport changes through
@@ -1052,8 +1100,8 @@ def on_stop(self):
     self.unsubscribe_socket_state(client_id=self.data_client_id)
 ```
 
-Quotes, book depth, trades, instrument status and index prices use
-`tbank-quotes-`, `tbank-depth-`, `tbank-trades-`, `tbank-status-` and
+Quotes, book depth, book deltas, trades, instrument status and index prices use
+`tbank-quotes-`, `tbank-depth-`, `tbank-deltas-`, `tbank-trades-`, `tbank-status-` and
 `tbank-index-` followed by the instrument ID. The candle endpoint uses
 `tbank-bars-` followed by the full bar type. A label outside the native
 endpoint character or length limits uses a SHA-256 digest after its prefix.
@@ -1066,7 +1114,7 @@ exhaustion and deliberate unsubscribe do not add a disconnect event.
 worker fails permanently. Release the failed subscription and repair any
 required history before subscribing again.
 
-Quiet quote and depth subscriptions can stay connected without publishing
+Quiet quote, depth and delta subscriptions can stay connected without publishing
 a new price. Each idle window requires a new timestamped heartbeat from
 the acknowledged stream and an independent REST book at the subscribed
 depth. The exchange time and levels must match the preceding book. If the
@@ -1078,7 +1126,7 @@ and mismatched books trigger the normal gap handling. Direct calls to
 `BookStream::next_snapshot` still time out without a snapshot.
 
 Use `self.reconnect_socket(event.client_id, event.endpoint)` for a selected
-active quote, depth, status, index or candle transport. The request keeps
+active quote, depth, delta, status, index or candle transport. The request keeps
 the normal retry limits and candle overlap checks. Duplicate requests
 coalesce during recovery. Anonymous trades require explicit history repair
 and resubscription. A socket event cannot confirm an order outcome.
