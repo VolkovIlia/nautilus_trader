@@ -101,6 +101,59 @@ pub(crate) fn money_nanos(amount: Money) -> anyhow::Result<i128> {
         .context("native balance cannot be expressed as nanounits")
 }
 
+/// Sum exact cash debits and unblocked units. Sale proceeds are not available
+/// to pay fees before the broker confirms settlement.
+#[derive(Default)]
+pub(crate) struct CashListBudget {
+    debit: i128,
+    units: i64,
+}
+
+impl CashListBudget {
+    fn include(&mut self, cash: Money, units: i64) -> anyhow::Result<()> {
+        let nanos = money_nanos(cash)?;
+        anyhow::ensure!(
+            cash.currency == Currency::RUB() && nanos >= 0 && units >= 0,
+            "invalid cash list reserve"
+        );
+        self.debit = self
+            .debit
+            .checked_add(nanos)
+            .context("cash list debit overflow")?;
+        self.units = self
+            .units
+            .checked_add(units)
+            .context("cash list quantity overflow")?;
+        Ok(())
+    }
+
+    fn verify(&self, free: Money, available: i64) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            free.currency == Currency::RUB() && self.debit <= money_nanos(free)?,
+            "cash list including fees exceeds available rubles"
+        );
+        anyhow::ensure!(
+            self.units == 0 || self.units <= available,
+            "cash list exceeds unblocked securities"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_inventory(
+        &self,
+        order: &PreparedOrder,
+        free: Money,
+        observation: &crate::accounts::AccountObservation,
+    ) -> anyhow::Result<()> {
+        let available = observation
+            .holdings
+            .iter()
+            .find(|row| row.instrument == order.instrument() && row.uid == order.uid())
+            .map_or(0, |row| row.unblocked);
+        self.verify(free, available)
+    }
+}
+
 fn verify_wallet_balance(
     order: &PreparedOrder,
     observation: &crate::accounts::AccountObservation,
@@ -1504,6 +1557,75 @@ impl SandboxOrderClient {
         self.submit(order, max_age_ns).await
     }
 
+    pub(crate) async fn prepare_cash_limits(
+        &self,
+        remaining: &[Arc<SubmitOrder>],
+        manifest: &crate::provider::InstrumentManifest,
+        book: &TermsBook,
+        max_age_ns: u64,
+        working: &HashSet<String>,
+    ) -> anyhow::Result<(PreparedOrder, CashListBudget)> {
+        use crate::risk::OrderFunding;
+
+        let first = remaining.first().context("missing cash list head")?;
+        let list = first
+            .order_init
+            .order_list_id
+            .context("missing cash list identity")?;
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox
+                && self.journal.rest_spot_baseline().is_some()
+                && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "cash list requires a dedicated sandbox cash account with recovery capacity"
+        );
+        let mut budget = CashListBudget::default();
+        // Working principal is already excluded from free cash. Reserve fees
+        // separately as a broker may block principal alone.
+        for id in self.journal.pending() {
+            let peer = self
+                .journal
+                .order(id)
+                .context("missing working cash limit")?;
+            let estimate = self
+                .client
+                .cash_order_estimate(peer, OrderFunding::OwnFunds, peer.lots())
+                .await?;
+            budget.include(estimate.commission, 0)?;
+        }
+        let mut head = None;
+
+        for leg in remaining {
+            let mut wire = leg.as_ref().clone();
+            anyhow::ensure!(
+                wire.order_init.order_list_id.take() == Some(list)
+                    && wire.order_init.order_side == first.order_init.order_side
+                    && wire.strategy_id == first.strategy_id
+                    && self.journal.proves_not_dispatched(wire.command_id),
+                "cash list changed before preparation"
+            );
+            let order = self
+                .prepare_cash_command(&wire, manifest, book, max_age_ns, working)
+                .await?;
+            anyhow::ensure!(
+                order.instruction() == crate::orders::OrderInstruction::LimitDay,
+                "cash list requires DAY limits"
+            );
+            let estimate = self
+                .client
+                .cash_order_estimate(&order, OrderFunding::OwnFunds, order.lots())
+                .await?;
+
+            match order.side() {
+                OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
+                OrderSide::Sell => {
+                    budget.include(estimate.commission, order.native_units(order.lots())?)?;
+                }
+            }
+            head.get_or_insert(order);
+        }
+        Ok((head.context("empty cash list")?, budget))
+    }
+
     pub(crate) async fn prepare_cash_command(
         &self,
         command: &SubmitOrder,
@@ -2712,6 +2834,25 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn cash_list_requires_all_fees_and_unblocked_units() {
+        let mut budget = CashListBudget::default();
+        budget.include(Money::from("0.01 RUB"), 0).unwrap();
+        budget.include(Money::from("100.01 RUB"), 0).unwrap();
+        budget.include(Money::from("99.99 RUB"), 0).unwrap();
+        assert!(budget.verify(Money::from("200 RUB"), 0).is_err());
+        budget.verify(Money::from("200.01 RUB"), 0).unwrap();
+        assert!(budget.verify(Money::from("200.01 USD"), 0).is_err());
+        let mut sale = CashListBudget::default();
+        sale.include(Money::from("0.01 RUB"), 10).unwrap();
+        sale.include(Money::from("0.02 RUB"), 20).unwrap();
+        assert!(sale.verify(Money::from("0.02 RUB"), 30).is_err());
+        assert!(sale.verify(Money::from("0.03 RUB"), 29).is_err());
+        sale.verify(Money::from("0.03 RUB"), 30).unwrap();
+        assert!(sale.include(Money::from("0.01 RUB"), i64::MAX).is_err());
+        assert!(sale.include(Money::from("-0.01 RUB"), 0).is_err());
+    }
 
     #[rstest::rstest]
     fn opening_quantities_require_a_complete_unique_cut() {

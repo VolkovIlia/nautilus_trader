@@ -4,6 +4,8 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    fmt::Debug,
     rc::Rc,
     sync::{
         Arc, Mutex as StdMutex,
@@ -17,7 +19,10 @@ use nautilus_common::{
     cache::{Cache, CacheView},
     clock::Clock,
     live::sender::EventSender,
-    messages::{ExecutionEvent, execution::ExecutionReport},
+    messages::{
+        ExecutionEvent,
+        execution::{ExecutionReport, SubmitOrder},
+    },
     timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::UUID4;
@@ -25,10 +30,11 @@ use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
     enums::{InstrumentClass, OrderStatus},
     financial::{ExactMoney, ReportedBondValuation},
-    identifiers::{AccountId, ClientId, ClientOrderId, TraderId},
-    orders::Order,
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId},
+    orders::{Order, OrderAny},
     types::AccountBalance,
 };
+use rust_decimal::Decimal;
 
 use crate::{
     execution::SandboxOrderClient,
@@ -172,6 +178,104 @@ impl CashCut {
     }
 }
 
+/// Owned evidence captured on the node thread for one cash submission.
+pub(crate) struct SubmissionSnapshot {
+    pub positions: HashMap<InstrumentId, Decimal>,
+    pub prior_orders: Vec<(UUID4, OrderAny)>,
+    pub local_cash: AccountBalance,
+    pub fee_evidence: recovery::RecoveryFeeEvidence,
+    pub working: HashSet<String>,
+}
+
+struct PendingLeg {
+    prior: SubmitOrder,
+    next: SubmitOrder,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<SubmissionSnapshot>>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct CashListSync(Arc<StdMutex<Option<PendingLeg>>>);
+
+impl Debug for CashListSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(CashListSync))
+            .finish_non_exhaustive()
+    }
+}
+
+impl CashListSync {
+    pub(crate) async fn next(
+        &self,
+        prior: &SubmitOrder,
+        next: &SubmitOrder,
+        wait: Duration,
+    ) -> anyhow::Result<SubmissionSnapshot> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cash list lock poisoned"))?;
+            anyhow::ensure!(
+                pending.as_ref().is_none_or(|leg| leg.reply.is_closed()),
+                "another cash list is waiting"
+            );
+            // Do not keep the worker's weak submission handles alive on cancellation.
+            *pending = Some(PendingLeg {
+                prior: prior.clone(),
+                next: next.clone(),
+                reply,
+            });
+        }
+        tokio::time::timeout(wait, receive).await??
+    }
+
+    fn take_ready(
+        &self,
+        journal: &OrderJournal,
+        native: &AccountBalance,
+        cut: &StdMutex<Option<CashCut>>,
+    ) -> anyhow::Result<Option<PendingLeg>> {
+        if !self.waiting()
+            || !cut
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?
+                .as_ref()
+                .is_some_and(|cut| cut.current(journal, native))
+        {
+            return Ok(None);
+        }
+        let mut pending = self
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cash list lock poisoned"))?;
+        Ok(pending.take().filter(|leg| !leg.reply.is_closed()))
+    }
+
+    fn waiting(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|pending| pending.as_ref().is_some_and(|leg| !leg.reply.is_closed()))
+    }
+}
+
+impl PendingLeg {
+    fn validate(&self, cache: &Cache, client: ClientId, account: AccountId) -> anyhow::Result<()> {
+        let order = cache.try_order_ref(&self.prior.client_order_id)?;
+        anyhow::ensure!(
+            order.init_event() == &self.prior.order_init
+                && order.account_id() == Some(account)
+                && cache.client_id(&order.client_order_id()) == Some(&client)
+                && order.venue_order_id().is_some()
+                && matches!(order.status(), OrderStatus::Accepted | OrderStatus::Filled)
+                && self.next.order_init.order_list_id == order.order_list_id()
+                && order.order_list_id().is_some(),
+            "previous cash limit was not accepted or filled"
+        );
+        crate::order_list::check_leg(cache, client, &self.next)
+    }
+}
+
 pub(crate) struct AutoRecovery {
     pub owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     pub cache: CacheView,
@@ -182,6 +286,7 @@ pub(crate) struct AutoRecovery {
     pub financial_source: FinancialSource,
     pub startup_verified: Arc<AtomicBool>,
     pub production: bool,
+    pub list_sync: CashListSync,
     pub cash_cut: Arc<StdMutex<Option<CashCut>>>,
     pub instruments: Vec<VerifiedInstrument>,
     pub max_age: u64,
@@ -201,17 +306,25 @@ impl AutoRecovery {
                 .iter()
                 .any(|row| row.manifest.family == crate::provider::InstrumentFamily::Bond);
         let cancel = self.spawner.cancellation_token();
-        let interval = if self.production {
-            Duration::from_secs(3)
-        } else {
-            INTERVAL
-        };
+        // While a group is in flight, observe when a broker reservation reaches
+        // the cache. Preserve the idle sandbox and production polling budgets.
+        let interval = Duration::from_secs(if self.production { 3 } else { 1 });
+        let sandbox_ticks = Cell::new(0_u64);
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| {
             if cancel.is_cancelled()
                 || !self.startup_verified.load(Ordering::Acquire)
                 || !self.health.is_healthy()
             {
                 return;
+            }
+
+            if !self.production {
+                let elapsed = sandbox_ticks.get() + 1;
+                sandbox_ticks.set(elapsed % INTERVAL.as_secs());
+
+                if elapsed < INTERVAL.as_secs() && !self.list_sync.waiting() {
+                    return;
+                }
             }
             let Some(lease) = acquire(&busy) else {
                 return;
@@ -302,6 +415,56 @@ impl AutoRecovery {
                 recovery::RecoveryFeeEvidence::capture(&cache, self.account, &snapshots)?;
             (native, native_balance, positions, snapshots, evidence)
         };
+
+        // A report alone is insufficient. Wait for the corresponding broker
+        // cash observation and its application by the native account.
+        if let Some(leg) =
+            self.list_sync
+                .take_ready(owner.journal(), &native_balance, &self.cash_cut)?
+        {
+            let result = (|| {
+                let cache = self.cache.try_borrow()?;
+                leg.validate(&cache, self.client_id, self.account)?;
+                anyhow::ensure!(
+                    owner
+                        .journal()
+                        .request_for_client(leg.prior.client_order_id)
+                        == Some(leg.prior.command_id)
+                        && owner
+                            .journal()
+                            .request_for_client(leg.next.client_order_id)
+                            .is_none()
+                        && owner.journal().proves_not_dispatched(leg.next.command_id),
+                    "cash list dispatch sequence changed"
+                );
+                self.financial_source.verify_membership(owner.journal())?;
+                let working = evidence.working_limits(
+                    &owner,
+                    self.account,
+                    self.trader,
+                    &snapshots,
+                    &self.instruments,
+                    recovery::WorkingAction::Submit {
+                        instrument: leg.next.instrument_id,
+                        strategy: leg.next.strategy_id,
+                        side: leg.next.order_init.order_side,
+                    },
+                )?;
+
+                if working.is_empty() {
+                    recovery::verify_reported_cash_account(&native)?;
+                }
+                Ok(SubmissionSnapshot {
+                    positions,
+                    prior_orders: snapshots,
+                    local_cash: native_balance,
+                    fee_evidence: evidence,
+                    working,
+                })
+            })();
+            let _ = leg.reply.send(result);
+            return Ok(());
+        }
 
         if let Some(request) = owner.journal().unconfirmed_replacement() {
             let original = owner
@@ -528,6 +691,82 @@ impl AutoRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cash_list_requires_applied_reservation_and_acceptance() {
+        use nautilus_model::{
+            identifiers::VenueOrderId, orders::stubs::TestOrderEventStubs, types::Money,
+        };
+
+        use crate::tbank::Environment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let journal = OrderJournal::create(&dir.path().join("list.jsonl"), "account").unwrap();
+        let client = ClientId::from("TBANK");
+        let account = recovery::tests::working_account(false);
+        let (mut cache, cmd) =
+            crate::order_list::tests::cash_pair(client, InstrumentId::from("TEST.MOEX"));
+        let legs = crate::order_list::list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            cmd.trader_id,
+            cmd.instrument_id,
+            &cmd,
+        )
+        .unwrap();
+        let sync = CashListSync::default();
+        let prior = &legs[0];
+        let next = &legs[1];
+        let wait = sync.next(prior, next, Duration::from_secs(5));
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("continuation completed without cash evidence"),
+            () = tokio::task::yield_now()=>{},
+        }
+        let balance = AccountBalance::new(
+            Money::from("5000 RUB"),
+            Money::from("2005 RUB"),
+            Money::from("2995 RUB"),
+        );
+        let old = AccountBalance::new(
+            Money::from("5000 RUB"),
+            Money::from("0 RUB"),
+            Money::from("5000 RUB"),
+        );
+        let cut = StdMutex::new(None);
+        assert!(sync.waiting());
+        assert!(sync.take_ready(&journal, &balance, &cut).unwrap().is_none());
+        *cut.lock().unwrap() = Some(CashCut::capture(&journal, balance));
+        assert!(sync.take_ready(&journal, &old, &cut).unwrap().is_none());
+        let pending = sync.take_ready(&journal, &balance, &cut).unwrap().unwrap();
+        assert!(!sync.waiting());
+        assert!(pending.validate(&cache, client, account).is_err());
+        let first = cache.try_order_owned(&prior.client_order_id).unwrap();
+        let submitted = cache
+            .update_order(&TestOrderEventStubs::submitted(&first, account))
+            .unwrap();
+        assert!(pending.validate(&cache, client, account).is_err());
+        cache
+            .update_order(&TestOrderEventStubs::accepted(
+                &submitted,
+                account,
+                VenueOrderId::from("V1"),
+            ))
+            .unwrap();
+        pending.validate(&cache, client, account).unwrap();
+        assert!(
+            pending
+                .validate(&cache, ClientId::from("OTHER"), account)
+                .is_err()
+        );
+        let _ = pending.reply.send(Err(anyhow::anyhow!("stop")));
+        assert!(wait.await.is_err());
+        assert!(sync.next(prior, next, Duration::ZERO).await.is_err());
+        assert!(!sync.waiting());
+        assert!(sync.take_ready(&journal, &balance, &cut).unwrap().is_none());
+    }
 
     #[rstest::rstest]
     fn a_partial_fill_fee_or_cancel_invalidates_the_previously_verified_reserve() {

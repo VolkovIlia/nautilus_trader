@@ -24,6 +24,14 @@ pub(crate) struct CashAdmission {
 }
 
 impl CashAdmission {
+    pub(crate) fn list_member() -> Self {
+        Self {
+            entry: None,
+            release_id: None,
+            reduction: None,
+        }
+    }
+
     pub(crate) fn submission_event(
         self,
         order: &mut orders::PreparedOrder,

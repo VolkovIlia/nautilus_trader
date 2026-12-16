@@ -1629,6 +1629,91 @@ def test_production_working_orders_require_bounded_capacity_and_exposure(
     assert not path.exists()
 
 
+class _CashLimits(Strategy):
+    equity: Equity
+    execution_client: ClientId
+    submitted: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.equity.id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if self.submitted:
+            return
+
+        self.submitted = True
+        orders = [
+            self.order_factory.limit(
+                quote.instrument_id,
+                OrderSide.BUY,
+                Quantity.from_str("20"),
+                Price.from_str(price),
+                time_in_force=TimeInForce.DAY,
+            )
+            for price in ("100.00", "99.00")
+        ]
+        self.submit_order_list(orders, client_id=self.execution_client)
+
+
+@pytest.mark.parametrize("family", ["share", "fund"])
+def test_cash_order_list_preserves_membership_through_independent_fills(family: str) -> None:
+    """
+    Run one strategy against share and fund definitions with separate execution ticks.
+    """
+    row = {**SHARE, "apiTradeAvailableFlag": True}
+    if family == "fund":
+        del row["shareType"]
+        row.update(
+            ticker="TESTFUND",
+            uid="fund-uid",
+            positionUid="fund-position",
+            focusType="equity",
+            lot=1,
+        )
+        del row["isin"]
+
+    provider = TBankInstrumentProvider.from_listings(json.dumps([[family, row]]), 100)
+    equity = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
+    assert isinstance(equity, Equity)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategy = _CashLimits(StrategyConfig())
+        strategy.equity = equity
+        strategy.execution_client = ClientId("MOEX")
+        strategy.submitted = False
+        engine.add_strategy(strategy)
+        size = Quantity.from_str("100")
+        ticks = []
+
+        for ts, ask in [(1000, "101.00"), (2000, "99.99"), (3000, "98.99")]:
+            bid = Price.from_str(str(Decimal(ask) - Decimal("0.01")))
+            ticks.append(QuoteTick(equity.id, bid, Price.from_str(ask), size, size, ts, ts))
+        engine.add_data(ticks)
+        engine.run()
+        first, second = sorted(engine.cache.orders(), key=lambda order: order.ts_closed)
+        assert first.order_list_id is not None
+        assert first.order_list_id == second.order_list_id
+        assert first.client_order_id != second.client_order_id
+        assert first.status == second.status == OrderStatus.FILLED
+        assert first.ts_closed == 2000
+        assert second.ts_closed == 3000
+        (position,) = engine.cache.positions_open()
+        assert position.quantity.as_decimal() == 40
+    finally:
+        engine.dispose()
+
+
 class _CashBracket(Strategy):
     equity: Equity
     execution_client: ClientId

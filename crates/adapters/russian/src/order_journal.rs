@@ -2632,6 +2632,15 @@ impl OrderJournal {
                 let pending = self.pending();
                 let initial = self.submission_intent(*target)?;
 
+                if initial.list_submission().is_some() {
+                    anyhow::ensure!(
+                        self.production_instrument.is_none()
+                            && order.lots() == initial.lots()
+                            && order.terms_id() == initial.terms_id(),
+                        "replacement changes retained list size or terms"
+                    );
+                }
+
                 if initial.bracket_submission.is_some() {
                     anyhow::ensure!(
                         pending == [*target] && self.production_instrument.is_none(),

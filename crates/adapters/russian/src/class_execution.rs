@@ -1238,7 +1238,7 @@ impl ExecutionClient for ClassExecutionClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
-        submission::undispatched_members(self.owner.try_lock()?.journal(), order, report)
+        crate::order_list::undispatched_members(self.owner.try_lock()?.journal(), order, report)
     }
 
     fn order_clock_lag_tolerance_ns(&self) -> u64 {

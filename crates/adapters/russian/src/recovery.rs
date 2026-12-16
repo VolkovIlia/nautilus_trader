@@ -67,7 +67,9 @@ pub(crate) fn verify_cash_submission(
         crate::bracket::verify_bracket_entry(entry, order, cache, client, account)?;
     }
     anyhow::ensure!(
-        (order.order_list_id().is_none() || intent.bracket_submission.is_some())
+        (order.order_list_id().is_none()
+            || intent.bracket_submission.is_some()
+            || intent.list_submission().is_some() && independent_day_limit(order))
             && event.trader_id == trader
             && event.account_id == account
             && cache.client_id(&event.client_order_id) == Some(&client)
@@ -894,8 +896,8 @@ impl RecoveryFeeEvidence {
                     journal.verify_cash_peer(peer, intent)?;
                     anyhow::ensure!(
                         order.strategy_id() == native.strategy_id()
-                            && standalone_day_limit(native)
-                            && standalone_day_limit(order)
+                            && retained_day_limit(journal, peer.request_id(), native)
+                            && retained_day_limit(journal, id, order)
                             && !native.is_reduce_only()
                             && !order.is_reduce_only(),
                         "working cash orders must be independent limits from the same strategy"
@@ -1012,7 +1014,7 @@ impl RecoveryFeeEvidence {
         let working: HashSet<_> = pending.into_iter().collect();
         anyhow::ensure!(
             snapshots.iter().all(|(id, order)| !working.contains(id)
-                || standalone_day_limit(order)
+                || retained_day_limit(journal, *id, order)
                     && !order.has_pending_cancel_command()
                     && (!order.has_pending_update_command()
                         || update.is_some_and(|(target, command)| target == *id
@@ -1056,11 +1058,34 @@ pub(crate) enum WorkingAction {
     },
 }
 
+fn retained_day_limit(journal: &OrderJournal, request: UUID4, order: &OrderAny) -> bool {
+    // Replacements change the active broker request. Only the original
+    // submission carries the list ID and the native initialization event.
+    let Ok(intent) = journal.submission_intent(request) else {
+        return false;
+    };
+
+    match intent.list_submission() {
+        Some((list, _)) => {
+            independent_day_limit(order)
+                && order.order_list_id() == Some(list)
+                && order.quantity() == order.init_event().quantity
+                && intent
+                    .retained_event(order)
+                    .is_ok_and(|event| event.is_some())
+        }
+        None => standalone_day_limit(order),
+    }
+}
+
 pub(crate) fn standalone_day_limit(order: &OrderAny) -> bool {
+    order.order_list_id().is_none() && independent_day_limit(order)
+}
+
+fn independent_day_limit(order: &OrderAny) -> bool {
     order.order_type() == OrderType::Limit
         && order.time_in_force() == TimeInForce::Day
         && order.contingency_type().is_none()
-        && order.order_list_id().is_none()
         && order.parent_order_id().is_none()
         && order.linked_order_ids().is_none()
         && order.emulation_trigger().is_none()

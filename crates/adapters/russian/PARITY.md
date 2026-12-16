@@ -1294,11 +1294,23 @@ orders are outside this direct mixed replay route.
 ### Direct order lists at T-Bank
 
 Use the standard `Strategy.submit_order_list` API to send independent DAY
-limits through the single-instrument sandbox class client for futures,
-options, bonds, currencies and metals. All orders must use the same strategy,
-instrument and side. Use the same execution client for the whole list.
-Omit the position target and algorithm. The cash client and production
-routes continue to reject direct lists. For bonds, the risk engine checks
+limits in the sandbox. Use the cash client for shares and funds and the
+single-instrument class client for futures, options, bonds, currencies
+and metals. All orders must use the same strategy, instrument, side and
+execution client. Omit the position target and algorithm. Production
+routes reject direct lists.
+
+Shares and funds require a reconciled spot baseline and an open session.
+The cash client requests a broker estimate for each remaining limit and
+checks the combined purchase cost or unblocked sale quantity. The fee
+reserve includes commissions for working limits. The client waits for
+the native account to reflect the new broker reserve before continuing.
+A partial fill stops further cash submissions until reconciliation.
+An unfilled cash limit can move away from the market after dispatch.
+Its quantity and terms must remain unchanged. Recovery follows the
+confirmed replacement chain to verify the original list membership.
+
+For bonds, the risk engine checks
 each dirty notional and reserves cash or securities across the list using
 one accrued interest observation. Before each dispatch the sandbox client
 checks all remaining legs against fresh broker balances, working orders
@@ -1309,9 +1321,10 @@ Submission is sequential. The client verifies list membership and checks
 the order instructions before sending the first request. Each order has
 its own broker request ID. The next order waits for the node to apply
 the previous acceptance or fill and checks the account and working orders
-against a fresh broker observation. This uses the five-second lifecycle
-poll. The list must still be within the configured observation age at
-admission of each leg.
+against a fresh broker observation. The class client uses the five-second
+lifecycle poll. While a cash list waits for a reservation, the sandbox
+cash client checks recovery once per second. The whole list must still be
+within the configured observation age at admission of each leg.
 
 A list can have a partially submitted result. A failure stops subsequent
 dispatch and produces denials for unsent orders. An uncertain request

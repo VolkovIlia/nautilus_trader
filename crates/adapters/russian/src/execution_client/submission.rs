@@ -1,0 +1,823 @@
+//! Cash orders and independent DAY limits use the same admission and reconciliation path.
+
+use super::*;
+use crate::{
+    automatic_recovery::SubmissionSnapshot, bracket::CashAdmission,
+    private_supervisor::PrivateHealth, production_risk::AdmissionDenied,
+};
+
+impl TBankReconciliationClient {
+    pub(super) fn dispatch_cash(
+        &self,
+        mut commands: Vec<SubmitOrder>,
+        list: bool,
+    ) -> anyhow::Result<()> {
+        let cmd = commands.first_mut().context("empty cash submission")?;
+        self.ready()?;
+        anyhow::ensure!(
+            self.production_order_scope
+                .as_ref()
+                .is_none_or(|scope| scope.contains(&cmd.instrument_id)),
+            "production order falls outside the configured instrument scope"
+        );
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("read-only reconciliation mode")?;
+        anyhow::ensure!(
+            cmd.trader_id == mode.trader && cmd.client_id.is_none_or(|id| id == self.id),
+            "sandbox command routing mismatch"
+        );
+        anyhow::ensure!(
+            self.startup_verified.load(Ordering::Acquire)
+                && self.private_health.borrow().is_healthy(),
+            "sandbox startup or private stream generation unavailable"
+        );
+        anyhow::ensure!(self.tasks.is_empty(), "sandbox command already in progress");
+        let health = self.private_health.borrow().clone();
+        let financial_source = self
+            .financial_source
+            .context("financial source unavailable")?;
+        let action = WorkingAction::Submit {
+            instrument: cmd.instrument_id,
+            strategy: cmd.strategy_id,
+            side: cmd.order_init.order_side,
+        };
+        let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
+        let (local_positions, prior_orders, local_cash, fee_evidence, admission, working) = {
+            let owner = self
+                .inner
+                .try_lock()
+                .context("another reconciliation in progress")?;
+            let cache = mode.cache.try_borrow()?;
+            self.interrupted_releases
+                .require_clear(&cache, self.account)?;
+            let native = cache
+                .account(&self.account)
+                .context("native account not initialized")?;
+            let local_cash = crate::recovery::reported_rub_balance(&native)?;
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            anyhow::ensure!(
+                matches!(
+                    order.status(),
+                    OrderStatus::Initialized | OrderStatus::Released
+                ) && cache.client_id(&cmd.client_order_id) == Some(&self.id)
+                    && order.trader_id() == cmd.trader_id
+                    && order.strategy_id() == cmd.strategy_id
+                    && order.instrument_id() == cmd.instrument_id
+                    && order.account_id().is_none_or(|id| id == self.account)
+                    && order.order_type() == cmd.order_init.order_type
+                    && order.order_side() == cmd.order_init.order_side
+                    && order.quantity() == cmd.order_init.quantity
+                    && order.price() == cmd.order_init.price
+                    && order.time_in_force() == cmd.order_init.time_in_force
+                    && !order.is_post_only()
+                    && order.is_reduce_only() == cmd.order_init.reduce_only
+                    && !order.is_quote_quantity(),
+                "native cached order differs from command"
+            );
+
+            let admission = if list {
+                crate::order_list::check_leg(&cache, self.id, cmd)?;
+                CashAdmission::list_member()
+            } else {
+                crate::bracket::resolve_cash_order(
+                    cmd,
+                    &order,
+                    &cache,
+                    self.id,
+                    self.account,
+                    owner.environment(),
+                    owner.journal(),
+                )?
+            };
+            let positions = crate::recovery::sandbox_position_quantities(
+                owner.journal(),
+                &cache,
+                self.account,
+                mode.trader,
+            )?;
+            let prior_orders = crate::recovery::capture_retained_orders(
+                owner.journal(),
+                &cache,
+                self.account,
+                mode.trader,
+                self.id,
+                Some(cmd.client_order_id),
+            )?;
+            financial_source.verify_membership(owner.journal())?;
+            let fee_evidence =
+                crate::recovery::RecoveryFeeEvidence::capture(&cache, self.account, &prior_orders)?;
+            let working = fee_evidence.working_limits(
+                &owner,
+                self.account,
+                mode.trader,
+                &prior_orders,
+                &self.instruments,
+                action,
+            )?;
+
+            if working.is_empty() {
+                crate::recovery::verify_reported_cash_account(&native)?;
+            } else {
+                anyhow::ensure!(
+                    admission.release_id.is_none()
+                        && (list || crate::recovery::standalone_day_limit(&order)),
+                    "additional cash orders must be standalone DAY limits"
+                );
+                anyhow::ensure!(
+                    admission.reduction.is_none()
+                        || prior_orders
+                            .iter()
+                            .all(|(id, peer)| peer.instrument_id() != cmd.instrument_id
+                                || !working.contains(&id.to_string())),
+                    "targeted reduction requires exclusive use of the instrument"
+                );
+                anyhow::ensure!(
+                    self.recovery_cash_cut
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?
+                        .as_ref()
+                        .is_some_and(|cut| cut.current(owner.journal(), &local_cash)),
+                    "working order cash has not reached native account"
+                );
+            }
+            (
+                positions,
+                prior_orders,
+                local_cash,
+                fee_evidence,
+                admission,
+                working,
+            )
+        };
+        let trader = mode.trader;
+        let manifest = self
+            .instruments
+            .iter()
+            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing sandbox instrument manifest")?
+            .manifest
+            .clone();
+        let instruments = self.instruments.clone();
+        let book = Arc::clone(&mode.book);
+        let max_age = mode.max_age_ns;
+        let account = self.account;
+        let source_client = self.id;
+        let pages = self.max_pages;
+        let inner = Arc::clone(&self.inner);
+        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+        let cancel = self.tasks.cancellation_token();
+        let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
+        *self.submissions.borrow_mut() = commands.iter().map(Arc::downgrade).collect();
+        let sync = self.list_sync.clone();
+        let initial = SubmissionSnapshot {
+            positions: local_positions,
+            prior_orders,
+            local_cash,
+            fee_evidence,
+            working,
+        };
+        let batch = CashBatch {
+            list,
+            inner,
+            sync,
+            sender,
+            health,
+            financial_source,
+            trader,
+            account,
+            source_client,
+            instruments,
+            manifest,
+            book,
+            max_age,
+            pages,
+            bracket_entry,
+        };
+
+        self.tasks.spawn(async move {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => (),
+                () = Box::pin(batch.run(commands, initial, admission)) => (),
+            }
+        })?;
+        Ok(())
+    }
+}
+
+struct CashBatch {
+    list: bool,
+    inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
+    sync: CashListSync,
+    sender: EventSender<ExecutionEvent>,
+    health: PrivateHealth,
+    financial_source: FinancialSource,
+    trader: TraderId,
+    account: AccountId,
+    source_client: ClientId,
+    instruments: Vec<VerifiedInstrument>,
+    manifest: InstrumentManifest,
+    book: Arc<TermsBook>,
+    max_age: u64,
+    pages: usize,
+    bracket_entry: bool,
+}
+
+impl CashBatch {
+    async fn run(
+        &self,
+        commands: Vec<Arc<SubmitOrder>>,
+        initial: SubmissionSnapshot,
+        admission: CashAdmission,
+    ) {
+        let mut first = Some((initial, admission));
+
+        for (index, cmd) in commands.iter().enumerate() {
+            let remaining = &commands[index..];
+            let (snapshot, admission) = if let Some(first) = first.take() {
+                first
+            } else {
+                let elapsed = get_atomic_clock_realtime()
+                    .get_time_ns()
+                    .as_u64()
+                    .saturating_sub(cmd.ts_init.as_u64());
+                let wait = Duration::from_nanos(self.max_age.saturating_sub(elapsed));
+
+                match self.sync.next(&commands[index - 1], cmd, wait).await {
+                    Ok(next) => (next, CashAdmission::list_member()),
+                    Err(_) => {
+                        deny(remaining, &self.sender);
+                        return;
+                    }
+                }
+            };
+            let mut owner = self.inner.lock().await;
+
+            if self
+                .dispatch(&mut owner, remaining, snapshot, admission, index == 0)
+                .await
+                .is_err()
+            {
+                if self.list {
+                    // A request already in the journal can have reached the venue.
+                    let skip = usize::from(
+                        !owner.journal().proves_not_dispatched(cmd.command_id)
+                            || owner
+                                .journal()
+                                .request_for_client(cmd.client_order_id)
+                                .is_some(),
+                    );
+                    deny(&remaining[skip..], &self.sender);
+                }
+                log::warn!("T-Bank submission or reconciliation stopped");
+                return;
+            }
+        }
+    }
+
+    async fn dispatch(
+        &self,
+        owner: &mut SandboxOrderClient,
+        remaining: &[Arc<SubmitOrder>],
+        snapshot: SubmissionSnapshot,
+        admission: CashAdmission,
+        head: bool,
+    ) -> anyhow::Result<()> {
+        let cmd = &remaining[0];
+        let instruments = &self.instruments;
+        let manifest = &self.manifest;
+        let book = &self.book;
+        let SubmissionSnapshot {
+            positions: local_positions,
+            prior_orders,
+            local_cash,
+            fee_evidence,
+            working,
+        } = snapshot;
+        let action = WorkingAction::Submit {
+            instrument: cmd.instrument_id,
+            strategy: cmd.strategy_id,
+            side: cmd.order_init.order_side,
+        };
+
+        // Never deny a retained submission based on a later local check.
+        anyhow::ensure!(
+            owner
+                .journal()
+                .request_for_client(cmd.client_order_id)
+                .is_none(),
+            "retained order requires recovery"
+        );
+        let prepared = Box::pin(async {
+            anyhow::ensure!(
+                self.health.is_healthy(),
+                "private stream generation unavailable"
+            );
+            self.financial_source.verify_membership(owner.journal())?;
+            let check_working = |owner: &SandboxOrderClient| -> anyhow::Result<()> {
+                anyhow::ensure!(
+                    fee_evidence.working_limits(
+                        owner,
+                        self.account,
+                        self.trader,
+                        &prior_orders,
+                        instruments,
+                        action
+                    )? == working,
+                    "working inventory changed"
+                );
+                Ok(())
+            };
+            check_working(owner)?;
+            owner.verify_no_stops().await?;
+            let mut budget = None;
+            let prepare = async {
+                if self.list {
+                    let (order, reserve) = owner
+                        .prepare_cash_limits(remaining, manifest, book, self.max_age, &working)
+                        .await?;
+                    budget = Some(reserve);
+                    Ok::<_, anyhow::Error>(order)
+                } else {
+                    owner
+                        .prepare_cash_command(cmd, manifest, book, self.max_age, &working)
+                        .await
+                }
+            };
+            let (order, after, estimate) = if working.is_empty() {
+                let before = owner.account_observation(instruments).await?;
+                let left = owner.withdrawal_observation().await?;
+                let order = prepare.await?;
+                let after = owner.account_observation(instruments).await?;
+                let right = owner.withdrawal_observation().await?;
+                anyhow::ensure!(
+                    owner.active_requests().await?.is_empty(),
+                    "broker active inventory changed"
+                );
+                owner.verify_no_stops().await?;
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let broker_cash = crate::accounts::unencumbered_cash_balance(
+                    &before,
+                    &left,
+                    &after,
+                    &right,
+                    now,
+                    self.max_age,
+                )?;
+                anyhow::ensure!(
+                    local_cash == broker_cash,
+                    "native and broker cash balances disagree"
+                );
+                let estimate = owner
+                    .verify_production_buy_cost(&order, broker_cash.free)
+                    .await?;
+                self.financial_source
+                    .verify_inventory(owner.journal(), &after, false)?;
+                (order, after, estimate)
+            } else {
+                let order = prepare.await?;
+                let estimate = if self.list {
+                    None
+                } else {
+                    owner
+                        .verify_working_buy_cost(&order, local_cash.free)
+                        .await?
+                };
+                let after = owner
+                    .verify_active_recovery_inventory(
+                        instruments,
+                        self.financial_source,
+                        self.max_age,
+                    )
+                    .await?;
+                check_working(owner)?;
+                crate::execution::verify_working_wallet(&order, &after, local_cash)?;
+                (order, after, estimate)
+            };
+            after.verify_positions(&local_positions)?;
+            if let Some(budget) = budget {
+                budget.verify_inventory(&order, local_cash.free, &after)?;
+            }
+            owner
+                .verify_cash_session(
+                    &manifest.mapping,
+                    &order,
+                    self.list || self.bracket_entry || admission.release_id.is_some(),
+                )
+                .await?;
+            anyhow::ensure!(
+                self.health.is_healthy(),
+                "private stream generation lost during admission"
+            );
+            Ok::<_, anyhow::Error>((order, after, estimate))
+        })
+        .await;
+        let (mut order, after, estimate) = match prepared {
+            Ok(order) => order,
+            Err(e) if self.list => return Err(e),
+            Err(e) => {
+                let at = get_atomic_clock_realtime().get_time_ns();
+                let event = OrderDenied::new(
+                    cmd.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    "VALIDATION_FAILED: T-Bank admission refused".into(),
+                    UUID4::new(),
+                    at,
+                    at,
+                );
+                self.sender
+                    .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
+                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+                return Err(e);
+            }
+        };
+        let id = order.request_id();
+        let at = get_atomic_clock_realtime().get_time_ns();
+
+        if self.list {
+            anyhow::ensure!(
+                cmd.ts_init <= at && at.as_u64() - cmd.ts_init.as_u64() <= self.max_age,
+                "cash list expired"
+            );
+
+            if head {
+                crate::order_list::retain_tail(&mut order, &remaining[1..]);
+            }
+        }
+        let event = admission.submission_event(&mut order, cmd, self.account, at);
+        let result = owner
+            .submit_after_admission(
+                order,
+                self.max_age,
+                Some((cmd.strategy_id, &after, estimate.as_ref())),
+                || {
+                    anyhow::ensure!(
+                        self.health.is_healthy(),
+                        "private stream generation lost before RPC"
+                    );
+                    self.sender
+                        .send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
+                        .map_err(|_| anyhow::anyhow!("execution receiver closed"))
+                },
+            )
+            .await;
+
+        if let Err(e) = result {
+            if !self.list
+                && let Some(reason) = e.downcast_ref::<AdmissionDenied>()
+            {
+                let at = get_atomic_clock_realtime().get_time_ns();
+                let event = OrderDenied::new(
+                    cmd.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    format!("VALIDATION_FAILED: {reason}").into(),
+                    UUID4::new(),
+                    at,
+                    at,
+                );
+                self.sender
+                    .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
+                    .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+            }
+            return Err(e);
+        }
+        let obs = owner.recover(id).await?;
+        let retained = owner
+            .journal()
+            .order(id)
+            .context("missing admitted order")?;
+        let report = crate::reports::order_report(self.account, retained, &obs)?;
+        let verified = instruments
+            .iter()
+            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing verified execution instrument")?;
+
+        if obs.lots_executed > 0 && !obs.status.is_terminal() {
+            let facts = owner.active_spot_facts(id, verified, self.pages).await?;
+            return publish_partial(
+                report,
+                ExecutionFactBatch {
+                    client_id: self.source_client,
+                    facts,
+                },
+                true,
+                &self.sender,
+            );
+        }
+        let fills = owner
+            .fills_for_observation(self.account, id, &obs, verified, self.pages)
+            .await?;
+
+        if obs.lots_executed > 0 {
+            publish_execution_facts(owner, id, verified, self.source_client, &self.sender)?;
+        }
+        self.sender
+            .send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(
+                Box::new(report),
+                fills,
+            )))
+            .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;
+        Ok::<(), anyhow::Error>(())
+    }
+}
+
+fn deny(commands: &[Arc<SubmitOrder>], sender: &EventSender<ExecutionEvent>) {
+    for command in commands {
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let mut event = OrderDenied::new(
+            command.trader_id,
+            command.strategy_id,
+            command.instrument_id,
+            command.client_order_id,
+            "VALIDATION_FAILED: T-Bank list dispatch stopped".into(),
+            UUID4::new(),
+            at,
+            at,
+        );
+        event.causation_id = Some(command.order_init.event_id);
+
+        if sender
+            .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
+            .is_err()
+        {
+            log::error!("cash list denial receiver closed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_common::clock::VirtualClock;
+    use nautilus_execution::engine::ExecutionEngine;
+
+    use super::*;
+    use crate::{
+        orders::{BrokerOrderObservation, BrokerOrderStatus, PreparedOrder, tests::fixture},
+        recovery::{self, RecoveryFeeEvidence},
+        tbank::Environment,
+    };
+
+    #[rstest::rstest]
+    fn cash_list_restores_only_dispatched_limits_after_restart(
+        #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
+        #[values(1, 2)] dispatched: usize,
+    ) {
+        let (mut verified, terms) = fixture();
+        verified.manifest.family = family;
+        let client = ClientId::from("TBANK");
+        let account = recovery::tests::working_account(false);
+        let (cache, cmd) = crate::order_list::tests::cash_pair(client, terms.instrument);
+        let trader = cmd.trader_id;
+        let legs: Vec<_> = crate::order_list::list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            trader,
+            terms.instrument,
+            &cmd,
+        )
+        .unwrap()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        assert!(
+            crate::order_list::list_commands(
+                &cache,
+                Environment::Production,
+                client,
+                trader,
+                terms.instrument,
+                &cmd
+            )
+            .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        recovery::tests::retain_cash_baseline(&mut journal);
+        let mut reports = Vec::new();
+
+        for (index, leg) in legs.iter().take(dispatched).enumerate() {
+            let mut wire = leg.as_ref().clone();
+            wire.order_init.order_list_id = None;
+            let mut order =
+                PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 5)
+                    .unwrap();
+            CashAdmission::list_member().submission_event(&mut order, leg, account, 12.into());
+
+            if index == 0 {
+                crate::order_list::retain_tail(&mut order, &legs[1..]);
+            }
+            let obs = BrokerOrderObservation {
+                request_id: leg.command_id,
+                venue_order_id: format!("V{index}"),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(13.into()),
+            };
+            reports.push(crate::reports::order_report(account, &order, &obs).unwrap());
+            journal.admit_submit(order).unwrap();
+            journal.observe(obs).unwrap();
+        }
+        drop(journal);
+        let config = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "test-token".to_owned().into(),
+            journal_path: path,
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+        let inner = adapter.inner.clone();
+        let mut clock = VirtualClock::new();
+        clock.advance_time(15.into(), true);
+        let cache = Rc::new(RefCell::new(cache));
+        let mut engine = ExecutionEngine::new(Rc::new(RefCell::new(clock)), cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, &[])
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+            let cache = cache.borrow();
+            let owner = inner.try_lock().unwrap();
+            let snapshots = recovery::capture_retained_orders(
+                owner.journal(),
+                &cache,
+                account,
+                trader,
+                client,
+                None,
+            )
+            .unwrap();
+            assert_eq!(snapshots.len(), dispatched);
+            let evidence = RecoveryFeeEvidence::capture(&cache, account, &snapshots).unwrap();
+            let action = WorkingAction::Submit {
+                instrument: cmd.instrument_id,
+                strategy: cmd.strategy_id,
+                side: OrderSide::Buy,
+            };
+            let working = evidence
+                .working_limits(
+                    &owner,
+                    account,
+                    trader,
+                    &snapshots,
+                    &config.instruments,
+                    action,
+                )
+                .unwrap();
+            assert_eq!(working.len(), dispatched);
+
+            for (index, leg) in legs.iter().enumerate() {
+                let order = cache.try_order_owned(&leg.client_order_id).unwrap();
+                if index < dispatched {
+                    assert_eq!(order.status(), OrderStatus::Accepted);
+                    assert_eq!(order.events_ref().len(), 3);
+                    assert!(working.contains(&leg.command_id.to_string()));
+                } else {
+                    assert_eq!(order.status(), OrderStatus::Denied);
+                    assert_eq!(order.events_ref().len(), 2);
+                    assert!(owner.journal().proves_not_dispatched(leg.command_id));
+                }
+            }
+        }
+
+        drop(engine);
+        drop(inner);
+        let mut target = legs[0].command_id;
+
+        for (index, price) in ["100.20", "100.15"].into_iter().enumerate() {
+            let at = 16 + index as u64 * 5;
+            let order = cache
+                .borrow()
+                .try_order_owned(&legs[0].client_order_id)
+                .unwrap();
+            let command = ModifyOrder::new(
+                trader,
+                Some(client),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                order.venue_order_id(),
+                None,
+                Some(Price::from(price)),
+                None,
+                UUID4::new(),
+                at.into(),
+                None,
+                None,
+            );
+            let mut journal = OrderJournal::reopen(&config.journal_path, "account").unwrap();
+            let mut resized = legs[0].as_ref().clone();
+            resized.command_id = UUID4::new();
+            resized.order_init.order_list_id = None;
+            resized.order_init.quantity = Quantity::from(10);
+            resized.order_init.price = command.price;
+            let invalid = PreparedOrder::from_command(
+                "account",
+                &resized,
+                &config.instruments[0],
+                &terms,
+                at.into(),
+                30,
+            )
+            .unwrap();
+            assert!(journal.admit_replace(target, invalid).is_err());
+            assert!(journal.unconfirmed_replacement().is_none());
+            let revised = journal
+                .order(target)
+                .unwrap()
+                .prepare_replacement(
+                    &command,
+                    &order,
+                    &config.instruments[0],
+                    &terms,
+                    at.into(),
+                    30,
+                )
+                .unwrap();
+            let request = revised.request_id();
+            journal.admit_replace(target, revised).unwrap();
+            let mut old = journal.latest(target).unwrap().clone();
+            old.status = BrokerOrderStatus::Cancelled;
+            old.observed_at = (at + 1).into();
+            journal.observe(old).unwrap();
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: request,
+                    venue_order_id: format!("replacement-{index}"),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: (at + 3).into(),
+                    order_date: Some((at + 2).into()),
+                })
+                .unwrap();
+            journal.confirm_replace(request).unwrap();
+            drop(journal);
+
+            let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+            let owner = adapter.inner.try_lock().unwrap();
+            let updates = retained_replacement_updates(owner.journal(), request, &order).unwrap();
+            assert_eq!(updates.len(), 1);
+            let revised = cache.borrow_mut().update_order(&updates[0]).unwrap();
+            assert_eq!(revised.price(), Some(Price::from(price)));
+            assert_eq!(revised.order_list_id(), order.order_list_id());
+            assert!(
+                retained_replacement_updates(owner.journal(), request, &revised)
+                    .unwrap()
+                    .is_empty()
+            );
+            let cache = cache.borrow();
+            let snapshots = recovery::capture_retained_orders(
+                owner.journal(),
+                &cache,
+                account,
+                trader,
+                client,
+                None,
+            )
+            .unwrap();
+            let evidence = RecoveryFeeEvidence::capture(&cache, account, &snapshots).unwrap();
+            let working = evidence
+                .working_limits(
+                    &owner,
+                    account,
+                    trader,
+                    &snapshots,
+                    &config.instruments,
+                    WorkingAction::Submit {
+                        instrument: cmd.instrument_id,
+                        strategy: cmd.strategy_id,
+                        side: OrderSide::Buy,
+                    },
+                )
+                .unwrap();
+            assert_eq!(working.len(), dispatched);
+            assert!(working.contains(&request.to_string()));
+            assert!(!working.contains(&target.to_string()));
+
+            if dispatched == 2 {
+                assert!(working.contains(&legs[1].command_id.to_string()));
+            }
+            target = request;
+        }
+    }
+}

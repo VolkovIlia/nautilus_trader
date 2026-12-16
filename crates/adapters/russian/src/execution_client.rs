@@ -41,7 +41,7 @@ use nautilus_model::{
     enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
     events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
     financial::{DatedTerms, TermsBook},
-    identifiers::{AccountId, ClientId, InstrumentId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
     orders::{Order, OrderAny},
     reports::{
@@ -53,6 +53,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
+    automatic_recovery::CashListSync,
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request, modification_denial},
     execution::SandboxOrderClient,
     financial_stream::MissingInitialSnapshot,
@@ -62,6 +63,8 @@ use crate::{
     provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
     recovery::WorkingAction,
 };
+
+mod submission;
 
 /// Publish journal-backed execution facts independently of terminal fee
 /// reconciliation. Unknown fees stay unknown on the observation channel.
@@ -453,7 +456,8 @@ pub struct TBankReconciliationClient {
     account: AccountId,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     tasks: Rc<TaskGroup>,
-    submission: RefCell<Weak<SubmitOrder>>,
+    submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    list_sync: CashListSync,
     dispatches: Dispatches,
     private_tasks: TaskGroup,
     private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
@@ -644,7 +648,8 @@ impl TBankReconciliationClient {
             account,
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             tasks: Rc::new(TaskGroup::new()),
-            submission: RefCell::default(),
+            submissions: RefCell::default(),
+            list_sync: CashListSync::default(),
             dispatches: Dispatches::default(),
             private_tasks: TaskGroup::new(),
             private_health: Rc::default(),
@@ -1417,7 +1422,10 @@ impl ExecutionClient for TBankReconciliationClient {
     }
 
     fn is_order_command_active(&self, order: &OrderAny) -> bool {
-        submission_owns_order(&self.submission.borrow(), self.account, order)
+        self.submissions
+            .borrow()
+            .iter()
+            .any(|cmd| submission_owns_order(cmd, self.account, order))
             || self.dispatches.covers_query(self.account, order)
     }
 
@@ -1757,6 +1765,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     financial_source,
                     startup_verified: self.startup_verified.clone(),
                     production: self.production_order_scope.is_some(),
+                    list_sync: self.list_sync.clone(),
                     cash_cut: self.recovery_cash_cut.clone(),
                     instruments: self.instruments.clone(),
                     max_age: mode.max_age_ns,
@@ -1798,265 +1807,55 @@ impl ExecutionClient for TBankReconciliationClient {
             .await?;
         Ok(())
     }
-    fn submit_order(&self, mut cmd: SubmitOrder) -> anyhow::Result<()> {
-        self.ready()?;
-        anyhow::ensure!(
-            self.production_order_scope
-                .as_ref()
-                .is_none_or(|scope| scope.contains(&cmd.instrument_id)),
-            "production order falls outside the configured instrument scope"
-        );
+    fn submit_order(&self, cmd: SubmitOrder) -> anyhow::Result<()> {
+        self.dispatch_cash(vec![cmd], false)
+    }
+
+    fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
+        self.ready()
+            .context("T-Bank direct order list requires a connected client")?;
         let mode = self
             .sandbox
             .as_ref()
             .context("read-only reconciliation mode")?;
         anyhow::ensure!(
-            cmd.trader_id == mode.trader && cmd.client_id.is_none_or(|id| id == self.id),
-            "sandbox command routing mismatch"
+            self.production_order_scope.is_none()
+                && self
+                    .instruments
+                    .iter()
+                    .any(
+                        |verified| verified.manifest.mapping.instrument == cmd.instrument_id
+                            && matches!(
+                                verified.manifest.family,
+                                InstrumentFamily::Share | InstrumentFamily::Fund
+                            )
+                    ),
+            "cash lists require a verified sandbox share or fund"
         );
-        anyhow::ensure!(
-            self.startup_verified.load(Ordering::Acquire)
-                && self.private_health.borrow().is_healthy(),
-            "sandbox startup or private stream generation unavailable"
-        );
-        anyhow::ensure!(self.tasks.is_empty(), "sandbox command already in progress");
-        let health = self.private_health.borrow().clone();
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
-        let action = WorkingAction::Submit {
-            instrument: cmd.instrument_id,
-            strategy: cmd.strategy_id,
-            side: cmd.order_init.order_side,
-        };
-        let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
-        let (local_positions, prior_orders, local_cash, fee_evidence, admission, working) = {
-            let owner = self
-                .inner
-                .try_lock()
-                .context("another reconciliation in progress")?;
+        let commands = {
             let cache = mode.cache.try_borrow()?;
-            self.interrupted_releases
-                .require_clear(&cache, self.account)?;
-            let native = cache
-                .account(&self.account)
-                .context("native account not initialized")?;
-            let local_cash = crate::recovery::reported_rub_balance(&native)?;
-            let order = cache.try_order_owned(&cmd.client_order_id)?;
-            anyhow::ensure!(
-                matches!(
-                    order.status(),
-                    OrderStatus::Initialized | OrderStatus::Released
-                ) && cache.client_id(&cmd.client_order_id) == Some(&self.id)
-                    && order.trader_id() == cmd.trader_id
-                    && order.strategy_id() == cmd.strategy_id
-                    && order.instrument_id() == cmd.instrument_id
-                    && order.account_id().is_none_or(|id| id == self.account)
-                    && order.order_type() == cmd.order_init.order_type
-                    && order.order_side() == cmd.order_init.order_side
-                    && order.quantity() == cmd.order_init.quantity
-                    && order.price() == cmd.order_init.price
-                    && order.time_in_force() == cmd.order_init.time_in_force
-                    && !order.is_post_only()
-                    && order.is_reduce_only() == cmd.order_init.reduce_only
-                    && !order.is_quote_quantity(),
-                "native cached order differs from command"
-            );
-
-            let admission = crate::bracket::resolve_cash_order(
-                &mut cmd,
-                &order,
+            let owner = self.inner.try_lock()?;
+            let commands = crate::order_list::list_commands(
                 &cache,
-                self.id,
-                self.account,
                 owner.environment(),
-                owner.journal(),
-            )?;
-            let positions = crate::recovery::sandbox_position_quantities(
-                owner.journal(),
-                &cache,
-                self.account,
-                mode.trader,
-            )?;
-            let prior_orders = crate::recovery::capture_retained_orders(
-                owner.journal(),
-                &cache,
-                self.account,
-                mode.trader,
                 self.id,
-                Some(cmd.client_order_id),
-            )?;
-            financial_source.verify_membership(owner.journal())?;
-            let fee_evidence =
-                crate::recovery::RecoveryFeeEvidence::capture(&cache, self.account, &prior_orders)?;
-            let working = fee_evidence.working_limits(
-                &owner,
-                self.account,
                 mode.trader,
-                &prior_orders,
-                &self.instruments,
-                action,
+                cmd.instrument_id,
+                &cmd,
             )?;
-
-            if working.is_empty() {
-                crate::recovery::verify_reported_cash_account(&native)?;
-            } else {
-                anyhow::ensure!(
-                    admission.release_id.is_none() && crate::recovery::standalone_day_limit(&order),
-                    "additional cash orders must be standalone DAY limits"
-                );
-                anyhow::ensure!(
-                    admission.reduction.is_none()
-                        || prior_orders
-                            .iter()
-                            .all(|(id, peer)| peer.instrument_id() != cmd.instrument_id
-                                || !working.contains(&id.to_string())),
-                    "targeted reduction requires exclusive use of the instrument"
-                );
-                anyhow::ensure!(
-                    self.recovery_cash_cut
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("cash cut lock poisoned"))?
-                        .as_ref()
-                        .is_some_and(|cut| cut.current(owner.journal(), &local_cash)),
-                    "working order cash has not reached native account"
-                );
-            }
-            (
-                positions,
-                prior_orders,
-                local_cash,
-                fee_evidence,
-                admission,
-                working,
-            )
+            anyhow::ensure!(
+                commands.iter().all(|leg| owner
+                    .journal()
+                    .request_for_client(leg.client_order_id)
+                    .is_none()
+                    && owner.journal().proves_not_dispatched(leg.command_id)),
+                "cash list contains a retained request"
+            );
+            commands
         };
-        let trader = mode.trader;
-        let manifest = self
-            .instruments
-            .iter()
-            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing sandbox instrument manifest")?
-            .manifest
-            .clone();
-        let instruments = self.instruments.clone();
-        let book = Arc::clone(&mode.book);
-        let max_age = mode.max_age_ns;
-        let account = self.account;
-        let source_client = self.id;
-        let pages = self.max_pages;
-        let inner = Arc::clone(&self.inner);
-        let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
-        let cancel = self.tasks.cancellation_token();
-        let cmd = Arc::new(cmd);
-        *self.submission.borrow_mut() = Arc::downgrade(&cmd);
-
-        self.tasks.spawn(async move{
-            let result=tokio::select!{
-                biased;
-                ()=cancel.cancelled()=>return,
-                result=async{
-                    let mut owner=inner.lock().await;
-                    // Never deny a retained submission based on a later local check.
-                    anyhow::ensure!(owner.journal().request_for_client(cmd.client_order_id).is_none(),
-                        "retained order requires recovery");
-                    let prepared=async{
-                        anyhow::ensure!(health.is_healthy(),"private stream generation unavailable");
-                        financial_source.verify_membership(owner.journal())?;
-                        let check_working = |owner: &crate::execution::SandboxOrderClient| -> anyhow::Result<()> {
-                            anyhow::ensure!(fee_evidence.working_limits(owner, account, trader, &prior_orders,
-                                &instruments, action)? == working, "working inventory changed");
-                            Ok(())
-                        };
-                        check_working(&owner)?;
-                        owner.verify_no_stops().await?;
-                        let (order, after, estimate) = if working.is_empty() {
-                            let before=owner.account_observation(&instruments).await?;
-                            let left=owner.withdrawal_observation().await?;
-                            let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
-                            let after=owner.account_observation(&instruments).await?;
-                            let right=owner.withdrawal_observation().await?;
-                            anyhow::ensure!(owner.active_requests().await?.is_empty(),"broker active inventory changed");
-                            owner.verify_no_stops().await?;
-                            let now=get_atomic_clock_realtime().get_time_ns();
-                            let broker_cash=crate::accounts::unencumbered_cash_balance(
-                                &before,&left,&after,&right,now,max_age)?;
-                            anyhow::ensure!(local_cash==broker_cash,"native and broker cash balances disagree");
-                            let estimate = owner.verify_production_buy_cost(&order, broker_cash.free).await?;
-                            financial_source.verify_inventory(owner.journal(), &after, false)?;
-                            (order, after, estimate)
-                        } else {
-                            let order=owner.prepare_cash_command(&cmd,&manifest,&book,max_age,&working).await?;
-                            let estimate = owner.verify_working_buy_cost(&order, local_cash.free).await?;
-                            let after = owner.verify_active_recovery_inventory(&instruments,financial_source,max_age).await?;
-                            check_working(&owner)?;
-                            crate::execution::verify_working_wallet(&order, &after, local_cash)?;
-                            (order, after, estimate)
-                        };
-                        after.verify_positions(&local_positions)?;
-                        owner.verify_cash_session(&manifest.mapping,&order,bracket_entry || admission.release_id.is_some()).await?;
-                        anyhow::ensure!(health.is_healthy(),"private stream generation lost during admission");
-                        Ok::<_,anyhow::Error>((order,after,estimate))
-                    }.await;
-                    let (mut order,after,estimate)=match prepared{
-                        Ok(order)=>order,
-                        Err(e)=>{
-                            let at=get_atomic_clock_realtime().get_time_ns();
-                            let event=OrderDenied::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
-                                cmd.client_order_id,"VALIDATION_FAILED: T-Bank admission refused".into(),
-                                UUID4::new(),at,at);
-                            sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
-                                .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
-                            return Err(e);
-                        }
-                    };
-                    let id = order.request_id();
-                    let at = get_atomic_clock_realtime().get_time_ns();
-                    let event = admission.submission_event(&mut order, &cmd, account, at);
-                    let result=owner.submit_after_admission(order,max_age,Some((cmd.strategy_id,&after,estimate.as_ref())),||{
-                        anyhow::ensure!(health.is_healthy(),"private stream generation lost before RPC");
-                        sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(event)))
-                            .map_err(|_|anyhow::anyhow!("execution receiver closed"))
-                    }).await;
-                    if let Err(e)=result {
-                        if let Some(reason) = e.downcast_ref::<crate::production_risk::AdmissionDenied>() {
-                            let at=get_atomic_clock_realtime().get_time_ns();
-                            let event=OrderDenied::new(cmd.trader_id,cmd.strategy_id,cmd.instrument_id,
-                                cmd.client_order_id,format!("VALIDATION_FAILED: {reason}").into(),
-                                UUID4::new(),at,at);
-                            sender.send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
-                                .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
-                        }
-                        return Err(e);
-                    }
-                    let obs=owner.recover(id).await?;
-                    let retained=owner.journal().order(id).context("missing admitted order")?;
-                    let report=crate::reports::order_report(account,retained,&obs)?;
-                    let verified=instruments.iter().find(|v|v.manifest.mapping.instrument==cmd.instrument_id)
-                        .context("missing verified execution instrument")?;
-                    if obs.lots_executed>0 && !obs.status.is_terminal(){
-                        let facts=owner.active_spot_facts(id,verified, pages).await?;
-                        return publish_partial(report,ExecutionFactBatch{client_id:source_client,facts},true,&sender);
-                    }
-                    let fills=owner.fills_for_observation(account,id,&obs,verified,pages).await?;
-                    if obs.lots_executed>0{
-                        publish_execution_facts(&owner,id,verified,source_client,&sender)?;
-                    }
-                    sender.send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(Box::new(report),fills)))
-                        .map_err(|_|anyhow::anyhow!("execution receiver closed"))?;
-                    Ok::<(),anyhow::Error>(())
-                }=>result,
-            };
-
-            if let Err(e)=result{log::warn!("T-Bank submission or reconciliation stopped: {e:#}");}
-        })?;
-        Ok(())
+        self.dispatch_cash(commands, true)
     }
-    fn submit_order_list(&self, _: SubmitOrderList) -> anyhow::Result<()> {
-        // ExecutionEngine denies each order on error. Returning success would
-        // mark the entire list as dispatched without a broker submission.
-        anyhow::bail!("T-Bank direct order list submission is unsupported")
-    }
+
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.command_scope()?
             .run([Request::from(&cmd)], |dispatch| {
@@ -2241,7 +2040,12 @@ impl ExecutionClient for TBankReconciliationClient {
                 "query cache identity mismatch"
             );
 
-            if submission_covers_query(&self.submission.borrow(), self.account, &cmd, &order) {
+            if self
+                .submissions
+                .borrow()
+                .iter()
+                .any(|pending| submission_covers_query(pending, self.account, &cmd, &order))
+            {
                 log::debug!(
                     "T-Bank query joined pending submission for {}",
                     cmd.client_order_id
@@ -2508,7 +2312,10 @@ impl ExecutionClient for TBankReconciliationClient {
             for id in inner.journal().requests() {
                 let intent = inner.journal().submission_intent(id)?;
                 let order_id = intent.client_order_id();
-                if intent.direct_submission().is_some() || intent.bracket_submission.is_some() {
+                if intent.direct_submission().is_some()
+                    || intent.bracket_submission.is_some()
+                    || intent.list_submission().is_some()
+                {
                     let order = cache.try_order_owned(&order_id)?;
                     crate::recovery::verify_cash_submission(
                         intent,
@@ -2574,6 +2381,29 @@ impl ExecutionClient for TBankReconciliationClient {
             "expected standalone cash order"
         );
         crate::recovery::retained_submission(owner.journal(), order, report)
+    }
+
+    fn retained_list_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        let owner = self.inner.try_lock()?;
+        anyhow::ensure!(
+            owner.environment() == crate::tbank::Environment::Sandbox
+                && order.order_list_id().is_some()
+                && order.contingency_type().is_none(),
+            "expected independent sandbox limit"
+        );
+        crate::recovery::retained_submission(owner.journal(), order, report)
+    }
+
+    fn retained_undispatched_list_members(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+        crate::order_list::undispatched_members(self.inner.try_lock()?.journal(), order, report)
     }
 
     fn retained_oto_submission(
