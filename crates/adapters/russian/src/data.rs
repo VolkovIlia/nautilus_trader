@@ -209,7 +209,8 @@ pub struct MoexCachedDataConfig {
 }
 
 /// Cache historical requests using the configured mappings or a live provider's dated terms.
-/// Offline clients require fixed mappings because providers refresh definitions on connect.
+/// Offline clients use the universe for mapping, board and dated terms only.
+/// They never load current definitions from the broker.
 #[derive(Clone, Debug)]
 pub struct TBankCachedMarketDataConfig {
     pub base: TBankDataConfig,
@@ -301,7 +302,7 @@ impl RussianHistoryDataClient {
                     if let Some(source) = &instruments {
                         let current = MarketMapping::from_bar(mapping, uid)?;
                         anyhow::ensure!(
-                            source.universe().mappings().any(|m| *m == current),
+                            source.universe().mapping(current.instrument) == Some(&current),
                             "bar mapping conflicts with instrument provider"
                         );
                     }
@@ -444,8 +445,7 @@ impl RussianHistoryDataClient {
         if let Some(source) = &self.instruments {
             return source
                 .universe()
-                .mappings()
-                .find(|m| m.instrument == instrument)
+                .mapping(instrument)
                 .cloned()
                 .context("unmapped T-Bank instrument");
         }
@@ -1378,10 +1378,11 @@ impl DataClientFactory for TBankDataClientFactory {
                 .as_any()
                 .downcast_ref::<TBankCachedMarketDataConfig>()
             {
-                anyhow::ensure!(
-                    !value.history.offline || value.universe.is_none(),
-                    "offline T-Bank history cannot refresh a live instrument provider"
-                );
+                if value.history.offline
+                    && let Some(universe) = &value.universe
+                {
+                    universe.validate_offline_bars(&value.base.instruments)?;
+                }
                 (
                     &value.base,
                     value.universe.clone(),
@@ -1441,6 +1442,11 @@ impl DataClientFactory for TBankDataClientFactory {
             RussianHistoryDataClient::new(ClientId::from(name), provider, selections, instruments)?;
         client.historical_terms = terms;
         client.install_calendars(calendars)?;
+        // Validate mappings and calendar boards above, then remove the network-backed
+        // provider before connect or a definition subscription can trigger a refresh.
+        if history_cache.as_ref().is_some_and(|policy| policy.offline) {
+            client.instruments = None;
+        }
         client.history_cache = history_cache;
         Ok(Box::new(client))
     }

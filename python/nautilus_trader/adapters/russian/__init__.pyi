@@ -309,6 +309,8 @@ class TBankHistoryClient:
         end: datetime.datetime,
         *,
         max_requests: int,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
     ) -> typing.Awaitable[TBankCandleHistory]: ...
     def dated_history(
         self,
@@ -318,6 +320,8 @@ class TBankHistoryClient:
         end: datetime.datetime,
         *,
         max_requests: int,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
     ) -> typing.Awaitable[list[tuple[str, str, TBankCandleHistory]]]: ...
     def bars(
         self,

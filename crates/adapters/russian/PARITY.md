@@ -99,9 +99,22 @@ config = TBankDataClientConfig(
 builder = builder.add_data_client(None, TBankDataClientFactory(), config)
 ```
 
-Offline replay requires a fixed mapping. It rejects live instrument providers,
-live subscriptions and missing observations. Online requests with a provider
-use its published terms when available. Archive publication rejects conflicting
+For a window with lot or tick changes, pass the same
+`TBankInstrumentProvider(manifests, terms_json)` as `provider` in the online
+and offline configurations. The client checks the UID, precision, lot and
+calendar board against the manifest. Each interval uses the terms visible at
+the candle start. An offline node uses the manifest for validation only and
+does not refresh or publish current instrument definitions.
+
+`TBankHistoryClient.history` and `dated_history` accept the same
+`cache_directory` and `offline` keywords. Use `dated_history` with that
+provider to retrieve each segment's terms ID, source digest and candle archive.
+The request budget covers all segments. Missing segments, off-grid prices and
+terms changes within a candle fail the entire request, including limited reads.
+
+Offline replay also supports fixed mappings without a provider. It rejects
+current-only providers, live subscriptions and missing observations.
+Archive publication rejects conflicting
 observations and pages received before the requested interval closed.
 Keep the original digest separately for verification. A cache hit replays a
 particular observation and may omit later revisions.

@@ -1228,28 +1228,34 @@ def test_schedule_archive_verifies_publication_and_request_offline() -> None:
         restore(altered, hashlib.sha256(altered).hexdigest(), **request)
 
 
-def _candle_archive(receipt_offset: int = 123):
+def _candle_archive(
+    receipt_offset: int = 123,
+    *,
+    minute: int = 0,
+    lot: str = "10",
+    precision: int = 2,
+):
     bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
-    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
-    end = datetime(2026, 3, 16, 7, 2, tzinfo=UTC)
+    start = datetime(2026, 3, 16, 7, minute, tzinfo=UTC)
+    end = datetime(2026, 3, 16, 7, minute + 2, tzinfo=UTC)
     received = int(end.timestamp()) * 1_000_000_000 + receipt_offset
-    mapping = RussianBarMapping(bar_type, 2, 0, "10")
+    mapping = RussianBarMapping(bar_type, precision, 0, lot)
     metadata = json.dumps(
         [
             "Sandbox",
             "share-uid",
             str(bar_type),
-            2,
+            precision,
             0,
-            "10",
-            "2026-03-16T07:00:00Z",
-            "2026-03-16T07:02:00Z",
+            lot,
+            start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            end.strftime("%Y-%m-%dT%H:%M:%SZ"),
         ],
         separators=(",", ":"),
     ).encode()
 
     row = {
-        "time": "2026-03-16T07:00:00Z",
+        "time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "isComplete": True,
         "volume": "3",
         **{field: {"units": "100"} for field in ("open", "high", "low", "close")},
@@ -1352,6 +1358,47 @@ def test_tbank_offline_config_rejects_live_provider_and_missing_cache(tmp_path: 
         )
 
 
+def _dated_share_provider(change: int, tick: str = "0.01") -> TBankInstrumentProvider:
+    symbol = "SBER-TQBR.MOEX"
+
+    manifest = {
+        "mapping": {
+            "instrument": symbol,
+            "uid": SHARE["uid"],
+            "price_precision": 2,
+            "size_precision": 0,
+            "lot_size": 10,
+        },
+        "family": "share",
+        "position_uid": SHARE["positionUid"],
+        "ticker": SHARE["ticker"],
+        "class_code": SHARE["classCode"],
+        "exchange": SHARE["exchange"],
+        "isin": SHARE["isin"],
+    }
+
+    terms = [
+        {
+            "id": name,
+            "instrument": symbol,
+            "effective_from": effective,
+            "effective_to": expiry,
+            "available_at": effective,
+            "source_sha256": "a" * 64,
+            "money": {
+                "currency": "RUB",
+                "lot_size": lot,
+                "quantity_increment": "1",
+                "price_increment": tick if name == "new" else "0.01",
+                "quotation": "CurrencyPerUnit",
+                "margin": {},
+            },
+        }
+        for name, effective, expiry, lot in [("old", 1, change, "10"), ("new", change, None, "1")]
+    ]
+    return TBankInstrumentProvider([json.dumps(manifest)], json.dumps(terms))
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("uid", ["share-uid", "other-uid"])
@@ -1373,6 +1420,14 @@ async def test_tbank_live_node_reads_only_matching_candle_archive(tmp_path: Path
 
     assert config.cache_directory == tmp_path
     assert config.offline is True
+    received, failure = await _request_cached_bars(config, history.start, history.end, 1)
+    matched = uid == history.instrument_id
+    error = "historical bar request failed: offline T-Bank historical cache miss"
+    assert failure == (None if matched else error)
+    assert received == (history.replay() if matched else [])
+
+
+async def _request_cached_bars(config, start, end, limit):
     received = []
     completed = []
 
@@ -1380,9 +1435,9 @@ async def test_tbank_live_node_reads_only_matching_candle_archive(tmp_path: Path
         def on_start(self):
             self.request_id = self.request_bars(
                 BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"),
-                start=history.start,
-                end=history.end,
-                limit=1,
+                start=start,
+                end=end,
+                limit=limit,
                 client_id=TBANK_CLIENT_ID,
             )
 
@@ -1406,13 +1461,123 @@ async def test_tbank_live_node_reads_only_matching_candle_archive(tmp_path: Path
     timeout = asyncio.get_running_loop().call_later(5, handle.stop)
     try:
         await node.run_async()
-        matched = uid == history.instrument_id
-        error = "historical bar request failed: offline T-Bank historical cache miss"
-        assert completed == [(reader.request_id, True, None if matched else error)]
-        assert received == (history.replay() if matched else [])
+        (result,) = completed
+        assert result[:2] == (reader.request_id, True)
+        return received, result[2]
     finally:
         timeout.cancel()
         node.dispose()
+
+
+def _dated_candle_archives() -> tuple[TBankCandleHistory, TBankCandleHistory]:
+    archive, digest, request, _, _ = _candle_archive()
+    first = TBankCandleHistory.from_archive(archive, digest, **request)
+    archive, digest, request, _, _ = _candle_archive(minute=2, lot="1", precision=3)
+    second = TBankCandleHistory.from_archive(archive, digest, **request)
+    return first, second
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_dated_tbank_cache_rechecks_price_grid_after_revision(tmp_path: Path) -> None:
+    """
+    Reject a cached price off the revised tick grid at unchanged precision.
+    """
+    first, second = _dated_candle_archives()
+    first.publish_to_cache(tmp_path)
+    second.publish_to_cache(tmp_path)
+    change = int(first.end.timestamp()) * 10**9
+
+    config = TBankDataClientConfig(
+        [(first.mapping, first.instrument_id)],
+        "sandbox",
+        "test-token",
+        provider=_dated_share_provider(change, "0.003"),
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    received, failure = await _request_cached_bars(config, first.start, second.end, None)
+    assert received == []
+    assert "off published tick grid" in failure
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 1])
+async def test_dated_tbank_cache_matches_live_node_across_lot_change(
+    tmp_path: Path,
+    limit: int | None,
+) -> None:
+    """
+    Verify two archive identities and the full interval before taking a tail.
+    """
+    bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
+    first, second = _dated_candle_archives()
+    second.publish_to_cache(tmp_path)
+    change = int(first.end.timestamp()) * 10**9
+    provider = _dated_share_provider(change, "0.001")
+    client = TBankHistoryClient("sandbox", "test-token")
+    options = {"cache_directory": tmp_path, "offline": True}
+
+    config = TBankDataClientConfig(
+        [(first.mapping, first.instrument_id)],
+        "sandbox",
+        "test-token",
+        provider=provider,
+        **options,
+    )
+
+    assert config.provider is not None
+    with pytest.raises(ValueError, match="bar mapping conflicts"):
+        TBankDataClientConfig(
+            [(first.mapping, "other-uid")],
+            "sandbox",
+            "test-token",
+            provider=provider,
+            **options,
+        )
+
+    async def read(budget):
+        return await client.dated_history(
+            provider,
+            bar_type,
+            first.start,
+            second.end,
+            max_requests=budget,
+            **options,
+        )
+
+    with pytest.raises(RuntimeError, match="offline T-Bank historical cache miss"):
+        await read(2)
+    received, failure = await _request_cached_bars(config, first.start, second.end, limit)
+    assert received == []
+    assert failure == "historical bar request failed: offline T-Bank historical cache miss"
+
+    first.publish_to_cache(tmp_path)
+    with pytest.raises(RuntimeError, match="budget"):
+        await read(1)
+    records = await read(2)
+    assert [(name, digest) for name, digest, _ in records] == [
+        ("old", "a" * 64),
+        ("new", "a" * 64),
+    ]
+    expected = first.replay() + second.replay()
+    assert [bar.volume.as_decimal() for bar in expected] == [30, 3]
+    assert [bar.open.precision for bar in expected] == [2, 3]
+    assert [bar for _, _, history in records for bar in history.replay()] == expected
+    received, failure = await _request_cached_bars(config, first.start, second.end, limit)
+    assert failure is None
+    assert received == (expected if limit is None else expected[-limit:])
+    fixed = await client.history(
+        first.instrument_id,
+        first.mapping,
+        first.start,
+        first.end,
+        max_requests=1,
+        **options,
+    )
+    assert fixed.to_archive() == first.to_archive()
 
 
 @pytest.mark.asyncio
@@ -1438,47 +1603,11 @@ async def test_history_rejects_lot_change_inside_hour_before_io() -> None:
     Refuse to convert an hourly candle using two lot sizes.
     """
     client = TBankHistoryClient("sandbox", "test-token")
-    symbol = "SBER-TQBR.MOEX"
-
-    manifest = {
-        "mapping": {
-            "instrument": symbol,
-            "uid": SHARE["uid"],
-            "price_precision": 2,
-            "size_precision": 0,
-            "lot_size": 10,
-        },
-        "family": "share",
-        "position_uid": SHARE["positionUid"],
-        "ticker": SHARE["ticker"],
-        "class_code": SHARE["classCode"],
-        "exchange": SHARE["exchange"],
-        "isin": SHARE["isin"],
-    }
-
     start = datetime(2026, 3, 16, 7, tzinfo=UTC)
     end = datetime(2026, 3, 16, 8, tzinfo=UTC)
     change = (int(start.timestamp()) + 1800) * 1_000_000_000
-    terms = [
-        {
-            "id": name,
-            "instrument": symbol,
-            "effective_from": effective,
-            "effective_to": expiry,
-            "available_at": effective,
-            "source_sha256": "a" * 64,
-            "money": {
-                "currency": "RUB",
-                "lot_size": lot,
-                "quantity_increment": "1",
-                "price_increment": "0.01",
-                "quotation": "CurrencyPerUnit",
-                "margin": {},
-            },
-        }
-        for name, effective, expiry, lot in [("old", 1, change, "10"), ("new", change, None, "1")]
-    ]
-    provider = TBankInstrumentProvider([json.dumps(manifest)], json.dumps(terms))
+    provider = _dated_share_provider(change)
+    symbol = "SBER-TQBR.MOEX"
     bar_type = BarType.from_str(f"{symbol}-1-HOUR-LAST-EXTERNAL")
     with pytest.raises(RuntimeError, match="dated terms change inside a candle"):
         await client.dated_history(provider, bar_type, start, end, max_requests=2)

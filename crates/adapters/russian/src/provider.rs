@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
+    BarMapping,
     catalog::{CatalogIdentity, InstrumentCatalog},
     common::segment,
     live_instruments,
@@ -1331,8 +1332,37 @@ impl TBankInstrumentUniverse {
         self.manifests.iter().map(|m| &m.mapping)
     }
 
+    pub(crate) fn mapping(&self, id: InstrumentId) -> Option<&MarketMapping> {
+        self.positions
+            .get(&id)
+            .map(|&index| &self.manifests[index].mapping)
+    }
+
     pub(crate) fn class_code(&self, id: InstrumentId) -> anyhow::Result<&str> {
         Ok(&self.manifest(&id)?.class_code)
+    }
+
+    pub(crate) fn validate_offline_bars(
+        &self,
+        instruments: &[(BarMapping, String)],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.historical_terms().is_some(),
+            "offline T-Bank history cannot refresh a live instrument provider"
+        );
+        anyhow::ensure!(
+            !instruments.is_empty(),
+            "offline history requires bar mappings"
+        );
+
+        for (mapping, uid) in instruments {
+            let current = MarketMapping::from_bar(*mapping, uid)?;
+            anyhow::ensure!(
+                self.mapping(current.instrument) == Some(&current),
+                "bar mapping conflicts with instrument provider"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn historical_terms(&self) -> Option<Arc<TermsBook>> {
@@ -1644,6 +1674,8 @@ pub(crate) mod tests {
         let universe = TBankInstrumentUniverse::from_listings(&rows, at).unwrap();
         let id = InstrumentId::from("KZTRUB_TOM-CETS.MOEX");
         assert_eq!(universe.mappings().nth(1).unwrap().instrument, id);
+        assert_eq!(universe.mapping(id), universe.mappings().nth(1));
+        assert!(universe.mapping(InstrumentId::from("OTHER.MOEX")).is_none());
         let pair = universe
             .load_reference(id, json!({"instrument":row}), at)
             .unwrap();

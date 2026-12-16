@@ -1002,7 +1002,11 @@ impl PyTBankHistoryClient {
     }
 
     /// Fetch fully contained bars and retain all source responses for offline verification.
-    #[pyo3(signature = (instrument_id, mapping, start, end, *, max_requests))]
+    #[pyo3(signature = (instrument_id, mapping, start, end, *, max_requests, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit request bounds, budget and cache policy"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankCandleHistory]", imports = ("typing",)))]
     fn history<'py>(
         &self,
@@ -1012,15 +1016,38 @@ impl PyTBankHistoryClient {
         start: Timestamp,
         end: Timestamp,
         max_requests: usize,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
+        let policy = history_cache_policy("T-Bank", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = client
-                .history(&instrument_id, mapping.inner, start, end, max_requests)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let inner = match policy {
+                #[cfg(unix)]
+                Some(policy) => {
+                    client
+                        .cached_history(
+                            &policy.cache,
+                            &instrument_id,
+                            mapping.inner,
+                            start,
+                            end,
+                            max_requests,
+                            policy.offline,
+                        )
+                        .await
+                }
+                #[cfg(not(unix))]
+                Some(_) => return Err(to_pyvalue_err("historical disk cache requires Unix")),
+                None => {
+                    client
+                        .history(&instrument_id, mapping.inner, start, end, max_requests)
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(PyTBankCandleHistory {
                 inner,
                 environment: client.environment(),
@@ -1034,7 +1061,11 @@ impl PyTBankHistoryClient {
 
     /// Resolve lot and tick changes from a provider with explicitly dated definitions.
     /// Return the terms ID, source SHA-256 and verified history for each request window.
-    #[pyo3(signature = (provider, bar_type, start, end, *, max_requests))]
+    #[pyo3(signature = (provider, bar_type, start, end, *, max_requests, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit request bounds, budget and cache policy"
+    )]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[str, str, TBankCandleHistory]]]", imports = ("typing",)))]
     fn dated_history<'py>(
         &self,
@@ -1044,6 +1075,8 @@ impl PyTBankHistoryClient {
         start: Timestamp,
         end: Timestamp,
         max_requests: usize,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         try_datetime_to_unix_nanos(start).map_err(to_pyvalue_err)?;
         try_datetime_to_unix_nanos(end).map_err(to_pyvalue_err)?;
@@ -1053,8 +1086,7 @@ impl PyTBankHistoryClient {
             .ok_or_else(|| to_pyvalue_err("dated instrument definitions required"))?;
         let market = provider
             .universe
-            .mappings()
-            .find(|m| m.instrument == bar_type.instrument_id())
+            .mapping(bar_type.instrument_id())
             .ok_or_else(|| to_pyvalue_err("bar instrument outside provider inventory"))?;
         let mapping = BarMapping {
             bar_type,
@@ -1063,12 +1095,34 @@ impl PyTBankHistoryClient {
             volume_multiplier: Decimal::from(market.lot_size),
         };
         let uid = market.uid.clone();
+        let policy = history_cache_policy("T-Bank", cache_directory, offline)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let windows = client
-                .dated_history(&uid, mapping, &book, start, end, max_requests)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let windows = match policy {
+                #[cfg(unix)]
+                Some(policy) => {
+                    client
+                        .cached_dated_history(
+                            &policy.cache,
+                            &uid,
+                            mapping,
+                            &book,
+                            start,
+                            end,
+                            max_requests,
+                            policy.offline,
+                        )
+                        .await
+                }
+                #[cfg(not(unix))]
+                Some(_) => return Err(to_pyvalue_err("historical disk cache requires Unix")),
+                None => {
+                    client
+                        .dated_history(&uid, mapping, &book, start, end, max_requests)
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(windows
                 .into_iter()
                 .map(|(window, inner)| {
@@ -1561,19 +1615,22 @@ impl TBankDataClientConfig {
         cache_directory: Option<PathBuf>,
         offline: bool,
     ) -> PyResult<Self> {
-        if offline && provider.is_some() {
-            return Err(to_pyvalue_err(
-                "offline T-Bank history cannot refresh a live instrument provider",
-            ));
+        let instruments: Vec<_> = instruments
+            .into_iter()
+            .map(|(mapping, uid)| (mapping.inner, uid))
+            .collect();
+
+        if offline && let Some(source) = &provider {
+            source
+                .universe
+                .validate_offline_bars(&instruments)
+                .map_err(to_pyvalue_err)?;
         }
         Ok(Self {
             history: history_cache_policy("T-Bank", cache_directory, offline)?,
             calendars: checked_calendars(calendars)?,
             provider,
-            instruments: instruments
-                .into_iter()
-                .map(|(mapping, uid)| (mapping.inner, uid))
-                .collect(),
+            instruments,
             environment: parse_tbank_environment(environment)?,
             token: token.into(),
             timeout_secs,
