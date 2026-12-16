@@ -39,7 +39,9 @@ use nautilus_model::{
     accounts::AccountAny,
     data::BarType,
     enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
-    events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
+    events::{
+        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
+    },
     financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
@@ -214,6 +216,42 @@ pub(crate) fn retained_replacement_updates(
         updates.push(event);
     }
     Ok(updates)
+}
+
+/// Validate startup on an owned copy. Only `ExecutionEngine` publishes events.
+pub(crate) fn project_replacement(
+    journal: &OrderJournal,
+    request: UUID4,
+    order: &mut OrderAny,
+    report: &OrderStatusReport,
+) -> anyhow::Result<()> {
+    if matches!(
+        order.status(),
+        OrderStatus::Initialized | OrderStatus::Released
+    ) {
+        let initial = journal.submission_intent(request)?;
+        let submitted = if order.status() == OrderStatus::Released {
+            initial.release_submission().filter(|event| {
+                matches!(order.last_event(),
+                OrderEventAny::Released(release) if event.causation_id == Some(release.event_id))
+            })
+        } else {
+            crate::recovery::retained_submission(journal, order, report)?
+        }
+        .context("missing retained submission before replacement")?;
+        order.apply(OrderEventAny::Submitted(submitted))?;
+    }
+
+    if order.status() == OrderStatus::Submitted {
+        let first = crate::recovery::original_acceptance(journal, order, report)?
+            .context("missing original acceptance before replacement")?;
+        order.apply(OrderEventAny::Accepted(first))?;
+    }
+
+    for update in retained_replacement_updates(journal, request, order)? {
+        order.apply(update)?;
+    }
+    crate::recovery::verify_order_report_identity(order, order.trader_id(), report)
 }
 
 pub(crate) fn confirmed_updates(
@@ -2113,9 +2151,15 @@ impl ExecutionClient for TBankReconciliationClient {
         if let Some(mode) = &self.sandbox {
             let cache = mode.cache.try_borrow()?;
 
-            for id in inner.journal().requests() {
+            for report in &orders {
+                let order_id = report
+                    .client_order_id
+                    .context("missing retained cash order identity")?;
+                let id = inner
+                    .journal()
+                    .request_for_client(order_id)
+                    .context("missing retained cash request")?;
                 let intent = inner.journal().submission_intent(id)?;
-                let order_id = intent.client_order_id();
                 if intent.direct_submission().is_some()
                     || intent.bracket_submission.is_some()
                     || intent.list_submission().is_some()
@@ -2138,13 +2182,12 @@ impl ExecutionClient for TBankReconciliationClient {
                     cache.client_id(&order_id) == Some(&self.id),
                     "replacement recovery routing mismatch"
                 );
-                let cached = cache.try_order_owned(&order_id)?;
+                let mut cached = cache.try_order_owned(&order_id)?;
                 anyhow::ensure!(
-                    cached.trader_id() == mode.trader && cached.account_id() == Some(self.account),
+                    cached.trader_id() == mode.trader && report.account_id == self.account,
                     "replacement recovery account mismatch"
                 );
-
-                retained_replacement_updates(inner.journal(), id, &cached)?;
+                project_replacement(inner.journal(), id, &mut cached, report)?;
             }
         }
         facts.sort_by_cached_key(|fact| {
@@ -2160,6 +2203,14 @@ impl ExecutionClient for TBankReconciliationClient {
             option_deliveries: Vec::new(),
         }))
     }
+    fn retained_original_acceptance(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderAccepted>> {
+        crate::recovery::original_acceptance(self.inner.try_lock()?.journal(), order, report)
+    }
+
     fn retained_order_updates(
         &self,
         order: &OrderAny,
@@ -2227,10 +2278,10 @@ impl ExecutionClient for TBankReconciliationClient {
             "expected sandbox cash bracket"
         );
         let journal = owner.journal();
-        let intent = journal
+        let request = journal
             .request_for_client(order.client_order_id())
-            .and_then(|id| journal.order(id))
-            .context("missing retained bracket intent")?;
+            .context("missing retained bracket request")?;
+        let intent = journal.submission_intent(request)?;
         anyhow::ensure!(
             intent.bracket_submission.is_some(),
             "missing bracket submission"

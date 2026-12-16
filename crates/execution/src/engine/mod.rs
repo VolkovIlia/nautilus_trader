@@ -1394,7 +1394,7 @@ impl ExecutionEngine {
                 let order = cache
                     .order(&id)
                     .ok_or_else(|| anyhow::anyhow!("missing native retained order {id}"))?;
-                let mut restored;
+                let mut submitted;
                 let order = if order.status() == OrderStatus::Released
                     || order.status() == OrderStatus::Initialized
                 {
@@ -1457,11 +1457,48 @@ impl ExecutionEngine {
                         "invalid retained submission for {id}"
                     );
                     let event = OrderEventAny::Submitted(submission);
-                    restored = order.cloned();
-                    restored.apply(event.clone())?;
+                    submitted = order.cloned();
+                    submitted.apply(event.clone())?;
                     planned.push((id, event, OrderStatus::Submitted));
-                    &restored
-                } else if let Some(venue) = order.venue_order_id()
+                    &submitted
+                } else {
+                    &*order
+                };
+                // A restart may precede the first acceptance in the native cache
+                // even though the broker has confirmed multiple replacements.
+                let mut accepted;
+                let order = if order.status() == OrderStatus::Submitted
+                    && let Some(first) =
+                        client.client.retained_original_acceptance(order, report)?
+                {
+                    anyhow::ensure!(
+                        first.reconciliation
+                            && first.trader_id == order.trader_id()
+                            && first.strategy_id == order.strategy_id()
+                            && first.client_order_id == id
+                            && first.instrument_id == order.instrument_id()
+                            && first.account_id == report.account_id
+                            && order.account_id() == Some(first.account_id)
+                            && order.venue_order_id().is_none()
+                            && first.ts_event >= order.ts_last()
+                            && first.ts_event <= first.ts_init
+                            && first.ts_event <= report.ts_init
+                            && by_venue.insert(first.venue_order_id)
+                            && cache
+                                .client_order_id(&first.venue_order_id)
+                                .is_none_or(|owner| *owner == id),
+                        "invalid retained original acceptance for {id}"
+                    );
+                    accepted = order.clone();
+                    let event = OrderEventAny::Accepted(first);
+                    accepted.apply(event.clone())?;
+                    planned.push((id, event, OrderStatus::Accepted));
+                    &accepted
+                } else {
+                    order
+                };
+                let restored;
+                let order = if let Some(venue) = order.venue_order_id()
                     && venue != report.venue_order_id
                 {
                     anyhow::ensure!(
@@ -1478,8 +1515,8 @@ impl ExecutionEngine {
                             ),
                         "invalid retained replacement target {id}"
                     );
-                    let updates = client.client.retained_order_updates(&order, report)?;
-                    restored = project_retained_updates(&cache, &order, report, &updates)?;
+                    let updates = client.client.retained_order_updates(order, report)?;
+                    restored = project_retained_updates(&cache, order, report, &updates)?;
                     for update in updates {
                         if let Some(alias) = update.venue_order_id
                             && alias != report.venue_order_id
@@ -1493,7 +1530,7 @@ impl ExecutionEngine {
                     }
                     &restored
                 } else {
-                    &*order
+                    order
                 };
                 anyhow::ensure!(
                     client.account_id == report.account_id

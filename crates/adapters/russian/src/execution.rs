@@ -2107,7 +2107,7 @@ impl SandboxOrderClient {
         let order = journal
             .order(request)
             .context("missing retained release intent")?;
-        let Some(event) = order.release_submission() else {
+        let Some(event) = journal.submission_intent(request)?.release_submission() else {
             return Ok(None);
         };
         let observed = journal

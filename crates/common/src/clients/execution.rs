@@ -24,7 +24,7 @@ use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_rea
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
-    events::{AccountState, OrderSubmitted, OrderUpdated},
+    events::{AccountState, OrderAccepted, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -568,6 +568,20 @@ pub trait ExecutionClient {
                 facts,
                 option_deliveries: Vec::new(),
             }))
+    }
+
+    /// Recover the original acceptance when a submitted limit has since
+    /// been replaced. The complete venue ID chain must also be available
+    /// through `retained_order_updates`.
+    ///
+    /// # Errors
+    /// Returns an error if the original acceptance cannot be verified.
+    fn retained_original_acceptance(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderAccepted>> {
+        Ok(None)
     }
 
     /// Return missing confirmed venue replacements from the retained broker journal.

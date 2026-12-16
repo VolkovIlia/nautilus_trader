@@ -53,7 +53,7 @@ use nautilus_core::{Params, UnixNanos};
 use nautilus_model::{
     accounts::AccountAny,
     enums::{LiquiditySide, OmsType},
-    events::{AccountState, OrderSubmitted, OrderUpdated},
+    events::{AccountState, OrderAccepted, OrderSubmitted, OrderUpdated},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
     },
@@ -562,6 +562,16 @@ impl ExecutionClient for LiveExecutionClient {
         .await
     }
 
+    fn retained_original_acceptance(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderAccepted>> {
+        self.client
+            .try_borrow()?
+            .retained_original_acceptance(order, report)
+    }
+
     fn retained_order_updates(
         &self,
         order: &OrderAny,
@@ -841,6 +851,18 @@ mod tests {
 
     #[async_trait(?Send)]
     impl ExecutionClient for ReportExecutionClient {
+        fn retained_original_acceptance(
+            &self,
+            order: &OrderAny,
+            report: &OrderStatusReport,
+        ) -> anyhow::Result<Option<OrderAccepted>> {
+            anyhow::ensure!(
+                report.client_order_id == Some(order.client_order_id()),
+                "original acceptance mismatch"
+            );
+            self.report_result(None, 16)
+        }
+
         fn retained_direct_submission(
             &self,
             order: &OrderAny,
@@ -1104,6 +1126,10 @@ mod tests {
             .retained_undispatched_list_members(&order, &report)
             .unwrap();
         assert_eq!(calls.get(), 15);
+        client
+            .retained_original_acceptance(&order, &report)
+            .unwrap();
+        assert_eq!(calls.get(), 31);
     }
 
     #[rstest]

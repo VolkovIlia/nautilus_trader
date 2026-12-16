@@ -39,9 +39,7 @@ pub(crate) fn undispatched_members(
     let request = journal
         .request_for_client(order.client_order_id())
         .context("missing retained list head")?;
-    let intent = journal
-        .order(request)
-        .context("missing retained list intent")?;
+    let intent = journal.submission_intent(request)?;
 
     if intent.list_tail.is_empty() {
         return Ok(Vec::new());

@@ -562,9 +562,9 @@ fn deny(commands: &[Arc<SubmitOrder>], sender: &EventSender<ExecutionEvent>) {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::clock::VirtualClock;
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
     use nautilus_execution::engine::ExecutionEngine;
-    use nautilus_model::identifiers::OrderListId;
+    use nautilus_model::identifiers::{OrderListId, VenueOrderId};
 
     use super::*;
     use crate::{
@@ -586,6 +586,11 @@ mod tests {
         let account = recovery::tests::working_account(production);
         let (cache, cmd) = crate::order_list::tests::cash_pair(client, terms.instrument);
         let trader = cmd.trader_id;
+        let initialized: Vec<_> = cmd
+            .order_inits
+            .iter()
+            .map(|init| cache.try_order_owned(&init.client_order_id).unwrap())
+            .collect();
         let legs: Vec<_> = crate::order_list::list_commands(
             &cache,
             Environment::Sandbox,
@@ -950,6 +955,100 @@ mod tests {
                 );
             }
             target = request;
+        }
+        // Restore from either side of the submission boundary without ever
+        // installing a synthetic acceptance for the final venue ID.
+        for submitted in [false, true] {
+            let adapter = reopen();
+            let mut fresh = Cache::default();
+            {
+                let owner = adapter.inner.try_lock().unwrap();
+                let journal = owner.journal();
+                reports[0] = crate::reports::order_report(
+                    account,
+                    journal.order(target).unwrap(),
+                    journal.latest(target).unwrap(),
+                )
+                .unwrap();
+
+                for initial in &initialized {
+                    let mut order = initial.clone();
+                    if submitted && order.client_order_id() == legs[0].client_order_id {
+                        let event = recovery::retained_submission(journal, &order, &reports[0])
+                            .unwrap()
+                            .unwrap();
+                        order.apply(OrderEventAny::Submitted(event)).unwrap();
+                    }
+                    fresh.add_order(order, None, Some(client), true).unwrap();
+                }
+                fresh.add_order_list(cmd.order_list.clone()).unwrap();
+                let mut preview = fresh.try_order_owned(&legs[0].client_order_id).unwrap();
+                project_replacement(journal, target, &mut preview, &reports[0]).unwrap();
+                assert_eq!(preview.venue_order_id(), Some(reports[0].venue_order_id));
+                assert_eq!(preview.quantity(), reports[0].quantity);
+            }
+            let fresh = Rc::new(RefCell::new(fresh));
+            let mut clock = VirtualClock::new();
+            clock.advance_time(30.into(), true);
+            let clock = Rc::new(RefCell::new(clock));
+            let adapter = adapter
+                .with_sandbox(
+                    &TBankSandboxExecutionConfig {
+                        reconciliation: config.clone(),
+                        terms: vec![terms.clone()],
+                        max_age_ns: 30,
+                    },
+                    trader,
+                    CacheView::new(fresh.clone()),
+                    clock.clone(),
+                )
+                .unwrap();
+            let mut engine = ExecutionEngine::new(clock, fresh.clone(), None);
+            engine.register_client(Box::new(adapter)).unwrap();
+
+            let mut forged = reports.clone();
+            forged[0].price = Some(Price::from("99.00"));
+            assert!(
+                engine
+                    .recover_retained_order_acceptance(client, &forged, &[])
+                    .is_err()
+            );
+            assert_eq!(
+                fresh
+                    .borrow()
+                    .order(&legs[0].client_order_id)
+                    .unwrap()
+                    .events_ref()
+                    .len(),
+                if submitted { 2 } else { 1 }
+            );
+
+            for _ in 0..2 {
+                engine
+                    .recover_retained_order_acceptance(client, &reports, &[])
+                    .unwrap();
+                engine
+                    .recover_retained_order_terminal(client, &reports)
+                    .unwrap();
+                let fresh = fresh.borrow();
+                let first = fresh.order(&legs[0].client_order_id).unwrap();
+                assert_eq!(first.events_ref().len(), 5);
+                assert!(
+                    matches!(&first.events_ref()[2], OrderEventAny::Accepted(event) if event.venue_order_id == VenueOrderId::from("V0"))
+                );
+                assert_eq!(first.venue_order_id(), Some(reports[0].venue_order_id));
+                assert_eq!(first.quantity(), reports[0].quantity);
+                assert_eq!(first.price(), reports[0].price);
+                let peer = fresh.order(&legs[1].client_order_id).unwrap();
+                assert_eq!(
+                    peer.status(),
+                    if dispatched == 1 {
+                        OrderStatus::Denied
+                    } else {
+                        OrderStatus::Accepted
+                    }
+                );
+            }
         }
     }
 }

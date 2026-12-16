@@ -871,9 +871,13 @@ for cancellation without fills and the successor for matching price and
 lots. It applies the missing native updates in order, starting at the
 cached venue ID. An unknown outcome blocks new admission. A restart
 never resends the replacement. The execution client supplies journaled
-updates to ExecutionEngine through `retained_order_updates`. The engine
-validates each update on a copy and checks all reports and execution
-quantities before applying the missing events. A client with no journal
+updates to ExecutionEngine through `retained_order_updates`. If the native
+cache predates the first acceptance, `retained_original_acceptance`
+restores the original venue ID from the unfilled canceled predecessor.
+The original submission must match the native initialization or release.
+A changed list head retains the evidence for any undispatched members.
+The engine validates each update on a copy and checks all reports and
+execution quantities before applying the missing events. A client with no journal
 evidence cannot change the cached venue identity during startup.
 
 In the sandbox, an OFZ 26238 buy was repriced and resized from one to two

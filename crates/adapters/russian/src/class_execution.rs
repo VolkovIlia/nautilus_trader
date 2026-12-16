@@ -31,7 +31,9 @@ use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
     enums::{AccountType, OmsType, OrderSide, OrderStatus},
-    events::{AccountState, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated},
+    events::{
+        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
+    },
     financial::{DatedTerms, QuantityUnit, QuoteConvention, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TraderId, Venue, VenueOrderId,
@@ -52,9 +54,9 @@ use crate::{
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
-        TBankSandboxExecutionConfig, cancel_all_targets, retained_replacement_updates,
-        submission_covers_query, submission_owns_order, validate_cancel_batch,
-        validate_cancel_targets,
+        TBankSandboxExecutionConfig, cancel_all_targets, project_replacement,
+        retained_replacement_updates, submission_covers_query, submission_owns_order,
+        validate_cancel_batch, validate_cancel_targets,
     },
     live_instruments,
     orders::{OrderInstruction, PreparedOrder},
@@ -638,9 +640,7 @@ fn verify_class_working_orders(
                     "class replacement recovery ownership mismatch"
                 );
 
-                for update in retained_replacement_updates(journal, request, &order)? {
-                    order.apply(update)?;
-                }
+                project_replacement(journal, request, &mut order, report)?;
             }
         }
 
@@ -1185,6 +1185,14 @@ impl ExecutionClient for ClassExecutionClient {
     fn settles_contract_expirations(&self) -> bool {
         true
     }
+    fn retained_original_acceptance(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderAccepted>> {
+        crate::recovery::original_acceptance(self.owner.try_lock()?.journal(), order, report)
+    }
+
     fn retained_order_updates(
         &self,
         order: &OrderAny,

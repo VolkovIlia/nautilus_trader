@@ -6,11 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use nautilus_common::cache::Cache;
-use nautilus_core::{Params, UUID4, UnixNanos};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::{AccountState, OrderEventAny, OrderFilled, OrderSubmitted},
+    events::{AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
     },
@@ -36,7 +36,7 @@ pub(crate) fn retained_submission(
         .request_for_client(order.client_order_id())
         .context("missing retained request")?;
     let intent = journal.order(request).context("missing retained intent")?;
-    let Some(event) = intent.retained_event(order)? else {
+    let Some(event) = journal.submission_intent(request)?.retained_event(order)? else {
         return Ok(None);
     };
     let observed = journal
@@ -49,6 +49,94 @@ pub(crate) fn retained_submission(
         "broker report differs from retained submission"
     );
     Ok(Some(event))
+}
+
+/// A submitted order has no venue alias yet. Only a confirmed replacement
+/// chain can establish that the current report belongs to a successor.
+pub(crate) fn original_acceptance(
+    journal: &OrderJournal,
+    order: &OrderAny,
+    report: &OrderStatusReport,
+) -> anyhow::Result<Option<OrderAccepted>> {
+    let request = journal
+        .request_for_client(order.client_order_id())
+        .context("missing retained acceptance request")?;
+
+    if journal.replacement_target(request).is_none() {
+        return Ok(None);
+    }
+    journal.require_consistent_executions()?;
+    let initial = journal.submission_intent(request)?;
+    let submitted = if let Some(event) = initial.release_submission() {
+        anyhow::ensure!(
+            matches!(order.events_ref(), [.., OrderEventAny::Released(release), OrderEventAny::Submitted(_)]
+                if event.causation_id == Some(release.event_id)),
+            "replacement submission does not follow its local release"
+        );
+        event
+    } else {
+        initial
+            .retained_event(order)?
+            .context("missing original submission for replacement")?
+    };
+    anyhow::ensure!(
+        journal.unconfirmed_replacement().is_none()
+            && journal.request_for_venue(report.venue_order_id.as_str()) == Some(request)
+            && order.status() == OrderStatus::Submitted
+            && order.venue_order_id().is_none()
+            && order.last_event() == &OrderEventAny::Submitted(submitted)
+            && submitted.account_id == report.account_id
+            && submitted.trader_id == order.trader_id()
+            && submitted.strategy_id == order.strategy_id(),
+        "unverified original submission for replacement"
+    );
+    let current = journal
+        .order(request)
+        .context("missing confirmed replacement")?;
+    let mut expected = order_report(
+        report.account_id,
+        current,
+        journal
+            .latest(request)
+            .context("missing replacement status")?,
+    )?;
+    expected.report_id = report.report_id;
+    anyhow::ensure!(
+        &expected == report,
+        "replacement report differs from journal"
+    );
+    let prior = order_report(
+        report.account_id,
+        initial,
+        journal
+            .latest(initial.request_id())
+            .context("missing original order status")?,
+    )?;
+    verify_order_report_identity(order, order.trader_id(), &prior)?;
+    anyhow::ensure!(
+        prior.order_status == OrderStatus::Canceled
+            && prior.filled_qty.is_zero()
+            && prior.venue_order_id != report.venue_order_id
+            && prior.ts_accepted <= report.ts_init
+            && submitted
+                .ts_event
+                .as_u64()
+                .saturating_sub(prior.ts_accepted.as_u64())
+                <= crate::orders::MAX_BROKER_CLOCK_LAG_NS,
+        "invalid unfilled predecessor for replacement"
+    );
+    Ok(Some(OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        prior.venue_order_id,
+        report.account_id,
+        UUID4::new(),
+        prior.ts_accepted.max(submitted.ts_event),
+        get_atomic_clock_realtime().get_time_ns(),
+        true,
+    )))
 }
 
 pub(crate) fn verify_cash_submission(

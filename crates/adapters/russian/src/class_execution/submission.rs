@@ -1097,6 +1097,30 @@ mod tests {
             assert!(journal.pending().contains(&legs[1].command_id));
             verify_amendment_members(&journal, &group, derivative).unwrap();
         }
+        let report = crate::reports::order_report(
+            account,
+            journal.order(target).unwrap(),
+            journal.latest(target).unwrap(),
+        )
+        .unwrap();
+        verify_class_working_orders(
+            &cache.borrow(),
+            cmd.trader_id,
+            client,
+            account,
+            &[report],
+            &[],
+            Some(&journal),
+        )
+        .unwrap();
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&legs[0].client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Initialized
+        );
         assert_eq!(
             retained_replacement_updates(&journal, target, &original)
                 .unwrap()

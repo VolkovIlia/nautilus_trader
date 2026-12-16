@@ -1974,6 +1974,7 @@ pub(crate) mod tests {
         financial::{MarginRates, MoneyTerms},
         identifiers::{AccountId, ClientId},
         orders::OrderTestBuilder,
+        reports::OrderStatusReport,
         types::{AccountBalance, Money, Price, Quantity},
     };
     use nautilus_portfolio::portfolio::Portfolio;
@@ -3846,7 +3847,7 @@ pub(crate) mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("release.jsonl");
-        let (verified, _) = fixture();
+        let (verified, terms) = fixture();
         let mut intent = prepared();
         let account = AccountId::from("TBANK_SANDBOX-account");
         let client = ClientId::from("TBANK");
@@ -3922,6 +3923,36 @@ pub(crate) mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         journal.admit_submit(intent.clone()).unwrap();
         journal.observe(observation.clone()).unwrap();
+
+        if persist_event && status == BrokerOrderStatus::New {
+            // Validate the same released snapshot on a separate journal so the
+            // original single-order recovery case remains independent.
+            let mut chain =
+                OrderJournal::create(&directory.path().join("chain.jsonl"), "account").unwrap();
+            chain.admit_submit(intent.clone()).unwrap();
+            chain.observe(observation.clone()).unwrap();
+            let report = confirm_cash_replacement(
+                &mut chain,
+                account,
+                &intent,
+                &observation,
+                &verified,
+                &terms,
+            );
+            let mut released = cache.borrow().try_order_owned(&id).unwrap();
+            let request = chain.request_for_client(id).unwrap();
+            let result = crate::execution_client::project_replacement(
+                &chain,
+                request,
+                &mut released,
+                &report,
+            );
+            assert_eq!(result.is_ok(), matching);
+            if matching {
+                assert_eq!(released.venue_order_id(), Some(report.venue_order_id));
+                assert_eq!(released.price(), report.price);
+            }
+        }
         drop(journal);
 
         let facts = crate::reports::execution_fill_facts(
@@ -4072,7 +4103,14 @@ pub(crate) mod tests {
         if kind == OrderType::Limit {
             builder.price(Price::from("100.25"));
         }
-        check_cash_recovery(verified, terms, &[builder.build()], instruction, status);
+        check_cash_recovery(
+            verified,
+            terms,
+            &[builder.build()],
+            instruction,
+            status,
+            false,
+        );
     }
 
     #[rstest::rstest]
@@ -4092,7 +4130,80 @@ pub(crate) mod tests {
             Rc::new(RefCell::new(VirtualClock::new())),
             limit,
         );
-        check_cash_recovery(verified, terms, &orders, instruction, status);
+        check_cash_recovery(verified, terms, &orders, instruction, status, false);
+    }
+
+    #[rstest::rstest]
+    fn recover_replaced_limit_without_original_acceptance(#[values(false, true)] bracket: bool) {
+        let (verified, terms) = fixture();
+        let limit = Price::from("100.25");
+        let orders = if bracket {
+            cash_bracket(
+                terms.instrument,
+                Rc::new(RefCell::new(VirtualClock::new())),
+                Some(limit),
+            )
+        } else {
+            vec![
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(terms.instrument)
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from(20))
+                    .price(limit)
+                    .time_in_force(TimeInForce::Day)
+                    .build(),
+            ]
+        };
+        check_cash_recovery(
+            verified,
+            terms,
+            &orders,
+            OrderInstruction::LimitDay,
+            BrokerOrderStatus::New,
+            true,
+        );
+    }
+
+    fn confirm_cash_replacement(
+        journal: &mut crate::order_journal::OrderJournal,
+        account: AccountId,
+        intent: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+    ) -> OrderStatusReport {
+        let revised = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            intent.client_order_id(),
+            verified,
+            terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::from(100)),
+            16.into(),
+            10,
+        )
+        .unwrap();
+        journal
+            .admit_replace(intent.request_id(), revised.clone())
+            .unwrap();
+        let mut old = observation.clone();
+        old.status = BrokerOrderStatus::Cancelled;
+        old.observed_at = 17.into();
+        journal.observe(old).unwrap();
+        let next = BrokerOrderObservation {
+            request_id: revised.request_id(),
+            venue_order_id: "replacement".into(),
+            observed_at: 19.into(),
+            order_date: Some(18.into()),
+            ..observation.clone()
+        };
+        let report = crate::reports::order_report(account, &revised, &next).unwrap();
+        journal.observe(next).unwrap();
+        journal.confirm_replace(revised.request_id()).unwrap();
+        report
     }
 
     fn check_cash_recovery(
@@ -4101,6 +4212,7 @@ pub(crate) mod tests {
         orders: &[OrderAny],
         instruction: OrderInstruction,
         status: BrokerOrderStatus,
+        replace: bool,
     ) {
         use nautilus_common::{cache::CacheView, factories::ExecutionClientFactory};
         use nautilus_execution::engine::ExecutionEngine;
@@ -4186,9 +4298,20 @@ pub(crate) mod tests {
             observed_at: 15.into(),
             order_date: Some(13.into()),
         };
-        let report = crate::reports::order_report(account, &intent, &observation).unwrap();
+        let mut report = crate::reports::order_report(account, &intent, &observation).unwrap();
         assert!(crate::recovery::retained_submission(&journal, &order, &report).is_err());
         journal.observe(observation.clone()).unwrap();
+
+        if replace {
+            report = confirm_cash_replacement(
+                &mut journal,
+                account,
+                &intent,
+                &observation,
+                &verified,
+                &terms,
+            );
+        }
         drop(journal);
 
         let facts = crate::reports::execution_fill_facts(
@@ -4212,7 +4335,7 @@ pub(crate) mod tests {
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
 
-        if order.order_list_id().is_some() {
+        if order.order_list_id().is_some() || replace {
             let config = TBankSandboxExecutionConfig {
                 reconciliation: config,
                 terms: vec![terms],
@@ -4258,6 +4381,15 @@ pub(crate) mod tests {
                 recovered.events_ref()[1],
                 OrderEventAny::Submitted(submitted)
             );
+
+            if replace {
+                assert_eq!(recovered.events_ref().len(), 4);
+                assert!(
+                    matches!(&recovered.events_ref()[2], OrderEventAny::Accepted(first) if first.venue_order_id.as_str() == "direct")
+                );
+                assert_eq!(recovered.price(), report.price);
+                assert_eq!(recovered.venue_order_id(), Some(report.venue_order_id));
+            }
             assert_eq!(recovered.status(), report.order_status);
             assert_eq!(recovered.filled_qty(), report.filled_qty);
             assert_eq!(recovered.trade_ids().len(), facts.len());
