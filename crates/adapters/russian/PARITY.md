@@ -1998,9 +1998,10 @@ becomes ready. For a subsequent direct order, wait for the reported
 balance and position to reflect the fill and fees. A fill callback
 can precede the broker balance update.
 
-A sandbox DAY limit can execute before its private NEW acknowledgement
-arrives. The journal keeps the fill when the request, account and venue
-order match a single complete allocation confirmed by Operations. This
+Sandbox DAY limits and direct share or fund IOC and FOK limits can execute
+before the private NEW acknowledgement arrives. The journal keeps the fill
+when the request, account and venue order match a single complete
+allocation confirmed by Operations. This
 requires matching commission and execution time, with the creation time
 between order preparation and execution. If a previous version recorded
 this acknowledgement as a conflict, reconnect with the same journal and
@@ -2013,7 +2014,7 @@ as the trade ID while the private stream provides a different trade ID.
 Native fill reports and execution facts use the retained allocation ID.
 The journal preserves the private ID and checks instrument, side, quantity,
 price and time against that allocation. Missing cost evidence or mismatched
-execution details prevent this mapping. For an immediate sandbox DAY limit
+execution details prevent this mapping. For an immediate sandbox limit
 fill, the private completion message can carry a creation timestamp later
 than the execution. The raw stream remains strict. Only journal ingestion
 can match this message within the broker clock bound against an already

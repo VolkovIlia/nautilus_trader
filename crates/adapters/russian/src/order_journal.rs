@@ -1542,11 +1542,11 @@ impl OrderJournal {
         Ok(false)
     }
 
-    // A crossing sandbox DAY limit can get the same sparse REST fill as a
+    // A crossing sandbox limit can get the same sparse REST fill as a
     // market order. Only accept the single allocation proved by Operations,
     // with an exact fill clock, fee and venue identity. Never apply this to
     // production, partial fills or multi-stage executions.
-    fn has_sandbox_day_allocation(
+    fn has_sandbox_limit_allocation(
         &self,
         entry: &Entry,
         observation: &BrokerOrderObservation,
@@ -1558,7 +1558,8 @@ impl OrderJournal {
             return false;
         };
         self.production_instrument.is_none()
-            && entry.order.instruction() == OrderInstruction::LimitDay
+            && (entry.order.instruction() == OrderInstruction::LimitDay
+                || entry.order.is_direct_immediate_limit())
             && entry.order.price_unit() == PriceUnit::Currency
             && observation.status == BrokerOrderStatus::Filled
             && observation.lots_executed == entry.order.lots()
@@ -1591,7 +1592,7 @@ impl OrderJournal {
         };
 
         if entry.order.instruction() != OrderInstruction::Market
-            && !(self.has_sandbox_day_allocation(entry, latest, costs)
+            && !(self.has_sandbox_limit_allocation(entry, latest, costs)
                 && !state.provisional
                 && (state.status != BrokerOrderStatus::New || state.completion_at.is_none())
                 && state.created_at.is_some_and(|at| {
@@ -1646,7 +1647,7 @@ impl OrderJournal {
         };
         let lots = entry.order.lots();
         (entry.order.instruction() == OrderInstruction::Market
-            || self.has_sandbox_day_allocation(entry, observation, matched))
+            || self.has_sandbox_limit_allocation(entry, observation, matched))
             && observation.status == BrokerOrderStatus::Filled
             && observation.lots_executed == lots
             && cost.stage.lots == lots
@@ -1685,6 +1686,8 @@ impl OrderJournal {
         })
     }
 
+    // NEW can already be queued while the submitter holds the journal
+    // through GetOrderState. Receipt order cannot override the complete fill.
     fn is_delayed_production_acknowledgement(&self, state: &PrivateOrderState) -> bool {
         use crate::orders::{BrokerOrderStatus, OrderInstruction};
         let Some(request) = self.request_for_venue(&state.venue_order_id) else {
@@ -1697,7 +1700,8 @@ impl OrderJournal {
             return false;
         };
         self.production_scope.contains(&entry.order.instrument())
-            && entry.order.instruction() == OrderInstruction::LimitDay
+            && (entry.order.instruction() == OrderInstruction::LimitDay
+                || entry.order.is_direct_immediate_limit())
             && state.account == self.account
             && !state.provisional
             && state.request_id.as_deref() == Some(request.as_str())
@@ -1709,7 +1713,7 @@ impl OrderJournal {
             && state.cancelled == 0
             && state.completion_at.is_none()
             && state.trades.is_empty()
-            && state.received_at >= observation.observed_at
+            && state.received_at >= entry.order.prepared_at()
             && state.created_at.is_some()
             && state.created_at == observation.order_date
             && observation.status == BrokerOrderStatus::Filled
@@ -3061,12 +3065,12 @@ impl OrderJournal {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(&review.retained_observation)?;
                     if review.original_order.instruction()
-                        == crate::orders::OrderInstruction::LimitDay
+                        != crate::orders::OrderInstruction::Market
                     {
                         anyhow::ensure!(
                             observation.stages.is_empty()
                                 || observation.stages == review.retained_stages,
-                            "sandbox DAY limit execution changed during recheck"
+                            "sandbox limit execution changed during recheck"
                         );
                     }
                     anyhow::ensure!(
@@ -3861,10 +3865,52 @@ mod tests {
         assert!(OrderJournal::reopen_scoped(&path, "account", Some(symbol)).is_ok());
     }
 
+    fn immediate_order(side: OrderSide, tif: i32, price: &str, production: bool) -> PreparedOrder {
+        use nautilus_common::messages::execution::SubmitOrder;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::ClientId,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+
+        let (instrument, terms) = crate::orders::tests::fixture();
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(10))
+            .price(Price::from(price))
+            .time_in_force(match tif {
+                2 => TimeInForce::Ioc,
+                3 => TimeInForce::Fok,
+                _ => panic!("expected immediate limit"),
+            })
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(ClientId::from("TBANK")),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &instrument, &terms, 12.into(), 5)
+                .unwrap();
+        let account = crate::recovery::tests::working_account(production);
+        order.initial_submission_event(&cmd, account, None, 12.into());
+        order
+    }
+
     #[rstest::rstest]
-    #[case::market(false)]
-    #[case::day_limit(true)]
-    fn delayed_sandbox_acknowledgement_keeps_confirmed_fill_and_fee(#[case] limit: bool) {
+    #[case::market(false, 1)]
+    #[case::day_limit(true, 1)]
+    #[case::ioc(true, 2)]
+    #[case::fok(true, 3)]
+    fn delayed_sandbox_acknowledgement_keeps_confirmed_fill_and_fee(
+        #[case] limit: bool,
+        #[case] tif: i32,
+    ) {
         use nautilus_model::{enums::OrderSide, financial::ExactMoney};
         use rust_decimal::Decimal;
 
@@ -3876,25 +3922,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("market.jsonl");
         let (instrument, terms) = fixture();
-        let request = UUID4::new();
-        let order = PreparedOrder::prepare(
-            "account",
-            request,
-            ClientOrderId::from("market"),
-            &instrument,
-            &terms,
-            OrderSide::Buy,
-            if limit {
-                OrderInstruction::LimitDay
-            } else {
-                OrderInstruction::Market
-            },
-            Decimal::from(10),
-            limit.then_some(Decimal::from(101)),
-            12_u64.into(),
-            5,
-        )
-        .unwrap();
+        let order = if tif > 1 {
+            immediate_order(OrderSide::Buy, tif, "101.00", false)
+        } else {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("market"),
+                &instrument,
+                &terms,
+                OrderSide::Buy,
+                if limit {
+                    OrderInstruction::LimitDay
+                } else {
+                    OrderInstruction::Market
+                },
+                Decimal::from(10),
+                limit.then_some(Decimal::from(101)),
+                12_u64.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let request = order.request_id();
         let cash = |amount_nanos| ExactMoney {
             currency: "RUB".parse().unwrap(),
             amount_nanos,
@@ -3936,7 +3986,7 @@ mod tests {
             side: OrderSide::Buy,
             status: BrokerOrderStatus::New,
             order_type: if limit { 1 } else { 2 },
-            time_in_force: 1,
+            time_in_force: tif,
             lot_size: 10,
             requested: 1,
             executed: 0,
@@ -3985,6 +4035,9 @@ mod tests {
             ..ack.clone()
         };
         assert!(journal.is_confirmed_operation_stream_observation(&confirmation));
+        let mut wrong_tif = confirmation.clone();
+        wrong_tif.time_in_force = if tif == 2 { 3 } else { 2 };
+        assert!(!journal.is_confirmed_operation_stream_observation(&wrong_tif));
         let mut wrong_price = confirmation.clone();
         wrong_price.trades[0].quote_nanos += 1;
         assert!(!journal.is_confirmed_operation_stream_observation(&wrong_price));
@@ -4177,7 +4230,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn delayed_production_acknowledgement_reconciles_exact_sale_and_posted_fee() {
+    fn delayed_production_acknowledgement_reconciles_exact_sale_and_posted_fee(
+        #[values(1, 2, 3)] tif: i32,
+    ) {
         use nautilus_model::{enums::OrderSide, financial::ExactMoney};
         use rust_decimal::Decimal;
 
@@ -4189,21 +4244,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("production-ack.jsonl");
         let (instrument, terms) = fixture();
-        let request = UUID4::new();
-        let order = PreparedOrder::prepare(
-            "account",
-            request,
-            ClientOrderId::from("production-sale"),
-            &instrument,
-            &terms,
-            OrderSide::Sell,
-            OrderInstruction::LimitDay,
-            Decimal::from(10),
-            Some("100.25".parse().unwrap()),
-            12_u64.into(),
-            5,
-        )
-        .unwrap();
+        let order = if tif > 1 {
+            immediate_order(OrderSide::Sell, tif, "100.25", true)
+        } else {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("production-sale"),
+                &instrument,
+                &terms,
+                OrderSide::Sell,
+                OrderInstruction::LimitDay,
+                Decimal::from(10),
+                Some("100.25".parse().unwrap()),
+                12_u64.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let request = order.request_id();
         let scope = Some(order.instrument());
         let cash = |amount_nanos| ExactMoney {
             currency: "RUB".parse().unwrap(),
@@ -4237,7 +4296,7 @@ mod tests {
             side: OrderSide::Sell,
             status: BrokerOrderStatus::New,
             order_type: 1,
-            time_in_force: 1,
+            time_in_force: tif,
             lot_size: 10,
             requested: 1,
             executed: 0,
@@ -4264,6 +4323,16 @@ mod tests {
             .unwrap();
         journal.admit_submit(order).unwrap();
         journal.observe(filled.clone()).unwrap();
+        let queued = PrivateOrderState {
+            session: UUID4::new(),
+            received_at: 14_u64.into(),
+            ..ack.clone()
+        };
+        let mut wrong_tif = queued.clone();
+        wrong_tif.time_in_force = if tif == 2 { 3 } else { 2 };
+        assert!(journal.observe_private_state(wrong_tif).is_err());
+        journal.observe_private_state(queued).unwrap();
+        assert!(journal.private_state("venue").is_none());
         journal.observe_private_state(ack.clone()).unwrap();
         assert_eq!(journal.latest(request), Some(&filled));
         assert!(journal.private_state("venue").is_none());

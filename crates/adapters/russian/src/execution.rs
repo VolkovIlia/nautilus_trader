@@ -517,6 +517,9 @@ impl SandboxOrderClient {
             .context("missing verified sandbox execution instrument")?;
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
+            if order.is_direct_immediate_limit() {
+                order.verify_immediate_limit(&raw)?;
+            }
             let observation = BrokerOrderObservation::decode(order, raw, now())?;
             let costs = crate::reconciliation::terminal_costs(
                 &self.client,
@@ -563,6 +566,9 @@ impl SandboxOrderClient {
         query["orderDate"] = serde_json::json!(order_date.to_datetime_utc().to_string());
         let read = || async {
             let raw = self.client.order_state(query.clone()).await?;
+            if order.is_direct_immediate_limit() {
+                order.verify_immediate_limit(&raw)?;
+            }
             let observation = BrokerOrderObservation::decode(order, raw.clone(), now())?;
             let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
                 &self.client,

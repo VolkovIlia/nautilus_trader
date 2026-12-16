@@ -662,7 +662,7 @@ impl PrivateOrderState {
                     self.trade_follows_creation(trade.execution_at, at)
                         || (for_journal
                             && self.order_type == 1
-                            && self.time_in_force == 1
+                            && matches!(self.time_in_force, 1..=3)
                             && self.status == BrokerOrderStatus::Filled
                             && self.request_id.is_some()
                             && self.trades.len() == 1
@@ -1210,6 +1210,7 @@ mod tests {
         #[case] order_type: i32,
         #[case] trade_time: i64,
         #[case] expected: bool,
+        #[values(1, 2, 3)] tif: i32,
     ) {
         let mut gate = Gate::new("a".into());
         let received = 23_000_000_000_u64.into();
@@ -1221,7 +1222,7 @@ mod tests {
             status: 1,
             lot_size: 1,
             direction: 1,
-            time_in_force: 1,
+            time_in_force: tif,
             order_type,
             account_id: "a".into(),
             requested: 1,
