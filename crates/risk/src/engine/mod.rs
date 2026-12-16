@@ -4825,7 +4825,11 @@ impl AccountRisk<'_> {
                 .map_err(|e| e.to_string());
         }
 
+        // Match open_cash_fees: reserve against an order's price or trigger.
+        // An unpriced market buy uses a quote for the principal check. The
+        // cash account checks the actual fill cost including commission.
         if order.is_buy()
+            && (order.price().is_some() || order.trigger_price().is_some())
             && matches!(self.instrument, InstrumentAny::Equity(_))
             && let AccountAny::Cash(account) = &self.account
             && let Some(model) = self.engine.cash_fees.get(&self.instrument.id().venue)

@@ -16,7 +16,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, indices, status and quotes use the native data channel.                   | Extend candle recovery beyond bounded windows and verify additional indices. Extend trade history beyond the recent exchange window. The public trade feed lacks stable venue trade IDs.                 |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
-| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate the scheduled strategy across research folds and support catalog-driven streaming of dated inputs.                                                                                              |
+| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate scheduled strategies across research folds and stream settlement evidence from catalogs.                                                                                                        |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
@@ -601,7 +601,20 @@ Python accepts the same versioned configuration as JSON and a list of native
 instruments. The schedule supplies depth, fees, terms, settlement evidence,
 clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
-so leave the catalog and ordinary venue lists empty and disable chunking.
+so leave the ordinary venue list empty.
+
+For strategies driven by market observations, pass standard
+`BacktestDataConfig` entries in `data` for quotes, trades or explicit external
+bar types on instruments in the inventory. Subscribe in the strategy as usual.
+The data engine delivers observations at initialization time. The financial
+module matches orders against scheduled depth and values positions using
+scheduled marks. A catalog tick cannot independently fill an order.
+Set `chunk_size` to stream observations. Rows sharing a timestamp stay
+together. Settlement and valuation continue to the configured end even
+when the catalog ends early or the query returns no rows.
+
+Checkpoints do not store catalog cursors. For capture or recovery, leave
+`data` empty and omit `chunk_size` as in this checkpoint example.
 
 ```python
 import json
@@ -2087,19 +2100,22 @@ A broker can allocate an aggregate fee differently across trades.
 
 For a simulated cash venue, BacktestEngine and BacktestNode pass the
 configured maker/taker schedule to RiskEngine. For equity buys, including
-funds represented as equities, a new order must cover principal plus the
-estimated commission. Open orders retain their fee allowance on unfilled
-units in risk checks. The account continues to lock principal. A modification
-checks the additional funding required. A confirmed cancellation releases
-the allowance. Lists of equities use each instrument's own rate override,
-price and remaining quantity against one account budget.
+funds represented as equities, an order with a limit or trigger must cover
+principal plus the estimated commission. Open orders retain their fee
+allowance on unfilled units in risk checks. The account continues to lock
+principal. A modification checks the additional funding required. A
+confirmed cancellation releases the allowance. Lists of equities use each
+instrument's own rate override, price and remaining quantity against one
+account budget.
 
-Market, IOC and FOK orders use the taker rate. Post-only orders use the
-maker rate. Other orders use the greater rate. Rebates cannot finance
-purchases before execution. The estimate uses the risk price and remaining
-quantity. Slippage and separate rounding of multiple fills can change
-the final charge. Frozen accounts and custom fee models retain their
-existing behavior.
+An unpriced market buy checks principal at the observed market price.
+The cash account checks the full cost including commission on execution.
+An unaffordable fill fails the run. IOC and FOK limits use the taker rate.
+Post-only orders use the maker rate. Other orders use the greater rate.
+Rebates cannot finance purchases before execution. The estimate uses the
+risk price and remaining quantity. Slippage and separate rounding of
+multiple fills can change the final charge. Frozen accounts and custom fee
+models retain their existing behavior.
 
 The client checks each execution against the reported order stages, the
 price increment and the submitted limit. The signed RUB payment must equal

@@ -42,7 +42,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
-    instruments::InstrumentAny,
+    instruments::{Instrument, InstrumentAny},
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -1290,12 +1290,47 @@ impl BacktestRunConfig {
 
         if let Some((_, definitions)) = &self.mixed_strategy {
             errors.check(
-                self.venues.is_empty() && self.data.is_empty() && self.chunk_size.is_none(),
+                self.venues.is_empty()
+                    && (self.chunk_size.is_none() || !self.data.is_empty())
+                    && (self.data.is_empty() || (self.mixed_checkpoint_at.is_none() && self.mixed_resume.is_none())),
                 ConfigError::invalid_value(
                     "mixed_strategy",
-                    "scheduled replay owns its venue and data and requires one-shot execution",
+                    "scheduled replay owns its venue, chunking requires data and checkpoints require no catalog data",
                 ),
             );
+
+            for feed in &self.data {
+                let supported = matches!(
+                    feed.data_type,
+                    NautilusDataType::QuoteTick
+                        | NautilusDataType::TradeTick
+                        | NautilusDataType::Bar
+                );
+                let scoped = feed.query_identifiers().is_some_and(|ids| {
+                    ids.iter().all(|identifier| {
+                        let id = if feed.data_type == NautilusDataType::Bar {
+                            identifier
+                                .parse::<BarType>()
+                                .ok()
+                                .filter(BarType::is_externally_aggregated)
+                                .map(|bar| bar.instrument_id())
+                        } else {
+                            identifier.parse::<InstrumentId>().ok()
+                        };
+                        id.is_some_and(|id| {
+                            definitions.iter().any(|instrument| instrument.id() == id)
+                        })
+                    })
+                });
+                errors.check(
+                    supported && scoped,
+                    ConfigError::invalid_value(
+                        "mixed_strategy",
+                        "expected quotes, trades or explicit bars for scheduled instruments",
+                    ),
+                );
+            }
+
             errors.check(
                 (1..=4096).contains(&definitions.len()),
                 ConfigError::range(

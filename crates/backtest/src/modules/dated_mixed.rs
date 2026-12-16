@@ -7181,11 +7181,11 @@ impl SimulationModule for DatedMixedModule {
     ) -> anyhow::Result<()> {
         let state = self.state.borrow();
         anyhow::ensure!(
-            !streaming
+            (!streaming || self.runtime_cache.borrow().is_some())
                 && !state.failed
                 && state.pending.is_none()
                 && self.samples.last().is_some_and(|sample| sample.at == end),
-            "mixed replay requires healthy bounded nonstreaming schedule"
+            "mixed replay requires healthy bounded schedule and strategy for streaming"
         );
 
         if let Some(at) = state.recovered_at {

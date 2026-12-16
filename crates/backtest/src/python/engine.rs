@@ -1935,7 +1935,7 @@ mod model_tests {
             stubs::{quote_audusd, stub_custom_data},
         },
         enums::{AccountType, BookType, OmsType, OptionPremiumStyle, OtoTriggerMode},
-        identifiers::Venue,
+        identifiers::{InstrumentId, Venue},
         instruments::{
             InstrumentAny,
             stubs::{audusd_sim, crypto_perpetual_ethusdt},
@@ -1943,7 +1943,7 @@ mod model_tests {
         types::{Currency, Money, Price, Quantity},
     };
     use pyo3::{
-        IntoPyObjectExt, Python,
+        Bound, IntoPyObjectExt, Python,
         exceptions::PyRuntimeError,
         ffi::c_str,
         types::{PyAnyMethods, PyDict, PyDictMethods},
@@ -1954,6 +1954,132 @@ mod model_tests {
         config::{BacktestEngineConfig, SimulatedVenueConfig},
         engine::BacktestEngine,
     };
+
+    fn scheduled_signals(
+        py: Python<'_>,
+        globals: &Bound<'_, PyDict>,
+        stock: InstrumentId,
+    ) -> tempfile::TempDir {
+        use nautilus_model::{
+            data::{NautilusDataType, QuoteTick, TradeTick},
+            enums::AggressorSide,
+            identifiers::TradeId,
+        };
+        use nautilus_persistence::{
+            backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+        };
+
+        use crate::config::BacktestDataConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = ParquetDataCatalog::builder()
+            .uri(dir.path())
+            .build()
+            .unwrap();
+        let px = Price::from("100.00");
+        let size = Quantity::from("1");
+        let quotes = [2_u64, 3, 7].map(|t| {
+            QuoteTick::new(
+                stock,
+                px,
+                Price::from("101.00"),
+                size,
+                size,
+                t.into(),
+                t.into(),
+            )
+        });
+        let trade = TradeTick::new(
+            stock,
+            px,
+            size,
+            AggressorSide::Buy,
+            TradeId::from("T1"),
+            3_u64.into(),
+            3_u64.into(),
+        );
+        let bar_type = BarType::from("STOCK.MOEX-1-TICK-LAST-EXTERNAL");
+        let bar = Bar::new(bar_type, px, px, px, px, size, 4_u64.into(), 5_u64.into());
+        catalog.write_to_parquet(&quotes, None, None, None).unwrap();
+        catalog
+            .write_to_parquet(&[trade], None, None, None)
+            .unwrap();
+        catalog.write_to_parquet(&[bar], None, None, None).unwrap();
+        let feed = |kind, id, bars| {
+            BacktestDataConfig::builder()
+                .catalog(DataCatalogConfig::new(
+                    dir.path().to_str().unwrap().to_owned(),
+                    None,
+                    None,
+                ))
+                .data_type(kind)
+                .maybe_instrument_id(id)
+                .maybe_bar_types(bars)
+                .build()
+                .unwrap()
+        };
+        globals.set_item("signal_bar", bar_type).unwrap();
+        globals
+            .set_item(
+                "signals",
+                vec![
+                    feed(NautilusDataType::QuoteTick, Some(stock), None)
+                        .into_py_any(py)
+                        .unwrap(),
+                    feed(NautilusDataType::TradeTick, Some(stock), None)
+                        .into_py_any(py)
+                        .unwrap(),
+                    feed(
+                        NautilusDataType::Bar,
+                        None,
+                        Some(vec![bar_type.to_string()]),
+                    )
+                    .into_py_any(py)
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        globals
+            .set_item(
+                "depth",
+                feed(NautilusDataType::OrderBookDelta, Some(stock), None),
+            )
+            .unwrap();
+        globals
+            .set_item(
+                "outside",
+                feed(NautilusDataType::QuoteTick, Some("OTHER.MOEX".into()), None),
+            )
+            .unwrap();
+        globals
+            .set_item(
+                "internal_bar",
+                feed(
+                    NautilusDataType::Bar,
+                    None,
+                    Some(vec!["STOCK.MOEX-1-TICK-LAST-INTERNAL".into()]),
+                ),
+            )
+            .unwrap();
+        let other = InstrumentId::from("BOND.MOEX");
+        let premature = QuoteTick::new(other, px, px, size, size, 4_u64.into(), 2_u64.into());
+        catalog
+            .write_to_parquet(&[premature], None, None, None)
+            .unwrap();
+        globals
+            .set_item(
+                "premature",
+                feed(NautilusDataType::QuoteTick, Some(other), None),
+            )
+            .unwrap();
+        globals
+            .set_item(
+                "empty_feed",
+                feed(NautilusDataType::QuoteTick, Some("OPT.MOEX".into()), None),
+            )
+            .unwrap();
+        dir
+    }
 
     #[rstest]
     #[case::domestic(false, "100000000000", "105000000000", "1121000000000", "121000000000")]
@@ -2451,6 +2577,9 @@ class MixedStrategy(Strategy):
         self.restored = True
 
     def on_time_event(self, event):
+        self.place_orders()
+
+    def place_orders(self):
         for instrument, position, price in zip(instruments, positions, prices):
             order = self.order_factory.limit(instrument, buy, quantity, price,
                 **duration(7))
@@ -2739,6 +2868,7 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                     py.get_type::<crate::config::BacktestRunConfig>(),
                 )
                 .unwrap();
+            let _signal_dir = scheduled_signals(py, &globals, stock);
             let mut short = config.clone();
 
             for action in &mut short.historical.actions {
@@ -2841,9 +2971,9 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                     r#"
 import json
 
-def scheduled_node(name, start, **kwargs):
+def scheduled_node(name, start, strategy_type=MixedStrategy, data=None, **kwargs):
     config = BacktestRunConfig(
-        id=name, venues=[], data=[], start=start, end=10, raise_exception=True,
+        id=name, venues=[], data=data or [], start=start, end=10, raise_exception=True,
         mixed_strategy=(config_json, definitions), **kwargs,
     )
     replay, inventory = config.mixed_strategy
@@ -2851,7 +2981,7 @@ def scheduled_node(name, start, **kwargs):
     assert [inst.id for inst in inventory] == [inst.id for inst in definitions]
     node = BacktestNode([config])
     node.build()
-    strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy = strategy_type(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
     node.add_strategy(name, strategy)
     return node, strategy
 
@@ -2863,14 +2993,58 @@ def check_scheduled(node, strategy, name):
     check_quantities(strategy)
     assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
+class CatalogStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.clock.cancel_timer("submit")
+        self.rows = []
+        self.subscribe_quotes(instruments[0])
+        self.subscribe_trades(instruments[0])
+        self.subscribe_bars(signal_bar)
+
+    def on_quote(self, quote):
+        self.rows.append(("quote", quote.ts_init))
+        if quote.ts_init == 3:
+            self.place_orders()
+
+    def on_trade(self, trade):
+        self.rows.append(("trade", trade.ts_init))
+
+    def on_bar(self, bar):
+        self.rows.append(("bar", bar.ts_init))
+
+for chunk in (None, 1):
+    node, observed = scheduled_node("catalog", 1, CatalogStrategy, signals, chunk_size=chunk)
+    check_scheduled(node, observed, "catalog")
+    assert observed.rows == [("quote", 2), ("quote", 3), ("trade", 3), ("bar", 5), ("quote", 7)], observed.rows
+    node.dispose()
+
+    node, timed = scheduled_node("empty", 1, data=[empty_feed], chunk_size=chunk)
+    check_scheduled(node, timed, "empty")
+    node.dispose()
+
+    node, _ = scheduled_node("early", 1, data=[premature], chunk_size=chunk)
+    try:
+        node.run()
+    except RuntimeError as exc:
+        assert "scheduled observation precedes its event time" in str(exc), exc
+    else:
+        raise AssertionError("look-ahead observation accepted")
+    finally:
+        node.dispose()
+
 for invalid_config in (
+    {"data": [internal_bar]},
+    {"data": signals, "mixed_checkpoint_at": 4},
+    {"data": [depth]},
+    {"data": [outside]},
     {"chunk_size": 1},
     {"mixed_checkpoint_at": 11},
     {"mixed_checkpoint_at": 4, "mixed_resume": (b"", "", 0)},
 ):
     try:
         BacktestRunConfig(
-            venues=[], data=[], start=1, end=10,
+            venues=[], data=invalid_config.pop("data", []), start=1, end=10,
             mixed_strategy=(config_json, definitions), **invalid_config,
         )
     except ValueError:

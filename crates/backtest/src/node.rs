@@ -186,12 +186,15 @@ impl BacktestNode {
                 continue;
             };
 
-            let run_result = match config.chunk_size() {
-                None => run_oneshot(engine, config, &self.catalog_factories),
-                Some(chunk_size) => {
-                    run_streaming(engine, config, chunk_size, &self.catalog_factories)
-                }
-            };
+            let run_result =
+                validate_scheduled_strategy(engine, config).and_then(|()| {
+                    match config.chunk_size() {
+                        None => run_oneshot(engine, config, &self.catalog_factories),
+                        Some(chunk_size) => {
+                            run_streaming(engine, config, chunk_size, &self.catalog_factories)
+                        }
+                    }
+                });
 
             match run_result.and_then(|()| engine.try_get_result()) {
                 Ok(result) => results.push(result),
@@ -486,7 +489,10 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
         for instrument_id in data_config.get_instrument_ids()? {
             let venue = instrument_id.venue.to_string();
             anyhow::ensure!(
-                venue_names.contains(&venue),
+                venue_names.contains(&venue)
+                    || config
+                        .mixed_strategy()
+                        .is_some_and(|(replay, _)| replay.historical.venue == instrument_id.venue),
                 "No venue config found for venue '{venue}' (required by instrument {instrument_id})"
             );
         }
@@ -532,10 +538,9 @@ fn validate_venue_data(config: &BacktestRunConfig) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_oneshot(
-    engine: &mut BacktestEngine,
+fn validate_scheduled_strategy(
+    engine: &BacktestEngine,
     config: &BacktestRunConfig,
-    catalog_factories: &CatalogFactoryRegistry,
 ) -> anyhow::Result<()> {
     if let Some((replay, _)) = config.mixed_strategy() {
         anyhow::ensure!(
@@ -544,6 +549,14 @@ fn run_oneshot(
         );
     }
 
+    Ok(())
+}
+
+fn run_oneshot(
+    engine: &mut BacktestEngine,
+    config: &BacktestRunConfig,
+    catalog_factories: &CatalogFactoryRegistry,
+) -> anyhow::Result<()> {
     if let Some(resume) = config.mixed_resume() {
         return engine.resume_configured_mixed_strategy(
             resume,
@@ -682,7 +695,16 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
     mut iter: Peekable<I>,
     chunk_size: usize,
 ) -> anyhow::Result<()> {
+    let scheduled = config.mixed_strategy().is_some();
     if iter.peek().is_none() {
+        if scheduled {
+            return engine.run(
+                config.start(),
+                config.end(),
+                Some(config.id().to_owned()),
+                false,
+            );
+        }
         return engine.end();
     }
 
@@ -707,8 +729,20 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
         engine
             .add_data(chunk, None, false, true)
             .map_err(|e| end_after_load_failure(engine, started, e))?;
-        engine.run(next_start, end, Some(config.id().to_string()), true)?;
+        // Scheduled modules validate the entire horizon at startup. Only the
+        // final chunk can advance through deadlines beyond the last signal.
+        let horizon = if scheduled { config.end() } else { end };
+        engine.run(
+            next_start,
+            horizon,
+            Some(config.id().to_string()),
+            !(scheduled && is_last),
+        )?;
         engine.clear_data();
+
+        if scheduled && is_last {
+            return Ok(());
+        }
         started = true;
 
         // A shutdown request during the chunk already triggered end() inside

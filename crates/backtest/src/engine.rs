@@ -2087,17 +2087,41 @@ impl BacktestEngine {
         items: &(impl Iterator<Item = DataRef<'a>> + Clone),
         validate: bool,
     ) -> anyhow::Result<()> {
-        let mut items = items.clone();
+        let mut remaining = items.clone();
 
-        let Some(first) = items.next() else {
+        let Some(first) = remaining.next() else {
             anyhow::bail!("data was empty");
         };
 
         #[cfg(not(feature = "defi"))]
         anyhow::ensure!(
-            !is_defi(first) && !items.any(is_defi),
+            !is_defi(first) && !remaining.any(is_defi),
             "DeFi data requires the nautilus-backtest `defi` feature"
         );
+
+        if self.mixed_strategy_runtime.is_some() {
+            anyhow::ensure!(
+                self.mixed_checkpoint_at.is_none(),
+                "scheduled checkpoints require no catalog data"
+            );
+            let risk = self.kernel.risk_engine.borrow();
+
+            for item in items.clone() {
+                let event = match item {
+                    DataRef::Quote(quote) => quote.ts_event,
+                    DataRef::Trade(trade) => trade.ts_event,
+                    DataRef::Bar(bar) => bar.ts_event,
+                    _ => continue,
+                };
+
+                if risk.has_mixed_submit_route(item.instrument_id()) {
+                    anyhow::ensure!(
+                        event <= item.ts_init(),
+                        "scheduled observation precedes its event time"
+                    );
+                }
+            }
+        }
 
         if !validate || is_defi(first) || matches!(first, DataRef::Custom(_)) {
             return Ok(());
@@ -2676,12 +2700,27 @@ impl BacktestEngine {
                 data = self.data_iterator.peek().expect("replay row exists");
             }
 
-            Self::route_data_to_exchange(
-                &self.venues,
-                &mut self.has_book_processed,
-                &self.kernel.clock,
-                data,
-            )?;
+            // The financial module owns matching from scheduled depth. Catalog
+            // observations still reach the cache and native strategy subscriptions.
+            let scheduled = self.mixed_strategy_runtime.is_some()
+                && matches!(
+                    data,
+                    DataRef::Quote(_) | DataRef::Trade(_) | DataRef::Bar(_)
+                )
+                && self
+                    .kernel
+                    .risk_engine
+                    .borrow()
+                    .has_mixed_submit_route(data.instrument_id());
+
+            if !scheduled {
+                Self::route_data_to_exchange(
+                    &self.venues,
+                    &mut self.has_book_processed,
+                    &self.kernel.clock,
+                    data,
+                )?;
+            }
             self.kernel.data_engine.borrow_mut().process_data_ref(data);
             settlement_scope
         };
