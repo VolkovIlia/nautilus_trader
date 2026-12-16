@@ -2495,7 +2495,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     .order(id)
                     .context("missing retained cash intent")?;
                 let order_id = intent.client_order_id();
-                if intent.direct_submission().is_some() {
+                if intent.direct_submission().is_some() || intent.bracket_submission.is_some() {
                     let order = cache.try_order_owned(&order_id)?;
                     crate::recovery::verify_cash_submission(
                         intent,
@@ -2561,6 +2561,43 @@ impl ExecutionClient for TBankReconciliationClient {
             "expected standalone cash order"
         );
         crate::recovery::retained_submission(owner.journal(), order, report)
+    }
+
+    fn retained_oto_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        let owner = self.inner.try_lock()?;
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("missing native bracket scope")?;
+        anyhow::ensure!(
+            owner.environment() == crate::tbank::Environment::Sandbox
+                && report.account_id == self.account
+                && owner.account_id()? == self.account,
+            "expected sandbox cash bracket"
+        );
+        let journal = owner.journal();
+        let intent = journal
+            .request_for_client(order.client_order_id())
+            .and_then(|id| journal.order(id))
+            .context("missing retained bracket intent")?;
+        anyhow::ensure!(
+            intent.bracket_submission.is_some(),
+            "missing bracket submission"
+        );
+        let cache = mode.cache.try_borrow()?;
+        crate::recovery::verify_cash_submission(
+            intent,
+            order,
+            &cache,
+            mode.trader,
+            self.id,
+            self.account,
+        )?;
+        crate::recovery::retained_submission(journal, order, report)
     }
 
     fn retained_release_submission(

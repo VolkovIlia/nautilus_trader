@@ -602,6 +602,16 @@ impl ExecutionClient for LiveExecutionClient {
             .retained_direct_submission(order, report)
     }
 
+    fn retained_oto_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.client
+            .try_borrow()?
+            .retained_oto_submission(order, report)
+    }
+
     fn retained_list_submission(
         &self,
         order: &OrderAny,
@@ -843,6 +853,18 @@ mod tests {
             self.report_result(None, 4)
         }
 
+        fn retained_oto_submission(
+            &self,
+            order: &OrderAny,
+            report: &OrderStatusReport,
+        ) -> anyhow::Result<Option<OrderSubmitted>> {
+            anyhow::ensure!(
+                report.client_order_id == Some(order.client_order_id()),
+                "OTO recovery order mismatch"
+            );
+            self.report_result(None, 8)
+        }
+
         fn retained_list_submission(
             &self,
             order: &OrderAny,
@@ -1076,11 +1098,12 @@ mod tests {
             None,
         );
         client.retained_direct_submission(&order, &report).unwrap();
+        client.retained_oto_submission(&order, &report).unwrap();
         client.retained_list_submission(&order, &report).unwrap();
         client
             .retained_undispatched_list_members(&order, &report)
             .unwrap();
-        assert_eq!(calls.get(), 7);
+        assert_eq!(calls.get(), 15);
     }
 
     #[rstest]

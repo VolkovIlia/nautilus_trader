@@ -2546,6 +2546,7 @@ impl OrderJournal {
                 if let Some(event) = order
                     .direct_submission()
                     .or_else(|| order.list_submission().map(|(_, event)| event))
+                    .or_else(|| order.bracket_submission.as_ref().map(|entry| entry.event))
                 {
                     let environment = if self.production_instrument.is_some() {
                         crate::tbank::Environment::Production

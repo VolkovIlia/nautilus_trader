@@ -15,14 +15,14 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
-    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
     },
     orders::{Order, OrderAny},
-    types::Currency,
+    types::{Currency, Price},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -354,6 +354,41 @@ impl FuturesTick {
     }
 }
 
+/// Immutable trigger terms survive resizing and conversion to a market order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BracketExit {
+    pub id: ClientOrderId,
+    pub init_id: UUID4,
+    kind: OrderType,
+    trigger: Price,
+    trigger_type: Option<TriggerType>,
+    emulation: TriggerType,
+}
+
+impl BracketExit {
+    pub(crate) fn from_order(order: &OrderAny) -> anyhow::Result<Self> {
+        let init = order.init_event();
+        Ok(Self {
+            id: init.client_order_id,
+            init_id: init.event_id,
+            kind: init.order_type,
+            trigger: init.trigger_price.context("missing bracket trigger")?,
+            trigger_type: init.trigger_type,
+            emulation: init
+                .emulation_trigger
+                .context("missing bracket emulation")?,
+        })
+    }
+}
+
+/// Native identities removed from the cash entry before broker dispatch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BracketSubmission {
+    pub list: OrderListId,
+    pub exits: [BracketExit; 2],
+    pub event: OrderSubmitted,
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -381,6 +416,8 @@ pub struct PreparedOrder {
     release_submission: Option<Box<OrderSubmitted>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_submission: Option<Box<OrderSubmitted>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bracket_submission: Option<Box<BracketSubmission>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list_submission: Option<Box<(OrderListId, OrderSubmitted)>>,
     // The first request durably identifies later members before any RPC.
@@ -573,6 +610,7 @@ impl PreparedOrder {
             release_submission: None,
             list_submission: None,
             direct_submission: None,
+            bracket_submission: None,
             short_strategy: None,
             list_tail: Vec::new(),
             reduction: None,
@@ -706,6 +744,37 @@ impl PreparedOrder {
             }
         }
 
+        if let Some(entry) = &self.bracket_submission {
+            let [first, second] = entry.exits;
+            let (stop, take) = if first.kind == OrderType::StopMarket {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            anyhow::ensure!(
+                self.instruction == OrderInstruction::Market
+                    && self.price_unit == PriceUnit::Currency
+                    && self.side == OrderSide::Buy
+                    && self.direct_submission.is_none()
+                    && self.list_submission.is_none()
+                    && self.reduction.is_none()
+                    && self.short_strategy.is_none()
+                    && stop.kind == OrderType::StopMarket
+                    && take.kind == OrderType::MarketIfTouched
+                    && stop.trigger.is_positive()
+                    && stop.trigger < take.trigger
+                    && first.id != second.id
+                    && first.id != self.client_order_id
+                    && second.id != self.client_order_id
+                    && first.init_id != second.init_id
+                    && entry
+                        .event
+                        .causation_id
+                        .is_some_and(|id| id != first.init_id && id != second.init_id),
+                "invalid retained cash bracket"
+            );
+        }
+
         if let Some(event) = self.direct_submission() {
             anyhow::ensure!(
                 self.list_submission.is_none()
@@ -726,6 +795,7 @@ impl PreparedOrder {
         if let Some(event) = self
             .direct_submission()
             .or_else(|| self.list_submission().map(|(_, event)| event))
+            .or_else(|| self.bracket_submission.as_ref().map(|entry| entry.event))
         {
             anyhow::ensure!(
                 self.release_submission.is_none()
@@ -845,7 +915,10 @@ impl PreparedOrder {
         let (list_id, event) = match (self.list_submission(), self.direct_submission()) {
             (Some((list, event)), None) => (Some(list), event),
             (None, Some(event)) => (None, event),
-            (None, None) => return Ok(None),
+            (None, None) => match &self.bracket_submission {
+                Some(entry) => (Some(entry.list), entry.event),
+                None => return Ok(None),
+            },
             _ => anyhow::bail!("ambiguous retained submission"),
         };
         let init = order.init_event();
@@ -874,9 +947,16 @@ impl PreparedOrder {
                 && order.client_order_id() == event.client_order_id
                 && order.order_type() == kind
                 && order.time_in_force() == tif
-                && order.contingency_type().is_none()
                 && order.parent_order_id().is_none()
-                && order.linked_order_ids().is_none_or(<[_]>::is_empty)
+                && match &self.bracket_submission {
+                    Some(entry) =>
+                        order.contingency_type() == Some(ContingencyType::Oto)
+                            && order.linked_order_ids()
+                                == Some(&entry.exits.map(|exit| exit.id)[..]),
+                    None =>
+                        order.contingency_type().is_none()
+                            && order.linked_order_ids().is_none_or(<[_]>::is_empty),
+                }
                 && order.emulation_trigger().is_none()
                 && order.is_reduce_only() == self.reduction.is_some()
                 && order.exec_algorithm_id().is_none(),
@@ -1310,6 +1390,7 @@ impl PreparedOrder {
         anyhow::ensure!(
             self.request_id != original.request_id
                 && self.direct_submission.is_none()
+                && self.bracket_submission.is_none()
                 && self.list_submission.is_none()
                 && self.release_submission.is_none()
                 && self.account == original.account
@@ -1919,6 +2000,36 @@ pub(crate) mod tests {
         };
         (verified, terms)
     }
+    fn cash_bracket(id: InstrumentId, clock: Rc<RefCell<dyn Clock>>) -> Vec<OrderAny> {
+        use nautilus_common::factories::OrderFactory;
+        use nautilus_model::identifiers::TraderId;
+
+        let mut factory = OrderFactory::new(
+            TraderId::from("TRADER-001"),
+            StrategyId::from("BRACKET-001"),
+            None,
+            None,
+            clock,
+            false,
+            true,
+        );
+        factory
+            .bracket()
+            .instrument_id(id)
+            .order_side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .time_in_force(TimeInForce::Day)
+            .sl_time_in_force(TimeInForce::Day)
+            .tp_time_in_force(TimeInForce::Day)
+            .emulation_trigger(TriggerType::BidAsk)
+            .contingency_type(ContingencyType::Oco)
+            .tp_order_type(OrderType::MarketIfTouched)
+            .tp_post_only(false)
+            .tp_trigger_price(Price::from("102.00"))
+            .sl_trigger_price(Price::from("98.00"))
+            .call()
+    }
+
     fn moex_cache(verified: &VerifiedInstrument, client: ClientId) -> Rc<RefCell<Cache>> {
         cash_cache(verified, client, AccountId::from("TBANK_SANDBOX-account"))
     }
@@ -2835,11 +2946,11 @@ pub(crate) mod tests {
         #[case] terminal_bid: Option<&str>,
         #[case] complete: bool,
     ) {
-        use nautilus_common::{factories::OrderFactory, messages::execution::SubmitOrderList};
+        use nautilus_common::messages::execution::SubmitOrderList;
         use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
         use nautilus_model::{
             enums::OmsType,
-            identifiers::{PositionId, StrategyId, TradeId, TraderId, VenueOrderId},
+            identifiers::{PositionId, TradeId, VenueOrderId},
             orders::{OrderList, stubs::TestOrderEventStubs},
             position::Position,
         };
@@ -2858,30 +2969,7 @@ pub(crate) mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = moex_cache(&verified, client);
-        let mut factory = OrderFactory::new(
-            TraderId::from("TRADER-001"),
-            StrategyId::from("BRACKET-001"),
-            None,
-            None,
-            clock.clone(),
-            false,
-            true,
-        );
-        let orders = factory
-            .bracket()
-            .instrument_id(id)
-            .order_side(OrderSide::Buy)
-            .quantity(Quantity::from(20))
-            .time_in_force(TimeInForce::Day)
-            .sl_time_in_force(TimeInForce::Day)
-            .tp_time_in_force(TimeInForce::Day)
-            .emulation_trigger(TriggerType::BidAsk)
-            .contingency_type(ContingencyType::Oco)
-            .tp_order_type(OrderType::MarketIfTouched)
-            .tp_post_only(false)
-            .tp_trigger_price(Price::from("102.00"))
-            .sl_trigger_price(Price::from("98.00"))
-            .call();
+        let orders = cash_bracket(id, clock.clone());
         let list = OrderList::from_orders(&orders, 0.into());
         let command = SubmitOrderList::new(
             orders[0].trader_id(),
@@ -2958,10 +3046,34 @@ pub(crate) mod tests {
                 .unwrap();
         let event = admission.submission_event(&mut prepared, &wire, account, 12.into());
         assert!(prepared.direct_submission().is_none());
-        assert!(event.causation_id.is_none());
+        assert_eq!(event.causation_id, Some(parent.init_id()));
         assert_eq!(prepared.side(), OrderSide::Buy);
+        let verify = |intent| {
+            crate::recovery::verify_cash_submission(
+                intent,
+                parent,
+                &cache.borrow(),
+                parent.trader_id(),
+                client,
+                account,
+            )
+        };
+        verify(&prepared).unwrap();
+        let mut changed = prepared.clone();
+        changed.bracket_submission.as_mut().unwrap().exits[0].init_id = UUID4::new();
+        assert!(verify(&changed).is_err());
+        let mut changed = prepared.clone();
+        let exit = &mut changed.bracket_submission.as_mut().unwrap().exits[0];
+        exit.trigger = Price::from("99.50");
+        changed.validate().unwrap();
+        assert!(verify(&changed).is_err());
+        let mut duplicated = prepared.clone();
+        let exits = &mut duplicated.bracket_submission.as_mut().unwrap().exits;
+        exits[1] = exits[0];
+        assert!(duplicated.validate().is_err());
+        assert_eq!(prepared.retained_event(parent).unwrap(), Some(event));
         journal.admit_submit(prepared).unwrap();
-        let submitted = TestOrderEventStubs::submitted(parent, account);
+        let submitted = OrderEventAny::Submitted(event);
         cache.borrow_mut().update_order(&submitted).unwrap();
         let accepted = TestOrderEventStubs::accepted(parent, account, VenueOrderId::from("V-1"));
         cache.borrow_mut().update_order(&accepted).unwrap();
@@ -3121,6 +3233,24 @@ pub(crate) mod tests {
         let [_, TradingCommand::SubmitOrder(exit)] = messages.as_slice() else {
             panic!("expected just one protective release, received {messages:?}")
         };
+        // A triggered exit is now a market order, but its original protective
+        // terms must still verify when the entry is read on a later restart.
+        let request = journal
+            .request_for_client(parent.client_order_id())
+            .unwrap();
+        let recovered = cache
+            .borrow()
+            .order_owned(&parent.client_order_id())
+            .unwrap();
+        crate::recovery::verify_cash_submission(
+            journal.order(request).unwrap(),
+            &recovered,
+            &cache.borrow(),
+            parent.trader_id(),
+            client,
+            account,
+        )
+        .unwrap();
         assert_eq!(exit.client_order_id, orders[leg].client_order_id());
         assert_eq!(exit.position_id, Some(position_id));
         assert!(exit.order_init.reduce_only);
@@ -3618,17 +3748,8 @@ pub(crate) mod tests {
         #[case] instruction: OrderInstruction,
         #[case] status: BrokerOrderStatus,
     ) {
-        use nautilus_execution::engine::ExecutionEngine;
-
-        use crate::execution_client::{TBankReconciliationClient, TBankReconciliationConfig};
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cash.jsonl");
         let (mut verified, terms) = fixture();
         verified.manifest.family = family;
-        let account = AccountId::from("TBANK_SANDBOX-account");
-        let client = ClientId::from("TBANK");
-        let cache = moex_cache(&verified, client);
         let (kind, tif) = instruction.native_type();
         let mut builder = OrderTestBuilder::new(kind);
         builder
@@ -3640,12 +3761,54 @@ pub(crate) mod tests {
         if kind == OrderType::Limit {
             builder.price(Price::from("100.25"));
         }
-        let order = builder.build();
+        check_cash_recovery(verified, terms, &[builder.build()], instruction, status);
+    }
+
+    #[rstest::rstest]
+    #[case::partial(BrokerOrderStatus::Partial)]
+    #[case::rejected(BrokerOrderStatus::Rejected)]
+    fn recover_sandbox_bracket_entry(#[case] status: BrokerOrderStatus) {
+        let (verified, terms) = fixture();
+        let orders = cash_bracket(terms.instrument, Rc::new(RefCell::new(VirtualClock::new())));
+        check_cash_recovery(verified, terms, &orders, OrderInstruction::Market, status);
+    }
+
+    fn check_cash_recovery(
+        verified: VerifiedInstrument,
+        terms: DatedTerms,
+        orders: &[OrderAny],
+        instruction: OrderInstruction,
+        status: BrokerOrderStatus,
+    ) {
+        use nautilus_common::{cache::CacheView, factories::ExecutionClientFactory};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::orders::OrderList;
+
+        use crate::execution_client::{
+            TBankReconciliationClient, TBankReconciliationConfig, TBankSandboxExecutionConfig,
+            TBankSandboxExecutionFactory,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let client = ClientId::from("TBANK");
+        let cache = moex_cache(&verified, client);
+        let order = orders[0].clone();
         let id = order.client_order_id();
-        cache
-            .borrow_mut()
-            .add_order(order.clone(), None, Some(client), false)
-            .unwrap();
+        if order.order_list_id().is_some() {
+            cache
+                .borrow_mut()
+                .add_order_list(OrderList::from_orders(orders, 0.into()))
+                .unwrap();
+        }
+
+        for leg in orders {
+            cache
+                .borrow_mut()
+                .add_order(leg.clone(), None, Some(client), false)
+                .unwrap();
+        }
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         let mut command = SubmitOrder::from_order(
             &order,
@@ -3724,13 +3887,29 @@ pub(crate) mod tests {
             instruments: vec![verified],
         };
         let original = std::fs::read(&path).unwrap();
-        let adapter = TBankReconciliationClient::new(client, &config).unwrap();
-        let mut engine = ExecutionEngine::new(
-            Rc::new(RefCell::new(VirtualClock::new())),
-            cache.clone(),
-            None,
-        );
-        engine.register_client(Box::new(adapter)).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+
+        if order.order_list_id().is_some() {
+            let config = TBankSandboxExecutionConfig {
+                reconciliation: config,
+                terms: vec![terms],
+                max_age_ns: 10,
+            };
+            let adapter = TBankSandboxExecutionFactory
+                .create(
+                    order.trader_id(),
+                    "TBANK",
+                    &config,
+                    CacheView::new(cache.clone()),
+                    clock,
+                )
+                .unwrap();
+            engine.register_client(adapter).unwrap();
+        } else {
+            let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+            engine.register_client(Box::new(adapter)).unwrap();
+        }
         let mut altered = report.clone();
         altered.reduce_only = true;
         assert!(
@@ -3760,6 +3939,16 @@ pub(crate) mod tests {
             assert_eq!(recovered.status(), report.order_status);
             assert_eq!(recovered.filled_qty(), report.filled_qty);
             assert_eq!(recovered.trade_ids().len(), facts.len());
+
+            for child in &orders[1..] {
+                assert!(
+                    cache
+                        .order(&child.client_order_id())
+                        .unwrap()
+                        .venue_order_id()
+                        .is_none()
+                );
+            }
             crate::recovery::verify_cash_submission(
                 &intent,
                 &recovered,

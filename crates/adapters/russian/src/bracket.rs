@@ -9,7 +9,7 @@ use nautilus_model::{
         ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
     },
     events::OrderSubmitted,
-    identifiers::{AccountId, ClientId, PositionId, StrategyId},
+    identifiers::{AccountId, ClientId, OrderListId, PositionId, StrategyId},
     orders::{Order, OrderAny},
 };
 
@@ -18,7 +18,7 @@ use crate::{order_journal::OrderJournal, orders, tbank::Environment};
 /// Native instructions to retain after converting a cash command to broker fields.
 #[derive(Debug)]
 pub(crate) struct CashAdmission {
-    retain_direct: bool,
+    entry: Option<(OrderListId, [orders::BracketExit; 2])>,
     pub release_id: Option<UUID4>,
     pub reduction: Option<(StrategyId, PositionId)>,
 }
@@ -32,7 +32,13 @@ impl CashAdmission {
         at: UnixNanos,
     ) -> OrderSubmitted {
         order.reduction = self.reduction;
-        if self.retain_direct {
+        if let Some((list, exits)) = self.entry {
+            let mut event = order.submission_event(command, account, None, at);
+            event.causation_id = Some(command.order_init.event_id);
+            order.bracket_submission =
+                Some(Box::new(orders::BracketSubmission { list, exits, event }));
+            event
+        } else if self.release_id.is_none() {
             order.initial_submission_event(command, account, None, at)
         } else {
             order.submission_event(command, account, self.release_id, at)
@@ -112,7 +118,7 @@ pub(crate) fn resolve_cash_order(
             || (command.position_id.is_some() && command.order_init.order_side == OrderSide::Sell),
         "reduce-only cash sale requires a target position"
     );
-    let release = if bracket {
+    let mut admission = if bracket {
         anyhow::ensure!(
             journal.production_instrument().is_none()
                 && account.get_issuers_id() == journal.account(),
@@ -120,12 +126,15 @@ pub(crate) fn resolve_cash_order(
         );
         resolve_bracket(command, cached, cache, client, account, environment)?
     } else {
-        orders::resolve_local_release(command, cached, cache, client, environment)?
+        CashAdmission {
+            entry: None,
+            release_id: orders::resolve_local_release(command, cached, cache, client, environment)?,
+            reduction: None,
+        }
     };
 
     // Check the native command before normalizing reduce-only and position routing.
-    let retain_direct = !bracket && release.is_none();
-    if retain_direct {
+    if !bracket && admission.release_id.is_none() {
         let in_scope = match environment {
             Environment::Sandbox => journal.production_instrument().is_none(),
             Environment::Production => journal.production_scope().contains(&command.instrument_id),
@@ -139,8 +148,6 @@ pub(crate) fn resolve_cash_order(
             "standalone cash order differs from native initialization"
         );
     }
-
-    let mut reduction = None;
 
     if let Some(position_id) = command.position_id {
         if !bracket
@@ -178,11 +185,7 @@ pub(crate) fn resolve_cash_order(
 
             if command.order_init.order_side == OrderSide::Buy {
                 command.position_id = None;
-                return Ok(CashAdmission {
-                    retain_direct,
-                    release_id: release,
-                    reduction: None,
-                });
+                return Ok(admission);
             }
         }
 
@@ -214,7 +217,7 @@ pub(crate) fn resolve_cash_order(
 
             if bracket {
                 anyhow::ensure!(
-                    release.is_some()
+                    admission.release_id.is_some()
                         && opening.instruction() == orders::OrderInstruction::Market
                         && cached.parent_order_id() == Some(position.opening_order_id),
                     "reduce-only sale requires a released sandbox bracket exit"
@@ -241,18 +244,59 @@ pub(crate) fn resolve_cash_order(
             }
             // T-Bank has no reduce-only field. Native ownership, the single
             // active order rule and the broker own-lot check bound this sale.
-            reduction = Some((command.strategy_id, position_id));
+            admission.reduction = Some((command.strategy_id, position_id));
             command.order_init.reduce_only = false;
         }
         // Keep the native position routing in the cache. The broker request
         // operates on fungible holdings in this cash account.
         command.position_id = None;
     }
-    Ok(CashAdmission {
-        retain_direct,
-        release_id: release,
-        reduction,
-    })
+    Ok(admission)
+}
+
+pub(crate) fn verify_bracket_entry(
+    entry: &orders::BracketSubmission,
+    order: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+) -> anyhow::Result<()> {
+    for retained in entry.exits {
+        let id = retained.id;
+        let exit = cache.try_order_owned(&id)?;
+        anyhow::ensure!(
+            cache.client_id(&id) == Some(&client)
+                && orders::BracketExit::from_order(&exit)? == retained
+                && exit.init_event().parent_order_id == Some(order.client_order_id())
+                && exit.init_event().order_list_id == Some(entry.list)
+                && exit.trader_id() == order.trader_id()
+                && exit.strategy_id() == order.strategy_id()
+                && exit.instrument_id() == order.instrument_id(),
+            "retained bracket exit identity mismatch"
+        );
+    }
+
+    // Before replaying a missing submission both children must still be held.
+    // Later snapshots may already include a transformed or canceled exit.
+    if order.status() == OrderStatus::Initialized {
+        let mut command = SubmitOrder::from_order(
+            order,
+            order.trader_id(),
+            Some(client),
+            None,
+            entry.event.event_id,
+            entry.event.ts_init,
+        );
+        resolve_bracket(
+            &mut command,
+            order,
+            cache,
+            client,
+            account,
+            Environment::Sandbox,
+        )?;
+    }
+    Ok(())
 }
 
 fn resolve_bracket(
@@ -262,7 +306,7 @@ fn resolve_bracket(
     client: ClientId,
     account: AccountId,
     environment: Environment,
-) -> anyhow::Result<Option<UUID4>> {
+) -> anyhow::Result<CashAdmission> {
     let entry = cached.contingency_type() == Some(ContingencyType::Oto);
     anyhow::ensure!(
         environment == Environment::Sandbox && command.client_id == Some(client),
@@ -309,8 +353,9 @@ fn resolve_bracket(
     let mut stop = None;
     let mut take = None;
 
-    for (id, sibling) in [(a, b), (b, a)] {
-        let leg = cache.try_order_owned(&id)?;
+    let first = cache.try_order_owned(&a)?;
+    let second = cache.try_order_owned(&b)?;
+    for (id, sibling, leg) in [(a, b, &first), (b, a, &second)] {
         let init = leg.init_event();
         anyhow::ensure!(
             cache.client_id(&id) == Some(&client)
@@ -351,6 +396,7 @@ fn resolve_bracket(
                 leg.emulation_trigger().is_some()
                     && if entry {
                         leg.status() == OrderStatus::Initialized
+                            && leg.events_ref().len() == 1
                             && leg.quantity() == parent.quantity()
                     } else {
                         leg.is_emulated() && leg.quantity() == cached.quantity()
@@ -372,10 +418,11 @@ fn resolve_bracket(
         "invalid cash bracket trigger levels"
     );
 
-    let release = if entry {
+    let admission = if entry {
         anyhow::ensure!(
             command.client_order_id == parent_id
                 && parent.status() == OrderStatus::Initialized
+                && parent.events_ref().len() == 1
                 && parent.account_id().is_none()
                 && parent.venue_order_id().is_none()
                 && parent.filled_qty().is_zero()
@@ -392,7 +439,17 @@ fn resolve_bracket(
                     .is_empty(),
             "cash bracket entry requires a flat instrument"
         );
-        None
+        CashAdmission {
+            entry: Some((
+                list_id,
+                [
+                    orders::BracketExit::from_order(&first)?,
+                    orders::BracketExit::from_order(&second)?,
+                ],
+            )),
+            release_id: None,
+            reduction: None,
+        }
     } else {
         let release = orders::validate_local_release(command, cached)?;
         let position_id = command.position_id.context("missing bracket position")?;
@@ -410,11 +467,15 @@ fn resolve_bracket(
                 && cached.order_type() == OrderType::Market,
             "unsettled entry or unowned bracket exit"
         );
-        Some(release)
+        CashAdmission {
+            entry: None,
+            release_id: Some(release),
+            reduction: None,
+        }
     };
     command.order_init.contingency_type = None;
     command.order_init.order_list_id = None;
     command.order_init.linked_order_ids = None;
     command.order_init.parent_order_id = None;
-    Ok(release)
+    Ok(admission)
 }

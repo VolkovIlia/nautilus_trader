@@ -1417,6 +1417,20 @@ impl ExecutionEngine {
                                 },
                             )
                         }
+                        OrderEventAny::Initialized(init)
+                            if order.events_ref().len() == 1
+                                && order.contingency_type() == Some(ContingencyType::Oto)
+                                && order.order_list_id().is_some()
+                                && order.parent_order_id().is_none()
+                                && order.exec_algorithm_id().is_none()
+                                && matches!(order.linked_order_ids(), Some([a,b])
+                                    if a != b && *a != id && *b != id) =>
+                        {
+                            (
+                                init.event_id,
+                                client.client.retained_oto_submission(&order, report)?,
+                            )
+                        }
                         _ => anyhow::bail!("missing local submission source for {id}"),
                     };
                     let submission = retained

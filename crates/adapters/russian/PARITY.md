@@ -1477,6 +1477,13 @@ unhealthy, or the entry, costs and reported cash have yet to reconcile.
 The next matching price update retries the check. A recovered price does
 not cause a sale on the old signal. No network request is made by this check.
 
+For new entries the sandbox journal records the original submission, list ID
+and both exit initialization IDs and trigger terms before dispatch.
+If the cache still holds
+the initialized parent, startup requires the two original held exits and a
+matching broker report. Recovery replays the submission without issuing a
+second buy. Earlier journals lack this evidence and cannot repair that gap.
+
 During a hold the broker has no protective order. If the feed stops, release
 can be delayed indefinitely. Readiness does not reserve the account. RiskEngine
 and the client repeat their admission checks after release, and changes in

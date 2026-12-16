@@ -62,8 +62,12 @@ pub(crate) fn verify_cash_submission(
     let Some(event) = intent.retained_event(order)? else {
         return Ok(());
     };
+
+    if let Some(entry) = &intent.bracket_submission {
+        crate::bracket::verify_bracket_entry(entry, order, cache, client, account)?;
+    }
     anyhow::ensure!(
-        order.order_list_id().is_none()
+        (order.order_list_id().is_none() || intent.bracket_submission.is_some())
             && event.trader_id == trader
             && event.account_id == account
             && cache.client_id(&event.client_order_id) == Some(&client)
