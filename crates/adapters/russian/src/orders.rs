@@ -308,6 +308,19 @@ pub enum OrderInstruction {
 }
 
 impl OrderInstruction {
+    pub(crate) const fn is_immediate_limit(self) -> bool {
+        matches!(self, Self::LimitIoc | Self::LimitFok)
+    }
+
+    fn wire_time_in_force(self) -> &'static str {
+        match self {
+            Self::LimitDay => "TIME_IN_FORCE_DAY",
+            Self::LimitIoc => "TIME_IN_FORCE_FILL_AND_KILL",
+            Self::LimitFok => "TIME_IN_FORCE_FILL_OR_KILL",
+            Self::Market => unreachable!(),
+        }
+    }
+
     pub(crate) const fn native_type(self) -> (OrderType, TimeInForce) {
         match self {
             Self::Market => (OrderType::Market, TimeInForce::Day),
@@ -880,7 +893,8 @@ impl PreparedOrder {
                                 && self.production_bond_nominal.is_none())
                             && event.account_id
                                 == Environment::Production.account_id(&self.account)?
-                            && self.instruction == OrderInstruction::LimitDay
+                            && (self.instruction == OrderInstruction::LimitDay
+                                || self.is_direct_immediate_limit())
                             && self.short_strategy.is_none()
                             && (self.price_unit == PriceUnit::Currency
                                 || self.production_bond_nominal.is_some())))
@@ -1037,6 +1051,27 @@ impl PreparedOrder {
             "native order differs from retained submission"
         );
         Ok(Some(event))
+    }
+
+    pub(crate) fn is_direct_immediate_limit(&self) -> bool {
+        self.instruction.is_immediate_limit()
+            && self.direct_submission.is_some()
+            && self.price_unit == PriceUnit::Currency
+            && self.production_bond_nominal.is_none()
+            && self.short_strategy.is_none()
+    }
+
+    pub(crate) fn verify_immediate_limit(&self, raw: &Value) -> anyhow::Result<()> {
+        // GetOrderState can omit timeInForce. The request ID binds
+        // the retained instruction, but an explicit mismatch is fatal.
+        anyhow::ensure!(
+            self.is_direct_immediate_limit()
+                && raw
+                    .get("timeInForce")
+                    .is_none_or(|value| value == self.instruction.wire_time_in_force()),
+            "broker immediate limit instruction mismatch"
+        );
+        self.verify_replacement_price(raw)
     }
 
     pub(crate) fn direct_submission(&self) -> Option<OrderSubmitted> {
@@ -1304,12 +1339,7 @@ impl PreparedOrder {
         if let Some(nanos) = self.price_nanos {
             body["price"] = wire_price(nanos)?;
             body["priceType"] = json!(self.price_unit.wire());
-            body["timeInForce"] = json!(match self.instruction {
-                OrderInstruction::LimitDay => "TIME_IN_FORCE_DAY",
-                OrderInstruction::LimitIoc => "TIME_IN_FORCE_FILL_AND_KILL",
-                OrderInstruction::LimitFok => "TIME_IN_FORCE_FILL_OR_KILL",
-                OrderInstruction::Market => unreachable!(),
-            });
+            body["timeInForce"] = json!(self.instruction.wire_time_in_force());
         }
         Ok(body)
     }
@@ -1948,7 +1978,9 @@ impl BrokerOrderObservation {
                 BrokerOrderStatus::New | BrokerOrderStatus::Rejected => executed == 0,
                 BrokerOrderStatus::Partial => executed > 0 && executed < requested,
                 BrokerOrderStatus::Filled => executed == requested,
-                BrokerOrderStatus::Cancelled => executed < requested,
+                BrokerOrderStatus::Cancelled =>
+                    executed < requested
+                        && (order.instruction != OrderInstruction::LimitFok || executed == 0),
             },
             "broker status inconsistent with quantity"
         );
@@ -2054,7 +2086,10 @@ impl BrokerOrderObservation {
                 BrokerOrderStatus::Partial =>
                     self.lots_executed > 0 && self.lots_executed < self.lots_requested,
                 BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
-                BrokerOrderStatus::Cancelled => self.lots_executed < self.lots_requested,
+                BrokerOrderStatus::Cancelled =>
+                    self.lots_executed < self.lots_requested
+                        && (order.instruction != OrderInstruction::LimitFok
+                            || self.lots_executed == 0),
             },
             "invalid retained status"
         );

@@ -461,6 +461,8 @@ class TBankProductionExecutionClientConfig:
     @property
     def max_reprice_book_age_ns(self) -> int | None: ...
     @property
+    def allow_immediate_limits(self) -> bool: ...
+    @property
     def allow_order_lists(self) -> bool: ...
     @property
     def equity_order_scope(self) -> list[model.InstrumentId]: ...
@@ -489,6 +491,7 @@ class TBankProductionExecutionClientConfig:
         *,
         allow_order_lists: bool = False,
         max_reprice_book_age_ns: int | None = None,
+        allow_immediate_limits: bool = False,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def opening_order_status_report(
         self,

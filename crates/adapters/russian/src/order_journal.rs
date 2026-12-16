@@ -112,6 +112,7 @@ enum Record {
     SandboxSettlements(Vec<SettlementRow>),
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
+    RecheckedImmediateCancellation(Box<[BrokerOrderObservation; 2]>),
     RecheckedMarketAcknowledgement {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
@@ -1721,8 +1722,64 @@ impl OrderJournal {
                 .all(|stage| Some(stage.execution_at) >= state.created_at)
     }
 
+    // A queued NEW may precede the REST cancellation of an immediate
+    // order. Preserve stream chronology without reopening the order.
+    fn is_cancelled_immediate_acknowledgement(&self, state: &PrivateOrderState) -> bool {
+        use crate::orders::BrokerOrderStatus;
+
+        let Some(request) = self.request_for_venue(&state.venue_order_id) else {
+            return false;
+        };
+        let Some(order) = self.order(request) else {
+            return false;
+        };
+        let Some(observation) = self.latest(request) else {
+            return false;
+        };
+        order.is_direct_immediate_limit()
+            && observation.status == BrokerOrderStatus::Cancelled
+            && observation.lots_executed == 0
+            && state.status == BrokerOrderStatus::New
+            && !state.provisional
+            && state.request_id.as_deref() == Some(request.as_str())
+            && state.completion_at.is_none()
+            && state.trades.is_empty()
+            && state
+                .created_at
+                .zip(observation.order_date)
+                .is_some_and(|(created, date)| order.prepared_at() <= created && created <= date)
+            && state.validate().is_ok()
+            && state.matches_order(order).is_ok()
+    }
+
+    pub(crate) fn immediate_cancellation_review(
+        &self,
+    ) -> anyhow::Result<Option<ExecutionConflictReview>> {
+        if let Some(ExecutionConflictEvidence::PrivateState(state)) =
+            self.execution_conflict.as_ref()
+            && self.is_cancelled_immediate_acknowledgement(state)
+        {
+            return self.execution_conflict_review();
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn retain_rechecked_immediate_cancellation(
+        &mut self,
+        observations: [BrokerOrderObservation; 2],
+    ) -> anyhow::Result<()> {
+        self.commit(Record::RecheckedImmediateCancellation(Box::new(
+            observations,
+        )))
+    }
+
     fn is_obsolete_private_state(&self, state: &PrivateOrderState) -> bool {
-        self.is_confirmed_operation_stream_observation(state)
+        (self.is_cancelled_immediate_acknowledgement(state)
+            && self
+                .request_for_venue(&state.venue_order_id)
+                .and_then(|id| self.latest(id))
+                .is_some_and(|observation| state.received_at <= observation.observed_at))
+            || self.is_confirmed_operation_stream_observation(state)
             || self.is_delayed_production_acknowledgement(state)
     }
 
@@ -2658,7 +2715,8 @@ impl OrderJournal {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
-                            && order.instruction() == crate::orders::OrderInstruction::LimitDay,
+                            && (order.instruction() == crate::orders::OrderInstruction::LimitDay
+                                || order.is_direct_immediate_limit() && self.pending().is_empty()),
                         "production order falls outside the verified journal scope"
                     );
                     let pending = self.pending();
@@ -2966,6 +3024,30 @@ impl OrderJournal {
             }
             Record::ExecutionConflict(evidence) => {
                 self.validate_execution_conflict(evidence)?;
+            }
+            Record::RecheckedImmediateCancellation(observations) => {
+                let review = self
+                    .immediate_cancellation_review()?
+                    .context("missing immediate cancellation conflict")?;
+                let ExecutionConflictEvidence::PrivateState(state) = review.contradiction else {
+                    anyhow::bail!("missing delayed acknowledgement");
+                };
+                let mut previous = state.received_at;
+
+                for observation in observations.as_ref() {
+                    let mut expected = review.retained_observation.clone();
+                    expected.observed_at = observation.observed_at;
+                    anyhow::ensure!(
+                        observation == &expected
+                            && observation.observed_at > previous
+                            && review.retained_costs.is_none()
+                            && review.retained_stages.is_empty()
+                            && review.retained_private_trades.is_empty()
+                            && review.retained_private_state.is_none(),
+                        "immediate cancellation changed or has conflicting execution evidence"
+                    );
+                    previous = observation.observed_at;
+                }
             }
             Record::RecheckedMarketAcknowledgement {
                 observations,
@@ -3461,6 +3543,22 @@ impl OrderJournal {
             }
             Record::ExecutionConflict(evidence) => {
                 self.execution_conflict = Some(evidence);
+            }
+            Record::RecheckedImmediateCancellation(observations) => {
+                let [_, latest] = *observations;
+                let entry = self
+                    .entries
+                    .get_mut(&latest.request_id)
+                    .expect("validated cancelled order");
+                entry.latest = Some(latest);
+                if let Some(ExecutionConflictEvidence::PrivateState(state)) =
+                    self.execution_conflict.take()
+                {
+                    self.private_sessions.insert(
+                        state.session,
+                        (state.stream_id, state.ordinal, state.received_at),
+                    );
+                }
             }
             Record::RecheckedMarketAcknowledgement { .. } => {
                 self.execution_conflict = None;

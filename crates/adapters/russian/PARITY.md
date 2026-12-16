@@ -1803,7 +1803,7 @@ The native emulator releases a market or limit order through RiskEngine.
 Both T-Bank execution clients check the cached transformation and release
 events before removing trigger provenance from the outgoing limit request.
 All account, instrument and instruction restrictions still apply. In particular,
-production cash admission requires a DAY limit. A locally released market
+production cash admission for local releases requires a DAY limit. A locally released market
 order cannot satisfy that constraint.
 
 The [Python backtest](../../../python/tests/unit/adapters/russian/test_provider.py)
@@ -2373,7 +2373,15 @@ tick data still require terminal settlement evidence.
 
 The client journals the original `OrderSubmitted` event before dispatch.
 For production cash accounts this covers DAY limits on shares, funds and
-bonds in the configured scope. Sandbox accounts also support market orders
+bonds in the configured scope. An explicit equity order policy also permits
+individual IOC and FOK limits on profiled shares and funds. The client
+queries the original request after dispatch and checks the RUB limit.
+When GetOrderState omits time in force, the journal retains the original
+instruction. An explicit conflicting value or a partially executed FOK
+cancellation blocks reconciliation. Live production execution of these
+instructions remains unverified.
+
+Sandbox accounts also support market orders
 and IOC and FOK limits on shares and funds. The other sandbox classes
 support DAY and IOC limits. Bracket entries and emulator releases retain
 their own lifecycle.

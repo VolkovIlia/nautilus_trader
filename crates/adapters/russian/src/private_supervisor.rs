@@ -340,7 +340,7 @@ fn supervise(
                 let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, order_owner.lock())
                     .await
                     .context("private order journal backpressure exceeded")?;
-                journal.retain_private_order(state)?;
+                journal.retain_private_order(state).await?;
             }
             #[allow(unreachable_code)]
             Ok::<(), anyhow::Error>(())

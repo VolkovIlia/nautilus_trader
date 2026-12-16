@@ -76,6 +76,7 @@ impl CashExposureLimits {
 #[derive(Clone, Debug)]
 pub(crate) struct ProductionAdmissionRisk {
     pub allow_order_lists: bool,
+    pub allow_immediate_limits: bool,
     pub profile: ProductionCashRisk,
     pub exposure: Option<CashExposureLimits>,
     pub max_working_orders: usize,
@@ -642,6 +643,7 @@ pub(crate) mod tests {
             max_working_orders: 1,
             max_working_orders_per_instrument: 1,
             allow_order_lists: false,
+            allow_immediate_limits: false,
         };
         snapshot
             .reported_portfolio_value
@@ -793,6 +795,7 @@ pub(crate) mod tests {
             max_working_orders: 1,
             max_working_orders_per_instrument: 1,
             allow_order_lists: false,
+            allow_immediate_limits: false,
             exposure: Some(CashExposureLimits {
                 max_purchase_rub_nanos: 1,
                 max_gross_exposure_rub_nanos: 1,

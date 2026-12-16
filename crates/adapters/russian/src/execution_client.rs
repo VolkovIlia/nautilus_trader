@@ -3033,7 +3033,7 @@ pub fn validate_production_scope(
     Ok(())
 }
 
-pub(crate) fn validate_production_reprice_scope<'a>(
+pub(crate) fn validate_production_equity_scope<'a>(
     inventory: impl IntoIterator<Item = &'a InstrumentManifest>,
     scope: &[InstrumentId],
     profile: &ProductionCashRisk,
@@ -3044,7 +3044,7 @@ pub(crate) fn validate_production_reprice_scope<'a>(
             InstrumentFamily::Share | InstrumentFamily::Fund
         ) && scope.contains(&item.mapping.instrument)
             && profile.limits.contains_key(&item.mapping.instrument)),
-        "passive repricing requires a profiled share or fund"
+        "order policy requires a profiled share or fund"
     );
     Ok(())
 }
@@ -3230,6 +3230,33 @@ impl TBankProductionExecutionConfig {
         allow_order_lists: bool,
         max_reprice_book_age_ns: u64,
     ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_equity_order_policy(
+            profile,
+            exposure,
+            max_working_orders,
+            max_working_orders_per_instrument,
+            allow_order_lists,
+            Some(max_reprice_book_age_ns),
+            false,
+        )
+    }
+
+    /// Authorize individual share and fund IOC and FOK limits when no other
+    /// order is working. DAY lists and passive repricing require separate opt-ins.
+    ///
+    /// # Errors
+    /// Returns an error if the profile scope, capacity, budget or book window is invalid.
+    #[expect(clippy::too_many_arguments)]
+    pub fn with_equity_order_policy(
+        self,
+        profile: ProductionCashRisk,
+        exposure: crate::production_risk::CashExposureLimits,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        allow_immediate_limits: bool,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
         use crate::production_risk::ProductionAdmissionRisk;
 
         ProductionAdmissionRisk::validate_capacity(
@@ -3241,15 +3268,14 @@ impl TBankProductionExecutionConfig {
             allow_order_lists,
             max_working_orders_per_instrument,
         )?;
-        ProductionAdmissionRisk::validate_repricing(
-            max_reprice_book_age_ns,
-            self.max_age_ns,
-            Some(exposure),
-        )?;
+
+        if let Some(window) = max_reprice_book_age_ns {
+            ProductionAdmissionRisk::validate_repricing(window, self.max_age_ns, Some(exposure))?;
+        }
         let scope = std::iter::once(self.instrument)
             .chain(self.additional_instruments.iter().copied())
             .collect::<Vec<_>>();
-        validate_production_reprice_scope(
+        validate_production_equity_scope(
             self.reconciliation
                 .instruments
                 .iter()
@@ -3264,7 +3290,8 @@ impl TBankProductionExecutionConfig {
             max_working_orders_per_instrument,
             allow_order_lists,
         );
-        config.max_reprice_book_age_ns = Some(max_reprice_book_age_ns);
+        config.max_reprice_book_age_ns = max_reprice_book_age_ns;
+        config.risk.allow_immediate_limits = allow_immediate_limits;
         Ok(Box::new(config))
     }
 
@@ -3281,6 +3308,7 @@ impl TBankProductionExecutionConfig {
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
                 allow_order_lists,
+                allow_immediate_limits: false,
                 profile,
                 exposure,
                 max_working_orders,
@@ -3636,7 +3664,28 @@ mod tests {
         assert!(config.risk.allow_order_lists);
         assert_eq!(config.risk.max_working_orders, 3);
         assert_eq!(config.risk.max_working_orders_per_instrument, 2);
+        assert!(!config.risk.allow_immediate_limits);
+
+        for window in [None, Some(10)] {
+            let config = execution
+                .clone()
+                .with_equity_order_policy(risk.clone(), exposure, 1, 1, false, window, true)
+                .unwrap();
+            let config = config
+                .as_any()
+                .downcast_ref::<ProfiledProductionConfig>()
+                .unwrap();
+            assert!(config.risk.allow_immediate_limits);
+            assert!(!config.risk.allow_order_lists);
+            assert_eq!(config.max_reprice_book_age_ns, window);
+        }
         execution.reconciliation.instruments[0].manifest.family = InstrumentFamily::Bond;
+        assert!(
+            execution
+                .clone()
+                .with_equity_order_policy(risk.clone(), exposure, 1, 1, false, None, true)
+                .is_err()
+        );
         assert!(
             execution
                 .with_passive_repricing(risk, exposure, 1, 1, false, 1)

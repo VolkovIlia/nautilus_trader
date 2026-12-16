@@ -495,6 +495,10 @@ impl SandboxOrderClient {
         instruments: &[crate::provider::VerifiedInstrument],
         max_pages: usize,
     ) -> anyhow::Result<()> {
+        if self.recheck_immediate_cancellation().await? {
+            return Ok(());
+        }
+
         if self.client.environment() == Environment::Production {
             return self
                 .verify_delayed_production_acknowledgement(instruments, max_pages)
@@ -833,7 +837,7 @@ impl SandboxOrderClient {
         stream: &mut crate::private_stream::PrivateOrderStream,
     ) -> anyhow::Result<crate::private_stream::PrivateOrderState> {
         let state = stream.next_journal_state().await?;
-        if let Err(e) = self.journal.observe_private_state(state.clone()) {
+        if let Err(e) = self.retain_private_order(state.clone()).await {
             stream.invalidate();
             return Err(e);
         }
@@ -847,11 +851,35 @@ impl SandboxOrderClient {
         self.journal.observe_private(batch)
     }
 
-    pub(crate) fn retain_private_order(
+    pub(crate) async fn retain_private_order(
         &mut self,
         state: crate::private_stream::PrivateOrderState,
     ) -> anyhow::Result<()> {
-        self.journal.observe_private_state(state)
+        self.journal.require_consistent_executions()?;
+        if let Err(e) = self.journal.observe_private_state(state)
+            && !Box::pin(self.recheck_immediate_cancellation()).await?
+        {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    // A NEW received after REST cancellation stays quarantined until two
+    // fresh reads agree with the original cancellation, including its price.
+    async fn recheck_immediate_cancellation(&mut self) -> anyhow::Result<bool> {
+        let Some(review) = self.journal.immediate_cancellation_review()? else {
+            return Ok(false);
+        };
+        let order = &review.original_order;
+        let read = || async {
+            let raw = self.client.order_state(order.query_body()).await?;
+            order.verify_immediate_limit(&raw)?;
+            BrokerOrderObservation::decode(order, raw, now())
+        };
+        let observations = [read().await?, read().await?];
+        self.journal
+            .retain_rechecked_immediate_cancellation(observations)?;
+        Ok(true)
     }
 
     /// Fresh, empty sandbox account bootstrap only. Existing order history
@@ -1893,8 +1921,15 @@ impl SandboxOrderClient {
 
         if self.client.environment() == Environment::Production || !working.is_empty() {
             anyhow::ensure!(
-                order.instruction() == crate::orders::OrderInstruction::LimitDay,
-                "cash admission requires a day limit order"
+                order.instruction() == crate::orders::OrderInstruction::LimitDay
+                    || order.instruction().is_immediate_limit()
+                        && working.is_empty()
+                        && !production_bond
+                        && self
+                            .risk
+                            .as_ref()
+                            .is_some_and(|risk| risk.allow_immediate_limits),
+                "cash admission requires a DAY limit or an authorized standalone IOC/FOK"
             );
         }
 
@@ -2138,6 +2173,19 @@ impl SandboxOrderClient {
                 .risk
                 .as_ref()
                 .context("missing production cash risk profile")?;
+
+            if order.instruction().is_immediate_limit() {
+                anyhow::ensure!(
+                    risk.allow_immediate_limits
+                        && risk.exposure.is_some()
+                        && order.is_direct_immediate_limit()
+                        && order
+                            .direct_submission()
+                            .is_some_and(|event| event.strategy_id == strategy)
+                        && self.journal.pending().is_empty(),
+                    "immediate production limit requires explicit authorization and exclusive routing"
+                );
+            }
 
             if order.has_reprice_book() {
                 let window = self
@@ -2508,8 +2556,15 @@ impl SandboxOrderClient {
         let raw = self
             .client
             .apply_order_intent(OrderRequest::Submit, body)
-            .await
-            .context("T-Bank submission outcome unknown; recover original request")?;
+            .await;
+
+        // IOC/FOK may already be cancelled when PostOrder returns, even
+        // after an ambiguous response. Query once under the same journal
+        // owner before consuming queued stream messages. Never resubmit.
+        if self.class_terms.is_none() && order.is_direct_immediate_limit() {
+            return self.recover(order.request_id()).await;
+        }
+        let raw = raw.context("T-Bank submission outcome unknown; recover original request")?;
 
         if order.production_bond_nominal().is_some()
             || (self.class_terms.is_some()
@@ -3124,6 +3179,8 @@ impl SandboxOrderClient {
                 let terms = book.resolve(order.instrument(), prepared, prepared)?;
                 order.verify_class_limit(&raw, terms)?;
             }
+        } else if order.is_direct_immediate_limit() {
+            order.verify_immediate_limit(&raw)?;
         } else if replacement {
             order.verify_replacement_price(&raw)?;
         }
@@ -3461,7 +3518,226 @@ impl SandboxOrderClient {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::enums::TimeInForce;
+
     use super::*;
+
+    #[rstest::rstest]
+    #[case(TimeInForce::Ioc, "TIME_IN_FORCE_FILL_AND_KILL")]
+    #[case(TimeInForce::Fok, "TIME_IN_FORCE_FILL_OR_KILL")]
+    fn production_immediate_limit_requires_consent_and_recovers_without_it(
+        #[case] tif: TimeInForce,
+        #[case] wire: &str,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] fund: bool,
+    ) {
+        use nautilus_model::{
+            enums::OrderType,
+            identifiers::ClientId,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use serde_json::json;
+
+        use crate::{
+            accounts::Holding,
+            orders::tests::fixture,
+            production_risk,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_account, working_journal},
+            risk::OrderFunding,
+        };
+
+        let (mut verified, terms) = fixture();
+        if fund {
+            verified.manifest.family = InstrumentFamily::Fund;
+        }
+        let account = working_account(true);
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(tif)
+            .build();
+        let strategy = native.strategy_id();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(ClientId::from("TBANK")),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
+        let id = order.request_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioc.jsonl");
+        drop(working_journal(&path, true));
+        let mut owner = reopen_working(&path, true, strategy, 1);
+        assert!(owner.journal.admit_submit(order.clone()).is_err());
+        let event = order.initial_submission_event(&cmd, account, None, 12.into());
+        let body = order.request_body().unwrap();
+        assert_eq!(body["timeInForce"], wire);
+        assert_eq!(body["confirmMarginTrade"], false);
+        let (_, mut snapshot, at) = production_risk::tests::setup();
+        snapshot
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 5_000_000_000_000;
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        let preview = ProductionOrderPreview {
+            lots: 2,
+            max_lots: 2,
+            funding: OrderFunding::OwnFunds,
+            principal: Money::from("2005 RUB"),
+            accrued_interest: None,
+            commission: Money::from("1 RUB"),
+            estimated_cash_movement: Money::from("2006 RUB"),
+        };
+        let budget = PurchaseBudget {
+            proposed: PurchaseCost::new(&order, &preview).unwrap(),
+            peers: vec![],
+        };
+        let check = |owner: &SandboxOrderClient, snapshot: &crate::accounts::AccountObservation| {
+            owner.check_production_risk(
+                strategy,
+                &order,
+                snapshot,
+                at,
+                2,
+                (side == OrderSide::Buy).then_some(&budget),
+            )
+        };
+        assert!(check(&owner, &snapshot).is_err());
+        owner.risk.as_mut().unwrap().allow_immediate_limits = true;
+        if side == OrderSide::Sell {
+            assert!(check(&owner, &snapshot).is_err());
+            snapshot.holdings.push(Holding {
+                instrument: terms.instrument,
+                uid: "uid".into(),
+                position_uid: "pos".into(),
+                terms_id: "terms".into(),
+                quantity: 20,
+                unblocked: 20,
+                blocked: 0,
+            });
+        } else {
+            assert!(
+                owner
+                    .check_production_risk(strategy, &order, &snapshot, at, 2, None)
+                    .is_err()
+            );
+        }
+        check(&owner, &snapshot).unwrap();
+        owner.journal.admit_submit(order.clone()).unwrap();
+        assert!(check(&owner, &snapshot).is_err());
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":body["direction"], "orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_CANCELLED",
+            "lotsRequested":"2", "lotsExecuted":"0", "timeInForce":"TIME_IN_FORCE_DAY",
+            "orderDate":"1970-01-01T00:00:00.000000013Z",
+            "initialSecurityPrice":{"currency":"rub","units":"100","nano":250_000_000}
+        });
+        assert!(
+            owner
+                .record_order_state(id, raw.clone(), 15.into())
+                .is_err()
+        );
+        raw["timeInForce"] = json!(wire);
+        let mut wrong = raw.clone();
+        wrong["initialSecurityPrice"]["nano"] = json!(250_000_001);
+        assert!(owner.record_order_state(id, wrong, 15.into()).is_err());
+        assert!(owner.journal.latest(id).is_none());
+        let mut partial = raw.clone();
+        partial["lotsExecuted"] = json!("1");
+        assert_eq!(
+            BrokerOrderObservation::decode(&order, partial, 15.into()).is_ok(),
+            tif == TimeInForce::Ioc
+        );
+
+        if fund {
+            raw.as_object_mut().unwrap().remove("timeInForce");
+        }
+        owner.record_order_state(id, raw, 15.into()).unwrap();
+        let ack = crate::private_stream::PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: "venue".into(),
+            request_id: Some(id.to_string()),
+            instrument_uid: order.uid().into(),
+            side,
+            status: crate::orders::BrokerOrderStatus::New,
+            order_type: 1,
+            time_in_force: if tif == TimeInForce::Ioc { 2 } else { 3 },
+            lot_size: 10,
+            requested: 2,
+            executed: 0,
+            left: 2,
+            cancelled: 0,
+            created_at: Some(12.into()),
+            completion_at: None,
+            received_at: 14.into(),
+            trades: vec![],
+            provisional: false,
+        };
+        let mut invalid = ack.clone();
+        invalid.time_in_force = 1;
+        assert!(owner.journal.observe_private_state(invalid).is_err());
+
+        if fund {
+            let mut late = ack;
+            late.received_at = 16.into();
+            assert!(owner.journal.observe_private_state(late).is_err());
+            drop(owner);
+            owner = reopen_working(&path, true, strategy, 1);
+            let mut first = owner.journal.latest(id).unwrap().clone();
+            first.observed_at = 17.into();
+            let mut second = first.clone();
+            assert!(
+                owner
+                    .journal
+                    .retain_rechecked_immediate_cancellation([first.clone(), second.clone()])
+                    .is_err()
+            );
+            second.observed_at = 18.into();
+            let mut changed = second.clone();
+            changed.order_date = Some(14.into());
+            assert!(
+                owner
+                    .journal
+                    .retain_rechecked_immediate_cancellation([first.clone(), changed])
+                    .is_err()
+            );
+            assert!(owner.journal.require_consistent_executions().is_err());
+            owner
+                .journal
+                .retain_rechecked_immediate_cancellation([first, second])
+                .unwrap();
+        } else {
+            owner.journal.observe_private_state(ack).unwrap();
+        }
+        assert!(owner.journal.private_state("venue").is_none());
+        drop(owner);
+        let owner = reopen_working(&path, true, strategy, 1);
+        assert!(!owner.risk.as_ref().unwrap().allow_immediate_limits);
+        let report = crate::reports::order_report(
+            account,
+            owner.journal.order(id).unwrap(),
+            owner.journal.latest(id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.time_in_force, tif);
+        assert_eq!(
+            crate::recovery::retained_submission(&owner.journal, &native, &report).unwrap(),
+            Some(event)
+        );
+    }
 
     #[rstest::rstest]
     fn production_cash_list_reduction_requires_scope_and_current_member(

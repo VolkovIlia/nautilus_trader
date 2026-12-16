@@ -2556,6 +2556,26 @@ def test_production_repricing_requires_window_and_exposure(
     assert not path.exists()
 
 
+def test_production_immediate_limits_require_explicit_exposure(tmp_path: Path) -> None:
+    """
+    Reject IOC/FOK permission without a budget before contacting the broker.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "orders.journal"
+    with pytest.raises(ValueError, match="immediate limits require production exposure limits"):
+        TBankProductionExecutionClientConfig.verify(
+            "test",
+            "test-token",
+            path,
+            [],
+            "[]",
+            [InstrumentId.from_str("TEST.MOEX")],
+            allow_immediate_limits=True,
+        )
+    assert not path.exists()
+
+
 def test_production_cash_list_requires_explicit_multi_order_limits(tmp_path: Path) -> None:
     """
     Reject opt-in with a single working order before broker verification.

@@ -650,6 +650,14 @@ cash. The sum must equal reported equity. Missing or conflicting values
 prevent purchases. A replacement counts only the revised consideration for
 its target. Covered sales retain their existing checks.
 
+New production limits default to DAY. To admit standalone IOC and FOK
+limits on profiled shares and funds, pass `allow_immediate_limits=True`
+to Python's `TBankProductionExecutionClientConfig.verify` or set the last
+argument of Rust's `with_equity_order_policy` to `true`. Both require
+exposure limits and an empty working order set. This permission does
+not extend to bonds, lists, replacements or locally released orders.
+Recovery and cancellation remain available after disabling the option.
+
 For multiple independent DAY limits use
 `with_order_limits(profile, Some(limits), max_working_orders)` in Rust or set
 `max_working_orders` in Python or the cycle configuration. The range is 1

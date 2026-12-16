@@ -2738,6 +2738,7 @@ struct PyTBankProductionExecutionClientConfig {
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
     allow_order_lists: bool,
+    allow_immediate_limits: bool,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -2747,6 +2748,12 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn max_reprice_book_age_ns(&self) -> Option<u64> {
         self.max_reprice_book_age_ns
+    }
+
+    /// Whether this profile allows standalone IOC and FOK limits on shares and funds.
+    #[getter]
+    fn allow_immediate_limits(&self) -> bool {
+        self.allow_immediate_limits
     }
 
     /// Whether this profile explicitly enables production share and fund lists.
@@ -2796,7 +2803,7 @@ impl PyTBankProductionExecutionClientConfig {
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false, max_reprice_book_age_ns=None))]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false, max_reprice_book_age_ns=None, allow_immediate_limits=false))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
     fn verify<'py>(
         py: Python<'py>,
@@ -2815,6 +2822,7 @@ impl PyTBankProductionExecutionClientConfig {
         max_working_orders_per_instrument: usize,
         allow_order_lists: bool,
         max_reprice_book_age_ns: Option<u64>,
+        allow_immediate_limits: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let instrument = *order_scope
             .first()
@@ -2844,6 +2852,12 @@ impl PyTBankProductionExecutionClientConfig {
             ));
         }
 
+        if allow_immediate_limits && exposure_limits.is_none() {
+            return Err(to_pyvalue_err(
+                "immediate limits require production exposure limits",
+            ));
+        }
+
         if let Some(window) = max_reprice_book_age_ns {
             crate::production_risk::ProductionAdmissionRisk::validate_repricing(
                 window,
@@ -2858,8 +2872,8 @@ impl PyTBankProductionExecutionClientConfig {
         validate_production_scope(&inventory, &broker_account, &order_scope, risk.as_ref())
             .map_err(to_pyvalue_err)?;
 
-        if max_reprice_book_age_ns.is_some() {
-            crate::execution_client::validate_production_reprice_scope(
+        if allow_immediate_limits || max_reprice_book_age_ns.is_some() {
+            crate::execution_client::validate_production_equity_scope(
                 &inventory,
                 &order_scope,
                 risk.as_ref()
@@ -2906,6 +2920,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_working_orders,
                 max_working_orders_per_instrument,
                 allow_order_lists,
+                allow_immediate_limits,
             })
         })
     }
@@ -3146,19 +3161,22 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
                 match (config.risk, config.max_reprice_book_age_ns) {
-                    (Some(risk), Some(window)) => config
-                        .execution
-                        .with_passive_repricing(
-                            risk,
-                            config.exposure_limits.ok_or_else(|| {
-                                to_pyvalue_err("missing production exposure limits")
-                            })?,
-                            config.max_working_orders,
-                            config.max_working_orders_per_instrument,
-                            config.allow_order_lists,
-                            window,
-                        )
-                        .map_err(to_pyvalue_err),
+                    (Some(risk), window) if config.allow_immediate_limits || window.is_some() => {
+                        config
+                            .execution
+                            .with_equity_order_policy(
+                                risk,
+                                config.exposure_limits.ok_or_else(|| {
+                                    to_pyvalue_err("missing production exposure limits")
+                                })?,
+                                config.max_working_orders,
+                                config.max_working_orders_per_instrument,
+                                config.allow_order_lists,
+                                window,
+                                config.allow_immediate_limits,
+                            )
+                            .map_err(to_pyvalue_err)
+                    }
                     (Some(risk), None) if config.allow_order_lists => {
                         Ok(config.execution.with_cash_order_lists(
                             risk,
@@ -3176,7 +3194,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                         config.max_working_orders_per_instrument,
                     )),
                     (None, None) => Ok(Box::new(config.execution) as Box<dyn ClientConfig>),
-                    (None, Some(_)) => Err(to_pyvalue_err("missing production cash profile")),
+                    (_, Some(_)) => Err(to_pyvalue_err("missing production cash profile")),
                 }
             },
         )
