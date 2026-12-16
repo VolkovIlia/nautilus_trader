@@ -943,6 +943,7 @@ mod tests {
     #[case::delivery(InstrumentFamily::Currency)]
     fn class_list_reprices_only_the_retained_member_after_restart(
         #[case] family: InstrumentFamily,
+        #[values(None, Some(0), Some(1))] reduce_at: Option<usize>,
     ) {
         use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
 
@@ -1050,7 +1051,7 @@ mod tests {
                 cmd.instrument_id,
                 order.client_order_id(),
                 order.venue_order_id(),
-                Some(Quantity::from(1)),
+                Some(Quantity::from(3)),
                 Some(Price::from(price)),
                 None,
                 UUID4::new(),
@@ -1063,10 +1064,33 @@ mod tests {
                 prior.prepare_replacement(cmd, order, &verified, &terms, at.into(), 30)
             };
             assert!(prepare(&command).is_err());
-            command.quantity = None;
+            let reduce = reduce_at == Some(index);
+            command.quantity = reduce.then(|| Quantity::from(1));
             let revised = prepare(&command).unwrap();
             journal.verify_class_replacement(target, &revised).unwrap();
-            journal.admit_class_replace(target, revised).unwrap();
+            let lots = revised.lots();
+
+            if reduce {
+                let list = order.order_list_id().unwrap();
+                assert!(
+                    journal
+                        .admit_class_replace(target, revised.clone())
+                        .is_err()
+                );
+                assert!(
+                    journal
+                        .admit_class_list_reduction(target, revised.clone(), list, UUID4::new())
+                        .is_err()
+                );
+                journal
+                    .admit_class_list_reduction(target, revised, list, order.init_id())
+                    .unwrap();
+            } else {
+                journal.admit_class_replace(target, revised).unwrap();
+            }
+            drop(journal);
+            journal = OrderJournal::reopen(path, "account").unwrap();
+            assert_eq!(journal.unconfirmed_replacement(), Some(command.command_id));
             let mut old = journal.latest(target).unwrap().clone();
             old.status = BrokerOrderStatus::Cancelled;
             old.observed_at = (at + 1).into();
@@ -1077,7 +1101,7 @@ mod tests {
                     request_id: target,
                     venue_order_id: format!("replacement-{index}"),
                     status: BrokerOrderStatus::New,
-                    lots_requested: 2,
+                    lots_requested: lots,
                     lots_executed: 0,
                     actual_commission: None,
                     stages: vec![],
@@ -1091,6 +1115,13 @@ mod tests {
             let updates = retained_replacement_updates(&journal, target, order).unwrap();
             assert_eq!(updates.len(), 1);
             group[0].apply(updates[0].clone()).unwrap();
+            let expected = if reduce_at.is_some_and(|at| at <= index) {
+                1
+            } else {
+                2
+            };
+            assert_eq!(group[0].quantity(), Quantity::from(expected));
+            assert_eq!(group[1].quantity(), Quantity::from(2));
             assert_eq!(group[0].price(), Some(Price::from(price)));
             assert_eq!(group[0].order_list_id(), original.order_list_id());
             assert_eq!(group[1].price(), Some(Price::from("100.00")));

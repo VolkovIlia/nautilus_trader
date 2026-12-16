@@ -71,6 +71,12 @@ enum Record {
         list: OrderListId,
         init: UUID4,
     },
+    ReduceClassListMember {
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
+    },
     ReplaceWithPartialPeers {
         target: UUID4,
         order: PreparedOrder,
@@ -1960,6 +1966,21 @@ impl OrderJournal {
         })
     }
 
+    pub(crate) fn admit_class_list_reduction(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+        list: OrderListId,
+        init: UUID4,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::ReduceClassListMember {
+            target,
+            order,
+            list,
+            init,
+        })
+    }
+
     pub(crate) fn admit_class_replace(
         &mut self,
         target: UUID4,
@@ -2634,6 +2655,7 @@ impl OrderJournal {
             }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
+            | Record::ReduceClassListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 self.require_consistent_executions()?;
 
@@ -2656,19 +2678,29 @@ impl OrderJournal {
                 let pending = self.pending();
                 let initial = self.submission_intent(*target)?;
 
-                if let Record::ReduceCashListMember { list, init, .. } = record {
+                if let Record::ReduceCashListMember { list, init, .. }
+                | Record::ReduceClassListMember { list, init, .. } = record
+                {
                     let (expected, submitted) = initial
                         .list_submission()
-                        .context("missing cash list submission for reduction")?;
+                        .context("missing list submission for reduction")?;
                     anyhow::ensure!(
                         *list == expected
                             && submitted.causation_id == Some(*init)
-                            && initial.price_unit() == crate::orders::PriceUnit::Currency
                             && initial.production_bond_nominal().is_none()
-                            && initial.short_strategy.is_none()
                             && order.lots() < original.order.lots(),
-                        "invalid cash list quantity reduction"
+                        "invalid list quantity reduction"
                     );
+
+                    if matches!(record, Record::ReduceClassListMember { .. }) {
+                        self.verify_class_peer(*target)?;
+                    } else {
+                        anyhow::ensure!(
+                            initial.price_unit() == crate::orders::PriceUnit::Currency
+                                && initial.short_strategy.is_none(),
+                            "invalid cash list reduction scope"
+                        );
+                    }
                 } else if initial.list_submission().is_some() {
                     anyhow::ensure!(
                         order.lots() == original.order.lots(),
@@ -2698,7 +2730,9 @@ impl OrderJournal {
                     }
                 }
 
-                if matches!(record, Record::ReplaceWithPartialPeers { .. }) {
+                if matches!(record, Record::ReplaceWithPartialPeers { .. })
+                    || (pending.len() > 1 && matches!(record, Record::ReduceClassListMember { .. }))
+                {
                     self.verify_class_replacement(*target, order)?;
                 } else if pending.len() > 1 {
                     self.verify_working_limits(&pending)?;
@@ -3277,6 +3311,7 @@ impl OrderJournal {
             }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
+            | Record::ReduceClassListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
                 let request = order.request_id();
                 self.replacements.insert(request, target);

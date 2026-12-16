@@ -916,9 +916,11 @@ where applicable. For covered sales, the proposed quantity and remaining lots
 of other orders must fit the verified holdings. Free RUB must cover the
 fees for all outstanding sales.
 
-For independent DAY limits sent with `Strategy.submit_order_list`, an
-unfilled share or fund order can be reduced in whole lots. Keep the dated
-terms unchanged. Other classes allow price changes only for list members.
+For independent DAY limits sent with `Strategy.submit_order_list`, use
+`Strategy.modify_order` to reduce an unfilled member in whole lots.
+This applies to shares and funds, and in the sandbox also to bonds,
+deliverable currencies, metals, futures and options. Keep the dated terms
+unchanged.
 The client checks the original list ID, initialization and submission
 events against the original quantity. It checks the current quantity
 against the confirmed broker request. Each reduction records the original
@@ -949,11 +951,11 @@ Pass a distinct client order ID for each unfilled independent DAY order.
 Use one strategy, instrument and side. Lower buy prices or raise sale prices.
 In Python, pass `(client_order_id, None, price, None)` for a price change.
 
-For shares and funds submitted with `submit_order` or `submit_order_list`,
-you can also reduce the total quantity in whole lots. Pass the new positive quantity
+For all the classes above, you can reduce independent orders from
+`submit_order` or `submit_order_list` in whole lots. Pass the new positive quantity
 in native units as the second field. Leave the third field as `None` to
 keep the current limit price. A batch may mix reductions and price changes.
-Other instrument classes support price changes only in a batch.
+The batch cannot increase quantities or include reduce-only orders.
 After a list reduction, subsequent price changes retain the reduced size.
 Older clients cannot reopen a journal containing a list reduction.
 
@@ -970,9 +972,9 @@ order update and the corresponding broker balance in the native cache.
 RiskEngine checks a reported bond batch against free cash or available
 securities, including accrued interest in the dirty prices, and reserves
 one rate-limit slot per change. The sandbox client checks the remaining
-price changes against the journal and current terms before each request.
+changes against the journal and current terms before each request.
 A queued sale keeps its full reservation. The client sends the next
-request only after the previous venue ID and price update reach the
+request only after the updated venue ID, quantity and price reach the
 native cache and a fresh broker read agrees with the account.
 
 The broker operations are sequential. A refusal can leave earlier changes

@@ -2410,7 +2410,7 @@ impl SandboxOrderClient {
         Ok(obs)
     }
 
-    fn cash_list_reduction(
+    fn list_reduction(
         &self,
         original: &PreparedOrder,
         revised: &PreparedOrder,
@@ -2425,14 +2425,14 @@ impl SandboxOrderClient {
                 cached.order_list_id().is_none()
                     || initial.bracket_submission.is_some()
                     || initial.release_submission().is_some(),
-                "unexpected cash list identity"
+                "unexpected list identity"
             );
             return Ok(None);
         }
         anyhow::ensure!(
             crate::recovery::retained_day_limit(&self.journal, target, cached)
                 && revised.terms_id() == initial.terms_id(),
-            "cash list amendment differs from retained member"
+            "list amendment differs from retained member"
         );
 
         if original.lots() == revised.lots() {
@@ -2441,11 +2441,9 @@ impl SandboxOrderClient {
         self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
         anyhow::ensure!(
             revised.lots() < original.lots(),
-            "cannot enlarge a cash list member"
+            "cannot enlarge a list member"
         );
-        let list = cached
-            .order_list_id()
-            .context("missing cash list identity")?;
+        let list = cached.order_list_id().context("missing list identity")?;
         Ok(Some((list, cached.init_id())))
     }
 
@@ -2496,7 +2494,7 @@ impl SandboxOrderClient {
         }
         let revised =
             original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
-        let reduction = self.cash_list_reduction(&original, &revised, cached)?;
+        let reduction = self.list_reduction(&original, &revised, cached)?;
 
         if queued.is_some() {
             self.verify_cash_group_scope(command.instrument_id, command.strategy_id)?;
@@ -2515,7 +2513,7 @@ impl SandboxOrderClient {
             self.journal.verify_cash_peer(&original, retained)?;
             let next =
                 retained.prepare_replacement(change, peer, &verified, terms, at, max_age_ns)?;
-            self.cash_list_reduction(retained, &next, peer)?;
+            self.list_reduction(retained, &next, peer)?;
             anyhow::ensure!(
                 next.lots() <= retained.lots(),
                 "cash batch cannot enlarge a queued limit"
@@ -2653,6 +2651,7 @@ impl SandboxOrderClient {
         &mut self,
         target: UUID4,
         revised: PreparedOrder,
+        cached: &OrderAny,
     ) -> anyhow::Result<UUID4> {
         anyhow::ensure!(
             self.environment() == Environment::Sandbox
@@ -2669,7 +2668,9 @@ impl SandboxOrderClient {
             .latest(target)
             .context("missing original observation")?;
         let body = revised.replace_body(original, &observed.venue_order_id)?;
-        self.dispatch_replacement(target, revised, body, None).await
+        let reduction = self.list_reduction(original, &revised, cached)?;
+        self.dispatch_replacement(target, revised, body, reduction)
+            .await
     }
 
     async fn dispatch_replacement(
@@ -2682,9 +2683,13 @@ impl SandboxOrderClient {
         self.apply_short_consent(&revised, &mut body)?;
 
         if let Some((list, init)) = reduction {
-            anyhow::ensure!(self.class_terms.is_none(), "expected cash execution client");
-            self.journal
-                .admit_cash_list_reduction(target, revised, list, init)?;
+            if self.class_terms.is_some() {
+                self.journal
+                    .admit_class_list_reduction(target, revised, list, init)?;
+            } else {
+                self.journal
+                    .admit_cash_list_reduction(target, revised, list, init)?;
+            }
         } else if self.class_terms.is_some() {
             self.journal.admit_class_replace(target, revised)?;
         } else {
@@ -3289,24 +3294,14 @@ mod tests {
         let revised = prepare(10).unwrap();
         assert_eq!(revised.native_price(), original.native_price());
         owner.risk.as_mut().unwrap().allow_order_lists = false;
-        assert!(
-            owner
-                .cash_list_reduction(&original, &revised, &order)
-                .is_err()
-        );
+        assert!(owner.list_reduction(&original, &revised, &order).is_err());
         owner.risk.as_mut().unwrap().allow_order_lists = true;
         assert_eq!(
-            owner
-                .cash_list_reduction(&original, &revised, &order)
-                .unwrap(),
+            owner.list_reduction(&original, &revised, &order).unwrap(),
             Some((order.order_list_id().unwrap(), order.init_id()))
         );
         order.set_order_list_id(OrderListId::from("OTHER"));
-        assert!(
-            owner
-                .cash_list_reduction(&original, &revised, &order)
-                .is_err()
-        );
+        assert!(owner.list_reduction(&original, &revised, &order).is_err());
     }
 
     #[rstest::rstest]

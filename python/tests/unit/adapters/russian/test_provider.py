@@ -966,6 +966,77 @@ def test_mixed_futures_margin_uses_each_contract_and_one_balance(
         engine.dispose()
 
 
+class _FuturesListReduction(Strategy):
+    instrument_id: InstrumentId
+    margins: dict[int, Decimal]
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.ts_init == 550:
+            self.submit_order_list(
+                [
+                    self.order_factory.limit(
+                        self.instrument_id,
+                        OrderSide.BUY,
+                        Quantity.from_int(2),
+                        Price.from_str(price),
+                        time_in_force=TimeInForce.DAY,
+                    )
+                    for price in ("99.00", "98.00")
+                ],
+            )
+            return
+
+        account = self.cache.account_for_venue(self.instrument_id.venue)
+        self.margins[quote.ts_init] = account.initial_margin(self.instrument_id).as_decimal()
+        if quote.ts_init == 600:
+            first, second = sorted(self.cache.orders_open(), key=lambda order: order.price)
+            one = Quantity.from_int(1)
+            self.modify_orders(
+                [
+                    (first.client_order_id, one, None, None),
+                    (second.client_order_id, one, Price.from_str("97.00"), None),
+                ],
+            )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_futures_margin_released_after_order_list_reductions(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Release excess margin after resizing two members of a futures order list.
+    """
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="110 RUB",
+        quotes=[(ts, "100.01") for ts in (550, 600, 700)],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _FuturesListReduction(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.margins = {}
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        assert probe.margins == {600: Decimal("100.004"), 700: Decimal("50.002")}
+        first, second = sorted(probe.cache.orders_open(), key=lambda order: order.price)
+        assert first.order_list_id is not None
+        assert first.order_list_id == second.order_list_id
+        assert first.quantity == second.quantity == Quantity.from_int(1)
+        assert first.price == Price.from_str("97.00")
+        assert second.price == Price.from_str("98.00")
+    finally:
+        node.dispose()
+
+
 class _FuturesExitPriorityProbe(Strategy):
     instrument_id: InstrumentId
     reduce_first: bool

@@ -1108,10 +1108,17 @@ impl RiskEngine {
                         .is_none_or(|account| account == account_id),
                 "reported bond order ownership mismatch"
             );
-            economics.check_available(cash, title)?;
-            cash = cash.checked_sub(economics.cash_required)?;
+            // The broker replaces one limit at a time. A later sale keeps
+            // its original block until its own replacement is confirmed.
+            let mut reserved = *economics;
+            if replacing && id != first_id && order.is_sell() {
+                reserved.title_required =
+                    reserved.title_required.max(order.leaves_qty().as_decimal());
+            }
+            reserved.check_available(cash, title)?;
+            cash = cash.checked_sub(reserved.cash_required)?;
             title = title
-                .checked_sub(economics.title_required)
+                .checked_sub(reserved.title_required)
                 .ok_or_else(|| anyhow::anyhow!("bond list title overflow"))?;
         }
         Ok(())
@@ -1197,15 +1204,15 @@ impl RiskEngine {
 
             if commands.len() > 1 {
                 anyhow::ensure!(
-                    quantity == order.quantity()
-                        && price != old
+                    quantity.non_zero()
+                        && quantity <= order.quantity()
                         && !order.is_reduce_only()
                         && order.contingency_type().is_none()
                         && order.parent_order_id().is_none()
                         && order.linked_order_ids().is_none()
                         && order.emulation_trigger().is_none()
                         && order.exec_algorithm_id().is_none(),
-                    "reported bond batch requires independent price changes"
+                    "reported bond batch requires independent price changes or quantity reductions"
                 );
             }
             orders.push((command.client_order_id, (route.economics)(command, &order)?));

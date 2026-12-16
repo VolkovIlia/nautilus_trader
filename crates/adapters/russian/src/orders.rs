@@ -1371,17 +1371,19 @@ impl PreparedOrder {
         );
         let quantity = command.quantity.unwrap_or(cached.quantity());
         if quantity != cached.quantity() {
+            let list_reduction = (matches!(
+                verified.manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            ) || (self.production_bond_nominal.is_none()
+                && cached.account_id() == Some(Environment::Sandbox.account_id(&self.account)?)))
+                && crate::recovery::independent_day_limit(cached)
+                && cached.order_list_id() == cached.init_event().order_list_id
+                && !cached.is_reduce_only()
+                && quantity < cached.quantity();
             anyhow::ensure!(
                 cached.parent_order_id().is_none()
                     && cached.contingency_type().is_none()
-                    && (cached.order_list_id().is_none()
-                        || matches!(
-                            verified.manifest.family,
-                            InstrumentFamily::Share | InstrumentFamily::Fund
-                        ) && crate::recovery::independent_day_limit(cached)
-                            && cached.order_list_id() == cached.init_event().order_list_id
-                            && !cached.is_reduce_only()
-                            && quantity < cached.quantity())
+                    && (cached.order_list_id().is_none() || list_reduction)
                     && cached.exec_algorithm_id().is_none()
                     && (!cached.is_reduce_only() || quantity < cached.quantity()),
                 "cannot resize linked orders or enlarge a reduce-only sale"
@@ -4716,7 +4718,7 @@ pub(crate) mod tests {
         assert_eq!(events.get_messages().len(), 11);
         first.price = Some(Price::from("74.95"));
         second.price = first.price;
-        risk.execute(batch(vec![first, second]));
+        risk.execute(batch(vec![first.clone(), second.clone()]));
         assert_eq!(
             execution.get_messages().len(),
             3,
@@ -4724,6 +4726,24 @@ pub(crate) mod tests {
             events.get_messages().last()
         );
         assert_eq!(events.get_messages().len(), 11);
+
+        first.command_id = UUID4::new();
+        second.command_id = UUID4::new();
+        first.quantity = Some(Quantity::from(4));
+        first.price = Some(Price::from("50.00"));
+        second.price = Some(Price::from("99.00"));
+        risk.execute(batch(vec![first.clone(), second.clone()]));
+        assert_eq!(execution.get_messages().len(), 3);
+        assert_eq!(events.get_messages().len(), 13);
+
+        // A size-only reduction and a reprice cost 2 * 1002 + 992 RUB.
+        first.command_id = UUID4::new();
+        second.command_id = UUID4::new();
+        first.quantity = Some(Quantity::from(2));
+        first.price = None;
+        risk.execute(batch(vec![first, second]));
+        assert_eq!(execution.get_messages().len(), 4);
+        assert_eq!(events.get_messages().len(), 13);
     }
 
     #[rstest::rstest]

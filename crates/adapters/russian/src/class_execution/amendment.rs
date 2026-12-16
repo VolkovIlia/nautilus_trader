@@ -41,13 +41,16 @@ impl Snapshot {
             );
 
             if commands.len() > 1 {
+                let quantity = cmd.quantity.unwrap_or(order.quantity());
                 anyhow::ensure!(
                     !order.is_reduce_only()
-                        && cmd.price.is_some()
-                        && cmd.quantity.is_none_or(|qty| qty == order.quantity())
+                        && quantity.non_zero()
+                        && quantity <= order.quantity()
+                        && (quantity < order.quantity()
+                            || cmd.price.is_some_and(|price| Some(price) != order.price()))
                         && crate::recovery::independent_day_limit(&order)
                         && order.exec_algorithm_id().is_none(),
-                    "batch modification requires independent price changes"
+                    "batch modification requires independent price changes or quantity reductions"
                 );
             }
             group.push(order);
@@ -464,7 +467,7 @@ impl Worker {
             .await?
             .require_exchange_order(revised.instruction())?;
         cut.require_fresh(clock(), scope.max_age_ns)?;
-        let request = owner.replace_class_limit(target, revised).await?;
+        let request = owner.replace_class_limit(target, revised, cached).await?;
         let updates = retained_replacement_updates(owner.journal(), request, cached)?;
         let [OrderEventAny::Updated(update)] = updates.as_slice() else {
             anyhow::bail!("expected one confirmed class replacement");
@@ -575,7 +578,7 @@ mod tests {
         enums::{OrderType, TimeInForce},
         events::OrderPendingUpdate,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-        types::{Money, Price},
+        types::{Money, Price, Quantity},
     };
 
     use super::*;
@@ -584,7 +587,10 @@ mod tests {
     #[rstest::rstest]
     #[case::buy(OrderSide::Buy)]
     #[case::sell(OrderSide::Sell)]
-    fn replacements_require_applied_prefix_and_exact_pending_tail(#[case] side: OrderSide) {
+    fn replacements_require_applied_prefix_and_exact_pending_tail(
+        #[case] side: OrderSide,
+        #[values(false, true)] shrink: bool,
+    ) {
         let (verified, terms) = bond_fixture();
         let account = AccountId::from("TBANK_SANDBOX-account");
         let client = ClientId::from("TBANK");
@@ -662,12 +668,14 @@ mod tests {
                 terms.instrument,
                 order.client_order_id(),
                 order.venue_order_id(),
-                None,
-                Some(Price::from(if side == OrderSide::Buy {
-                    "99.00"
-                } else {
-                    "101.00"
-                })),
+                shrink.then(|| Quantity::from(1)),
+                (!(shrink && commands.is_empty())).then(|| {
+                    Price::from(if side == OrderSide::Buy {
+                        "99.00"
+                    } else {
+                        "101.00"
+                    })
+                }),
                 None,
                 UUID4::new(),
                 14.into(),
@@ -719,12 +727,18 @@ mod tests {
         invalid[1].command_id = UUID4::new();
         assert!(Snapshot::capture(&cache, client, account, &invalid).is_err());
         assert!(Snapshot::capture(&cache, client, account, &commands[..1]).is_err());
+        for qty in [0, 3] {
+            let mut invalid = commands.clone();
+            invalid[1].quantity = Some(Quantity::from(qty));
+            assert!(Snapshot::capture(&cache, client, account, &invalid).is_err());
+        }
         let snapshot = Snapshot::capture(&cache, client, account, &commands).unwrap();
         let group = &snapshot.group;
         let prepare = |changes: &[ModifyOrder]| {
             prepare_remaining(&journal, changes, group, &verified, &terms, 14.into(), 20)
         };
         let mut wrong_price = commands.clone();
+        wrong_price[1].quantity = None;
         wrong_price[1].price = Some(Price::from("100.00"));
         assert!(prepare(&wrong_price).is_err());
         let revised = prepare(&commands).unwrap();
@@ -741,7 +755,13 @@ mod tests {
         };
         assert!(check(&[], 4).is_err());
         assert!(check(&invalid[1..], 4).is_err());
-        assert_eq!(check(&commands[1..], 3).is_ok(), side == OrderSide::Buy);
+        assert_eq!(check(&commands[1..], 2).is_ok(), side == OrderSide::Buy);
+        assert_eq!(
+            check(&commands[1..], 3).is_ok(),
+            shrink || side == OrderSide::Buy
+        );
+        let lots = if shrink { 1 } else { 2 };
+        assert_eq!(revised.lots(), lots);
         check(&commands[1..], 4).unwrap();
         let target = journal.request_for_client(first.client_order_id).unwrap();
         journal.admit_class_replace(target, revised).unwrap();
@@ -756,7 +776,7 @@ mod tests {
                 request_id: first.command_id,
                 venue_order_id: "new".into(),
                 status: BrokerOrderStatus::New,
-                lots_requested: 2,
+                lots_requested: lots,
                 lots_executed: 0,
                 actual_commission: None,
                 stages: vec![],
@@ -817,6 +837,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(revised.request_id(), second.command_id);
+        assert_eq!(revised.lots(), lots);
         assert_eq!(next.group[1].venue_order_id(), update.venue_order_id);
     }
 }
