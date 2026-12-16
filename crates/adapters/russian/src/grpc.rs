@@ -742,6 +742,23 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn regressed_exchange_book_invalidates_acknowledgement() {
+        let now = UnixNanos::from(12_000_000_000_u64);
+        let mut gate = Gate::new(mapping(), 1);
+        gate.accept(ack(), now).unwrap();
+        let mut recent = book();
+        recent.book.as_mut().unwrap().time.as_mut().unwrap().seconds = 11;
+        gate.accept(recent.clone(), now).unwrap().unwrap();
+        let err = gate.accept(book(), now).unwrap_err();
+        assert!(err.to_string().contains("regressed snapshot time"));
+        assert!(gate.identity.is_none());
+        assert!(gate.accept(recent.clone(), now).is_err());
+        let mut next = Gate::new(mapping(), 1);
+        next.accept(ack(), now).unwrap();
+        assert!(next.accept(recent, now).unwrap().is_some());
+    }
+
+    #[rstest::rstest]
     fn stale_repeat_invalidates_session_and_requires_fresh_acknowledged_book() {
         let now = UnixNanos::from(11_000_000_000_u64);
         let mut gate = Gate::new(mapping(), 1);

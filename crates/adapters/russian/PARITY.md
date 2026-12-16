@@ -1221,6 +1221,14 @@ never publishes the REST image, refreshes the cached event time or resets
 the reconnect budget. An unexpected change or regression still signals
 a gap. The next stream image must pass the age check before publication.
 
+Across reconnects, idle checks compare against the last stream image.
+A repeated two-sided quote with the same exchange time, prices and sizes
+does not trigger another strategy callback. Changed levels at the same
+exchange time and newer observations still publish. Depth and delta
+consumers receive a full snapshot on a new session even if unchanged.
+Once a reconnect request is accepted, the old RPC cannot enqueue another
+book event. Events already in the data queue can still arrive.
+
 The age check runs at receipt. It cannot expire previously cached data or
 guarantee another update. Strategies using retained prices should check
 event time again at decision time and monitor socket state.

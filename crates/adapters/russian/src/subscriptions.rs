@@ -763,6 +763,7 @@ async fn run_feed(
 
 fn publish(
     snapshot: MarketSnapshot,
+    last: &mut Option<MarketSnapshot>,
     consumer: Consumer,
     sender: &EventSender<DataEvent>,
     publication: &Mutex<Publication>,
@@ -772,21 +773,47 @@ fn publish(
         .lock()
         .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
 
-    if cancel.is_cancelled() || state.state == Readiness::Released {
+    if cancel.is_cancelled()
+        || state.state == Readiness::Released
+        || state
+            .transport
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    {
         return Ok(());
     }
 
-    if !state.admit(&snapshot, consumer)? {
+    // A reconnect needs a full L2 reset, but replaying the same quote would
+    // manufacture another strategy callback with a newer receipt time.
+    let repeat = (consumer == Consumer::Quote || state.state == Readiness::Ready)
+        && last.as_ref().is_some_and(|book| same_book(book, &snapshot));
+    let retries = state.reconnects;
+    let ready = state.admit(&snapshot, consumer)?;
+    if retries > 0 && state.reconnects == 0 {
+        log::info!(
+            "T-Bank {consumer:?} stream advanced for {} at {}",
+            snapshot.depth.instrument_id,
+            snapshot.depth.ts_event
+        );
+    }
+
+    if repeat {
+        return Ok(());
+    }
+
+    if !ready {
+        *last = Some(snapshot);
         return Ok(());
     }
     let data = match consumer {
         Consumer::Quote => Data::Quote(snapshot.quote.context("missing quote")?),
-        Consumer::Depth => Data::BookDepth(Box::new(snapshot.depth)),
+        Consumer::Depth => Data::BookDepth(Box::new(snapshot.depth.clone())),
         Consumer::Deltas => Data::BookDeltas(Box::new(snapshot.to_deltas()?)),
     };
     sender
         .send(DataEvent::Data(data))
         .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+    *last = Some(snapshot);
     Ok(())
 }
 
@@ -1043,6 +1070,8 @@ async fn run(
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
+    let mut last = None;
+
     'session: loop {
         let session = tokio::select! {
             biased;
@@ -1060,9 +1089,9 @@ async fn run(
                 let Ok(floor) = publication.lock().map(|state| state.last_event) else {
                     return;
                 };
-                let mut last: Option<MarketSnapshot> = None;
-                // An idle REST check never substitutes for the first stream image.
-                let mut streamed = false;
+                // A REST observation before the first stream image is local
+                // to this RPC and cannot replace a delivered book.
+                let mut idle: Option<MarketSnapshot> = None;
 
                 loop {
                     let snapshot = tokio::select! {
@@ -1074,23 +1103,29 @@ async fn run(
 
                     let gap = match snapshot {
                         Ok(Some(snapshot)) => {
-                            if let Some(previous) = &last {
-                                if snapshot.depth.ts_event < previous.depth.ts_event {
-                                    log::warn!("T-Bank book regressed behind idle observation");
-                                    break;
-                                }
-
-                                if streamed && same_book(previous, &snapshot) {
-                                    continue;
-                                }
-                            }
-                            streamed = true;
-                            last = Some(snapshot.clone());
-
-                            if let Err(e) =
-                                publish(snapshot, consumer, &sender, &publication, &cancel)
+                            if idle
+                                .take()
+                                .is_some_and(|book| snapshot.depth.ts_event < book.depth.ts_event)
                             {
-                                log::warn!("T-Bank snapshot publication stopped: {e:#}");
+                                log::warn!(
+                                    "T-Bank book regressed behind idle observation for {}",
+                                    mapping.instrument
+                                );
+                                break;
+                            }
+
+                            if let Err(e) = publish(
+                                snapshot,
+                                &mut last,
+                                consumer,
+                                &sender,
+                                &publication,
+                                &cancel,
+                            ) {
+                                log::warn!(
+                                    "T-Bank {consumer:?} snapshot publication stopped for {}: {e:#}",
+                                    mapping.instrument
+                                );
                                 break;
                             }
                             continue;
@@ -1107,14 +1142,16 @@ async fn run(
                             match check {
                                 Ok(current)
                                     if unchanged_book(
-                                        last.as_ref(),
+                                        last.as_ref().or(idle.as_ref()),
                                         &current,
                                         consumer,
                                         opened,
                                         floor,
                                     ) =>
                                 {
-                                    last = Some(current);
+                                    if last.is_none() {
+                                        idle = Some(current);
+                                    }
                                     log::debug!(
                                         "T-Bank confirmed unchanged book for {}",
                                         mapping.instrument
@@ -1130,7 +1167,10 @@ async fn run(
                         }
                         Err(e) if e.is::<SnapshotTimeout>() => e,
                         Err(e) => {
-                            log::warn!("T-Bank subscription gap: {e:#}");
+                            log::warn!(
+                                "T-Bank {consumer:?} subscription gap for {}: {e:#}",
+                                mapping.instrument
+                            );
                             break;
                         }
                     };
@@ -1451,6 +1491,8 @@ mod tests {
             |side, price: &str| BookOrder::new(side, Price::from(price), Quantity::from(30), 0);
         let mut book = OrderBook::new(mapping.instrument, BookType::L2_MBP);
 
+        let mut last = None;
+
         for (at, bids, asks) in [
             (
                 10_u64,
@@ -1476,7 +1518,15 @@ mod tests {
             .unwrap();
             let mut expected = OrderBook::new(mapping.instrument, BookType::L2_MBP);
             expected.apply_depth(&snapshot.depth).unwrap();
-            publish(snapshot, Consumer::Deltas, &sender, &publication, &cancel).unwrap();
+            publish(
+                snapshot,
+                &mut last,
+                Consumer::Deltas,
+                &sender,
+                &publication,
+                &cancel,
+            )
+            .unwrap();
             let DataEvent::Data(Data::BookDeltas(batch)) =
                 rx.try_recv().unwrap().dispatch(std::convert::identity)
             else {
@@ -1509,6 +1559,7 @@ mod tests {
         assert!(
             publish(
                 snapshot(12),
+                &mut last,
                 Consumer::Deltas,
                 &sender,
                 &publication,
@@ -1519,12 +1570,84 @@ mod tests {
         cancel.cancel();
         publish(
             snapshot(14),
+            &mut last,
             Consumer::Deltas,
             &sender,
             &publication,
             &cancel,
         )
         .unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(Consumer::Quote)]
+    #[case(Consumer::Deltas)]
+    #[case(Consumer::Depth)]
+    fn reconnect_fences_old_frames_and_replays_only_l2_resets(#[case] consumer: Consumer) {
+        use nautilus_model::{
+            enums::OrderSide,
+            types::{Price, Quantity},
+        };
+
+        let mapping = MarketMapping {
+            instrument: InstrumentId::from("SBER-TQBR.MOEX"),
+            uid: "verified-uid".into(),
+            price_precision: 2,
+            size_precision: 0,
+            lot_size: 10,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let cancel = CancellationToken::new();
+        let publication = Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {}))));
+        let mut last = None;
+        let mut send = |at: u64, received: u64, size: u64| {
+            let book = crate::market::native_snapshot(
+                &mapping,
+                vec![BookOrder::new(
+                    OrderSide::Buy,
+                    Price::from("99.00"),
+                    Quantity::from(size),
+                    0,
+                )],
+                vec![BookOrder::new(
+                    OrderSide::Sell,
+                    Price::from("100.00"),
+                    Quantity::from(30),
+                    0,
+                )],
+                1,
+                at.into(),
+                received.into(),
+            )
+            .unwrap();
+            publish(book, &mut last, consumer, &sender, &publication, &cancel)
+        };
+        let first = Session::open(&publication).unwrap();
+        send(10, 11, 30).unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(
+            publication.lock().unwrap().request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        send(20, 21, 40).unwrap();
+        assert!(rx.try_recv().is_err());
+        drop(first);
+        assert!(publication.lock().unwrap().gap().is_some());
+        let _second = Session::open(&publication).unwrap();
+        assert!(send(9, 22, 30).is_err());
+        assert!(rx.try_recv().is_err());
+        send(10, 23, 30).unwrap();
+        assert_eq!(rx.try_recv().is_ok(), consumer != Consumer::Quote);
+        send(10, 24, 30).unwrap();
+        assert!(rx.try_recv().is_err());
+        send(10, 25, 40).unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(publication.lock().unwrap().reconnects, 1);
+        send(11, 26, 40).unwrap();
+        rx.try_recv().unwrap();
+        assert_eq!(publication.lock().unwrap().reconnects, 0);
         assert!(rx.try_recv().is_err());
     }
 
