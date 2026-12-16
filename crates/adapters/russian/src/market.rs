@@ -609,11 +609,21 @@ impl TBankClient {
         mapping: &MarketMapping,
         depth: usize,
     ) -> anyhow::Result<MarketSnapshot> {
-        let value = self.book_response(mapping, depth).await?;
-        let received = book_receipt_time(&value).await?;
-        let snapshot = decode_book(value, mapping, depth, received)?;
+        let snapshot = self.current_book_image(mapping, depth).await?;
         snapshot.check_age(self.max_book_age_ns)?;
         Ok(snapshot)
+    }
+
+    // Idle comparison checks identity, levels and timestamps even if no price
+    // has changed for a long time. Always use order_book for publication.
+    pub(crate) async fn current_book_image(
+        &self,
+        mapping: &MarketMapping,
+        depth: usize,
+    ) -> anyhow::Result<MarketSnapshot> {
+        let value = self.book_response(mapping, depth).await?;
+        let received = book_receipt_time(&value).await?;
+        decode_book(value, mapping, depth, received)
     }
 
     pub(crate) async fn futures_mark(

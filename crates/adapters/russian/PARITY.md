@@ -1146,6 +1146,13 @@ An exchange event exactly at the limit is accepted. An older image fails
 the request or invalidates the stream before publication. The supervised
 client uses its existing bounded reconnect policy. Even a consistent book
 can have an old timestamp during a pause or on a thinly traded instrument.
+After a confirmed heartbeat without a stream image, the client can use
+an unchanged REST image to check continuity even if its event is old.
+This comparison verifies the listing, depth, levels and timestamps. It
+never publishes the REST image, refreshes the cached event time or resets
+the reconnect budget. An unexpected change or regression still signals
+a gap. The next stream image must pass the age check before publication.
+
 The age check runs at receipt. It cannot expire previously cached data or
 guarantee another update. Strategies using retained prices should check
 event time again at decision time and monitor socket state.

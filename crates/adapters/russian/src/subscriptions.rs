@@ -1099,7 +1099,8 @@ async fn run(
                                 biased;
                                 () = cancel.cancelled() => return,
                                 () = transport.reconnect.cancelled() => break,
-                                result = client.order_book(&mapping, depth) => result,
+                                // Compare only. A matching image never renews or publishes a price.
+                                result = client.current_book_image(&mapping, depth) => result,
                             };
 
                             match check {
@@ -1575,6 +1576,24 @@ mod tests {
         ));
         assert!(!confirms(Some(&last), &snapshot(11)));
         current.depth.instrument_id = "OTHER.MOEX".parse().unwrap();
+        assert!(!confirms(Some(&last), &current));
+    }
+
+    #[rstest::rstest]
+    fn unchanged_idle_image_can_confirm_continuity_without_renewing_price_age() {
+        let last = snapshot(10);
+        let mut current = last.clone();
+        current.depth.ts_init = 100.into();
+        let limit = std::num::NonZeroU64::new(5);
+        assert!(current.check_age(limit).is_err());
+        let confirms = |previous, book: &MarketSnapshot| {
+            unchanged_book(previous, book, Consumer::Deltas, 11.into(), Some(9.into()))
+        };
+        assert!(confirms(None, &current));
+        assert!(confirms(Some(&last), &current));
+        assert!(current.check_age(limit).is_err());
+        current.depth.ts_event = 12.into();
+        assert!(!confirms(None, &current));
         assert!(!confirms(Some(&last), &current));
     }
 
