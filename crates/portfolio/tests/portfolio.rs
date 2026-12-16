@@ -11637,6 +11637,7 @@ fn test_build_snapshot_keeps_unpriced_flag_for_credited_cash_asset(
 
 #[rstest]
 fn test_build_snapshot_carries_last_valid_xrate(
+    #[values(false, true)] expire_quotes: bool,
     mut simple_cache: Cache,
     clock: VirtualClock,
     instrument_audusd: InstrumentAny,
@@ -11654,12 +11655,37 @@ fn test_build_snapshot_carries_last_valid_xrate(
             0.into(),
         ))
         .unwrap();
+    let fx = default_fx_ccy(Symbol::from("USD/EUR"), Some(instrument_audusd.id().venue));
+    let quote = |price: &str, at: u64| {
+        QuoteTick::new(
+            fx.id,
+            Price::from(price),
+            Price::from(price),
+            Quantity::from(1),
+            Quantity::from(1),
+            at.into(),
+            at.into(),
+        )
+    };
+    let clock = Rc::new(RefCell::new(clock));
+
+    if expire_quotes {
+        simple_cache.set_mark_xrate(Currency::USD(), Currency::EUR(), 0.6);
+        simple_cache
+            .add_instrument(InstrumentAny::CurrencyPair(fx.clone()))
+            .unwrap();
+        clock.borrow_mut().advance_time(10.into(), true);
+    }
     let config = PortfolioConfig::builder()
+        .maybe_snapshot_interval_ms(expire_quotes.then_some(1))
+        .maybe_max_valuation_xrate_age_ns(
+            expire_quotes.then(|| std::num::NonZeroU64::new(10).unwrap()),
+        )
         .use_mark_xrates(true)
         .build()
         .unwrap();
     let mut portfolio = Portfolio::new(
-        Rc::new(RefCell::new(clock)),
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
         Rc::new(RefCell::new(simple_cache)),
         Some(config),
     );
@@ -11693,8 +11719,33 @@ fn test_build_snapshot_carries_last_valid_xrate(
         .add_position(&position, OmsType::Hedging)
         .unwrap();
 
+    if expire_quotes {
+        let missing = portfolio.build_snapshot(&account_id).unwrap();
+        assert!(missing.is_stale);
+        assert!(missing.stale_currencies.is_empty());
+        assert_eq!(missing.unpriced_instruments, vec![instrument_audusd.id()]);
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_quote(quote("0.90", 0))
+            .unwrap();
+    }
     let current = portfolio.build_snapshot(&account_id).unwrap();
-    portfolio.cache().borrow_mut().clear_mark_xrates();
+
+    if expire_quotes {
+        assert_eq!(
+            portfolio.net_exposure(&instrument_audusd.id(), None, Some(&account_id), None),
+            Some(Money::from("90.00 EUR"))
+        );
+        clock.borrow_mut().advance_time(11.into(), true);
+        assert_eq!(
+            portfolio.net_exposure(&instrument_audusd.id(), None, Some(&account_id), None),
+            None
+        );
+        assert_eq!(portfolio.unrealized_pnl(&instrument_audusd.id()), None);
+    } else {
+        portfolio.cache().borrow_mut().clear_mark_xrates();
+    }
     let carried = portfolio.build_snapshot(&account_id).unwrap();
 
     assert_eq!(
@@ -11711,10 +11762,18 @@ fn test_build_snapshot_carries_last_valid_xrate(
     assert_eq!(carried.stale_currencies, vec![Currency::USD()]);
     assert!(carried.unpriced_instruments.is_empty());
 
-    portfolio
-        .cache()
-        .borrow_mut()
-        .set_mark_xrate(Currency::USD(), Currency::EUR(), 0.8);
+    if expire_quotes {
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_quote(quote("0.80", 11))
+            .unwrap();
+    } else {
+        portfolio
+            .cache()
+            .borrow_mut()
+            .set_mark_xrate(Currency::USD(), Currency::EUR(), 0.8);
+    }
     let recovered = portfolio.build_snapshot(&account_id).unwrap();
 
     assert_eq!(
@@ -11723,6 +11782,42 @@ fn test_build_snapshot_carries_last_valid_xrate(
     );
     assert!(!recovered.is_stale);
     assert!(recovered.stale_currencies.is_empty());
+
+    if expire_quotes {
+        // Run the timer late. The quote qualifies at the scheduled time only.
+        portfolio.initialize_positions();
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_quote(quote("0.70", 1_000_001))
+            .unwrap();
+        let events = clock.borrow_mut().advance_time(1_000_030.into(), true);
+        let handlers = clock.borrow().match_handlers(events);
+        assert_eq!(handlers.len(), 1);
+        for handler in handlers {
+            let TimeEventCallback::RustLocal(cb) = handler.callback else {
+                panic!("expected portfolio snapshot timer");
+            };
+            cb(handler.event);
+        }
+        let samples = portfolio.snapshots(&account_id);
+        let sample = samples.last().unwrap();
+        assert_eq!(sample.ts_event, UnixNanos::from(1_000_011));
+        assert_eq!(sample.ts_init, UnixNanos::from(1_000_030));
+        assert_eq!(
+            sample.base_currency_equity,
+            Some(Money::from("1070.00 EUR"))
+        );
+        assert!(!sample.is_stale);
+        assert!(portfolio.build_snapshot(&account_id).unwrap().is_stale);
+
+        // The latest quote and the last valuation now both lie in the future.
+        clock.borrow_mut().set_time(9.into());
+        let earlier = portfolio.build_snapshot(&account_id).unwrap();
+        assert!(earlier.is_stale);
+        assert!(earlier.stale_currencies.is_empty());
+        assert_eq!(earlier.unpriced_instruments, vec![instrument_audusd.id()]);
+    }
 }
 
 #[rstest]

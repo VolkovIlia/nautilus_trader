@@ -43,7 +43,7 @@ use crate::{
 impl PortfolioConfig {
     /// Configuration for `Portfolio` instances.
     #[new]
-    #[pyo3(signature = (use_mark_prices=None, use_mark_xrates=None, bar_updates=None, convert_to_account_base_currency=None, equity_curve=None, min_account_state_logging_interval_ms=None, debug=None, snapshot_interval_ms=None))]
+    #[pyo3(signature = (use_mark_prices=None, use_mark_xrates=None, bar_updates=None, convert_to_account_base_currency=None, equity_curve=None, min_account_state_logging_interval_ms=None, debug=None, snapshot_interval_ms=None, *, max_valuation_xrate_age_ns=None))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
         use_mark_prices: Option<bool>,
@@ -54,6 +54,7 @@ impl PortfolioConfig {
         min_account_state_logging_interval_ms: Option<u64>,
         debug: Option<bool>,
         snapshot_interval_ms: Option<u64>,
+        max_valuation_xrate_age_ns: Option<u64>,
     ) -> PyResult<Self> {
         let default = Self::default();
         let config = Self {
@@ -65,6 +66,13 @@ impl PortfolioConfig {
             equity_curve: equity_curve.unwrap_or(default.equity_curve),
             min_account_state_logging_interval_ms,
             snapshot_interval_ms,
+            max_valuation_xrate_age_ns: max_valuation_xrate_age_ns
+                .map(|age| {
+                    std::num::NonZeroU64::new(age).ok_or_else(|| {
+                        to_pyvalue_err("max_valuation_xrate_age_ns must be positive")
+                    })
+                })
+                .transpose()?,
             debug: debug.unwrap_or(default.debug),
         };
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -87,6 +95,12 @@ impl PortfolioConfig {
     #[getter]
     fn use_mark_xrates(&self) -> bool {
         self.use_mark_xrates
+    }
+
+    #[getter]
+    fn max_valuation_xrate_age_ns(&self) -> Option<u64> {
+        self.max_valuation_xrate_age_ns
+            .map(std::num::NonZeroU64::get)
     }
 
     #[getter]

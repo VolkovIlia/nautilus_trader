@@ -89,7 +89,7 @@ struct PortfolioState {
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
     last_prices: AHashMap<(InstrumentId, PositionSide), Price>,
-    last_xrates: AHashMap<(Venue, Currency, Currency), Decimal>,
+    last_xrates: AHashMap<(Venue, Currency, Currency), (UnixNanos, Decimal)>,
     stale_prices: AHashSet<(InstrumentId, PositionSide)>,
     stale_xrates: AHashSet<(Venue, Currency, Currency)>,
     initialized: bool,
@@ -364,7 +364,23 @@ impl PortfolioState {
     }
 }
 
+// Scoped to one snapshot so a carried rate cannot mark another account stale.
+struct SnapshotXrates {
+    at: UnixNanos,
+    stale: RefCell<AHashSet<Currency>>,
+}
+
+impl SnapshotXrates {
+    fn new(at: UnixNanos) -> Self {
+        Self {
+            at,
+            stale: RefCell::default(),
+        }
+    }
+}
+
 pub struct Portfolio {
+    snapshot_xrates: Option<SnapshotXrates>,
     pub(crate) clock: Rc<RefCell<dyn Clock>>,
     pub(crate) cache: Rc<RefCell<Cache>>,
     inner: Rc<RefCell<PortfolioState>>,
@@ -393,6 +409,7 @@ impl Portfolio {
         Self::register_message_handlers(&cache, &clock, &inner, config);
 
         Self {
+            snapshot_xrates: None,
             clock,
             cache,
             inner,
@@ -977,6 +994,7 @@ impl Portfolio {
     #[must_use]
     pub fn clone_shallow(&self) -> Self {
         Self {
+            snapshot_xrates: None,
             clock: Rc::clone(&self.clock),
             cache: Rc::clone(&self.cache),
             inner: Rc::clone(&self.inner),
@@ -1755,6 +1773,11 @@ impl Portfolio {
     /// under the account's scope (see [`Portfolio::missing_price_instruments`]).
     #[must_use]
     pub fn build_snapshot(&mut self, account_id: &AccountId) -> Option<PortfolioSnapshot> {
+        if self.config.max_valuation_xrate_age_ns.is_some() {
+            let mut view = self.clone_shallow();
+            view.snapshot_xrates = Some(SnapshotXrates::new(self.clock.borrow().timestamp_ns()));
+            return view.build_snapshot_inner(*account_id, true);
+        }
         self.build_snapshot_inner(*account_id, true)
     }
 
@@ -1887,20 +1910,24 @@ impl Portfolio {
                 .collect::<AHashSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
-            let stale_currencies = account
-                .base_currency()
-                .map_or_else(Vec::new, |base_currency| {
-                    inner
-                        .stale_xrates
-                        .iter()
-                        .filter(|(venue, _, target)| {
-                            open_venues.contains(venue) && *target == base_currency
-                        })
-                        .map(|(_, source, _)| *source)
-                        .collect::<AHashSet<_>>()
-                        .into_iter()
-                        .collect()
-                });
+            let stale_currencies = if let Some(snapshot) = &self.snapshot_xrates {
+                snapshot.stale.borrow().iter().copied().collect()
+            } else {
+                account
+                    .base_currency()
+                    .map_or_else(Vec::new, |base_currency| {
+                        inner
+                            .stale_xrates
+                            .iter()
+                            .filter(|(venue, _, target)| {
+                                open_venues.contains(venue) && *target == base_currency
+                            })
+                            .map(|(_, source, _)| *source)
+                            .collect::<AHashSet<_>>()
+                            .into_iter()
+                            .collect()
+                    })
+            };
 
             let unpriced_instruments: Vec<InstrumentId> = snapshot_unpriced
                 .iter()
@@ -1937,7 +1964,7 @@ impl Portfolio {
             stale_currencies,
             unpriced_instruments,
             UUID4::new(),
-            ts_now,
+            self.snapshot_xrates.as_ref().map_or(ts_now, |s| s.at),
             ts_now,
         ))
     }
@@ -4492,6 +4519,47 @@ impl Portfolio {
         self.calculate_xrate(instrument.id().venue, source_currency, base_currency, true)
     }
 
+    fn valuation_xrate(
+        &self,
+        venue: Venue,
+        source: Currency,
+        target: Currency,
+        age: u64,
+        allow_stale: bool,
+    ) -> Option<Decimal> {
+        let snapshot = self.snapshot_xrates.as_ref();
+        let now = snapshot.map_or_else(|| self.clock.borrow().timestamp_ns(), |s| s.at);
+        let start = UnixNanos::from(now.as_u64().saturating_sub(age));
+        let current = self.cache.borrow().try_get_xrate_in_window(
+            venue,
+            source,
+            target,
+            PriceType::Mid,
+            start,
+            now,
+        );
+        let key = (venue, source, target);
+        let mut inner = self.inner.borrow_mut();
+
+        match current {
+            Ok(Some(rate)) if rate > Decimal::ZERO => {
+                inner.last_xrates.insert(key, (now, rate));
+                return Some(rate);
+            }
+            Err(e) => log::error!("Failed to calculate valuation exchange rate: {e}"),
+            Ok(_) => {}
+        }
+
+        // Only snapshots can report that their conversion used a carried rate.
+        let snapshot = snapshot?;
+        let (at, rate) = inner.last_xrates.get(&key)?;
+        if !allow_stale || *at > now {
+            return None;
+        }
+        snapshot.stale.borrow_mut().insert(source);
+        Some(*rate)
+    }
+
     fn calculate_xrate(
         &self,
         venue: Venue,
@@ -4501,6 +4569,16 @@ impl Portfolio {
     ) -> Option<Decimal> {
         if source_currency == target_currency {
             return Some(Decimal::ONE);
+        }
+
+        if let Some(age) = self.config.max_valuation_xrate_age_ns {
+            return self.valuation_xrate(
+                venue,
+                source_currency,
+                target_currency,
+                age.get(),
+                allow_stale,
+            );
         }
 
         let cache = self.cache.borrow();
@@ -4523,10 +4601,10 @@ impl Portfolio {
         let key = (venue, source_currency, target_currency);
         let mut inner = self.inner.borrow_mut();
         if let Some(xrate) = current {
-            inner.last_xrates.insert(key, xrate);
+            inner.last_xrates.insert(key, (UnixNanos::default(), xrate));
             inner.stale_xrates.remove(&key);
             Some(xrate)
-        } else if allow_stale && let Some(xrate) = inner.last_xrates.get(&key).copied() {
+        } else if allow_stale && let Some((_, xrate)) = inner.last_xrates.get(&key).copied() {
             inner.stale_xrates.insert(key);
             Some(xrate)
         } else {
@@ -4788,6 +4866,7 @@ fn update_instrument_id(
         update_pending_accounts(cache, inner, &instrument, by_account, ts_event);
 
     let portfolio_clone = Portfolio {
+        snapshot_xrates: None,
         clock: Rc::clone(clock),
         cache: Rc::clone(cache),
         inner: Rc::clone(inner),
@@ -5068,6 +5147,7 @@ fn update_order(
         cache.borrow_mut().cache_account_owned(working_account);
 
         let portfolio_clone = Portfolio {
+            snapshot_xrates: None,
             clock: Rc::clone(clock),
             cache: Rc::clone(cache),
             inner: Rc::clone(inner),
@@ -5109,6 +5189,7 @@ fn update_order(
         cache.borrow_mut().cache_account_owned(working_account);
 
         let portfolio = Portfolio {
+            snapshot_xrates: None,
             clock: Rc::clone(clock),
             cache: Rc::clone(cache),
             inner: Rc::clone(inner),
@@ -5300,6 +5381,7 @@ fn update_position(
     update_snapshot_timer_state(cache, clock, inner, config, account_id);
 
     let portfolio_clone = Portfolio {
+        snapshot_xrates: None,
         clock: Rc::clone(clock),
         cache: Rc::clone(cache),
         inner: Rc::clone(inner),
@@ -6175,6 +6257,9 @@ fn emit_snapshot(
         return;
     }
     let mut portfolio = Portfolio {
+        snapshot_xrates: config
+            .max_valuation_xrate_age_ns
+            .map(|_| SnapshotXrates::new(ts_event)),
         cache: Rc::clone(cache),
         clock: Rc::clone(clock),
         inner: Rc::clone(inner),

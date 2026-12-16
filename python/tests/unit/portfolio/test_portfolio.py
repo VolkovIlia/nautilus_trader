@@ -70,6 +70,18 @@ def test_portfolio_config_defaults_equity_curve_on_and_allows_opt_out() -> None:
     assert disabled.equity_curve is False
 
 
+def test_portfolio_config_valuation_xrate_age() -> None:
+    """
+    Reject a zero age limit and preserve an explicit valuation window.
+    """
+    from nautilus_trader.portfolio import PortfolioConfig
+
+    assert PortfolioConfig().max_valuation_xrate_age_ns is None
+    assert PortfolioConfig(max_valuation_xrate_age_ns=10).max_valuation_xrate_age_ns == 10
+    with pytest.raises(ValueError, match="max_valuation_xrate_age_ns must be positive"):
+        PortfolioConfig(max_valuation_xrate_age_ns=0)
+
+
 def test_portfolio_public_module_sets_runtime_module_names() -> None:
     """
     Test portfolio public module sets runtime module names.

@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::num::NonZeroU64;
+
 use nautilus_common::config::{ConfigError, ConfigErrorCollector, ConfigResult};
 use nautilus_core::serialization::default_true;
 use serde::{Deserialize, Serialize};
@@ -54,6 +56,12 @@ pub struct PortfolioConfig {
     #[serde(default)]
     #[builder(default)]
     pub use_mark_xrates: bool,
+    /// Maximum age of each exchange rate input in current portfolio valuations.
+    /// When set, only timestamped quotes and bid/ask bars can establish a fresh rate.
+    /// Untimestamped mark rates cannot establish freshness. Snapshot fallback values
+    /// retain the standard stale flag until a current conversion becomes available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_valuation_xrate_age_ns: Option<NonZeroU64>,
     /// If external bars should be considered for updating unrealized PnLs.
     #[serde(default = "default_true")]
     #[builder(default = true)]

@@ -1535,6 +1535,28 @@ The default preserves existing price selection. The risk limit leaves
 cached data, portfolio valuation, mark rates, emulator trigger checks and
 the configured risk bypass unchanged.
 
+## Exchange rate age in Portfolio
+
+Set `PortfolioConfig.max_valuation_xrate_age_ns` to a positive number of
+nanoseconds to limit the age of currency conversions for current valuations.
+For example, pass `PortfolioConfig(max_valuation_xrate_age_ns=5_000_000_000)`
+as `portfolio` to both `BacktestEngineConfig` and `LiveNodeConfig`. In Rust use
+`PortfolioConfig::builder().max_valuation_xrate_age_ns(age)` with a
+`NonZeroU64`. The default leaves existing selection and fallback rules intact.
+
+When configured, each pair must qualify for the same inclusive window used
+by the cache. Untimestamped mark rates cannot establish a fresh valuation,
+even with `use_mark_xrates` enabled. Current exposure queries return `None`
+when conversion fails. A portfolio snapshot may carry the last valid rate,
+setting `is_stale` and listing its source in `stale_currencies`. A position
+without an initial rate is unpriced. Inspect `unpriced_instruments` before
+using a snapshot total. Scheduled snapshots use the scheduled event time
+for this check.
+
+This limit is independent of order admission, settlement and the historical
+conversion recorded at a trade close. Dated bond, futures and mixed account
+snapshots retain their own valuation rules.
+
 ## Local conditional orders
 
 Use the standard strategy order factory. For example, submit

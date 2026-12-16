@@ -3180,17 +3180,24 @@ class _BuyBaseUnits(Strategy):
 
 
 @pytest.mark.parametrize(
-    ("limit", "expected"),
-    [(None, OrderStatus.FILLED), (500, OrderStatus.FILLED), (499, OrderStatus.DENIED)],
+    ("limit", "valuation_limit", "expected"),
+    [
+        (None, None, OrderStatus.FILLED),
+        (500, 500, OrderStatus.FILLED),
+        (499, None, OrderStatus.DENIED),
+        (None, 499, OrderStatus.FILLED),
+    ],
 )
 def test_market_price_age_on_delivered_currency(
     limit: int | None,
+    valuation_limit: int | None,
     expected: OrderStatus,
 ) -> None:
     """
     Run one strategy against a delayed quote and check both cash balances.
     """
     from nautilus_trader.live import LiveRiskEngineConfig
+    from nautilus_trader.portfolio import PortfolioConfig
     from nautilus_trader.risk import RiskEngineConfig
 
     row = currency_listing("kzt", 100)
@@ -3199,10 +3206,22 @@ def test_market_price_age_on_delivered_currency(
     assert isinstance(pair, CurrencyPair)
     rub = Currency.from_str("RUB")
     kzt = Currency.from_str("KZT")
-    live = LiveNodeConfig(risk_engine=LiveRiskEngineConfig(max_market_price_age_ns=limit))
+    portfolio = PortfolioConfig(max_valuation_xrate_age_ns=valuation_limit)
+
+    live = LiveNodeConfig(
+        risk_engine=LiveRiskEngineConfig(max_market_price_age_ns=limit),
+        portfolio=portfolio,
+    )
+
+    assert live.portfolio is not None
+    assert live.portfolio.max_valuation_xrate_age_ns == valuation_limit
     assert live.risk_engine.max_market_price_age_ns == limit
     policy = RiskEngineConfig(max_market_price_age_ns=limit)
-    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, risk_engine=policy))
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(bypass_logging=True, risk_engine=policy, portfolio=portfolio),
+    )
+
     try:
         engine.add_venue(
             venue=pair.id.venue,
@@ -3234,6 +3253,15 @@ def test_market_price_age_on_delivered_currency(
         assert account.balance_total(rub).as_decimal() == (
             Decimal("154.75") if filled else Decimal(2000)
         )
+
+        if filled:
+            exposure = engine.portfolio.net_exposure(pair.id, price=bid, target_currency=kzt)
+            if valuation_limit is not None and valuation_limit < 500:
+                assert exposure is None
+            else:
+                assert exposure is not None
+                assert exposure.currency == kzt
+                assert exposure.as_decimal() == Decimal("9999.32")
     finally:
         engine.dispose()
 
