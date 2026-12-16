@@ -441,8 +441,14 @@ shows an outstanding quantity. For adapters that supply a verified execution jou
 the execution engine can restore the original `OrderFilled` event to the order alone. It uses
 the existing event ID and leaves the position and its commission unchanged.
 
-This requires a broker-reported account, an owned order linked to its position, and a single
-unsplit position event matching the journal, including price, quantity, time and final commission.
+This requires a broker-reported account and an owned order linked to its position. The position
+event must match the journal, including price, quantity, time and final commission.
+
+For a position reversal, recovery can also use two linked fragments. NETTING requires the closing
+and opening events to be adjacent across a cycle boundary. Virtual HEDGING requires the closed
+source and the indexed destination. The engine repeats the original split and checks both
+fragments, including the allocation of commission and its rounding remainder.
+
 If the evidence conflicts, startup stops. Preserve the journal and database, then compare the
 broker execution, order ownership and position history before retrying.
 

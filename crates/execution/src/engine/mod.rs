@@ -1833,8 +1833,8 @@ impl ExecutionEngine {
     }
 
     // A queued order write can fail independently of the position snapshot.
-    // Only the original, unsplit event can repair that gap without a second
-    // position transition. Reject contradictory evidence before batch admission.
+    // Reject contradictory evidence before batch admission, including partial
+    // flip provenance, to avoid applying the same position transition twice.
     fn retained_position_fill(
         cache: &Cache,
         order: &OrderAny,
@@ -1844,6 +1844,7 @@ impl ExecutionEngine {
 
         let id = order.client_order_id();
         let mut original = None;
+        let mut opening = None;
 
         for position in cache.positions(
             None,
@@ -1853,11 +1854,14 @@ impl ExecutionEngine {
             None,
         ) {
             for fill in position.fill_fragments(id, fact.trade_id) {
+                let slot = if fill.causation_id.is_none() {
+                    &mut original
+                } else {
+                    &mut opening
+                };
                 anyhow::ensure!(
-                    original.is_none()
-                        && fill.causation_id.is_none()
+                    slot.is_none()
                         && fill.position_id == Some(position.id)
-                        && cache.position_id(&id) == Some(&position.id)
                         && position.trader_id == order.trader_id()
                         && position.strategy_id == order.strategy_id()
                         && fill.trader_id == order.trader_id()
@@ -1867,24 +1871,110 @@ impl ExecutionEngine {
                         && fill.instrument_id == fact.instrument_id
                         && fill.venue_order_id == fact.venue_order_id
                         && fill.order_side == fact.order_side
-                        && fill.last_qty == fact.last_qty
                         && fill.last_px == fact.last_px
                         && fill.ts_event == fact.ts_event
                         && fill.liquidity_side == fact.liquidity_side
                         && fill.currency == position.quote_currency
-                        && fill
-                            .commission
-                            .is_some_and(|fee| fact.commission == FillCommission::Final(fee))
+                        && !position.fill_voids.iter().any(|void| {
+                            void.event.client_order_id == id && void.event.trade_id == fact.trade_id
+                        })
                         && cache
                             .account(&fact.account_id)
                             .is_some_and(|account| !account.calculated_account_state()),
                     "conflicting position evidence for missing order execution {}",
                     fact.trade_id
                 );
-                original = Some(fill.clone());
+                *slot = Some((position.id, fill.clone()));
             }
         }
-        Ok(original)
+
+        let Some((source_id, mut source)) = original else {
+            anyhow::ensure!(
+                opening.is_none(),
+                "missing closing fragment for {}",
+                fact.trade_id
+            );
+            return Ok(None);
+        };
+        let FillCommission::Final(fee) = fact.commission else {
+            anyhow::bail!("missing final commission for {}", fact.trade_id);
+        };
+
+        if let Some((destination_id, second)) = opening {
+            Self::validate_retained_flip(cache, source_id, destination_id, &source, &second)?;
+            let closing = source.clone();
+            source.last_qty = fact.last_qty;
+            source.commission = Some(fee);
+            // Recompute the native split, including fee truncation and the
+            // opening remainder. Matching totals alone cannot prove allocation.
+            anyhow::ensure!(
+                source.split_for_position_flip(
+                    closing.last_qty,
+                    Some(destination_id),
+                    second.event_id
+                )? == (closing, second),
+                "conflicting flip allocation for {}",
+                fact.trade_id
+            );
+        } else {
+            anyhow::ensure!(
+                cache.position_id(&id) == Some(&source_id)
+                    && source.last_qty == fact.last_qty
+                    && source.commission == Some(fee),
+                "conflicting position evidence for missing order execution {}",
+                fact.trade_id
+            );
+        }
+        Ok(Some(source))
+    }
+
+    fn validate_retained_flip(
+        cache: &Cache,
+        source: PositionId,
+        destination: PositionId,
+        closing: &OrderFilled,
+        opening: &OrderFilled,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            closing.event_id != opening.event_id
+                && opening.causation_id == Some(closing.event_id)
+                && cache.position_id(&closing.client_order_id) == Some(&destination),
+            "conflicting flip provenance for {}",
+            closing.trade_id
+        );
+        let prior = cache
+            .position(&source)
+            .ok_or_else(|| anyhow::anyhow!("missing flip source"))?;
+
+        if source == destination {
+            anyhow::ensure!(
+                cache.oms_type(&source) == Some(OmsType::Netting)
+                    && prior.replay_events.windows(2).any(|pair| matches!(pair,
+                        [PositionReplayEvent::Filled(first), PositionReplayEvent::Filled(second)]
+                            if first == closing && second == opening))
+                    && prior
+                        .replay_closed_cycles()?
+                        .iter()
+                        .any(|cycle| cycle.events.last() == Some(closing)),
+                "unverified netting flip for {}",
+                closing.trade_id
+            );
+        } else {
+            anyhow::ensure!(
+                source.is_virtual()
+                    && destination.is_virtual()
+                    && cache.oms_type(&source) == Some(OmsType::Hedging)
+                    && cache.oms_type(&destination) == Some(OmsType::Hedging)
+                    && prior.is_closed()
+                    && prior.events.last() == Some(closing)
+                    && cache
+                        .position(&destination)
+                        .is_some_and(|next| next.events.first() == Some(opening)),
+                "unverified hedging flip for {}",
+                closing.trade_id
+            );
+        }
+        Ok(())
     }
 
     /// Apply freshly verified journal facts to existing native orders only.
@@ -10893,6 +10983,128 @@ mod tests {
                     engine.execution_fact_application_state(client_id, &fact),
                     ExecutionFactApplicationState::Settled
                 );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::netting(OmsType::Netting, false, false)]
+    #[case::hedging(OmsType::Hedging, false, false)]
+    #[case::shifted_fee(OmsType::Netting, true, false)]
+    #[case::broken_link(OmsType::Hedging, false, true)]
+    fn retained_missing_flip_recovers_only_a_proven_split(
+        #[case] oms: OmsType,
+        #[case] shift_fee: bool,
+        #[case] break_link: bool,
+    ) {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client = ClientId::from("SIM");
+        let account = AccountId::from("SIM-001");
+        let id = ClientOrderId::from("O-NACK");
+        let source = PositionId::from("P-SOURCE");
+        let destination = if oms == OmsType::Netting {
+            source
+        } else {
+            PositionId::from("P-DEST")
+        };
+        engine
+            .register_client(Box::new(stubs::StubExecutionClient::new(
+                client,
+                account,
+                instrument.id().venue,
+                oms,
+                None,
+            )))
+            .unwrap();
+        let mut fill = nack_order_fill(&instrument, "T-FLIP", Quantity::from(100));
+        let fee = Money::from("0.17 USD");
+        fill.position_id = Some(source);
+        fill.commission = Some(fee);
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache.claim_order_clients(&[(id, client)]).unwrap();
+            let order = cache.order(&id).unwrap().cloned();
+            fill.trader_id = order.trader_id();
+            fill.strategy_id = order.strategy_id();
+            fill.ts_event = order.ts_last();
+            let mut short = fill.clone();
+            short.trade_id = TradeId::from("T-SHORT");
+            short.event_id = UUID4::new();
+            short.client_order_id = ClientOrderId::from("O-SHORT");
+            short.venue_order_id = VenueOrderId::from("V-SHORT");
+            short.order_side = OrderSide::Sell;
+            short.last_qty = Quantity::from(37);
+            let mut prior = Position::new(&instrument, short);
+            let (mut closing, mut opening) = fill
+                .split_for_position_flip(prior.quantity, Some(destination), UUID4::new())
+                .unwrap();
+
+            if shift_fee {
+                std::mem::swap(&mut closing.commission, &mut opening.commission);
+            }
+
+            if break_link {
+                opening.causation_id = Some(UUID4::new());
+            }
+            prior.try_apply(&closing).unwrap();
+            let mut next = Position::new(&instrument, opening);
+            if oms == OmsType::Netting {
+                next.transfer_replay_state_from(&mut prior);
+            } else {
+                cache.add_position(&prior, oms).unwrap();
+            }
+            cache.add_position(&next, oms).unwrap();
+        }
+        let fact = ExecutionFillFact {
+            account_id: account,
+            instrument_id: instrument.id(),
+            venue_order_id: fill.venue_order_id,
+            trade_id: fill.trade_id,
+            order_side: fill.order_side,
+            last_qty: fill.last_qty,
+            last_px: fill.last_px,
+            commission: FillCommission::Final(fee),
+            liquidity_side: fill.liquidity_side,
+            client_order_id: Some(id),
+            venue_position_id: None,
+            ts_event: fill.ts_event,
+            ts_init: fill.ts_init,
+        };
+
+        for _ in 0..2 {
+            let result = engine.recover_retained_execution_source(client, vec![fact.clone()]);
+            let cache = engine.cache.borrow();
+            let order = cache.order(&id).unwrap();
+            let next = cache.position(&destination).unwrap();
+            assert_eq!(next.quantity, Quantity::from(63));
+            assert_eq!(cache.position_id(&id), Some(&destination));
+
+            if shift_fee || break_link {
+                let reason = if shift_fee {
+                    "conflicting flip allocation"
+                } else {
+                    "conflicting flip provenance"
+                };
+                assert!(result.unwrap_err().to_string().contains(reason));
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert!(engine.retained_execution_fact_sources().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(order.last_event(), &OrderEventAny::Filled(fill.clone()));
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert_eq!(
+                    engine.execution_fact_application_state(client, &fact),
+                    ExecutionFactApplicationState::Settled
+                );
+
+                if oms == OmsType::Hedging {
+                    assert_eq!(
+                        cache.hedging_flip_position_ids(id).unwrap(),
+                        Some([source, destination])
+                    );
+                }
             }
         }
     }
