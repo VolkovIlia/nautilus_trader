@@ -868,6 +868,14 @@ where applicable. For covered sales, the proposed quantity and remaining lots
 of other orders must fit the verified holdings. Free RUB must cover the
 fees for all outstanding sales.
 
+For independent DAY limits sent with `Strategy.submit_order_list`, change
+only the price of an unfilled member. Keep its quantity and dated terms
+unchanged. The sandbox client checks the original list ID, initialization
+and submission events of every working list member before each change.
+It follows prior confirmed replacements back to that submission, even
+when only one member remains. A changed price must move away from the
+market. Broker confirmation of list amendments is still pending.
+
 During restart, the journal retains the original and successor identities
 alongside the other working orders until the broker outcome is known.
 

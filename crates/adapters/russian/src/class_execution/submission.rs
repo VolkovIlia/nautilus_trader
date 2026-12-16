@@ -937,6 +937,175 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::future(InstrumentFamily::Future)]
+    #[case::option(InstrumentFamily::Option)]
+    #[case::bond(InstrumentFamily::Bond)]
+    #[case::delivery(InstrumentFamily::Currency)]
+    fn class_list_reprices_only_the_retained_member_after_restart(
+        #[case] family: InstrumentFamily,
+    ) {
+        use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
+
+        let (_dir, adapter, cache, cmd, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let legs = adapter.list_commands(&cmd).unwrap();
+        let account = adapter.account;
+        let client = adapter.id;
+        drop(adapter);
+        let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = family;
+        let derivative = matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
+        terms.money.quotation = match family {
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            },
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            InstrumentFamily::Currency => QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            },
+            InstrumentFamily::Bond => terms.money.quotation,
+            _ => unreachable!(),
+        };
+        let path = &config.reconciliation.journal_path;
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        let mut group = Vec::new();
+
+        for leg in &legs {
+            let mut intent = PreparedOrder::prepare(
+                "account",
+                leg.command_id,
+                leg.client_order_id,
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let mut order = cache
+                .borrow()
+                .try_order_owned(&leg.client_order_id)
+                .unwrap();
+            let submitted = intent.submission_event(leg, account, None, 12.into());
+            order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+            let venue = format!("venue-{}", leg.client_order_id);
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account,
+                    VenueOrderId::from(venue.as_str()),
+                ))
+                .unwrap();
+            journal.admit_submit(intent).unwrap();
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: leg.command_id,
+                    venue_order_id: venue,
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: 14.into(),
+                    order_date: Some(13.into()),
+                })
+                .unwrap();
+            group.push(order);
+        }
+
+        let mut target = legs[0].command_id;
+        let original = group[0].clone();
+
+        for (index, price) in ["99.00", "98.00"].into_iter().enumerate() {
+            let at = 16 + index as u64 * 5;
+            verify_amendment_members(&journal, &group, derivative).unwrap();
+            for member in 0..group.len() {
+                let mut wrong = group.clone();
+                let mut other = cache
+                    .borrow()
+                    .try_order_owned(&legs[member].client_order_id)
+                    .unwrap();
+                other
+                    .apply(TestOrderEventStubs::submitted(&other, account))
+                    .unwrap();
+                other
+                    .apply(TestOrderEventStubs::accepted(
+                        &other,
+                        account,
+                        group[member].venue_order_id().unwrap(),
+                    ))
+                    .unwrap();
+                wrong[member] = other;
+                assert!(verify_amendment_members(&journal, &wrong, derivative).is_err());
+            }
+            let order = &group[0];
+            let mut command = ModifyOrder::new(
+                cmd.trader_id,
+                Some(client),
+                cmd.strategy_id,
+                cmd.instrument_id,
+                order.client_order_id(),
+                order.venue_order_id(),
+                Some(Quantity::from(1)),
+                Some(Price::from(price)),
+                None,
+                UUID4::new(),
+                at.into(),
+                None,
+                None,
+            );
+            let prior = journal.order(target).unwrap();
+            let prepare = |cmd: &ModifyOrder| {
+                prior.prepare_replacement(cmd, order, &verified, &terms, at.into(), 30)
+            };
+            assert!(prepare(&command).is_err());
+            command.quantity = None;
+            let revised = prepare(&command).unwrap();
+            journal.verify_class_replacement(target, &revised).unwrap();
+            journal.admit_class_replace(target, revised).unwrap();
+            let mut old = journal.latest(target).unwrap().clone();
+            old.status = BrokerOrderStatus::Cancelled;
+            old.observed_at = (at + 1).into();
+            journal.observe(old).unwrap();
+            target = command.command_id;
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: target,
+                    venue_order_id: format!("replacement-{index}"),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: (at + 3).into(),
+                    order_date: Some((at + 2).into()),
+                })
+                .unwrap();
+            journal.confirm_replace(target).unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen(path, "account").unwrap();
+            let updates = retained_replacement_updates(&journal, target, order).unwrap();
+            assert_eq!(updates.len(), 1);
+            group[0].apply(updates[0].clone()).unwrap();
+            assert_eq!(group[0].price(), Some(Price::from(price)));
+            assert_eq!(group[0].order_list_id(), original.order_list_id());
+            assert_eq!(group[1].price(), Some(Price::from("100.00")));
+            assert!(journal.pending().contains(&legs[1].command_id));
+            verify_amendment_members(&journal, &group, derivative).unwrap();
+        }
+        assert_eq!(
+            retained_replacement_updates(&journal, target, &original)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[rstest::rstest]
     #[case::legacy(true, None)]
     #[case::different_initialization(false, None)]
     #[case::undispatched(true, Some(true))]

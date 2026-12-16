@@ -1058,7 +1058,7 @@ pub(crate) enum WorkingAction {
     },
 }
 
-fn retained_day_limit(journal: &OrderJournal, request: UUID4, order: &OrderAny) -> bool {
+pub(crate) fn retained_day_limit(journal: &OrderJournal, request: UUID4, order: &OrderAny) -> bool {
     // Replacements change the active broker request. Only the original
     // submission carries the list ID and the native initialization event.
     let Ok(intent) = journal.submission_intent(request) else {
@@ -1082,7 +1082,7 @@ pub(crate) fn standalone_day_limit(order: &OrderAny) -> bool {
     order.order_list_id().is_none() && independent_day_limit(order)
 }
 
-fn independent_day_limit(order: &OrderAny) -> bool {
+pub(crate) fn independent_day_limit(order: &OrderAny) -> bool {
     order.order_type() == OrderType::Limit
         && order.time_in_force() == TimeInForce::Day
         && order.contingency_type().is_none()

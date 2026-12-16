@@ -1923,6 +1923,10 @@ impl ClassExecutionClient {
                 if let Some((_, entry)) = &reduction {
                     verify_class_entry(entry, &cut.orders)?;
                 }
+                let family = verified.manifest.family;
+                let derivative =
+                    matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
+                verify_amendment_members(owner.journal(), &group, derivative)?;
                 let revised = original.prepare_replacement(
                     &cmd,
                     &cached,
@@ -1938,10 +1942,6 @@ impl ClassExecutionClient {
                     "class replacement inventory changed"
                 );
 
-                let family = verified.manifest.family;
-                let derivative =
-                    matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
-
                 if let Some(strategy) = revised.short_strategy {
                     anyhow::ensure!(
                         strategy == cmd.strategy_id && units <= Decimal::ZERO,
@@ -1954,14 +1954,6 @@ impl ClassExecutionClient {
                 }
 
                 if group.len() > 1 || derivative {
-                    anyhow::ensure!(
-                        group
-                            .iter()
-                            .all(|order| crate::recovery::standalone_day_limit(order)
-                                && order.exec_algorithm_id().is_none()),
-                        "class replacement requires independent limits"
-                    );
-
                     if reduction.is_some() {
                         anyhow::ensure!(
                             units.abs() >= Decimal::from(revised.native_units(revised.lots())?),
@@ -2252,6 +2244,35 @@ fn reserve_command(
     Arc::clone(commands)
         .try_lock_owned()
         .context("class command lane unavailable")
+}
+
+fn verify_amendment_members(
+    journal: &crate::order_journal::OrderJournal,
+    group: &[OrderAny],
+    derivative: bool,
+) -> anyhow::Result<()> {
+    for order in group {
+        let request = journal
+            .request_for_client(order.client_order_id())
+            .context("missing class replacement member")?;
+
+        // Preserve the single-order release path for emulated spot limits.
+        if group.len() == 1
+            && !derivative
+            && journal
+                .submission_intent(request)?
+                .release_submission()
+                .is_some()
+        {
+            continue;
+        }
+        anyhow::ensure!(
+            crate::recovery::retained_day_limit(journal, request, order)
+                && order.exec_algorithm_id().is_none(),
+            "class replacement requires independent retained limits"
+        );
+    }
+    Ok(())
 }
 
 // A covered sale reserves native units independently of the cash wallet. Count

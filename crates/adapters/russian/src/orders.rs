@@ -1273,10 +1273,10 @@ impl PreparedOrder {
         ) {
             anyhow::ensure!(
                 cached.account_id() == Some(Environment::Sandbox.account_id(&self.account)?)
-                    && crate::recovery::standalone_day_limit(cached)
+                    && crate::recovery::independent_day_limit(cached)
                     && cached.exec_algorithm_id().is_none()
                     && self.release_submission.is_none(),
-                "derivative replacement requires a standalone sandbox DAY limit"
+                "derivative replacement requires an independent sandbox DAY limit"
             );
         }
 
