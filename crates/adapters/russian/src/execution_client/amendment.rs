@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     automatic_recovery::{AmendmentSnapshot, CashCut},
+    orders::command_time_left,
     private_supervisor::PrivateHealth,
     recovery::{self, SpotPosition},
 };
@@ -234,15 +235,17 @@ impl Worker {
                 Ok(None) => return,
                 Ok(Some(receiver)) => {
                     let now = get_atomic_clock_realtime().get_time_ns();
-                    let elapsed = now.as_u64().saturating_sub(cmd.ts_init.as_u64());
-                    let wait = Duration::from_nanos(self.max_age.saturating_sub(elapsed));
-                    match tokio::time::timeout(wait, receiver).await {
-                        Ok(Ok(Ok(next))) => {
-                            snapshot = Snapshot::Working(Box::new(next));
-                            continue;
-                        }
-                        Ok(Ok(Err(e))) => e,
-                        _ => anyhow::anyhow!("cash replacement snapshot unavailable"),
+                    let wait = command_time_left(cmd.ts_init, now, self.max_age);
+                    match wait {
+                        Err(e) => e,
+                        Ok(wait) => match tokio::time::timeout(wait, receiver).await {
+                            Ok(Ok(Ok(next))) => {
+                                snapshot = Snapshot::Working(Box::new(next));
+                                continue;
+                            }
+                            Ok(Ok(Err(e))) => e,
+                            _ => anyhow::anyhow!("cash replacement snapshot unavailable"),
+                        },
                     }
                 }
                 Err(e) => e,
@@ -279,6 +282,11 @@ impl Worker {
         batch: bool,
     ) -> anyhow::Result<Option<Continuation>> {
         let cmd = &commands[0];
+        command_time_left(
+            cmd.ts_init,
+            get_atomic_clock_realtime().get_time_ns(),
+            self.max_age,
+        )?;
         let target = owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
         let mut queued = Vec::new();
         let mut changes = Vec::new();
@@ -382,14 +390,11 @@ impl Worker {
                         "private streams changed before replacement"
                     );
 
-                    if batch {
-                        let now = get_atomic_clock_realtime().get_time_ns();
-                        anyhow::ensure!(
-                            now >= cmd.ts_init
-                                && now.as_u64() - cmd.ts_init.as_u64() <= self.max_age,
-                            "stale cash modification batch"
-                        );
-                    }
+                    command_time_left(
+                        cmd.ts_init,
+                        get_atomic_clock_realtime().get_time_ns(),
+                        self.max_age,
+                    )?;
                     Ok(())
                 },
             )

@@ -3,7 +3,7 @@
 use std::fmt::Debug;
 
 use super::*;
-use crate::order_journal::OrderJournal;
+use crate::{order_journal::OrderJournal, orders::command_time_left};
 
 struct Snapshot {
     group: Vec<OrderAny>,
@@ -139,6 +139,10 @@ impl AmendmentSync {
         remaining: &[ModifyOrder],
         max_age: u64,
     ) -> anyhow::Result<Snapshot> {
+        let next = remaining
+            .first()
+            .context("missing next class replacement")?;
+        let wait = command_time_left(next.ts_init, clock(), max_age)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         *self
             .0
@@ -148,7 +152,7 @@ impl AmendmentSync {
             remaining: remaining.to_vec(),
             reply,
         });
-        tokio::time::timeout(Duration::from_nanos(max_age), receive).await??
+        tokio::time::timeout(wait, receive).await??
     }
 
     pub(super) fn answer(
@@ -347,6 +351,7 @@ impl Worker {
         let units = snapshot.units;
         let cached = &group[0];
         let cmd = &commands[0];
+        command_time_left(cmd.ts_init, clock(), scope.max_age_ns)?;
         let cut = scope.reconcile(client, owner, account).await?;
         cut.verify_evidence(native)?;
         anyhow::ensure!(
@@ -466,7 +471,9 @@ impl Worker {
             .trading_status(&verified.manifest.mapping)
             .await?
             .require_exchange_order(revised.instruction())?;
-        cut.require_fresh(clock(), scope.max_age_ns)?;
+        let now = clock();
+        cut.require_fresh(now, scope.max_age_ns)?;
+        command_time_left(cmd.ts_init, now, scope.max_age_ns)?;
         let request = owner.replace_class_limit(target, revised, cached).await?;
         let updates = retained_replacement_updates(owner.journal(), request, cached)?;
         let [OrderEventAny::Updated(update)] = updates.as_slice() else {

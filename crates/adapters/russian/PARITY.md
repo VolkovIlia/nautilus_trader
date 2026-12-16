@@ -980,6 +980,22 @@ in RUB and the broker's cash buy limit. Option sales and default futures
 sales may only reduce an existing long position. A targeted reduce-only order must remain on its original
 netting position, cannot grow and requires exclusive admission.
 
+### Command freshness
+
+For live T-Bank execution, `max_age_ns` bounds submission and replacement
+age as well as the age of broker observations. The client checks the command
+before broker verification and again before dispatch. Members of an order
+list or modification batch share the original command timestamp. Waiting
+for earlier members consumes the same budget. An expired command cannot
+authorize another request. Previously dispatched orders still require
+reconciliation. Cancellations remain available independently of this check.
+
+For a locally held order the clock starts at the verified `OrderReleased`
+event. Time spent waiting for the trigger does not consume this budget.
+The class client waits for the prior list member to reach the native cache
+when its exact initialization or submission is still being processed.
+It checks broker inventory again before sending the next member.
+
 ### Changing multiple working limits
 
 Use the standard Rust or Python `Strategy.modify_orders` method for

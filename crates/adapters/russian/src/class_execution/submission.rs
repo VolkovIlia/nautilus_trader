@@ -3,7 +3,10 @@
 use std::fmt::Debug;
 
 use super::*;
-use crate::order_list::check_leg;
+use crate::{
+    order_list::check_leg,
+    orders::{command_time_left, submission_time},
+};
 
 struct Snapshot {
     peers: Vec<OrderAny>,
@@ -115,13 +118,14 @@ impl ListSync {
         next: Arc<SubmitOrder>,
         max_age: u64,
     ) -> anyhow::Result<Snapshot> {
+        let wait = command_time_left(next.ts_init, clock(), max_age)?;
         let (reply, receive) = tokio::sync::oneshot::channel();
         *self
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("list snapshot lock poisoned"))? =
             Some(PendingLeg { prior, next, reply });
-        tokio::time::timeout(Duration::from_nanos(max_age), receive).await??
+        tokio::time::timeout(wait, receive).await??
     }
 
     pub(super) fn answer(
@@ -130,37 +134,63 @@ impl ListSync {
         client: ClientId,
         account: AccountId,
     ) -> anyhow::Result<bool> {
-        let Some(pending) = self
+        let mut slot = self
             .0
             .lock()
-            .map_err(|_| anyhow::anyhow!("list snapshot lock poisoned"))?
-            .take()
-        else {
+            .map_err(|_| anyhow::anyhow!("list snapshot lock poisoned"))?;
+        let Some(waiting) = slot.as_ref() else {
             return Ok(false);
         };
 
-        if !pending.reply.is_closed() {
-            let result = (|| {
-                let cache = view.try_borrow()?;
-                let prior = cache.try_order_owned(&pending.prior.client_order_id)?;
-                anyhow::ensure!(
-                    prior.init_event() == &pending.prior.order_init
-                        && prior.account_id() == Some(account)
-                        && cache.client_id(&prior.client_order_id()) == Some(&client)
-                        && prior.venue_order_id().is_some()
-                        && matches!(
-                            prior.status(),
-                            OrderStatus::Accepted
-                                | OrderStatus::PartiallyFilled
-                                | OrderStatus::Filled
-                        ),
-                    "previous list leg has not reached native execution"
-                );
-                check_leg(&cache, client, &pending.next)?;
-                Snapshot::capture(&cache, client, account, &pending.next)
-            })();
-            let _ = pending.reply.send(result);
+        if waiting.reply.is_closed() {
+            slot.take();
+            return Ok(false);
         }
+
+        // The timer can run before the queued submission or acceptance is
+        // applied. Only wait for the exact prior leg on the original route.
+        let cache = view.try_borrow()?;
+        let cmd = &waiting.prior;
+        if cache.client_id(&cmd.client_order_id) == Some(&client)
+            && cache.order(&cmd.client_order_id).is_some_and(|order| {
+                order.init_event() == &cmd.order_init
+                    && order.venue_order_id().is_none()
+                    && order.filled_qty().is_zero()
+                    && match order.last_event() {
+                        OrderEventAny::Initialized(_) => {
+                            order.status() == OrderStatus::Initialized
+                                && order.account_id().is_none()
+                        }
+                        OrderEventAny::Submitted(event) => {
+                            order.status() == OrderStatus::Submitted
+                                && order.account_id() == Some(account)
+                                && event.causation_id == Some(cmd.order_init.event_id)
+                        }
+                        _ => false,
+                    }
+            })
+        {
+            return Ok(true);
+        }
+        let pending = slot.take().context("missing pending list leg")?;
+        drop(slot);
+        let result = (|| {
+            let prior = cache.try_order_owned(&pending.prior.client_order_id)?;
+            anyhow::ensure!(
+                prior.init_event() == &pending.prior.order_init
+                    && prior.account_id() == Some(account)
+                    && cache.client_id(&prior.client_order_id()) == Some(&client)
+                    && prior.venue_order_id().is_some()
+                    && matches!(
+                        prior.status(),
+                        OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled
+                    ),
+                "previous list leg has not reached native execution"
+            );
+            check_leg(&cache, client, &pending.next)?;
+            Snapshot::capture(&cache, client, account, &pending.next)
+        })();
+        let _ = pending.reply.send(result);
         Ok(true)
     }
 }
@@ -203,8 +233,8 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
         let snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
-        let (release_id, entry) = if list {
-            (None, None)
+        let (release_id, entry, command_at) = if list {
+            (None, None, cmd.ts_init)
         } else {
             let order = cache.try_order_owned(&cmd.client_order_id)?;
             anyhow::ensure!(
@@ -246,10 +276,11 @@ impl ClassExecutionClient {
                 snapshot.peers.is_empty() || (entry.is_none() && release.is_none()),
                 "linked class order requires exclusive admission"
             );
-            (release, entry)
+            (release, entry, submission_time(cmd, &order, release)?)
         };
         drop(cache);
         let batch = Batch {
+            command_at,
             client: self.client.clone(),
             scope: self.scope.clone(),
             admission: Arc::clone(&self.admission),
@@ -273,6 +304,7 @@ impl ClassExecutionClient {
 }
 
 struct Batch {
+    command_at: UnixNanos,
     client: TBankClient,
     scope: ClassScope,
     admission: Arc<ClassGate>,
@@ -415,6 +447,7 @@ impl Batch {
             self.admission.state() == ClassAdmission::Ready,
             "class command lane closed"
         );
+        command_time_left(self.command_at, clock(), self.scope.max_age_ns)?;
         let cut = self
             .scope
             .reconcile(&self.client, owner, self.account)
@@ -427,15 +460,7 @@ impl Batch {
         let mut cmd = remaining[0].as_ref().clone();
         // Keep list membership in the native cache. The sandbox endpoint
         // receives one independent order per request.
-        let list = cmd.order_init.order_list_id.take();
-
-        if list.is_some() {
-            let at = clock();
-            anyhow::ensure!(
-                cmd.ts_init <= at && at.as_u64() - cmd.ts_init.as_u64() <= self.scope.max_age_ns,
-                "class order list expired before admission"
-            );
-        }
+        cmd.order_init.order_list_id = None;
         let (mut order, verified) = prepare(
             &self.client,
             owner,
@@ -502,15 +527,11 @@ impl Batch {
             }
         }
 
-        if list.is_some() {
-            let at = clock();
-            anyhow::ensure!(
-                self.admission.state() == ClassAdmission::Ready
-                    && cmd.ts_init <= at
-                    && at.as_u64() - cmd.ts_init.as_u64() <= self.scope.max_age_ns,
-                "class order list expired or stopped before dispatch"
-            );
-        }
+        command_time_left(self.command_at, clock(), self.scope.max_age_ns)?;
+        anyhow::ensure!(
+            self.admission.state() == ClassAdmission::Ready,
+            "class command lane closed before dispatch"
+        );
         retain_bond_reference(&self.bond_reference, &verified)?;
 
         if let Some(entry) = entry {
@@ -806,6 +827,72 @@ mod tests {
                 .requests()
                 .is_empty()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::bond(true)]
+    #[case::future(false)]
+    fn class_list_waits_for_the_published_submission_and_acceptance(#[case] bond: bool) {
+        let (_dir, adapter, cache, cmd, _) = fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
+        let legs = adapter.list_commands(&cmd).unwrap();
+        let prior = Arc::new(legs[0].clone());
+        let next = Arc::new(legs[1].clone());
+        let mut order = cache
+            .borrow()
+            .try_order_owned(&prior.client_order_id)
+            .unwrap();
+        let mut submitted = TestOrderEventStubs::submitted(&order, adapter.account);
+        let OrderEventAny::Submitted(event) = &mut submitted else {
+            unreachable!()
+        };
+        event.causation_id = Some(prior.order_init.event_id);
+        let (reply, mut receiver) = tokio::sync::oneshot::channel();
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg { prior, next, reply });
+        let answer = || {
+            adapter
+                .list_sync
+                .answer(&adapter.cache, adapter.id, adapter.account)
+                .unwrap()
+        };
+        assert!(answer());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        order.apply(submitted.clone()).unwrap();
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        assert!(answer());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let accepted = TestOrderEventStubs::accepted(
+            &order,
+            adapter.account,
+            VenueOrderId::from("venue-first"),
+        );
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        assert!(answer());
+        assert!(!answer());
+        let snapshot = receiver.try_recv().unwrap().unwrap();
+        assert_eq!(snapshot.peers.len(), 1);
+        assert_eq!(snapshot.peers[0].status(), OrderStatus::Accepted);
+    }
+
+    #[tokio::test]
+    async fn expired_class_list_does_not_register_another_cache_wait() {
+        let (_dir, adapter, _, cmd, _) = fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let legs = adapter.list_commands(&cmd).unwrap();
+        let prior = Arc::new(legs[0].clone());
+        let next = Arc::new(legs[1].clone());
+        let err = adapter
+            .list_sync
+            .snapshot(prior, next, 1)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("stale T-Bank command"));
+        assert!(adapter.list_sync.0.lock().unwrap().is_none());
     }
 
     #[rstest::rstest]

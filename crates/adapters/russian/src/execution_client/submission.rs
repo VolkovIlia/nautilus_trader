@@ -5,6 +5,7 @@ use crate::{
     automatic_recovery::SubmissionSnapshot,
     bracket::CashAdmission,
     execution::{CashReference, CashSubmissionRisk},
+    orders::{command_time_left, submission_time},
     private_supervisor::PrivateHealth,
     production_risk::AdmissionDenied,
 };
@@ -47,7 +48,15 @@ impl TBankReconciliationClient {
             side: cmd.order_init.order_side,
         };
         let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
-        let (local_positions, prior_orders, local_cash, fee_evidence, admission, working) = {
+        let (
+            local_positions,
+            prior_orders,
+            local_cash,
+            fee_evidence,
+            admission,
+            working,
+            command_at,
+        ) = {
             let owner = self
                 .inner
                 .try_lock()
@@ -145,6 +154,7 @@ impl TBankReconciliationClient {
                     "working order cash has not reached native account"
                 );
             }
+            let command_at = submission_time(cmd, &order, admission.release_id)?;
             (
                 positions,
                 prior_orders,
@@ -152,6 +162,7 @@ impl TBankReconciliationClient {
                 fee_evidence,
                 admission,
                 working,
+                command_at,
             )
         };
         let trader = mode.trader;
@@ -180,6 +191,7 @@ impl TBankReconciliationClient {
             working,
         };
         let batch = CashBatch {
+            command_at,
             list,
             inner,
             sync,
@@ -209,6 +221,7 @@ impl TBankReconciliationClient {
 }
 
 struct CashBatch {
+    command_at: UnixNanos,
     list: bool,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     sync: CashListSync,
@@ -240,11 +253,11 @@ impl CashBatch {
             let (snapshot, admission) = if let Some(first) = first.take() {
                 first
             } else {
-                let elapsed = get_atomic_clock_realtime()
-                    .get_time_ns()
-                    .as_u64()
-                    .saturating_sub(cmd.ts_init.as_u64());
-                let wait = Duration::from_nanos(self.max_age.saturating_sub(elapsed));
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let Ok(wait) = command_time_left(cmd.ts_init, now, self.max_age) else {
+                    deny(remaining, &self.sender);
+                    return;
+                };
 
                 match self.sync.next(&commands[index - 1], cmd, wait).await {
                     Ok(next) => (next, CashAdmission::list_member()),
@@ -316,6 +329,11 @@ impl CashBatch {
             "retained order requires recovery"
         );
         let prepared = Box::pin(async {
+            command_time_left(
+                self.command_at,
+                get_atomic_clock_realtime().get_time_ns(),
+                self.max_age,
+            )?;
             anyhow::ensure!(
                 self.health.is_healthy(),
                 "private stream generation unavailable"
@@ -426,10 +444,12 @@ impl CashBatch {
                 self.health.is_healthy(),
                 "private stream generation lost during admission"
             );
-            Ok::<_, anyhow::Error>((order, after, estimate, budget))
+            let at = get_atomic_clock_realtime().get_time_ns();
+            command_time_left(self.command_at, at, self.max_age)?;
+            Ok::<_, anyhow::Error>((order, after, estimate, budget, at))
         })
         .await;
-        let (mut order, after, estimate, budget) = match prepared {
+        let (mut order, after, estimate, budget, at) = match prepared {
             Ok(order) => order,
             Err(e) if self.list => return Err(e),
             Err(e) => {
@@ -451,17 +471,9 @@ impl CashBatch {
             }
         };
         let id = order.request_id();
-        let at = get_atomic_clock_realtime().get_time_ns();
 
-        if self.list {
-            anyhow::ensure!(
-                cmd.ts_init <= at && at.as_u64() - cmd.ts_init.as_u64() <= self.max_age,
-                "cash list expired"
-            );
-
-            if head {
-                crate::order_list::retain_tail(&mut order, &remaining[1..]);
-            }
+        if self.list && head {
+            crate::order_list::retain_tail(&mut order, &remaining[1..]);
         }
         let event = admission.submission_event(&mut order, cmd, self.account, at);
         let result = owner

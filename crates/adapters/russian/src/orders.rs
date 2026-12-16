@@ -5,7 +5,7 @@
 //! Preparation has no I/O. Broker response prices and commissions are not
 //! synthesized into per-fill economics from aggregate order totals.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -33,6 +33,43 @@ use crate::{
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::{Environment, Quotation, integer},
 };
+
+// Emulator-held commands retain the original creation time. Start the
+// broker admission window only at the verified native release.
+pub(crate) fn submission_time(
+    command: &SubmitOrder,
+    cached: &OrderAny,
+    release_id: Option<UUID4>,
+) -> anyhow::Result<UnixNanos> {
+    let Some(id) = release_id else {
+        return Ok(command.ts_init);
+    };
+    let OrderEventAny::Released(release) = cached.last_event() else {
+        anyhow::bail!("missing order release timestamp");
+    };
+    anyhow::ensure!(
+        release.event_id == id && release.ts_init >= command.ts_init,
+        "inconsistent order release timestamp"
+    );
+    Ok(release.ts_init)
+}
+
+// Use one budget for the entire native command, including waits between legs.
+pub(crate) fn command_time_left(
+    start: UnixNanos,
+    now: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<Duration> {
+    let elapsed = now
+        .as_u64()
+        .checked_sub(start.as_u64())
+        .context("future T-Bank command")?;
+    anyhow::ensure!(
+        max_age_ns > 0 && elapsed <= max_age_ns,
+        "stale T-Bank command"
+    );
+    Ok(Duration::from_nanos(max_age_ns - elapsed))
+}
 
 /// Verify local release on the cache thread before sending the command to a worker.
 /// The emulator preserves the triggering instrument on a transformed limit.
@@ -2000,6 +2037,25 @@ pub(crate) mod tests {
         provider::InstrumentManifest,
     };
 
+    #[rstest::rstest]
+    #[case(10, 5, Some(5))]
+    #[case(13, 5, Some(2))]
+    #[case(15, 5, Some(0))]
+    #[case(16, 5, None)]
+    #[case(9, 5, None)]
+    #[case(10, 0, None)]
+    #[case(u64::MAX, 5, None)]
+    fn cash_and_class_command_budget(
+        #[case] now: u64,
+        #[case] age: u64,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(
+            command_time_left(10.into(), now.into(), age).ok(),
+            expected.map(Duration::from_nanos)
+        );
+    }
+
     pub(crate) fn fixture() -> (VerifiedInstrument, DatedTerms) {
         let instrument = "TEST.MOEX".parse().unwrap();
         let verified = VerifiedInstrument {
@@ -2303,6 +2359,12 @@ pub(crate) mod tests {
             panic!("missing emulator release");
         };
         assert_eq!(release_id, Some(release.event_id));
+        assert_eq!(
+            submission_time(&wire, &cached, release_id).unwrap(),
+            release.ts_init
+        );
+        assert!(submission_time(&wire, &cached, Some(UUID4::new())).is_err());
+        assert_eq!(submission_time(&wire, &held, None).unwrap(), wire.ts_init);
         let mut prepared =
             PreparedOrder::from_command("account", &wire, &verified, &terms, 11.into(), 10)
                 .unwrap();
