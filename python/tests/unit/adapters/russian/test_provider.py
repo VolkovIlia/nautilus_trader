@@ -40,6 +40,7 @@ from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
+from nautilus_trader.adapters.russian import TBankTradeHistory
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
@@ -89,6 +90,7 @@ from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
+from nautilus_trader.model import TradeTick
 from nautilus_trader.model import TriggerType
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -1427,6 +1429,149 @@ def _trade_row(at: datetime) -> dict:
         "direction": "TRADE_DIRECTION_BUY",
         "tradeSource": "TRADE_SOURCE_EXCHANGE",
     }
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_trade_history_keeps_original_receipts_and_event_time_limits(tmp_path: Path) -> None:
+    """
+    Keep receipt order even when earlier minutes were downloaded later.
+    """
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(minutes=1)
+    first_ns = int(start.timestamp()) * 10**9
+    end_ns = int(end.timestamp()) * 10**9
+    provider = _dated_share_provider(end_ns)
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    _trade_minute(tmp_path, start, [_trade_row(start)], received=end_ns + 121_000_000_000)
+    _trade_minute(tmp_path, end, [_trade_row(end), _trade_row(end)])
+    client = TBankHistoryClient("sandbox", "test-token")
+    options = {"cache_directory": tmp_path, "offline": True}
+    history = await client.trade_history(provider, [instrument], start, end, **options)
+    assert isinstance(history, TBankTradeHistory)
+    observed = history.replay()
+    assert [t.ts_init for t in observed] == [
+        end_ns + 60_000_000_000,
+        end_ns + 60_000_000_000,
+        end_ns + 121_000_000_000,
+    ]
+    assert [t.ts_event for t in observed] == [end_ns, end_ns, first_ns]
+    assert [t.size.as_decimal() for t in observed] == [3, 3, 30]
+    simulated = history.replay(assumed_delay_ns=0)
+    assert [t.ts_init for t in simulated] == [first_ns, end_ns, end_ns]
+    assert [t.trade_id for t in simulated] == [observed[i].trade_id for i in (2, 0, 1)]
+    limited = await client.trade_history(provider, [instrument], start, end, limit=1, **options)
+    assert limited.replay() == [observed[1]]
+    with pytest.raises(ValueError, match="clock overflow"):
+        history.replay(assumed_delay_ns=2**64 - 1)
+    assert history.replay() == observed
+    with pytest.raises(RuntimeError, match="duplicate trade mapping"):
+        await client.trade_history(provider, [instrument, instrument], start, end, **options)
+
+
+class _TradeReplay(Strategy):
+    instrument_id: InstrumentId
+    seen: list[tuple[int, int, str]]
+
+    def on_start(self) -> None:
+        self.subscribe_trades(self.instrument_id)
+
+    def on_trade(self, trade: TradeTick) -> None:
+        self.seen.append((trade.ts_event, self.clock.timestamp_ns(), str(trade.trade_id)))
+        if len(self.seen) == 1:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    Price.from_str("100.00"),
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk_size", [None, 1])
+async def test_trade_replay_drives_native_execution_after_assumed_delay(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Preserve simultaneous trades and apply the simulated clock to matching.
+    """
+    equity = _cash_equity("share")
+    start = datetime(2026, 3, 16, 7, tzinfo=UTC)
+    end = start + timedelta(seconds=2)
+    provider = _dated_share_provider(int((end + timedelta(minutes=1)).timestamp()) * 10**9)
+    sell = _trade_row(end) | {
+        "direction": "TRADE_DIRECTION_SELL",
+        "price": {"units": "99", "nano": 990_000_000},
+    }
+    _trade_minute(tmp_path, start, [_trade_row(start), sell, sell])
+    history = await TBankHistoryClient("sandbox", "test-token").trade_history(
+        provider,
+        [equity.id],
+        start,
+        end,
+        cache_directory=tmp_path,
+        offline=True,
+    )
+    delay = 250_000_000
+    ticks = history.replay(assumed_delay_ns=delay)
+    assert len({tick.trade_id for tick in ticks}) == 3
+    assert all(tick.ts_init == tick.ts_event + delay for tick in ticks)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    catalog.write_trades(ticks)
+    assert catalog.query_trades([str(equity.id)]) == ticks
+    rub = Currency.from_str("RUB")
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L1_MBP,
+                base_currency=rub,
+                starting_balances=["2000 RUB"],
+                trade_execution=True,
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.TradeTick,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = _TradeReplay(StrategyConfig())
+        strategy.instrument_id = equity.id
+        strategy.seen = []
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        assert strategy.seen == [(t.ts_event, t.ts_init, str(t.trade_id)) for t in ticks]
+        (order,) = strategy.cache.orders()
+        assert order.status == OrderStatus.FILLED
+        assert order.ts_closed == ticks[1].ts_init
+        (position,) = strategy.cache.positions_open()
+        assert position.quantity.as_decimal() == 10
+        account = strategy.cache.account_for_venue(equity.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal("1000.00")
+        assert account.balance_locked(rub).as_decimal() == 0
+    finally:
+        node.dispose()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")

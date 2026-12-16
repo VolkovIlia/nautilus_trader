@@ -19,7 +19,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, QuoteTick},
+    data::{Bar, BarType, QuoteTick, TradeTick},
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -48,7 +48,7 @@ use crate::{
         TBankSandboxExecutionFactory, validate_production_scope,
     },
     history_cache::HistoryCache,
-    market::MarketMapping,
+    market::{MarketMapping, TradeHistory},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::OrderJournal,
     production_risk::{CashExposureLimits, ProductionCashRisk},
@@ -555,6 +555,32 @@ impl PyMoexCandleHistory {
     }
 }
 
+/// Verified public trades retaining the receipt time of each source response.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankTradeHistory",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankTradeHistory {
+    inner: TradeHistory,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankTradeHistory {
+    /// Replay by original receipt time or by exchange time plus an assumed delay.
+    #[pyo3(signature = (*, assumed_delay_ns=None))]
+    fn replay(&self, py: Python<'_>, assumed_delay_ns: Option<u64>) -> PyResult<Vec<TradeTick>> {
+        let availability = assumed_delay_ns.map_or(
+            ReplayAvailability::Observed,
+            ReplayAvailability::AssumedDelayNs,
+        );
+        py.detach(|| self.inner.replay(availability))
+            .map_err(to_pyvalue_err)
+    }
+}
+
 /// A verified T-Bank request range with its original receipt clocks and response bytes.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -998,6 +1024,52 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Python::attach(|py| records.into_py_any(py))
+        })
+    }
+
+    /// Collect one or more instruments for deterministic replay without changing live callbacks.
+    #[pyo3(signature = (provider, instrument_ids, start, end, *, limit=None, cache_directory=None, offline=false))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit instrument selection, interval, limit and cache policy"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankTradeHistory]", imports = ("typing",)))]
+    fn trade_history<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_ids: Vec<InstrumentId>,
+        start: Timestamp,
+        end: Timestamp,
+        limit: Option<usize>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let markets =
+            instrument_ids
+                .into_iter()
+                .map(|id| {
+                    provider.universe.mapping(id).cloned().ok_or_else(|| {
+                        to_pyvalue_err("trade instrument outside provider inventory")
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+        let terms = provider.universe.historical_terms();
+        let policy = history_cache_policy("T-Bank", cache_directory, offline)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .trade_history(
+                    &markets,
+                    start,
+                    end,
+                    limit,
+                    terms.as_deref(),
+                    policy.as_ref(),
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankTradeHistory { inner })
         })
     }
 
@@ -2873,6 +2945,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankCandleHistory>()?;
+    m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;

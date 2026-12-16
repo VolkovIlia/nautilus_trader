@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::{
     BarMapping,
-    common::segment,
+    common::{ReplayAvailability, segment},
     data::HistoricalCachePolicy,
     orders::OrderInstruction,
     tbank::{Quotation, TBankClient, integer},
@@ -517,25 +517,51 @@ impl WireTrade {
     }
 }
 
-fn prepare_batch(
-    ticks: &mut Vec<TradeTick>,
-    limit: Option<usize>,
-    init: UnixNanos,
-) -> anyhow::Result<()> {
-    ticks.sort_by_key(|tick| tick.ts_event);
+/// Verified historical exchange trades with their original broker response receipt times.
+#[derive(Clone, Debug)]
+pub struct TradeHistory {
+    ticks: Vec<TradeTick>,
+}
 
-    if let Some(limit) = limit {
-        ticks.drain(..ticks.len().saturating_sub(limit));
+impl TradeHistory {
+    fn new(mut ticks: Vec<TradeTick>, limit: Option<usize>) -> Self {
+        ticks.sort_by_key(|tick| tick.ts_event);
+        if let Some(limit) = limit
+            && limit < ticks.len()
+        {
+            ticks = ticks.split_off(ticks.len() - limit);
+        }
+        Self { ticks }
     }
 
-    for tick in ticks {
-        anyhow::ensure!(
-            tick.ts_init <= init,
-            "historical trade receipt time regressed"
-        );
-        tick.ts_init = init;
+    fn into_batch(mut self, init: UnixNanos) -> anyhow::Result<Vec<TradeTick>> {
+        for tick in &mut self.ticks {
+            anyhow::ensure!(
+                tick.ts_init <= init,
+                "historical trade receipt time regressed"
+            );
+            tick.ts_init = init;
+        }
+        Ok(self.ticks)
     }
-    Ok(())
+
+    /// Return ticks in availability order. Ties use exchange time, instrument
+    /// request order and source order within each instrument.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if adding the assumed delay would overflow the replay clock.
+    pub fn replay(&self, availability: ReplayAvailability) -> anyhow::Result<Vec<TradeTick>> {
+        let mut ticks = self.ticks.clone();
+        for tick in &mut ticks {
+            tick.ts_init = availability.timestamp(tick.ts_event, tick.ts_init)?;
+        }
+
+        if matches!(availability, ReplayAvailability::Observed) {
+            ticks.sort_by_key(|tick| tick.ts_init);
+        }
+        Ok(ticks)
+    }
 }
 
 impl TBankClient {
@@ -647,6 +673,34 @@ impl TBankClient {
         })
     }
 
+    /// Collect observations for replay before applying a common delivery time.
+    /// The original receipt time can differ across instruments and cached minutes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any requested observations fail validation or exceed the budget.
+    pub async fn trade_history(
+        &self,
+        mappings: &[MarketMapping],
+        from: Timestamp,
+        to: Timestamp,
+        limit: Option<usize>,
+        terms: Option<&TermsBook>,
+        history: Option<&HistoricalCachePolicy>,
+    ) -> anyhow::Result<TradeHistory> {
+        let mut budget = trades::Budget::new(mappings, from, to, limit)?;
+        let mut ticks = Vec::new();
+
+        for mapping in mappings {
+            let trades = budget.read(self, mapping, from, to, terms, history).await?;
+            ticks.extend(crate::market_stream::historical_ticks(
+                &mapping.uid,
+                trades,
+            )?);
+        }
+        Ok(TradeHistory::new(ticks, limit))
+    }
+
     /// Return exchange observations ordered by event time with a common receipt clock.
     /// Cached minutes retain raw lots and are converted using the terms at each trade.
     ///
@@ -663,19 +717,11 @@ impl TBankClient {
         terms: Option<&TermsBook>,
         history: Option<&HistoricalCachePolicy>,
     ) -> anyhow::Result<(Vec<TradeTick>, UnixNanos)> {
-        let mut budget = trades::Budget::new(mappings, from, to, limit)?;
-        let mut ticks = Vec::new();
-
-        for mapping in mappings {
-            let trades = budget.read(self, mapping, from, to, terms, history).await?;
-            ticks.extend(crate::market_stream::historical_ticks(
-                &mapping.uid,
-                trades,
-            )?);
-        }
+        let observations = self
+            .trade_history(mappings, from, to, limit, terms, history)
+            .await?;
         let init = get_atomic_clock_realtime().get_time_ns();
-        prepare_batch(&mut ticks, limit, init)?;
-        Ok((ticks, init))
+        Ok((observations.into_batch(init)?, init))
     }
 
     /// Read broker trading permissions without inferring availability from a quote.
@@ -954,6 +1000,38 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn trade_history_separates_receipt_order_from_simulated_availability() {
+        let tick = |event: u64, receipt: u64| TradeTick {
+            ts_event: event.into(),
+            ts_init: receipt.into(),
+            ..TradeTick::default()
+        };
+        let mut peer = tick(3, 10);
+        peer.instrument_id = InstrumentId::from("OTHER.MOEX");
+        let history = TradeHistory::new(vec![tick(5, 10), peer, tick(1, 11), tick(3, 10)], None);
+        let observed = history.replay(ReplayAvailability::Observed).unwrap();
+        assert_eq!(observed, [peer, tick(3, 10), tick(5, 10), tick(1, 11)]);
+        let simulated = history
+            .replay(ReplayAvailability::AssumedDelayNs(7))
+            .unwrap();
+        assert_eq!(simulated, [tick(1, 8), peer, tick(3, 10), tick(5, 12)]);
+        assert!(
+            history
+                .replay(ReplayAvailability::AssumedDelayNs(u64::MAX))
+                .is_err()
+        );
+        assert_eq!(
+            history.replay(ReplayAvailability::Observed).unwrap(),
+            observed
+        );
+        let limited = TradeHistory::new(observed, Some(1));
+        assert_eq!(
+            limited.replay(ReplayAvailability::Observed).unwrap(),
+            [tick(5, 10)]
+        );
+    }
+
+    #[rstest::rstest]
     fn historical_batch_limits_the_newest_ticks_after_stable_sorting() {
         let tick = |ts: u64| TradeTick {
             ts_event: ts.into(),
@@ -962,13 +1040,17 @@ mod tests {
         };
         let mut other = tick(3);
         other.instrument_id = InstrumentId::from("OTHER.MOEX");
-        let mut ticks = vec![tick(5), other, tick(1), tick(3)];
-        prepare_batch(&mut ticks, Some(3), 15_u64.into()).unwrap();
+        let history = TradeHistory::new(vec![tick(5), other, tick(1), tick(3)], Some(3));
+        let ticks = history.into_batch(15_u64.into()).unwrap();
         assert_eq!(ticks.len(), 3);
         assert_eq!(ticks[0].instrument_id, other.instrument_id);
         assert_eq!(ticks[1].ts_event.as_u64(), 3);
         assert_eq!(ticks[2].ts_event.as_u64(), 5);
         assert!(ticks.iter().all(|tick| tick.ts_init.as_u64() == 15));
-        assert!(prepare_batch(&mut ticks, None, 14_u64.into()).is_err());
+        assert!(
+            TradeHistory::new(ticks, None)
+                .into_batch(14_u64.into())
+                .is_err()
+        );
     }
 }

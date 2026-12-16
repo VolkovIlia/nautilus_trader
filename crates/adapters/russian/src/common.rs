@@ -217,16 +217,24 @@ pub enum ReplayAvailability {
 }
 
 impl ReplayAvailability {
+    pub(crate) fn timestamp(
+        self,
+        event: UnixNanos,
+        observed: UnixNanos,
+    ) -> anyhow::Result<UnixNanos> {
+        match self {
+            Self::Observed => Ok(observed),
+            Self::AssumedDelayNs(delay) => Ok(event
+                .as_u64()
+                .checked_add(delay)
+                .context("replay clock overflow")?
+                .into()),
+        }
+    }
+
     pub(crate) fn apply(self, bars: &mut [Bar]) -> anyhow::Result<()> {
-        if let Self::AssumedDelayNs(delay) = self {
-            for bar in bars {
-                bar.ts_init = bar
-                    .ts_event
-                    .as_u64()
-                    .checked_add(delay)
-                    .context("replay clock overflow")?
-                    .into();
-            }
+        for bar in bars {
+            bar.ts_init = self.timestamp(bar.ts_event, bar.ts_init)?;
         }
         Ok(())
     }

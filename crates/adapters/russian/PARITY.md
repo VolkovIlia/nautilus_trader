@@ -1286,6 +1286,29 @@ and cannot establish that the venue later published no further trades.
 The response timestamp reflects availability of the assembled batch. Keep
 original exchange timestamps when writing observations to the catalog.
 
+For backtests, use `TBankHistoryClient.trade_history` to retain the original
+receipt times of the source responses. The corresponding Rust methods are
+`TBankClient::trade_history` and `TradeHistory::replay` with `ReplayAvailability`.
+The default replay uses those receipts, even if an earlier minute was fetched
+later. Passing a nonnegative delay models availability relative to each exchange
+event. The example uses an assumed 250 ms delay for simulation.
+
+```python
+history = await history_client.trade_history(
+    provider, [instrument_id], start, end, cache_directory=directory, offline=True
+)
+observed = history.replay()
+simulated = history.replay(assumed_delay_ns=250_000_000)
+catalog.write_trades(simulated)
+```
+
+A single-instrument `limit` selects the latest exchange observations before
+replay ordering. Equal availability times retain exchange order, then instrument
+request order and occurrence order. Each replay returns a separate vector of
+native ticks. For a mixed replay write each instrument to its own catalog
+partition. These replay settings do not alter `Strategy.request_trades` or the
+live client clock.
+
 Historical `TBH-` identifiers hash the instrument UID, exchange timestamp,
 exact price and quantity, side and occurrence number within matching rows.
 They are repeatable for the same observations across overlapping history

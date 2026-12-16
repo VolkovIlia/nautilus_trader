@@ -33,6 +33,7 @@ __all__ = [
     "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
+    "TBankTradeHistory",
     "TBankVerifiedInstrument",
     "verify_tbank_sandbox_instrument",
 ]
@@ -301,6 +302,17 @@ class TBankHistoryClient:
         *,
         max_requests: int,
     ) -> typing.Awaitable[list[model.Bar]]: ...
+    def trade_history(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        start: datetime.datetime,
+        end: datetime.datetime,
+        *,
+        limit: int | None = None,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> typing.Awaitable[TBankTradeHistory]: ...
     def trades(
         self,
         provider: TBankInstrumentProvider,
@@ -615,6 +627,10 @@ class TBankSandboxExecutionClientConfig:
 class TBankSandboxExecutionClientFactory:
     def __new__(cls) -> TBankSandboxExecutionClientFactory: ...
     def name(self) -> str: ...
+
+@typing.final
+class TBankTradeHistory:
+    def replay(self, *, assumed_delay_ns: int | None = None) -> list[model.TradeTick]: ...
 
 @typing.final
 class TBankVerifiedInstrument:

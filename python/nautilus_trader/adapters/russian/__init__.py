@@ -44,6 +44,7 @@ __all__ = [
     "TBankSandboxAccount",
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
+    "TBankTradeHistory",
     "TBankVerifiedInstrument",
     "verify_tbank_sandbox_instrument",
 ]
