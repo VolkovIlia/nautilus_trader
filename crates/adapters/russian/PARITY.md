@@ -1535,6 +1535,25 @@ The default preserves existing price selection. The risk limit leaves
 cached data, portfolio valuation, mark rates, emulator trigger checks and
 the configured risk bypass unchanged.
 
+## Closed trades on reported bond accounts
+
+For T-Bank bonds, the broker account report carries the result of each
+completed long position. The dated cost calculation uses the historical
+clean price, accrued interest and commission of each execution, including
+partial sales. A cycle ends when the remaining quantity reaches zero.
+Portfolio checks the execution IDs, close times and cumulative amount
+against the native position and the latest reconciled account event.
+A mark refresh preserves the breakdown.
+
+For example, a completed trade earning 2.34567 RUB plus a separate
+10 RUB coupon contributes 2.34567 RUB to the trade series and 12.34567 RUB
+to aggregate realized profit. Use `recorded_realized_pnl_amounts` for the
+former and `realized_pnl` for the latter in Rust or Python. Realized amounts
+on the still-open cycle also contribute to the aggregate. Older reports
+without a breakdown, incomplete execution history and inconsistent rows
+cannot establish individual trade results. A new complete reconciliation
+can supply them after restart.
+
 ## Exchange rate age in Portfolio
 
 Set `PortfolioConfig.max_valuation_xrate_age_ns` to a positive number of

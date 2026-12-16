@@ -50,7 +50,7 @@ pub use projection::{
     PremiumFunding, ReservedBondOrder,
 };
 pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
-pub use reported_bond::ReportedBondValuation;
+pub use reported_bond::{ReportedBondHistory, ReportedBondTrade, ReportedBondValuation};
 pub use terminal::{
     DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind,
     PhysicalDelivery, SettlementMode, TerminalContract, TerminalSettlement,

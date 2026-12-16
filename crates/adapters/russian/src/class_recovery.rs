@@ -41,7 +41,7 @@ pub(crate) struct ClassCut {
     pub at: UnixNanos,
     pub delivery: Option<OptionDelivery>,
     evidence: BTreeMap<String, Value>,
-    bond: Option<ReportedBondValuation>,
+    bond: Option<Value>,
     futures_margin: Option<FuturesMarginObservation>,
 }
 
@@ -72,8 +72,8 @@ impl ClassCut {
             info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
         }
 
-        if let Some(bond) = self.bond {
-            info.push((ReportedBondValuation::KEY.to_owned(), bond.to_value()));
+        if let Some(bond) = &self.bond {
+            info.push((ReportedBondValuation::KEY.to_owned(), bond.clone()));
         }
 
         if let Some(margin) = &self.futures_margin {
@@ -686,7 +686,8 @@ impl ClassScope {
         }
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
-        let bond = if let Some((remaining_dirty_basis, realized_net)) = basis {
+        let bond = if let Some(basis) = basis {
+            let (remaining_dirty_basis, realized_net) = basis.totals;
             let last = fills.last().context("missing bond execution")?;
             let observed_at = after.portfolio_window.received_at;
             anyhow::ensure!(
@@ -698,34 +699,37 @@ impl ClassScope {
                 "bond accounting diverged from verified cash"
             );
             let mark = after.bond_marks.get(&self.instrument());
-            Some(ReportedBondValuation {
-                account,
-                instrument: self.instrument(),
-                currency: Currency::RUB(),
-                quantity: units,
-                last_trade: last.trade_id,
-                last_fill_at: last.ts_event,
-                observed_at,
-                valid_until: after
-                    .portfolio_window
-                    .started_at
-                    .as_u64()
-                    .checked_add(self.max_age_ns)
-                    .context("bond mark expiry overflow")?
-                    .into(),
-                remaining_dirty_basis,
-                realized_net,
-                accrued_mark: if units.is_zero() {
-                    Some(0)
-                } else {
-                    mark.map(|amounts| amounts.accrued)
-                },
-                dirty_mark: if units.is_zero() {
-                    Some(0)
-                } else {
-                    mark.map(|amounts| amounts.dirty)
-                },
-            })
+            Some(
+                ReportedBondValuation {
+                    account,
+                    instrument: self.instrument(),
+                    currency: Currency::RUB(),
+                    quantity: units,
+                    last_trade: last.trade_id,
+                    last_fill_at: last.ts_event,
+                    observed_at,
+                    valid_until: after
+                        .portfolio_window
+                        .started_at
+                        .as_u64()
+                        .checked_add(self.max_age_ns)
+                        .context("bond mark expiry overflow")?
+                        .into(),
+                    remaining_dirty_basis,
+                    realized_net,
+                    accrued_mark: if units.is_zero() {
+                        Some(0)
+                    } else {
+                        mark.map(|amounts| amounts.accrued)
+                    },
+                    dirty_mark: if units.is_zero() {
+                        Some(0)
+                    } else {
+                        mark.map(|amounts| amounts.dirty)
+                    },
+                }
+                .to_value_with_trades(&basis.history),
+            )
         } else {
             None
         };
@@ -938,7 +942,7 @@ fn bond_basis(
     executions: &[SandboxSettlement],
     terms: &TermsBook,
     posted_income: i128,
-) -> anyhow::Result<(i128, i128)> {
+) -> anyhow::Result<crate::bond_valuation::BondBasis> {
     crate::bond_valuation::settled_basis(
         executions.iter().map(|row| {
             (
@@ -2075,7 +2079,9 @@ mod tests {
             );
             let book = TermsBook::new(vec![terms.clone()]).unwrap();
             assert_eq!(
-                bond_basis(std::slice::from_ref(&settlement), &book, 0).unwrap(),
+                bond_basis(std::slice::from_ref(&settlement), &book, 0)
+                    .unwrap()
+                    .totals,
                 (2_996_000_000_000, -1_000_000_000)
             );
             let (cash, units, fills) = exact_ledger(
@@ -2197,19 +2203,26 @@ mod tests {
         ];
         let coupon = 12_000_000_000;
         assert_eq!(
-            bond_basis(&operations, &book, coupon).unwrap(),
+            bond_basis(&operations, &book, coupon).unwrap().totals,
             (2_004_000_000_000, 21_000_000_000)
         );
         operations.push(execution("C", 14, OrderSide::Sell, 2, "100.00", 8, 2008));
         assert_eq!(
-            bond_basis(&operations, &book, coupon).unwrap(),
+            bond_basis(&operations, &book, coupon).unwrap().totals,
             (0, 24_000_000_000)
         );
         operations.push(execution("D", 15, OrderSide::Buy, 1, "99.00", 1, -991));
         assert_eq!(
-            bond_basis(&operations, &book, coupon).unwrap(),
+            bond_basis(&operations, &book, coupon).unwrap().totals,
             (991_000_000_000, 23_000_000_000)
         );
+        let history = bond_basis(&operations, &book, coupon).unwrap().history;
+        assert_eq!(history.income, coupon);
+        assert_eq!(history.open, -1_000_000_000);
+        assert_eq!(history.closed.len(), 1);
+        assert_eq!(history.closed[0].0.len(), 3);
+        assert_eq!(history.closed[0].1, UnixNanos::from(14));
+        assert_eq!(history.closed[0].2, 12_000_000_000);
         operations[1].reported_payment.amount_nanos += 1;
         assert!(bond_basis(&operations, &book, coupon).is_err());
     }

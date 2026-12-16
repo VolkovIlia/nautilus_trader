@@ -15,17 +15,36 @@
 
 //! Dated broker valuations for long-only netted bonds. The cash ledger remains broker-owned.
 
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::{
-    enums::{AccountType, InstrumentClass},
+    enums::{AccountType, InstrumentClass, OrderSide},
     events::AccountState,
     identifiers::{AccountId, InstrumentId, TradeId},
-    position::Position,
+    position::{Position, PositionReplayEvent},
     types::{Currency, Money},
 };
+
+/// Breakdown of the cumulative settled amount in settlement currency nanounits.
+/// Each completed cycle carries its ordered execution IDs, close time and net gain.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReportedBondHistory {
+    pub income: i128,
+    pub open: i128,
+    pub closed: Vec<(Vec<TradeId>, UnixNanos, i128)>,
+}
+
+/// A fully closed bond trade bound to its native closing execution.
+/// The net amount includes accrued interest and fees, excluding separate income.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportedBondTrade {
+    pub opened_at: UnixNanos,
+    pub closed_at: UnixNanos,
+    pub closing_fill_id: UUID4,
+    pub pnl: Money,
+}
 
 /// A reconciled account/instrument cut, including closed cycles and paid income.
 /// All money fields use the settlement currency in integer nanounits.
@@ -70,16 +89,33 @@ impl ReportedBondValuation {
         })
     }
 
+    /// Include the settled trade breakdown in a reported account row.
+    #[must_use]
+    pub fn to_value_with_trades(self, history: &ReportedBondHistory) -> Value {
+        let mut row = self.to_value();
+        row["trade_history"] = json!({
+            "income": history.income.to_string(),
+            "open": history.open.to_string(),
+            "closed": history.closed.iter().map(|(ids, at, net)| json!({
+                "trades": ids, "at": at.as_u64(), "net": net.to_string(),
+            })).collect::<Vec<_>>(),
+        });
+        row
+    }
+
+    fn row(event: &AccountState, instrument: InstrumentId) -> Option<&Value> {
+        let value = event.info.as_ref()?.get(Self::KEY)?;
+        match value.get("instruments") {
+            Some(rows) => rows.get(instrument.to_string()),
+            None => Some(value),
+        }
+    }
+
     /// Bind the latest reported state to the actual position, including its last fill.
     /// No identifier from external JSON is interned during lookup.
     #[must_use]
     pub fn resolve(event: &AccountState, position: &Position, now: UnixNanos) -> Option<Self> {
-        let value = event.info.as_ref()?.get(Self::KEY)?;
-        // Single-issue events from existing journals use a direct row.
-        let v = match value.get("instruments") {
-            Some(rows) => rows.get(position.instrument_id.to_string())?,
-            None => value,
-        };
+        let v = Self::row(event, position.instrument_id)?;
         let last = position.events.last()?;
         let currency = position.settlement_currency;
         let quantity = Decimal::from_str_exact(v["quantity"].as_str()?).ok()?;
@@ -142,6 +178,86 @@ impl ReportedBondValuation {
             accrued_mark: accrued_mark.filter(|_| quantity.is_zero() || now <= valid_until),
             dirty_mark: dirty_mark.filter(|_| quantity.is_zero() || now <= valid_until),
         })
+    }
+
+    /// Reconcile closed trades against the complete long-only execution history.
+    /// Older cuts without a breakdown still support aggregate valuation. A partial,
+    /// ambiguous or inconsistent history supplies no individual trade amounts.
+    #[must_use]
+    pub fn resolve_trades(
+        event: &AccountState,
+        position: &Position,
+        now: UnixNanos,
+    ) -> Option<Vec<ReportedBondTrade>> {
+        let value = Self::resolve(event, position, now)?;
+        let history = Self::row(event, value.instrument)?.get("trade_history")?;
+        let mut closes = history["closed"].as_array()?.iter();
+        let income = history["income"].as_str()?.parse::<i128>().ok()?;
+        let open = history["open"].as_str()?.parse::<i128>().ok()?;
+        if (value.quantity.is_zero() && open != 0) || !position.fill_voids.is_empty() {
+            return None;
+        }
+        let mut total = income.checked_add(open)?;
+        let mut quantity = Decimal::ZERO;
+        let mut trades = Vec::new();
+        let mut ids = Vec::new();
+        let mut opened_at = None;
+        let mut last = None;
+
+        for entry in &position.replay_events {
+            let PositionReplayEvent::Filled(fill) = entry else {
+                return None;
+            };
+
+            if fill.account_id != value.account
+                || fill.instrument_id != value.instrument
+                || fill.last_qty.is_zero()
+                || last.is_some_and(|(at, _)| at > fill.ts_event)
+            {
+                return None;
+            }
+            last = Some((fill.ts_event, fill.trade_id));
+            opened_at.get_or_insert(fill.ts_event);
+            ids.push(fill.trade_id);
+            let qty = fill.last_qty.as_decimal();
+            quantity = match fill.order_side {
+                OrderSide::Buy => quantity.checked_add(qty)?,
+                OrderSide::Sell => quantity.checked_sub(qty)?,
+            };
+
+            if quantity < Decimal::ZERO {
+                return None;
+            }
+
+            if quantity.is_zero() {
+                let close = closes.next()?;
+                let expected = close["trades"].as_array()?;
+                if close["at"].as_u64()? != fill.ts_event.as_u64()
+                    || expected.len() != ids.len()
+                    || !expected
+                        .iter()
+                        .zip(&ids)
+                        .all(|(id, trade)| id.as_str() == Some(trade.as_str()))
+                {
+                    return None;
+                }
+                let amount = close["net"].as_str()?.parse::<i128>().ok()?;
+                total = total.checked_add(amount)?;
+                trades.push(ReportedBondTrade {
+                    opened_at: opened_at.take()?,
+                    closed_at: fill.ts_event,
+                    closing_fill_id: fill.event_id,
+                    pnl: value.money(amount)?,
+                });
+                ids.clear();
+            }
+        }
+
+        (closes.next().is_none()
+            && last == Some((value.last_fill_at, value.last_trade))
+            && quantity == value.quantity
+            && total == value.realized_net)
+            .then_some(trades)
     }
 
     fn money(self, nanos: i128) -> Option<Money> {

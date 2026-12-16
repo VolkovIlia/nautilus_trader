@@ -3213,8 +3213,18 @@ impl Portfolio {
         {
             let cache = self.cache.borrow();
             let mut state = self.inner.borrow_mut();
+
             for position in cache.positions_refs(None, None, None, None, None) {
-                restore_native_closes(&cache, &mut state, &position);
+                if position.instrument_class == InstrumentClass::Bond {
+                    record_reported_bond_trades(
+                        &cache,
+                        &mut state,
+                        &position,
+                        self.clock.borrow().timestamp_ns(),
+                    );
+                } else {
+                    restore_native_closes(&cache, &mut state, &position);
+                }
             }
         }
 
@@ -5498,10 +5508,18 @@ fn update_position(
             .account(&account_id)
             .is_some_and(|account| !account.calculated_account_state())
     {
-        inner
-            .borrow_mut()
-            .unrealized_pnls
-            .shift_remove(&instrument_id);
+        let cache = cache.borrow();
+        let mut state = inner.borrow_mut();
+        state.unrealized_pnls.shift_remove(&instrument_id);
+
+        if let Some(position) = cache.position(&event_position_id(event)) {
+            record_reported_bond_trades(
+                &cache,
+                &mut state,
+                &position,
+                clock.borrow().timestamp_ns(),
+            );
+        }
         return;
     }
 
@@ -5661,6 +5679,48 @@ fn restore_cached_account(cache: &Rc<RefCell<Cache>>, account: AccountAny) -> Op
     last_event
 }
 
+// A bond position mirrors quantity. Only the broker's reconciled dirty
+// consideration can establish the result of a completed trade.
+fn record_reported_bond_trades(
+    cache: &Cache,
+    state: &mut PortfolioState,
+    position: &Position,
+    now: UnixNanos,
+) {
+    let Some(account) = cache.account(&position.account_id) else {
+        return;
+    };
+
+    if account.calculated_account_state() {
+        return;
+    }
+    let Some(trades) = account
+        .events_ref()
+        .last()
+        .and_then(|event| ReportedBondValuation::resolve_trades(event, position, now))
+    else {
+        return;
+    };
+
+    for trade in trades {
+        let cycle = ClosedPositionCycle {
+            position_id: position.id,
+            ts_opened: trade.opened_at,
+            last_fill_id: Some(trade.closing_fill_id),
+            opening_order_id: None,
+        };
+        state.recorded_closes.insert(
+            cycle,
+            RecordedClose {
+                pnl: trade.pnl,
+                ts_event: trade.closed_at,
+                conversion: None,
+                fee_only_account: None,
+            },
+        );
+    }
+}
+
 // Restore only identified closes. General aggregate and legacy fee snapshots
 // cannot supply a reliable trade identity, and a current quote cannot establish
 // the account currency rate at the original close.
@@ -5712,19 +5772,22 @@ fn restore_native_closes(cache: &Cache, state: &mut PortfolioState, position: &P
     }
 }
 
+fn event_position_id(event: &PositionEvent) -> PositionId {
+    match event {
+        PositionEvent::PositionOpened(event) => event.position_id,
+        PositionEvent::PositionChanged(event) => event.position_id,
+        PositionEvent::PositionClosed(event) => event.position_id,
+        PositionEvent::PositionAdjusted(event) => event.position_id,
+    }
+}
+
 fn record_closed_position_pnl(
     cache: &Rc<RefCell<Cache>>,
     inner: &Rc<RefCell<PortfolioState>>,
     config: PortfolioConfig,
     event: &PositionEvent,
 ) {
-    let position_id = match event {
-        PositionEvent::PositionOpened(event) => event.position_id,
-        PositionEvent::PositionChanged(event) => event.position_id,
-        PositionEvent::PositionClosed(event) => event.position_id,
-        PositionEvent::PositionAdjusted(event) => event.position_id,
-    };
-
+    let position_id = event_position_id(event);
     let cache_ref = cache.borrow();
     let Some(position) = cache_ref.position(&position_id) else {
         return;
@@ -6118,12 +6181,16 @@ fn update_account(
         .info
         .as_ref()
         .is_some_and(|info| info.contains_key(ReportedBondValuation::KEY))
-        && !inner.borrow().pending_calcs.is_empty()
     {
         let now = clock.borrow().timestamp_ns();
         let cache = cache.borrow();
         let mut state = inner.borrow_mut();
+
         for position in cache.positions(None, None, None, Some(&event.account_id), None) {
+            if position.instrument_class != InstrumentClass::Bond {
+                continue;
+            }
+            record_reported_bond_trades(&cache, &mut state, &position, now);
             if state.pending_calcs.contains(&position.instrument_id)
                 && let Some(value) = ReportedBondValuation::resolve(event, &position, now)
                 && value.realized().is_some()
@@ -6451,8 +6518,8 @@ mod tests {
     use nautilus_model::{
         accounts::MarginAccount,
         enums::{AccountType, OrderSide},
-        events::order::spec::OrderFilledSpec,
-        identifiers::{AccountId, Symbol},
+        events::{OrderFilled, order::spec::OrderFilledSpec},
+        identifiers::{AccountId, Symbol, TradeId},
         instruments::stubs::option_contract_appl,
         types::{Quantity, money::MONEY_RAW_MAX},
     };
@@ -6460,11 +6527,8 @@ mod tests {
 
     use super::*;
 
-    #[rstest]
-    fn reported_bond_uses_dirty_mark_and_reconciled_net_result() {
-        use nautilus_core::Params;
+    fn reported_bond_fixture() -> (InstrumentAny, OrderFilled) {
         use nautilus_model::{
-            accounts::CashAccount,
             financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention},
             instruments::Bond,
         };
@@ -6517,6 +6581,18 @@ mod tests {
             .ts_event(10.into())
             .build();
         let bond = InstrumentAny::Bond(bond);
+        (bond, fill)
+    }
+
+    #[rstest]
+    fn reported_bond_uses_dirty_mark_and_reconciled_net_result() {
+        use nautilus_core::Params;
+        use nautilus_model::accounts::CashAccount;
+
+        let (bond, fill) = reported_bond_fixture();
+        let currency = fill.currency;
+        let instrument = fill.instrument_id;
+        let account_id = fill.account_id;
         let valuation = ReportedBondValuation {
             account: account_id,
             instrument,
@@ -6648,6 +6724,147 @@ mod tests {
             portfolio.realized_pnl(&instrument).unwrap().as_decimal(),
             Decimal::new(-74883, 5)
         );
+    }
+
+    #[rstest]
+    fn reported_bond_records_only_reconciled_trades_on_update_and_restart() {
+        use nautilus_core::Params;
+        use nautilus_model::{accounts::CashAccount, financial::ReportedBondHistory};
+
+        let (bond, fill) = reported_bond_fixture();
+        let currency = fill.currency;
+        let account_id = fill.account_id;
+        let mut sale = fill.clone();
+        sale.order_side = OrderSide::Sell;
+        sale.event_id = UUID4::new();
+        sale.trade_id = TradeId::from("BOND-SELL");
+        sale.client_order_id = ClientOrderId::from("BOND-SELL");
+        sale.ts_event = 15.into();
+        sale.commission = Some(Money::from("0.50 RUB"));
+        let mut position = Position::from_reported_bond_fill(&bond, fill).unwrap();
+        position.apply(&sale);
+        assert!(position.is_closed());
+
+        let balance = Money::from("2000 RUB");
+        let account = AccountState::new(
+            account_id,
+            AccountType::Cash,
+            vec![AccountBalance::new(balance, Money::zero(currency), balance)],
+            vec![],
+            true,
+            UUID4::new(),
+            16.into(),
+            16.into(),
+            Some(currency),
+        );
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(bond).unwrap();
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(account, false, false)))
+            .unwrap();
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        let clock = VirtualClock::new();
+        clock.set_time(50.into());
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(clock)),
+            Rc::new(RefCell::new(cache)),
+            None,
+        );
+        portfolio.initialize_positions();
+        assert!(portfolio.recorded_realized_pnl_amounts(currency).is_empty());
+        assert!(
+            portfolio
+                .analyzer()
+                .trade_pnl_records(Some(&currency))
+                .is_none()
+        );
+
+        let valuation = ReportedBondValuation {
+            account: account_id,
+            instrument: position.instrument_id,
+            currency,
+            quantity: Decimal::ZERO,
+            last_trade: sale.trade_id,
+            last_fill_at: sale.ts_event,
+            observed_at: 20.into(),
+            valid_until: 30.into(),
+            remaining_dirty_basis: 0,
+            realized_net: 12_345_670_000,
+            accrued_mark: Some(0),
+            dirty_mark: Some(0),
+        };
+        let history = ReportedBondHistory {
+            income: 10_000_000_000,
+            open: 0,
+            closed: vec![(
+                vec![position.events[0].trade_id, sale.trade_id],
+                sale.ts_event,
+                2_345_670_000,
+            )],
+        };
+        let mut event = portfolio
+            .cache()
+            .borrow()
+            .account(&account_id)
+            .unwrap()
+            .last_event()
+            .unwrap();
+        event.event_id = UUID4::new();
+        event.ts_event = valuation.observed_at;
+        event.ts_init = valuation.observed_at;
+        event.info = Some(Params::new(IndexMap::from([(
+            ReportedBondValuation::KEY.to_owned(),
+            valuation.to_value_with_trades(&history),
+        )])));
+        assert_eq!(
+            ReportedBondValuation::resolve_trades(&event, &position, 50.into())
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut wrong_sum = history.clone();
+        wrong_sum.income += 1;
+        let mut wrong_trade = history.clone();
+        wrong_trade.closed[0].0.reverse();
+        let mut wrong_time = history.clone();
+        wrong_time.closed[0].1 = 14.into();
+        let mut duplicate = history.clone();
+        duplicate.closed.push(history.closed[0].clone());
+        duplicate.income -= history.closed[0].2;
+        for invalid in [wrong_sum, wrong_trade, wrong_time, duplicate] {
+            let other = event.clone().with_info(Some(Params::new(IndexMap::from([(
+                ReportedBondValuation::KEY.to_owned(),
+                valuation.to_value_with_trades(&invalid),
+            )]))));
+            assert!(ReportedBondValuation::resolve_trades(&other, &position, 50.into()).is_none());
+        }
+        portfolio.update_account(&event);
+        let expected = Money::from_str_exact("2.34567 RUB").unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                portfolio.realized_pnl(&position.instrument_id),
+                Some(Money::from_str_exact("12.34567 RUB").unwrap())
+            );
+            assert_eq!(
+                portfolio.recorded_realized_pnl_amounts(currency),
+                vec![(position.id, sale.ts_event, expected)]
+            );
+            assert_eq!(
+                portfolio
+                    .analyzer()
+                    .trade_pnl_records(Some(&currency))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            portfolio = Portfolio::new(
+                Rc::clone(&portfolio.clock),
+                Rc::clone(portfolio.cache()),
+                None,
+            );
+            portfolio.initialize_positions();
+        }
     }
 
     #[rstest::rstest]

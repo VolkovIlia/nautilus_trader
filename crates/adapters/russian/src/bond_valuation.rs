@@ -10,7 +10,7 @@ use nautilus_model::{
     events::AccountState,
     financial::{
         ExactMoney, FinancialPosition, MarginRates, MoneyTerms, PositionTreatment, QuantityUnit,
-        QuoteConvention, ReportedBondValuation,
+        QuoteConvention, ReportedBondHistory, ReportedBondValuation,
     },
     reports::{ExecutionFillFact, FillCommission, FillReport},
     types::{AccountBalance, Currency},
@@ -24,13 +24,18 @@ use crate::{
     provider::{InstrumentFamily, VerifiedInstrument},
 };
 
+pub(crate) struct BondBasis {
+    pub totals: (i128, i128),
+    pub history: ReportedBondHistory,
+}
+
 // Replay only the reconciled operation set. The dated position owns cost allocation,
 // including the last residual on a partial close. It never mutates broker cash.
 pub(crate) fn settled_basis<'a>(
     executions: impl IntoIterator<Item = (&'a [FillReport], ExactMoney, Option<ExactMoney>)>,
     terms: impl Fn(&FillReport) -> anyhow::Result<MoneyTerms>,
     posted_income: i128,
-) -> anyhow::Result<(i128, i128)> {
+) -> anyhow::Result<BondBasis> {
     let mut trades = Vec::new();
 
     for (fills, reported_payment, accrued) in executions {
@@ -79,6 +84,11 @@ pub(crate) fn settled_basis<'a>(
         );
     }
     trades.sort_unstable_by_key(|(fill, ..)| (fill.ts_event, fill.trade_id));
+    let mut history = ReportedBondHistory {
+        income: posted_income,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
     let mut realized = posted_income;
     let mut position = None;
     for (fill, money, delta, accrued) in trades {
@@ -104,7 +114,13 @@ pub(crate) fn settled_basis<'a>(
             },
         )?;
         anyhow::ensure!(next.quantity() >= Decimal::ZERO, "short bond inventory");
+        ids.push(fill.trade_id);
         if next.quantity().is_zero() {
+            history.closed.push((
+                std::mem::take(&mut ids),
+                fill.ts_event,
+                next.realized(money.currency),
+            ));
             realized = realized
                 .checked_add(next.realized(money.currency))
                 .context("bond realized overflow")?;
@@ -121,9 +137,16 @@ pub(crate) fn settled_basis<'a>(
         realized = realized
             .checked_add(position.realized(position.currency()))
             .context("bond realized overflow")?;
-        Ok((basis, realized))
+        history.open = position.realized(position.currency());
+        Ok(BondBasis {
+            totals: (basis, realized),
+            history,
+        })
     } else {
-        Ok((0, realized))
+        Ok(BondBasis {
+            totals: (0, realized),
+            history,
+        })
     }
 }
 
@@ -154,6 +177,10 @@ pub(crate) fn renew_marks(
     );
     let mut rows = BTreeMap::new();
 
+    let prior = native
+        .last_event()
+        .context("missing prior bond valuation")?;
+
     for mut value in values {
         anyhow::ensure!(
             value.account == account && value.observed_at <= window.started_at,
@@ -181,9 +208,24 @@ pub(crate) fn renew_marks(
         } else {
             mark.map(|amounts| amounts.dirty)
         };
+        let mut row = value.to_value();
+
+        if let Some(info) = prior
+            .info
+            .as_ref()
+            .and_then(|info| info.get(ReportedBondValuation::KEY))
+        {
+            let previous = info
+                .get("instruments")
+                .and_then(|rows| rows.get(value.instrument.to_string()))
+                .unwrap_or(info);
+
+            if let Some(history) = previous.get("trade_history") {
+                row["trade_history"] = history.clone();
+            }
+        }
         anyhow::ensure!(
-            rows.insert(value.instrument.to_string(), value.to_value())
-                .is_none(),
+            rows.insert(value.instrument.to_string(), row).is_none(),
             "duplicate bond valuation"
         );
     }
@@ -393,7 +435,10 @@ impl ReconciledSpotHistory {
                     nominal_fx: None,
                 },
             };
-            let (remaining_dirty_basis, realized_net) = settled_basis(
+            let BondBasis {
+                totals: (remaining_dirty_basis, realized_net),
+                history,
+            } = settled_basis(
                 executions
                     .iter()
                     .map(|(legs, payment, interest)| (legs.as_slice(), *payment, Some(*interest))),
@@ -433,7 +478,7 @@ impl ReconciledSpotHistory {
                 },
             };
             anyhow::ensure!(
-                rows.insert(instrument.to_string(), value.to_value())
+                rows.insert(instrument.to_string(), value.to_value_with_trades(&history))
                     .is_none(),
                 "duplicate reported bond"
             );
@@ -670,6 +715,10 @@ mod tests {
         for position in &positions {
             let before = ReportedBondValuation::resolve(&event, position, 25.into()).unwrap();
             let after = ReportedBondValuation::resolve(&renewed, position, 38.into()).unwrap();
+            assert_eq!(
+                ReportedBondValuation::resolve_trades(&renewed, position, 38.into()),
+                Some(Vec::new())
+            );
             assert_eq!(before.realized_net, after.realized_net);
             assert_eq!(before.remaining_dirty_basis, after.remaining_dirty_basis);
             assert_eq!(
