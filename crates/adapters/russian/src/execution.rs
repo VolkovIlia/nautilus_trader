@@ -72,6 +72,7 @@ fn opening_quantities(
 /// A local durable owner and sandbox transport. Never falls back to production.
 #[derive(Debug)]
 pub struct SandboxOrderClient {
+    pub(crate) require_exchange_session: bool,
     journal: OrderJournal,
     client: TBankClient,
     bonds: Option<BondReferences>,
@@ -306,6 +307,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            require_exchange_session: false,
             class_terms: None,
         })
     }
@@ -326,6 +328,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            require_exchange_session: false,
             class_terms: None,
         })
     }
@@ -357,6 +360,7 @@ impl SandboxOrderClient {
             client,
             risk,
             bonds: None,
+            require_exchange_session: false,
             class_terms: None,
         })
     }
@@ -2220,7 +2224,10 @@ impl SandboxOrderClient {
         order: &PreparedOrder,
         released: bool,
     ) -> anyhow::Result<()> {
-        if released || self.client.environment() == Environment::Production {
+        if released
+            || self.require_exchange_session
+            || self.client.environment() == Environment::Production
+        {
             anyhow::ensure!(
                 mapping.instrument == order.instrument() && mapping.uid == order.uid(),
                 "cash session mapping differs from prepared order"
@@ -4088,6 +4095,35 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_sandbox_cash_session_check_is_opt_in_but_release_is_mandatory() {
+        let order = crate::orders::tests::prepared();
+        let directory = tempfile::tempdir().unwrap();
+        let mut owner = SandboxOrderClient::create(
+            &directory.path().join("cash.journal"),
+            order.account(),
+            "fixture".to_owned().into(),
+            10,
+        )
+        .unwrap();
+        let mut mapping = crate::provider::tests::manifest().mapping;
+        mapping.uid = "different-uid".into();
+        owner
+            .verify_cash_session(&mapping, &order, false)
+            .await
+            .unwrap();
+
+        for (strict, released) in [(false, true), (true, false), (true, true)] {
+            owner.require_exchange_session = strict;
+            let error = owner
+                .verify_cash_session(&mapping, &order, released)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("cash session mapping differs"));
+            assert!(owner.journal().requests().is_empty());
+        }
     }
 
     #[tokio::test]

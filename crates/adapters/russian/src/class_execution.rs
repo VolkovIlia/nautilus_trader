@@ -273,9 +273,14 @@ impl ClassExecutionClient {
         })
     }
 
-    pub(crate) fn with_short_limit(mut self, limit: Option<i64>) -> Self {
+    pub(crate) fn with_order_policy(
+        mut self,
+        limit: Option<i64>,
+        require_exchange_session: bool,
+    ) -> anyhow::Result<Self> {
         self.scope.max_short_lots = limit;
-        self
+        self.owner.try_lock()?.require_exchange_session = require_exchange_session;
+        Ok(self)
     }
 
     fn scoped_bond_economics(
@@ -2212,7 +2217,7 @@ async fn prepare(
         refresh_class_peers(owner, None).await?;
     }
     let status = client.trading_status(mapping).await?;
-    if released {
+    if released || owner.require_exchange_session {
         status.require_exchange_order(order.instruction())?;
     } else {
         anyhow::ensure!(

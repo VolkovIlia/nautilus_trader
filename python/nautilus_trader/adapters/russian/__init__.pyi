@@ -557,6 +557,8 @@ class TBankSandboxAccount:
 @typing.final
 class TBankSandboxExecutionClientConfig:
     @property
+    def require_exchange_session(self) -> bool: ...
+    @property
     def max_short_lots(self) -> int | None: ...
     @property
     def equity_order_scope(self) -> list[model.InstrumentId]: ...
@@ -591,6 +593,7 @@ class TBankSandboxExecutionClientConfig:
         max_age_ns: int = ...,
         *,
         max_short_lots: int | None = None,
+        require_exchange_session: bool = False,
     ) -> TBankSandboxExecutionClientConfig: ...
     @staticmethod
     def for_derivative_recovery(

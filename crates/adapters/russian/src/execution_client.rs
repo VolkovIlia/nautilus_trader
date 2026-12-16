@@ -2761,14 +2761,37 @@ impl ClientConfig for TBankSandboxExecutionConfig {
     }
 }
 
-/// Opt-in short exposure for a single verified sandbox futures contract.
+/// Optional order controls for the sandbox execution factory.
 #[derive(Clone, Debug)]
-pub struct TBankSandboxFuturesConfig {
+pub struct TBankSandboxOrderConfig {
     base: TBankSandboxExecutionConfig,
-    max_short_lots: i64,
+    max_short_lots: Option<i64>,
+    require_exchange_session: bool,
+}
+
+/// Sandbox order controls with an explicit futures short limit.
+pub type TBankSandboxFuturesConfig = TBankSandboxOrderConfig;
+
+impl TBankSandboxOrderConfig {
+    /// Require exchange trading and broker permission for every submission and replacement.
+    #[must_use]
+    pub fn with_exchange_session(mut self) -> Self {
+        self.require_exchange_session = true;
+        self
+    }
 }
 
 impl TBankSandboxExecutionConfig {
+    /// Apply production exchange phase and order permission checks in the sandbox.
+    #[must_use]
+    pub fn with_exchange_session(self) -> TBankSandboxOrderConfig {
+        TBankSandboxOrderConfig {
+            base: self,
+            max_short_lots: None,
+            require_exchange_session: true,
+        }
+    }
+
     /// Cap the combined held and outstanding short exposure in broker lots.
     ///
     /// # Errors
@@ -2778,9 +2801,10 @@ impl TBankSandboxExecutionConfig {
         max_short_lots: i64,
     ) -> anyhow::Result<TBankSandboxFuturesConfig> {
         validate_short_limit(&self.reconciliation, max_short_lots)?;
-        Ok(TBankSandboxFuturesConfig {
+        Ok(TBankSandboxOrderConfig {
             base: self,
-            max_short_lots,
+            max_short_lots: Some(max_short_lots),
+            require_exchange_session: false,
         })
     }
 }
@@ -2797,7 +2821,7 @@ pub(crate) fn validate_short_limit(
     Ok(())
 }
 
-impl ClientConfig for TBankSandboxFuturesConfig {
+impl ClientConfig for TBankSandboxOrderConfig {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -2866,10 +2890,11 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
         let recovery = config
             .as_any()
             .downcast_ref::<TBankSandboxDerivativeRecoveryConfig>();
-        let futures = config.as_any().downcast_ref::<TBankSandboxFuturesConfig>();
+        let policy = config.as_any().downcast_ref::<TBankSandboxOrderConfig>();
+        let require_exchange_session = policy.is_some_and(|p| p.require_exchange_session);
         let config = recovery
             .map(|c| &c.0)
-            .or_else(|| futures.map(|c| &c.base))
+            .or_else(|| policy.map(|c| &c.base))
             .or_else(|| {
                 config
                     .as_any()
@@ -2891,12 +2916,14 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
                 config,
                 recovery.is_some(),
             )?;
-            return Ok(Box::new(
-                client.with_short_limit(futures.map(|c| c.max_short_lots)),
-            ));
+            return Ok(Box::new(client.with_order_policy(
+                policy.and_then(|p| p.max_short_lots),
+                require_exchange_session,
+            )?));
         }
         let client = TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?
             .with_sandbox(config, trader, cache, clock)?;
+        client.inner.try_lock()?.require_exchange_session = require_exchange_session;
         Ok(Box::new(client))
     }
     fn name(&self) -> &'static str {

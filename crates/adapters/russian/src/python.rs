@@ -2352,6 +2352,7 @@ impl PyTBankSandboxAccount {
 )]
 pub struct TBankSandboxExecutionClientConfig {
     derivative_recovery: bool,
+    require_exchange_session: bool,
     max_short_lots: Option<i64>,
     reconciliation: TBankReconciliationConfig,
     terms: Vec<DatedTerms>,
@@ -2361,6 +2362,12 @@ pub struct TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    /// Whether ordinary orders also require an exchange session and broker permission.
+    #[getter]
+    fn require_exchange_session(&self) -> bool {
+        self.require_exchange_session
+    }
+
     #[getter]
     fn max_short_lots(&self) -> Option<i64> {
         self.max_short_lots
@@ -2402,7 +2409,7 @@ impl TBankSandboxExecutionClientConfig {
 
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None))]
+    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None, require_exchange_session=false))]
     fn new(
         broker_account: String,
         token: String,
@@ -2413,9 +2420,11 @@ impl TBankSandboxExecutionClientConfig {
         max_operation_pages: usize,
         max_age_ns: u64,
         max_short_lots: Option<i64>,
+        require_exchange_session: bool,
     ) -> PyResult<Self> {
         let config = Self {
             derivative_recovery: false,
+            require_exchange_session,
             max_short_lots,
             reconciliation: TBankReconciliationConfig {
                 broker_account,
@@ -2473,6 +2482,7 @@ impl TBankSandboxExecutionClientConfig {
         .0;
         Ok(Self {
             derivative_recovery: true,
+            require_exchange_session: false,
             max_short_lots: None,
             reconciliation: config.reconciliation,
             terms: config.terms,
@@ -3168,10 +3178,17 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                     Ok(Box::new(TBankSandboxDerivativeRecoveryConfig(base))
                         as Box<dyn ClientConfig>)
                 } else if let Some(limit) = config.max_short_lots {
-                    Ok(Box::new(
-                        base.with_futures_short_limit(limit)
-                            .map_err(to_pyvalue_err)?,
-                    ) as Box<dyn ClientConfig>)
+                    let policy = base
+                        .with_futures_short_limit(limit)
+                        .map_err(to_pyvalue_err)?;
+                    let policy = if config.require_exchange_session {
+                        policy.with_exchange_session()
+                    } else {
+                        policy
+                    };
+                    Ok(Box::new(policy) as Box<dyn ClientConfig>)
+                } else if config.require_exchange_session {
+                    Ok(Box::new(base.with_exchange_session()) as Box<dyn ClientConfig>)
                 } else {
                     Ok(Box::new(base) as Box<dyn ClientConfig>)
                 }

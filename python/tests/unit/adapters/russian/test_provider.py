@@ -3987,7 +3987,21 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         builder.build()
 
 
+def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
+    """
+    Preserve ordinary sandbox admission unless the strategy requests session checks.
+    """
+    args = ("demo-42", "test-token", tmp_path / "session.journal", [], "[]")
+    assert not TBankSandboxExecutionClientConfig(*args).require_exchange_session
+    assert TBankSandboxExecutionClientConfig(
+        *args,
+        require_exchange_session=True,
+    ).require_exchange_session
+
+
+@pytest.mark.parametrize("require_exchange_session", [False, True])
 def test_sandbox_futures_short_limit_is_explicit_and_scoped(
+    require_exchange_session: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -4021,7 +4035,14 @@ def test_sandbox_futures_short_limit_is_explicit_and_scoped(
             TBankSandboxExecutionClientConfig(*args, max_short_lots=limit)
     with pytest.raises(ValueError, match="max_short_lots"):
         TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]", max_short_lots=1)
-    config = TBankSandboxExecutionClientConfig(*args, max_short_lots=2)
+
+    config = TBankSandboxExecutionClientConfig(
+        *args,
+        max_short_lots=2,
+        require_exchange_session=require_exchange_session,
+    )
+
+    assert config.require_exchange_session == require_exchange_session
     assert config.max_short_lots == 2
     bar = BarType.from_str(f"{manifest['mapping']['instrument']}-1-MINUTE-LAST-EXTERNAL")
     assert config.market_data_config([bar]).max_book_age_ns is None

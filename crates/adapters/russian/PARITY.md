@@ -1564,7 +1564,14 @@ its order type. Production cash submissions and replacements use the same
 check. A dealer session, an unknown phase or an unavailable status prevents
 admission. Cancellation remains available. A status sample cannot guarantee
 the phase will remain unchanged until the broker receives the order.
-Ordinary sandbox submissions keep their existing admission policy.
+To apply this check to ordinary sandbox submissions and replacements, set
+`require_exchange_session=True` on `TBankSandboxExecutionClientConfig`.
+In Rust, pass `config.with_exchange_session()` to the sandbox execution
+factory. For capped futures shorts, call `with_exchange_session()` on
+the result of `with_futures_short_limit(lots)?`. The setting does not grant
+short permission or change cancellation rules. The default preserves
+ordinary sandbox admission. Existing mandatory checks for releases,
+production and scoped replacements cannot be disabled by this option.
 
 ## Market price age in RiskEngine
 
