@@ -16,7 +16,7 @@
 use std::{fmt::Debug, rc::Rc};
 
 use nautilus_model::{
-    enums::LiquiditySide,
+    enums::{LiquiditySide, TimeInForce},
     fees::{
         MakerTakerFeeRates, MakerTakerFeeSchedule, calculate_maker_taker_commission,
         calculate_maker_taker_commission_exact,
@@ -33,6 +33,12 @@ use rust_decimal_macros::dec;
 use crate::python::fee::{PyFeeModel, PythonFeeModel};
 
 pub trait FeeModel {
+    /// Exposes a stateless maker/taker policy for pre-trade cash checks.
+    /// Custom models need not simulate a fill during risk checks.
+    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
+        None
+    }
+
     /// Calculates commission for a fill.
     ///
     /// # Errors
@@ -106,6 +112,10 @@ impl Debug for FeeModelHandle {
 }
 
 impl FeeModel for FeeModelHandle {
+    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
+        self.0.maker_taker_model()
+    }
+
     fn get_commission(
         &self,
         order: &OrderAny,
@@ -158,6 +168,13 @@ pub enum FeeModelAny {
 }
 
 impl FeeModel for FeeModelAny {
+    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
+        match self {
+            Self::MakerTaker(model) => Some(model),
+            _ => None,
+        }
+    }
+
     #[rustfmt::skip]
     fn get_commission(
         &self,
@@ -392,9 +409,58 @@ impl MakerTakerFeeModel {
     pub fn schedule(&self) -> &MakerTakerFeeSchedule {
         &self.schedule
     }
+
+    /// Estimates a nonnegative fee for the unfilled quantity. Rebates cannot
+    /// fund another purchase before execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the estimated fee cannot be represented.
+    pub fn estimate_commission(
+        &self,
+        order: &OrderAny,
+        quantity: Quantity,
+        price: Price,
+        instrument: &InstrumentAny,
+    ) -> anyhow::Result<Money> {
+        let rates = self.schedule.rates_for(instrument.id());
+        let rate = if order.is_post_only() {
+            rates.maker
+        } else if matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)
+            || matches!(order, OrderAny::Market(_))
+        {
+            rates.taker
+        } else {
+            rates.maker.max(rates.taker)
+        };
+        self.commission(instrument, quantity, price, rate.max(Decimal::ZERO))
+    }
+
+    fn commission(
+        &self,
+        instrument: &InstrumentAny,
+        fill_quantity: Quantity,
+        fill_px: Price,
+        rate: Decimal,
+    ) -> anyhow::Result<Money> {
+        if self.exact_commission {
+            return calculate_maker_taker_commission_exact(
+                instrument,
+                fill_quantity,
+                fill_px,
+                rate,
+                Some(false),
+            );
+        }
+        calculate_maker_taker_commission(instrument, fill_quantity, fill_px, rate, Some(false))
+    }
 }
 
 impl FeeModel for MakerTakerFeeModel {
+    fn maker_taker_model(&self) -> Option<&MakerTakerFeeModel> {
+        Some(self)
+    }
+
     fn get_commission(
         &self,
         order: &OrderAny,
@@ -411,16 +477,7 @@ impl FeeModel for MakerTakerFeeModel {
 
         let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
 
-        if self.exact_commission {
-            return calculate_maker_taker_commission_exact(
-                instrument,
-                fill_quantity,
-                fill_px,
-                rate,
-                Some(false),
-            );
-        }
-        calculate_maker_taker_commission(instrument, fill_quantity, fill_px, rate, Some(false))
+        self.commission(instrument, fill_quantity, fill_px, rate)
     }
 }
 
@@ -746,7 +803,7 @@ mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use nautilus_model::{
-        enums::{LiquiditySide, OrderSide, OrderType},
+        enums::{LiquiditySide, OrderSide, OrderType, TimeInForce},
         fees::MakerTakerFeeRates,
         identifiers::InstrumentId,
         instruments::{
@@ -849,6 +906,38 @@ mod tests {
             .unwrap();
         assert_eq!(commission_first_fill, expected_first_fill);
         assert_eq!(commission_next_fill, expected_next_fill);
+    }
+
+    #[rstest]
+    #[case(TimeInForce::Day, false, dec!(0.02), dec!(0.01), dec!(2))]
+    #[case(TimeInForce::Day, false, dec!(0.01), dec!(0.02), dec!(2))]
+    #[case(TimeInForce::Day, true, dec!(-0.01), dec!(0.02), Decimal::ZERO)]
+    #[case(TimeInForce::Day, true, dec!(0.01), dec!(0.02), dec!(1))]
+    #[case(TimeInForce::Ioc, false, dec!(0.02), dec!(0.01), dec!(1))]
+    #[case(TimeInForce::Fok, false, dec!(0.02), dec!(0.01), dec!(1))]
+    fn test_maker_taker_cash_fee_estimate(
+        #[case] tif: TimeInForce,
+        #[case] post_only: bool,
+        #[case] maker: Decimal,
+        #[case] taker: Decimal,
+        #[case] expected: Decimal,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let mut model = MakerTakerFeeModel::zero();
+        model.set_override(instrument.id(), MakerTakerFeeRates::new(maker, taker));
+        let price = Price::from("1.0");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(200))
+            .price(price)
+            .post_only(post_only)
+            .time_in_force(tif)
+            .build();
+        let fee = model
+            .estimate_commission(&order, Quantity::from(100), price, &instrument)
+            .unwrap();
+        assert_eq!(fee.as_decimal(), expected);
     }
 
     #[rstest]

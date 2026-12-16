@@ -2743,6 +2743,268 @@ def test_cash_round_trip_commission_reaches_portfolio(exact: bool) -> None:
         engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("exact", "balance", "accepted"),
+    [
+        (True, "215.50", False),
+        (True, "215.607749999", False),
+        (True, "215.60775", True),
+        (False, "215.60775", False),
+        (False, "215.61", True),
+    ],
+)
+def test_cash_buy_funds_include_commission(
+    exact: bool,
+    balance: str,
+    accepted: bool,
+) -> None:
+    """
+    Reject an underfunded cash buy before the exchange can debit a commission.
+    """
+    fund = _cash_equity("fund")
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=fund.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(balance), rub)],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal("0.0005"),
+                exact_commission=exact,
+            ),
+        )
+        engine.add_instrument(fund)
+        strategy = _CashRoundTrip(StrategyConfig())
+        strategy.instrument_id = fund.id
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10)
+        bid = Price.from_str("215.46")
+        ask = Price.from_str("215.50")
+        engine.add_data(
+            [QuoteTick(fund.id, bid, ask, size, size, ts, ts) for ts in (1000, 1500)],
+        )
+        engine.run()
+        (order,) = engine.cache.orders()
+        account = engine.cache.account_for_venue(fund.id.venue)
+        assert account.balance_locked(rub).as_decimal() == 0
+
+        if accepted:
+            assert order.status == OrderStatus.FILLED
+            assert account.balance_total(rub).as_decimal() == 0
+            assert len(engine.cache.positions_open()) == 1
+        else:
+            assert order.status == OrderStatus.DENIED
+            assert account.balance_total(rub).as_decimal() == Decimal(balance)
+            assert not engine.cache.positions_open()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("balance", ["199.099499999", "199.0995"])
+def test_cash_open_order_commission_is_released_on_cancel(balance: str) -> None:
+    """
+    Keep a resting order's fee available and release it on cancellation.
+    """
+    fund = _cash_equity("fund")
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    class RestingBuys(Strategy):
+        first: ClientOrderId
+
+        def on_start(self) -> None:
+            self.subscribe_quotes(fund.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == 3000:
+                self.cancel_order(self.first)
+                return
+
+            if quote.ts_init not in (1000, 2000, 4000):
+                return
+
+            price = "100.00" if quote.ts_init == 1000 else "99.00"
+            order = self.order_factory.limit(
+                fund.id,
+                OrderSide.BUY,
+                Quantity.from_int(1),
+                Price.from_str(price),
+            )
+
+            if quote.ts_init == 1000:
+                self.first = order.client_order_id
+            self.submit_order(order)
+
+    try:
+        engine.add_venue(
+            venue=fund.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(balance), rub)],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+                overrides={fund.id: (Decimal("0.0005"), Decimal("0.0001"))},
+                exact_commission=True,
+            ),
+        )
+        engine.add_instrument(fund)
+        engine.add_strategy(RestingBuys(StrategyConfig()))
+        size = Quantity.from_int(10)
+        bid = Price.from_str("101.00")
+        ask = Price.from_str("101.01")
+        engine.add_data(
+            [
+                QuoteTick(fund.id, bid, ask, size, size, ts, ts)
+                for ts in (1000, 2000, 3000, 4000, 5000)
+            ],
+        )
+        engine.run()
+        first, second, third = sorted(engine.cache.orders(), key=lambda order: order.ts_init)
+        assert first.status == OrderStatus.CANCELED
+        enough = balance == "199.0995"
+        assert second.status == (OrderStatus.ACCEPTED if enough else OrderStatus.DENIED)
+        assert third.status == OrderStatus.ACCEPTED
+        account = engine.cache.account_for_venue(fund.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal(balance)
+        assert account.balance_locked(rub).as_decimal() == (198 if enough else 99)
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("balance", ["3981.98", "3981.99"])
+def test_cash_order_list_includes_both_commissions(balance: str) -> None:
+    """
+    Reject both members when a list exceeds the cash budget only through fees.
+    """
+    equity = _cash_equity("share")
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(balance), rub)],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal("0.0005"),
+                exact_commission=True,
+            ),
+        )
+        engine.add_instrument(equity)
+        strategy = _CashLimits(StrategyConfig())
+        strategy.equity = equity
+        strategy.execution_client = ClientId("MOEX")
+        strategy.submitted = False
+        strategy.amend = False
+        strategy.balances = {}
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+        bid = Price.from_str("100.99")
+        ask = Price.from_str("101.00")
+        engine.add_data(
+            [QuoteTick(equity.id, bid, ask, size, size, ts, ts) for ts in (1000, 1500)],
+        )
+        engine.run()
+        approved = balance == "3981.99"
+        expected = OrderStatus.ACCEPTED if approved else OrderStatus.DENIED
+        assert [strategy.cache.order(key).status for key in strategy.members] == [expected] * 2
+        assert strategy.balances[1500] == (Decimal(balance), Decimal(3980 if approved else 0))
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("fund_first", [False, True])
+@pytest.mark.parametrize("balance", [1808, 1809])
+def test_cash_mixed_list_uses_each_fee_schedule(fund_first: bool, balance: int) -> None:
+    """
+    Buying ten shares and ten fund units requires 1,800 RUB plus 9 RUB for the fund.
+    """
+    share, fund = _cash_equity("share"), _cash_equity("fund")
+    pair = (fund, share) if fund_first else (share, fund)
+
+    class MixedBuys(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(pair[0].id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init != 300:
+                return
+
+            list_id = self.order_factory.generate_order_list_id()
+            trader = self.trader_id
+            assert trader is not None
+            self.submit_order_list(
+                [
+                    LimitOrder(
+                        trader_id=trader,
+                        strategy_id=self.strategy_id,
+                        instrument_id=contract.id,
+                        client_order_id=self.order_factory.generate_client_order_id(),
+                        order_side=OrderSide.BUY,
+                        quantity=Quantity.from_int(10),
+                        price=Price.from_str("90.00"),
+                        time_in_force=TimeInForce.GTC,
+                        post_only=False,
+                        reduce_only=False,
+                        quote_quantity=False,
+                        init_id=UUID4(),
+                        ts_init=self.clock.timestamp_ns(),
+                        order_list_id=list_id,
+                    )
+                    for contract in pair
+                ],
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    rub = Currency.from_str("RUB")
+    try:
+        engine.add_venue(
+            venue=share.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_str(f"{balance} RUB")],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+                overrides={fund.id: (Decimal("0.01"), Decimal(0))},
+                exact_commission=True,
+            ),
+        )
+
+        for item in pair:
+            engine.add_instrument(item)
+        engine.add_strategy(MixedBuys(StrategyConfig()))
+        size = Quantity.from_int(10)
+        bid = Price.from_str("100.00")
+        ask = Price.from_str("100.01")
+        engine.add_data(
+            [
+                QuoteTick(item.id, bid, ask, size, size, ts, ts)
+                for ts in (200, 300, 400)
+                for item in pair
+            ],
+        )
+        engine.run()
+        approved = balance == 1809
+        expected = OrderStatus.ACCEPTED if approved else OrderStatus.DENIED
+        assert [order.status for order in engine.cache.orders()] == [expected] * 2
+        account = engine.cache.account_for_venue(share.id.venue)
+        assert account.balance_locked(rub).as_decimal() == (1800 if approved else 0)
+    finally:
+        engine.dispose()
+
+
 class _ImmediateCashLimit(Strategy):
     instrument_id: InstrumentId
     tif: TimeInForce
@@ -2950,12 +3212,22 @@ def test_cash_order_list_preserves_membership_through_independent_fills(
 
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("family", ["share", "fund"])
-@pytest.mark.parametrize("balance", ["3979.99", "3980.00"])
+@pytest.mark.parametrize(
+    ("balance", "rate", "approved"),
+    [
+        ("3979.99", "0", False),
+        ("3980.00", "0", True),
+        ("3981.98", "0.0005", False),
+        ("3981.99", "0.0005", True),
+    ],
+)
 def test_cash_amendment_reserves_both_price_increases(
     tmp_path: Path,
     chunk_size: int | None,
     family: str,
     balance: str,
+    rate: str,
+    approved: bool,
 ) -> None:
     """
     Reject both amendments when available cash is one kopek short of the aggregate.
@@ -2980,7 +3252,11 @@ def test_cash_amendment_reserves_both_price_increases(
                 book_type=BookType.L1_MBP,
                 base_currency=rub,
                 starting_balances=[f"{balance} RUB"],
-                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+                fee_model=MakerTakerFeeModel(
+                    maker_rate=Decimal(0),
+                    taker_rate=Decimal(rate),
+                    exact_commission=True,
+                ),
             ),
         ],
         data=[
@@ -3009,7 +3285,6 @@ def test_cash_amendment_reserves_both_price_increases(
         strategy.balances = {}
         node.add_strategy(config.id, strategy)
         assert len(node.run()) == 1
-        approved = Decimal(balance) == Decimal(3980)
         assert strategy.balances[1500] == (Decimal(balance), Decimal(3900))
         assert strategy.balances[1600] == (Decimal(balance), Decimal(3980 if approved else 3900))
         orders = [strategy.cache.order(member) for member in strategy.members]

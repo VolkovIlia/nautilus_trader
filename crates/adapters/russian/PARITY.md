@@ -2026,6 +2026,22 @@ rate to each fill before currency rounding. A commission outside the native
 money precision returns an error. Default rounding remains unchanged.
 A broker can allocate an aggregate fee differently across trades.
 
+For a simulated cash venue, BacktestEngine and BacktestNode pass the
+configured maker/taker schedule to RiskEngine. For equity buys, including
+funds represented as equities, a new order must cover principal plus the
+estimated commission. Open orders retain their fee allowance on unfilled
+units in risk checks. The account continues to lock principal. A modification
+checks the additional funding required. A confirmed cancellation releases
+the allowance. Lists of equities use each instrument's own rate override,
+price and remaining quantity against one account budget.
+
+Market, IOC and FOK orders use the taker rate. Post-only orders use the
+maker rate. Other orders use the greater rate. Rebates cannot finance
+purchases before execution. The estimate uses the risk price and remaining
+quantity. Slippage and separate rounding of multiple fills can change
+the final charge. Frozen accounts and custom fee models retain their
+existing behavior.
+
 The client checks each execution against the reported order stages, the
 price increment and the submitted limit. The signed RUB payment must equal
 the sum of price times native quantity, including accrued interest for

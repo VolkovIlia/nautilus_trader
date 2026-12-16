@@ -50,6 +50,7 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, Params, UUID4, UnixNanos};
 use nautilus_execution::{
     engine::{ExecutionEngine, config::ExecutionEngineConfig, stubs::StubExecutionClient},
+    models::fee::MakerTakerFeeModel,
     order_emulator::emulator::OrderEmulator,
 };
 use nautilus_model::{
@@ -8187,6 +8188,81 @@ fn test_modify_order_projection_excludes_non_reopened_voided_quantity(
         "expected the modify to pass risk with corrected leaves, found {events:?}"
     );
     assert_eq!(commands, vec![command]);
+}
+
+#[rstest]
+#[case("102.00 USD", "2.00 USD", false)]
+#[case("102.01 USD", "2.01 USD", true)]
+fn test_modify_cash_equity_reserves_fees_on_leaves_only(
+    #[case] total: &str,
+    #[case] free: &str,
+    #[case] approved: bool,
+    equity_aapl: Equity,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let instrument = InstrumentAny::Equity(equity_aapl);
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd(total, "100 USD", free),
+        )))
+        .unwrap();
+    let mut order = accept_order(
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(2))
+            .price(Price::from("100.00"))
+            .build(),
+        AccountId::from("SIM-001"),
+    );
+    let fill = order_filled(
+        &order,
+        &instrument,
+        None,
+        order.account_id(),
+        order.venue_order_id(),
+        None,
+        Some(Quantity::from(1)),
+        Some(Price::from("100.00")),
+        None,
+        None,
+        None,
+    );
+    order.apply(OrderEventAny::Filled(fill)).unwrap();
+    cache.add_order(order.clone(), None, None, true).unwrap();
+    let mut risk = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
+    risk.set_cash_fee_model(
+        instrument.id().venue,
+        MakerTakerFeeModel::new(dec!(0.01), dec!(0.01)),
+    );
+    let command = TradingCommand::ModifyOrder(modify_command(
+        &order,
+        None,
+        Some(Price::from("101.00")),
+        None,
+    ));
+    risk.execute(command.clone());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+
+    if approved {
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(commands, vec![command]);
+    } else {
+        assert_modify_denied(
+            &events,
+            std::slice::from_ref(&order),
+            &OrderDeniedReason::NotionalExceedsFreeBalance {
+                free_balance: Money::from("1 USD"),
+                notional: Money::from("102.01 USD"),
+            }
+            .to_string(),
+        );
+        assert!(commands.is_empty());
+    }
 }
 
 #[rstest]

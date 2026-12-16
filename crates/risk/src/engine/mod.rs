@@ -20,6 +20,7 @@ pub mod config;
 use std::{cell::RefCell, collections::BTreeMap, fmt::Debug, rc::Rc};
 
 use ahash::{AHashMap, AHashSet};
+use anyhow::Context;
 use config::RiskEngineConfig;
 use indexmap::IndexMap;
 use nautilus_common::{
@@ -39,8 +40,9 @@ use nautilus_common::{
     throttler::{RateLimit, Throttler},
 };
 use nautilus_core::{UUID4, UnixNanos, WeakCell};
-use nautilus_execution::trailing::{
-    trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last,
+use nautilus_execution::{
+    models::fee::MakerTakerFeeModel,
+    trailing::{trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last},
 };
 use nautilus_model::{
     accounts::{Account, AccountAny},
@@ -132,6 +134,7 @@ pub struct RiskEngine {
     throttler_submit: Throttler<TradingCommand, SubmitCommandFn>,
     throttler_modify: Throttler<ModifyOrder, ModifyOrderFn>,
     reservations: Vec<Reservation>,
+    cash_fees: AHashMap<Venue, MakerTakerFeeModel>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     bond_modify_routes: AHashMap<InstrumentId, ReportedBondModification>,
     bond_list_routes: AHashMap<InstrumentId, ReportedBondList>,
@@ -157,6 +160,19 @@ impl Debug for RiskEngine {
 }
 
 impl RiskEngine {
+    /// Sets the venue fee policy used to fund cash equity orders in simulation.
+    pub fn set_cash_fee_model(&mut self, venue: Venue, model: MakerTakerFeeModel) {
+        let schedule = model.schedule();
+        if std::iter::once(&schedule.default)
+            .chain(schedule.overrides.values())
+            .any(|rates| rates.maker > Decimal::ZERO || rates.taker > Decimal::ZERO)
+        {
+            self.cash_fees.insert(venue, model);
+        } else {
+            self.cash_fees.remove(&venue);
+        }
+    }
+
     /// Creates a new [`RiskEngine`] instance.
     pub fn new(
         config: RiskEngineConfig,
@@ -180,6 +196,7 @@ impl RiskEngine {
             throttler_submit,
             throttler_modify,
             reservations: Vec::new(),
+            cash_fees: AHashMap::new(),
             bond_submit_routes: AHashMap::new(),
             bond_modify_routes: AHashMap::new(),
             bond_list_routes: AHashMap::new(),
@@ -2838,15 +2855,15 @@ impl RiskEngine {
             return None;
         };
 
-        let mut margins = Vec::new();
+        let mut funding = AccountFunding::default();
 
-        if let AccountAny::Margin(margin) = &account
+        if matches!(account, AccountAny::Cash(_) | AccountAny::Margin(_))
             && orders
                 .iter()
                 .any(|order| order.instrument_id() != instrument.id())
         {
-            // Fixed collateral and closing capacity belong to a particular
-            // contract. All groups still draw on the same account balances.
+            // Each instrument owns its price, fee schedule and closing capacity.
+            // Every group draws on the same account balances.
             let mut groups = IndexMap::<InstrumentId, Vec<&OrderAny>>::new();
             for &order in orders {
                 groups.entry(order.instrument_id()).or_default().push(order);
@@ -2858,22 +2875,28 @@ impl RiskEngine {
                 .collect::<Option<Vec<_>>>()?;
             drop(cache);
 
-            if contracts
-                .iter()
-                .any(|item| AccountsManager::reserves_futures_position(margin, item))
-            {
-                let mut reservations = Vec::new();
+            let separate = match &account {
+                AccountAny::Margin(margin) => contracts
+                    .iter()
+                    .any(|item| AccountsManager::reserves_futures_position(margin, item)),
+                AccountAny::Cash(_) => contracts
+                    .iter()
+                    .all(|item| matches!(item, InstrumentAny::Equity(_))),
+                _ => false,
+            };
+
+            if separate {
                 for (contract, legs) in contracts.iter().zip(groups.values()) {
-                    reservations.extend(self.check_instrument_risk(
+                    self.check_instrument_risk(
                         contract,
                         legs,
                         account.clone_without_events(),
                         full_position_exit,
                         check,
-                        &mut margins,
-                    )?);
+                        &mut funding,
+                    )?;
                 }
-                return Some(reservations);
+                return Some(funding.reservations);
             }
         }
 
@@ -2883,8 +2906,9 @@ impl RiskEngine {
             account,
             full_position_exit,
             check,
-            &mut margins,
-        )
+            &mut funding,
+        )?;
+        Some(funding.reservations)
     }
 
     fn check_instrument_risk(
@@ -2894,8 +2918,8 @@ impl RiskEngine {
         account: AccountAny,
         full_position_exit: bool,
         check: RiskCheck<'_>,
-        margins: &mut Vec<Money>,
-    ) -> Option<Vec<Reservation>> {
+        funding: &mut AccountFunding,
+    ) -> Option<()> {
         let max_notional = match self.order_notional_limit(instrument) {
             Ok(limit) => limit,
             Err(reason) => {
@@ -2964,7 +2988,8 @@ impl RiskEngine {
             cum_original_buy_qty_raw: 0,
             cum_notional_buy: None,
             cum_notional_sell: None,
-            cum_margin_required: margins,
+            cum_margin_required: &mut funding.margins,
+            prior_reservations: &funding.reservations,
             balances_free: RefCell::new(Vec::new()),
             xrates: RefCell::new(None),
             reservations: Vec::new(),
@@ -2976,7 +3001,8 @@ impl RiskEngine {
             }
         }
 
-        Some(risk.reservations)
+        funding.reservations.extend(risk.reservations);
+        Some(())
     }
 
     fn order_notional_limit(
@@ -3697,6 +3723,12 @@ struct ClosingCapacity {
     original_reduce_only: QuantityRaw,
 }
 
+#[derive(Default)]
+struct AccountFunding {
+    margins: Vec<Money>,
+    reservations: Vec<Reservation>,
+}
+
 // Account balances and quotes stay fixed within one check; cached values expire before the next
 // command so it observes new balances, order states, and quotes.
 struct AccountRisk<'a> {
@@ -3718,12 +3750,48 @@ struct AccountRisk<'a> {
     cum_notional_buy: Option<Money>,
     cum_notional_sell: Option<Money>,
     cum_margin_required: &'a mut Vec<Money>,
+    prior_reservations: &'a [Reservation],
     balances_free: RefCell<Vec<(Currency, Money)>>,
     xrates: RefCell<Option<AHashMap<(Currency, OrderSide), Decimal>>>,
     reservations: Vec<Reservation>,
 }
 
 impl AccountRisk<'_> {
+    // Cash accounts lock principal once an order opens. Reserve the fee on
+    // the remaining quantity separately until a fill or cancellation arrives.
+    fn open_cash_fees(&self) -> anyhow::Result<Vec<Money>> {
+        let mut fees = Vec::new();
+        let cache = self.engine.cache.borrow();
+
+        for open in cache.orders_open(
+            None,
+            None,
+            None,
+            Some(&self.account.id()),
+            Some(OrderSide::Buy),
+        ) {
+            let id = open.instrument_id();
+            let Some(model) = self.engine.cash_fees.get(&id.venue) else {
+                continue;
+            };
+            let Some(price) = open.price().or_else(|| open.trigger_price()) else {
+                continue;
+            };
+            let instrument = cache
+                .instrument(&id)
+                .context("missing instrument for open cash order")?;
+
+            if !matches!(instrument, InstrumentAny::Equity(_)) {
+                continue;
+            }
+            let fee = model.estimate_commission(&open, open.leaves_qty(), price, instrument)?;
+            if fee.is_positive() {
+                fees.push(fee);
+            }
+        }
+        Ok(fees)
+    }
+
     // Orders approved by earlier commands still use free balance until the account reflects them
     fn balance_free(&self, order: &OrderAny, currency: Currency) -> Result<Money, ()> {
         let cached = self
@@ -3737,13 +3805,44 @@ impl AccountRisk<'_> {
             return Ok(free);
         }
 
-        let free = self
+        let mut free = self
             .account
             .balance_free(Some(currency))
             .unwrap_or_else(|| Money::zero(currency));
 
+        if matches!(self.account, AccountAny::Cash(_)) && !self.engine.cash_fees.is_empty() {
+            let fees = self.open_cash_fees().map_err(|e| {
+                self.check.reject(
+                    self.engine,
+                    order,
+                    &OrderDeniedReason::NotionalCalculationFailed {
+                        detail: e.to_string(),
+                    }
+                    .to_string(),
+                );
+            })?;
+
+            for fee in fees {
+                let amount = self.account_currency_amount(order, fee, OrderSide::Buy)?;
+                if amount.currency == currency {
+                    free = self.deduct_reservation(order, free, amount)?;
+                }
+            }
+        }
+
+        if matches!(self.account, AccountAny::Cash(_)) {
+            for held in self.prior_reservations {
+                if let ReservedExposure::Balance(amount) = held.exposure
+                    && amount.currency == currency
+                {
+                    free = self.deduct_reservation(order, free, amount)?;
+                }
+            }
+        }
+
         // Amendments are checked against the account alone and stay venue-enforced
         if matches!(self.check, RiskCheck::Modify(_, _)) || self.engine.reservations.is_empty() {
+            self.balances_free.borrow_mut().push((currency, free));
             return Ok(free);
         }
 
@@ -4705,6 +4804,22 @@ impl AccountRisk<'_> {
                 .calculate_balance_locked(self.instrument, OrderSide::Buy, quantity, -price, None)
                 .map(|amount| -amount)
                 .map_err(|e| e.to_string());
+        }
+
+        if order.is_buy()
+            && matches!(self.instrument, InstrumentAny::Equity(_))
+            && let AccountAny::Cash(account) = &self.account
+            && let Some(model) = self.engine.cash_fees.get(&self.instrument.id().venue)
+        {
+            let principal = account
+                .calculate_balance_locked(self.instrument, OrderSide::Buy, quantity, price, None)
+                .map_err(|e| e.to_string())?;
+            let fee = model
+                .estimate_commission(order, quantity, price, self.instrument)
+                .map_err(|e| e.to_string())?;
+            return principal
+                .checked_add(fee)
+                .ok_or_else(|| "cash purchase and commission overflow".to_string());
         }
 
         self.instrument

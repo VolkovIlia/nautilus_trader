@@ -55,7 +55,7 @@ use nautilus_core::{
     string::formatting::Separable, time::nanos_since_unix_epoch,
 };
 use nautilus_data::client::DataClientAdapter;
-use nautilus_execution::models::fill::FillModelHandle;
+use nautilus_execution::models::{fee::FeeModel, fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
@@ -1528,6 +1528,12 @@ impl BacktestEngine {
         let frozen_account = Some(config.frozen_account);
         let use_message_queue = config.use_message_queue;
 
+        let cash_fees = if config.account_type == AccountType::Cash && !config.frozen_account {
+            config.fee_model.maker_taker_model().cloned()
+        } else {
+            None
+        };
+
         let exchange =
             SimulatedExchange::new(config, self.kernel.cache.clone(), self.kernel.clock.clone())?;
         let exchange = Rc::new(RefCell::new(exchange));
@@ -1564,6 +1570,12 @@ impl BacktestEngine {
             }
         }
 
+        if let Some(model) = cash_fees {
+            self.kernel
+                .risk_engine
+                .borrow_mut()
+                .set_cash_fee_model(venue, model);
+        }
         SimulatedExchange::register_spread_quote_endpoint(&exchange);
         self.venues.insert(venue, exchange);
         self.exec_clients.push(exec_client);
