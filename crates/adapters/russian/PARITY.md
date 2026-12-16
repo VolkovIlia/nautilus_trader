@@ -2009,6 +2009,16 @@ cache. Recovery checks order state and costs twice before appending the
 verification record. Different fees, stages or order dates keep the
 account blocked. This recovery does not cover partial or multi-stage fills.
 
+A direct IOC can execute in several trades before the venue cancels
+the remainder. The canceled order report retains the executed quantity.
+After the journal confirms all trades and costs, a queued NEW or partial
+update cannot reopen the order. The order and request IDs, creation time,
+side, instrument and time in force must match. A partial update must account
+for every reported lot using the original trade IDs, quantities, prices
+and execution times. It cannot omit an earlier trade. This check does not
+map alternative trade IDs. A terminal response reporting fewer executed
+lots than the private stream blocks reconciliation.
+
 For a single full sandbox fill, Operations may use the venue order ID
 as the trade ID while the private stream provides a different trade ID.
 Native fill reports and execution facts use the retained allocation ID.

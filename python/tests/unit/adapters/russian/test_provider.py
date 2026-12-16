@@ -2663,6 +2663,129 @@ def _cash_equity(family: str) -> Equity:
     return equity
 
 
+class _ImmediateCashLimit(Strategy):
+    instrument_id: InstrumentId
+    tif: TimeInForce
+    submitted: bool
+
+    def on_start(self) -> None:
+        self.submitted = False
+        self.subscribe_book_deltas(self.instrument_id, BookType.L2_MBP, depth=10, managed=True)
+
+    def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
+        assert deltas.is_snapshot
+
+        if self.submitted:
+            return
+
+        self.submitted = True
+        self.submit_order(
+            self.order_factory.limit(
+                self.instrument_id,
+                OrderSide.BUY,
+                Quantity.from_int(30),
+                Price.from_str("100.00"),
+                time_in_force=self.tif,
+            ),
+        )
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("family", ["share", "fund"])
+@pytest.mark.parametrize("tif", [TimeInForce.IOC, TimeInForce.FOK])
+def test_cash_immediate_limit_partial_depth(
+    tmp_path: Path,
+    chunk_size: int | None,
+    family: str,
+    tif: TimeInForce,
+) -> None:
+    """
+    Cancel the unfilled IOC remainder or the entire FOK before fresh liquidity arrives.
+    """
+    equity = _cash_equity(family)
+    rub = Currency.from_str("RUB")
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    book = OrderBook(equity.id, BookType.L2_MBP)
+    deltas = []
+
+    for ts, units in [(200, 20), (300, 30)]:
+        depth = OrderBookDepth(
+            equity.id,
+            [BookOrder(OrderSide.BUY, Price.from_str("99.00"), Quantity.from_int(30), 0)],
+            [BookOrder(OrderSide.SELL, Price.from_str("100.00"), Quantity.from_int(units), 0)],
+            [0],
+            [0],
+            RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+            0,
+            ts,
+            ts + 10,
+        )
+
+        book.apply_depth(depth)
+        deltas.extend(book.to_deltas(depth.ts_event, depth.ts_init).deltas)
+    catalog.write_order_book_deltas(deltas)
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L2_MBP,
+                base_currency=rub,
+                starting_balances=["5000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal("0.0005")),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.OrderBookDelta,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            data_engine=DataEngineConfig(buffer_deltas=True),
+        ),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = _ImmediateCashLimit(StrategyConfig())
+        strategy.instrument_id = equity.id
+        strategy.tif = tif
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        (order,) = strategy.cache.orders()
+        assert order.status == OrderStatus.CANCELED
+        assert order.time_in_force == tif
+        assert order.ts_closed == 210
+        account = strategy.cache.account_for_venue(equity.id.venue)
+        assert account.balance_locked(rub).as_decimal() == 0
+        fills = [event for event in order.events() if isinstance(event, OrderFilled)]
+        if tif == TimeInForce.IOC:
+            (fill,) = fills
+            assert fill.last_qty == order.filled_qty == Quantity.from_int(20)
+            assert fill.commission.as_decimal() == Decimal(1)
+            assert account.balance_total(rub).as_decimal() == Decimal(2999)
+            (position,) = strategy.cache.positions_open()
+            assert position.quantity == order.filled_qty
+        else:
+            assert not fills
+            assert order.filled_qty.as_decimal() == 0
+            assert account.balance_total(rub).as_decimal() == Decimal(5000)
+            assert not strategy.cache.positions_open()
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("family", ["share", "fund"])
 @pytest.mark.parametrize("amend", [False, True])
 def test_cash_order_list_preserves_membership_through_independent_fills(

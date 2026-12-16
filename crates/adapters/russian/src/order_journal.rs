@@ -1668,7 +1668,9 @@ impl OrderJournal {
     ) -> anyhow::Result<Option<ExecutionConflictReview>> {
         if let Some(ExecutionConflictEvidence::PrivateState(state)) =
             self.execution_conflict.as_ref()
-            && self.is_confirmed_operation_stream_observation(state)
+            && self.production_instrument.is_none()
+            && (self.is_confirmed_operation_stream_observation(state)
+                || self.is_confirmed_ioc_prefix(state))
         {
             return self.execution_conflict_review();
         }
@@ -1777,12 +1779,101 @@ impl OrderJournal {
         )))
     }
 
+    // A direct IOC may have traded before the remainder was cancelled.
+    // Accept only an earlier lifecycle step proved by the exact terminal
+    // stages and their posted costs. Never infer trades from cumulative lots.
+    fn is_confirmed_ioc_prefix(&self, state: &PrivateOrderState) -> bool {
+        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+
+        if !matches!(
+            state.status,
+            BrokerOrderStatus::New | BrokerOrderStatus::Partial
+        ) || state.provisional
+            || state.completion_at.is_some()
+            || state.cancelled != 0
+        {
+            return false;
+        }
+        let Some(request) = self.request_for_venue(&state.venue_order_id) else {
+            return false;
+        };
+        let Some(entry) = self.entries.get(&request) else {
+            return false;
+        };
+        let Some(obs) = entry.latest.as_ref() else {
+            return false;
+        };
+
+        if obs.status != BrokerOrderStatus::Cancelled
+            || obs.lots_executed == 0
+            || entry.order.instruction() != OrderInstruction::LimitIoc
+            || !entry.order.is_direct_immediate_limit()
+            || entry.costs.is_none()
+            || state.request_id.as_deref() != Some(request.as_str())
+            || state.created_at.is_none()
+            || state.created_at != obs.order_date
+            || state.validate().is_err()
+            || state.matches_order(&entry.order).is_err()
+            || entry
+                .stages
+                .values()
+                .any(|stage| Some(stage.execution_at) < obs.order_date)
+        {
+            return false;
+        }
+
+        if state.status == BrokerOrderStatus::New {
+            return state.trades.is_empty();
+        }
+        let mut lots = 0_i64;
+        let mut seen = HashSet::with_capacity(state.trades.len());
+        let mut last = UnixNanos::default();
+
+        for trade in &state.trades {
+            let Some(stage) = entry.stages.get(&trade.trade_id) else {
+                return false;
+            };
+            let Some(total) = lots.checked_add(stage.lots) else {
+                return false;
+            };
+
+            if entry.order.native_units(stage.lots).ok() != Some(trade.quantity)
+                || !entry
+                    .order
+                    .private_stage_price_matches(trade.quote_nanos, stage)
+                || !execution_time_matches(trade.execution_at, stage.execution_at)
+                || self
+                    .private_trades
+                    .get(&(state.instrument_uid.clone(), trade.trade_id.clone()))
+                    .is_some_and(|old| {
+                        old.venue_order_id != state.venue_order_id
+                            || old.side != state.side
+                            || !old.fact.matches_execution(trade)
+                    })
+            {
+                return false;
+            }
+            seen.insert(&stage.trade_id);
+            last = last.max(stage.execution_at);
+            lots = total;
+        }
+        // Broker arrays need not be sorted. A cumulative message cannot
+        // skip a strictly earlier trade, even when the totals happen to fit.
+        lots == state.executed
+            && lots <= obs.lots_executed
+            && entry
+                .stages
+                .values()
+                .all(|stage| stage.execution_at >= last || seen.contains(&stage.trade_id))
+    }
+
     fn is_obsolete_private_state(&self, state: &PrivateOrderState) -> bool {
         (self.is_cancelled_immediate_acknowledgement(state)
             && self
                 .request_for_venue(&state.venue_order_id)
                 .and_then(|id| self.latest(id))
                 .is_some_and(|observation| state.received_at <= observation.observed_at))
+            || self.is_confirmed_ioc_prefix(state)
             || self.is_confirmed_operation_stream_observation(state)
             || self.is_delayed_production_acknowledgement(state)
     }
@@ -1792,7 +1883,9 @@ impl OrderJournal {
     ) -> anyhow::Result<Option<ExecutionConflictReview>> {
         if let Some(ExecutionConflictEvidence::PrivateState(state)) =
             self.execution_conflict.as_ref()
-            && self.is_delayed_production_acknowledgement(state)
+            && self.production_instrument.is_some()
+            && (self.is_delayed_production_acknowledgement(state)
+                || self.is_confirmed_ioc_prefix(state))
         {
             return self.execution_conflict_review();
         }
@@ -2985,6 +3078,10 @@ impl OrderJournal {
 
                 if let Some(state) = self.private_states.get(&obs.venue_order_id) {
                     state.matches_order(&entry.order)?;
+                    anyhow::ensure!(
+                        !obs.status.is_terminal() || obs.lots_executed >= state.executed,
+                        "terminal order omits privately confirmed executions"
+                    );
                     anyhow::ensure!(
                         !state.status.is_terminal()
                             || (obs.status == state.status && obs.lots_executed == state.executed),

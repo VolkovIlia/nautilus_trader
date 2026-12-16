@@ -4834,6 +4834,246 @@ pub(crate) mod tests {
         report
     }
 
+    #[rstest::rstest]
+    fn cancelled_ioc_recovers_only_executed_lots(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] private_first: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::{
+            execution_client::{TBankReconciliationClient, TBankReconciliationConfig},
+            private_stream::{PrivateOrderState, PrivateTrade},
+            recovery::tests::{working_account, working_journal},
+            reports::{AllocatedTradeCost, MatchedCosts, fill_reports, order_report},
+        };
+
+        let (verified, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let account = working_account(production);
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(30))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
+        order.initial_submission_event(&cmd, account, None, 12.into());
+        let request = order.request_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioc.jsonl");
+        let mut journal = working_journal(&path, production);
+        journal.admit_submit(order.clone()).unwrap();
+        let cash = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let stages: Vec<_> = [14_u64, 15]
+            .into_iter()
+            .map(|at| BrokerFillStage {
+                trade_id: format!("trade-{at}"),
+                lots: 1,
+                price: cash(100_250_000_000),
+                execution_at: at.into(),
+            })
+            .collect();
+        let obs = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Cancelled,
+            lots_requested: 3,
+            lots_executed: 2,
+            actual_commission: Some(cash(500_000_000)),
+            stages: stages.clone(),
+            observed_at: 17.into(),
+            order_date: Some(13.into()),
+        };
+        let costs = MatchedCosts {
+            operation_id: "venue".into(),
+            bond_cash: None,
+            costs: stages
+                .iter()
+                .map(|stage| AllocatedTradeCost {
+                    stage: stage.clone(),
+                    commission: cash(250_000_000),
+                })
+                .collect(),
+        };
+        let ack = PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: "venue".into(),
+            request_id: Some(request.to_string()),
+            instrument_uid: order.uid().into(),
+            side,
+            status: BrokerOrderStatus::New,
+            order_type: 1,
+            time_in_force: 2,
+            lot_size: 10,
+            requested: 3,
+            executed: 0,
+            left: 3,
+            cancelled: 0,
+            created_at: Some(13.into()),
+            completion_at: None,
+            received_at: 16.into(),
+            trades: vec![],
+            provisional: false,
+        };
+        let partial = PrivateOrderState {
+            ordinal: 3,
+            status: BrokerOrderStatus::Partial,
+            executed: 2,
+            left: 1,
+            received_at: if private_first { 16 } else { 18 }.into(),
+            trades: stages
+                .iter()
+                .map(|stage| PrivateTrade {
+                    trade_id: stage.trade_id.clone(),
+                    quantity: 10,
+                    quote_nanos: stage.price.amount_nanos,
+                    execution_at: stage.execution_at,
+                })
+                .collect(),
+            ..ack.clone()
+        };
+
+        if private_first {
+            journal.observe_private_state(ack.clone()).unwrap();
+            journal.observe_private_state(partial.clone()).unwrap();
+            let mut lost = obs.clone();
+            lost.lots_executed = 1;
+            lost.stages.pop();
+            assert!(journal.observe(lost).is_err());
+            assert!(journal.latest(request).is_none());
+        }
+        journal.observe(obs).unwrap();
+        if !private_first {
+            assert!(journal.observe_private_state(ack.clone()).is_err());
+        }
+        journal.retain_costs(request, costs).unwrap();
+        if !private_first {
+            journal.observe_private_state(ack).unwrap();
+            let mut bad = partial.clone();
+            bad.received_at = 16.into();
+            bad.trades[0].quote_nanos += 1;
+            assert!(journal.observe_private_state(bad).is_err());
+            let mut sparse = partial.clone();
+            sparse.received_at = 16.into();
+            sparse.trades.pop();
+            assert!(journal.observe_private_state(sparse).is_err());
+            let mut first = partial.clone();
+            first.ordinal = 2;
+            first.received_at = 16.into();
+            first.executed = 1;
+            first.left = 2;
+            first.trades.truncate(1);
+            let mut skipped = first.clone();
+            skipped.trades[0] = partial.trades[1].clone();
+            assert!(journal.observe_private_state(skipped).is_err());
+            journal.observe_private_state(first).unwrap();
+            journal.observe_private_state(partial.clone()).unwrap();
+            assert!(journal.private_state("venue").is_none());
+        }
+        let terminal = PrivateOrderState {
+            ordinal: 4,
+            status: BrokerOrderStatus::Cancelled,
+            left: 0,
+            cancelled: 1,
+            completion_at: Some(16.into()),
+            received_at: 19.into(),
+            ..partial
+        };
+        journal.observe_private_state(terminal).unwrap();
+        drop(journal);
+
+        let journal =
+            OrderJournal::reopen_scoped(&path, "account", production.then_some(terms.instrument))
+                .unwrap();
+        journal.verify_private_inventory().unwrap();
+        let latest = journal.latest(request).unwrap();
+        let report = order_report(account, &order, latest).unwrap();
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, Quantity::from(20));
+        let facts = journal
+            .spot_execution_facts(account, request, &verified)
+            .unwrap();
+        let fills = fill_reports(
+            account,
+            &order,
+            latest,
+            journal.matched_costs(request).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fills.len(), 2);
+        assert!(
+            fills.iter().all(
+                |f| f.last_qty == Quantity::from(10) && f.commission == Money::from("0.25 RUB")
+            )
+        );
+        drop(journal);
+
+        if !production && side == OrderSide::Buy {
+            let cache = moex_cache(&verified, client);
+            let id = native.client_order_id();
+            cache
+                .borrow_mut()
+                .add_order(native, None, Some(client), false)
+                .unwrap();
+            let config = TBankReconciliationConfig {
+                broker_account: "account".to_owned(),
+                token: "fixture".to_owned().into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            };
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+            engine
+                .register_client(Box::new(
+                    TBankReconciliationClient::new(client, &config).unwrap(),
+                ))
+                .unwrap();
+            let reports = std::slice::from_ref(&report);
+
+            for _ in 0..2 {
+                engine
+                    .recover_retained_order_acceptance(client, reports, &facts)
+                    .unwrap();
+                engine
+                    .recover_retained_execution_source(client, facts.clone())
+                    .unwrap();
+                engine
+                    .recover_retained_order_terminal(client, reports)
+                    .unwrap();
+                let mut portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+                portfolio.initialize_positions();
+                assert_eq!(portfolio.net_position(&terms.instrument), Decimal::from(20));
+                let cache = cache.borrow();
+                let recovered = cache.order(&id).unwrap();
+                assert_eq!(recovered.status(), OrderStatus::Canceled);
+                assert_eq!(recovered.filled_qty(), Quantity::from(20));
+                let position = cache.position_for_order(&id).unwrap();
+                assert_eq!(position.trade_ids().len(), 2);
+                assert_eq!(position.commissions(), vec![Money::from("0.50 RUB")]);
+            }
+        }
+    }
+
     fn check_cash_recovery(
         verified: VerifiedInstrument,
         terms: DatedTerms,
