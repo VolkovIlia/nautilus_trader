@@ -8,7 +8,7 @@ use nautilus_model::{
     enums::{
         ContingencyType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType,
     },
-    events::OrderSubmitted,
+    events::{OrderEventAny, OrderSubmitted},
     identifiers::{AccountId, ClientId, OrderListId, PositionId, StrategyId},
     orders::{Order, OrderAny},
 };
@@ -346,12 +346,54 @@ pub(crate) fn verify_bracket_amendment(
         account,
     )?;
 
+    // Only confirmed parent reductions can explain a local child resize.
+    // Price-only replacements do not create a new eligible quantity.
+    let mut reductions = Vec::new();
+    let mut cursor = request;
+    while let Some(previous) = journal.replacement_target(cursor) {
+        let next = journal.order(cursor).context("missing bracket revision")?;
+        let prior = journal
+            .order(previous)
+            .context("missing bracket predecessor")?;
+
+        if next.lots() < prior.lots() {
+            reductions.push(next.native_units(next.lots())?);
+        }
+        cursor = previous;
+    }
+
     for exit in entry.exits {
         let child = cache.try_order_owned(&exit.id)?;
+        // A restart may replay the parent before OrderManager has mirrored
+        // every reduction. Match only an ordered subset, never a new size.
+        let mut sizes = reductions.iter().rev();
+        let mut quantity = order.init_event().quantity;
+
+        for event in child.events_ref().iter().skip(1) {
+            let OrderEventAny::Updated(update) = event else {
+                anyhow::bail!("bracket protection no longer held");
+            };
+            anyhow::ensure!(
+                update.trader_id == order.trader_id()
+                    && update.strategy_id == order.strategy_id()
+                    && update.instrument_id == order.instrument_id()
+                    && update.client_order_id == exit.id
+                    && update.account_id.is_none()
+                    && update.venue_order_id.is_none()
+                    && update.price.is_none()
+                    && update.trigger_price.is_none()
+                    && update.protection_price.is_none()
+                    && !update.is_quote_quantity
+                    && !update.reconciliation
+                    && update.quantity < quantity
+                    && sizes.any(|units| update.quantity.as_decimal() == (*units).into()),
+                "unconfirmed bracket protection resize"
+            );
+            quantity = update.quantity;
+        }
         anyhow::ensure!(
             child.status() == OrderStatus::Initialized
-                && child.events_ref().len() == 1
-                && child.quantity() == order.init_event().quantity
+                && child.quantity() == quantity
                 && child.is_reduce_only()
                 && child.emulation_trigger() == child.init_event().emulation_trigger
                 && child.trigger_price() == child.init_event().trigger_price

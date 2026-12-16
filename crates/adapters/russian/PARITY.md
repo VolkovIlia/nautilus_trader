@@ -2071,8 +2071,12 @@ a `ReduceBracketEntry` record.
 Each replacement must reconcile the previous cancellation and the new
 broker order. After a restart, the execution client replays missing price
 and quantity updates in order and verifies both protective orders against
-the original submission. The held exits keep their original instructions
-until the entry fills. Exit admission checks the final venue ID, price and executed
+the original submission. The held exits keep their original trigger instructions.
+OrderManager can mirror a reduction onto each initialized exit before
+the first fill. A later amendment accepts only local quantity changes
+matching confirmed entry reductions in order. A replay may lack some of
+those changes. A different quantity, new trigger or broker assignment
+blocks the next amendment. Exit admission checks the final venue ID, price and executed
 quantity against the confirmed revision. A pending replacement or a
 partially filled entry cannot be repriced.
 
