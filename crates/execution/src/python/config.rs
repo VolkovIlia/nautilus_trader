@@ -15,6 +15,8 @@
 
 //! Python bindings for execution engine and order emulator configuration.
 
+use std::num::NonZeroU64;
+
 use nautilus_core::python::to_pyvalue_err;
 use nautilus_model::identifiers::ClientId;
 use pyo3::{PyResult, pymethods};
@@ -194,17 +196,31 @@ impl ExecutionEngineConfig {
 impl OrderEmulatorConfig {
     /// Configuration for `OrderEmulator` instances.
     #[new]
-    #[pyo3(signature = (debug = None, serialize_oco_releases = None, require_closed_oto_parent = None))]
+    #[pyo3(signature = (debug = None, serialize_oco_releases = None, require_closed_oto_parent = None, *, max_trigger_age_ns = None))]
     fn py_new(
         debug: Option<bool>,
         serialize_oco_releases: Option<bool>,
         require_closed_oto_parent: Option<bool>,
-    ) -> Self {
-        Self::builder()
+        max_trigger_age_ns: Option<u64>,
+    ) -> PyResult<Self> {
+        let age = max_trigger_age_ns
+            .map(|value| {
+                NonZeroU64::new(value)
+                    .ok_or_else(|| to_pyvalue_err("max_trigger_age_ns must be positive"))
+            })
+            .transpose()?;
+        Ok(Self::builder()
             .maybe_debug(debug)
             .maybe_serialize_oco_releases(serialize_oco_releases)
             .maybe_require_closed_oto_parent(require_closed_oto_parent)
-            .build()
+            .maybe_max_trigger_age_ns(age)
+            .build())
+    }
+
+    #[getter]
+    #[pyo3(name = "max_trigger_age_ns")]
+    fn py_max_trigger_age_ns(&self) -> Option<u64> {
+        self.max_trigger_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]

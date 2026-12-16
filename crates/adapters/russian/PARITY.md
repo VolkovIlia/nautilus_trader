@@ -1490,6 +1490,33 @@ Use the standard strategy order factory. For example, submit
 a trigger price and a limit price. Keep the node and quote feed running.
 The broker has no resting stop while the emulator holds the order.
 
+To bound the age of trigger prices, pass the same emulator policy to
+the backtest and the live node. The following example permits five seconds.
+
+```python
+from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.execution import OrderEmulatorConfig
+from nautilus_trader.live import LiveNodeConfig
+
+policy = OrderEmulatorConfig(max_trigger_age_ns=5_000_000_000)
+backtest = BacktestEngineConfig(emulator=policy)
+live = LiveNodeConfig(emulator=policy)
+```
+
+In Rust, use `OrderEmulatorConfig::builder().max_trigger_age_ns(age).build()`
+with a positive `NonZeroU64`. This policy applies to all instruments on
+the node. By default it is disabled. A configured emulator compares the
+trigger instrument's exchange timestamp with the engine clock, including
+when a cached price is used on startup, after an amendment or when a
+parent closes. The boundary is inclusive. A trade cannot refresh the age
+of a quote. Future and regressing updates are ignored. Trailing stops
+also filter stale inputs before activation or repricing.
+
+An emulated order held for a fresh price can miss a crossing during a
+feed outage. The next valid price must independently satisfy its trigger.
+Monitor the feed and the node. This check is separate from the data
+client's `max_book_age_ns` at receipt and from broker admission checks.
+
 The native emulator releases a market or limit order through RiskEngine.
 Both T-Bank execution clients check the cached transformation and release
 events before removing trigger provenance from the outgoing limit request.

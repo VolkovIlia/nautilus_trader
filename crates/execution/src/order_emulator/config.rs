@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::num::NonZeroU64;
+
 use serde::{Deserialize, Serialize};
 
 /// Configuration for `OrderEmulator` instances.
@@ -39,4 +41,8 @@ pub struct OrderEmulatorConfig {
     #[serde(default)]
     #[builder(default)]
     pub require_closed_oto_parent: bool,
+    /// Maximum age of an exchange price when releasing or trailing an emulated order.
+    /// The default allows any age. Quotes and trades have independent timestamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_trigger_age_ns: Option<NonZeroU64>,
 }

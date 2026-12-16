@@ -242,6 +242,8 @@ class OneTickSlippageFillModel:
 @typing.final
 class OrderEmulatorConfig:
     @property
+    def max_trigger_age_ns(self) -> int | None: ...
+    @property
     def serialize_oco_releases(self) -> bool: ...
     @property
     def require_closed_oto_parent(self) -> bool: ...
@@ -252,6 +254,8 @@ class OrderEmulatorConfig:
         debug: bool | None = None,
         serialize_oco_releases: bool | None = None,
         require_closed_oto_parent: bool | None = None,
+        *,
+        max_trigger_age_ns: int | None = None,
     ) -> OrderEmulatorConfig: ...
 
 @typing.final

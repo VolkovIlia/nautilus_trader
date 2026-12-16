@@ -3103,6 +3103,63 @@ def test_provider_equity_emulated_stop_limit(at_start: bool) -> None:
         engine.dispose()
 
 
+@pytest.mark.parametrize(("max_age", "release"), [(None, 2000), (500, 3000)])
+@pytest.mark.parametrize("at_start", [False, True])
+def test_provider_stop_limit_uses_exchange_time_at_release(
+    max_age: int | None,
+    release: int,
+    at_start: bool,
+) -> None:
+    """
+    Replay the same trigger with one delayed quote and one at the age boundary.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+    policy = OrderEmulatorConfig(max_trigger_age_ns=max_age)
+    live = LiveNodeConfig(emulator=policy)
+    assert live.emulator is not None
+    assert live.emulator.max_trigger_age_ns == max_age
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, emulator=policy))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategy = _ConditionalEntry(StrategyConfig())
+        strategy.configure(equity, at_start)
+        engine.add_strategy(strategy)
+        size = Quantity.from_str("100")
+        ticks = [
+            QuoteTick(
+                equity.id,
+                Price.from_str("99.90"),
+                Price.from_str(ask),
+                size,
+                size,
+                event,
+                init,
+            )
+            for event, init, ask in [
+                (1000, 1000, "99.99"),
+                (1499, 2000, "100.00"),
+                (2500, 3000, "100.00"),
+            ]
+        ]
+        engine.add_data(ticks)
+        engine.run()
+        (order,) = engine.cache.orders()
+        assert order.status == OrderStatus.FILLED
+        assert [e.ts_event for e in order.events() if isinstance(e, OrderReleased)] == [release]
+        assert [e.ts_event for e in order.events() if isinstance(e, OrderFilled)] == [release]
+    finally:
+        engine.dispose()
+
+
 class _BuyBaseUnits(Strategy):
     pair: CurrencyPair
     submitted = False

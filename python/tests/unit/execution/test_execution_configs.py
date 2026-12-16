@@ -113,6 +113,16 @@ def test_order_emulator_config_defaults() -> None:
     assert config.debug is False
 
 
+def test_order_emulator_config_trigger_age() -> None:
+    """
+    Require a positive nanosecond limit when enabled.
+    """
+    assert OrderEmulatorConfig().max_trigger_age_ns is None
+    assert OrderEmulatorConfig(max_trigger_age_ns=5_000_000_001).max_trigger_age_ns == 5_000_000_001
+    with pytest.raises(ValueError, match="max_trigger_age_ns"):
+        OrderEmulatorConfig(max_trigger_age_ns=0)
+
+
 def test_order_emulator_config_debug_enabled() -> None:
     """
     Test order emulator config debug enabled.
