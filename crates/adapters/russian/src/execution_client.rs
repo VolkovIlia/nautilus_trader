@@ -2244,6 +2244,46 @@ impl ExecutionClient for TBankReconciliationClient {
         confirmed_updates(self.inner.try_lock()?.journal(), order, report, mode.trader)
     }
 
+    fn retained_modify_undispatched(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        command_id: UUID4,
+    ) -> anyhow::Result<bool> {
+        let Some(mode) = &self.sandbox else {
+            return Ok(false);
+        };
+        let owner = self.inner.try_lock()?;
+        Ok(order.trader_id() == mode.trader
+            && report.account_id == self.account
+            && owner.account_id()? == self.account
+            && owner.journal().modify_undispatched(
+                order.client_order_id(),
+                report.venue_order_id,
+                command_id,
+            ))
+    }
+
+    fn retained_cancel_undispatched(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        command_id: UUID4,
+    ) -> anyhow::Result<bool> {
+        let Some(mode) = &self.sandbox else {
+            return Ok(false);
+        };
+        let owner = self.inner.try_lock()?;
+        Ok(order.trader_id() == mode.trader
+            && report.account_id == self.account
+            && owner.account_id()? == self.account
+            && owner.journal().cancel_undispatched(
+                order.client_order_id(),
+                report.venue_order_id,
+                command_id,
+            ))
+    }
+
     fn retained_direct_submission(
         &self,
         order: &OrderAny,

@@ -2482,6 +2482,16 @@ post-acceptance account state with matching balances and lifecycle
 postings. A stale response, a conflicting venue order ID or a pending
 cancellation cannot restore admission.
 
+If a crash interrupts a cancellation before dispatch, the native
+execution engine can restore a working order with an `OrderCancelDenied`
+event linked to the pending command. The order and its confirmed fills
+must match the broker report. T-Bank checks both the command UUID and the
+target because cancel-all can journal a separate UUID for each request.
+A recorded cancellation, including one without an acknowledgement, rules
+out local denial. Recovery never sends another cancellation. Cash clients
+also prove interrupted modifications through the same retained journal
+as the single-instrument clients.
+
 When restoring a confirmed replacement chain, the T-Bank client checks
 any pending modification against the next command UUID, account and
 superseded venue ID. The update resolves only that command. An unrelated

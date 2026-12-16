@@ -1930,6 +1930,23 @@ impl OrderJournal {
                 .is_some_and(|request| self.request_for_venue(venue.as_str()) == Some(request))
     }
 
+    // Cancel-all can generate a per-order UUID different from the native
+    // pending marker. Check the target as well as the command identity.
+    pub(crate) fn cancel_undispatched(
+        &self,
+        id: ClientOrderId,
+        venue: VenueOrderId,
+        command_id: UUID4,
+    ) -> bool {
+        self.modify_undispatched(id, venue, command_id)
+            && self.request_for_client(id).is_some_and(|target| {
+                !self.cancelled_targets.contains(&target)
+                    && self.latest(target).is_some_and(|obs| {
+                        !obs.status.is_terminal() && obs.venue_order_id == venue.as_str()
+                    })
+            })
+    }
+
     pub(crate) fn unconfirmed_replacement(&self) -> Option<UUID4> {
         self.unconfirmed_replacement
     }
@@ -3659,6 +3676,9 @@ mod tests {
             })
             .unwrap();
         let command = UUID4::new();
+        assert!(journal.cancel_undispatched(id, venue, command));
+        assert!(!journal.cancel_undispatched(id, venue, target));
+        assert!(!journal.cancel_undispatched(id, VenueOrderId::from("other"), command));
         assert!(journal.modify_undispatched(id, venue, command));
         journal
             .admit_cancel(command, target, 16_u64.into())
@@ -3668,6 +3688,8 @@ mod tests {
         let mut journal = OrderJournal::reopen(&path, "account").unwrap();
         assert!(!journal.modify_undispatched(id, venue, command));
         let unused = UUID4::new();
+        assert!(!journal.cancel_undispatched(id, venue, command));
+        assert!(!journal.cancel_undispatched(id, venue, unused));
         assert!(journal.modify_undispatched(id, venue, unused));
         journal.poisoned = true;
         assert!(!journal.modify_undispatched(id, venue, unused));

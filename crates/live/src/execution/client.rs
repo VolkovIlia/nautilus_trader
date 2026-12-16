@@ -593,6 +593,17 @@ impl ExecutionClient for LiveExecutionClient {
             .retained_modify_undispatched(order, report, command_id)
     }
 
+    fn retained_cancel_undispatched(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        command_id: nautilus_core::UUID4,
+    ) -> anyhow::Result<bool> {
+        self.client
+            .try_borrow()?
+            .retained_cancel_undispatched(order, report, command_id)
+    }
+
     fn retained_release_submission(
         &self,
         report: &OrderStatusReport,

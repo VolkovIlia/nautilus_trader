@@ -1234,6 +1234,24 @@ impl ExecutionClient for ClassExecutionClient {
             ))
     }
 
+    fn retained_cancel_undispatched(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        command_id: nautilus_core::UUID4,
+    ) -> anyhow::Result<bool> {
+        let owner = self.owner.try_lock()?;
+        let journal = owner.journal();
+        Ok(order.trader_id() == self.trader
+            && report.account_id == self.account
+            && report.instrument_id == self.scope.instrument()
+            && journal.cancel_undispatched(
+                order.client_order_id(),
+                report.venue_order_id,
+                command_id,
+            ))
+    }
+
     fn retained_release_submission(
         &self,
         report: &OrderStatusReport,

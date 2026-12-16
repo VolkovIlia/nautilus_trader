@@ -300,6 +300,60 @@ fn project_retained_updates(
     Ok(projected)
 }
 
+// Only resolve a locally interrupted cancellation against the same
+// working order. Terminal states and missing fills follow normal recovery.
+fn interrupted_cancel_denial(
+    order: &OrderAny,
+    report: &OrderStatusReport,
+    now: UnixNanos,
+    undispatched: impl FnOnce(UUID4) -> anyhow::Result<bool>,
+) -> anyhow::Result<Option<OrderEventAny>> {
+    let OrderEventAny::PendingCancel(marker) = order.last_event() else {
+        return Ok(None);
+    };
+    let Some(command) = marker.causation_id else {
+        return Ok(None);
+    };
+
+    if !order.has_pending_command(OrderStatus::PendingCancel, command)
+        || order.status() != OrderStatus::PendingCancel
+        || !matches!(
+            report.order_status,
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled
+        )
+        || order.filled_qty() != report.filled_qty
+        || marker.account_id != Some(report.account_id)
+        || marker.venue_order_id != Some(report.venue_order_id)
+        || !undispatched(command)?
+    {
+        return Ok(None);
+    }
+    let mut denial = OrderCancelDenied::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        "Cancellation interrupted before dispatch".into(),
+        UUID4::new(),
+        now,
+        now,
+        order.venue_order_id(),
+        order.account_id(),
+    );
+    denial.causation_id = Some(command);
+    let event = OrderEventAny::CancelDenied(denial);
+    let mut trial = order.clone();
+    trial.apply(event.clone())?;
+    anyhow::ensure!(
+        trial.status() == report.order_status
+            && !trial.has_pending_cancel_command()
+            && !trial.has_pending_update_command(),
+        "ambiguous interrupted cancellation for {}",
+        order.client_order_id()
+    );
+    Ok(Some(event))
+}
+
 fn fill_affects_quantity(apply_position: bool, restatement: bool) -> bool {
     apply_position && !restatement
 }
@@ -1643,12 +1697,22 @@ impl ExecutionEngine {
                     "closed native order {id} conflicts with retained broker lifecycle"
                 );
 
+                if let Some(event) = interrupted_cancel_denial(order, report, ts_now, |command| {
+                    client
+                        .client
+                        .retained_cancel_undispatched(order, report, command)
+                })? {
+                    planned.push((id, event, report.order_status));
+                }
+
                 if order.status() == OrderStatus::PendingUpdate
                     && report.order_status == OrderStatus::Accepted
                     && order.order_type() == OrderType::Limit
                     && order.filled_qty().is_zero()
                     && order.venue_order_id() == Some(report.venue_order_id)
                     && let OrderEventAny::PendingUpdate(marker) = order.last_event()
+                    && marker.account_id == Some(report.account_id)
+                    && marker.venue_order_id == Some(report.venue_order_id)
                     && let Some(command_id) = marker.causation_id
                     && order.has_pending_command(OrderStatus::PendingUpdate, command_id)
                     && client
@@ -10291,6 +10355,88 @@ mod tests {
                 .events()
                 .len(),
             count
+        );
+    }
+
+    #[rstest]
+    #[case::unfilled(0)]
+    #[case::partial(40)]
+    fn retained_cancel_requires_exact_dispatch_proof(#[case] filled: u64) {
+        let (engine, instrument, _) = nack_engine();
+        let id = ClientOrderId::from("O-NACK");
+        let account = AccountId::from("SIM-001");
+        let venue = VenueOrderId::from("V-NACK");
+        let mut order = engine.cache.borrow().order(&id).unwrap().cloned();
+
+        if filled > 0 {
+            let fill = nack_order_fill(&instrument, "T-CANCEL", Quantity::from(filled));
+            order.apply(OrderEventAny::Filled(fill)).unwrap();
+        }
+        let status = order.status();
+        let at = order.ts_last();
+        let command = UUID4::new();
+        let mut marker = OrderPendingCancel::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id(),
+            id,
+            Some(account),
+            UUID4::new(),
+            at,
+            at,
+            false,
+            Some(venue),
+        );
+        let report = OrderStatusReport::new(
+            account,
+            instrument.id(),
+            Some(id),
+            venue,
+            Some(order.order_side()),
+            order.order_type(),
+            order.time_in_force(),
+            status,
+            order.quantity(),
+            order.filled_qty(),
+            order.ts_accepted().unwrap_or(at),
+            at,
+            at,
+            None,
+        )
+        .with_price(order.price().unwrap());
+        let mut legacy = order.clone();
+        legacy.apply(OrderEventAny::PendingCancel(marker)).unwrap();
+        assert!(
+            interrupted_cancel_denial(&legacy, &report, at, |_| Ok(true))
+                .unwrap()
+                .is_none()
+        );
+        marker.causation_id = Some(command);
+        order.apply(OrderEventAny::PendingCancel(marker)).unwrap();
+        let recover = |row: &OrderStatusReport, proof| {
+            interrupted_cancel_denial(&order, row, at, |key| Ok(key == command && proof))
+        };
+        assert!(recover(&report, false).unwrap().is_none());
+        let mut other = report.clone();
+        other.venue_order_id = VenueOrderId::from("OTHER");
+        assert!(recover(&other, true).unwrap().is_none());
+        other = report.clone();
+        other.order_status = OrderStatus::Canceled;
+        assert!(recover(&other, true).unwrap().is_none());
+        other = report.clone();
+        other.filled_qty = Quantity::from(50);
+        assert!(recover(&other, true).unwrap().is_none());
+        let denial = recover(&report, true).unwrap().unwrap();
+        assert!(matches!(&denial, OrderEventAny::CancelDenied(event)
+            if event.causation_id == Some(command)));
+        order.apply(denial).unwrap();
+        assert_eq!(order.status(), status);
+        assert_eq!(order.filled_qty(), report.filled_qty);
+        assert!(!order.has_pending_cancel_command());
+        assert!(
+            interrupted_cancel_denial(&order, &report, at, |_| Ok(true))
+                .unwrap()
+                .is_none()
         );
     }
 

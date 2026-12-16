@@ -463,7 +463,6 @@ impl ClassScope {
         let initial_cash = baseline.cash_nanos;
         let baseline_at = baseline.as_of;
         let requests = owner.journal().requests();
-        let mut orders = Vec::new();
         let mut executions = Vec::new();
         let mut working_venues = HashSet::new();
         let mut working_stages = Vec::new();
@@ -502,9 +501,7 @@ impl ClassScope {
             .collect();
         owner.recover_class_orders(&reads).await?;
 
-        // Preserve the complete, deterministic report sequence, including
-        // earlier cancellations with their original broker observation times.
-        for request in requests {
+        for &request in &requests {
             let observation = owner
                 .journal()
                 .latest(request)
@@ -530,7 +527,7 @@ impl ClassScope {
                     },
                 "scoped class order changed or belongs to another instrument"
             );
-            orders.push(reports::order_report(account, order, observation)?);
+
             if observation.lots_executed == 0 {
                 continue;
             }
@@ -721,6 +718,9 @@ impl ClassScope {
                 "working order changed during class reconciliation"
             );
         }
+        // A final working-order read advances the journal receipt time.
+        // List recovery verifies the complete report against that exact read.
+        let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
         let bond = if let Some(basis) = basis {
@@ -790,6 +790,21 @@ impl ClassScope {
             evidence,
             futures_margin: after.futures_margin,
         })
+    }
+
+    fn order_reports(
+        journal: &OrderJournal,
+        account: AccountId,
+        requests: &[UUID4],
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        requests
+            .iter()
+            .map(|&id| {
+                let order = journal.order(id).context("missing class order")?;
+                let observed = journal.latest(id).context("missing class observation")?;
+                reports::order_report(account, order, observed)
+            })
+            .collect()
     }
 
     fn verify_inventory(
@@ -1505,6 +1520,15 @@ mod tests {
         ));
         journal.observe(closed).unwrap();
         assert_eq!(journal.pending(), vec![pending[1]]);
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let mut confirmed = journal.latest(pending[1]).unwrap().clone();
+        confirmed.observed_at = 17.into();
+        journal.observe(confirmed).unwrap();
+        let reports = ClassScope::order_reports(&journal, account, &pending).unwrap();
+        assert_eq!(reports[0].ts_last, UnixNanos::from(15_u64));
+        assert_eq!(reports[1].ts_last, UnixNanos::from(17_u64));
+        assert_eq!(reports[1].ts_init, UnixNanos::from(17_u64));
+        assert_eq!(reports[1].ts_accepted, UnixNanos::from(12_u64));
         active.insert(pending[0].to_string());
         assert!(ClassScope::working_requests(&journal, &active).is_err());
     }

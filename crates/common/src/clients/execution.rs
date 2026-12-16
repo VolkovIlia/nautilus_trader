@@ -611,6 +611,21 @@ pub trait ExecutionClient {
         Ok(false)
     }
 
+    /// Confirms from durable records that a pending cancellation never reached dispatch.
+    /// The proof must cover the target order even if a batch used a different command ID.
+    /// A working order alone cannot establish that the cancellation was never sent.
+    ///
+    /// # Errors
+    /// Returns an error if the dispatch history cannot be checked.
+    fn retained_cancel_undispatched(
+        &self,
+        _order: &OrderAny,
+        _report: &OrderStatusReport,
+        _command_id: nautilus_core::UUID4,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Returns the exact journaled submission caused by a local release.
     /// Only consulted alongside a refreshed retained broker report.
     ///
