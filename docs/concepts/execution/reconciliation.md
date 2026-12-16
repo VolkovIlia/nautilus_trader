@@ -434,6 +434,18 @@ Some venues filter out older trades. Increase `reconciliation_lookback_mins` or 
 locally. Explicitly bounded adapters mark incomplete history so unsupported fills do not change
 positions or portfolio economics.
 
+### Missing order fill in a persisted cache
+
+A PostgreSQL writer failure can leave a fill in the position snapshot while the order still
+shows an outstanding quantity. For adapters that supply a verified execution journal at startup,
+the execution engine can restore the original `OrderFilled` event to the order alone. It uses
+the existing event ID and leaves the position and its commission unchanged.
+
+This requires a broker-reported account, an owned order linked to its position, and a single
+unsplit position event matching the journal, including price, quantity, time and final commission.
+If the evidence conflicts, startup stops. Preserve the journal and database, then compare the
+broker execution, order ownership and position history before retrying.
+
 ### Position mismatches
 
 External orders that predate the lookback window cause position drift. Increase the window, restore

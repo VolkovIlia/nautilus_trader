@@ -1832,6 +1832,61 @@ impl ExecutionEngine {
         Ok(())
     }
 
+    // A queued order write can fail independently of the position snapshot.
+    // Only the original, unsplit event can repair that gap without a second
+    // position transition. Reject contradictory evidence before batch admission.
+    fn retained_position_fill(
+        cache: &Cache,
+        order: &OrderAny,
+        fact: &ExecutionFillFact,
+    ) -> anyhow::Result<Option<OrderFilled>> {
+        use nautilus_model::reports::FillCommission;
+
+        let id = order.client_order_id();
+        let mut original = None;
+
+        for position in cache.positions(
+            None,
+            Some(&fact.instrument_id),
+            None,
+            Some(&fact.account_id),
+            None,
+        ) {
+            for fill in position.fill_fragments(id, fact.trade_id) {
+                anyhow::ensure!(
+                    original.is_none()
+                        && fill.causation_id.is_none()
+                        && fill.position_id == Some(position.id)
+                        && cache.position_id(&id) == Some(&position.id)
+                        && position.trader_id == order.trader_id()
+                        && position.strategy_id == order.strategy_id()
+                        && fill.trader_id == order.trader_id()
+                        && fill.strategy_id == order.strategy_id()
+                        && fill.order_type == order.order_type()
+                        && fill.account_id == fact.account_id
+                        && fill.instrument_id == fact.instrument_id
+                        && fill.venue_order_id == fact.venue_order_id
+                        && fill.order_side == fact.order_side
+                        && fill.last_qty == fact.last_qty
+                        && fill.last_px == fact.last_px
+                        && fill.ts_event == fact.ts_event
+                        && fill.liquidity_side == fact.liquidity_side
+                        && fill.currency == position.quote_currency
+                        && fill
+                            .commission
+                            .is_some_and(|fee| fact.commission == FillCommission::Final(fee))
+                        && cache
+                            .account(&fact.account_id)
+                            .is_some_and(|account| !account.calculated_account_state()),
+                    "conflicting position evidence for missing order execution {}",
+                    fact.trade_id
+                );
+                original = Some(fill.clone());
+            }
+        }
+        Ok(original)
+    }
+
     /// Apply freshly verified journal facts to existing native orders only.
     ///
     /// The entire source is checked before any quantity is applied. Missing
@@ -1852,6 +1907,7 @@ impl ExecutionEngine {
         use nautilus_model::reports::FillCommission;
 
         self.verify_retained_execution_source(client_id, &facts)?;
+        let mut repairs = HashMap::new();
         {
             let cache = self.cache.borrow();
             let mut missing = HashMap::<ClientOrderId, Quantity>::new();
@@ -1930,6 +1986,10 @@ impl ExecutionEngine {
                             && matches!(fact.commission, FillCommission::Final(_))),
                         "native recovery order {order_id} cannot accept a missing execution"
                     );
+
+                    if let Some(fill) = Self::retained_position_fill(&cache, &order, fact)? {
+                        repairs.insert((fact.account_id, fact.instrument_id, fact.trade_id), fill);
+                    }
                     let total = missing
                         .entry(order_id)
                         .or_insert_with(|| Quantity::zero(fact.last_qty.precision));
@@ -1957,6 +2017,16 @@ impl ExecutionEngine {
             self.admit_execution_facts(&batch)?;
 
             for fact in chunk {
+                if let Some(fill) =
+                    repairs.remove(&(fact.account_id, fact.instrument_id, fact.trade_id))
+                {
+                    // Reuse the persisted event ID and commission. Publishing a new
+                    // fill here would apply the same trade to the position twice.
+                    self.cache
+                        .borrow_mut()
+                        .update_order(&OrderEventAny::Filled(fill))?;
+                }
+
                 match self.execution_fact_application_state(client_id, fact) {
                     Settled => continue,
                     FeePending if !matches!(fact.commission, FillCommission::Final(_)) => continue,
@@ -10738,6 +10808,93 @@ mod tests {
                 .len(),
             count
         );
+    }
+
+    #[rstest]
+    #[case::complete(100, false)]
+    #[case::partial(40, false)]
+    #[case::wrong_fee(100, true)]
+    fn retained_missing_order_fill_preserves_position(
+        #[case] quantity: u64,
+        #[case] wrong_fee: bool,
+    ) {
+        use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+        let (mut engine, instrument, _) = nack_engine();
+        let client_id = ClientId::from("SIM");
+        let account_id = AccountId::from("SIM-001");
+        let order_id = ClientOrderId::from("O-NACK");
+        let position_id = PositionId::from("P-RECOVERY");
+        engine
+            .register_client(Box::new(stubs::StubExecutionClient::new(
+                client_id,
+                account_id,
+                instrument.id().venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+        let mut fill = nack_order_fill(&instrument, "T-RECOVERY", Quantity::from(quantity));
+        let fee = Money::from("0.12 USD");
+        fill.position_id = Some(position_id);
+        fill.commission = Some(fee);
+        {
+            let mut cache = engine.cache.borrow_mut();
+            cache.claim_order_clients(&[(order_id, client_id)]).unwrap();
+            let order = cache.order(&order_id).unwrap().cloned();
+            fill.trader_id = order.trader_id();
+            fill.strategy_id = order.strategy_id();
+            fill.ts_event = order.ts_last();
+            let position = Position::new(&instrument, fill.clone());
+            cache.add_position(&position, OmsType::Netting).unwrap();
+        }
+        let fact = ExecutionFillFact {
+            account_id,
+            instrument_id: instrument.id(),
+            venue_order_id: fill.venue_order_id,
+            trade_id: fill.trade_id,
+            order_side: fill.order_side,
+            last_qty: fill.last_qty,
+            last_px: fill.last_px,
+            commission: FillCommission::Final(if wrong_fee {
+                Money::from("0.13 USD")
+            } else {
+                fee
+            }),
+            liquidity_side: fill.liquidity_side,
+            client_order_id: Some(order_id),
+            venue_position_id: None,
+            ts_event: fill.ts_event,
+            ts_init: fill.ts_init,
+        };
+
+        for _ in 0..2 {
+            let result = engine.recover_retained_execution_source(client_id, vec![fact.clone()]);
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            let position = cache.position(&position_id).unwrap();
+            assert_eq!(position.events.as_slice(), std::slice::from_ref(&fill));
+            assert_eq!(position.quantity, fill.last_qty);
+
+            if wrong_fee {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("conflicting position evidence")
+                );
+                assert_eq!(order.status(), OrderStatus::Accepted);
+                assert!(engine.retained_execution_fact_sources().is_empty());
+            } else {
+                result.unwrap();
+                assert_eq!(order.filled_qty(), fill.last_qty);
+                assert_eq!(order.last_event(), &OrderEventAny::Filled(fill.clone()));
+                assert_eq!(
+                    engine.execution_fact_application_state(client_id, &fact),
+                    ExecutionFactApplicationState::Settled
+                );
+            }
+        }
     }
 
     #[rstest]
