@@ -557,16 +557,26 @@ struct Response {
     candles: Vec<Candle>,
 }
 
-pub(crate) fn interval(minutes: usize) -> anyhow::Result<&'static str> {
+// Keep the REST history and gRPC subscription codes paired. Every live
+// interval must also be recoverable from exchange-only candle history.
+pub(crate) fn candle_intervals(minutes: usize) -> anyhow::Result<(&'static str, i32)> {
     match minutes {
-        1 => Ok("CANDLE_INTERVAL_1_MIN"),
-        5 => Ok("CANDLE_INTERVAL_5_MIN"),
-        10 => Ok("CANDLE_INTERVAL_10_MIN"),
-        15 => Ok("CANDLE_INTERVAL_15_MIN"),
-        30 => Ok("CANDLE_INTERVAL_30_MIN"),
-        60 => Ok("CANDLE_INTERVAL_HOUR"),
+        1 => Ok(("CANDLE_INTERVAL_1_MIN", 1)),
+        2 => Ok(("CANDLE_INTERVAL_2_MIN", 6)),
+        3 => Ok(("CANDLE_INTERVAL_3_MIN", 7)),
+        5 => Ok(("CANDLE_INTERVAL_5_MIN", 2)),
+        10 => Ok(("CANDLE_INTERVAL_10_MIN", 8)),
+        15 => Ok(("CANDLE_INTERVAL_15_MIN", 3)),
+        30 => Ok(("CANDLE_INTERVAL_30_MIN", 9)),
+        60 => Ok(("CANDLE_INTERVAL_HOUR", 4)),
+        120 => Ok(("CANDLE_INTERVAL_2_HOUR", 10)),
+        240 => Ok(("CANDLE_INTERVAL_4_HOUR", 11)),
         _ => anyhow::bail!("unsupported T-Bank interval"),
     }
+}
+
+pub(crate) fn interval(minutes: usize) -> anyhow::Result<&'static str> {
+    Ok(candle_intervals(minutes)?.0)
 }
 
 fn decode(
@@ -1157,7 +1167,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
 
 // A dropped discovery read may be repeated once. Never repeat an order
 // intent or an unknown operation, including on an ambiguous timeout.
-fn retry_discovery_transport(
+fn retry_read_transport(
     service: &str,
     method: &str,
     order_intent: bool,
@@ -1169,7 +1179,10 @@ fn retry_discovery_transport(
         && read_only
         && retries == 0
         && (class == RequestClass::Reference
-            || matches!(method, "GetOrderPrice" | "GetSandboxOrderPrice"))
+            || matches!(
+                method,
+                "GetCandles" | "GetOrderPrice" | "GetSandboxOrderPrice"
+            ))
         && matches!(
             error,
             HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_)
@@ -1824,7 +1837,7 @@ impl TBankClient {
                 .await;
             let response = match response {
                 Ok(response) => response,
-                Err(e) if retry_discovery_transport(service, method, order_intent, retries, &e) => {
+                Err(e) if retry_read_transport(service, method, order_intent, retries, &e) => {
                     retries += 1;
                     // Keep the execution pacer available for cancellation while this read waits.
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2003,6 +2016,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[rstest::rstest]
+    #[case("2-MINUTE", "CANDLE_INTERVAL_2_MIN", 6)]
+    #[case("3-MINUTE", "CANDLE_INTERVAL_3_MIN", 7)]
+    #[case("2-HOUR", "CANDLE_INTERVAL_2_HOUR", 10)]
+    #[case("4-HOUR", "CANDLE_INTERVAL_4_HOUR", 11)]
+    fn candle_repair_pages_preserve_the_stream_grid(
+        #[case] period: &str,
+        #[case] rest: &str,
+        #[case] stream: i32,
+    ) {
+        let mapping = BarMapping {
+            bar_type: format!("SBER.MOEX-{period}-LAST-EXTERNAL").parse().unwrap(),
+            ..mapping()
+        };
+        let minutes = mapping.minutes().unwrap();
+        assert_eq!(interval(minutes).unwrap(), rest);
+        assert_eq!(crate::market_stream::interval(minutes).unwrap(), stream);
+        let from: Timestamp = "2025-02-03T05:01:30Z".parse().unwrap();
+        let to: Timestamp = "2025-02-04T06:00:00Z".parse().unwrap();
+        let pages = history_windows(mapping, from, to, 3).unwrap();
+        let step = i128::try_from(minutes).unwrap() * 60_000_000_000;
+        assert_eq!(pages.len(), 3);
+
+        for pair in pages.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+            assert_eq!(pair[0].1.as_nanosecond() % step, 0);
+        }
+        assert!(history_windows(mapping, from, to, 2).is_err());
     }
 
     #[rstest::rstest]
@@ -2304,30 +2347,23 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn discovery_transport_retry_excludes_mutations_and_repeated_failures() {
+    fn read_transport_retry_excludes_mutations_and_repeated_failures() {
         let dropped = HttpClientError::TransportError("connection closed".into());
         let timeout = HttpClientError::TimeoutError("timeout".into());
 
         for (service, method) in [
+            ("MarketDataService", "GetCandles"),
             ("SandboxService", "GetSandboxOrderPrice"),
             ("OrdersService", "GetOrderPrice"),
             ("InstrumentsService", "BondBy"),
             ("InstrumentsService", "GetAccruedInterests"),
             ("InstrumentsService", "Bonds"),
         ] {
-            assert!(retry_discovery_transport(
-                service, method, false, 0, &dropped
-            ));
-            assert!(retry_discovery_transport(
-                service, method, false, 0, &timeout
-            ));
-            assert!(!retry_discovery_transport(
-                service, method, true, 0, &timeout
-            ));
-            assert!(!retry_discovery_transport(
-                service, method, false, 1, &dropped
-            ));
-            assert!(!retry_discovery_transport(
+            assert!(retry_read_transport(service, method, false, 0, &dropped));
+            assert!(retry_read_transport(service, method, false, 0, &timeout));
+            assert!(!retry_read_transport(service, method, true, 0, &timeout));
+            assert!(!retry_read_transport(service, method, false, 1, &dropped));
+            assert!(!retry_read_transport(
                 service,
                 method,
                 false,
@@ -2337,15 +2373,15 @@ mod tests {
         }
 
         for (service, method) in [
+            ("MarketDataService", "GetOrderBook"),
+            ("OrdersService", "GetCandles"),
             ("SandboxService", "PostSandboxOrder"),
             ("OrdersService", "ReplaceOrder"),
             ("OrdersService", "CancelOrder"),
             ("OperationsService", "GetBrokerReport"),
             ("InstrumentsService", "UnknownMethod"),
         ] {
-            assert!(!retry_discovery_transport(
-                service, method, false, 0, &timeout
-            ));
+            assert!(!retry_read_transport(service, method, false, 0, &timeout));
         }
     }
 

@@ -184,20 +184,9 @@ mod wire {
 }
 const EXCHANGE: i32 = 1;
 pub(crate) fn interval(minutes: usize) -> anyhow::Result<i32> {
-    match minutes {
-        1 => Ok(1),
-        2 => Ok(6),
-        3 => Ok(7),
-        5 => Ok(2),
-        10 => Ok(8),
-        15 => Ok(3),
-        30 => Ok(9),
-        60 => Ok(4),
-        120 => Ok(10),
-        240 => Ok(11),
-        _ => anyhow::bail!("unsupported candle stream interval"),
-    }
+    Ok(crate::tbank::candle_intervals(minutes)?.1)
 }
+
 fn decimal(q: Option<wire::Quotation>) -> anyhow::Result<Decimal> {
     let q = q.context("missing quotation")?;
     anyhow::ensure!(

@@ -1418,6 +1418,27 @@ def _candle_archive(
     return archive, digest, request, body, received
 
 
+@pytest.mark.parametrize("period", ["2-MINUTE", "3-MINUTE", "2-HOUR", "4-HOUR"])
+def test_candle_intervals_register_with_native_live_node(period: str) -> None:
+    """
+    Register recoverable intraday mappings without opening a network connection.
+    """
+    bar_type = BarType.from_str(f"SBER-TQBR.MOEX-{period}-LAST-EXTERNAL")
+    mapping = RussianBarMapping(bar_type, 2, 0, "10")
+    config = TBankDataClientConfig([(mapping, "share-uid")], "sandbox", "test-token")
+    trader = TraderId("BARS-001")
+    node = (
+        LiveNode.builder("INTRADAY", trader, Environment.SANDBOX)
+        .with_reconciliation(False)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    try:
+        assert node.trader_id == trader
+    finally:
+        node.dispose()
+
+
 def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
     """
     Decode a portable TBHIST01 record independently of the Rust archive writer.

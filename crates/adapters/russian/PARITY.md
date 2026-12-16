@@ -143,6 +143,12 @@ in `ts_init`, even when downloaded after the request interval. Only explicit
 
 ### Historical candles and receipt times
 
+T-Bank history, live closed bars and gap recovery share the same intraday
+intervals. Use external LAST bars of 1, 2, 3, 5, 10, 15 or 30 minutes or
+1, 2 or 4 hours. A transport interruption or timeout on an initial
+`GetCandles` request permits one retry of that page after two seconds.
+A malformed response fails validation without a transport retry.
+
 `TBankHistoryClient.bars` reads a single window of up to 12 hours.
 `bars_range` and `history` plan the entire interval before the first
 request. The caller sets `max_requests` between 1 and 1,000. The client
