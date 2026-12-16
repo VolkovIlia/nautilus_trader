@@ -2523,6 +2523,39 @@ def test_production_working_orders_require_bounded_capacity_and_exposure(
     assert not path.exists()
 
 
+@pytest.mark.parametrize(
+    ("age", "message"),
+    [
+        (0, "positive book age"),
+        (11, "positive book age"),
+        (10, "production repricing requires exposure limits"),
+    ],
+)
+def test_production_repricing_requires_window_and_exposure(
+    tmp_path: Path,
+    age: int,
+    message: str,
+) -> None:
+    """
+    Reject an invalid book age or missing risk budget before contacting the broker.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "orders.journal"
+    with pytest.raises(ValueError, match=message):
+        TBankProductionExecutionClientConfig.verify(
+            "test",
+            "test-token",
+            path,
+            [],
+            "[]",
+            [InstrumentId.from_str("TEST.MOEX")],
+            max_age_ns=10,
+            max_reprice_book_age_ns=age,
+        )
+    assert not path.exists()
+
+
 def test_production_cash_list_requires_explicit_multi_order_limits(tmp_path: Path) -> None:
     """
     Reject opt-in with a single working order before broker verification.

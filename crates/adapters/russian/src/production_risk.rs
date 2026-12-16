@@ -145,6 +145,20 @@ impl PurchaseCost {
 }
 
 impl ProductionAdmissionRisk {
+    pub(crate) fn validate_repricing(
+        window: u64,
+        max_age_ns: u64,
+        exposure: Option<CashExposureLimits>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=max_age_ns).contains(&window),
+            "production repricing requires a positive book age within max_age_ns"
+        );
+        exposure
+            .context("production repricing requires exposure limits")?
+            .validate()
+    }
+
     pub(crate) fn validate_lists(enabled: bool, per_instrument: usize) -> anyhow::Result<()> {
         anyhow::ensure!(
             !enabled || per_instrument >= 2,
@@ -386,6 +400,83 @@ pub(crate) mod tests {
             futures_margin: None,
         };
         (profile, snapshot, now)
+    }
+
+    #[rstest::rstest]
+    fn production_repricing_requires_consent_freshness_and_revised_budget() {
+        use nautilus_model::{
+            data::QuoteTick,
+            types::{Price, Quantity},
+        };
+
+        use crate::recovery::tests::{reopen_working, working_account, working_journal};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("repricing.jsonl");
+        drop(working_journal(&path, true));
+        let (profile, mut snapshot, now) = setup();
+        let strategy = profile.strategy_id;
+        let mut owner = reopen_working(&path, true, strategy, 1);
+        snapshot
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 5_000_000_000_000;
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        let original = prepared();
+        let (verified, terms) = fixture();
+        let mut order = PreparedOrder::prepare(
+            original.account(),
+            UUID4::new(),
+            original.client_order_id(),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10030, 2)),
+            15.into(),
+            5,
+        )
+        .unwrap();
+        let quote = QuoteTick::new_checked(
+            order.instrument(),
+            Price::from("100.30"),
+            Price::from("100.31"),
+            Quantity::from(10),
+            Quantity::from(10),
+            (now.as_u64() - 1).into(),
+            now,
+        )
+        .unwrap();
+        order.retain_reprice_book(original.request_id(), working_account(true), quote, now, 1);
+        order.validate_replacement(&original).unwrap();
+        let mut budget = PurchaseBudget {
+            proposed: PurchaseCost {
+                request: order.request_id(),
+                debit: 2_010_000_000_000,
+                fee: 4_000_000_000,
+            },
+            peers: Vec::new(),
+        };
+        let check =
+            |owner: &SandboxOrderClient, order: &PreparedOrder, at, budget: &PurchaseBudget| {
+                owner.check_production_risk(strategy, order, &snapshot, at, 2, Some(budget))
+            };
+        assert!(check(&owner, &order, now, &budget).is_err());
+        owner.max_reprice_book_age_ns = Some(2);
+        assert!(check(&owner, &order, now, &budget).is_err());
+        owner.max_reprice_book_age_ns = Some(1);
+        check(&owner, &order, now, &budget).unwrap();
+        assert!(check(&owner, &order, (now.as_u64() + 1).into(), &budget).is_err());
+        let mut foreign = order.clone();
+        foreign.retain_reprice_book(original.request_id(), working_account(false), quote, now, 1);
+        assert!(check(&owner, &foreign, now, &budget).is_err());
+        budget.proposed.debit += 1;
+        assert!(check(&owner, &order, now, &budget).is_err());
+        budget.proposed.debit -= 1;
+        budget.proposed.request = original.request_id();
+        assert!(check(&owner, &order, now, &budget).is_err());
     }
 
     #[rstest::rstest]

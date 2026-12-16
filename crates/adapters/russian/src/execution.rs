@@ -2139,6 +2139,19 @@ impl SandboxOrderClient {
                 .as_ref()
                 .context("missing production cash risk profile")?;
 
+            if order.has_reprice_book() {
+                let window = self
+                    .max_reprice_book_age_ns
+                    .context("production repricing disabled")?;
+                crate::production_risk::ProductionAdmissionRisk::validate_repricing(
+                    window,
+                    max_age_ns,
+                    risk.exposure,
+                )?;
+                order.verify_reprice_account(self.account_id()?)?;
+                order.verify_reprice_age(at, window)?;
+            }
+
             if order.production_bond_nominal().is_some() {
                 self.bond_reference(order.instrument(), at, Some(order.prepared_at()))?;
             }
@@ -2611,17 +2624,31 @@ impl SandboxOrderClient {
             .max_reprice_book_age_ns
             .filter(|_| revised.moves_toward_market(&original));
 
-        if reprice.is_some() {
+        if let Some(window) = reprice {
+            match self.environment() {
+                Environment::Sandbox => anyhow::ensure!(
+                    self.require_exchange_session,
+                    "missing sandbox session checks"
+                ),
+                Environment::Production => {
+                    let risk = self
+                        .risk
+                        .as_ref()
+                        .context("missing production cash risk profile")?;
+                    crate::production_risk::ProductionAdmissionRisk::validate_repricing(
+                        window,
+                        max_age_ns,
+                        risk.exposure,
+                    )?;
+                }
+            }
             let initial = self.journal.submission_intent(target)?;
             anyhow::ensure!(
-                self.environment() == Environment::Sandbox
-                    && self.require_exchange_session
-                    && matches!(
-                        manifest.family,
-                        crate::provider::InstrumentFamily::Share
-                            | crate::provider::InstrumentFamily::Fund
-                    )
-                    && working.is_none()
+                matches!(
+                    manifest.family,
+                    crate::provider::InstrumentFamily::Share
+                        | crate::provider::InstrumentFamily::Fund
+                ) && working.is_none()
                     && queued.is_none()
                     && self.journal.pending() == [target]
                     && initial.direct_submission().is_some()
@@ -2630,7 +2657,7 @@ impl SandboxOrderClient {
                     && crate::recovery::independent_day_limit(cached)
                     && !cached.is_reduce_only()
                     && revised.lots() == original.lots(),
-                "passive repricing requires one independent sandbox cash limit at unchanged size"
+                "passive repricing requires one independent cash limit at unchanged size"
             );
         } else {
             revised.validate_replacement(&original)?;
@@ -2772,7 +2799,7 @@ impl SandboxOrderClient {
                 .await?
                 .quote
                 .context("passive repricing requires a two-sided book")?;
-            revised.retain_reprice_book(target, quote, now(), window);
+            revised.retain_reprice_book(target, self.account_id()?, quote, now(), window);
         }
         let checked_at = now();
         anyhow::ensure!(
@@ -2797,6 +2824,10 @@ impl SandboxOrderClient {
             max_age_ns,
             estimate.as_ref(),
         )?;
+
+        if let Some(window) = reprice {
+            revised.verify_reprice_age(now(), window)?;
+        }
         admit()?;
         self.dispatch_replacement(target, revised, body, reduction)
             .await

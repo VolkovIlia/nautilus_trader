@@ -2723,13 +2723,13 @@ impl OrderJournal {
                 let initial = self.submission_intent(*target)?;
 
                 if order.has_reprice_book() {
+                    order.verify_reprice_account(self.report_account()?)?;
                     anyhow::ensure!(
-                        self.production_instrument.is_none()
-                            && matches!(record, Record::Replace { .. })
+                        matches!(record, Record::Replace { .. })
                             && pending == [*target]
                             && initial.direct_submission().is_some()
                             && initial.terms_id() == order.terms_id(),
-                        "passive replacement requires an exclusive direct sandbox order"
+                        "passive replacement requires an exclusive direct cash order"
                     );
                 }
 

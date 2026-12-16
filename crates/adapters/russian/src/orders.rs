@@ -439,6 +439,9 @@ impl BracketSubmission {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RepriceBook {
+    // Older books were only admitted by the sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<AccountId>,
     target: UUID4,
     quote: QuoteTick,
     checked_at: UnixNanos,
@@ -1503,14 +1506,46 @@ impl PreparedOrder {
         self.reprice_book.is_some()
     }
 
+    pub(crate) fn verify_reprice_account(&self, account: AccountId) -> anyhow::Result<()> {
+        let book = self
+            .reprice_book
+            .as_ref()
+            .context("missing replacement book")?;
+        let retained = match book.account_id {
+            Some(id) => id,
+            None => Environment::Sandbox.account_id(&self.account)?,
+        };
+        anyhow::ensure!(account == retained, "replacement book account mismatch");
+        Ok(())
+    }
+
+    pub(crate) fn verify_reprice_age(&self, at: UnixNanos, window: u64) -> anyhow::Result<()> {
+        let book = self
+            .reprice_book
+            .as_ref()
+            .context("missing replacement book")?;
+        anyhow::ensure!(
+            book.max_age_ns == window
+                && book.checked_at <= at
+                && at
+                    .as_u64()
+                    .checked_sub(book.quote.ts_event.as_u64())
+                    .is_some_and(|age| age <= window),
+            "replacement book outside authorized window"
+        );
+        Ok(())
+    }
+
     pub(crate) fn retain_reprice_book(
         &mut self,
         target: UUID4,
+        account_id: AccountId,
         quote: QuoteTick,
         checked_at: UnixNanos,
         max_age_ns: u64,
     ) {
         self.reprice_book = Some(Box::new(RepriceBook {
+            account_id: Some(account_id),
             target,
             quote,
             checked_at,
@@ -4745,7 +4780,13 @@ pub(crate) mod tests {
             13.into(),
         )
         .unwrap();
-        revised.retain_reprice_book(original.request_id, quote, 14.into(), 2);
+        revised.retain_reprice_book(
+            original.request_id,
+            Environment::Sandbox.account_id("account").unwrap(),
+            quote,
+            14.into(),
+            2,
+        );
         revised.validate_replacement(&original).unwrap();
         let raw = serde_json::to_vec(&revised).unwrap();
         let decoded: PreparedOrder = serde_json::from_slice(&raw).unwrap();
@@ -4776,12 +4817,17 @@ pub(crate) mod tests {
     #[rstest::rstest]
     fn passive_replacement_journal_checks_submission_and_replays_lost_reply(
         #[values(false, true)] direct: bool,
+        #[values(false, true)] production: bool,
     ) {
-        use crate::order_journal::OrderJournal;
+        use crate::{
+            order_journal::OrderJournal,
+            recovery::tests::{working_account, working_journal},
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("passive.jsonl");
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut journal = working_journal(&path, production);
+        let account = working_account(production);
         let mut original = prepared();
         let mut revised = original.clone();
         revised.request_id = UUID4::new();
@@ -4799,7 +4845,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let target = original.request_id;
-        revised.retain_reprice_book(target, quote, 18.into(), 2);
+        revised.retain_reprice_book(target, account, quote, 18.into(), 2);
         assert!(journal.admit_submit(revised.clone()).is_err());
 
         if direct {
@@ -4808,7 +4854,7 @@ pub(crate) mod tests {
                 "S-001".into(),
                 original.instrument,
                 original.client_order_id,
-                Environment::Sandbox.account_id("account").unwrap(),
+                account,
                 UUID4::new(),
                 12.into(),
                 12.into(),
@@ -4830,6 +4876,17 @@ pub(crate) mod tests {
                 order_date: Some(13.into()),
             })
             .unwrap();
+        let mut wrong = revised.clone();
+        wrong.reprice_book.as_mut().unwrap().account_id = Some(working_account(!production));
+        assert!(journal.admit_replace(target, wrong).is_err());
+        let mut legacy = revised.clone();
+        legacy.reprice_book.as_mut().unwrap().account_id = None;
+
+        if production {
+            assert!(journal.admit_replace(target, legacy).is_err());
+        } else {
+            legacy.verify_reprice_account(account).unwrap();
+        }
         let result = journal.admit_replace(target, revised.clone());
 
         if !direct {
@@ -4839,7 +4896,9 @@ pub(crate) mod tests {
         }
         result.unwrap();
         drop(journal);
-        let reopened = OrderJournal::reopen(&path, "account").unwrap();
+        let reopened =
+            OrderJournal::reopen_scoped(&path, "account", production.then_some(revised.instrument))
+                .unwrap();
         assert_eq!(reopened.unconfirmed_replacement(), Some(revised.request_id));
         assert_eq!(reopened.order(revised.request_id), Some(&revised));
         drop(reopened);
@@ -4847,7 +4906,10 @@ pub(crate) mod tests {
         let stale = contents.replace(r#""max_age_ns":2"#, r#""max_age_ns":1"#);
         assert_ne!(contents, stale);
         std::fs::write(&path, stale).unwrap();
-        assert!(OrderJournal::reopen(&path, "account").is_err());
+        assert!(
+            OrderJournal::reopen_scoped(&path, "account", production.then_some(revised.instrument))
+                .is_err()
+        );
     }
 
     pub(crate) fn prepared() -> PreparedOrder {

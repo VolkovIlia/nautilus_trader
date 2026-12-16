@@ -874,8 +874,8 @@ before requesting another change to that order.
 
 For T-Bank shares, funds and production fixed-nominal RUB bonds the cash
 client converts native units to whole lots. A quantity-only change keeps the previous price. By default a new price
-must decrease for a buy or increase for a sale. A standalone sandbox share
-or fund order can opt into [passive changes](#passive-limit-changes-in-the-sandbox)
+must decrease for a buy or increase for a sale. A standalone share
+or fund order can opt into [passive changes](#passive-limit-changes)
 at unchanged size. The client checks the
 current venue ID, unfilled DAY order, active inventory and private streams.
 An increase must fit the broker's own-funds limit for the full new order
@@ -1575,13 +1575,28 @@ short permission or change cancellation rules. The default preserves
 ordinary sandbox admission. Existing mandatory checks for releases,
 production and scoped replacements cannot be disabled by this option.
 
-## Passive limit changes in the sandbox
+## Passive limit changes
 
-For shares and funds, set `max_reprice_book_age_ns=5_000_000_000` on
+In the sandbox, set `max_reprice_book_age_ns=5_000_000_000` on
 `TBankSandboxExecutionClientConfig` or use `config.with_passive_repricing(5_000_000_000)?`
 in Rust. The window must be positive and at most `max_age_ns`. This also
 enables exchange session checks. The default keeps the existing restriction
 on price changes toward the market.
+
+In production, pass `max_reprice_book_age_ns` to
+`TBankProductionExecutionClientConfig.verify` alongside `risk_profile_json`
+and `exposure_limits_json`. In Rust, use
+`config.with_passive_repricing(profile, exposure, total, per_instrument, allow_order_lists, window_ns)?`.
+The profile must cover at least one share or fund in the authorized order
+scope. A bond in the same inventory keeps its existing price restrictions.
+This setting preserves order count and list limits. Price changes toward the
+market require exclusive use of the account even with a higher order cap.
+The production route rechecks the strategy, Moscow day, position limits and
+equity floor including commission. Purchases also require sufficient per-order
+and gross exposure headroom. New journal entries bind the quote to the native
+account. Older unbound quotes are valid only in sandbox journals. Recovery
+and cancellation do not require enabling repricing. Production admission and
+replay have local test coverage. Broker acceptance in production is unverified.
 
 Use ordinary `Strategy.modify_order` on a single unfilled DAY limit with
 unchanged quantity. Lists, linked orders, emulator releases, algorithms,

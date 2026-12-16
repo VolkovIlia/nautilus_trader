@@ -3030,6 +3030,22 @@ pub fn validate_production_scope(
     Ok(())
 }
 
+pub(crate) fn validate_production_reprice_scope<'a>(
+    inventory: impl IntoIterator<Item = &'a InstrumentManifest>,
+    scope: &[InstrumentId],
+    profile: &ProductionCashRisk,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        inventory.into_iter().any(|item| matches!(
+            item.family,
+            InstrumentFamily::Share | InstrumentFamily::Fund
+        ) && scope.contains(&item.mapping.instrument)
+            && profile.limits.contains_key(&item.mapping.instrument)),
+        "passive repricing requires a profiled share or fund"
+    );
+    Ok(())
+}
+
 /// Production spot execution with an explicit order scope.
 /// The reconciliation inventory must include every holding on the broker account.
 #[derive(Clone, Debug)]
@@ -3045,6 +3061,7 @@ pub struct TBankProductionExecutionConfig {
 
 #[derive(Debug)]
 struct ProfiledProductionConfig {
+    max_reprice_book_age_ns: Option<u64>,
     execution: TBankProductionExecutionConfig,
     risk: crate::production_risk::ProductionAdmissionRisk,
 }
@@ -3167,13 +3184,13 @@ impl TBankProductionExecutionConfig {
         max_working_orders: usize,
         max_working_orders_per_instrument: usize,
     ) -> Box<dyn ClientConfig> {
-        self.profiled_orders(
+        Box::new(self.profiled_orders(
             profile,
             exposure,
             max_working_orders,
             max_working_orders_per_instrument,
             false,
-        )
+        ))
     }
 
     /// Opt in to sequential production DAY limit lists for shares and funds.
@@ -3187,13 +3204,65 @@ impl TBankProductionExecutionConfig {
         max_working_orders: usize,
         max_working_orders_per_instrument: usize,
     ) -> Box<dyn ClientConfig> {
-        self.profiled_orders(
+        Box::new(self.profiled_orders(
             profile,
             Some(exposure),
             max_working_orders,
             max_working_orders_per_instrument,
             true,
-        )
+        ))
+    }
+
+    /// Enable same-side price changes for a sole unfilled share or fund DAY limit.
+    /// The order count and list policy still govern all other submissions.
+    ///
+    /// # Errors
+    /// Returns an error if the book window, exposure, order limits or equity scope are invalid.
+    pub fn with_passive_repricing(
+        self,
+        profile: ProductionCashRisk,
+        exposure: crate::production_risk::CashExposureLimits,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
+        max_reprice_book_age_ns: u64,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        use crate::production_risk::ProductionAdmissionRisk;
+
+        ProductionAdmissionRisk::validate_capacity(
+            max_working_orders,
+            max_working_orders_per_instrument,
+            Some(exposure),
+        )?;
+        ProductionAdmissionRisk::validate_lists(
+            allow_order_lists,
+            max_working_orders_per_instrument,
+        )?;
+        ProductionAdmissionRisk::validate_repricing(
+            max_reprice_book_age_ns,
+            self.max_age_ns,
+            Some(exposure),
+        )?;
+        let scope = std::iter::once(self.instrument)
+            .chain(self.additional_instruments.iter().copied())
+            .collect::<Vec<_>>();
+        validate_production_reprice_scope(
+            self.reconciliation
+                .instruments
+                .iter()
+                .map(|item| &item.manifest),
+            &scope,
+            &profile,
+        )?;
+        let mut config = self.profiled_orders(
+            profile,
+            Some(exposure),
+            max_working_orders,
+            max_working_orders_per_instrument,
+            allow_order_lists,
+        );
+        config.max_reprice_book_age_ns = Some(max_reprice_book_age_ns);
+        Ok(Box::new(config))
     }
 
     fn profiled_orders(
@@ -3203,8 +3272,9 @@ impl TBankProductionExecutionConfig {
         max_working_orders: usize,
         max_working_orders_per_instrument: usize,
         allow_order_lists: bool,
-    ) -> Box<dyn ClientConfig> {
-        Box::new(ProfiledProductionConfig {
+    ) -> ProfiledProductionConfig {
+        ProfiledProductionConfig {
+            max_reprice_book_age_ns: None,
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
                 allow_order_lists,
@@ -3213,7 +3283,7 @@ impl TBankProductionExecutionConfig {
                 max_working_orders,
                 max_working_orders_per_instrument,
             },
-        })
+        }
     }
 
     /// Creates a new journal bound to the production account and configured instrument.
@@ -3249,15 +3319,20 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-        let (config, risk) =
+        let (config, risk, reprice) =
             if let Some(profiled) = config.as_any().downcast_ref::<ProfiledProductionConfig>() {
-                (&profiled.execution, Some(profiled.risk.clone()))
+                (
+                    &profiled.execution,
+                    Some(profiled.risk.clone()),
+                    profiled.max_reprice_book_age_ns,
+                )
             } else {
                 (
                     config
                         .as_any()
                         .downcast_ref::<TBankProductionExecutionConfig>()
                         .context("expected TBankProductionExecutionConfig")?,
+                    None,
                     None,
                 )
             };
@@ -3297,7 +3372,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         {
             bond.production_bond_nominal()?;
         }
-        let owner = SandboxOrderClient::reopen_production(
+        let mut owner = SandboxOrderClient::reopen_production(
             &broker.journal_path,
             &broker.broker_account,
             broker.token.clone(),
@@ -3305,6 +3380,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             config.instrument,
             risk,
         )?;
+        owner.max_reprice_book_age_ns = reprice;
         anyhow::ensure!(
             owner.journal().production_scope().iter().all(|id| broker
                 .instruments
@@ -3495,6 +3571,74 @@ mod tests {
         assert_eq!(production.equity_order_scope(), vec![instrument]);
         production.additional_instruments.push(fund_id);
         assert_eq!(production.equity_order_scope(), vec![instrument, fund_id]);
+    }
+
+    #[rstest]
+    fn production_repricing_preserves_explicit_order_controls() {
+        use crate::production_risk::{CashExposureLimits, tests::setup};
+
+        let (verified, terms) = crate::orders::tests::fixture();
+        let (risk, _, _) = setup();
+        let mut execution = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: risk.broker_account.clone(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            instrument: terms.instrument,
+            terms: vec![terms],
+            additional_instruments: vec![],
+            max_age_ns: 10,
+        };
+        let exposure = CashExposureLimits {
+            max_purchase_rub_nanos: 100,
+            max_gross_exposure_rub_nanos: 200,
+        };
+        let base = execution
+            .clone()
+            .with_risk_and_exposure(risk.clone(), Some(exposure));
+        assert!(
+            base.as_any()
+                .downcast_ref::<ProfiledProductionConfig>()
+                .unwrap()
+                .max_reprice_book_age_ns
+                .is_none()
+        );
+
+        for (total, each, lists, window) in [
+            (1, 1, false, 0),
+            (1, 1, false, 11),
+            (2, 1, true, 1),
+            (1, 2, false, 1),
+        ] {
+            assert!(
+                execution
+                    .clone()
+                    .with_passive_repricing(risk.clone(), exposure, total, each, lists, window)
+                    .is_err()
+            );
+        }
+        let config = execution
+            .clone()
+            .with_passive_repricing(risk.clone(), exposure, 3, 2, true, 10)
+            .unwrap();
+        let config = config
+            .as_any()
+            .downcast_ref::<ProfiledProductionConfig>()
+            .unwrap();
+        assert_eq!(config.max_reprice_book_age_ns, Some(10));
+        assert!(config.risk.allow_order_lists);
+        assert_eq!(config.risk.max_working_orders, 3);
+        assert_eq!(config.risk.max_working_orders_per_instrument, 2);
+        execution.reconciliation.instruments[0].manifest.family = InstrumentFamily::Bond;
+        assert!(
+            execution
+                .with_passive_repricing(risk, exposure, 1, 1, false, 1)
+                .is_err()
+        );
     }
 
     #[cfg(feature = "production-node")]
