@@ -1871,6 +1871,14 @@ before replay. A rejected order gets no inferred acceptance. Replay makes
 no submission RPC. Other adapters opt out by default. Older journal records
 remain readable but cannot supply a missing submission event.
 
+For cash accounts, recovery compares the released order type, time in
+force, side, quantity and limit price with the original journal request.
+It uses the initialization immediately preceding the release, so a later
+replacement does not change the comparison. If the cache already contains
+a submission, its event ID and release reference must match the journal
+even for a canceled IOC with partial fills. An interrupted release can
+still recover the missing submission from the journal.
+
 An unresolved release blocks new submissions and replacements on the affected
 client. Queries and cancellation of known orders retain their usual checks.
 Keep the cache and journal, inspect the logged client order IDs and compare

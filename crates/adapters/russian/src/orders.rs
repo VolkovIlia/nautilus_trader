@@ -4969,11 +4969,13 @@ pub(crate) mod tests {
     #[case::late_fee(false, true)]
     fn cancelled_ioc_recovers_only_executed_lots(
         #[values(false, true)] production: bool,
+        #[values(false, true)] conditional: bool,
         #[case] private_first: bool,
         #[case] late_fee: bool,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::events::OrderReleased;
 
         use crate::{
             execution_client::{TBankReconciliationClient, TBankReconciliationConfig},
@@ -5002,7 +5004,42 @@ pub(crate) mod tests {
         );
         let mut order =
             PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
-        order.initial_submission_event(&cmd, account, None, 12.into());
+        let (native, release_id) = if conditional {
+            let trigger = OrderTestBuilder::new(OrderType::StopLimit)
+                .client_order_id(native.client_order_id())
+                .instrument_id(terms.instrument)
+                .side(side)
+                .quantity(Quantity::from(30))
+                .price(Price::from("100.25"))
+                .trigger_price(Price::from("100.25"))
+                .emulation_trigger(TriggerType::BidAsk)
+                .time_in_force(TimeInForce::Ioc)
+                .build();
+            let mut leg = native.init_event().clone();
+            leg.trigger_instrument_id = Some(terms.instrument);
+            let release = OrderReleased::new(
+                native.trader_id(),
+                native.strategy_id(),
+                terms.instrument,
+                native.client_order_id(),
+                Price::from("100.25"),
+                UUID4::new(),
+                10.into(),
+                10.into(),
+            );
+            let events = vec![
+                OrderEventAny::Initialized(trigger.init_event().clone()),
+                OrderEventAny::Initialized(leg),
+                OrderEventAny::Released(release),
+            ];
+            (
+                OrderAny::from_events(events).unwrap(),
+                Some(release.event_id),
+            )
+        } else {
+            (native, None)
+        };
+        let submitted = order.initial_submission_event(&cmd, account, release_id, 12.into());
         let request = order.request_id();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ioc.jsonl");
@@ -5238,6 +5275,46 @@ pub(crate) mod tests {
                 |f| f.last_qty == Quantity::from(10) && f.commission == Money::from("0.25 RUB")
             )
         );
+
+        if conditional {
+            let cache = cash_cache(&verified, client, account);
+            cache
+                .borrow_mut()
+                .add_order(native.clone(), None, Some(client), false)
+                .unwrap();
+            let verify = |candidate: &OrderAny| {
+                crate::recovery::verify_retained_cash_submission(
+                    &journal,
+                    request,
+                    candidate,
+                    &cache.borrow(),
+                    native.trader_id(),
+                    client,
+                    account,
+                )
+            };
+            let mut repriced = native.events_ref().to_vec();
+            for event in &mut repriced {
+                if let OrderEventAny::Initialized(init) = event {
+                    init.price = Some(Price::from("100.50"));
+                }
+            }
+            assert!(verify(&OrderAny::from_events(repriced).unwrap()).is_err());
+            verify(&native).unwrap();
+            let mut wrong = native.clone();
+            let mut foreign = submitted;
+            foreign.causation_id = Some(UUID4::new());
+            wrong.apply(OrderEventAny::Submitted(foreign)).unwrap();
+            assert!(verify(&wrong).is_err());
+            let mut other = native.clone();
+            foreign = submitted;
+            foreign.event_id = UUID4::new();
+            other.apply(OrderEventAny::Submitted(foreign)).unwrap();
+            assert!(verify(&other).is_err());
+            let mut accepted = native.clone();
+            accepted.apply(OrderEventAny::Submitted(submitted)).unwrap();
+            verify(&accepted).unwrap();
+        }
         drop(journal);
 
         if !production && side == OrderSide::Buy {
@@ -5280,6 +5357,28 @@ pub(crate) mod tests {
                 let cache = cache.borrow();
                 let recovered = cache.order(&id).unwrap();
                 assert_eq!(recovered.status(), OrderStatus::Canceled);
+                assert_eq!(
+                    recovered
+                        .events_ref()
+                        .iter()
+                        .filter(|e| matches!(e, OrderEventAny::Submitted(_)))
+                        .count(),
+                    1
+                );
+                assert!(
+                    recovered
+                        .events_ref()
+                        .contains(&OrderEventAny::Submitted(submitted))
+                );
+                crate::recovery::verify_cash_submission(
+                    &order,
+                    &recovered,
+                    &cache,
+                    submitted.trader_id,
+                    client,
+                    account,
+                )
+                .unwrap();
                 assert_eq!(recovered.filled_qty(), Quantity::from(20));
                 let position = cache.position_for_order(&id).unwrap();
                 assert_eq!(position.trade_ids().len(), 2);

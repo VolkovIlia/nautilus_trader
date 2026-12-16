@@ -3009,6 +3009,7 @@ class _ImmediateCashLimit(Strategy):
     instrument_id: InstrumentId
     tif: TimeInForce
     submitted: bool
+    conditional: bool
 
     def on_start(self) -> None:
         self.submitted = False
@@ -3021,6 +3022,22 @@ class _ImmediateCashLimit(Strategy):
             return
 
         self.submitted = True
+
+        if self.conditional:
+            self.submit_order(
+                self.order_factory.stop_limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(30),
+                    price=Price.from_str("100.00"),
+                    trigger_price=Price.from_str("99.75"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=self.tif,
+                ),
+            )
+            return
+
         self.submit_order(
             self.order_factory.limit(
                 self.instrument_id,
@@ -3032,6 +3049,7 @@ class _ImmediateCashLimit(Strategy):
         )
 
 
+@pytest.mark.parametrize("conditional", [False, True])
 @pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("family", ["share", "fund"])
@@ -3042,6 +3060,7 @@ def test_cash_immediate_limit_partial_depth(
     family: str,
     tif: TimeInForce,
     split: bool,
+    conditional: bool,
 ) -> None:
     """
     Check IOC and FOK fills across price levels before fresh liquidity arrives.
@@ -3077,6 +3096,25 @@ def test_cash_immediate_limit_partial_depth(
         deltas.extend(book.to_deltas(depth.ts_event, depth.ts_init).deltas)
     catalog.write_order_book_deltas(deltas)
 
+    streams = [NautilusDataType.OrderBookDelta]
+    if conditional:
+        streams.append(NautilusDataType.QuoteTick)
+        size = Quantity.from_int(10 if split else 20)
+        catalog.write_quotes(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.00"),
+                    Price.from_str("99.75" if split and ts == 215 else "100.00"),
+                    Quantity.from_int(30),
+                    size if ts == 215 else Quantity.from_int(30),
+                    ts,
+                    ts,
+                )
+                for ts in (215, 315)
+            ],
+        )
+
     config = BacktestRunConfig(
         venues=[
             BacktestVenueConfig(
@@ -3095,10 +3133,11 @@ def test_cash_immediate_limit_partial_depth(
         ],
         data=[
             BacktestDataConfig(
-                data_type=NautilusDataType.OrderBookDelta,
+                data_type=stream,
                 catalog=DataCatalogConfig(path=str(tmp_path)),
                 instrument_id=equity.id,
-            ),
+            )
+            for stream in streams
         ],
         engine=BacktestEngineConfig(
             bypass_logging=True,
@@ -3116,12 +3155,15 @@ def test_cash_immediate_limit_partial_depth(
         strategy = _ImmediateCashLimit(StrategyConfig())
         strategy.instrument_id = equity.id
         strategy.tif = tif
+        strategy.conditional = conditional
         node.add_strategy(config.id, strategy)
         assert len(node.run()) == 1
         (order,) = strategy.cache.orders()
         assert order.status == (OrderStatus.FILLED if split else OrderStatus.CANCELED)
         assert order.time_in_force == tif
-        assert order.ts_closed == 210
+        assert order.ts_closed == (215 if conditional else 210)
+        if conditional:
+            assert [e.ts_event for e in order.events() if isinstance(e, OrderReleased)] == [215]
         account = strategy.cache.account_for_venue(equity.id.venue)
         assert account.balance_locked(rub).as_decimal() == 0
         fills = [event for event in order.events() if isinstance(event, OrderFilled)]

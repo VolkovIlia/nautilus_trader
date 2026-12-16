@@ -2199,6 +2199,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     .context("missing retained cash request")?;
                 let intent = inner.journal().submission_intent(id)?;
                 if intent.direct_submission().is_some()
+                    || intent.release_submission().is_some()
                     || intent.bracket_submission.is_some()
                     || intent.list_submission().is_some()
                 {
