@@ -422,42 +422,48 @@ impl Worker {
             "cash peer closed during replacement"
         );
         owner.journal().verify_working_limits(&pending)?;
-        let mut retries = 1;
-        let (balance, event) = loop {
-            owner = self.health.after_private_writes(owner).await?;
-            anyhow::ensure!(
-                owner.journal().pending() == pending,
-                "cash replacement group changed before reconciliation"
-            );
-            self.financial_source.verify_membership(owner.journal())?;
-            owner.journal().verify_working_limits(&pending)?;
-            let refreshed = owner
-                .refresh_active_cash(
-                    &self.instruments,
-                    self.financial_source,
-                    &positions,
-                    &group.native,
-                    self.max_age,
-                    self.pages,
-                )
-                .await?;
-            anyhow::ensure!(
-                owner.journal().pending() == pending,
-                "cash replacement group changed"
-            );
-            owner.journal().verify_working_limits(&pending)?;
+        // A broker can publish the old cancellation and the new acceptance
+        // in separate bursts. Retry only the read, within the original deadline.
+        let remaining = command_time_left(
+            cmd.ts_init,
+            get_atomic_clock_realtime().get_time_ns(),
+            self.max_age,
+        )?;
+        let (owner, (balance, event)) = tokio::time::timeout(remaining, async {
+            loop {
+                owner = self.health.after_private_writes(owner).await?;
+                if self.health.cash_read_pending(self.financial_source)? {
+                    continue;
+                }
+                anyhow::ensure!(
+                    owner.journal().pending() == pending,
+                    "cash replacement group changed before reconciliation"
+                );
+                self.financial_source.verify_membership(owner.journal())?;
+                owner.journal().verify_working_limits(&pending)?;
+                let refreshed = owner
+                    .refresh_active_cash(
+                        &self.instruments,
+                        self.financial_source,
+                        &positions,
+                        &group.native,
+                        self.max_age,
+                        self.pages,
+                    )
+                    .await?;
+                anyhow::ensure!(
+                    owner.journal().pending() == pending,
+                    "cash replacement group changed"
+                );
+                owner.journal().verify_working_limits(&pending)?;
 
-            if self.health.is_current(self.financial_source) {
-                break refreshed;
+                if !self.health.cash_read_pending(self.financial_source)? {
+                    return Ok::<_, anyhow::Error>((owner, refreshed));
+                }
             }
-            // Discard a wallet read raced by another private observation.
-            // Only the read can be repeated, never the replacement RPC.
-            anyhow::ensure!(
-                retries > 0,
-                "private observations changed during cash refresh"
-            );
-            retries -= 1;
-        };
+        })
+        .await
+        .context("cash refresh exceeded replacement deadline")??;
 
         if let Some(event) = event {
             self.sender

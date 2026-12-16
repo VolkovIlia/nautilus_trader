@@ -449,7 +449,14 @@ pub(crate) mod tests {
             now,
         )
         .unwrap();
-        order.retain_reprice_book(original.request_id(), working_account(true), quote, now, 1);
+        order.retain_reprice_book(
+            original.request_id(),
+            &[original.request_id()],
+            working_account(true),
+            quote,
+            now,
+            1,
+        );
         order.validate_replacement(&original).unwrap();
         let mut budget = PurchaseBudget {
             proposed: PurchaseCost {
@@ -470,7 +477,14 @@ pub(crate) mod tests {
         check(&owner, &order, now, &budget).unwrap();
         assert!(check(&owner, &order, (now.as_u64() + 1).into(), &budget).is_err());
         let mut foreign = order.clone();
-        foreign.retain_reprice_book(original.request_id(), working_account(false), quote, now, 1);
+        foreign.retain_reprice_book(
+            original.request_id(),
+            &[original.request_id()],
+            working_account(false),
+            quote,
+            now,
+            1,
+        );
         assert!(check(&owner, &foreign, now, &budget).is_err());
         budget.proposed.debit += 1;
         assert!(check(&owner, &order, now, &budget).is_err());

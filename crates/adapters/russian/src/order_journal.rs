@@ -2724,12 +2724,14 @@ impl OrderJournal {
 
                 if order.has_reprice_book() {
                     order.verify_reprice_account(self.report_account()?)?;
+                    order.verify_reprice_inventory(&pending)?;
                     anyhow::ensure!(
                         matches!(record, Record::Replace { .. })
-                            && pending == [*target]
-                            && initial.direct_submission().is_some()
+                            && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
+                            && (initial.direct_submission().is_some()
+                                || initial.list_submission().is_some())
                             && initial.terms_id() == order.terms_id(),
-                        "passive replacement requires an exclusive direct cash order"
+                        "passive replacement requires an independent cash order"
                     );
                 }
 

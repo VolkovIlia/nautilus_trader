@@ -596,6 +596,7 @@ mod tests {
         #[values(1, 2)] dispatched: usize,
         #[values(false, true)] production: bool,
         #[values(None, Some(0), Some(1))] reduce_at: Option<usize>,
+        #[values(false, true)] passive: bool,
     ) {
         let (mut verified, terms) = fixture();
         verified.manifest.family = family;
@@ -768,6 +769,12 @@ mod tests {
                 .try_order_owned(&legs[0].client_order_id)
                 .unwrap();
             let reducing = reduce_at == Some(index);
+            let toward = passive && !reducing;
+            let price = if toward {
+                ["100.30", "100.35"][index]
+            } else {
+                price
+            };
             let command = ModifyOrder::new(
                 trader,
                 Some(client),
@@ -809,10 +816,9 @@ mod tests {
             .unwrap();
             assert!(journal.admit_replace(target, invalid).is_err());
             assert!(journal.unconfirmed_replacement().is_none());
-            let revised = journal
-                .order(target)
-                .unwrap()
-                .prepare_replacement(
+            let original = journal.order(target).unwrap();
+            let mut revised = original
+                .replacement_candidate(
                     &command,
                     &order,
                     &config.instruments[0],
@@ -820,6 +826,49 @@ mod tests {
                     at.into(),
                     30,
                 )
+                .unwrap();
+
+            if toward {
+                use nautilus_model::data::QuoteTick;
+
+                assert!(revised.validate_replacement(original).is_err());
+                let quote = QuoteTick::new_checked(
+                    terms.instrument,
+                    Price::from("100.35"),
+                    Price::from("100.40"),
+                    Quantity::from(20),
+                    Quantity::from(20),
+                    at.into(),
+                    at.into(),
+                )
+                .unwrap();
+                let mut wrong = revised.clone();
+                wrong.retain_reprice_book(
+                    target,
+                    &[target, UUID4::new()],
+                    account,
+                    quote,
+                    at.into(),
+                    5,
+                );
+                assert!(journal.admit_replace(target, wrong).is_err());
+
+                if dispatched == 2 {
+                    let mut missing = revised.clone();
+                    missing.retain_reprice_book(target, &[target], account, quote, at.into(), 5);
+                    assert!(journal.admit_replace(target, missing).is_err());
+                }
+                revised.retain_reprice_book(
+                    target,
+                    &journal.pending(),
+                    account,
+                    quote,
+                    at.into(),
+                    5,
+                );
+            }
+            revised
+                .validate_replacement(journal.order(target).unwrap())
                 .unwrap();
             let request = revised.request_id();
             let list = order.order_list_id().unwrap();

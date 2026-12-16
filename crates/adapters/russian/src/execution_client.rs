@@ -2794,7 +2794,7 @@ impl TBankSandboxExecutionConfig {
         }
     }
 
-    /// Allow a standalone share or fund limit to move toward the market
+    /// Allow an independent share or fund limit to move toward the market
     /// within the same side of a fresh book. Also require exchange trading.
     ///
     /// # Errors
@@ -3213,7 +3213,7 @@ impl TBankProductionExecutionConfig {
         ))
     }
 
-    /// Enable same-side price changes for a sole unfilled share or fund DAY limit.
+    /// Enable same-side price changes for independent unfilled share or fund DAY limits.
     /// The order count and list policy still govern all other submissions.
     ///
     /// # Errors

@@ -442,6 +442,10 @@ struct RepriceBook {
     // Older books were only admitted by the sandbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_id: Option<AccountId>,
+    // Journal order is deterministic. A successor must replace exactly one
+    // request in the inventory observed before this dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    peers: Vec<UUID4>,
     target: UUID4,
     quote: QuoteTick,
     checked_at: UnixNanos,
@@ -1536,9 +1540,28 @@ impl PreparedOrder {
         Ok(())
     }
 
+    pub(crate) fn verify_reprice_inventory(&self, pending: &[UUID4]) -> anyhow::Result<()> {
+        let book = self
+            .reprice_book
+            .as_ref()
+            .context("missing replacement book")?;
+        anyhow::ensure!(
+            pending.contains(&book.target)
+                && (book.account_id.is_some() || pending.len() == 1)
+                && book
+                    .peers
+                    .iter()
+                    .copied()
+                    .eq(pending.iter().copied().filter(|id| *id != book.target)),
+            "replacement book differs from working inventory"
+        );
+        Ok(())
+    }
+
     pub(crate) fn retain_reprice_book(
         &mut self,
         target: UUID4,
+        pending: &[UUID4],
         account_id: AccountId,
         quote: QuoteTick,
         checked_at: UnixNanos,
@@ -1546,6 +1569,7 @@ impl PreparedOrder {
     ) {
         self.reprice_book = Some(Box::new(RepriceBook {
             account_id: Some(account_id),
+            peers: pending.iter().copied().filter(|id| *id != target).collect(),
             target,
             quote,
             checked_at,
@@ -4782,6 +4806,7 @@ pub(crate) mod tests {
         .unwrap();
         revised.retain_reprice_book(
             original.request_id,
+            &[original.request_id],
             Environment::Sandbox.account_id("account").unwrap(),
             quote,
             14.into(),
@@ -4845,7 +4870,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let target = original.request_id;
-        revised.retain_reprice_book(target, account, quote, 18.into(), 2);
+        revised.retain_reprice_book(target, &[target], account, quote, 18.into(), 2);
         assert!(journal.admit_submit(revised.clone()).is_err());
 
         if direct {

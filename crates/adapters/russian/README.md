@@ -381,7 +381,7 @@ The sandbox execution client handles single market and limit orders, scoped
 order and account queries, and cancellation of retained orders. It can replace
 an unfilled DAY limit repeatedly. A standalone order can change size in
 whole lots. By default a new price must move away from the market.
-For an independent order at unchanged size, the sandbox also supports
+For independent orders at unchanged size, the sandbox also supports
 [passive changes toward the market](PARITY.md#passive-limit-changes).
 Each replacement
 requires a confirmed predecessor. The journal stores a fresh idempotency key
@@ -485,7 +485,7 @@ permits one active order across the account. Margin can remain enabled on the ac
 A share, fund or fixed-nominal RUB bond replacement can change the quantity of a standalone order, move the limit
 away from the market, or do both. With an explicit profile and exposure limits,
 shares and funds can also opt into [passive changes](PARITY.md#passive-limit-changes)
-toward the market when only one order is active and its quantity stays fixed.
+toward the market at unchanged quantity, including batches with list permission.
 The order and any other active orders must
 have zero fills. An increase requires broker capacity for the full new size
 from own funds or securities and passes the configured profile again. Stop-order

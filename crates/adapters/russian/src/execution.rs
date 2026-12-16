@@ -2572,6 +2572,62 @@ impl SandboxOrderClient {
         Ok(Some((list, cached.init_id())))
     }
 
+    fn cash_reprice_window(
+        &self,
+        original: &PreparedOrder,
+        revised: &PreparedOrder,
+        cached: &OrderAny,
+        family: crate::provider::InstrumentFamily,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Option<u64>> {
+        use nautilus_model::orders::Order;
+
+        let reprice = self
+            .max_reprice_book_age_ns
+            .filter(|_| revised.moves_toward_market(original));
+
+        if let Some(window) = reprice {
+            match self.environment() {
+                Environment::Sandbox => anyhow::ensure!(
+                    self.require_exchange_session,
+                    "missing sandbox session checks"
+                ),
+                Environment::Production => {
+                    let risk = self
+                        .risk
+                        .as_ref()
+                        .context("missing production cash risk profile")?;
+                    crate::production_risk::ProductionAdmissionRisk::validate_repricing(
+                        window,
+                        max_age_ns,
+                        risk.exposure,
+                    )?;
+                }
+            }
+            let target = original.request_id();
+            let initial = self.journal.submission_intent(target)?;
+            if initial.list_submission().is_some() {
+                self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
+            }
+            anyhow::ensure!(
+                matches!(
+                    family,
+                    crate::provider::InstrumentFamily::Share
+                        | crate::provider::InstrumentFamily::Fund
+                ) && (initial.direct_submission().is_some() || initial.list_submission().is_some())
+                    && initial.retained_event(cached)?.is_some()
+                    && initial.terms_id() == revised.terms_id()
+                    && crate::recovery::retained_day_limit(&self.journal, target, cached)
+                    && !cached.is_reduce_only()
+                    && revised.lots() == original.lots(),
+                "passive repricing requires an independent cash limit at unchanged size"
+            );
+        } else {
+            revised.validate_replacement(original)?;
+        }
+        Ok(reprice)
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn replace<F>(
         &mut self,
@@ -2620,48 +2676,12 @@ impl SandboxOrderClient {
         }
         let mut revised =
             original.replacement_candidate(command, cached, &verified, terms, at, max_age_ns)?;
-        let reprice = self
-            .max_reprice_book_age_ns
-            .filter(|_| revised.moves_toward_market(&original));
-
-        if let Some(window) = reprice {
-            match self.environment() {
-                Environment::Sandbox => anyhow::ensure!(
-                    self.require_exchange_session,
-                    "missing sandbox session checks"
-                ),
-                Environment::Production => {
-                    let risk = self
-                        .risk
-                        .as_ref()
-                        .context("missing production cash risk profile")?;
-                    crate::production_risk::ProductionAdmissionRisk::validate_repricing(
-                        window,
-                        max_age_ns,
-                        risk.exposure,
-                    )?;
-                }
-            }
-            let initial = self.journal.submission_intent(target)?;
-            anyhow::ensure!(
-                matches!(
-                    manifest.family,
-                    crate::provider::InstrumentFamily::Share
-                        | crate::provider::InstrumentFamily::Fund
-                ) && working.is_none()
-                    && queued.is_none()
-                    && self.journal.pending() == [target]
-                    && initial.direct_submission().is_some()
-                    && initial.retained_event(cached)?.is_some()
-                    && initial.terms_id() == revised.terms_id()
-                    && crate::recovery::independent_day_limit(cached)
-                    && !cached.is_reduce_only()
-                    && revised.lots() == original.lots(),
-                "passive repricing requires one independent cash limit at unchanged size"
-            );
-        } else {
-            revised.validate_replacement(&original)?;
-        }
+        let reprice =
+            self.cash_reprice_window(&original, &revised, cached, manifest.family, max_age_ns)?;
+        anyhow::ensure!(
+            working.is_some() || self.journal.pending() == [target],
+            "missing working inventory for replacement"
+        );
         let reduction = self.list_reduction(&original, &revised, cached)?;
 
         if queued.is_some() {
@@ -2672,6 +2692,8 @@ impl SandboxOrderClient {
             );
         }
 
+        let mut queued_reprices = Vec::new();
+
         for &(change, peer) in queued.unwrap_or_default() {
             let id = self.retained_request(Some(change.client_order_id), change.venue_order_id)?;
             let retained = self
@@ -2680,12 +2702,18 @@ impl SandboxOrderClient {
                 .context("missing queued replacement")?;
             self.journal.verify_cash_peer(&original, retained)?;
             let next =
-                retained.prepare_replacement(change, peer, &verified, terms, at, max_age_ns)?;
+                retained.replacement_candidate(change, peer, &verified, terms, at, max_age_ns)?;
             self.list_reduction(retained, &next, peer)?;
             anyhow::ensure!(
                 next.lots() <= retained.lots(),
                 "cash batch cannot enlarge a queued limit"
             );
+
+            if let Some(window) =
+                self.cash_reprice_window(retained, &next, peer, manifest.family, max_age_ns)?
+            {
+                queued_reprices.push((id, next, window));
+            }
         }
         let initial = self.journal.submission_intent(target)?;
         let bracket = initial.bracket_submission.is_some();
@@ -2703,7 +2731,7 @@ impl SandboxOrderClient {
         let mut estimate = None;
 
         if let Some((_, native)) = &working {
-            if queued.is_some() {
+            if queued.is_some() || reprice.is_some() {
                 verify_wallet_balance(&revised, broker, *native)?;
                 estimate = self
                     .verify_replacement_budget(target, &revised, broker, native.free)
@@ -2792,14 +2820,31 @@ impl SandboxOrderClient {
                 .verify_working_limits(&self.journal.pending())?;
         }
 
-        if let Some(window) = reprice {
+        // A queued limit must already be passive before we change the first
+        // order. Each later dispatch repeats this check with a fresh book.
+        if reprice.is_some() || !queued_reprices.is_empty() {
             let quote = self
                 .client
                 .order_book(&manifest.mapping, 1)
                 .await?
                 .quote
                 .context("passive repricing requires a two-sided book")?;
-            revised.retain_reprice_book(target, self.account_id()?, quote, now(), window);
+            let account = self.account_id()?;
+            let pending = self.journal.pending();
+            let sampled_at = now();
+
+            for (id, mut next, window) in queued_reprices {
+                let prior = self
+                    .journal
+                    .order(id)
+                    .context("missing queued replacement")?;
+                next.retain_reprice_book(id, &pending, account, quote, sampled_at, window);
+                next.validate_replacement(prior)?;
+            }
+
+            if let Some(window) = reprice {
+                revised.retain_reprice_book(target, &pending, account, quote, sampled_at, window);
+            }
         }
         let checked_at = now();
         anyhow::ensure!(

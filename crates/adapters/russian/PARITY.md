@@ -874,7 +874,7 @@ before requesting another change to that order.
 
 For T-Bank shares, funds and production fixed-nominal RUB bonds the cash
 client converts native units to whole lots. A quantity-only change keeps the previous price. By default a new price
-must decrease for a buy or increase for a sale. A standalone share
+must decrease for a buy or increase for a sale. An independent share
 or fund order can opt into [passive changes](#passive-limit-changes)
 at unchanged size. The client checks the
 current venue ID, unfilled DAY order, active inventory and private streams.
@@ -1010,7 +1010,9 @@ Use the standard Rust or Python `Strategy.modify_orders` method for
 shares and funds, or for a single-instrument sandbox account trading a
 bond, deliverable currency, metal, future or option.
 Pass a distinct client order ID for each unfilled independent DAY order.
-Use one strategy, instrument and side. Lower buy prices or raise sale prices.
+Use one strategy, instrument and side. By default lower buy prices or raise
+sale prices. Shares and funds also support [passive changes](#passive-limit-changes)
+toward the market when enabled.
 In Python, pass `(client_order_id, None, price, None)` for a price change.
 
 For all the classes above, you can reduce independent orders from
@@ -1030,6 +1032,10 @@ new purchase and all working commissions without credit for the prior
 block. A sale keeps its existing title reservation. Future proceeds
 cannot fund commissions. The next request waits for the confirmed
 order update and the corresponding broker balance in the native cache.
+If private observations arrive during wallet reconciliation, the client
+drains the journal writers and repeats the read within the original command
+deadline. A stream generation change stops the batch. The client never
+repeats a replacement request during this reconciliation.
 
 RiskEngine checks a reported bond batch against free cash or available
 securities, including accrued interest in the dirty prices, and reserves
@@ -1589,8 +1595,9 @@ and `exposure_limits_json`. In Rust, use
 `config.with_passive_repricing(profile, exposure, total, per_instrument, allow_order_lists, window_ns)?`.
 The profile must cover at least one share or fund in the authorized order
 scope. A bond in the same inventory keeps its existing price restrictions.
-This setting preserves order count and list limits. Price changes toward the
-market require exclusive use of the account even with a higher order cap.
+This setting preserves order count and list limits. Production list members
+and batches require explicit list permission. Other independent working
+orders remain subject to the configured portfolio and instrument limits.
 The production route rechecks the strategy, Moscow day, position limits and
 equity floor including commission. Purchases also require sufficient per-order
 and gross exposure headroom. New journal entries bind the quote to the native
@@ -1598,14 +1605,19 @@ account. Older unbound quotes are valid only in sandbox journals. Recovery
 and cancellation do not require enabling repricing. Production admission and
 replay have local test coverage. Broker acceptance in production is unverified.
 
-Use ordinary `Strategy.modify_order` on a single unfilled DAY limit with
-unchanged quantity. Lists, linked orders, emulator releases, algorithms,
-reduce-only orders and concurrent working orders are excluded. The client
+Use `Strategy.modify_order` or `Strategy.modify_orders` for independent
+unfilled DAY limits, including members of a cash order list. Keep the
+quantity unchanged for each price change toward the market. Contingent
+orders, emulator releases, algorithms and reduce-only orders are excluded.
+Before each batch dispatch, the client validates every remaining price
+moving toward the market against the same fresh book. The next dispatch
+requires a new book and a reconciled account. A later refusal leaves
+confirmed changes in effect. The client
 checks own-lot capacity and reserves enough free cash for the new purchase
 and commissions without crediting the previous reservation. It samples a
 two-sided broker book before dispatch. A higher buy must stay at or below
 the bid and a lower sell at or above the ask. The journal retains the quote,
-target and age check for replay. This local check cannot guarantee passive
+target, other working request IDs and age check for replay. This local check cannot guarantee passive
 execution if the market moves before the broker processes the change.
 
 ## Market price age in RiskEngine

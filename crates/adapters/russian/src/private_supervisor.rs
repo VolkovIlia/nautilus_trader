@@ -125,6 +125,17 @@ impl PrivateHealth {
         self.ready_source() == Some(source)
     }
 
+    // A pending write can invalidate a wallet read. A new generation cannot
+    // authorize any continuation of the old batch, even after reconciliation.
+    pub(crate) fn cash_read_pending(&self, expected: FinancialSource) -> anyhow::Result<bool> {
+        let state = self.0.lock().unwrap();
+        anyhow::ensure!(
+            matches!(state.phase, Phase::Active { source, reconciled: true, .. } if source == expected),
+            "private streams changed during cash refresh"
+        );
+        Ok(state.pending != 0)
+    }
+
     // A replacement may itself trigger private observations. Their readers
     // need the journal mutex before the next wallet reconciliation can run.
     pub(crate) async fn after_private_writes<'a, T>(
@@ -695,6 +706,33 @@ mod tests {
         let (ready, ()) = tokio::join!(health.after_private_writes(guard), writes);
         assert_eq!(*ready.unwrap(), [1, 2]);
         assert!(health.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn cash_refresh_drains_successive_writes_only_in_original_session() {
+        let health = PrivateHealth::default();
+        let source = rest_source();
+        let journal = tokio::sync::Mutex::new(Vec::new());
+        assert!(health.cash_read_pending(source).is_err());
+        health.activate(source, true);
+        let mut guard = journal.lock().await;
+
+        for ordinal in 1..=3 {
+            let pending = health.pending_execution();
+            assert!(health.cash_read_pending(source).unwrap());
+            let writer = async {
+                journal.lock().await.push(ordinal);
+                drop(pending);
+            };
+            let (ready, ()) = tokio::join!(health.after_private_writes(guard), writer);
+            guard = ready.unwrap();
+            assert!(!health.cash_read_pending(source).unwrap());
+        }
+        assert_eq!(*guard, [1, 2, 3]);
+        health.activate(rest_source(), true);
+        assert!(health.cash_read_pending(source).is_err());
+        health.clear();
+        assert!(health.cash_read_pending(source).is_err());
     }
 
     #[tokio::test]
