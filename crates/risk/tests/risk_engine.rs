@@ -16152,6 +16152,155 @@ fn assert_submit_result(
     }
 }
 
+#[rstest]
+#[case::explicit(Some("ALPHA"), Some("BRAVO"), None, true)]
+#[case::other_client(Some("BRAVO"), Some("ALPHA"), None, false)]
+#[case::venue(None, Some("ALPHA"), Some("BRAVO"), true)]
+#[case::default(None, None, Some("ALPHA"), true)]
+#[case::unknown(Some("UNKNOWN"), Some("ALPHA"), None, true)]
+#[case::external(Some("EXTERNAL"), Some("ALPHA"), None, false)]
+fn test_execution_stream_guard_resolves_submit_before_bypass(
+    #[case] requested: Option<&str>,
+    #[case] route: Option<&str>,
+    #[case] default: Option<&str>,
+    #[case] blocked: bool,
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let order = limit_buy(&instrument_audusd, "O-STREAM", "100");
+    let mut cache = sim_accounts_cache(&instrument_audusd);
+    cache.add_order(order.clone(), None, None, false).unwrap();
+    let registered =
+        risk_engine_with_clients(cache, SIM_CLIENTS, route.map(|id| (id, "SIM")), default);
+    let mut risk = get_risk_engine(Some(Rc::clone(registered.cache())), None, None, true);
+    risk.cache()
+        .borrow_mut()
+        .set_execution_stream_check(ClientId::from("ALPHA"), Some(Box::new(|| false)));
+    let cmd = TradingCommand::SubmitOrder(SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        requested.map(ClientId::from),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ));
+    risk.execute(cmd.clone());
+    assert_submit_result(
+        &process_order_event_handler,
+        &execute_order_event_handler,
+        &order,
+        cmd,
+        blocked.then_some("Execution streams not ready for ALPHA"),
+    );
+}
+
+#[rstest]
+fn test_execution_stream_guard_denies_entire_list_until_reconciled(
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let (mut risk, orders, list) =
+        submit_order_list_for_accounts(&instrument_audusd, Some(("BRAVO", "SIM")), Some("ALPHA"));
+    let ready = Rc::new(std::cell::Cell::new(false));
+    let state = Rc::clone(&ready);
+    risk.cache()
+        .borrow_mut()
+        .set_execution_stream_check(ClientId::from("ALPHA"), Some(Box::new(move || state.get())));
+    risk.execute(TradingCommand::SubmitOrderList(list.clone()));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(
+        order_list_denials(&events),
+        orders
+            .iter()
+            .map(|order| (
+                order.client_order_id(),
+                Ustr::from("Execution streams not ready for ALPHA")
+            ))
+            .collect::<Vec<_>>()
+    );
+
+    // A fresh order should still have the entire original buying power.
+    ready.set(true);
+    let next = limit_buy(&instrument_audusd, "O-AFTER", "1000000");
+    risk.cache()
+        .borrow_mut()
+        .add_order(next.clone(), None, None, false)
+        .unwrap();
+    let submit = TradingCommand::SubmitOrder(SubmitOrder::from_order(
+        &next,
+        next.trader_id(),
+        list.client_id,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    ));
+    risk.execute(submit.clone());
+    assert_eq!(
+        get_execute_order_event_handler_messages(&execute_order_event_handler),
+        vec![submit]
+    );
+}
+
+#[rstest]
+fn test_execution_stream_guard_preserves_modify_origin_and_causation(
+    instrument_audusd: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let (risk, orders, _) =
+        submit_order_list_for_accounts(&instrument_audusd, Some(("ALPHA", "SIM")), None);
+    let mut risk = get_risk_engine(Some(Rc::clone(risk.cache())), None, None, true);
+    let origin = ClientId::from("BRAVO");
+    {
+        let mut cache = risk.cache().borrow_mut();
+        cache
+            .claim_order_clients(&[
+                (orders[0].client_order_id(), origin),
+                (orders[1].client_order_id(), origin),
+            ])
+            .unwrap();
+        cache.set_execution_stream_check(origin, Some(Box::new(|| false)));
+    }
+    let changes: Vec<_> = orders
+        .iter()
+        .map(|o| modify_command(o, Some(Quantity::from(200)), None, None))
+        .collect();
+    let single = modify_command(&orders[0], Some(Quantity::from(100)), None, None);
+    let ids = [
+        single.command_id,
+        changes[0].command_id,
+        changes[1].command_id,
+    ];
+    risk.execute(TradingCommand::ModifyOrder(single));
+    risk.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+        orders[0].trader_id(),
+        None,
+        orders[0].strategy_id(),
+        instrument_audusd.id(),
+        changes,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )));
+    assert!(get_execute_order_event_handler_messages(&execute_order_event_handler).is_empty());
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    assert_eq!(events.len(), ids.len());
+    for (event, id) in events.iter().zip(ids) {
+        let OrderEventAny::ModifyDenied(denied) = event else {
+            panic!("expected modify denial")
+        };
+        assert_eq!(denied.causation_id, Some(id));
+        assert_eq!(
+            event.message(),
+            Some(Ustr::from("Execution streams not ready for BRAVO"))
+        );
+    }
+}
+
 // Two 400 USD buys on AUD/USD.SIM, which fit the rich SIM-001 account but not the 500 USD SIM-002
 fn submit_order_list_for_accounts(
     instrument: &InstrumentAny,

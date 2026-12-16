@@ -1345,6 +1345,14 @@ An unknown client or a client without a check returns `None`.
 A true result describes stream readiness at the time of the call.
 Risk checks, order admission and account updates still apply.
 
+RiskEngine checks the selected client's stream readiness before reserving
+funds or forwarding a submission or amendment, including when standard risk
+checks are bypassed. A false result denies the whole list or batch with
+individual denial events. Modifications retain their original route and
+command IDs. Cancellation and query paths remain available. Clients without
+a stream check keep their existing behavior. The T-Bank client also verifies
+the stream generation when it processes the command.
+
 If positions and portfolio supplied the financial baseline, recovery
 requires new initial snapshots from both streams and fresh acknowledgements
 for orders and trades. Missing snapshots keep admission suspended. The

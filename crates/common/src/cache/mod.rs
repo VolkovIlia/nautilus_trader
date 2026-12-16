@@ -528,6 +528,12 @@ impl Cache {
         }
     }
 
+    /// Returns whether any registered client supplies a private stream check.
+    #[must_use]
+    pub fn has_execution_stream_checks(&self) -> bool {
+        !self.client_stream_checks.is_empty()
+    }
+
     /// Returns whether private execution streams are reconciled and current.
     ///
     /// Returns `None` for unknown clients and clients without a stream check.

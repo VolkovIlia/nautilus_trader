@@ -5229,7 +5229,8 @@ impl ExecutionEngine {
             }
         }
 
-        let retained_client_id = match self.retained_client_for_command(&command) {
+        let retained = Self::retained_client_for_command(&self.cache.borrow(), &command);
+        let retained_client_id = match retained {
             Ok(client_id) => client_id,
             Err(e) => {
                 log::warn!("Rejected conflicting execution route: {e}");
@@ -5473,10 +5474,9 @@ impl ExecutionEngine {
     }
 
     fn retained_client_for_command(
-        &self,
+        cache: &Cache,
         command: &TradingCommand,
     ) -> anyhow::Result<Option<ClientId>> {
-        let cache = self.cache.borrow();
         let mut selected = command.client_id();
         let mut retained = false;
         let mut check_order = |order_id, requested| {
@@ -5516,65 +5516,100 @@ impl ExecutionEngine {
         &self,
         command: &TradingCommand,
     ) -> Option<&ExecutionClientAdapter> {
-        if let Some(client_id) = self.retained_client_for_command(command).ok()? {
-            return self.clients.get(&client_id);
-        }
-
-        if let Some(client_id) = command.client_id()
-            && let Some(adapter) = self.clients.get(&client_id)
-        {
-            return Some(adapter);
-        }
-
-        if let Some(account_id) = self.account_id_for_command(command) {
-            let issuer = account_id.get_issuer();
-            let issuer_client_id = ClientId::from(issuer.as_str());
-
-            if let Some(adapter) = self.clients.get(&issuer_client_id) {
-                return Some(adapter);
-            }
-
-            if let Some(client_id) = self.routing_map.get(&issuer)
-                && let Some(adapter) = self.clients.get(client_id)
-            {
-                return Some(adapter);
-            }
-        }
-
-        if let Some(instrument_id) = Self::instrument_id_for_command(command)
-            && let Some(client_id) = self.routing_map.get(&instrument_id.venue)
-            && let Some(adapter) = self.clients.get(client_id)
-        {
-            return Some(adapter);
-        }
-
-        self.default_client_id.and_then(|id| self.clients.get(&id))
+        let cache = self.cache.borrow();
+        let retained = Self::retained_client_for_command(&cache, command).ok()?;
+        let id = retained.or_else(|| {
+            Self::routed_client(
+                &cache,
+                command,
+                |id| self.clients.contains_key(&id),
+                |venue| self.routing_map.get(&venue).copied(),
+                self.default_client_id,
+            )
+        })?;
+        self.clients.get(&id)
     }
 
-    fn account_id_for_command(&self, command: &TradingCommand) -> Option<AccountId> {
-        match command {
-            TradingCommand::QueryAccount(cmd) => Some(cmd.account_id),
-            TradingCommand::SubmitOrder(cmd) => self
-                .cache
-                .borrow()
-                .order(&cmd.client_order_id)
-                .and_then(|order| order.account_id()),
-            TradingCommand::ModifyOrder(cmd) => self
-                .cache
-                .borrow()
-                .order(&cmd.client_order_id)
-                .and_then(|order| order.account_id()),
-            TradingCommand::CancelOrder(cmd) => self
-                .cache
-                .borrow()
-                .order(&cmd.client_order_id)
-                .and_then(|order| order.account_id()),
-            TradingCommand::SubmitOrderList(_)
-            | TradingCommand::ModifyOrders(_)
-            | TradingCommand::CancelOrders(_)
-            | TradingCommand::CancelAllOrders(_)
-            | TradingCommand::QueryOrder(_) => None,
+    /// Returns the execution client whose private streams currently block
+    /// submission or amendment. External clients, queries and cancellations
+    /// are outside this check. Route conflicts remain execution errors.
+    #[must_use]
+    pub fn unready_client_for_command(cache: &Cache, command: &TradingCommand) -> Option<ClientId> {
+        if !cache.has_execution_stream_checks()
+            || !matches!(
+                command,
+                TradingCommand::SubmitOrder(_)
+                    | TradingCommand::SubmitOrderList(_)
+                    | TradingCommand::ModifyOrder(_)
+                    | TradingCommand::ModifyOrders(_)
+            )
+        {
+            return None;
         }
+        let retained = Self::retained_client_for_command(cache, command).ok()?;
+        if retained
+            .or_else(|| command.client_id())
+            .is_some_and(|id| cache.is_external_exec_client(&id))
+        {
+            return None;
+        }
+        let client = retained.or_else(|| {
+            Self::routed_client(
+                cache,
+                command,
+                |id| cache.account_id_for_client(&id).is_some(),
+                |venue| cache.client_route_for_venue(&venue).copied(),
+                cache.default_client_id(),
+            )
+        })?;
+        (cache.execution_streams_ready(client) == Some(false)).then_some(client)
+    }
+
+    // Risk reads the registration indexes in Cache. Dispatch uses the engine's
+    // own registered clients and routes, with the same precedence.
+    fn routed_client(
+        cache: &Cache,
+        command: &TradingCommand,
+        registered: impl Fn(ClientId) -> bool,
+        route: impl Fn(Venue) -> Option<ClientId>,
+        default: Option<ClientId>,
+    ) -> Option<ClientId> {
+        if let Some(id) = command.client_id()
+            && registered(id)
+        {
+            return Some(id);
+        }
+        let account = match command {
+            TradingCommand::QueryAccount(cmd) => Some(cmd.account_id),
+            TradingCommand::SubmitOrder(cmd) => cache
+                .order(&cmd.client_order_id)
+                .and_then(|order| order.account_id()),
+            TradingCommand::ModifyOrder(cmd) => cache
+                .order(&cmd.client_order_id)
+                .and_then(|order| order.account_id()),
+            TradingCommand::CancelOrder(cmd) => cache
+                .order(&cmd.client_order_id)
+                .and_then(|order| order.account_id()),
+            _ => None,
+        };
+
+        if let Some(account) = account {
+            let issuer = account.get_issuer();
+            let id = ClientId::from(issuer.as_str());
+            if registered(id) {
+                return Some(id);
+            }
+
+            if let Some(id) = route(issuer)
+                && registered(id)
+            {
+                return Some(id);
+            }
+        }
+        Self::instrument_id_for_command(command)
+            .and_then(|instrument| route(instrument.venue))
+            .filter(|id| registered(*id))
+            .or(default)
     }
 
     const fn instrument_id_for_command(command: &TradingCommand) -> Option<InstrumentId> {

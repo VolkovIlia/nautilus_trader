@@ -5852,9 +5852,27 @@ pub(crate) mod tests {
         second.command_id = UUID4::new();
         first.quantity = Some(Quantity::from(2));
         first.price = None;
-        risk.execute(batch(vec![first, second]));
+        risk.execute(batch(vec![first.clone(), second.clone()]));
         assert_eq!(execution.get_messages().len(), 4);
         assert_eq!(events.get_messages().len(), 13);
+
+        cache
+            .borrow_mut()
+            .set_execution_stream_check(client, Some(Box::new(|| false)));
+        first.command_id = UUID4::new();
+        second.command_id = UUID4::new();
+        risk.execute(batch(vec![first, second]));
+        assert_eq!(execution.get_messages().len(), 4);
+        let denied = events.get_messages();
+        assert_eq!(denied.len(), 15);
+        for event in &denied[13..] {
+            assert!(
+                event
+                    .message()
+                    .unwrap()
+                    .contains("Execution streams not ready")
+            );
+        }
     }
 
     #[rstest::rstest]

@@ -41,6 +41,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_execution::{
+    engine::ExecutionEngine,
     models::fee::MakerTakerFeeModel,
     trailing::{trailing_stop_calculate_with_bid_ask, trailing_stop_calculate_with_last},
 };
@@ -649,25 +650,27 @@ impl RiskEngine {
 
         self.release_reservations();
 
-        // Apply before bypass and custom financial routes. A failed
-        // writer cannot establish durable state for additional exposure.
+        // A verified exit can tolerate an unavailable writer, but it still
+        // needs current broker streams. Check before bypass and reservations.
+        let unavailable =
+            ExecutionEngine::unready_client_for_command(&self.cache.borrow(), &command);
+
+        if let Some(client) = unavailable {
+            self.deny_command(
+                command,
+                &format!("Execution streams not ready for {client}"),
+            );
+            return;
+        }
+
         if self.persistence_restricted() {
             match &command {
                 TradingCommand::SubmitOrder(submit) if self.is_persistence_exit(submit) => {}
-                TradingCommand::SubmitOrder(_) | TradingCommand::SubmitOrderList(_) => {
+                TradingCommand::SubmitOrder(_)
+                | TradingCommand::SubmitOrderList(_)
+                | TradingCommand::ModifyOrder(_)
+                | TradingCommand::ModifyOrders(_) => {
                     self.deny_command(command, PERSISTENCE_UNAVAILABLE);
-                    return;
-                }
-                TradingCommand::ModifyOrder(change) => {
-                    let order = Self::get_existing_order(&self.cache, change);
-                    self.deny_modify_order(order.as_ref(), change, PERSISTENCE_UNAVAILABLE);
-                    return;
-                }
-                TradingCommand::ModifyOrders(batch) => {
-                    for change in &batch.modifies {
-                        let order = Self::get_existing_order(&self.cache, change);
-                        self.deny_modify_order(order.as_ref(), change, PERSISTENCE_UNAVAILABLE);
-                    }
                     return;
                 }
                 _ => {}
@@ -1089,6 +1092,12 @@ impl RiskEngine {
         replacing: bool,
     ) -> anyhow::Result<()> {
         let cache = self.cache.borrow();
+        // A reported bond can be admitted directly against its bound broker
+        // without passing through command routing.
+        anyhow::ensure!(
+            cache.execution_streams_ready(client_id) != Some(false),
+            "Execution streams not ready for {client_id}"
+        );
         let account = cache.try_account(&account_id)?;
         anyhow::ensure!(
             matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing && !cash.calculate_account_state),
@@ -3475,6 +3484,16 @@ impl RiskEngine {
                     .borrow()
                     .orders_for_ids(&command.order_list.client_order_ids, &command);
                 self.deny_order_list(&orders, reason);
+            }
+            TradingCommand::ModifyOrder(change) => {
+                let order = Self::get_existing_order(&self.cache, &change);
+                self.deny_modify_order(order.as_ref(), &change, reason);
+            }
+            TradingCommand::ModifyOrders(batch) => {
+                for change in &batch.modifies {
+                    let order = Self::get_existing_order(&self.cache, change);
+                    self.deny_modify_order(order.as_ref(), change, reason);
+                }
             }
             _ => {
                 log::error!("Cannot deny command {command}");
