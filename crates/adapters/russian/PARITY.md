@@ -891,13 +891,24 @@ netting position, cannot grow and requires exclusive admission.
 
 ### Changing multiple working prices
 
-For a single-instrument sandbox account trading a bond, deliverable
-currency, metal, future or option, use the standard Rust or Python
-`Strategy.modify_orders` method. Pass a distinct client order ID and
+Use the standard Rust or Python `Strategy.modify_orders` method for
+shares and funds, or for a single-instrument sandbox account trading a
+bond, deliverable currency, metal, future or option.
+Pass a distinct client order ID and
 new limit price for each unfilled independent DAY order. In Python,
 each entry is `(client_order_id, None, price, None)`. Use one strategy,
-instrument and side. Keep quantities unchanged. The T-Bank cash client
-still accepts only one modification per call.
+instrument and side. Keep quantities unchanged. Lower buy prices or
+raise sale prices.
+
+For production shares and funds, [enable order lists](README.md#production-cash-admission)
+before using multiple changes. A single replacement retains its existing
+permissions. Production bond changes are limited to one per call.
+Before each cash replacement the client checks the remaining prices,
+the working orders and the trading session. Free RUB must cover the
+new purchase and all working commissions without credit for the prior
+block. A sale keeps its existing title reservation. Future proceeds
+cannot fund commissions. The next request waits for the confirmed
+order update and the corresponding broker balance in the native cache.
 
 RiskEngine checks a reported bond batch against free cash or available
 securities, including accrued interest in the dirty prices, and reserves

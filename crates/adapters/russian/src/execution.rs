@@ -141,6 +141,22 @@ impl CashListBudget {
         Ok(())
     }
 
+    // Existing principal and title stay blocked. Allow no credit for
+    // the predecessor and keep every working commission funded.
+    fn reserve_replacement(
+        &mut self,
+        order: &PreparedOrder,
+        estimate: &ProductionOrderPreview,
+        replacing: bool,
+    ) -> anyhow::Result<()> {
+        self.record_estimate(order, estimate)?;
+        if replacing && order.side() == OrderSide::Buy {
+            self.include(estimate.estimated_cash_movement, 0)
+        } else {
+            self.include(estimate.commission, 0)
+        }
+    }
+
     fn cost(&self, request: UUID4) -> anyhow::Result<PurchaseCost> {
         self.purchases
             .get(&request)
@@ -1809,6 +1825,23 @@ impl SandboxOrderClient {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(count > 0, "empty cash list");
 
+        self.verify_cash_group_scope(instrument, strategy)?;
+
+        if let Some(risk) = self.risk.as_ref() {
+            self.verify_production_capacity(
+                risk,
+                &self.journal.pending(),
+                Some((instrument, count)),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_cash_group_scope(
+        &self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+    ) -> anyhow::Result<()> {
         if self.environment() == Environment::Sandbox {
             return Ok(());
         }
@@ -1825,7 +1858,7 @@ impl SandboxOrderClient {
                 && self.journal.production_scope().contains(&instrument),
             "production cash list outside explicit risk scope"
         );
-        self.verify_production_capacity(risk, &self.journal.pending(), Some((instrument, count)))
+        Ok(())
     }
 
     fn check_production_list(
@@ -2171,6 +2204,51 @@ impl SandboxOrderClient {
         Ok(Some(PurchaseBudget { proposed, peers }))
     }
 
+    async fn verify_replacement_budget(
+        &self,
+        target: UUID4,
+        revised: &PreparedOrder,
+        broker: &crate::accounts::AccountObservation,
+        free: Money,
+    ) -> anyhow::Result<Option<PurchaseBudget>> {
+        let mut budget = CashListBudget::default();
+
+        for id in self.journal.pending() {
+            let order = if id == target {
+                revised
+            } else {
+                self.journal
+                    .order(id)
+                    .context("missing working cash limit")?
+            };
+            let quote = self
+                .client
+                .cash_order_estimate(order, crate::risk::OrderFunding::OwnFunds, order.lots())
+                .await?;
+
+            if order.production_bond_nominal().is_some() {
+                let reference = self.bond_reference(order.instrument(), now(), None)?;
+                crate::production_bonds::verify_accrued(&reference, order, &quote)?;
+            }
+            budget.reserve_replacement(order, &quote, id == target)?;
+        }
+        budget.verify(free, 0)?;
+        if let Some(risk) = &self.risk {
+            risk.profile.check_equity(broker, budget.fees)?;
+            if revised.side() == OrderSide::Buy {
+                let proposed = budget
+                    .purchases
+                    .remove(&revised.request_id())
+                    .context("missing revised purchase cost")?;
+                return Ok(Some(PurchaseBudget {
+                    proposed,
+                    peers: budget.purchases.into_values().collect(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn verify_working_buy_cost(
         &self,
         order: &PreparedOrder,
@@ -2343,6 +2421,7 @@ impl SandboxOrderClient {
         max_age_ns: u64,
         broker: &crate::accounts::AccountObservation,
         working: Option<(HashSet<String>, AccountBalance)>,
+        queued: Option<&[(&ModifyOrder, &OrderAny)]>,
         admit: F,
     ) -> anyhow::Result<UUID4>
     where
@@ -2378,6 +2457,29 @@ impl SandboxOrderClient {
         }
         let revised =
             original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
+
+        if queued.is_some() {
+            self.verify_cash_group_scope(command.instrument_id, command.strategy_id)?;
+            anyhow::ensure!(
+                working.is_some() && revised.lots() == original.lots(),
+                "cash amendment requires working price-only limits"
+            );
+        }
+
+        for &(change, peer) in queued.unwrap_or_default() {
+            let id = self.retained_request(Some(change.client_order_id), change.venue_order_id)?;
+            let retained = self
+                .journal
+                .order(id)
+                .context("missing queued replacement")?;
+            self.journal.verify_cash_peer(&original, retained)?;
+            let next =
+                retained.prepare_replacement(change, peer, &verified, terms, at, max_age_ns)?;
+            anyhow::ensure!(
+                next.lots() == retained.lots(),
+                "batch cannot resize a queued limit"
+            );
+        }
         let initial = self.journal.submission_intent(target)?;
         let bracket = initial.bracket_submission.is_some();
         anyhow::ensure!(
@@ -2399,9 +2501,14 @@ impl SandboxOrderClient {
         let mut estimate = None;
 
         if let Some((_, native)) = &working {
-            // Only a sale that grows needs new title. A smaller sale is
-            // covered by the exact block already verified on this instrument.
-            if revised.side() == OrderSide::Sell && revised.lots() <= original.lots() {
+            if queued.is_some() {
+                verify_wallet_balance(&revised, broker, *native)?;
+                estimate = self
+                    .verify_replacement_budget(target, &revised, broker, native.free)
+                    .await?;
+            } else if revised.side() == OrderSide::Sell && revised.lots() <= original.lots() {
+                // Only a sale that grows needs new title. A smaller sale is
+                // covered by the exact block already verified on this instrument.
                 verify_wallet_balance(&revised, broker, *native)?;
             } else {
                 verify_working_wallet(&revised, broker, *native)?;
@@ -2437,13 +2544,15 @@ impl SandboxOrderClient {
         self.verify_cash_session(
             &manifest.mapping,
             &revised,
-            bracket
+            queued.is_some()
+                || bracket
                 || cached
                     .events_ref()
                     .iter()
                     .any(|event| matches!(event, OrderEventAny::Released(_))),
         )
         .await?;
+        let grouped = working.is_some();
         let expected = if let Some((expected, _)) = working {
             for id in self.journal.pending() {
                 if id != target {
@@ -2466,6 +2575,11 @@ impl SandboxOrderClient {
                     == expected,
             "broker inventory changed before replacement"
         );
+
+        if grouped {
+            self.journal
+                .verify_working_limits(&self.journal.pending())?;
+        }
         let checked_at = now();
         anyhow::ensure!(
             checked_at >= at && checked_at.as_u64() - at.as_u64() <= max_age_ns,
@@ -3099,6 +3213,7 @@ mod tests {
                 .verify_cash_list_scope(terms.instrument, StrategyId::from("OTHER-001"), 2)
                 .is_err()
         );
+        let mut replacement = CashListBudget::default();
         let mut budget = CashListBudget::default();
         let mut prepared = Vec::new();
         let rub = |amount_nanos| ExactMoney {
@@ -3139,9 +3254,24 @@ mod tests {
                     "2004 RUB"
                 }),
             };
+            replacement
+                .reserve_replacement(&order, &quote, prepared.is_empty())
+                .unwrap();
             budget.record_estimate(&order, &quote).unwrap();
             prepared.push(order);
         }
+        let (short, exact) = if side == OrderSide::Buy {
+            ("2006.99 RUB", "2007 RUB")
+        } else {
+            ("1.99 RUB", "2 RUB")
+        };
+        assert!(replacement.verify(Money::from(short), 0).is_err());
+        replacement.verify(Money::from(exact), 0).unwrap();
+        assert_eq!(replacement.fees, 2_000_000_000);
+        assert_eq!(
+            replacement.purchases.len(),
+            if side == OrderSide::Buy { 2 } else { 0 }
+        );
         let mut first = prepared.remove(0);
         first.initial_submission_event(&legs[0], account, None, at);
         order_list::retain_tail(&mut first, &legs[1..]);
@@ -3620,7 +3750,7 @@ mod tests {
                 trader,
                 &snapshots,
                 &verified,
-                WorkingAction::Replace { target, command },
+                WorkingAction::Replace(&[(target, command)]),
             )
         };
         assert!(check(target, UUID4::new()).is_err());

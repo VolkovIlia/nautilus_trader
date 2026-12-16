@@ -659,7 +659,8 @@ Orders must have the same side. Purchases count held units plus all working
 buys against the position cap. Sales in aggregate must be covered by holdings.
 A replacement counts the revised quantity once in place of its original.
 
-To enable `Strategy.submit_order_list` for production shares and funds,
+To enable `Strategy.submit_order_list` and multi-order price changes
+with `Strategy.modify_orders` for production shares and funds,
 call `with_cash_order_lists(profile, limits, total, per_instrument)` in
 Rust. In Python, set `allow_order_lists=True` in
 `TBankProductionExecutionClientConfig.verify` with `risk_profile_json`,

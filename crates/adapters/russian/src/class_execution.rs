@@ -1686,7 +1686,7 @@ impl ExecutionClient for ClassExecutionClient {
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
         self.command_scope()
             .run(cmd.modifies.iter().map(Request::from), |dispatch| {
-                amendment::validate_batch(&cmd)?;
+                crate::execution_client::validate_modify_batch(&cmd)?;
                 self.schedule_modifications(cmd.modifies.clone(), dispatch)
             })
     }

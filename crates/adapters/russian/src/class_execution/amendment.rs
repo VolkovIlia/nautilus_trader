@@ -5,30 +5,6 @@ use std::fmt::Debug;
 use super::*;
 use crate::order_journal::OrderJournal;
 
-pub(super) fn validate_batch(batch: &BatchModifyOrders) -> anyhow::Result<()> {
-    let mut ids = HashSet::new();
-    let mut requests = HashSet::from([batch.command_id]);
-    anyhow::ensure!(
-        !batch.modifies.is_empty()
-            && batch.params.is_none()
-            && batch
-                .modifies
-                .iter()
-                .all(|cmd| cmd.trader_id == batch.trader_id
-                    && cmd.strategy_id == batch.strategy_id
-                    && cmd.instrument_id == batch.instrument_id
-                    && cmd.client_id == batch.client_id
-                    && cmd.ts_init == batch.ts_init
-                    && cmd.params.is_none()
-                    && requests.insert(cmd.command_id)
-                    && ids.insert(cmd.client_order_id)
-                    && (batch.modifies.len() == 1
-                        || (cmd.price.is_some() && cmd.trigger_price.is_none()))),
-        "invalid class modification batch"
-    );
-    Ok(())
-}
-
 struct Snapshot {
     group: Vec<OrderAny>,
     native: AccountState,
@@ -731,13 +707,13 @@ mod tests {
             None,
             None,
         );
-        validate_batch(&batch).unwrap();
+        crate::execution_client::validate_modify_batch(&batch).unwrap();
         let mut duplicate = batch.clone();
         duplicate.modifies[1].client_order_id = first.client_order_id;
-        assert!(validate_batch(&duplicate).is_err());
+        assert!(crate::execution_client::validate_modify_batch(&duplicate).is_err());
         let mut wrong = batch.clone();
         wrong.modifies[1].command_id = batch.command_id;
-        assert!(validate_batch(&wrong).is_err());
+        assert!(crate::execution_client::validate_modify_batch(&wrong).is_err());
         let mut invalid = commands.clone();
         invalid[1].command_id = UUID4::new();
         assert!(Snapshot::capture(&cache, client, account, &invalid).is_err());

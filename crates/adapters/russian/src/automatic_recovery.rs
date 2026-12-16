@@ -28,7 +28,9 @@ use nautilus_common::{
 use nautilus_core::UUID4;
 use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
+    accounts::AccountAny,
     enums::{InstrumentClass, OrderStatus},
+    events::{OrderEventAny, OrderUpdated},
     financial::{ExactMoney, ReportedBondValuation},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId},
     orders::{Order, OrderAny},
@@ -193,8 +195,67 @@ struct PendingLeg {
     reply: tokio::sync::oneshot::Sender<anyhow::Result<SubmissionSnapshot>>,
 }
 
+pub(crate) struct AmendmentSnapshot {
+    pub native: AccountAny,
+    pub positions: HashMap<InstrumentId, Decimal>,
+    pub orders: Vec<(UUID4, OrderAny)>,
+    pub evidence: recovery::RecoveryFeeEvidence,
+    pub cut: CashCut,
+}
+
+struct PendingAmendment {
+    update: OrderUpdated,
+    cut: CashCut,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<AmendmentSnapshot>>,
+}
+
+impl PendingAmendment {
+    fn applied(
+        &self,
+        journal: &OrderJournal,
+        orders: &[(UUID4, OrderAny)],
+        balance: &AccountBalance,
+    ) -> anyhow::Result<bool> {
+        let update = &self.update;
+        let order = orders
+            .iter()
+            .find(|(request, _)| *request == update.event_id)
+            .map(|(_, order)| order)
+            .context("confirmed cash replacement no longer retained")?;
+        anyhow::ensure!(
+            self.cut.current(journal, &self.cut.balance)
+                && journal.request_for_client(update.client_order_id) == Some(update.event_id)
+                && order.client_order_id() == update.client_order_id
+                && order.filled_qty().is_zero()
+                && !order.has_pending_cancel_command(),
+            "cash inventory changed before batch continuation"
+        );
+
+        if order.is_pending_update()
+            && order.has_pending_command(OrderStatus::PendingUpdate, update.event_id)
+        {
+            return Ok(false);
+        }
+        let applied = order.events_ref().iter().any(|event| {
+            matches!(event, OrderEventAny::Updated(actual) if actual.event_id == update.event_id)
+        });
+        anyhow::ensure!(
+            applied
+                && order.status() == OrderStatus::Accepted
+                && order.price() == update.price
+                && order.quantity() == update.quantity
+                && order.venue_order_id() == update.venue_order_id,
+            "confirmed cash replacement differs from native order"
+        );
+        Ok(*balance == self.cut.balance)
+    }
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct CashListSync(Arc<StdMutex<Option<PendingLeg>>>);
+pub(crate) struct CashListSync(
+    Arc<StdMutex<Option<PendingLeg>>>,
+    Arc<StdMutex<Option<PendingAmendment>>>,
+);
 
 impl Debug for CashListSync {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -204,6 +265,25 @@ impl Debug for CashListSync {
 }
 
 impl CashListSync {
+    pub(crate) fn await_amendment(
+        &self,
+        update: OrderUpdated,
+        cut: CashCut,
+    ) -> anyhow::Result<tokio::sync::oneshot::Receiver<anyhow::Result<AmendmentSnapshot>>> {
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let mut slot = self
+            .1
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cash amendment lock poisoned"))?;
+        anyhow::ensure!(
+            slot.as_ref()
+                .is_none_or(|pending| pending.reply.is_closed()),
+            "another cash amendment is waiting"
+        );
+        *slot = Some(PendingAmendment { update, cut, reply });
+        Ok(receive)
+    }
+
     pub(crate) async fn next(
         &self,
         prior: &SubmitOrder,
@@ -256,6 +336,10 @@ impl CashListSync {
         self.0
             .lock()
             .is_ok_and(|pending| pending.as_ref().is_some_and(|leg| !leg.reply.is_closed()))
+            || self
+                .1
+                .lock()
+                .is_ok_and(|pending| pending.as_ref().is_some_and(|leg| !leg.reply.is_closed()))
     }
 }
 
@@ -415,6 +499,36 @@ impl AutoRecovery {
                 recovery::RecoveryFeeEvidence::capture(&cache, self.account, &snapshots)?;
             (native, native_balance, positions, snapshots, evidence)
         };
+
+        // The worker has verified the replacement and published the new wallet.
+        // Never replay the update while it is still queued on the node thread.
+        {
+            let mut slot = self
+                .list_sync
+                .1
+                .lock()
+                .map_err(|_| anyhow::anyhow!("cash amendment lock poisoned"))?;
+
+            if let Some(waiting) = slot.as_ref() {
+                if waiting.reply.is_closed() {
+                    slot.take();
+                } else {
+                    let result = waiting.applied(owner.journal(), &snapshots, &native_balance);
+                    if matches!(result, Ok(false)) {
+                        return Ok(());
+                    }
+                    let pending = slot.take().context("missing cash amendment")?;
+                    let _ = pending.reply.send(result.map(|_| AmendmentSnapshot {
+                        native,
+                        positions,
+                        orders: snapshots,
+                        evidence,
+                        cut: pending.cut,
+                    }));
+                    return Ok(());
+                }
+            }
+        }
 
         // A report alone is insufficient. Wait for the corresponding broker
         // cash observation and its application by the native account.
@@ -621,13 +735,13 @@ impl AutoRecovery {
                             let synchronized = cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?
                                 .as_ref().is_some_and(|cut|cut.matches(&requests, &pending, &native_balance));
                             if complete && (!synchronized || poll_bonds) {
-                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, &[])?;
                                 let (balance, event) = owner.refresh_active_cash(
                                     &instruments, financial_source, &positions, &native, max_age, pages,
                                 ).await?;
                                 anyhow::ensure!(CashCut::pending_orders(owner.journal()) == pending,
                                     "active orders changed during cash refresh");
-                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, None)?;
+                                evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, &[])?;
                                 anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
                                 if let Some(event) = event {
                                     sender.send(ExecutionEvent::Account(event))
@@ -691,6 +805,203 @@ impl AutoRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn cash_amendment_waits_for_exact_revision_and_cash_after_reopen(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] fund: bool,
+    ) {
+        use nautilus_common::messages::execution::ModifyOrder;
+        use nautilus_model::{
+            events::OrderPendingUpdate,
+            types::{Money, Price},
+        };
+
+        use crate::{
+            execution_client::retained_replacement_updates,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::fixture},
+            provider::InstrumentFamily,
+            recovery::{
+                RecoveryFeeEvidence, WorkingAction,
+                tests::{
+                    reopen_with_limits, retain_cash_baseline, working_account, working_journal,
+                    working_pair_on,
+                },
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amend.jsonl");
+        let account = working_account(production);
+        let mut journal = working_journal(&path, production);
+        let anchor = journal.production_instrument();
+
+        if !production {
+            retain_cash_baseline(&mut journal);
+        }
+        let mut pair = working_pair_on(&mut journal, true, true);
+        if fund {
+            pair.instruments[0].manifest.family = InstrumentFamily::Fund;
+        }
+        let trader = pair.snapshots[0].1.trader_id();
+        let strategy = pair.snapshots[0].1.strategy_id();
+        let mut changes = Vec::new();
+        let mut commands = Vec::new();
+
+        for (request, order) in &mut pair.snapshots {
+            let cmd = ModifyOrder::new(
+                trader,
+                Some(ClientId::from("TBANK")),
+                strategy,
+                order.instrument_id(),
+                order.client_order_id(),
+                order.venue_order_id(),
+                None,
+                Some(Price::from("100.00")),
+                None,
+                UUID4::new(),
+                14.into(),
+                None,
+                None,
+            );
+            let mut marker = OrderPendingUpdate::new(
+                trader,
+                strategy,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                Some(account),
+                UUID4::new(),
+                14.into(),
+                14.into(),
+                false,
+                cmd.venue_order_id,
+            );
+            marker.causation_id = Some(cmd.command_id);
+            order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
+            changes.push((*request, cmd.command_id));
+            commands.push(cmd);
+        }
+        drop(journal);
+
+        let owner = reopen_with_limits(&path, production, strategy, 2, 2, 40);
+        let fees = RecoveryFeeEvidence::capture(&pair.cache, account, &pair.snapshots).unwrap();
+        let admit = |updates: &[(UUID4, UUID4)]| {
+            fees.working_limits(
+                &owner,
+                account,
+                trader,
+                &pair.snapshots,
+                &pair.instruments[..1],
+                WorkingAction::Replace(updates),
+            )
+        };
+        assert_eq!(admit(&changes).unwrap().len(), 2);
+        assert!(admit(&changes[..1]).is_err());
+        assert!(admit(&[changes[0], changes[0]]).is_err());
+        assert!(admit(&[changes[0], (changes[1].0, UUID4::new())]).is_err());
+        assert_eq!(
+            owner
+                .verify_cash_group_scope(commands[0].instrument_id, strategy)
+                .is_ok(),
+            !production
+        );
+        drop(owner);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        let (target, request) = changes[0];
+        let (_, terms) = fixture();
+        let revised = journal
+            .order(target)
+            .unwrap()
+            .prepare_replacement(
+                &commands[0],
+                &pair.snapshots[0].1,
+                &pair.instruments[0],
+                &terms,
+                15.into(),
+                10,
+            )
+            .unwrap();
+        journal.admit_replace(target, revised).unwrap();
+        assert!(!journal.proves_not_dispatched(request));
+        assert!(journal.proves_not_dispatched(changes[1].1));
+        let mut old = journal.latest(target).unwrap().clone();
+        old.status = BrokerOrderStatus::Cancelled;
+        old.observed_at = 16.into();
+        journal.observe(old).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: request,
+                venue_order_id: "NEW".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 18.into(),
+                order_date: Some(17.into()),
+            })
+            .unwrap();
+        journal.confirm_replace(request).unwrap();
+        drop(journal);
+
+        let owner = reopen_with_limits(&path, production, strategy, 2, 2, 40);
+        let journal = owner.journal();
+        let updates = retained_replacement_updates(journal, request, &pair.snapshots[0].1).unwrap();
+        let [OrderEventAny::Updated(update)] = updates.as_slice() else {
+            panic!("expected a confirmed cash replacement")
+        };
+        let wallet = AccountBalance::new(
+            Money::from("5000 RUB"),
+            Money::from("4005 RUB"),
+            Money::from("995 RUB"),
+        );
+        let previous = AccountBalance::new(
+            Money::from("5000 RUB"),
+            Money::from("4010 RUB"),
+            Money::from("990 RUB"),
+        );
+        let sync = CashListSync::default();
+        let cut = CashCut::capture(journal, wallet);
+        let receive = sync.await_amendment(*update, cut.clone()).unwrap();
+        assert!(sync.waiting());
+        assert!(sync.await_amendment(*update, cut).is_err());
+        pair.snapshots[0].0 = request;
+        {
+            let slot = sync.1.lock().unwrap();
+            let pending = slot.as_ref().unwrap();
+            assert!(!pending.applied(journal, &pair.snapshots, &wallet).unwrap());
+            pair.snapshots[0].1.apply(updates[0].clone()).unwrap();
+            assert!(
+                !pending
+                    .applied(journal, &pair.snapshots, &previous)
+                    .unwrap()
+            );
+            assert!(pending.applied(journal, &pair.snapshots, &wallet).unwrap());
+            let mut forged = pair.snapshots.clone();
+            forged[0].0 = target;
+            assert!(pending.applied(journal, &forged, &wallet).is_err());
+        }
+        drop(receive);
+        assert!(!sync.waiting());
+        assert!(journal.modify_undispatched(
+            commands[1].client_order_id,
+            commands[1].venue_order_id.unwrap(),
+            changes[1].1
+        ));
+        let fees = RecoveryFeeEvidence::capture(&pair.cache, account, &pair.snapshots).unwrap();
+        let admit = |updates: &[(UUID4, UUID4)]| {
+            fees.working_limits(
+                &owner,
+                account,
+                trader,
+                &pair.snapshots,
+                &pair.instruments[..1],
+                WorkingAction::Replace(updates),
+            )
+        };
+        assert!(admit(&changes).is_err());
+        assert_eq!(admit(&changes[1..]).unwrap().len(), 2);
+    }
 
     #[tokio::test]
     async fn cash_list_requires_applied_reservation_and_acceptance() {

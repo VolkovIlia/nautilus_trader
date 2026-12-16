@@ -452,8 +452,14 @@ pub(crate) fn verify_native_active_recovery(
             crate::orders::verify_active_oco(cache, order, client_id, intent)?;
         }
     }
-    RecoveryFeeEvidence::capture(cache, account_id, &snapshots)?
-        .verify_active_snapshots(owner, account_id, trader, &snapshots, verified, None)?;
+    RecoveryFeeEvidence::capture(cache, account_id, &snapshots)?.verify_active_snapshots(
+        owner,
+        account_id,
+        trader,
+        &snapshots,
+        verified,
+        &[],
+    )?;
     let positions = sandbox_position_quantities(journal, cache, account_id, trader)?;
     broker.verify_positions(&positions)?;
     Ok(())
@@ -872,7 +878,7 @@ impl RecoveryFeeEvidence {
         trader: TraderId,
         snapshots: &[(UUID4, OrderAny)],
         verified: &[crate::provider::VerifiedInstrument],
-        update: Option<(UUID4, UUID4)>,
+        updates: &[(UUID4, UUID4)],
     ) -> anyhow::Result<()> {
         let journal = owner.journal();
         let mut ids: HashSet<_> = journal.requests().into_iter().collect();
@@ -914,7 +920,7 @@ impl RecoveryFeeEvidence {
                 let facts = owner.retained_execution_facts(id, instrument)?;
                 anyhow::ensure!(
                     verify_active_fact_prefix(order, trader, &report, &facts)?
-                        || update.is_some_and(|(target, command)| {
+                        || updates.iter().any(|&(target, command)| {
                             id == target
                                 && order.is_pending_update()
                                 && order.has_pending_command(OrderStatus::PendingUpdate, command)
@@ -949,7 +955,7 @@ impl RecoveryFeeEvidence {
             self.verify_applied(journal, account, trader, snapshots)?;
             Ok(false)
         } else {
-            self.verify_active_snapshots(owner, account, trader, snapshots, verified, None)?;
+            self.verify_active_snapshots(owner, account, trader, snapshots, verified, &[])?;
             Ok(true)
         }
     }
@@ -961,11 +967,11 @@ impl RecoveryFeeEvidence {
         trader: TraderId,
         snapshots: &[(UUID4, OrderAny)],
         verified: &[crate::provider::VerifiedInstrument],
-        action: WorkingAction,
+        action: WorkingAction<'_>,
     ) -> anyhow::Result<HashSet<String>> {
         let journal = owner.journal();
         let pending = journal.pending();
-        let update = match action {
+        let updates: &[(UUID4, UUID4)] = match action {
             WorkingAction::Submit {
                 instrument,
                 strategy,
@@ -986,14 +992,22 @@ impl RecoveryFeeEvidence {
                         );
                     }
                 }
-                None
+                &[]
             }
-            WorkingAction::Replace { target, command } => {
+            WorkingAction::Replace(changes) => {
+                let mut targets = HashSet::new();
+                let mut requests = HashSet::new();
                 anyhow::ensure!(
-                    pending.contains(&target),
-                    "replacement target no longer active"
+                    !changes.is_empty()
+                        && changes
+                            .iter()
+                            .all(|&(target, command)| pending.contains(&target)
+                                && targets.insert(target)
+                                && requests.insert(command)
+                                && journal.proves_not_dispatched(command)),
+                    "duplicate, dispatched or inactive replacement"
                 );
-                Some((target, command))
+                changes
             }
         };
         // Leave room for the durable successor while its outcome is unknown.
@@ -1007,17 +1021,17 @@ impl RecoveryFeeEvidence {
             snapshots,
             match action {
                 WorkingAction::Submit { instrument, .. } => Some(instrument),
-                WorkingAction::Replace { .. } => None,
+                WorkingAction::Replace(_) => None,
             },
         )?;
-        self.verify_active_snapshots(owner, account, trader, snapshots, verified, update)?;
+        self.verify_active_snapshots(owner, account, trader, snapshots, verified, updates)?;
         let working: HashSet<_> = pending.into_iter().collect();
         anyhow::ensure!(
             snapshots.iter().all(|(id, order)| !working.contains(id)
                 || retained_day_limit(journal, *id, order)
                     && !order.has_pending_cancel_command()
                     && (!order.has_pending_update_command()
-                        || update.is_some_and(|(target, command)| target == *id
+                        || updates.iter().any(|&(target, command)| target == *id
                             && order.has_pending_command(OrderStatus::PendingUpdate, command)))),
             "linked orders or unresolved commands block concurrent admission"
         );
@@ -1046,16 +1060,13 @@ impl RecoveryFeeEvidence {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum WorkingAction {
+pub(crate) enum WorkingAction<'a> {
     Submit {
         instrument: InstrumentId,
         strategy: StrategyId,
         side: OrderSide,
     },
-    Replace {
-        target: UUID4,
-        command: UUID4,
-    },
+    Replace(&'a [(UUID4, UUID4)]),
 }
 
 pub(crate) fn retained_day_limit(journal: &OrderJournal, request: UUID4, order: &OrderAny) -> bool {
@@ -1874,7 +1885,7 @@ pub(crate) mod tests {
                             first.trader_id(),
                             &linked,
                             &pair.instruments[..1],
-                            None
+                            &[]
                         )
                         .is_err()
                 );
