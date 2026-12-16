@@ -680,6 +680,7 @@ impl PyOrderFactory {
         })
     }
 
+    /// Set `emulate_entry=False` to apply the emulation trigger only to the exits.
     #[pyo3(name = "bracket", signature = (
         instrument_id,
         order_side,
@@ -724,7 +725,9 @@ impl PyOrderFactory {
         sl_tags=None,
         sl_client_order_id=None,
         tp_reduce_only=true,
-        sl_reduce_only=true
+        sl_reduce_only=true,
+        *,
+        emulate_entry=true
     ))]
     fn py_bracket(
         &mut self,
@@ -773,6 +776,7 @@ impl PyOrderFactory {
         sl_client_order_id: Option<ClientOrderId>,
         tp_reduce_only: bool,
         sl_reduce_only: bool,
+        emulate_entry: bool,
     ) -> PyResult<Py<PyList>> {
         let orders = py_orders_from_factory(|| {
             self.0
@@ -785,6 +789,7 @@ impl PyOrderFactory {
                 .maybe_emulation_trigger(emulation_trigger)
                 .maybe_trigger_instrument_id(trigger_instrument_id)
                 .contingency_type(contingency_type)
+                .emulate_entry(emulate_entry)
                 .entry_order_type(entry_order_type)
                 .maybe_entry_price(entry_price)
                 .maybe_entry_trigger_price(entry_trigger_price)

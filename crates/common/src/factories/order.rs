@@ -1155,6 +1155,9 @@ impl OrderFactory {
     /// for that leg. If the position is closed separately, the leg can still fill and open a
     /// position in the opposite direction.
     ///
+    /// Set `emulate_entry(false)` to apply the emulation trigger and trigger instrument
+    /// only to the exits. The entry then goes directly to its execution client.
+    ///
     /// # Panics
     ///
     /// Panics if `entry_order_type`, `tp_order_type`, or `sl_order_type` is not one of the
@@ -1170,6 +1173,7 @@ impl OrderFactory {
         trigger_instrument_id: Option<InstrumentId>,
         #[builder(default = ContingencyType::Ouo)] contingency_type: ContingencyType,
         // Entry order
+        #[builder(default = true)] emulate_entry: bool,
         #[builder(default = OrderType::Market)] entry_order_type: OrderType,
         entry_price: Option<Price>,
         entry_trigger_price: Option<Price>,
@@ -1218,6 +1222,7 @@ impl OrderFactory {
             .maybe_emulation_trigger(emulation_trigger)
             .maybe_trigger_instrument_id(trigger_instrument_id)
             .contingency_type(contingency_type)
+            .emulate_entry(emulate_entry)
             .entry_order_type(entry_order_type)
             .maybe_entry_price(entry_price)
             .maybe_entry_trigger_price(entry_trigger_price)
@@ -1271,6 +1276,7 @@ impl OrderFactory {
         trigger_instrument_id: Option<InstrumentId>,
         #[builder(default = ContingencyType::Ouo)] contingency_type: ContingencyType,
         // Entry order
+        #[builder(default = true)] emulate_entry: bool,
         #[builder(default = OrderType::Market)] entry_order_type: OrderType,
         entry_price: Option<Price>,
         entry_trigger_price: Option<Price>,
@@ -1336,6 +1342,16 @@ impl OrderFactory {
         let entry_linked_order_ids = Some(vec![sl_client_order_id, tp_client_order_id]);
         let entry_parent_order_id: Option<ClientOrderId> = None;
 
+        let entry_emulation = if emulate_entry {
+            emulation_trigger
+        } else {
+            None
+        };
+        let entry_trigger_instrument = if emulate_entry {
+            trigger_instrument_id
+        } else {
+            None
+        };
         let entry_order = match entry_order_type {
             OrderType::Market => OrderAny::Market(MarketOrder::new_checked(
                 self.trader_id,
@@ -1372,8 +1388,8 @@ impl OrderFactory {
                 false, // reduce_only
                 quote_quantity,
                 None, // display_qty
-                emulation_trigger,
-                trigger_instrument_id,
+                entry_emulation,
+                entry_trigger_instrument,
                 entry_contingency_type,
                 entry_order_list_id,
                 entry_linked_order_ids,
@@ -1402,8 +1418,8 @@ impl OrderFactory {
                     expire_time,
                     false, // reduce_only
                     quote_quantity,
-                    emulation_trigger,
-                    trigger_instrument_id,
+                    entry_emulation,
+                    entry_trigger_instrument,
                     entry_contingency_type,
                     entry_order_list_id,
                     entry_linked_order_ids,
@@ -1439,8 +1455,8 @@ impl OrderFactory {
                     false, // reduce_only
                     quote_quantity,
                     None, // display_qty
-                    emulation_trigger,
-                    trigger_instrument_id,
+                    entry_emulation,
+                    entry_trigger_instrument,
                     entry_contingency_type,
                     entry_order_list_id,
                     entry_linked_order_ids,
@@ -1475,8 +1491,8 @@ impl OrderFactory {
                 false, // reduce_only
                 quote_quantity,
                 None, // display_qty
-                emulation_trigger,
-                trigger_instrument_id,
+                entry_emulation,
+                entry_trigger_instrument,
                 entry_contingency_type,
                 entry_order_list_id,
                 entry_linked_order_ids,
@@ -2319,6 +2335,45 @@ pub mod tests {
         // TP should be opposite side limit
         assert_eq!(orders[2].order_side(), OrderSide::Sell);
         assert_eq!(orders[2].price(), Some(Price::from("55000.00")));
+    }
+
+    #[rstest]
+    #[case::default(None)]
+    #[case::explicit(Some(true))]
+    #[case::venue_entry(Some(false))]
+    fn test_bracket_entry_emulation(
+        mut order_factory: OrderFactory,
+        #[case] emulate: Option<bool>,
+    ) {
+        let id = InstrumentId::from("BTCUSDT.BINANCE");
+        let trigger = InstrumentId::from("BTCUSDT.SIM");
+        let builder = order_factory
+            .bracket()
+            .instrument_id(id)
+            .order_side(OrderSide::Buy)
+            .quantity(100.into())
+            .emulation_trigger(TriggerType::BidAsk)
+            .trigger_instrument_id(trigger)
+            .entry_order_type(OrderType::Limit)
+            .entry_price(Price::from("49000.00"))
+            .tp_price(Price::from("55000.00"))
+            .sl_trigger_price(Price::from("45000.00"));
+        let orders = match emulate {
+            Some(value) => builder.emulate_entry(value).call(),
+            None => builder.call(),
+        };
+
+        for (index, order) in orders.iter().enumerate() {
+            let local = index > 0 || emulate.unwrap_or(true);
+            assert_eq!(
+                order.emulation_trigger(),
+                local.then_some(TriggerType::BidAsk)
+            );
+            assert_eq!(
+                order.init_event().trigger_instrument_id,
+                local.then_some(trigger)
+            );
+        }
     }
 
     #[rstest]

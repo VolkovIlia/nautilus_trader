@@ -2296,7 +2296,8 @@ impl OrderJournal {
                         .is_none_or(|state| state.status == obs.status && state.executed == 0)
                     && !self.cancelled_targets.contains(&id)
                     && intent.instruction() == crate::orders::OrderInstruction::LimitDay
-                    && intent.release_submission().is_none(),
+                    && intent.release_submission().is_none()
+                    && intent.bracket_submission.is_none(),
                 "working orders must be independent unfilled DAY limits"
             );
 
@@ -2333,7 +2334,8 @@ impl OrderJournal {
                 && [peer, next].iter().all(|order| order.instruction()
                     == crate::orders::OrderInstruction::LimitDay
                     && order.reduction.is_none()
-                    && order.release_submission().is_none()),
+                    && order.release_submission().is_none()
+                    && order.bracket_submission.is_none()),
             "incompatible working cash orders on the same instrument"
         );
         Ok(())

@@ -1633,6 +1633,7 @@ class _CashBracket(Strategy):
     equity: Equity
     execution_client: ClientId
     submitted: bool
+    entry_price: Price | None
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.equity.id)
@@ -1645,6 +1646,9 @@ class _CashBracket(Strategy):
         orders = self.order_factory.bracket(
             instrument_id=quote.instrument_id,
             order_side=OrderSide.BUY,
+            entry_order_type=OrderType.MARKET if self.entry_price is None else OrderType.LIMIT,
+            entry_price=self.entry_price,
+            emulate_entry=False,
             quantity=Quantity.from_str("20"),
             time_in_force=TimeInForce.DAY,
             contingency_type=ContingencyType.OCO,
@@ -1661,7 +1665,12 @@ class _CashBracket(Strategy):
 
 @pytest.mark.parametrize("bid", ["98.00", "102.00"])
 @pytest.mark.parametrize("require_closed", [False, True])
-def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str, require_closed: bool) -> None:
+@pytest.mark.parametrize("limit", [False, True])
+def test_provider_equity_cash_bracket_closes_only_its_entry(
+    bid: str,
+    require_closed: bool,
+    limit: bool,
+) -> None:
     """
     Run the native entry and its two protective orders across a full price reversal.
     """
@@ -1693,6 +1702,7 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str, require_cl
         )
         engine.add_instrument(equity)
         strategy = _CashBracket(StrategyConfig())
+        strategy.entry_price = Price.from_str("100.01") if limit else None
         strategy.equity = equity
         strategy.execution_client = ClientId("MOEX")
         strategy.submitted = False
@@ -1711,6 +1721,10 @@ def test_provider_equity_cash_bracket_closes_only_its_entry(bid: str, require_cl
         exits = [o for o in orders if o.parent_order_id == parent.client_order_id]
         (closed,) = (o for o in exits if o.status == OrderStatus.FILLED)
         (canceled,) = (o for o in exits if o.status == OrderStatus.CANCELED)
+        assert parent.order_type == (OrderType.LIMIT if limit else OrderType.MARKET)
+        assert not any(isinstance(event, OrderReleased) for event in parent.events())
+        if limit:
+            assert parent.price == strategy.entry_price
         assert parent.status == OrderStatus.FILLED
         assert parent.filled_qty.as_decimal() == 20
         assert closed.filled_qty == parent.filled_qty

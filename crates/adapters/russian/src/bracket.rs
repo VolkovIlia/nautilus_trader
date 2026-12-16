@@ -218,7 +218,9 @@ pub(crate) fn resolve_cash_order(
             if bracket {
                 anyhow::ensure!(
                     admission.release_id.is_some()
-                        && opening.instruction() == orders::OrderInstruction::Market
+                        && (opening.instruction() == orders::OrderInstruction::Market
+                            || (opening.instruction() == orders::OrderInstruction::LimitDay
+                                && opening.bracket_submission.is_some()))
                         && cached.parent_order_id() == Some(position.opening_order_id),
                     "reduce-only sale requires a released sandbox bracket exit"
                 );
@@ -328,7 +330,12 @@ fn resolve_bracket(
             && parent.trader_id() == command.trader_id
             && parent.strategy_id() == command.strategy_id
             && parent.instrument_id() == command.instrument_id
-            && parent.order_type() == OrderType::Market
+            && matches!(parent.order_type(), OrderType::Market | OrderType::Limit)
+            && !parent.is_post_only()
+            && parent.emulation_trigger().is_none()
+            && parent.init_event().emulation_trigger.is_none()
+            && parent.init_event().trigger_instrument_id.is_none()
+            && parent.price() == parent.init_event().price
             && parent.order_side() == OrderSide::Buy
             && parent.time_in_force() == TimeInForce::Day
             && !parent.is_reduce_only()
@@ -413,8 +420,9 @@ fn resolve_bracket(
         }
     }
     anyhow::ensure!(
-        stop.zip(take)
-            .is_some_and(|(sl, tp)| sl.is_positive() && sl < tp),
+        stop.zip(take).is_some_and(|(sl, tp)| sl.is_positive()
+            && sl < tp
+            && parent.price().is_none_or(|price| sl < price && price < tp)),
         "invalid cash bracket trigger levels"
     );
 

@@ -752,7 +752,13 @@ impl PreparedOrder {
                 (second, first)
             };
             anyhow::ensure!(
-                self.instruction == OrderInstruction::Market
+                matches!(
+                    self.instruction,
+                    OrderInstruction::Market | OrderInstruction::LimitDay
+                ) && self
+                    .native_price
+                    .is_none_or(|price| stop.trigger.as_decimal() < price
+                        && price < take.trigger.as_decimal())
                     && self.price_unit == PriceUnit::Currency
                     && self.side == OrderSide::Buy
                     && self.direct_submission.is_none()
@@ -1402,6 +1408,7 @@ impl PreparedOrder {
                 && self.reduction == original.reduction
                 && self.instruction == OrderInstruction::LimitDay
                 && original.instruction == OrderInstruction::LimitDay
+                && original.bracket_submission.is_none()
                 && (self.reduction.is_none() || self.lots <= original.lots)
                 && self.production_bond_nominal == original.production_bond_nominal
                 && self.futures_tick == original.futures_tick
@@ -2000,7 +2007,11 @@ pub(crate) mod tests {
         };
         (verified, terms)
     }
-    fn cash_bracket(id: InstrumentId, clock: Rc<RefCell<dyn Clock>>) -> Vec<OrderAny> {
+    fn cash_bracket(
+        id: InstrumentId,
+        clock: Rc<RefCell<dyn Clock>>,
+        limit: Option<Price>,
+    ) -> Vec<OrderAny> {
         use nautilus_common::factories::OrderFactory;
         use nautilus_model::identifiers::TraderId;
 
@@ -2017,6 +2028,13 @@ pub(crate) mod tests {
             .bracket()
             .instrument_id(id)
             .order_side(OrderSide::Buy)
+            .emulate_entry(false)
+            .entry_order_type(if limit.is_some() {
+                OrderType::Limit
+            } else {
+                OrderType::Market
+            })
+            .maybe_entry_price(limit)
             .quantity(Quantity::from(20))
             .time_in_force(TimeInForce::Day)
             .sl_time_in_force(TimeInForce::Day)
@@ -2927,6 +2945,57 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case("97.99")]
+    #[case("98.00")]
+    #[case("102.00")]
+    #[case("102.01")]
+    fn cash_bracket_limit_must_be_inside_protective_levels(#[case] price: &str) {
+        let (verified, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let dir = tempfile::tempdir().unwrap();
+        let journal = OrderJournal::create(&dir.path().join("orders.jsonl"), "account").unwrap();
+        let cache = moex_cache(&verified, client);
+        let orders = cash_bracket(
+            terms.instrument,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Some(Price::from(price)),
+        );
+
+        for order in &orders {
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, Some(client), false)
+                .unwrap();
+        }
+        let parent = &orders[0];
+        let mut command = SubmitOrder::from_order(
+            parent,
+            parent.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let err = crate::bracket::resolve_cash_order(
+            &mut command,
+            parent,
+            &cache.borrow(),
+            client,
+            account,
+            Environment::Sandbox,
+            &journal,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid cash bracket trigger levels")
+        );
+        assert_eq!(command.order_init, *parent.init_event());
+        assert!(journal.requests().is_empty());
+    }
+
+    #[rstest::rstest]
     #[case::stop("98.00", 1, false, false, None, false)]
     #[case::take("102.00", 2, false, false, None, false)]
     #[case::restart("98.00", 1, true, false, None, false)]
@@ -2945,6 +3014,7 @@ pub(crate) mod tests {
         #[case] partial: bool,
         #[case] terminal_bid: Option<&str>,
         #[case] complete: bool,
+        #[values(false, true)] limit: bool,
     ) {
         use nautilus_common::messages::execution::SubmitOrderList;
         use nautilus_execution::order_emulator::config::OrderEmulatorConfig;
@@ -2969,7 +3039,7 @@ pub(crate) mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = moex_cache(&verified, client);
-        let orders = cash_bracket(id, clock.clone());
+        let orders = cash_bracket(id, clock.clone(), limit.then(|| Price::from("100.25")));
         let list = OrderList::from_orders(&orders, 0.into());
         let command = SubmitOrderList::new(
             orders[0].trader_id(),
@@ -3047,6 +3117,28 @@ pub(crate) mod tests {
         let event = admission.submission_event(&mut prepared, &wire, account, 12.into());
         assert!(prepared.direct_submission().is_none());
         assert_eq!(event.causation_id, Some(parent.init_id()));
+
+        if limit {
+            let body = prepared.request_body().unwrap();
+            assert_eq!(body["orderType"], "ORDER_TYPE_LIMIT");
+            assert_eq!(body["timeInForce"], "TIME_IN_FORCE_DAY");
+            assert_eq!(body["quantity"], "2");
+            assert_eq!(body["price"], json!({"units": "100", "nano": 250_000_000}));
+            let mut revised = prepared.clone();
+            revised.request_id = UUID4::new();
+            revised.bracket_submission = None;
+            assert!(revised.validate_replacement(&prepared).is_err());
+            let mut crossed = prepared.clone();
+            let exits = &mut crossed.bracket_submission.as_mut().unwrap().exits;
+            let take = exits
+                .iter_mut()
+                .find(|exit| exit.kind == OrderType::MarketIfTouched)
+                .unwrap();
+            take.trigger = Price::from("100.25");
+            assert!(crossed.validate().is_err());
+            assert_eq!(body["confirmMarginTrade"], false);
+        }
+
         assert_eq!(prepared.side(), OrderSide::Buy);
         let verify = |intent| {
             crate::recovery::verify_cash_submission(
@@ -3767,10 +3859,21 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[case::partial(BrokerOrderStatus::Partial)]
     #[case::rejected(BrokerOrderStatus::Rejected)]
-    fn recover_sandbox_bracket_entry(#[case] status: BrokerOrderStatus) {
+    #[case::cancelled(BrokerOrderStatus::Cancelled)]
+    #[case::accepted(BrokerOrderStatus::New)]
+    fn recover_sandbox_bracket_entry(
+        #[case] status: BrokerOrderStatus,
+        #[values(OrderInstruction::Market, OrderInstruction::LimitDay)]
+        instruction: OrderInstruction,
+    ) {
         let (verified, terms) = fixture();
-        let orders = cash_bracket(terms.instrument, Rc::new(RefCell::new(VirtualClock::new())));
-        check_cash_recovery(verified, terms, &orders, OrderInstruction::Market, status);
+        let limit = (instruction == OrderInstruction::LimitDay).then(|| Price::from("100.25"));
+        let orders = cash_bracket(
+            terms.instrument,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            limit,
+        );
+        check_cash_recovery(verified, terms, &orders, instruction, status);
     }
 
     fn check_cash_recovery(
@@ -3969,6 +4072,46 @@ pub(crate) mod tests {
                 )
                 .is_err()
             );
+        }
+
+        if order.order_list_id().is_some() {
+            let config = OrderEmulatorConfig::builder()
+                .serialize_oco_releases(true)
+                .require_closed_oto_parent(true)
+                .build();
+
+            for _ in 0..2 {
+                let mut emulator = OrderEmulator::with_config(
+                    Rc::new(RefCell::new(VirtualClock::new())),
+                    cache.clone(),
+                    config.clone(),
+                );
+                emulator.on_start().unwrap();
+
+                for child in &orders[1..] {
+                    let child = cache
+                        .borrow()
+                        .order_owned(&child.client_order_id())
+                        .unwrap();
+                    assert!(child.venue_order_id().is_none());
+
+                    match status {
+                        BrokerOrderStatus::Rejected | BrokerOrderStatus::Cancelled => {
+                            assert_eq!(child.status(), OrderStatus::Canceled);
+                            assert_eq!(child.events_ref().len(), 2);
+                        }
+                        BrokerOrderStatus::New => {
+                            assert_eq!(child.status(), OrderStatus::Initialized);
+                        }
+                        BrokerOrderStatus::Partial => {
+                            assert!(child.is_emulated());
+                            assert_eq!(child.quantity(), report.filled_qty);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                emulator.on_dispose();
+            }
         }
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }

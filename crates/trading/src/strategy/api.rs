@@ -507,6 +507,9 @@ impl<'a> OrderApi<'a> {
 
     /// Creates a bracket order with an entry order and attached take-profit and stop-loss legs.
     ///
+    /// Set `emulate_entry(false)` to apply the emulation trigger and trigger instrument
+    /// only to the exits. The entry then goes directly to its execution client.
+    ///
     /// # Panics
     ///
     /// Panics if the bracket parameters fail validation or the order factory is already mutably
@@ -522,6 +525,7 @@ impl<'a> OrderApi<'a> {
         emulation_trigger: Option<TriggerType>,
         trigger_instrument_id: Option<InstrumentId>,
         #[builder(default = ContingencyType::Ouo)] contingency_type: ContingencyType,
+        #[builder(default = true)] emulate_entry: bool,
         #[builder(default = OrderType::Market)] entry_order_type: OrderType,
         entry_price: Option<Price>,
         entry_trigger_price: Option<Price>,
@@ -570,6 +574,7 @@ impl<'a> OrderApi<'a> {
             .maybe_emulation_trigger(emulation_trigger)
             .maybe_trigger_instrument_id(trigger_instrument_id)
             .contingency_type(contingency_type)
+            .emulate_entry(emulate_entry)
             .entry_order_type(entry_order_type)
             .maybe_entry_price(entry_price)
             .maybe_entry_trigger_price(entry_trigger_price)

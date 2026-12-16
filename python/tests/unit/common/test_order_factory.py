@@ -625,6 +625,49 @@ def test_order_factory_bracket_accepts_legacy_positional_arguments() -> None:
     assert take_profit.is_post_only is False
 
 
+@pytest.mark.parametrize(
+    "entry_type",
+    [
+        OrderType.LIMIT,
+        OrderType.STOP_LIMIT,
+        OrderType.LIMIT_IF_TOUCHED,
+        OrderType.MARKET_IF_TOUCHED,
+    ],
+)
+def test_order_factory_bracket_can_emulate_only_exits(entry_type: OrderType) -> None:
+    """
+    Emulate both exits and preserve the venue entry parameters.
+    """
+    limit = None if entry_type == OrderType.MARKET_IF_TOUCHED else Price.from_str("50100.00")
+    trigger = None if entry_type == OrderType.LIMIT else Price.from_str("50000.00")
+    entry, stop, take = _factory().bracket(
+        INSTRUMENT_ID,
+        OrderSide.BUY,
+        QUANTITY,
+        entry_order_type=entry_type,
+        entry_price=limit,
+        entry_trigger_price=trigger,
+        emulation_trigger=TriggerType.BID_ASK,
+        trigger_instrument_id=TRIGGER_INSTRUMENT_ID,
+        emulate_entry=False,
+        tp_price=Price.from_str("55000.00"),
+        sl_trigger_price=Price.from_str("45000.00"),
+    )
+    assert entry.order_type == entry_type
+    assert entry.emulation_trigger is None
+    assert entry.trigger_instrument_id is None
+    if limit is not None:
+        assert entry.price == limit
+
+    if trigger is not None:
+        assert entry.trigger_price == trigger
+
+    for exit_order in (stop, take):
+        assert exit_order.emulation_trigger == TriggerType.BID_ASK
+        assert exit_order.trigger_instrument_id == TRIGGER_INSTRUMENT_ID
+        assert exit_order.parent_order_id == entry.client_order_id
+
+
 def test_order_factory_bracket_exits_are_reduce_only_by_default() -> None:
     """
     Test order factory bracket exits are reduce only by default.

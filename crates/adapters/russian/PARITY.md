@@ -1460,7 +1460,17 @@ def enter(self, instrument_id, quantity, stop_price, target_price, execution_cli
     self.submit_order_list(orders, client_id=execution_client)
 ```
 
-The market buy triggers two local reduce-only orders. Both require the node
+For a DAY limit buy, add `entry_order_type=OrderType.LIMIT`,
+`entry_price=limit_price` and `emulate_entry=False` to the same factory call.
+In Rust use `.entry_order_type(OrderType::Limit).entry_price(limit_price).emulate_entry(false)`.
+By default the trigger also applies to a limit entry. Disabling entry emulation
+sends the limit to the venue and keeps both exits local. The limit must lie
+strictly between the stop and target. The sandbox client requires an active
+exchange session, a flat instrument and no other working orders. A working
+entry can be canceled. Replacement and concurrent admission are disabled
+while the bracket entry is working.
+
+The buy triggers two local reduce-only orders. Both require the node
 and feed. OrderManager sizes the exits from the filled units. On startup,
 OrderEmulator resumes monitoring an unfilled parent and checks the current
 position before reactivating a protective order. A conflicting route prevents
