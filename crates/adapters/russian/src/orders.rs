@@ -4447,7 +4447,8 @@ pub(crate) mod tests {
         clock.advance_time(12.into(), true);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
         let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
-        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let mut risk =
+            RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache.clone());
         let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
         msgbus::register_trading_command_endpoint(
             MessagingSwitchboard::exec_engine_queue_execute(),
@@ -4516,6 +4517,74 @@ pub(crate) mod tests {
                 TradingCommand::ModifyOrders(_)
             ]
         ));
+
+        let mut peer = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(ClientOrderId::from("other-bond"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        peer.apply(TestOrderEventStubs::submitted(&peer, account))
+            .unwrap();
+        peer.apply(TestOrderEventStubs::accepted(
+            &peer,
+            account,
+            VenueOrderId::from("V1"),
+        ))
+        .unwrap();
+        let mut first = change.clone();
+        first.quantity = None;
+        first.command_id = UUID4::new();
+        first.price = Some(Price::from("99.00"));
+        let mut second = first.clone();
+        second.command_id = UUID4::new();
+        second.client_order_id = peer.client_order_id();
+        second.venue_order_id = peer.venue_order_id();
+        cache
+            .borrow_mut()
+            .add_order(peer, None, Some(client), false)
+            .unwrap();
+        let balance = AccountBalance::new_checked(
+            Money::from("7014 RUB"),
+            Money::from("4008 RUB"),
+            Money::from("3006 RUB"),
+        )
+        .unwrap();
+        let funded = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            11.into(),
+            11.into(),
+            Some(rub),
+        );
+        cache.borrow_mut().update_account_state(&funded).unwrap();
+        risk.set_max_notional_per_order(instrument, Decimal::from(4000));
+        // Each change fits on its own. Together they cost 3968 RUB.
+        risk.execute(batch(vec![first.clone(), second.clone()]));
+        assert_eq!(execution.get_messages().len(), 2);
+        assert_eq!(events.get_messages().len(), 9);
+        // 4 * (750 + 2) exceeds the wallet only after accrued interest.
+        first.price = Some(Price::from("75.00"));
+        second.price = first.price;
+        risk.execute(batch(vec![first.clone(), second.clone()]));
+        assert_eq!(execution.get_messages().len(), 2);
+        assert_eq!(events.get_messages().len(), 11);
+        first.price = Some(Price::from("74.95"));
+        second.price = first.price;
+        risk.execute(batch(vec![first, second]));
+        assert_eq!(
+            execution.get_messages().len(),
+            3,
+            "{:?}",
+            events.get_messages().last()
+        );
+        assert_eq!(events.get_messages().len(), 11);
     }
 
     #[rstest::rstest]

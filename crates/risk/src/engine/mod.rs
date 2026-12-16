@@ -1046,6 +1046,7 @@ impl RiskEngine {
         // Only a sole working order can reuse its own block.
         let working = cache.orders_open_refs(None, None, None, Some(&account_id), None);
         let free = if replacing
+            && orders.len() == 1
             && working
                 .iter()
                 .all(|other| other.client_order_id() == *first_id)
@@ -1073,7 +1074,7 @@ impl RiskEngine {
         for peer in working {
             if peer.instrument_id() == instrument_id
                 && peer.is_sell()
-                && !(replacing && peer.client_order_id() == *first_id)
+                && !(replacing && orders.iter().any(|(id, _)| peer.client_order_id() == *id))
             {
                 title = title
                     .checked_sub(peer.leaves_qty().as_decimal())
@@ -1143,57 +1144,81 @@ impl RiskEngine {
         Ok(())
     }
 
-    fn admit_reported_bond_modify(&mut self, command: &ModifyOrder) -> anyhow::Result<()> {
+    fn admit_reported_bond_modifications(
+        &mut self,
+        commands: &[ModifyOrder],
+    ) -> anyhow::Result<()> {
+        let first = commands
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("empty reported bond modification batch"))?;
         let route = self
             .bond_modify_routes
-            .get(&command.instrument_id)
+            .get(&first.instrument_id)
             .ok_or_else(|| anyhow::anyhow!("missing broker bond route"))?;
-        let order = self
-            .cache
-            .borrow()
-            .try_order_owned(&command.client_order_id)?;
-        anyhow::ensure!(
-            command.ts_init <= self.clock.borrow().timestamp_ns()
-                && command.client_id.is_none_or(|id| id == route.client)
-                && command.instrument_id == order.instrument_id()
-                && command.trader_id == order.trader_id()
-                && command.strategy_id == order.strategy_id()
-                && command.venue_order_id.is_some()
-                && command.venue_order_id == order.venue_order_id()
-                && order.account_id() == Some(route.account)
-                && order.order_type() == OrderType::Limit
-                && order.time_in_force() == TimeInForce::Day
-                && order.filled_qty().is_zero()
-                && matches!(
-                    order.status(),
-                    OrderStatus::Accepted | OrderStatus::PendingUpdate
-                )
-                && command.trigger_price.is_none()
-                && command.params.is_none(),
-            "invalid reported bond replacement target"
-        );
-        let quantity = command.quantity.unwrap_or(order.quantity());
-        let old = order
-            .price()
-            .ok_or_else(|| anyhow::anyhow!("missing bond limit"))?;
-        let price = command.price.unwrap_or(old);
-        anyhow::ensure!(
-            (!order.is_reduce_only() || quantity <= order.quantity())
-                && ((quantity != order.quantity() && price == old)
-                    || (order.is_buy() && price < old)
-                    || (order.is_sell() && price > old)),
-            "invalid reported bond replacement terms"
-        );
-        let economics = (route.economics)(command, &order)?;
+        let mut orders = Vec::with_capacity(commands.len());
+
+        for command in commands {
+            let order = self
+                .cache
+                .borrow()
+                .try_order_owned(&command.client_order_id)?;
+            anyhow::ensure!(
+                command.ts_init <= self.clock.borrow().timestamp_ns()
+                    && command.client_id.is_none_or(|id| id == route.client)
+                    && command.instrument_id == order.instrument_id()
+                    && command.trader_id == order.trader_id()
+                    && command.strategy_id == order.strategy_id()
+                    && command.venue_order_id.is_some()
+                    && command.venue_order_id == order.venue_order_id()
+                    && order.account_id() == Some(route.account)
+                    && order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Day
+                    && order.filled_qty().is_zero()
+                    && matches!(
+                        order.status(),
+                        OrderStatus::Accepted | OrderStatus::PendingUpdate
+                    )
+                    && command.trigger_price.is_none()
+                    && command.params.is_none(),
+                "invalid reported bond replacement target"
+            );
+            let quantity = command.quantity.unwrap_or(order.quantity());
+            let old = order
+                .price()
+                .ok_or_else(|| anyhow::anyhow!("missing bond limit"))?;
+            let price = command.price.unwrap_or(old);
+            anyhow::ensure!(
+                (!order.is_reduce_only() || quantity <= order.quantity())
+                    && ((quantity != order.quantity() && price == old)
+                        || (order.is_buy() && price < old)
+                        || (order.is_sell() && price > old)),
+                "invalid reported bond replacement terms"
+            );
+
+            if commands.len() > 1 {
+                anyhow::ensure!(
+                    quantity == order.quantity()
+                        && price != old
+                        && !order.is_reduce_only()
+                        && order.contingency_type().is_none()
+                        && order.parent_order_id().is_none()
+                        && order.linked_order_ids().is_none()
+                        && order.emulation_trigger().is_none()
+                        && order.exec_algorithm_id().is_none(),
+                    "reported bond batch requires independent price changes"
+                );
+            }
+            orders.push((command.client_order_id, (route.economics)(command, &order)?));
+        }
         self.check_reported_bonds(
-            command.instrument_id,
+            first.instrument_id,
             route.client,
             route.account,
-            &[(command.client_order_id, economics)],
+            &orders,
             true,
         )?;
         anyhow::ensure!(
-            self.throttler_modify.try_reserve(1),
+            self.throttler_modify.try_reserve(orders.len()),
             "exceeded bond modification rate"
         );
         Ok(())
@@ -1204,7 +1229,7 @@ impl RiskEngine {
             return false;
         }
 
-        if let Err(e) = self.admit_reported_bond_modify(command) {
+        if let Err(e) = self.admit_reported_bond_modifications(std::slice::from_ref(command)) {
             let order = Self::get_existing_order(&self.cache, command);
             self.deny_modify_order(
                 order.as_ref(),
@@ -2196,27 +2221,36 @@ impl RiskEngine {
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
         if self.bond_modify_routes.contains_key(&command.instrument_id) {
-            if let [change] = command.modifies.as_slice()
-                && command.instrument_id == change.instrument_id
-                && command.client_id == change.client_id
-                && command.strategy_id == change.strategy_id
-                && command.trader_id == change.trader_id
-                && command.command_id != change.command_id
-                && command.ts_init == change.ts_init
+            let mut ids = AHashSet::new();
+            let mut requests = AHashSet::new();
+            requests.insert(command.command_id);
+            let valid = !command.modifies.is_empty()
                 && command.params.is_none()
-            {
-                if self.validate_reported_bond_modify(change) {
+                && command.modifies.iter().all(|change| {
+                    command.instrument_id == change.instrument_id
+                        && command.client_id == change.client_id
+                        && command.strategy_id == change.strategy_id
+                        && command.trader_id == change.trader_id
+                        && command.ts_init == change.ts_init
+                        && ids.insert(change.client_order_id)
+                        && requests.insert(change.command_id)
+                });
+            let reason = if valid {
+                if !self.validate_batch_modify_orders(&command) {
+                    return;
+                }
+                let Err(e) = self.admit_reported_bond_modifications(&command.modifies) else {
                     Self::send_to_execution(TradingCommand::ModifyOrders(command));
-                }
+                    return;
+                };
+                format!("Reported bond modification failed: {e:#}")
             } else {
-                for change in &command.modifies {
-                    let order = Self::get_existing_order(&self.cache, change);
-                    self.deny_modify_order(
-                        order.as_ref(),
-                        change,
-                        "Invalid reported bond replacement batch",
-                    );
-                }
+                "Invalid reported bond replacement batch".to_string()
+            };
+
+            for change in &command.modifies {
+                let order = Self::get_existing_order(&self.cache, change);
+                self.deny_modify_order(order.as_ref(), change, &reason);
             }
             return;
         }

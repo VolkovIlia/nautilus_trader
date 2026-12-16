@@ -53,7 +53,7 @@ use crate::{
     execution::SandboxOrderClient,
     execution_client::{
         TBankSandboxExecutionConfig, cancel_all_targets, retained_replacement_updates,
-        single_modification, submission_covers_query, submission_owns_order, validate_cancel_batch,
+        submission_covers_query, submission_owns_order, validate_cancel_batch,
         validate_cancel_targets,
     },
     live_instruments,
@@ -63,6 +63,7 @@ use crate::{
     tbank::{Environment, TBankClient},
 };
 
+mod amendment;
 mod submission;
 
 // A failed submission may still have reached the broker. Keep the
@@ -120,6 +121,7 @@ pub(crate) struct ClassExecutionClient {
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
     list_sync: submission::ListSync,
+    amendment_sync: amendment::AmendmentSync,
     cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
@@ -258,6 +260,7 @@ impl ClassExecutionClient {
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
             list_sync: submission::ListSync::default(),
+            amendment_sync: amendment::AmendmentSync::default(),
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
@@ -358,6 +361,7 @@ impl ClassExecutionClient {
             requested_at: Rc::clone(&self.requested_at),
             bond_reference: Arc::clone(&self.bond_reference),
             list_sync: self.list_sync.clone(),
+            amendment_sync: self.amendment_sync.clone(),
             spawner: self.tasks.spawner()?,
             sender: try_get_exec_event_sender().context("missing execution sender")?,
             next: Cell::new(0),
@@ -811,6 +815,7 @@ struct LifecyclePoll {
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     list_sync: submission::ListSync,
+    amendment_sync: amendment::AmendmentSync,
     spawner: TaskSpawner,
     sender: EventSender<ExecutionEvent>,
     next: Cell<u64>,
@@ -851,8 +856,11 @@ impl LifecyclePoll {
         }
 
         if self
-            .list_sync
+            .amendment_sync
             .answer(&self.cache, self.client_id, self.account)?
+            || self
+                .list_sync
+                .answer(&self.cache, self.client_id, self.account)?
         {
             return Ok(());
         }
@@ -1671,14 +1679,15 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
         self.command_scope().run([Request::from(&cmd)], |dispatch| {
-            self.schedule_modification(cmd, dispatch)
+            self.schedule_modifications(vec![cmd], dispatch)
         })
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
         self.command_scope()
             .run(cmd.modifies.iter().map(Request::from), |dispatch| {
-                self.schedule_modification(single_modification(&cmd)?.clone(), dispatch)
+                amendment::validate_batch(&cmd)?;
+                self.schedule_modifications(cmd.modifies.clone(), dispatch)
             })
     }
 
@@ -1800,324 +1809,6 @@ impl ClassExecutionClient {
             .run(commands.iter().map(Request::from), |dispatch| {
                 self.schedule_cancels(commands.to_vec(), dispatch)
             })
-    }
-
-    fn schedule_modification(&self, cmd: ModifyOrder, dispatch: Dispatch) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.connected
-                && self.admission.state() == ClassAdmission::Ready
-                && !self.derivative_recovery,
-            "class modification unavailable"
-        );
-        let permit = reserve_command(&self.commands)?;
-        let cache = self.cache.try_borrow()?;
-        self.interrupted_releases
-            .require_clear(&cache, self.account)?;
-        let cached = cache.try_order_owned(&cmd.client_order_id)?;
-        anyhow::ensure!(
-            cache.client_id(&cmd.client_order_id) == Some(&self.id)
-                && cached.trader_id() == self.trader
-                && cmd.trader_id == self.trader
-                && cmd.client_id.is_none_or(|id| id == self.id)
-                && cached.account_id() == Some(self.account)
-                && cmd.instrument_id == self.scope.instrument()
-                && cached.instrument_id() == cmd.instrument_id
-                && cached.strategy_id() == cmd.strategy_id
-                && cached.venue_order_id() == cmd.venue_order_id
-                && cached.has_pending_command(OrderStatus::PendingUpdate, cmd.command_id),
-            "class modification differs from pending native request"
-        );
-        let mut group = vec![cached.clone()];
-
-        for peer in cache.orders_open_refs(None, None, None, Some(&self.account), None) {
-            let id = peer.client_order_id();
-            if id == cmd.client_order_id {
-                continue;
-            }
-            anyhow::ensure!(
-                cache.client_id(&id) == Some(&self.id)
-                    && peer.strategy_id() == cmd.strategy_id
-                    && matches!(
-                        peer.status(),
-                        OrderStatus::Accepted | OrderStatus::PartiallyFilled
-                    )
-                    && !peer.has_pending_cancel_command()
-                    && !peer.has_pending_update_command(),
-                "unstable class replacement peer"
-            );
-            group.push(cache.try_order_owned(&id)?);
-        }
-        let reduction = if cached.is_reduce_only() {
-            let target = *cache
-                .position_id(&cmd.client_order_id)
-                .context("missing class reduction position")?;
-            anyhow::ensure!(
-                group.len() == 1
-                    && target
-                        == nautilus_common::cache::netting_position_id(
-                            cmd.instrument_id,
-                            cmd.strategy_id
-                        )
-                    && cached.position_id().is_none_or(|id| id == target),
-                "class reduction requires its own netting position"
-            );
-            Some((
-                target,
-                class_reduction_entry(&cached, &cache, self.id, self.account, target)?,
-            ))
-        } else {
-            None
-        };
-        let economics = match self.scope.verified.manifest.family {
-            InstrumentFamily::Bond => Some(self.reported_bond_modify_economics(&cmd, &cached)?),
-            InstrumentFamily::Currency if self.scope.asset_wallet.is_some() => None,
-            InstrumentFamily::Future | InstrumentFamily::Option => None,
-            _ => anyhow::bail!("unsupported class modification"),
-        };
-        let native = cache
-            .try_account(&self.account)?
-            .last_event()
-            .context("missing native class wallet")?;
-        let positions = cache.positions(None, None, None, Some(&self.account), None);
-        anyhow::ensure!(
-            positions
-                .iter()
-                .all(|p| p.trader_id == self.trader && p.instrument_id == self.scope.instrument()),
-            "unscoped native class position"
-        );
-        let units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
-        let sender = try_get_exec_event_sender().context("missing execution sender")?;
-        let client = self.client.clone();
-        let scope = self.scope.clone();
-        let owner = Arc::clone(&self.owner);
-        let admission = Arc::clone(&self.admission);
-        let account = self.account;
-        let bond_reference = Arc::clone(&self.bond_reference);
-        let id = self.id;
-
-        self.tasks.spawn(async move {
-            let _permit = permit;
-            let mut owner = owner.lock().await;
-            let outcome = async {
-                let cut = scope.reconcile(&client, &mut owner, account).await?;
-                cut.verify_evidence(&native)?;
-                anyhow::ensure!(
-                    cut.units == units && cut.balances == native.balances,
-                    "class inventory changed before modification"
-                );
-                let target =
-                    owner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
-                let verified = scope.verified.refreshed(&client, &scope.book).await?;
-                retain_bond_reference(&bond_reference, &verified)?;
-                let at = clock();
-                let terms = scope.book.resolve(cmd.instrument_id, at, at)?;
-                let original = owner
-                    .journal()
-                    .order(target)
-                    .context("missing working class order")?;
-                anyhow::ensure!(
-                    original.reduction == reduction.as_ref().map(|(id, _)| (cmd.strategy_id, *id)),
-                    "class replacement changed reduction target"
-                );
-
-                if let Some((_, entry)) = &reduction {
-                    verify_class_entry(entry, &cut.orders)?;
-                }
-                let family = verified.manifest.family;
-                let derivative =
-                    matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
-                verify_amendment_members(owner.journal(), &group, derivative)?;
-                let revised = original.prepare_replacement(
-                    &cmd,
-                    &cached,
-                    &verified,
-                    terms,
-                    at,
-                    scope.max_age_ns,
-                )?;
-
-                let pending = owner.journal().pending();
-                anyhow::ensure!(
-                    pending.len() == group.len(),
-                    "class replacement inventory changed"
-                );
-
-                if let Some(strategy) = revised.short_strategy {
-                    anyhow::ensure!(
-                        strategy == cmd.strategy_id && units <= Decimal::ZERO,
-                        "short futures replacement scope changed"
-                    );
-                }
-
-                if group.len() > 1 {
-                    owner.journal().verify_class_replacement(target, &revised)?;
-                }
-
-                if group.len() > 1 || derivative {
-                    if reduction.is_some() {
-                        anyhow::ensure!(
-                            units.abs() >= Decimal::from(revised.native_units(revised.lots())?),
-                            "derivative reduction exceeds retained holdings"
-                        );
-                    } else {
-                        verify_class_peers(
-                            owner.journal(),
-                            cmd.trader_id,
-                            &revised,
-                            &group,
-                            &cut.orders,
-                            &cut.facts,
-                            units,
-                        )?;
-                    }
-                    verify_group_cash(
-                        owner.journal(),
-                        Some(target),
-                        &revised,
-                        &verified,
-                        terms,
-                        &class_funding(&client, &revised, &verified, &cut, scope.max_short_lots)
-                            .await?,
-                    )?;
-                }
-
-                if let Some(admitted) = economics {
-                    verify_bond_replacement(
-                        &revised,
-                        &verified,
-                        terms,
-                        &admitted,
-                        &cut.balances,
-                        units,
-                    )?;
-                } else if !derivative {
-                    verify_deliverable_replacement(
-                        &revised,
-                        &verified,
-                        terms,
-                        scope.asset_wallet.context("missing delivery wallet")?,
-                        &cut.balances,
-                        units,
-                    )?;
-                }
-
-                crate::risk::check_class_capacity(&client, &revised, Some(original), terms).await?;
-
-                refresh_class_peers(&mut owner, Some(target)).await?;
-                let observed = owner.recover(target).await?;
-                let original = owner
-                    .journal()
-                    .order(target)
-                    .context("missing original class order")?;
-                let report = reports::order_report(account, original, &observed)?;
-                crate::recovery::verify_order_report_identity(&cached, cmd.trader_id, &report)?;
-                let active = owner.active_requests().await?;
-
-                if group.len() > 1 {
-                    owner.journal().verify_class_replacement(target, &revised)?;
-                    anyhow::ensure!(
-                        owner.journal().pending() == pending
-                            && active == pending.iter().map(ToString::to_string).collect(),
-                        "broker inventory changed before class modification"
-                    );
-                } else {
-                    owner.journal().verify_working_limits(&[target])?;
-                    anyhow::ensure!(
-                        ClassScope::working_intent(owner.journal(), &active)?.request_id()
-                            == target,
-                        "broker inventory changed before class modification"
-                    );
-                }
-                client
-                    .trading_status(&verified.manifest.mapping)
-                    .await?
-                    .require_exchange_order(revised.instruction())?;
-                cut.require_fresh(clock(), scope.max_age_ns)?;
-                let request = owner.replace_class_limit(target, revised).await?;
-                let updates = retained_replacement_updates(owner.journal(), request, &cached)?;
-                let [OrderEventAny::Updated(update)] = updates.as_slice() else {
-                    anyhow::bail!("expected one confirmed class replacement");
-                };
-
-                // The live order can fill between ReplaceOrder and the account read.
-                // Keep the fill path ordered by venue identity and execution facts.
-                if owner
-                    .journal()
-                    .latest(request)
-                    .is_some_and(|obs| obs.lots_executed == 0)
-                {
-                    let after = scope.reconcile(&client, &mut owner, account).await?;
-                    let report = after
-                        .orders
-                        .iter()
-                        .find(|row| {
-                            row.client_order_id == Some(cmd.client_order_id)
-                                && Some(row.venue_order_id) == update.venue_order_id
-                        })
-                        .context("replacement missing from reconciled orders")?;
-
-                    if report.order_status == OrderStatus::Accepted && report.filled_qty.is_zero() {
-                        after.require_fresh(clock(), scope.max_age_ns)?;
-                        after.verify_evidence(&native)?;
-                        anyhow::ensure!(
-                            after.units == units
-                                && after.facts.len() == cut.facts.len()
-                                && after
-                                    .facts
-                                    .iter()
-                                    .zip(&cut.facts)
-                                    .all(|(next, prior)| next.same_execution(prior)
-                                        && next.commission == prior.commission)
-                                && after.delivery == cut.delivery,
-                            "class executions changed during replacement"
-                        );
-                        publish_resting_order(
-                            report,
-                            Some(*update),
-                            after.account_state(account, &scope),
-                            &sender,
-                        )?;
-                        return publish_confirmed_order(id, report.clone(), Vec::new(), &sender);
-                    }
-                }
-                send(
-                    &sender,
-                    ExecutionEvent::Order(OrderEventAny::Updated(*update)),
-                )?;
-                publish_order(
-                    &client,
-                    &mut owner,
-                    &scope,
-                    account,
-                    id,
-                    ClassPublication::Existing(request),
-                    &sender,
-                )
-                .await
-            }
-            .await;
-
-            if let Err(modify_error) = outcome {
-                if !owner.journal().proves_not_dispatched(cmd.command_id) {
-                    let journal = owner.journal();
-                    let next = if journal.replacement_target(cmd.command_id).is_some()
-                        && journal
-                            .order(cmd.command_id)
-                            .is_some_and(|intent| intent.client_order_id() == cmd.client_order_id)
-                    {
-                        ClassAdmission::Recovering(cmd.command_id)
-                    } else {
-                        ClassAdmission::Halted
-                    };
-                    admission.transition(ClassAdmission::Ready, next);
-                } else if let Err(e) = dispatch.deny(owner.journal(), None, &sender) {
-                    admission.transition(ClassAdmission::Ready, ClassAdmission::Halted);
-                    log::warn!("T-Bank modification denial delivery failed: {e:#}");
-                }
-                log::warn!("T-Bank class modification needs reconciliation: {modify_error:#}");
-            }
-        })?;
-        Ok(())
     }
 
     fn schedule_cancels(
@@ -2282,8 +1973,8 @@ fn verify_class_peers(
     trader: TraderId,
     order: &PreparedOrder,
     peers: &[OrderAny],
-    reports: &[OrderStatusReport],
-    facts: &[ExecutionFillFact],
+    queued: &[ModifyOrder],
+    (reports, facts): (&[OrderStatusReport], &[ExecutionFillFact]),
     holdings: Decimal,
 ) -> anyhow::Result<()> {
     let mut pending = journal
@@ -2331,21 +2022,35 @@ fn verify_class_peers(
             .collect();
         let complete = crate::recovery::verify_active_fact_prefix(peer, trader, report, &prefix)?;
 
-        if id == order.client_order_id() {
-            // The broker still reports the original as accepted while the
-            // native target is pending update. Count only the revised size.
+        let current = id == order.client_order_id();
+        let change = if current {
+            Some(order.request_id())
+        } else {
+            queued
+                .iter()
+                .find(|cmd| cmd.client_order_id == id)
+                .map(|cmd| cmd.command_id)
+        };
+
+        if let Some(command) = change {
+            // A queued sibling still reserves its original lots. Only the
+            // current target is counted at its proposed size below.
             anyhow::ensure!(
                 peer.is_pending_update()
-                    && peer.has_pending_command(OrderStatus::PendingUpdate, order.request_id())
+                    && peer.has_pending_command(OrderStatus::PendingUpdate, command)
                     && !peer.has_pending_cancel_command()
                     && report.order_status == OrderStatus::Accepted
                     && report.filled_qty.is_zero()
                     && prefix.is_empty(),
                 "class replacement command mismatch"
             );
-            continue;
+
+            if current {
+                continue;
+            }
+        } else {
+            anyhow::ensure!(complete, "class peer fill not applied to native order");
         }
-        anyhow::ensure!(complete, "class peer fill not applied to native order");
 
         if order.side() == OrderSide::Sell {
             reserved = reserved
@@ -2443,8 +2148,8 @@ async fn prepare(
         command.trader_id,
         &order,
         peers,
-        &cut.orders,
-        &cut.facts,
+        &[],
+        (&cut.orders, &cut.facts),
         cut.units,
     )?;
 
@@ -4169,8 +3874,8 @@ mod tests {
                     trader,
                     order,
                     native,
-                    &reports,
                     &[],
+                    (&reports, &[]),
                     Decimal::from(held),
                 )
             };
@@ -4922,8 +4627,8 @@ mod tests {
                         native.trader_id(),
                         &next,
                         std::slice::from_ref(&native),
-                        std::slice::from_ref(&report),
-                        prefix,
+                        &[],
+                        (std::slice::from_ref(&report), prefix),
                         Decimal::ONE,
                     )
                 };

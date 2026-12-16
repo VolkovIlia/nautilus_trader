@@ -889,11 +889,29 @@ in RUB and the broker's cash buy limit. Option sales and default futures
 sales may only reduce an existing long position. A targeted reduce-only order must remain on its original
 netting position, cannot grow and requires exclusive admission.
 
-The T-Bank cash client and single-instrument sandbox clients accept a
-single change in a batch under the same conditions as an individual
-replacement. Larger batches are refused before dispatch. Futures and
-option replacements have local replay and funding tests. Broker
-confirmation of these changes is still pending.
+### Changing multiple working prices
+
+For a single-instrument sandbox account trading a bond, deliverable
+currency, metal, future or option, use the standard Rust or Python
+`Strategy.modify_orders` method. Pass a distinct client order ID and
+new limit price for each unfilled independent DAY order. In Python,
+each entry is `(client_order_id, None, price, None)`. Use one strategy,
+instrument and side. Keep quantities unchanged. The T-Bank cash client
+still accepts only one modification per call.
+
+RiskEngine checks a reported bond batch against free cash or available
+securities, including accrued interest in the dirty prices, and reserves
+one rate-limit slot per change. The sandbox client checks the remaining
+price changes against the journal and current terms before each request.
+A queued sale keeps its full reservation. The client sends the next
+request only after the previous venue ID and price update reach the
+native cache and a fresh broker read agrees with the account.
+
+The broker operations are sequential. A refusal can leave earlier changes
+in effect. A fill, a missing confirmation or a mismatch stops the batch.
+Recovery checks each command UUID independently. Only requests proven
+unsent can receive a local denial. Broker verification of multi-order
+changes is pending.
 
 A local refusal produces `OrderModifyDenied` or `OrderCancelDenied` for each
 matching pending command. These events leave the original order in place.
