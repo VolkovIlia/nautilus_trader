@@ -39,11 +39,8 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    execution::SandboxOrderClient,
-    order_journal::{FinancialSource, OrderJournal},
-    private_supervisor::PrivateHealth,
-    provider::VerifiedInstrument,
-    recovery,
+    execution::SandboxOrderClient, order_journal::OrderJournal, private_supervisor::PrivateHealth,
+    provider::VerifiedInstrument, recovery,
 };
 
 pub(crate) const MAX_PENDING_ORDERS: usize = 128;
@@ -367,7 +364,6 @@ pub(crate) struct AutoRecovery {
     pub client_id: ClientId,
     pub trader: TraderId,
     pub health: PrivateHealth,
-    pub financial_source: FinancialSource,
     pub startup_verified: Arc<AtomicBool>,
     pub production: bool,
     pub list_sync: CashListSync,
@@ -464,6 +460,7 @@ impl AutoRecovery {
         has_production_bond: bool,
     ) -> anyhow::Result<()> {
         let owner = self.owner.try_lock().context("sandbox command lane busy")?;
+        let financial_source = self.health.financial_source()?;
         let requests = owner.journal().requests();
         let pending = CashCut::pending_orders(owner.journal());
 
@@ -551,7 +548,7 @@ impl AutoRecovery {
                         && owner.journal().proves_not_dispatched(leg.next.command_id),
                     "cash list dispatch sequence changed"
                 );
-                self.financial_source.verify_membership(owner.journal())?;
+                financial_source.verify_membership(owner.journal())?;
                 let working = evidence.working_limits(
                     &owner,
                     self.account,
@@ -602,7 +599,7 @@ impl AutoRecovery {
                     () = cancel.cancelled() => return,
                     result = async {
                         let mut owner = inner.try_lock().context("sandbox command lane busy")?;
-                        anyhow::ensure!(health.is_healthy() && owner.journal().unconfirmed_replacement() == Some(request),
+                        anyhow::ensure!(health.is_current(financial_source) && owner.journal().unconfirmed_replacement() == Some(request),
                             "replacement generation or intent changed");
                         anyhow::ensure!(owner.reconcile_replacement().await? == Some(request),
                             "replacement outcome unresolved");
@@ -691,7 +688,6 @@ impl AutoRecovery {
         let account = self.account;
         let client_id = self.client_id;
         let trader = self.trader;
-        let financial_source = self.financial_source;
         let max_age = self.max_age;
         let pages = self.max_pages;
         let production = self.production;
@@ -704,7 +700,7 @@ impl AutoRecovery {
                 ()=cancel.cancelled()=>return,
                 result=async{
                     let mut owner=inner.try_lock().context("sandbox command lane busy")?;
-                    anyhow::ensure!(health.is_healthy()&&owner.journal().requests()==requests
+                    anyhow::ensure!(health.is_current(financial_source)&&owner.journal().requests()==requests
                         && CashCut::pending_orders(owner.journal())==pending,
                         "private generation or retained inventory changed");
                     if let Some(index)=target{
@@ -717,7 +713,7 @@ impl AutoRecovery {
                         if !obs.status.is_terminal(){
                             let facts=owner.active_spot_facts(*id,verified, pages).await?;
                             let complete=recovery::verify_active_fact_prefix(cached,trader,&report,&facts)?;
-                            anyhow::ensure!(health.is_healthy(),"private generation changed during partial recovery");
+                            anyhow::ensure!(health.is_current(financial_source),"private generation changed during partial recovery");
                             // A submitted native order needs actual venue acceptance
                             // before the execution engine can apply partial facts.
                             // The authoritative-fill fence prevents inferred fills.
@@ -742,7 +738,7 @@ impl AutoRecovery {
                                 anyhow::ensure!(CashCut::pending_orders(owner.journal()) == pending,
                                     "active orders changed during cash refresh");
                                 evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, &[])?;
-                                anyhow::ensure!(health.is_healthy(), "private generation changed during active cash refresh");
+                                anyhow::ensure!(health.is_current(financial_source), "private generation changed during active cash refresh");
                                 if let Some(event) = event {
                                     sender.send(ExecutionEvent::Account(event))
                                         .map_err(|_| anyhow::anyhow!("account state receiver closed"))?;
@@ -754,7 +750,7 @@ impl AutoRecovery {
                         }
                         let fills=owner.fills_for_observation(account,*id,&obs,verified,pages).await?;
                         let (complete,fee_pending)=evidence.preflight_terminal_report(cached,trader,&report,&fills)?;
-                        anyhow::ensure!(health.is_healthy(),"private generation changed during order recovery");
+                        anyhow::ensure!(health.is_current(financial_source),"private generation changed during order recovery");
                         // Preflight precedes any publication. A legitimate deferred
                         // fee can progress independently of a completed lifecycle.
                         if obs.lots_executed>0&&(!complete||fee_pending){
@@ -783,7 +779,7 @@ impl AutoRecovery {
                         } else {
                             recovery::cash_refresh_event(&native, balance, at)?
                         };
-                        anyhow::ensure!(health.is_healthy(), "private generation changed during cash refresh");
+                        anyhow::ensure!(health.is_current(financial_source), "private generation changed during cash refresh");
 
                         if let Some(event) = event {
                             sender.send(ExecutionEvent::Account(event))

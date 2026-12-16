@@ -681,6 +681,23 @@ impl FinancialStream {
             gate: Gate::new(account),
         })
     }
+    // Reconnection must reproduce both original financial subscriptions.
+    // The pair is indivisible even if only one reader was interrupted.
+    pub(crate) async fn acknowledge_pair(
+        positions: &mut Self,
+        portfolio: &mut Self,
+    ) -> anyhow::Result<(FinancialObservation, FinancialObservation)> {
+        anyhow::ensure!(
+            positions.positions.is_some()
+                && portfolio.portfolio.is_some()
+                && positions.gate.account == portfolio.gate.account
+                && positions.session() != portfolio.session(),
+            "invalid financial stream pair"
+        );
+        tokio::try_join!(positions.acknowledge(), portfolio.acknowledge())?;
+        tokio::try_join!(positions.next_observation(), portfolio.next_observation())
+    }
+
     pub(crate) fn session(&self) -> UUID4 {
         self.gate.session
     }
@@ -782,6 +799,92 @@ mod tests {
     use prost::Message;
 
     use super::*;
+
+    fn frames<T: Message + Default + 'static>(messages: Vec<T>) -> Streaming<T> {
+        use tonic::codec::{Codec, EncodeBody, ProstCodec};
+
+        let mut codec = ProstCodec::<T, T>::default();
+        let data = tonic::codegen::tokio_stream::iter(messages.into_iter().map(Ok));
+        let body = EncodeBody::new_client(codec.encoder(), data, None, None);
+        Streaming::new_request(codec.decoder(), body, None, None)
+    }
+
+    fn financial_readers(account: &str, with_snapshot: bool) -> (FinancialStream, FinancialStream) {
+        let ack = |stream: &str| {
+            Some(wire::Ack {
+                accounts: vec![wire::Member {
+                    account: "a".into(),
+                    status: 1,
+                }],
+                stream: stream.into(),
+            })
+        };
+        let positions = frames(vec![
+            wire::PositionsResponse {
+                ack: ack("positions"),
+                ..Default::default()
+            },
+            wire::PositionsResponse {
+                initial: Some(wire::Initial {
+                    account: "a".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ]);
+        let mut messages = vec![wire::PortfolioResponse {
+            ack: ack("portfolio"),
+            ..Default::default()
+        }];
+
+        if with_snapshot {
+            messages.push(wire::PortfolioResponse {
+                portfolio: Some(wire::Portfolio {
+                    account: account.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+        let deadline = Some(tokio::time::Instant::now() + HEARTBEAT);
+        (
+            FinancialStream {
+                positions: Some(positions),
+                portfolio: None,
+                initial_snapshot_deadline: deadline,
+                gate: Gate::new("a".into()),
+            },
+            FinancialStream {
+                positions: None,
+                portfolio: Some(frames(messages)),
+                initial_snapshot_deadline: deadline,
+                gate: Gate::new("a".into()),
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn financial_reconnect_requires_both_snapshots_for_the_same_account() {
+        let (mut positions, mut portfolio) = financial_readers("a", true);
+        let (left, right) = FinancialStream::acknowledge_pair(&mut positions, &mut portfolio)
+            .await
+            .unwrap();
+        assert_eq!(left.session, positions.session());
+        assert_eq!(right.session, portfolio.session());
+        assert_ne!(left.session, right.session);
+        assert!(matches!(left.payload, FinancialPayload::Initial { .. }));
+        assert!(matches!(right.payload, FinancialPayload::Portfolio { .. }));
+
+        for (account, snapshot) in [("a", false), ("other", true)] {
+            let (mut positions, mut portfolio) = financial_readers(account, snapshot);
+            assert!(
+                FinancialStream::acknowledge_pair(&mut positions, &mut portfolio)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
     #[rstest::rstest]
     fn positions_request_has_nested_heartbeat_and_initial_flag() {
         let r = wire::Request {

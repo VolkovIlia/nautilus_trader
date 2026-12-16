@@ -1272,10 +1272,10 @@ trades and any required financial streams. The loss of any reader
 invalidates the group. A deliberate client shutdown releases the handle
 without publishing a transport failure.
 
-When REST supplies the financial baseline, a strategy can call
+A strategy can call
 `self.reconnect_socket(event.client_id, event.endpoint)` after startup
 reconciliation. An accepted request immediately suspends order admission.
-The supervisor reopens both streams together after the normal retry delay.
+The supervisor reopens all required streams together after the normal retry delay.
 A connected event reports transport availability. Order admission also
 requires successful reconciliation of the broker inventory and journal
 and completion of pending private writes. The supervisor replays account
@@ -1287,10 +1287,15 @@ succeeds. During startup and while a write
 is pending, manual requests are unsupported. Duplicate requests during
 recovery leave the current attempt in place.
 
-When the financial baseline is bound to positions and portfolio stream
-sessions, replacing only the order and trade readers is unsupported.
-Restart the client and reconcile all four streams together. REST-only
-clients without private readers do not register this endpoint.
+If positions and portfolio supplied the financial baseline, recovery
+requires new initial snapshots from both streams and fresh acknowledgements
+for orders and trades. Missing snapshots keep admission suspended. The
+client checks the new financial sessions against broker inventory and
+publishes their identifiers internally as a pair only after reconciliation.
+A command prepared against the previous pair cannot use the new sessions
+for admission. Clients with a REST baseline reopen orders and trades only.
+Their commands are bound to the current private order session.
+REST-only clients without private readers do not register this endpoint.
 
 ## Session coverage for historical requests
 

@@ -937,6 +937,10 @@ impl Debug for PrivateOrderStream {
     }
 }
 impl PrivateOrderStream {
+    pub(crate) fn session(&self) -> UUID4 {
+        self.gate.session
+    }
+
     pub(crate) async fn connect(
         environment: Environment,
         account: String,

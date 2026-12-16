@@ -39,9 +39,7 @@ impl TBankReconciliationClient {
         );
         anyhow::ensure!(self.tasks.is_empty(), "sandbox command already in progress");
         let health = self.private_health.borrow().clone();
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
         let action = WorkingAction::Submit {
             instrument: cmd.instrument_id,
             strategy: cmd.strategy_id,
@@ -335,7 +333,7 @@ impl CashBatch {
                 self.max_age,
             )?;
             anyhow::ensure!(
-                self.health.is_healthy(),
+                self.health.is_current(self.financial_source),
                 "private stream generation unavailable"
             );
             self.financial_source.verify_membership(owner.journal())?;
@@ -441,7 +439,7 @@ impl CashBatch {
                 )
                 .await?;
             anyhow::ensure!(
-                self.health.is_healthy(),
+                self.health.is_current(self.financial_source),
                 "private stream generation lost during admission"
             );
             let at = get_atomic_clock_realtime().get_time_ns();
@@ -488,7 +486,7 @@ impl CashBatch {
                 }),
                 || {
                     anyhow::ensure!(
-                        self.health.is_healthy(),
+                        self.health.is_current(self.financial_source),
                         "private stream generation lost before RPC"
                     );
                     self.sender

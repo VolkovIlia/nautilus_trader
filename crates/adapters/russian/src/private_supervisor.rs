@@ -35,6 +35,8 @@ enum Phase {
     Active {
         reconnect: CancellationToken,
         drained: Arc<tokio::sync::Notify>,
+        source: FinancialSource,
+        execution_changed: bool,
         reconciled: bool,
     },
     Closed,
@@ -51,11 +53,7 @@ struct HealthState {
 pub(crate) struct PrivateHealth(Arc<Mutex<HealthState>>);
 
 impl PrivateHealth {
-    pub(crate) fn bind(
-        control: &SocketControl,
-        recoverable: bool,
-        startup: Arc<AtomicBool>,
-    ) -> Self {
+    pub(crate) fn bind(control: &SocketControl, startup: Arc<AtomicBool>) -> Self {
         let health = Self(Arc::new(Mutex::new(HealthState {
             sink: Some(control.sink()),
             ..Default::default()
@@ -69,11 +67,6 @@ impl PrivateHealth {
 
             if matches!(state.phase, Phase::Closed) {
                 return Outcome::Closed;
-            }
-
-            // Financial session IDs are pinned until a full client restart.
-            if !recoverable {
-                return Outcome::Unsupported;
             }
 
             let Phase::Active {
@@ -108,33 +101,49 @@ impl PrivateHealth {
         matches!(self.0.lock().unwrap().phase, Phase::Active { .. })
     }
 
-    pub(crate) fn is_healthy(&self) -> bool {
+    fn ready_source(&self) -> Option<FinancialSource> {
         let state = self.0.lock().unwrap();
-        matches!(
-            state.phase,
+        match state.phase {
             Phase::Active {
+                source,
                 reconciled: true,
                 ..
-            }
-        ) && state.pending == 0
+            } if state.pending == 0 => Some(source),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.ready_source().is_some()
+    }
+
+    pub(crate) fn financial_source(&self) -> anyhow::Result<FinancialSource> {
+        self.ready_source().context("financial source unavailable")
+    }
+
+    pub(crate) fn is_current(&self, source: FinancialSource) -> bool {
+        self.ready_source() == Some(source)
     }
 
     // A replacement may itself trigger private observations. Their readers
     // need the journal mutex before the next wallet reconciliation can run.
     pub(crate) async fn after_private_writes<'a, T>(
         &self,
+        guard: tokio::sync::MutexGuard<'a, T>,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'a, T>> {
+        self.drain_writes(guard, true).await
+    }
+
+    async fn drain_writes<'a, T>(
+        &self,
         mut guard: tokio::sync::MutexGuard<'a, T>,
+        expected_reconciled: bool,
     ) -> anyhow::Result<tokio::sync::MutexGuard<'a, T>> {
         let journal = tokio::sync::MutexGuard::mutex(&guard);
         let generation = {
             let state = self.0.lock().unwrap();
-            let Phase::Active {
-                reconciled: true,
-                drained,
-                ..
-            } = &state.phase
-            else {
-                anyhow::bail!("private streams unavailable after replacement");
+            let Phase::Active { drained, .. } = &state.phase else {
+                anyhow::bail!("private streams unavailable during journal drain");
             };
             Arc::clone(drained)
         };
@@ -146,9 +155,9 @@ impl PrivateHealth {
                 {
                     let state = self.0.lock().unwrap();
                     anyhow::ensure!(
-                        matches!(&state.phase, Phase::Active { reconciled: true, drained, .. }
-                            if Arc::ptr_eq(drained, &generation)),
-                        "private stream generation changed during replacement"
+                        matches!(&state.phase, Phase::Active { reconciled, drained, .. }
+                            if *reconciled == expected_reconciled && Arc::ptr_eq(drained, &generation)),
+                        "private stream generation changed during journal drain"
                     );
 
                     if state.pending == 0 {
@@ -161,7 +170,7 @@ impl PrivateHealth {
             }
         })
         .await
-        .context("private journal writes timed out after replacement")?
+        .context("private journal writes timed out")?
     }
 
     pub(crate) fn clear(&self) {
@@ -176,7 +185,7 @@ impl PrivateHealth {
         }
     }
 
-    fn activate(&self, reconciled: bool) -> CancellationToken {
+    fn activate(&self, source: FinancialSource, reconciled: bool) -> CancellationToken {
         let reconnect = CancellationToken::new();
         let mut state = self.0.lock().unwrap();
 
@@ -188,6 +197,8 @@ impl PrivateHealth {
         state.phase = Phase::Active {
             reconnect: reconnect.clone(),
             drained: Arc::default(),
+            source,
+            execution_changed: false,
             reconciled,
         };
 
@@ -203,11 +214,36 @@ impl PrivateHealth {
             state.pending == 0,
             "private observations pending during reconciliation"
         );
-        let Phase::Active { reconciled, .. } = &mut state.phase else {
+        let Phase::Active {
+            reconciled,
+            execution_changed,
+            ..
+        } = &mut state.phase
+        else {
             anyhow::bail!("private streams ended during reconciliation");
         };
+        anyhow::ensure!(
+            !*execution_changed,
+            "execution changed during private reconciliation"
+        );
         *reconciled = true;
         Ok(())
+    }
+
+    // Financial updates can be compared with the final wallet. Order and
+    // trade changes invalidate the execution history already being replayed.
+    fn pending_execution(&self) -> Pending {
+        let pending = self.pending();
+
+        if let Phase::Active {
+            reconciled: false,
+            execution_changed,
+            ..
+        } = &mut self.0.lock().unwrap().phase
+        {
+            *execution_changed = true;
+        }
+        pending
     }
 
     fn pending(&self) -> Pending {
@@ -246,16 +282,27 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) fn supervise(
+type FinancialReaders = (FinancialStream, FinancialStream);
+
+fn source_for(orders: &PrivateOrderStream, readers: Option<&FinancialReaders>) -> FinancialSource {
+    match readers {
+        Some((positions, portfolio)) => {
+            FinancialSource::Private(positions.session(), portfolio.session())
+        }
+        None => FinancialSource::Rest(orders.session()),
+    }
+}
+
+fn supervise(
     owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     mut trades: PrivateTradeStream,
     mut orders: PrivateOrderStream,
-    financial_streams: Option<(FinancialStream, FinancialStream)>,
+    financial_streams: Option<FinancialReaders>,
     health: PrivateHealth,
     cancel: CancellationToken,
     reconciled: bool,
 ) -> impl Future<Output = ()> + Send {
-    let reconnect = health.activate(reconciled);
+    let reconnect = health.activate(source_for(&orders, financial_streams.as_ref()), reconciled);
     let lease = Lease(health.clone());
     async move {
         let _lease = lease;
@@ -264,7 +311,7 @@ pub(crate) fn supervise(
         let trade_reader = async move {
             loop {
                 let batch = trades.next_batch().await?;
-                let _pending = trade_health.pending();
+                let _pending = trade_health.pending_execution();
                 let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, trade_owner.lock())
                     .await
                     .context("private trade journal backpressure exceeded")?;
@@ -278,7 +325,7 @@ pub(crate) fn supervise(
         let order_reader = async move {
             loop {
                 let state = orders.next_journal_state().await?;
-                let _pending = order_health.pending();
+                let _pending = order_health.pending_execution();
                 let mut journal = tokio::time::timeout(MAX_PERSISTENCE_WAIT, order_owner.lock())
                     .await
                     .context("private order journal backpressure exceeded")?;
@@ -311,7 +358,7 @@ pub(crate) fn supervise(
     }
 }
 
-pub(crate) struct RestPrivateRecovery {
+pub(crate) struct PrivateRecovery {
     pub owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     pub health: PrivateHealth,
     pub cancel: CancellationToken,
@@ -321,19 +368,30 @@ pub(crate) struct RestPrivateRecovery {
     pub max_pages: usize,
 }
 
-impl RestPrivateRecovery {
-    pub(crate) async fn run(self, trades: PrivateTradeStream, orders: PrivateOrderStream) {
-        supervise(
+impl PrivateRecovery {
+    pub(crate) fn run(
+        self,
+        trades: PrivateTradeStream,
+        orders: PrivateOrderStream,
+        financial: Option<FinancialReaders>,
+    ) -> impl Future<Output = ()> + Send {
+        let require_financial = financial.is_some();
+        let initial = supervise(
             self.owner.clone(),
             trades,
             orders,
-            None,
+            financial,
             self.health.clone(),
             self.cancel.clone(),
             true,
-        )
-        .await;
+        );
+        async move {
+            initial.await;
+            Box::pin(self.recover(require_financial)).await;
+        }
+    }
 
+    async fn recover(&self, require_financial: bool) {
         loop {
             tokio::select! {
                 biased;
@@ -343,7 +401,7 @@ impl RestPrivateRecovery {
             let result = tokio::select! {
                 biased;
                 () = self.cancel.cancelled() => return,
-                result = self.reconnect() => result,
+                result = self.reconnect(require_financial) => result,
             };
 
             if let Err(e) = result {
@@ -352,18 +410,44 @@ impl RestPrivateRecovery {
         }
     }
 
-    async fn reconnect(&self) -> anyhow::Result<()> {
-        let (mut trades, mut orders) = {
-            let owner = self.owner.lock().await;
-            tokio::try_join!(owner.private_stream(), owner.private_order_stream())?
+    async fn reconnect(&self, require_financial: bool) -> anyhow::Result<()> {
+        let (client, account) = self.owner.lock().await.private_transport();
+        let execution = async {
+            let (mut trades, mut orders) = tokio::try_join!(
+                client.private_trades(account.clone()),
+                client.private_orders(account.clone())
+            )?;
+            orders.acknowledge().await?;
+            trades.acknowledge(&orders).await?;
+            Ok::<_, anyhow::Error>((trades, orders))
         };
-        orders.acknowledge().await?;
-        trades.acknowledge(&orders).await?;
+        let financial = async {
+            if !require_financial {
+                return Ok(None);
+            }
+            let (mut positions, mut portfolio) = tokio::try_join!(
+                client.financial_stream(account.clone(), true),
+                client.financial_stream(account.clone(), false)
+            )?;
+            let snapshots =
+                FinancialStream::acknowledge_pair(&mut positions, &mut portfolio).await?;
+            Ok(Some(((positions, portfolio), snapshots)))
+        };
+        let ((trades, orders), financial) = tokio::try_join!(execution, financial)?;
+        let financial = if let Some((readers, (positions, portfolio))) = financial {
+            let mut owner = self.owner.lock().await;
+            owner.retain_financial(positions)?;
+            owner.retain_financial(portfolio)?;
+            Some(readers)
+        } else {
+            None
+        };
+        let source = source_for(&orders, financial.as_ref());
         let mut reader = std::pin::pin!(supervise(
             self.owner.clone(),
             trades,
             orders,
-            None,
+            financial,
             self.health.clone(),
             self.cancel.clone(),
             false,
@@ -371,7 +455,7 @@ impl RestPrivateRecovery {
         tokio::select! {
             biased;
             () = &mut reader => anyhow::bail!("new private streams ended during REST reconciliation"),
-            result = self.verify_inventory() => result?,
+            result = self.verify_inventory(source) => result?,
         }
         self.health.mark_reconciled()?;
         log::info!("Restored T-Bank private streams after REST reconciliation");
@@ -379,7 +463,7 @@ impl RestPrivateRecovery {
         Ok(())
     }
 
-    async fn verify_inventory(&self) -> anyhow::Result<()> {
+    async fn verify_inventory(&self, source: FinancialSource) -> anyhow::Result<()> {
         let mut owner = self.owner.lock().await;
         anyhow::ensure!(
             owner.account_access().await?.full_access,
@@ -390,9 +474,11 @@ impl RestPrivateRecovery {
             .await?;
         owner.verify_no_stops().await?;
         let before = owner.account_observation(&self.instruments).await?;
+        source.verify_inventory(owner.journal(), &before, true)?;
         let (_, facts) = owner
             .refresh_execution_evidence(self.account, &self.instruments, self.max_pages)
             .await?;
+        owner = self.health.drain_writes(owner, false).await?;
         let active = owner.journal().active_execution_venues()?;
         let pending = owner.journal().pending();
         let working = pending
@@ -414,31 +500,31 @@ impl RestPrivateRecovery {
             .context("missing opening history during private recovery")?
             .verify_retained_extension(&history, &facts, &active)?;
 
+        owner = self.health.drain_writes(owner, false).await?;
         let after = if active.is_empty() {
             let (_, _, inventory) = owner
-                .refresh_cash_snapshot(
-                    &self.instruments,
-                    FinancialSource::Rest,
-                    &history.positions,
-                    self.max_age,
-                )
+                .refresh_cash_snapshot(&self.instruments, source, &history.positions, self.max_age)
                 .await?;
             inventory
         } else {
             let inventory = owner
-                .verify_active_recovery_inventory(
-                    &self.instruments,
-                    FinancialSource::Rest,
-                    self.max_age,
-                )
+                .verify_active_recovery_inventory(&self.instruments, source, self.max_age)
                 .await?;
             inventory.verify_positions(&history.positions)?;
 
-            for prior in working {
-                verify_working_order(&prior, owner.journal().latest(prior.request_id))?;
-            }
             inventory
         };
+        let owner = self.health.drain_writes(owner, false).await?;
+        anyhow::ensure!(
+            owner.journal().pending() == pending,
+            "working inventory changed during reconciliation"
+        );
+
+        for prior in working {
+            verify_working_order(&prior, owner.journal().latest(prior.request_id))?;
+        }
+        source.verify_inventory(owner.journal(), &after, !active.is_empty())?;
+        owner.journal().verify_private_recovery_inventory()?;
         after.recovery_cash_balance(history.cash_nanos)?;
         before.verify_convergence(
             &after,
@@ -484,6 +570,69 @@ async fn retain_financial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rest_source() -> FinancialSource {
+        FinancialSource::Rest(nautilus_core::UUID4::new())
+    }
+
+    fn private_source() -> FinancialSource {
+        FinancialSource::Private(nautilus_core::UUID4::new(), nautilus_core::UUID4::new())
+    }
+
+    #[tokio::test]
+    async fn financial_updates_drain_but_execution_changes_require_new_history() {
+        let health = PrivateHealth::default();
+        let journal = tokio::sync::Mutex::new(0);
+
+        for execution in [false, true] {
+            health.activate(private_source(), false);
+            let lease = Lease(health.clone());
+            let guard = journal.lock().await;
+            let pending = if execution {
+                health.pending_execution()
+            } else {
+                health.pending()
+            };
+            let write = async {
+                *journal.lock().await += 1;
+                drop(pending);
+            };
+            let (after, ()) = tokio::join!(health.drain_writes(guard, false), write);
+            assert_eq!(*after.unwrap(), if execution { 2 } else { 1 });
+            assert!(!health.is_healthy());
+            assert_eq!(health.mark_reconciled().is_ok(), !execution);
+            assert_eq!(health.is_healthy(), !execution);
+            drop(lease);
+        }
+    }
+
+    #[rstest::rstest]
+    fn replacement_financial_sessions_are_unavailable_until_verified() {
+        let health = PrivateHealth::default();
+        let prior = private_source();
+        health.activate(prior, true);
+        assert!(health.is_current(prior));
+        drop(Lease(health.clone()));
+        assert!(health.financial_source().is_err());
+
+        let next = private_source();
+        health.activate(next, false);
+        assert!(!health.is_current(prior));
+        assert!(health.financial_source().is_err());
+        let pending = health.pending();
+        assert!(health.mark_reconciled().is_err());
+        drop(pending);
+        health.mark_reconciled().unwrap();
+        assert_eq!(health.financial_source().unwrap(), next);
+        assert!(!health.is_current(prior));
+        assert!(!health.is_current(rest_source()));
+        let pending = health.pending();
+        assert!(!health.is_current(next));
+        drop(pending);
+        assert!(health.is_current(next));
+        health.clear();
+        assert!(health.financial_source().is_err());
+    }
+
     #[rstest::rstest]
     fn private_recovery_requires_unchanged_working_evidence() {
         use crate::orders::BrokerOrderStatus;
@@ -516,7 +665,7 @@ mod tests {
     fn generation_lease_clears_health_on_drop() {
         let health = PrivateHealth::default();
         assert!(!health.is_healthy());
-        health.activate(true);
+        health.activate(rest_source(), true);
         let lease = Lease(health.clone());
         assert!(health.is_healthy());
         let pending = health.pending();
@@ -531,7 +680,7 @@ mod tests {
     #[tokio::test]
     async fn cash_amendment_waits_for_all_private_journal_writers() {
         let health = PrivateHealth::default();
-        health.activate(true);
+        health.activate(rest_source(), true);
         let journal = tokio::sync::Mutex::new(Vec::new());
         let guard = journal.lock().await;
         let first = health.pending();
@@ -552,7 +701,7 @@ mod tests {
     async fn cash_amendment_cannot_continue_across_private_generations() {
         let health = PrivateHealth::default();
         let journal = tokio::sync::Mutex::new(());
-        health.activate(false);
+        health.activate(rest_source(), false);
         assert!(
             health
                 .after_private_writes(journal.lock().await)
@@ -565,7 +714,7 @@ mod tests {
         let restart = async {
             let _guard = journal.lock().await;
             drop(Lease(health.clone()));
-            health.activate(true);
+            health.activate(rest_source(), true);
             drop(pending);
         };
         let (result, ()) = tokio::join!(health.after_private_writes(guard), restart);
@@ -593,9 +742,10 @@ mod tests {
             set_system_event_sender(sender);
             let control = registry.scope(|| SocketControl::new(client, None, "tbank-private"));
             let startup = Arc::new(AtomicBool::new(false));
-            let health = PrivateHealth::bind(&control, true, startup.clone());
+            let health = PrivateHealth::bind(&control, startup.clone());
             let handle = registry.handle(client, "tbank-private".into()).unwrap();
-            let first = health.activate(true);
+            let prior = rest_source();
+            let first = health.activate(prior, true);
             let lease = Lease(health.clone());
             assert_eq!(handle.request_reconnect(), Outcome::Unsupported);
             startup.store(true, Ordering::Release);
@@ -610,7 +760,8 @@ mod tests {
             drop(lease);
             assert_eq!(handle.request_reconnect(), Outcome::AlreadyReconnecting);
 
-            let second = health.activate(false);
+            let next = rest_source();
+            let second = health.activate(next, false);
             let lease = Lease(health.clone());
             assert!(health.is_active());
             assert!(!health.is_healthy());
@@ -621,6 +772,8 @@ mod tests {
             assert!(!health.is_healthy());
             health.mark_reconciled().unwrap();
             assert!(health.is_healthy());
+            assert!(!health.is_current(prior));
+            assert!(health.is_current(next));
             assert!(!second.is_cancelled());
             drop(lease);
             assert!(!health.is_healthy());
@@ -629,16 +782,20 @@ mod tests {
             health.clear();
             control.deregister();
             assert!(registry.handle(client, "tbank-private".into()).is_none());
-            assert!(health.activate(true).is_cancelled());
-            let pinned = PrivateHealth::bind(&control, false, startup);
-            let token = pinned.activate(true);
+            assert!(health.activate(rest_source(), true).is_cancelled());
+            let pinned = PrivateHealth::bind(&control, startup.clone());
+            startup.store(false, Ordering::Release);
+            let token = pinned.activate(private_source(), true);
             let lease = Lease(pinned.clone());
             let current = registry.handle(client, "tbank-private".into()).unwrap();
             assert_eq!(handle.request_reconnect(), Outcome::Closed);
             assert_eq!(current.request_reconnect(), Outcome::Unsupported);
             assert!(!token.is_cancelled());
-            pinned.clear();
+            startup.store(true, Ordering::Release);
+            assert_eq!(current.request_reconnect(), Outcome::Accepted);
             assert!(token.is_cancelled());
+            assert!(!pinned.is_healthy());
+            pinned.clear();
             drop(lease);
             assert_eq!(current.request_reconnect(), Outcome::Closed);
 
@@ -648,6 +805,7 @@ mod tests {
                 State::Connected,
                 State::Disconnected,
                 State::Connected,
+                State::Disconnected,
             ] {
                 let SystemEvent::SocketState(event) = events.try_recv().unwrap();
                 assert_eq!(event.client_id, client);

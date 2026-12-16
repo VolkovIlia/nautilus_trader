@@ -164,9 +164,7 @@ impl TBankReconciliationClient {
             .iter()
             .position(|i| i.manifest.mapping.instrument == cmd.instrument_id)
             .context("missing replacement instrument")?;
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
 
         anyhow::ensure!(
             !batch
@@ -332,7 +330,7 @@ impl Worker {
         };
         let verify = |owner: &SandboxOrderClient| -> anyhow::Result<_> {
             anyhow::ensure!(
-                self.health.is_healthy(),
+                self.health.is_current(self.financial_source),
                 "private streams unavailable for replacement"
             );
 
@@ -386,7 +384,7 @@ impl Worker {
                 batch.then_some(queued.as_slice()),
                 || {
                     anyhow::ensure!(
-                        self.health.is_healthy(),
+                        self.health.is_current(self.financial_source),
                         "private streams changed before replacement"
                     );
 
@@ -449,7 +447,7 @@ impl Worker {
             );
             owner.journal().verify_working_limits(&pending)?;
 
-            if self.health.is_healthy() {
+            if self.health.is_current(self.financial_source) {
                 break refreshed;
             }
             // Discard a wallet read raced by another private observation.

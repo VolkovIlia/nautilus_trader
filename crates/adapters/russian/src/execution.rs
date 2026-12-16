@@ -361,6 +361,12 @@ impl SandboxOrderClient {
         })
     }
 
+    // Opening and acknowledging streams must not hold the order journal
+    // lock. Cancellations can proceed while the new sessions are opening.
+    pub(crate) fn private_transport(&self) -> (TBankClient, String) {
+        (self.client.clone(), self.journal.account().to_owned())
+    }
+
     pub(crate) fn start_bond_references(
         &mut self,
         instruments: &[crate::provider::VerifiedInstrument],

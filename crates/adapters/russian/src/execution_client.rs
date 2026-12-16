@@ -529,7 +529,6 @@ pub struct TBankReconciliationClient {
     dispatches: Dispatches,
     private_tasks: TaskGroup,
     private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
-    financial_source: Option<FinancialSource>,
     opening_account: Option<ExecutionStartupAccount>,
     instruments: Vec<VerifiedInstrument>,
     max_pages: usize,
@@ -721,7 +720,6 @@ impl TBankReconciliationClient {
             dispatches: Dispatches::default(),
             private_tasks: TaskGroup::new(),
             private_health: Rc::default(),
-            financial_source: None,
             opening_account: None,
             instruments: config.instruments.clone(),
             max_pages: config.max_operation_pages,
@@ -1158,7 +1156,7 @@ impl TBankReconciliationClient {
         }
         let balance = broker.recovery_cash_balance(history.cash_nanos)?;
         anyhow::ensure!(
-            self.private_health.borrow().is_healthy(),
+            self.private_health.borrow().is_current(financial_source),
             "private generation changed during active recovery"
         );
         Ok((balance, broker))
@@ -1285,7 +1283,6 @@ impl ExecutionClient for TBankReconciliationClient {
         self.cancel_recovery_timer();
         self.startup_verified.store(false, Ordering::Release);
         self.close_private_streams();
-        self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.abort();
         self.tasks.abort();
@@ -1379,13 +1376,17 @@ impl ExecutionClient for TBankReconciliationClient {
                     log::warn!(
                         "T-Bank sandbox financial streams sent no initial snapshots; reconciling REST inventory"
                     );
-                    (FinancialSource::Rest, None, None)
+                    (FinancialSource::Rest(orders.session()), None, None)
                 }
                 (Ok(positions), Err(e))
                     if self.production_order_scope.is_some()
                         && e.is::<MissingInitialSnapshot>() =>
                 {
-                    (FinancialSource::Rest, None, Some(positions))
+                    (
+                        FinancialSource::Rest(orders.session()),
+                        None,
+                        Some(positions),
+                    )
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     return Err(e.context("T-Bank sandbox initial financial inventory unavailable"));
@@ -1395,37 +1396,21 @@ impl ExecutionClient for TBankReconciliationClient {
             // must never clear a new generation.
             *self.private_health.borrow_mut() = crate::private_supervisor::PrivateHealth::bind(
                 &mode.control,
-                matches!(financial_source, FinancialSource::Rest),
                 self.startup_verified.clone(),
             );
-            let private_cancel = self.private_tasks.cancellation_token();
-
-            let spawned = if matches!(financial_source, FinancialSource::Rest) {
-                let recovery = crate::private_supervisor::RestPrivateRecovery {
-                    owner: Arc::clone(&self.inner),
-                    health: self.private_health.borrow().clone(),
-                    cancel: private_cancel,
-                    account: self.account,
-                    instruments: self.instruments.clone(),
-                    max_age: mode.max_age_ns,
-                    max_pages: self.max_pages,
-                };
-                self.private_tasks
-                    .spawn_named("tbank-private-supervisor", recovery.run(trades, orders))
-            } else {
-                self.private_tasks.spawn_named(
-                    "tbank-private-supervisor",
-                    crate::private_supervisor::supervise(
-                        Arc::clone(&self.inner),
-                        trades,
-                        orders,
-                        financial_streams,
-                        self.private_health.borrow().clone(),
-                        private_cancel,
-                        true,
-                    ),
-                )
+            let recovery = crate::private_supervisor::PrivateRecovery {
+                owner: Arc::clone(&self.inner),
+                health: self.private_health.borrow().clone(),
+                cancel: self.private_tasks.cancellation_token(),
+                account: self.account,
+                instruments: self.instruments.clone(),
+                max_age: mode.max_age_ns,
+                max_pages: self.max_pages,
             };
+            let spawned = self.private_tasks.spawn_named(
+                "tbank-private-supervisor",
+                recovery.run(trades, orders, financial_streams),
+            );
 
             if let Err(e) = spawned {
                 self.close_private_streams();
@@ -1474,7 +1459,7 @@ impl ExecutionClient for TBankReconciliationClient {
                             .await?,
                     )
                 } else {
-                    if matches!(financial_source, FinancialSource::Rest) {
+                    if matches!(financial_source, FinancialSource::Rest(_)) {
                         owner.collect_orders(self.account, false).await?;
                         let next = owner.account_observation(&self.instruments).await?;
                         broker.verify_convergence(
@@ -1553,7 +1538,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 };
                 drop(owner);
                 anyhow::ensure!(
-                    self.private_health.borrow().is_healthy(),
+                    self.private_health.borrow().is_current(financial_source),
                     "private streams changed during sandbox startup reconciliation"
                 );
                 Ok::<_, anyhow::Error>(opening_account)
@@ -1568,7 +1553,6 @@ impl ExecutionClient for TBankReconciliationClient {
                     return Err(e);
                 }
             };
-            self.financial_source = Some(financial_source);
             self.opening_account = opening_account;
             let install = (|| -> anyhow::Result<String> {
                 let name = format!("tbank-recovery-{}", self.id);
@@ -1579,7 +1563,6 @@ impl ExecutionClient for TBankReconciliationClient {
                     trader: mode.trader,
                     client_id: self.id,
                     health: self.private_health.borrow().clone(),
-                    financial_source,
                     startup_verified: self.startup_verified.clone(),
                     production: self.production_order_scope.is_some(),
                     list_sync: self.list_sync.clone(),
@@ -1612,7 +1595,6 @@ impl ExecutionClient for TBankReconciliationClient {
         self.connected = false;
         self.startup_verified.store(false, Ordering::Release);
         self.close_private_streams();
-        self.financial_source = None;
         self.opening_account = None;
         self.private_tasks.begin_shutdown();
         self.tasks.begin_shutdown();
@@ -1736,9 +1718,7 @@ impl ExecutionClient for TBankReconciliationClient {
             self.tasks.is_empty() && self.private_health.borrow().is_healthy(),
             "account refresh unavailable"
         );
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
         let (native, positions, orders, evidence, active, cut) = {
             let owner = self
                 .inner
@@ -1796,7 +1776,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     let mut owner=inner.lock().await;
                     let native_balance = crate::recovery::reported_rub_balance(&native)?;
                     let verify = |owner: &SandboxOrderClient| -> anyhow::Result<()> {
-                        anyhow::ensure!(health.is_healthy() && cut.current(owner.journal(), &native_balance)
+                        anyhow::ensure!(health.is_current(financial_source) && cut.current(owner.journal(), &native_balance)
                             && evidence.verify_cash_query(owner, account, trader, &orders, &instruments)? == active,
                             "private stream or order inventory changed during account query");
                         Ok(())
@@ -2394,9 +2374,7 @@ impl ExecutionClient for TBankReconciliationClient {
         if requests.is_empty() && !report_bonds {
             return Ok(None);
         }
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
 
         if !owner.journal().pending().is_empty() {
             let mut facts = Vec::new();
@@ -2506,7 +2484,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "confirmed history diverges from recovered native holdings or brokerage cash"
         );
         anyhow::ensure!(
-            self.private_health.borrow().is_healthy(),
+            self.private_health.borrow().is_current(financial_source),
             "private streams changed during cash reconciliation"
         );
 
@@ -2555,9 +2533,7 @@ impl ExecutionClient for TBankReconciliationClient {
             self.tasks.is_empty() && self.private_health.borrow().is_healthy(),
             "private recovery generation or command lane unavailable"
         );
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
         let owner = self.inner.lock().await;
         if !owner.journal().pending().is_empty() {
             // The final mass-status pass checks the restored wallet against
@@ -2593,7 +2569,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )?
         };
         anyhow::ensure!(
-            self.private_health.borrow().is_healthy(),
+            self.private_health.borrow().is_current(financial_source),
             "private generation changed during financial recovery"
         );
         crate::recovery::verify_native_cash_cut(&before, &after, &broker)?;
@@ -2607,9 +2583,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let Some(mode) = &self.sandbox else {
             anyhow::bail!("complete account and execution history authority unavailable");
         };
-        let financial_source = self
-            .financial_source
-            .context("financial source unavailable")?;
+        let financial_source = self.private_health.borrow().financial_source()?;
         let retained = self
             .generate_retained_execution_recovery()
             .await?
@@ -2673,7 +2647,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "broker balance changed after history reconciliation"
         );
         anyhow::ensure!(
-            self.private_health.borrow().is_healthy(),
+            self.private_health.borrow().is_current(financial_source),
             "private streams changed during mass status"
         );
 

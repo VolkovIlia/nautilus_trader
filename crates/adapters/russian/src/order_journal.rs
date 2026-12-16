@@ -189,10 +189,11 @@ struct CancelEntry {
     acknowledged_at: Option<UnixNanos>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FinancialSource {
     Private(UUID4, UUID4),
-    Rest,
+    // Pin REST-backed work to its acknowledged private order stream.
+    Rest(UUID4),
 }
 
 impl FinancialSource {
@@ -201,7 +202,7 @@ impl FinancialSource {
             Self::Private(positions, portfolio) => {
                 journal.verify_financial_membership(positions, portfolio)
             }
-            Self::Rest => {
+            Self::Rest(_) => {
                 journal.require_consistent_executions()?;
                 anyhow::ensure!(
                     journal.rest_spot_baseline.is_some(),
@@ -226,7 +227,7 @@ impl FinancialSource {
             Self::Private(positions, portfolio) => {
                 journal.verify_financial_inventory(positions, portfolio, rest)
             }
-            Self::Rest => {
+            Self::Rest(_) => {
                 anyhow::ensure!(
                     rest.account == journal.account(),
                     "financial REST scope mismatch"
