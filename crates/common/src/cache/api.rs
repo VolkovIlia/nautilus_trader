@@ -22,6 +22,7 @@ use std::{
 
 use ahash::AHashSet;
 use bytes::Bytes;
+use nautilus_core::UnixNanos;
 #[cfg(feature = "defi")]
 use nautilus_model::defi::{Pool, PoolProfiler};
 use nautilus_model::{
@@ -1789,6 +1790,25 @@ impl<'a> CacheApi<'a> {
     ) -> Option<Decimal> {
         self.cache()
             .get_xrate(venue, from_currency, to_currency, price_type)
+    }
+
+    /// Returns an exact exchange rate restricted to an inclusive event time window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cache is mutably borrowed, the window is inverted
+    /// or the calculation fails.
+    pub fn try_get_xrate_in_window(
+        &self,
+        venue: Venue,
+        from_currency: Currency,
+        to_currency: Currency,
+        price_type: PriceType,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<Option<Decimal>> {
+        self.try_cache("try_get_xrate_in_window")?
+            .try_get_xrate_in_window(venue, from_currency, to_currency, price_type, start, end)
     }
 
     /// Returns the mark exchange rate for the currency pair (if set).

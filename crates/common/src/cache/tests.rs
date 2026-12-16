@@ -3289,6 +3289,174 @@ fn test_reset_honors_drop_instruments_on_reset(
 }
 
 #[rstest]
+fn test_xrate_window_cache_api_reports_read_conflict() {
+    let cell = RefCell::new(Cache::default());
+    let api = CacheApi::new(&cell);
+    let lookup = || {
+        api.try_get_xrate_in_window(
+            Venue::from("SIM"),
+            Currency::EUR(),
+            Currency::USD(),
+            PriceType::Bid,
+            0.into(),
+            1.into(),
+        )
+    };
+    let guard = cell.borrow_mut();
+    let err = lookup().unwrap_err();
+    drop(guard);
+
+    assert_eq!(
+        err.downcast_ref::<ComponentAccessError>(),
+        Some(&ComponentAccessError::ReadConflict {
+            resource: "cache",
+            operation: "try_get_xrate_in_window",
+        })
+    );
+    assert_eq!(lookup().unwrap(), None);
+}
+
+#[rstest]
+fn test_xrate_window_without_prices() {
+    let cache = Cache::default();
+    let rate = |to, price_type| {
+        cache.try_get_xrate_in_window(
+            Venue::from("SIM"),
+            Currency::EUR(),
+            to,
+            price_type,
+            0.into(),
+            1.into(),
+        )
+    };
+    assert_eq!(
+        rate(Currency::EUR(), PriceType::Bid).unwrap(),
+        Some(Decimal::ONE)
+    );
+    assert_eq!(rate(Currency::USD(), PriceType::Bid).unwrap(), None);
+    assert!(rate(Currency::USD(), PriceType::Last).is_err());
+}
+
+#[rstest]
+#[case::inclusive(10, 20, Some(dec!(120)))]
+#[case::expired_first_leg(9, 20, None)]
+#[case::expired_second_leg(10, 9, None)]
+#[case::future_second_leg(10, 21, None)]
+fn test_xrate_window_requires_every_leg(
+    #[case] first: u64,
+    #[case] second: u64,
+    #[case] expected: Option<Decimal>,
+) {
+    let mut cache = Cache::default();
+    let venue = Venue::from("SIM");
+    for (symbol, price, at) in [("EUR/USD", "1.20", first), ("USD/JPY", "100", second)] {
+        let instrument = default_fx_ccy(Symbol::from(symbol), Some(venue));
+        let id = instrument.id;
+        cache
+            .add_instrument(InstrumentAny::CurrencyPair(instrument))
+            .unwrap();
+        let price = Price::from(price);
+        cache
+            .add_quote(QuoteTick::new(
+                id,
+                price,
+                price,
+                Quantity::from(1),
+                Quantity::from(1),
+                at.into(),
+                21.into(),
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        cache
+            .try_get_xrate_in_window(
+                venue,
+                Currency::EUR(),
+                Currency::JPY(),
+                PriceType::Bid,
+                10.into(),
+                20.into()
+            )
+            .unwrap(),
+        expected
+    );
+    assert_eq!(
+        cache
+            .try_get_xrate(venue, Currency::EUR(), Currency::JPY(), PriceType::Bid)
+            .unwrap(),
+        Some(dec!(120))
+    );
+    assert!(
+        cache
+            .try_get_xrate_in_window(
+                venue,
+                Currency::EUR(),
+                Currency::JPY(),
+                PriceType::Bid,
+                20.into(),
+                10.into()
+            )
+            .is_err()
+    );
+}
+
+#[rstest]
+fn test_xrate_window_requires_fresh_bars_for_both_sides(audusd_sim: CurrencyPair) {
+    let mut cache = Cache::default();
+    let id = audusd_sim.id;
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let mut add = |side: &str, step: usize, event: u64, close: &str| {
+        let bar_type = BarType::from(format!("{id}-{step}-MINUTE-{side}-EXTERNAL").as_str());
+        let price = Price::from(close);
+        cache
+            .add_bar(Bar::new(
+                bar_type,
+                price,
+                price,
+                price,
+                price,
+                Quantity::from(100),
+                event.into(),
+                20.into(),
+            ))
+            .unwrap();
+    };
+    add("BID", 1, 10, "0.75");
+    add("BID", 5, 5, "0.70");
+    add("ASK", 1, 15, "0.77");
+    cache
+        .add_quote(QuoteTick::new(
+            id,
+            Price::from("0.70"),
+            Price::from("0.72"),
+            Quantity::from(1),
+            Quantity::from(1),
+            9.into(),
+            20.into(),
+        ))
+        .unwrap();
+    let rate = |start: u64, end: u64| {
+        cache
+            .try_get_xrate_in_window(
+                id.venue,
+                Currency::AUD(),
+                Currency::USD(),
+                PriceType::Mid,
+                start.into(),
+                end.into(),
+            )
+            .unwrap()
+    };
+    assert_eq!(rate(9, 15), Some(dec!(0.71)));
+    assert_eq!(rate(10, 15), Some(dec!(0.76)));
+    assert_eq!(rate(11, 15), None);
+    assert_eq!(rate(10, 14), None);
+}
+
+#[rstest]
 #[case(PriceType::Bid)]
 #[case(PriceType::Ask)]
 #[case(PriceType::Mid)]
@@ -3827,7 +3995,7 @@ fn test_get_xrate_builds_quote_keys_from_instrument_currencies(
     add_quote(&mut cache, aapl.id, "200.00", "201.00");
 
     let venue = Venue::from("BINANCE");
-    let (bid_quotes, ask_quotes, _) = cache.build_quote_table(&venue);
+    let (bid_quotes, ask_quotes, _) = cache.build_quote_table(&venue, None);
 
     assert_eq!(
         bid_quotes,

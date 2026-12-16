@@ -60,7 +60,8 @@ pub struct RiskEngineConfig {
     #[builder(default)]
     pub max_notional_per_order: AHashMap<InstrumentId, Decimal>,
     /// Maximum exchange event age for market prices used in order risk checks.
-    /// Covers market orders, implicit trailing prices and quote quantity conversion.
+    /// Covers market orders, implicit trailing prices, quote quantity conversion
+    /// and every exchange rate used to check funding in the account currency.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_market_price_age_ns: Option<NonZeroU64>,
     /// Venues whose execution clients enforce whole-position conditional exits.

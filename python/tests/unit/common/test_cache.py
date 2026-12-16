@@ -83,6 +83,7 @@ CACHE_NONE_CASES = [
     ("get", ("missing",)),
     ("get_mark_xrate", (USD, EUR)),
     ("get_xrate", (VENUE, USD, EUR, PriceType.MID)),
+    ("get_xrate_in_window", (VENUE, USD, EUR, PriceType.MID, 0, 1)),
     ("index_price", (INSTRUMENT_ID,)),
     ("index_prices", (INSTRUMENT_ID,)),
     ("instrument", (INSTRUMENT_ID,)),

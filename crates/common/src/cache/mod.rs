@@ -9151,13 +9151,58 @@ impl Cache {
         to_currency: Currency,
         price_type: PriceType,
     ) -> anyhow::Result<Option<Decimal>> {
+        self.xrate_for_window(venue, from_currency, to_currency, price_type, None)
+    }
+
+    /// Calculates a decimal exchange rate from current cached quotes and bid/ask bars.
+    /// Each leg must have exchange timestamps within the inclusive event window.
+    /// Only the latest entry per stream is considered, even for a historical window.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the window is inverted or the calculation fails.
+    pub fn try_get_xrate_in_window(
+        &self,
+        venue: Venue,
+        from_currency: Currency,
+        to_currency: Currency,
+        price_type: PriceType,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<Option<Decimal>> {
+        anyhow::ensure!(start <= end, "inverted exchange rate window");
+        self.xrate_for_window(
+            venue,
+            from_currency,
+            to_currency,
+            price_type,
+            Some((start, end)),
+        )
+    }
+
+    fn xrate_for_window(
+        &self,
+        venue: Venue,
+        from_currency: Currency,
+        to_currency: Currency,
+        price_type: PriceType,
+        window: Option<(UnixNanos, UnixNanos)>,
+    ) -> anyhow::Result<Option<Decimal>> {
         if from_currency == to_currency {
             // When the source and target currencies are identical,
             // no conversion is needed; return an exchange rate of one.
             return Ok(Some(Decimal::ONE));
         }
 
-        let (bid_quote, ask_quote, alternates) = self.build_quote_table(&venue);
+        let (bid_quote, ask_quote, alternates) = self.build_quote_table(&venue, window);
+        if window.is_some() && bid_quote.is_empty() {
+            anyhow::ensure!(
+                matches!(price_type, PriceType::Bid | PriceType::Ask | PriceType::Mid),
+                "Invalid `price_type`, was '{price_type}'"
+            );
+            return Ok(None);
+        }
+
         if alternates.is_empty() {
             get_exchange_rate(
                 from_currency.code,
@@ -9178,7 +9223,11 @@ impl Cache {
         }
     }
 
-    fn build_quote_table(&self, venue: &Venue) -> QuoteTable {
+    fn build_quote_table(
+        &self,
+        venue: &Venue,
+        window: Option<(UnixNanos, UnixNanos)>,
+    ) -> QuoteTable {
         let mut bid_quotes = AHashMap::new();
         let mut ask_quotes = AHashMap::new();
         let mut quote_sources = AHashMap::new();
@@ -9195,14 +9244,16 @@ impl Cache {
                 continue;
             };
 
-            let (bid_price, ask_price) = if let Some(ticks) = self.quotes.get(instrument_id) {
-                if let Some(tick) = ticks.front() {
-                    (tick.bid_price, tick.ask_price)
-                } else {
-                    continue; // Empty ticks vector
-                }
+            let (bid_price, ask_price) = if let Some(tick) = self.quote(instrument_id)
+                && window.is_none_or(|(from, to)| (from..=to).contains(&tick.ts_event))
+            {
+                (tick.bid_price, tick.ask_price)
             } else {
-                let quotes = bar_quotes.get_or_insert_with(|| self.build_bar_quote_table(venue));
+                if window.is_none() && self.quotes.contains_key(instrument_id) {
+                    continue;
+                }
+                let quotes =
+                    bar_quotes.get_or_insert_with(|| self.build_bar_quote_table(venue, window));
 
                 match (
                     quotes.get(&(*instrument_id, PriceType::Bid)),
@@ -9284,6 +9335,7 @@ impl Cache {
     fn build_bar_quote_table(
         &self,
         venue: &Venue,
+        window: Option<(UnixNanos, UnixNanos)>,
     ) -> AHashMap<(InstrumentId, PriceType), (&BarType, &Bar)> {
         let mut quotes: AHashMap<_, (&BarType, &Bar)> = AHashMap::new();
 
@@ -9297,7 +9349,10 @@ impl Cache {
                 continue;
             }
 
-            let Some(bar) = bars.front() else {
+            let Some(bar) = bars
+                .front()
+                .filter(|bar| window.is_none_or(|(from, to)| (from..=to).contains(&bar.ts_event)))
+            else {
                 continue;
             };
 

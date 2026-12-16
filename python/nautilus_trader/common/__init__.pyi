@@ -177,6 +177,15 @@ class Cache:
     def funding_rate_count(self, instrument_id: model.InstrumentId) -> int: ...
     def instrument_status_count(self, instrument_id: model.InstrumentId) -> int: ...
     def bar_count(self, bar_type: model.BarType) -> int: ...
+    def get_xrate_in_window(
+        self,
+        venue: model.Venue,
+        from_currency: model.Currency,
+        to_currency: model.Currency,
+        price_type: model.PriceType,
+        start_ns: int,
+        end_ns: int,
+    ) -> decimal.Decimal | None: ...
     def get_xrate(
         self,
         venue: model.Venue,

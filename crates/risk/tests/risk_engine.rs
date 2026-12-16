@@ -7261,6 +7261,9 @@ fn test_risk_rejects_when_checks_cannot_complete(
 #[case::disconnected_rate("100 EUR", "disconnected", true)]
 #[case::conversion_overflow("100 EUR", "overflow", true)]
 #[case::alternate_rate("100 EUR", "alternate", false)]
+#[case::rate_at_boundary("100 EUR", "boundary", false)]
+#[case::fresh_cross("100 EUR", "cross", false)]
+#[case::expired_rate("100 EUR", "expired", true)]
 fn test_order_risk_in_account_base_currency(
     #[case] balance: &str,
     #[case] rate: &str,
@@ -7303,6 +7306,11 @@ fn test_order_risk_in_account_base_currency(
         let pairs: &[(&str, &str, &str)] = match rate {
             "disconnected" => &[("AUD/USD", "0.90000", "0.95000")],
             "overflow" => &[("USDT/EUR", "1000000.00000", "1000000.00000")],
+            "cross" => &[
+                ("USDT/EUR", "2.00000", "2.50000"),
+                ("USDT/GBP", "0.90000", "0.95000"),
+                ("GBP/EUR", "1.00000", "1.00000"),
+            ],
             "alternate" => &[
                 ("USDT/AUD", "1000000000", "1000000000"),
                 ("AUD/CAD", "1000000000", "1000000000"),
@@ -7320,6 +7328,7 @@ fn test_order_risk_in_account_base_currency(
                 Some(Venue::from("BINANCE")),
             ));
             cache.add_instrument(instrument.clone()).unwrap();
+            let at = UnixNanos::from(u64::from(rate == "cross" && symbol != "USDT/EUR"));
             cache
                 .add_quote(QuoteTick::new(
                     instrument.id(),
@@ -7327,8 +7336,8 @@ fn test_order_risk_in_account_base_currency(
                     Price::from(ask),
                     Quantity::from("1"),
                     Quantity::from("1"),
-                    UnixNanos::default(),
-                    UnixNanos::default(),
+                    at,
+                    at,
                 ))
                 .unwrap();
         }
@@ -7382,7 +7391,11 @@ fn test_order_risk_in_account_base_currency(
     };
 
     cache.add_order(order.clone(), None, None, true).unwrap();
-    let mut risk = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
+    let mut risk = match rate {
+        "boundary" => risk_with_price_age(cache, 10),
+        "expired" | "cross" => risk_with_price_age(cache, 11),
+        _ => get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false),
+    };
 
     risk.execute(command.clone());
 
@@ -7401,7 +7414,7 @@ fn test_order_risk_in_account_base_currency(
                 detail: "Account currency conversion failed: Quote maps must not be empty"
                     .to_string(),
             }
-        } else if rate == "disconnected" {
+        } else if matches!(rate, "disconnected" | "expired") {
             OrderDeniedReason::ValidationFailed {
                 detail: "Account currency conversion failed: No exchange rate from USDT to EUR"
                     .to_string(),

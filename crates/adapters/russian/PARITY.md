@@ -1518,9 +1518,22 @@ allowed by its trigger type. Converting a quote-denominated limit or
 stop-limit quantity requires a fresh quote for non-inverse instruments.
 The engine rejects the check if no eligible price is available.
 
-The default preserves existing price selection. This setting does not
-expire cache entries, validate currency conversion paths, replace the
-emulator's trigger checks or override a configured risk bypass.
+For account funding checks, the limit applies to every currency pair
+used in a conversion. A current quote qualifies when its exchange timestamp
+falls between the risk clock minus the limit and the risk clock, inclusive.
+If that quote is missing or outside the window, both bid and ask bars must
+qualify for that pair to contribute a rate. The engine can use an eligible
+indirect path and rejects the check if no path qualifies.
+
+Strategies can query the same decimal rate through
+`cache.try_get_xrate_in_window(venue, from, to, price_type, start, end)`
+in Rust or `self.cache.get_xrate_in_window(venue, cny, rub, PriceType.BID, start_ns, end_ns)`
+in Python. The lookup considers the latest entry per stream. It does not
+search the history of a stream for an older price.
+
+The default preserves existing price selection. The risk limit leaves
+cached data, portfolio valuation, mark rates, emulator trigger checks and
+the configured risk bypass unchanged.
 
 ## Local conditional orders
 

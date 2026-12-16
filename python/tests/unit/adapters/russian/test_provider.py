@@ -3285,6 +3285,12 @@ def test_currency_pair_cash_and_xrate_in_native_backtest() -> None:
         assert account.balance_total(rub).as_decimal() == Decimal("154.75")
         rate = engine.cache.get_xrate(pair.id.venue, kzt, rub, PriceType.ASK)
         assert Decimal(str(rate)) == Decimal("0.184525")
+        window = engine.cache.get_xrate_in_window
+        assert window(pair.id.venue, kzt, rub, PriceType.ASK, 2000, 2000) == Decimal("0.184525")
+        assert window(pair.id.venue, kzt, rub, PriceType.ASK, 2001, 2002) is None
+        assert window(pair.id.venue, kzt, rub, PriceType.ASK, 1000, 1999) is None
+        with pytest.raises(ValueError, match="inverted exchange rate window"):
+            window(pair.id.venue, kzt, rub, PriceType.ASK, 2001, 2000)
     finally:
         engine.dispose()
 

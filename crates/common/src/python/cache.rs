@@ -44,10 +44,10 @@ use nautilus_model::{
     types::{Currency, Money, Price, Quantity},
 };
 use pyo3::prelude::*;
-use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{
-    cache::{Cache, CacheConfig, database::CacheDatabaseFactory},
+    cache::{Cache, CacheApi, CacheConfig, database::CacheDatabaseFactory},
     enums::SerializationEncoding,
     python::{config_error_to_pyvalue_err, factory::FactoryRegistry},
 };
@@ -603,6 +603,29 @@ impl PyCache {
     #[pyo3(name = "bar_count")]
     fn py_bar_count(&self, bar_type: BarType) -> usize {
         self.0.borrow().bar_count(&bar_type)
+    }
+
+    /// Returns a decimal conversion rate using current cached prices in the inclusive event window.
+    #[pyo3(name = "get_xrate_in_window")]
+    fn py_get_xrate_in_window(
+        &self,
+        venue: Venue,
+        from_currency: Currency,
+        to_currency: Currency,
+        price_type: PriceType,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> PyResult<Option<Decimal>> {
+        CacheApi::new(&self.0)
+            .try_get_xrate_in_window(
+                venue,
+                from_currency,
+                to_currency,
+                price_type,
+                start_ns.into(),
+                end_ns.into(),
+            )
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "get_xrate")]
@@ -3446,6 +3469,28 @@ impl Cache {
     #[pyo3(name = "price")]
     fn py_price(&self, instrument_id: InstrumentId, price_type: PriceType) -> Option<Price> {
         self.price(&instrument_id, price_type)
+    }
+
+    /// Returns a decimal conversion rate using current cached prices in the inclusive event window.
+    #[pyo3(name = "get_xrate_in_window")]
+    fn py_get_xrate_in_window(
+        &self,
+        venue: Venue,
+        from_currency: Currency,
+        to_currency: Currency,
+        price_type: PriceType,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> PyResult<Option<Decimal>> {
+        self.try_get_xrate_in_window(
+            venue,
+            from_currency,
+            to_currency,
+            price_type,
+            start_ns.into(),
+            end_ns.into(),
+        )
+        .map_err(to_pyvalue_err)
     }
 
     /// Returns the exchange rate for the given parameters.

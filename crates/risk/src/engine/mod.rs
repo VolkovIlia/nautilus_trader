@@ -3115,18 +3115,19 @@ impl RiskEngine {
         increase
     }
 
+    fn market_price_window(&self) -> Option<(UnixNanos, UnixNanos)> {
+        self.config.max_market_price_age_ns.map(|limit| {
+            let now = self.clock.borrow().timestamp_ns();
+            (
+                UnixNanos::from(now.as_u64().saturating_sub(limit.get())),
+                now,
+            )
+        })
+    }
+
     fn market_price_filter(&self) -> impl Fn(UnixNanos) -> bool {
-        let window = self
-            .config
-            .max_market_price_age_ns
-            .map(|limit| (self.clock.borrow().timestamp_ns(), limit.get()));
-        move |at: UnixNanos| {
-            window.is_none_or(|(now, limit)| {
-                now.as_u64()
-                    .checked_sub(at.as_u64())
-                    .is_some_and(|age| age <= limit)
-            })
-        }
+        let window = self.market_price_window();
+        move |at| window.is_none_or(|(from, to)| (from..=to).contains(&at))
     }
 
     fn market_order_price(
@@ -4844,30 +4845,42 @@ impl AccountRisk<'_> {
         };
 
         let key = (amount.currency, side);
-        let cached = self
-            .xrates
-            .borrow()
-            .as_ref()
-            .and_then(|xrates| xrates.get(&key).copied());
+        let xrate = if let Some((start, end)) = self.engine.market_price_window() {
+            // A rate cached by an earlier order may have expired before this check.
+            self.engine.cache.borrow().try_get_xrate_in_window(
+                self.instrument.id().venue,
+                amount.currency,
+                currency,
+                price_type,
+                start,
+                end,
+            )
+        } else {
+            let cached = self
+                .xrates
+                .borrow()
+                .as_ref()
+                .and_then(|xrates| xrates.get(&key).copied());
 
-        let xrate = match cached {
-            Some(xrate) => Ok(Some(xrate)),
-            None => {
-                let xrate = self.engine.cache.borrow().try_get_xrate(
-                    self.instrument.id().venue,
-                    amount.currency,
-                    currency,
-                    price_type,
-                );
+            match cached {
+                Some(xrate) => Ok(Some(xrate)),
+                None => {
+                    let xrate = self.engine.cache.borrow().try_get_xrate(
+                        self.instrument.id().venue,
+                        amount.currency,
+                        currency,
+                        price_type,
+                    );
 
-                if let Ok(Some(rate)) = &xrate {
-                    self.xrates
-                        .borrow_mut()
-                        .get_or_insert_with(AHashMap::new)
-                        .insert(key, *rate);
+                    if let Ok(Some(rate)) = &xrate {
+                        self.xrates
+                            .borrow_mut()
+                            .get_or_insert_with(AHashMap::new)
+                            .insert(key, *rate);
+                    }
+
+                    xrate
                 }
-
-                xrate
             }
         };
 
