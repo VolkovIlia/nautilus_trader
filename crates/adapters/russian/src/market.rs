@@ -6,6 +6,8 @@
 
 mod trades;
 
+use std::num::NonZeroU64;
+
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{
@@ -118,6 +120,23 @@ pub struct MarketSnapshot {
 }
 
 impl MarketSnapshot {
+    pub(crate) fn check_age(&self, limit: Option<NonZeroU64>) -> anyhow::Result<()> {
+        if let Some(limit) = limit {
+            let age = self
+                .depth
+                .ts_init
+                .as_u64()
+                .checked_sub(self.depth.ts_event.as_u64())
+                .context("book event after receipt")?;
+            anyhow::ensure!(
+                age <= limit.get(),
+                "stale T-Bank order book for {}: age={age}ns, limit={limit}ns",
+                self.depth.instrument_id
+            );
+        }
+        Ok(())
+    }
+
     /// Converts the complete observed depth into a single native L2 snapshot batch.
     /// No intermediate price changes or exchange sequence numbers are inferred.
     ///
@@ -584,7 +603,7 @@ impl TBankClient {
     ///
     /// # Errors
     /// Returns an error if it encounters missing timestamps, wrong identity, malformed or crossed
-    /// books.
+    /// books, or an event older than the configured maximum age.
     pub async fn order_book(
         &self,
         mapping: &MarketMapping,
@@ -592,7 +611,9 @@ impl TBankClient {
     ) -> anyhow::Result<MarketSnapshot> {
         let value = self.book_response(mapping, depth).await?;
         let received = book_receipt_time(&value).await?;
-        decode_book(value, mapping, depth, received)
+        let snapshot = decode_book(value, mapping, depth, received)?;
+        snapshot.check_age(self.max_book_age_ns)?;
+        Ok(snapshot)
     }
 
     pub(crate) async fn futures_mark(
@@ -918,6 +939,29 @@ mod tests {
                 .to_string()
                 .contains("missing futures close timestamp")
         );
+    }
+
+    #[rstest::rstest]
+    fn book_age_checks_exchange_time_even_without_a_quote() {
+        let mut row = book();
+
+        for sides in [2, 1, 0] {
+            if sides < 2 {
+                row["asks"] = json!([]);
+            }
+
+            if sides == 0 {
+                row["bids"] = json!([]);
+            }
+            let snapshot = decode_book(row.clone(), &mapping(), 2, received()).unwrap();
+            assert_eq!(snapshot.quote.is_some(), sides == 2);
+            snapshot.check_age(None).unwrap();
+            snapshot.check_age(NonZeroU64::new(1_000_000_000)).unwrap();
+            let err = snapshot
+                .check_age(NonZeroU64::new(999_999_999))
+                .unwrap_err();
+            assert!(err.to_string().contains("age=1000000000ns"));
+        }
     }
 
     #[rstest::rstest]

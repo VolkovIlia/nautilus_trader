@@ -7,6 +7,7 @@ use std::{
     any::Any,
     cell::RefCell,
     collections::HashMap,
+    num::NonZeroU64,
     rc::Rc,
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -81,6 +82,20 @@ pub struct TBankDataConfig {
     pub environment: Environment,
     pub token: SecretString,
     pub timeout_secs: u64,
+}
+
+/// Wrap a T-Bank data configuration, including optional calendars and cache,
+/// to reject stale book snapshots and derived quotes at receipt.
+#[derive(Debug)]
+pub struct TBankBookDataConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub max_book_age_ns: NonZeroU64,
+}
+
+impl ClientConfig for TBankBookDataConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 /// Authenticate definitions on connection and use the same terms for historical bars.
@@ -1403,6 +1418,8 @@ impl DataClientFactory for TBankDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
+        let policy = config.as_any().downcast_ref::<TBankBookDataConfig>();
+        let config = policy.map_or(config, |policy| policy.base.as_ref());
         let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
         let (config, universe, history_cache): (&dyn ClientConfig, _, _) =
             if let Some(value) = config.as_any().downcast_ref::<TBankProviderDataConfig>() {
@@ -1460,6 +1477,10 @@ impl DataClientFactory for TBankDataClientFactory {
             config.token.clone(),
             config.timeout_secs,
         )?;
+        let client = match policy {
+            Some(policy) => client.with_max_book_age_ns(policy.max_book_age_ns),
+            None => client,
+        };
         let terms = universe
             .as_ref()
             .and_then(TBankInstrumentUniverse::historical_terms)

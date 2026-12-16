@@ -1570,6 +1570,45 @@ async def test_instrument_capabilities_require_explicit_scope_before_io(environm
         )
 
 
+def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> None:
+    """
+    Preserve the age limit through provider and cache configuration.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    assert TBankDataClientConfig([], "sandbox", "test-token").max_book_age_ns is None
+    with pytest.raises(ValueError, match="max_book_age_ns"):
+        TBankDataClientConfig([], "sandbox", "test-token", max_book_age_ns=0)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="max_book_age_ns"):
+        client.order_book_depth(
+            provider,
+            InstrumentId.from_str("SBER-TQBR.MOEX"),
+            max_book_age_ns=0,
+        )
+
+    config = TBankDataClientConfig(
+        [],
+        "sandbox",
+        "test-token",
+        provider=provider,
+        cache_directory=tmp_path if sys.platform != "win32" else None,
+        max_book_age_ns=2_000_000_001,
+    )
+
+    assert config.max_book_age_ns == 2_000_000_001
+    trader = TraderId("BOOK-001")
+    node = (
+        LiveNode.builder("BOOK-AGE", trader, Environment.SANDBOX)
+        .with_reconciliation(False)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    try:
+        assert node.trader_id == trader
+    finally:
+        node.dispose()
+
+
 def test_order_book_depth_rejects_bad_requests_before_network_access() -> None:
     """
     Reject unsupported depth and missing provider mappings locally.
@@ -3757,6 +3796,14 @@ def test_sandbox_futures_short_limit_is_explicit_and_scoped(
         TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]", max_short_lots=1)
     config = TBankSandboxExecutionClientConfig(*args, max_short_lots=2)
     assert config.max_short_lots == 2
+    bar = BarType.from_str(f"{manifest['mapping']['instrument']}-1-MINUTE-LAST-EXTERNAL")
+    assert config.market_data_config([bar]).max_book_age_ns is None
+    data = config.market_data_config([bar], max_book_age_ns=5_000_000_000)
+    assert data.max_book_age_ns == 5_000_000_000
+    assert data.environment == "sandbox"
+    assert data.instruments[0][1] == manifest["mapping"]["uid"]
+    with pytest.raises(ValueError, match="max_book_age_ns"):
+        config.market_data_config([bar], max_book_age_ns=0)
     config.create_journal()
     builder = LiveNode.builder("SHORT", TraderId("TESTER-042"), Environment.SANDBOX)
     builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), config)

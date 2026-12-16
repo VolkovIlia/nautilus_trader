@@ -1125,6 +1125,31 @@ apply each depth to an L2 `OrderBook` with `apply_depth` and write
 `NautilusDataType.OrderBookDelta` and `DataEngineConfig(buffer_deltas=True)`
 to preserve the snapshot boundaries across catalog chunks.
 
+### Book freshness
+
+Set `max_book_age_ns` on `TBankDataClientConfig` or pass it to the sandbox
+or production execution configuration's `market_data_config` method. The limit
+covers native book requests, depth and delta subscriptions, and derived
+quotes. Direct reads accept the same keyword on `order_book_depth`.
+
+```python
+data_config = execution_config.market_data_config(bars, max_book_age_ns=5_000_000_000)
+depth = await client.order_book_depth(provider, instrument_id, max_book_age_ns=5_000_000_000)
+```
+
+In Rust, wrap the complete data configuration in `TBankBookDataConfig`
+or call `TBankClient::with_max_book_age_ns` for direct requests and streams.
+Use a positive `NonZeroU64`. By default there is no upper age bound.
+The independent future timestamp protection always applies.
+
+An exchange event exactly at the limit is accepted. An older image fails
+the request or invalidates the stream before publication. The supervised
+client uses its existing bounded reconnect policy. Even a consistent book
+can have an old timestamp during a pause or on a thinly traded instrument.
+The age check runs at receipt. It cannot expire previously cached data or
+guarantee another update. Strategies using retained prices should check
+event time again at decision time and monitor socket state.
+
 ## Live transport events
 
 The T-Bank data client publishes gRPC transport changes through

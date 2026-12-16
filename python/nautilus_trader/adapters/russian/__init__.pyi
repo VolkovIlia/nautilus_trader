@@ -218,6 +218,8 @@ class TBankCandleHistory:
 @typing.final
 class TBankDataClientConfig:
     @property
+    def max_book_age_ns(self) -> int | None: ...
+    @property
     def provider(self) -> TBankInstrumentProvider | None: ...
     @property
     def instruments(self) -> list[tuple[RussianBarMapping, str]]: ...
@@ -242,6 +244,7 @@ class TBankDataClientConfig:
         calendars: typing.Sequence[RussianTradingCalendar] | None = None,
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
+        max_book_age_ns: int | None = None,
     ) -> TBankDataClientConfig: ...
 
 @typing.final
@@ -273,7 +276,12 @@ class TBankHistoryClient:
         max_age_ns: int,
     ) -> typing.Awaitable[str]: ...
     def order_book_depth(
-        self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId, depth: int = 10
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId,
+        depth: int = 10,
+        *,
+        max_book_age_ns: int | None = None,
     ) -> typing.Awaitable[model.OrderBookDepth]: ...
     def bond_accrual_snapshot(
         self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
@@ -458,7 +466,9 @@ class TBankProductionExecutionClientConfig:
     def authorized_strategy_id(self) -> model.StrategyId | None: ...
     @property
     def account_id(self) -> model.AccountId: ...
-    def market_data_config(self, bars: typing.Sequence[model.BarType]) -> TBankDataClientConfig: ...
+    def market_data_config(
+        self, bars: typing.Sequence[model.BarType], *, max_book_age_ns: int | None = None
+    ) -> TBankDataClientConfig: ...
     @staticmethod
     def verify(
         broker_account: str,
@@ -566,7 +576,9 @@ class TBankSandboxExecutionClientConfig:
     def max_operation_pages(self) -> int: ...
     @property
     def max_age_ns(self) -> int: ...
-    def market_data_config(self, bars: typing.Sequence[model.BarType]) -> TBankDataClientConfig: ...
+    def market_data_config(
+        self, bars: typing.Sequence[model.BarType], *, max_book_age_ns: int | None = None
+    ) -> TBankDataClientConfig: ...
     def __new__(
         cls,
         broker_account: str,

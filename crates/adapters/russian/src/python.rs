@@ -1,6 +1,6 @@
 //! Standalone async Python bindings; all transport and conversion remain in Rust.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, num::NonZeroU64, path::PathBuf};
 
 use jiff::Timestamp;
 use nautilus_common::{
@@ -39,8 +39,8 @@ use crate::{
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
-        SessionDataConfig, TBankCachedMarketDataConfig, TBankDataClientFactory, TBankDataConfig,
-        TBankProviderDataConfig,
+        SessionDataConfig, TBankBookDataConfig, TBankCachedMarketDataConfig,
+        TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig,
     },
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
@@ -888,13 +888,14 @@ impl PyTBankHistoryClient {
     /// Read a current exchange L2 snapshot. Depth is per side, from 1 to 50.
     /// Counts and sequence are zero because the broker does not supply them.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderBookDepth]", imports = ("typing", "nautilus_trader.model")))]
-    #[pyo3(signature = (provider, instrument_id, depth=10))]
+    #[pyo3(signature = (provider, instrument_id, depth=10, *, max_book_age_ns=None))]
     fn order_book_depth<'py>(
         &self,
         py: Python<'py>,
         provider: &PyTBankInstrumentProvider,
         instrument_id: InstrumentId,
         depth: usize,
+        max_book_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if !(1..=50).contains(&depth) {
             return Err(to_pyvalue_err("snapshot depth must be 1..=50"));
@@ -904,7 +905,10 @@ impl PyTBankHistoryClient {
             .mapping(instrument_id)
             .cloned()
             .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))?;
-        let client = self.inner.clone();
+        let client = match checked_book_age(max_book_age_ns)? {
+            Some(age) => self.inner.clone().with_max_book_age_ns(age),
+            None => self.inner.clone(),
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let snapshot = client
                 .order_book(&mapping, depth)
@@ -1742,6 +1746,7 @@ fn with_calendars(
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    max_book_age_ns: Option<NonZeroU64>,
     history: Option<HistoricalCachePolicy>,
     calendars: Option<Vec<PyRussianTradingCalendar>>,
     provider: Option<PyTBankInstrumentProvider>,
@@ -1751,9 +1756,18 @@ pub struct TBankDataClientConfig {
     timeout_secs: u64,
 }
 
+fn checked_book_age(value: Option<u64>) -> PyResult<Option<NonZeroU64>> {
+    value
+        .map(|age| {
+            NonZeroU64::new(age).ok_or_else(|| to_pyvalue_err("max_book_age_ns must be positive"))
+        })
+        .transpose()
+}
+
 impl From<TBankDataConfig> for TBankDataClientConfig {
     fn from(config: TBankDataConfig) -> Self {
         Self {
+            max_book_age_ns: None,
             history: None,
             provider: None,
             calendars: None,
@@ -1765,11 +1779,20 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
     }
 }
 
+impl TBankDataClientConfig {
+    fn from_execution(config: TBankDataConfig, max_book_age_ns: Option<u64>) -> PyResult<Self> {
+        Ok(Self {
+            max_book_age_ns: checked_book_age(max_book_age_ns)?,
+            ..config.into()
+        })
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankDataClientConfig {
     #[new]
-    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None, cache_directory=None, offline=false))]
+    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None, cache_directory=None, offline=false, max_book_age_ns=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "independent market, session and cache settings"
@@ -1783,6 +1806,7 @@ impl TBankDataClientConfig {
         calendars: Option<Vec<PyRussianTradingCalendar>>,
         cache_directory: Option<PathBuf>,
         offline: bool,
+        max_book_age_ns: Option<u64>,
     ) -> PyResult<Self> {
         let instruments: Vec<_> = instruments
             .into_iter()
@@ -1796,6 +1820,7 @@ impl TBankDataClientConfig {
                 .map_err(to_pyvalue_err)?;
         }
         Ok(Self {
+            max_book_age_ns: checked_book_age(max_book_age_ns)?,
             history: history_cache_policy("T-Bank", cache_directory, offline)?,
             calendars: checked_calendars(calendars)?,
             provider,
@@ -1804,6 +1829,11 @@ impl TBankDataClientConfig {
             token: token.into(),
             timeout_secs,
         })
+    }
+
+    #[getter]
+    fn max_book_age_ns(&self) -> Option<u64> {
+        self.max_book_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]
@@ -2341,14 +2371,19 @@ impl TBankSandboxExecutionClientConfig {
         clippy::needless_pass_by_value,
         reason = "PyO3 extracts an owned sequence"
     )]
-    fn market_data_config(&self, bars: Vec<BarType>) -> PyResult<TBankDataClientConfig> {
+    #[pyo3(signature = (bars, *, max_book_age_ns=None))]
+    fn market_data_config(
+        &self,
+        bars: Vec<BarType>,
+        max_book_age_ns: Option<u64>,
+    ) -> PyResult<TBankDataClientConfig> {
         if self.derivative_recovery {
             return Err(to_pyvalue_err("derivative recovery is read-only"));
         }
         self.reconciliation
             .market_data_config(Environment::Sandbox, &bars)
-            .map(Into::into)
             .map_err(to_pyvalue_err)
+            .and_then(|config| TBankDataClientConfig::from_execution(config, max_book_age_ns))
     }
 
     /// Shares and funds in order scope, subject to risk checks.
@@ -2689,11 +2724,16 @@ impl PyTBankProductionExecutionClientConfig {
         clippy::needless_pass_by_value,
         reason = "PyO3 extracts an owned sequence"
     )]
-    fn market_data_config(&self, bars: Vec<BarType>) -> PyResult<TBankDataClientConfig> {
+    #[pyo3(signature = (bars, *, max_book_age_ns=None))]
+    fn market_data_config(
+        &self,
+        bars: Vec<BarType>,
+        max_book_age_ns: Option<u64>,
+    ) -> PyResult<TBankDataClientConfig> {
         self.execution
             .market_data_config(&bars)
-            .map(Into::into)
             .map_err(to_pyvalue_err)
+            .and_then(|config| TBankDataClientConfig::from_execution(config, max_book_age_ns))
     }
 
     /// Shares and funds in order scope, subject to risk checks.
@@ -3103,7 +3143,14 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             } else {
                 Box::new(base)
             };
-            Ok(with_calendars(source, config.calendars))
+            let base = with_calendars(source, config.calendars);
+            match config.max_book_age_ns {
+                Some(max_book_age_ns) => Ok(Box::new(TBankBookDataConfig {
+                    base,
+                    max_book_age_ns,
+                }) as Box<dyn ClientConfig>),
+                None => Ok(base),
+            }
         })
         .map_err(to_pyruntime_err)?;
     registry

@@ -1,5 +1,5 @@
 //! T-Bank Invest read-only historical data using the official REST endpoint.
-use std::{collections::HashMap, fmt::Display};
+use std::{collections::HashMap, fmt::Display, num::NonZeroU64};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -495,6 +495,7 @@ impl CandleHistory {
 
 #[derive(Clone, Debug)]
 pub struct TBankClient {
+    pub(crate) max_book_age_ns: Option<NonZeroU64>,
     http: HttpClient,
     environment: Environment,
     token: SecretString,
@@ -1229,6 +1230,7 @@ impl TBankClient {
         );
         Ok(Self {
             http: transport(timeout_secs)?,
+            max_book_age_ns: None,
             environment,
             token,
             timeout_secs,
@@ -1243,6 +1245,14 @@ impl TBankClient {
         })
     }
 
+    /// Limits exchange event age at receipt for REST books and book streams,
+    /// including the quotes derived from them. Other market data is unaffected.
+    #[must_use]
+    pub const fn with_max_book_age_ns(mut self, age: NonZeroU64) -> Self {
+        self.max_book_age_ns = Some(age);
+        self
+    }
+
     /// Opens a fixed-depth acknowledged exchange book session on the same environment.
     ///
     /// # Errors
@@ -1252,14 +1262,16 @@ impl TBankClient {
         mapping: crate::market::MarketMapping,
         depth: usize,
     ) -> anyhow::Result<crate::grpc::BookStream> {
-        crate::grpc::BookStream::connect(
+        let mut stream = crate::grpc::BookStream::connect(
             self.environment,
             self.token.clone(),
             mapping,
             depth,
             self.timeout_secs,
         )
-        .await
+        .await?;
+        stream.set_max_book_age_ns(self.max_book_age_ns);
+        Ok(stream)
     }
 
     pub(crate) async fn snapshot_stream(

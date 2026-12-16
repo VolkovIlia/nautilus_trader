@@ -9,6 +9,7 @@
 
 use std::{
     fmt::{Debug, Display},
+    num::NonZeroU64,
     time::Duration,
 };
 
@@ -229,6 +230,7 @@ pub struct SubscriptionIdentity {
 
 #[derive(Debug)]
 struct Gate {
+    max_book_age_ns: Option<NonZeroU64>,
     mapping: MarketMapping,
     depth: usize,
     identity: Option<SubscriptionIdentity>,
@@ -242,6 +244,7 @@ impl Gate {
         Self {
             mapping,
             depth,
+            max_book_age_ns: None,
             identity: None,
             last_event: None,
             last_ping: None,
@@ -343,6 +346,7 @@ impl Gate {
             let bids = orders(&self.mapping, book.bids, OrderSide::Buy)?;
             let asks = orders(&self.mapping, book.asks, OrderSide::Sell)?;
             let snapshot = native_snapshot(&self.mapping, bids, asks, self.depth, event, received)?;
+            snapshot.check_age(self.max_book_age_ns)?;
             self.last_event = Some(event);
             return Ok(Some(snapshot));
         }
@@ -472,6 +476,10 @@ impl Debug for BookStream {
 }
 
 impl BookStream {
+    pub(crate) fn set_max_book_age_ns(&mut self, limit: Option<NonZeroU64>) {
+        self.gate.max_book_age_ns = limit;
+    }
+
     /// Opens the explicitly chosen environment with TLS and a bounded timeout.
     /// No production fallback and no execution credentials are used implicitly.
     ///
@@ -703,6 +711,30 @@ mod tests {
         let snapshot = gate.accept(book(), now).unwrap().unwrap();
         assert_eq!(snapshot.depth.ts_event.as_u64(), 10_000_000_000);
         assert_eq!(snapshot.quote.unwrap().ts_init, now);
+    }
+
+    #[rstest::rstest]
+    fn stale_repeat_invalidates_session_and_requires_fresh_acknowledged_book() {
+        let now = UnixNanos::from(11_000_000_000_u64);
+        let mut gate = Gate::new(mapping(), 1);
+        gate.max_book_age_ns = NonZeroU64::new(1_000_000_000);
+        gate.accept(ack(), now).unwrap();
+        let first = gate.accept(book(), now).unwrap().unwrap();
+        assert_eq!(first.quote.unwrap().ts_init, now);
+        let later = UnixNanos::from(now.as_u64() + 1);
+        let err = gate.accept(book(), later).unwrap_err();
+        assert!(err.to_string().contains("stale T-Bank order book"));
+        assert!(gate.identity.is_none());
+        let mut fresh = book();
+        fresh.book.as_mut().unwrap().time.as_mut().unwrap().seconds = 11;
+        assert!(gate.accept(fresh.clone(), later).is_err());
+        let mut next = Gate::new(mapping(), 1);
+        next.max_book_age_ns = gate.max_book_age_ns;
+        assert!(next.accept(ack(), later).unwrap().is_none());
+        assert_eq!(
+            next.accept(fresh, later).unwrap().unwrap().depth.ts_event,
+            now
+        );
     }
 
     #[rstest::rstest]
