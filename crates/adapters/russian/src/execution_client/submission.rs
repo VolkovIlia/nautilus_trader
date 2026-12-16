@@ -2,8 +2,11 @@
 
 use super::*;
 use crate::{
-    automatic_recovery::SubmissionSnapshot, bracket::CashAdmission, execution::CashSubmissionRisk,
-    private_supervisor::PrivateHealth, production_risk::AdmissionDenied,
+    automatic_recovery::SubmissionSnapshot,
+    bracket::CashAdmission,
+    execution::{CashReference, CashSubmissionRisk},
+    private_supervisor::PrivateHealth,
+    production_risk::AdmissionDenied,
 };
 
 impl TBankReconciliationClient {
@@ -152,13 +155,11 @@ impl TBankReconciliationClient {
             )
         };
         let trader = mode.trader;
-        let manifest = self
+        let instrument_index = self
             .instruments
             .iter()
-            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing sandbox instrument manifest")?
-            .manifest
-            .clone();
+            .position(|v| v.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing sandbox instrument manifest")?;
         let instruments = self.instruments.clone();
         let book = Arc::clone(&mode.book);
         let max_age = mode.max_age_ns;
@@ -189,7 +190,7 @@ impl TBankReconciliationClient {
             account,
             source_client,
             instruments,
-            manifest,
+            instrument_index,
             book,
             max_age,
             pages,
@@ -218,7 +219,7 @@ struct CashBatch {
     account: AccountId,
     source_client: ClientId,
     instruments: Vec<VerifiedInstrument>,
-    manifest: InstrumentManifest,
+    instrument_index: usize,
     book: Arc<TermsBook>,
     max_age: u64,
     pages: usize,
@@ -287,7 +288,11 @@ impl CashBatch {
     ) -> anyhow::Result<()> {
         let cmd = &remaining[0];
         let instruments = &self.instruments;
-        let manifest = &self.manifest;
+        let verified = &instruments[self.instrument_index];
+        anyhow::ensure!(
+            verified.manifest.mapping.instrument == cmd.instrument_id,
+            "cash command changed instrument"
+        );
         let book = &self.book;
         let SubmissionSnapshot {
             positions: local_positions,
@@ -336,13 +341,19 @@ impl CashBatch {
             let prepare = async {
                 if self.list {
                     let (order, reserve) = owner
-                        .prepare_cash_limits(remaining, manifest, book, self.max_age, &working)
+                        .prepare_cash_limits(remaining, verified, book, self.max_age, &working)
                         .await?;
                     budget = Some(reserve);
                     Ok::<_, anyhow::Error>(order)
                 } else {
                     owner
-                        .prepare_cash_command(cmd, manifest, book, self.max_age, &working)
+                        .prepare_cash_command(
+                            cmd,
+                            CashReference::Retained(verified),
+                            book,
+                            self.max_age,
+                            &working,
+                        )
                         .await
                 }
             };
@@ -406,7 +417,7 @@ impl CashBatch {
             }
             owner
                 .verify_cash_session(
-                    &manifest.mapping,
+                    &verified.manifest.mapping,
                     &order,
                     self.list || self.bracket_entry || admission.release_id.is_some(),
                 )
@@ -502,10 +513,6 @@ impl CashBatch {
             .order(id)
             .context("missing admitted order")?;
         let report = crate::reports::order_report(self.account, retained, &obs)?;
-        let verified = instruments
-            .iter()
-            .find(|v| v.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing verified execution instrument")?;
 
         if obs.lots_executed > 0 && !obs.status.is_terminal() {
             let facts = owner.active_spot_facts(id, verified, self.pages).await?;

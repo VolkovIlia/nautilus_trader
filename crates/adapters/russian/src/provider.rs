@@ -443,10 +443,28 @@ impl VerifiedInstrument {
         client: &TBankClient,
         book: &TermsBook,
     ) -> anyhow::Result<Self> {
-        let expected = listing_details(self.manifest.family, &self.source["instrument"])?;
         let current = client.verify_instrument(&self.manifest, book).await?;
-        current.check_details(&expected)?;
+        self.check_execution_refresh(&current)?;
         Ok(current)
+    }
+
+    // Both observations come from the same typed endpoint. Unlike an archived
+    // listing, a live refresh cannot drop a previously supplied contract field.
+    fn check_execution_refresh(&self, current: &Self) -> anyhow::Result<()> {
+        let family = self.manifest.family;
+        let original = &self.source["instrument"];
+        let row = &current.source["instrument"];
+        anyhow::ensure!(
+            current.observed_at >= self.observed_at,
+            "execution reference predates original verification"
+        );
+        anyhow::ensure!(
+            listing_details(family, original)? == listing_details(family, row)?
+                && original["isin"] == row["isin"]
+                && (family != InstrumentFamily::Fund || original["focusType"] == row["focusType"]),
+            "broker definition conflicts with verified execution reference"
+        );
+        Ok(())
     }
 
     fn check_details(&self, expected: &ListingDetails) -> anyhow::Result<()> {
@@ -1895,6 +1913,82 @@ pub(crate) mod tests {
         assert!(
             universe
                 .archived_reference(id, json!({"instrument":row}), 12.into())
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::share_type(InstrumentFamily::Share, "shareType", None)]
+    #[case::share_nominal(InstrumentFamily::Share, "nominal", Some(json!({"currency":"rub","units":"5"})))]
+    #[case::fund_focus(InstrumentFamily::Fund, "focusType", Some(json!("FOCUS_TYPE_EQUITY")))]
+    #[case::fund_asset(InstrumentFamily::Fund, "assetUid", Some(json!("different")))]
+    #[case::fund_figi(InstrumentFamily::Fund, "figi", None)]
+    #[case::optional_isin(InstrumentFamily::Share, "isin", Some(json!("RU0000000000")))]
+    fn cash_execution_refresh_requires_the_original_contract(
+        #[case] family: InstrumentFamily,
+        #[case] field: &str,
+        #[case] change: Option<Value>,
+    ) {
+        let mut selected = manifest();
+        selected.family = family;
+        selected.isin = None;
+        let mut row = listing();
+        if family == InstrumentFamily::Fund {
+            row.as_object_mut().unwrap().remove("shareType");
+            row["focusType"] = json!("FOCUS_TYPE_FIXED_INCOME");
+            row["assetUid"] = json!("asset");
+            row["figi"] = json!("original");
+        }
+        let reference = |row: &Value, time: u64| {
+            verify(json!({"instrument":row}), &selected, &terms(), time.into()).unwrap()
+        };
+        let original = reference(&row, 10);
+        row["buyAvailableFlag"] = json!(false);
+        row["tradingStatus"] = json!("SECURITY_TRADING_STATUS_BREAK_IN_TRADING");
+        original
+            .check_execution_refresh(&reference(&row, 11))
+            .unwrap();
+        assert!(
+            original
+                .check_execution_refresh(&reference(&row, 9))
+                .is_err()
+        );
+
+        if let Some(value) = change {
+            row[field] = value;
+        } else {
+            row.as_object_mut().unwrap().remove(field);
+        }
+        let current = reference(&row, 12);
+        assert!(original.check_execution_refresh(&current).is_err());
+    }
+
+    #[rstest::rstest]
+    fn bond_execution_refresh_accepts_accrual_but_rejects_coupon_revision() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
+        row["nominal"] = json!({"currency":"rub","units":"1000"});
+        row["couponQuantityPerYear"] = json!(2);
+        let universe = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Bond, row.clone())],
+            10.into(),
+        )
+        .unwrap();
+        let reference = |row: &Value, time: u64| {
+            universe.manifests[0]
+                .verify_reference(json!({"instrument":row}), &universe.book, time.into())
+                .unwrap()
+        };
+        let original = reference(&row, 10);
+        row["aciValue"] = json!({"currency":"rub","units":"5"});
+        original
+            .check_execution_refresh(&reference(&row, 11))
+            .unwrap();
+        row["couponQuantityPerYear"] = json!(4);
+        assert!(
+            original
+                .check_execution_refresh(&reference(&row, 12))
                 .is_err()
         );
     }

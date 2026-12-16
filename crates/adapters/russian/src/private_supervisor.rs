@@ -33,6 +33,7 @@ enum Phase {
     Idle,
     Active {
         reconnect: CancellationToken,
+        drained: Arc<tokio::sync::Notify>,
         reconciled: bool,
     },
     Closed,
@@ -77,6 +78,7 @@ impl PrivateHealth {
             let Phase::Active {
                 reconnect,
                 reconciled: true,
+                ..
             } = &state.phase
             else {
                 return Outcome::AlreadyReconnecting;
@@ -116,10 +118,59 @@ impl PrivateHealth {
         ) && state.pending == 0
     }
 
+    // A replacement may itself trigger private observations. Their readers
+    // need the journal mutex before the next wallet reconciliation can run.
+    pub(crate) async fn after_private_writes<'a, T>(
+        &self,
+        mut guard: tokio::sync::MutexGuard<'a, T>,
+    ) -> anyhow::Result<tokio::sync::MutexGuard<'a, T>> {
+        let journal = tokio::sync::MutexGuard::mutex(&guard);
+        let generation = {
+            let state = self.0.lock().unwrap();
+            let Phase::Active {
+                reconciled: true,
+                drained,
+                ..
+            } = &state.phase
+            else {
+                anyhow::bail!("private streams unavailable after replacement");
+            };
+            Arc::clone(drained)
+        };
+        tokio::time::timeout(MAX_PERSISTENCE_WAIT, async {
+            loop {
+                // Register before checking the count so the last writer cannot
+                // finish between the check and the wait.
+                let ready = generation.notified();
+                {
+                    let state = self.0.lock().unwrap();
+                    anyhow::ensure!(
+                        matches!(&state.phase, Phase::Active { reconciled: true, drained, .. }
+                            if Arc::ptr_eq(drained, &generation)),
+                        "private stream generation changed during replacement"
+                    );
+
+                    if state.pending == 0 {
+                        return Ok(guard);
+                    }
+                }
+                drop(guard);
+                ready.await;
+                guard = journal.lock().await;
+            }
+        })
+        .await
+        .context("private journal writes timed out after replacement")?
+    }
+
     pub(crate) fn clear(&self) {
         let old = std::mem::replace(&mut self.0.lock().unwrap().phase, Phase::Closed);
 
-        if let Phase::Active { reconnect, .. } = old {
+        if let Phase::Active {
+            reconnect, drained, ..
+        } = old
+        {
+            drained.notify_waiters();
             reconnect.cancel();
         }
     }
@@ -135,6 +186,7 @@ impl PrivateHealth {
 
         state.phase = Phase::Active {
             reconnect: reconnect.clone(),
+            drained: Arc::default(),
             reconciled,
         };
 
@@ -165,7 +217,13 @@ impl PrivateHealth {
 struct Pending(PrivateHealth);
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.0.0.lock().unwrap().pending -= 1;
+        let mut state = self.0.0.lock().unwrap();
+        state.pending -= 1;
+        if state.pending == 0
+            && let Phase::Active { drained, .. } = &state.phase
+        {
+            drained.notify_waiters();
+        }
     }
 }
 
@@ -176,7 +234,8 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = self.0.0.lock().unwrap();
 
-        if matches!(state.phase, Phase::Active { .. }) {
+        if let Phase::Active { drained, .. } = &state.phase {
+            drained.notify_waiters();
             state.phase = Phase::Idle;
 
             if let Some(sink) = &state.sink {
@@ -403,6 +462,55 @@ mod tests {
         assert!(health.is_healthy());
         drop(lease);
         assert!(!health.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn cash_amendment_waits_for_all_private_journal_writers() {
+        let health = PrivateHealth::default();
+        health.activate(true);
+        let journal = tokio::sync::Mutex::new(Vec::new());
+        let guard = journal.lock().await;
+        let first = health.pending();
+        let second = health.pending();
+        let writes = async {
+            journal.lock().await.push(1);
+            drop(first);
+            tokio::task::yield_now().await;
+            journal.lock().await.push(2);
+            drop(second);
+        };
+        let (ready, ()) = tokio::join!(health.after_private_writes(guard), writes);
+        assert_eq!(*ready.unwrap(), [1, 2]);
+        assert!(health.is_healthy());
+    }
+
+    #[tokio::test]
+    async fn cash_amendment_cannot_continue_across_private_generations() {
+        let health = PrivateHealth::default();
+        let journal = tokio::sync::Mutex::new(());
+        health.activate(false);
+        assert!(
+            health
+                .after_private_writes(journal.lock().await)
+                .await
+                .is_err()
+        );
+        health.mark_reconciled().unwrap();
+        let guard = journal.lock().await;
+        let pending = health.pending();
+        let restart = async {
+            let _guard = journal.lock().await;
+            drop(Lease(health.clone()));
+            health.activate(true);
+            drop(pending);
+        };
+        let (result, ()) = tokio::join!(health.after_private_writes(guard), restart);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed")
+        );
     }
 
     #[rstest::rstest]

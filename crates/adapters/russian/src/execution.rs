@@ -37,6 +37,13 @@ use crate::{
     tbank::{Environment, OrderRequest, TBankClient},
 };
 
+// Only the standalone command API starts with a bare manifest. The native
+// execution client has already verified the full reference at startup.
+pub(crate) enum CashReference<'a> {
+    Initial(&'a crate::provider::InstrumentManifest),
+    Retained(&'a crate::provider::VerifiedInstrument),
+}
+
 fn opening_quantities(
     rows: &[serde_json::Value],
     selected: &HashSet<&str>,
@@ -1607,7 +1614,13 @@ impl SandboxOrderClient {
         max_age_ns: u64,
     ) -> anyhow::Result<BrokerOrderObservation> {
         let order = self
-            .prepare_cash_command(command, manifest, book, max_age_ns, &HashSet::new())
+            .prepare_cash_command(
+                command,
+                CashReference::Initial(manifest),
+                book,
+                max_age_ns,
+                &HashSet::new(),
+            )
             .await?;
         self.submit(order, max_age_ns).await
     }
@@ -1615,7 +1628,7 @@ impl SandboxOrderClient {
     pub(crate) async fn prepare_cash_limits(
         &self,
         remaining: &[Arc<SubmitOrder>],
-        manifest: &crate::provider::InstrumentManifest,
+        reference: &crate::provider::VerifiedInstrument,
         book: &TermsBook,
         max_age_ns: u64,
         working: &HashSet<String>,
@@ -1631,7 +1644,7 @@ impl SandboxOrderClient {
             self.journal.rest_spot_baseline().is_some()
                 && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS
                 && matches!(
-                    manifest.family,
+                    reference.manifest.family,
                     crate::provider::InstrumentFamily::Share
                         | crate::provider::InstrumentFamily::Fund
                 ),
@@ -1672,7 +1685,13 @@ impl SandboxOrderClient {
                 "cash list changed before preparation"
             );
             let order = self
-                .prepare_cash_command(&wire, manifest, book, max_age_ns, working)
+                .prepare_cash_command(
+                    &wire,
+                    CashReference::Retained(reference),
+                    book,
+                    max_age_ns,
+                    working,
+                )
                 .await?;
             anyhow::ensure!(
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
@@ -1706,7 +1725,7 @@ impl SandboxOrderClient {
     pub(crate) async fn prepare_cash_command(
         &self,
         command: &SubmitOrder,
-        manifest: &crate::provider::InstrumentManifest,
+        reference: CashReference<'_>,
         book: &TermsBook,
         max_age_ns: u64,
         working: &HashSet<String>,
@@ -1714,6 +1733,10 @@ impl SandboxOrderClient {
         use nautilus_model::financial::QuoteConvention;
 
         use crate::provider::InstrumentFamily;
+        let manifest = match reference {
+            CashReference::Initial(manifest) => manifest,
+            CashReference::Retained(item) => &item.manifest,
+        };
         self.journal.require_consistent_executions()?;
         anyhow::ensure!(
             self.journal
@@ -1766,7 +1789,12 @@ impl SandboxOrderClient {
         );
         let access = self.account_access().await?;
         anyhow::ensure!(access.full_access, "sandbox account lacks full access");
-        let verified = self.client.verify_instrument(manifest, book).await?;
+        let verified = match reference {
+            CashReference::Initial(manifest) => {
+                self.client.verify_instrument(manifest, book).await?
+            }
+            CashReference::Retained(item) => item.refreshed(&self.client, book).await?,
+        };
         let at = now();
         let terms = book.resolve(manifest.mapping.instrument, at, at)?;
         anyhow::ensure!(
@@ -2463,7 +2491,7 @@ impl SandboxOrderClient {
         target: UUID4,
         command: &ModifyOrder,
         cached: &OrderAny,
-        manifest: &crate::provider::InstrumentManifest,
+        reference: &crate::provider::VerifiedInstrument,
         book: &TermsBook,
         max_age_ns: u64,
         broker: &crate::accounts::AccountObservation,
@@ -2479,6 +2507,7 @@ impl SandboxOrderClient {
             orders::Order,
         };
 
+        let manifest = &reference.manifest;
         let original = self
             .journal
             .order(target)
@@ -2489,7 +2518,7 @@ impl SandboxOrderClient {
                 && original.uid() == manifest.mapping.uid,
             "replacement instrument mismatch"
         );
-        let verified = self.client.verify_instrument(manifest, book).await?;
+        let verified = reference.refreshed(&self.client, book).await?;
         let at = now();
         let terms = book.resolve(original.instrument(), at, at)?;
         anyhow::ensure!(

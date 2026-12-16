@@ -317,6 +317,21 @@ checks apply when loading archived references and when refreshing a
 verified instrument for execution. A comparison can detect a change
 without determining its cause or adjusting open positions.
 
+The cash execution client compares the typed instrument response with the
+original verified reference before each submission and replacement, including
+list members and batched changes. It also checks the ISIN when the manifest
+omits it and the investment focus of a fund. A missing previously observed
+field or a regressing reference timestamp prevents admission. These checks
+do not gate cancellation. The standalone Rust sandbox command accepts a
+manifest and establishes its reference during that call.
+
+Between cash replacements the worker releases the journal lock while private
+observations are pending. It requires the same reconciled stream generation,
+unchanged working requests and a fresh broker wallet before advancing. An
+observation arriving during reconciliation permits one more wallet read.
+The client never retries the replacement RPC on that basis. A batch can
+finish partially, so inspect each member's native order events.
+
 For explicit manifests without catalog rows, the first successful live
 verification of each instrument establishes these details. Rust universe
 clones, repeated Python `load` calls, subscription workers and account

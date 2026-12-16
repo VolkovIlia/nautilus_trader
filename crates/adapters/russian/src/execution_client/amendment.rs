@@ -158,13 +158,11 @@ impl TBankReconciliationClient {
                 Snapshot::Single(Box::new(order), positions)
             }
         };
-        let manifest = self
+        let instrument_index = self
             .instruments
             .iter()
-            .find(|i| i.manifest.mapping.instrument == cmd.instrument_id)
-            .context("missing replacement instrument")?
-            .manifest
-            .clone();
+            .position(|i| i.manifest.mapping.instrument == cmd.instrument_id)
+            .context("missing replacement instrument")?;
         let financial_source = self
             .financial_source
             .context("financial source unavailable")?;
@@ -172,7 +170,7 @@ impl TBankReconciliationClient {
         anyhow::ensure!(
             !batch
                 || matches!(
-                    manifest.family,
+                    self.instruments[instrument_index].manifest.family,
                     InstrumentFamily::Share | InstrumentFamily::Fund
                 ),
             "cash batch requires shares or funds"
@@ -183,7 +181,7 @@ impl TBankReconciliationClient {
             health: self.private_health.borrow().clone(),
             financial_source,
             instruments: self.instruments.clone(),
-            manifest,
+            instrument_index,
             book: Arc::clone(&mode.book),
             max_age: mode.max_age_ns,
             pages: self.max_pages,
@@ -208,7 +206,7 @@ struct Worker {
     health: PrivateHealth,
     financial_source: FinancialSource,
     instruments: Vec<VerifiedInstrument>,
-    manifest: InstrumentManifest,
+    instrument_index: usize,
     book: Arc<TermsBook>,
     max_age: u64,
     pages: usize,
@@ -229,14 +227,12 @@ impl Worker {
     ) {
         for (index, cmd) in commands.iter().enumerate() {
             let remaining = &commands[index..];
-            let mut owner = inner.lock().await;
+            let owner = inner.lock().await;
             let result =
-                Box::pin(self.replace(&mut owner, remaining, &mut snapshot, commands.len() > 1))
-                    .await;
+                Box::pin(self.replace(owner, remaining, &mut snapshot, commands.len() > 1)).await;
             let failure = match result {
                 Ok(None) => return,
                 Ok(Some(receiver)) => {
-                    drop(owner);
                     let now = get_atomic_clock_realtime().get_time_ns();
                     let elapsed = now.as_u64().saturating_sub(cmd.ts_init.as_u64());
                     let wait = Duration::from_nanos(self.max_age.saturating_sub(elapsed));
@@ -249,10 +245,7 @@ impl Worker {
                         _ => anyhow::anyhow!("cash replacement snapshot unavailable"),
                     }
                 }
-                Err(e) => {
-                    drop(owner);
-                    e
-                }
+                Err(e) => e,
             };
             let owner = inner.lock().await;
             let denial = match &snapshot {
@@ -280,7 +273,7 @@ impl Worker {
 
     async fn replace(
         &self,
-        owner: &mut SandboxOrderClient,
+        mut owner: tokio::sync::MutexGuard<'_, SandboxOrderClient>,
         commands: &[ModifyOrder],
         snapshot: &mut Snapshot,
         batch: bool,
@@ -358,7 +351,7 @@ impl Worker {
                 Ok(None)
             }
         };
-        let working = verify(owner)?;
+        let working = verify(&owner)?;
         let broker = owner
             .verify_active_recovery_inventory(
                 &self.instruments,
@@ -368,7 +361,7 @@ impl Worker {
             .await?;
         broker.verify_positions(&positions)?;
         anyhow::ensure!(
-            verify(owner)? == working,
+            verify(&owner)? == working,
             "working inventory changed during replacement"
         );
         let mut expected = owner.journal().pending();
@@ -377,7 +370,7 @@ impl Worker {
                 target,
                 cmd,
                 cached,
-                &self.manifest,
+                &self.instruments[self.instrument_index],
                 &self.book,
                 self.max_age,
                 &broker,
@@ -426,21 +419,42 @@ impl Worker {
             "cash peer closed during replacement"
         );
         owner.journal().verify_working_limits(&pending)?;
-        let (balance, event) = owner
-            .refresh_active_cash(
-                &self.instruments,
-                self.financial_source,
-                &positions,
-                &group.native,
-                self.max_age,
-                self.pages,
-            )
-            .await?;
-        anyhow::ensure!(
-            self.health.is_healthy() && owner.journal().pending() == pending,
-            "cash replacement group changed"
-        );
-        owner.journal().verify_working_limits(&pending)?;
+        let mut retries = 1;
+        let (balance, event) = loop {
+            owner = self.health.after_private_writes(owner).await?;
+            anyhow::ensure!(
+                owner.journal().pending() == pending,
+                "cash replacement group changed before reconciliation"
+            );
+            self.financial_source.verify_membership(owner.journal())?;
+            owner.journal().verify_working_limits(&pending)?;
+            let refreshed = owner
+                .refresh_active_cash(
+                    &self.instruments,
+                    self.financial_source,
+                    &positions,
+                    &group.native,
+                    self.max_age,
+                    self.pages,
+                )
+                .await?;
+            anyhow::ensure!(
+                owner.journal().pending() == pending,
+                "cash replacement group changed"
+            );
+            owner.journal().verify_working_limits(&pending)?;
+
+            if self.health.is_healthy() {
+                break refreshed;
+            }
+            // Discard a wallet read raced by another private observation.
+            // Only the read can be repeated, never the replacement RPC.
+            anyhow::ensure!(
+                retries > 0,
+                "private observations changed during cash refresh"
+            );
+            retries -= 1;
+        };
 
         if let Some(event) = event {
             self.sender
