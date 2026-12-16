@@ -1286,6 +1286,13 @@ the normal retry limits and candle overlap checks. Duplicate requests
 coalesce during recovery. Anonymous trades require explicit history repair
 and resubscription. A socket event cannot confirm an order outcome.
 
+After the client accepts a reconnect, a pending status or index response
+from the old connection cannot advance the comparison timestamp or suppress
+a replacement event. A candle repair still waiting for history is discarded.
+The next session reconciles from the last published close or the original
+start time. A batch already queued before acceptance can still reach the
+strategy after the request.
+
 ### Private execution streams
 
 For T-Bank execution clients with private readers, subscribe to

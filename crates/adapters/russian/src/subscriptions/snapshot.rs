@@ -25,7 +25,7 @@ pub(crate) enum Kind {
 }
 
 pub(super) enum Observation {
-    Status(&'static str, UnixNanos),
+    Status(String, UnixNanos, UnixNanos),
     Index(MarketLastPrice),
 }
 
@@ -203,7 +203,11 @@ fn decode(
             mapping.identity(&status.uid)?;
             let at = timestamp(status.time.context("missing status time")?)?;
             anyhow::ensure!(at.as_u64() > 0 && at <= now, "invalid status event time");
-            Ok(Some(Observation::Status(source(status.code)?, at)))
+            Ok(Some(Observation::Status(
+                source(status.code)?.to_owned(),
+                at,
+                now,
+            )))
         }
         (_, None, None, Some(ping)) if ping.stream_id == stream_id => Ok(None),
         _ => anyhow::bail!("unexpected snapshot frame"),
@@ -293,16 +297,15 @@ pub(super) struct Observer {
     last_event: Option<UnixNanos>,
 }
 
-impl Observer {
+impl Observation {
     pub(super) async fn snapshot(
-        &mut self,
         client: &TBankClient,
         mapping: &MarketMapping,
         kind: Kind,
-    ) -> Option<Data> {
+    ) -> Option<Self> {
         if kind == Kind::Index {
             return match client.last_price(mapping).await {
-                Ok(value) => self.index(value),
+                Ok(value) => Some(Self::Index(value)),
                 Err(e) => {
                     log::warn!("T-Bank index unavailable for {}: {e:#}", mapping.instrument);
                     None
@@ -323,11 +326,25 @@ impl Observer {
                 )
             }
         };
-        self.update(mapping.instrument, &source, at, at)
-            .map(Data::InstrumentStatus)
+        Some(Self::Status(source, at, at))
+    }
+}
+
+impl Observer {
+    pub(super) fn apply(
+        &mut self,
+        instrument: InstrumentId,
+        observation: Observation,
+    ) -> Option<Data> {
+        match observation {
+            Observation::Index(price) => self.index(price),
+            Observation::Status(source, at, received) => self
+                .update(instrument, &source, at, received)
+                .map(Data::InstrumentStatus),
+        }
     }
 
-    pub(super) fn index(&mut self, value: MarketLastPrice) -> Option<Data> {
+    fn index(&mut self, value: MarketLastPrice) -> Option<Data> {
         if !value.price.is_positive() {
             log::warn!("Invalid MOEX index value for {}", value.instrument);
             return None;
@@ -351,7 +368,7 @@ impl Observer {
         Some(Data::IndexPrice(update))
     }
 
-    pub(super) fn update(
+    fn update(
         &mut self,
         instrument: InstrumentId,
         source: &str,
@@ -427,14 +444,16 @@ mod tests {
     fn stream_checks_identity_time_and_session_after_acknowledgement() {
         let map = mapping();
         let now = UnixNanos::from(1_000_000_020_u64);
-        let Observation::Status(source, at) = decode(Kind::Status, update(), &map, "s", now)
-            .unwrap()
-            .unwrap()
+        let Observation::Status(source, at, received) =
+            decode(Kind::Status, update(), &map, "s", now)
+                .unwrap()
+                .unwrap()
         else {
             panic!("expected status")
         };
         assert_eq!(source, "SECURITY_TRADING_STATUS_NORMAL_TRADING");
         assert_eq!(at.as_u64(), 1_000_000_000);
+        assert_eq!(received, now);
         assert!(decode(Kind::Status, ack(), &map, "s", now).is_err());
         assert!(decode(Kind::Status, update(), &map, "s", UnixNanos::default()).is_err());
         let ping = Response::decode(&b"\x4a\x03\x12\x01s"[..]).unwrap();

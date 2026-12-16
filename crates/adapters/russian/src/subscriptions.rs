@@ -24,7 +24,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskRef},
 };
 use nautilus_model::{
-    data::{BarType, BookOrder, Data, InstrumentStatus},
+    data::{Bar, BarType, BookOrder, Data, InstrumentStatus},
     enums::MarketStatusAction,
     identifiers::{ClientId, InstrumentId},
 };
@@ -93,6 +93,48 @@ impl Publication {
         }
         token.cancel();
         Outcome::Accepted
+    }
+
+    fn reconnect_requested(&self) -> bool {
+        self.transport
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+
+    // The caller holds the same lock as request_reconnect. Publish a repaired
+    // interval and its closing event together before moving the recovery cursor.
+    fn publish_feed(
+        &mut self,
+        repaired: Vec<Bar>,
+        data: Data,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<bool> {
+        if self.reconnect_requested() {
+            return Ok(false);
+        }
+        let (at, equal_allowed) = match &data {
+            Data::Bar(bar) => (bar.ts_event, false),
+            Data::Trade(tick) => (tick.ts_event, true),
+            _ => anyhow::bail!("unexpected T-Bank market event"),
+        };
+        anyhow::ensure!(
+            self.last_event
+                .is_none_or(|last| at > last || (equal_allowed && at == last)),
+            "duplicate candle or regressing market event"
+        );
+
+        for event in repaired
+            .into_iter()
+            .map(Data::Bar)
+            .chain(std::iter::once(data))
+        {
+            sender
+                .send(DataEvent::Data(event))
+                .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+        }
+        self.last_event = Some(at);
+        self.state = Readiness::Ready;
+        Ok(true)
     }
 
     fn await_snapshot(&mut self) -> bool {
@@ -678,7 +720,7 @@ async fn run_feed(
                     Err(e) => return Err(e),
                 };
                 let mut repaired = Vec::new();
-                let (data, at, equal_allowed) = match next {
+                let data = match next {
                     MarketObservation::Candle(mut bar) => {
                         let Selection::Candles(mapping, uid) = &selection else {
                             anyhow::bail!("unexpected candle on trade feed");
@@ -695,19 +737,14 @@ async fn run_feed(
                         {
                             continue;
                         }
-                        repaired = recovery
-                            .reconcile(
-                                &client,
-                                *mapping,
-                                uid,
-                                previous,
-                                &mut bar,
-                                reconnect.needs_overlap,
-                            )
-                            .await?;
-                        previous = Some(bar);
-                        reconnect = CandleReconnect::default();
-                        (Data::Bar(bar), bar.ts_event, false)
+                        repaired = tokio::select! {
+                            biased;
+                            () = session.reconnect.cancelled() => continue,
+                            result = recovery.reconcile(
+                                &client, *mapping, uid, previous, &mut bar, reconnect.needs_overlap,
+                            ) => result?,
+                        };
+                        Data::Bar(bar)
                     }
                     MarketObservation::Trade(trade) => {
                         let identity = stream.identity().context("missing trade subscription")?;
@@ -715,7 +752,7 @@ async fn run_feed(
                             .checked_add(1)
                             .context("trade sequence exhausted")?;
                         let tick = trade.to_tick(identity, sequence)?;
-                        (Data::Trade(tick), tick.ts_event, true)
+                        Data::Trade(tick)
                     }
                 };
                 let mut state = publication
@@ -724,23 +761,17 @@ async fn run_feed(
                 if cancel.is_cancelled() || state.state == Readiness::Released {
                     return Ok::<(), anyhow::Error>(());
                 }
-                anyhow::ensure!(
-                    state
-                        .last_event
-                        .is_none_or(|last| at > last || (equal_allowed && at == last)),
-                    "duplicate candle or regressing market event"
-                );
+                let close = match &data {
+                    Data::Bar(bar) => Some(*bar),
+                    _ => None,
+                };
 
-                for bar in repaired {
-                    sender
-                        .send(DataEvent::Data(Data::Bar(bar)))
-                        .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
+                if state.publish_feed(repaired, data, &sender)?
+                    && let Some(bar) = close
+                {
+                    previous = Some(bar);
+                    reconnect = CandleReconnect::default();
                 }
-                state.last_event = Some(at);
-                state.state = Readiness::Ready;
-                sender
-                    .send(DataEvent::Data(data))
-                    .map_err(|_| anyhow::anyhow!("market data receiver closed"))?;
             }
         }
     };
@@ -773,13 +804,7 @@ fn publish(
         .lock()
         .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
 
-    if cancel.is_cancelled()
-        || state.state == Readiness::Released
-        || state
-            .transport
-            .as_ref()
-            .is_some_and(CancellationToken::is_cancelled)
-    {
+    if cancel.is_cancelled() || state.state == Readiness::Released || state.reconnect_requested() {
         return Ok(());
     }
 
@@ -883,13 +908,21 @@ async fn run_snapshot(
     publication: Arc<Mutex<Publication>>,
 ) {
     let mut observer = snapshot::Observer::default();
+    let mut publish = |event: Option<Observation>| {
+        publish_snapshot(
+            || event.and_then(|value| observer.apply(mapping.instrument, value)),
+            &publication,
+            &cancel,
+            &sender,
+        )
+    };
     let observe = async {
         let retry = Duration::from_secs(30);
 
         loop {
-            let event = observer.snapshot(&client, &mapping, kind).await;
+            let event = Observation::snapshot(&client, &mapping, kind).await;
 
-            if !publish_snapshot(event, &publication, &cancel, &sender) {
+            if !publish(event) {
                 return;
             }
             let mut stream = match client.snapshot_stream(&mapping, kind).await {
@@ -907,9 +940,13 @@ async fn run_snapshot(
                 return;
             };
             // Reconcile changes between the initial read and acknowledgement.
-            let event = observer.snapshot(&client, &mapping, kind).await;
+            let event = tokio::select! {
+                biased;
+                () = session.reconnect.cancelled() => continue,
+                result = Observation::snapshot(&client, &mapping, kind) => result,
+            };
 
-            if !publish_snapshot(event, &publication, &cancel, &sender) {
+            if !publish(event) {
                 return;
             }
             let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
@@ -926,9 +963,13 @@ async fn run_snapshot(
                         () = session.reconnect.cancelled() => break None,
                         result = &mut next => break Some(result),
                         _ = refresh.tick() => {
-                            let event = observer.snapshot(&client, &mapping, kind).await;
+                            let event = tokio::select! {
+                                biased;
+                                () = session.reconnect.cancelled() => break None,
+                                result = Observation::snapshot(&client, &mapping, kind) => result,
+                            };
 
-                            if !publish_snapshot(event, &publication, &cancel, &sender) {
+                            if !publish(event) {
                                 return;
                             }
                         },
@@ -938,15 +979,7 @@ async fn run_snapshot(
                     break;
                 };
                 let event = match result {
-                    Ok(Observation::Index(price)) => observer.index(price),
-                    Ok(Observation::Status(source, at)) => observer
-                        .update(
-                            mapping.instrument,
-                            source,
-                            at,
-                            get_atomic_clock_realtime().get_time_ns(),
-                        )
-                        .map(Data::InstrumentStatus),
+                    Ok(observation) => Some(observation),
                     Err(e) => {
                         log::warn!(
                             "T-Bank {kind:?} stream interrupted for {}: {e:#}",
@@ -956,7 +989,7 @@ async fn run_snapshot(
                     }
                 };
 
-                if !publish_snapshot(event, &publication, &cancel, &sender) {
+                if !publish(event) {
                     return;
                 }
             }
@@ -967,9 +1000,9 @@ async fn run_snapshot(
             if requested {
                 continue;
             }
-            let event = observer.snapshot(&client, &mapping, kind).await;
+            let event = Observation::snapshot(&client, &mapping, kind).await;
 
-            if !publish_snapshot(event, &publication, &cancel, &sender) {
+            if !publish(event) {
                 return;
             }
             tokio::time::sleep(retry).await;
@@ -983,7 +1016,7 @@ async fn run_snapshot(
 }
 
 fn publish_snapshot(
-    event: Option<Data>,
+    observe: impl FnOnce() -> Option<Data>,
     publication: &Mutex<Publication>,
     cancel: &CancellationToken,
     sender: &EventSender<DataEvent>,
@@ -996,7 +1029,13 @@ fn publish_snapshot(
         return false;
     }
 
-    if let Some(event) = event
+    // Discard the old response before it can suppress an equal value on
+    // the replacement stream. The worker must stay alive to reconnect.
+    if state.reconnect_requested() {
+        return true;
+    }
+
+    if let Some(event) = observe()
         && sender.send(DataEvent::Data(event)).is_err()
     {
         log::error!("T-Bank snapshot receiver closed");
@@ -1415,6 +1454,97 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(Kind::Status)]
+    #[case(Kind::Index)]
+    fn reconnect_discards_old_response_without_suppressing_replacement(#[case] kind: Kind) {
+        use nautilus_model::types::Price;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let publication = Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {}))));
+        let cancel = CancellationToken::new();
+        let instrument = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut observer = snapshot::Observer::default();
+        let mut send = |at: u64| {
+            let frame = match kind {
+                Kind::Status => Observation::Status(
+                    "SECURITY_TRADING_STATUS_NORMAL_TRADING".to_owned(),
+                    at.into(),
+                    15.into(),
+                ),
+                Kind::Index => Observation::Index(crate::market::MarketLastPrice {
+                    instrument,
+                    price: Price::from("100.01"),
+                    ts_event: at.into(),
+                    ts_init: 15.into(),
+                }),
+            };
+            assert!(publish_snapshot(
+                || observer.apply(instrument, frame),
+                &publication,
+                &cancel,
+                &sender
+            ));
+        };
+        let old = Session::open(&publication).unwrap();
+        assert_eq!(
+            publication.lock().unwrap().request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        send(12);
+        assert!(rx.try_recv().is_err());
+        drop(old);
+        let _current = Session::open(&publication).unwrap();
+        send(11);
+        rx.try_recv().unwrap();
+        send(11);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    fn reconnect_discards_entire_candle_repair_and_keeps_last_published_close() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let publication = Arc::new(Mutex::new(Publication::new(SocketStateSink::new(|_| {}))));
+        let bar = |ts: u64| Bar {
+            ts_event: ts.into(),
+            ts_init: ts.into(),
+            ..Bar::default()
+        };
+        let old = Session::open(&publication).unwrap();
+        let send = |bars, at| {
+            publication
+                .lock()
+                .unwrap()
+                .publish_feed(bars, Data::Bar(bar(at)), &sender)
+                .unwrap()
+        };
+        assert!(send(vec![], 10));
+        rx.try_recv().unwrap();
+        assert_eq!(
+            publication.lock().unwrap().request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        assert!(!send(vec![bar(11), bar(12)], 13));
+        assert_eq!(publication.lock().unwrap().last_event, Some(10.into()));
+        assert!(rx.try_recv().is_err());
+        drop(old);
+        let _current = Session::open(&publication).unwrap();
+        assert!(send(vec![bar(11), bar(12)], 13));
+
+        for at in 11_u64..=13 {
+            let DataEvent::Data(Data::Bar(item)) =
+                rx.try_recv().unwrap().dispatch(std::convert::identity)
+            else {
+                panic!("expected candle");
+            };
+            assert_eq!(item.ts_event, UnixNanos::from(at));
+        }
+        assert_eq!(publication.lock().unwrap().last_event, Some(13.into()));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
     fn released_or_cancelled_status_observer_cannot_publish() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = EventSender::new(tx);
@@ -1426,7 +1556,7 @@ mod tests {
             UnixNanos::from(1_u64),
         );
         assert!(publish_snapshot(
-            Some(Data::InstrumentStatus(event)),
+            || Some(Data::InstrumentStatus(event)),
             &publication,
             &cancel,
             &sender
@@ -1434,7 +1564,7 @@ mod tests {
         assert!(rx.try_recv().is_ok());
         publication.lock().unwrap().state = Readiness::Released;
         assert!(!publish_snapshot(
-            Some(Data::InstrumentStatus(event)),
+            || Some(Data::InstrumentStatus(event)),
             &publication,
             &cancel,
             &sender
@@ -1442,7 +1572,7 @@ mod tests {
         cancel.cancel();
         let fresh = Mutex::new(Publication::new(SocketStateSink::new(|_| {})));
         assert!(!publish_snapshot(
-            Some(Data::InstrumentStatus(event)),
+            || Some(Data::InstrumentStatus(event)),
             &fresh,
             &cancel,
             &sender
