@@ -190,6 +190,7 @@ async fn test_client_connect_failure_aborts_startup(
     #[case] data: bool,
     #[values(
         ConnectOutcome::Failure,
+        ConnectOutcome::ClockSkew,
         ConnectOutcome::Timeout,
         ConnectOutcome::FailureAndTimeout
     )]
@@ -201,7 +202,7 @@ async fn test_client_connect_failure_aborts_startup(
             ..Default::default()
         },
         timeout_connection: match outcome {
-            ConnectOutcome::Failure => Duration::from_secs(30),
+            ConnectOutcome::ClockSkew | ConnectOutcome::Failure => Duration::from_secs(30),
             ConnectOutcome::Timeout | ConnectOutcome::FailureAndTimeout => {
                 Duration::from_millis(100)
             }
@@ -227,10 +228,15 @@ async fn test_client_connect_failure_aborts_startup(
     });
 
     let failure = LifecycleClientBehavior::ConnectFails("password=SYN-password token=SYN-token");
+    let skew = LifecycleClientBehavior::ConnectIssue(ClientConnectionIssue::BrokerClockSkew {
+        lead_ns: 250_000_001,
+        limit_ms: 250,
+    });
     let pending = LifecycleClientBehavior::ConnectPending;
 
     let attempts: &[_] = match outcome {
         ConnectOutcome::Failure => &[(client_id, failure)],
+        ConnectOutcome::ClockSkew => &[(client_id, skew)],
         ConnectOutcome::Timeout => &[(client_id, pending)],
         ConnectOutcome::FailureAndTimeout => &[
             (ClientId::from("PENDING-CLIENT"), pending),
@@ -291,6 +297,14 @@ async fn test_client_connect_failure_aborts_startup(
             (true, ConnectOutcome::Failure) => "Failed to connect data clients: LIFECYCLE-DATA",
             (false, ConnectOutcome::Failure) =>
                 "Failed to connect execution clients: LIFECYCLE-EXEC",
+            (true, ConnectOutcome::ClockSkew) => concat!(
+                "Failed to connect data clients: LIFECYCLE-DATA ",
+                "(broker event exceeds clock skew limit: lead=250000001ns, limit=250ms)"
+            ),
+            (false, ConnectOutcome::ClockSkew) => concat!(
+                "Failed to connect execution clients: LIFECYCLE-EXEC ",
+                "(broker event exceeds clock skew limit: lead=250000001ns, limit=250ms)"
+            ),
             (true, ConnectOutcome::Timeout) => "data-connect timeout",
             (false, ConnectOutcome::Timeout) => "exec-connect timeout",
             (true, ConnectOutcome::FailureAndTimeout) => {
@@ -333,6 +347,7 @@ async fn test_client_connect_failure_aborts_startup(
 }
 
 enum ConnectOutcome {
+    ClockSkew,
     Failure,
     Timeout,
     FailureAndTimeout,

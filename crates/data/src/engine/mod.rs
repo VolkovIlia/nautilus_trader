@@ -82,6 +82,7 @@ use indexmap::IndexMap;
 use nautilus_common::messages::defi::PoolSnapshotResponse;
 use nautilus_common::{
     cache::Cache,
+    clients::ClientConnectionIssue,
     clock::Clock,
     logging::{RECV, RES},
     messages::data::{
@@ -670,9 +671,10 @@ impl DataEngine {
         let mut failed_clients = Vec::new();
 
         for (client_id, result) in results {
-            if result.is_err() {
-                log::error!("Failed to connect data client {client_id}: connection failed");
-                failed_clients.push(client_id.to_string());
+            if let Err(e) = result {
+                let description = ClientConnectionIssue::describe_failure(client_id, &e);
+                log::error!("Failed to connect data client {description}: connection failed");
+                failed_clients.push(description);
             }
         }
 

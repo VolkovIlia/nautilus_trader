@@ -40,7 +40,7 @@ use nautilus_common::{
         registry::{ActorEntry, get_actor_unchecked},
     },
     cache::CacheView,
-    clients::{DataClient, ExecutionClient, ExecutionReportTask},
+    clients::{ClientConnectionIssue, DataClient, ExecutionClient, ExecutionReportTask},
     clock::Clock,
     component::{Component, component_state},
     enums::{ComponentState, Environment},
@@ -484,6 +484,7 @@ pub(crate) mod serial_tests {
     enum LifecycleClientBehavior {
         Connects,
         ConnectFails(&'static str),
+        ConnectIssue(ClientConnectionIssue),
         ConnectPending,
         ReadinessPending,
         ConnectDelayedReadinessPending,
@@ -732,6 +733,9 @@ pub(crate) mod serial_tests {
 
             match self.behavior {
                 LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
+                LifecycleClientBehavior::ConnectIssue(issue) => {
+                    Err(anyhow::Error::new(issue).context("token=SYN-token"))
+                }
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }
@@ -876,6 +880,9 @@ pub(crate) mod serial_tests {
 
             match self.behavior {
                 LifecycleClientBehavior::ConnectFails(error) => anyhow::bail!("{error}"),
+                LifecycleClientBehavior::ConnectIssue(issue) => {
+                    Err(anyhow::Error::new(issue).context("token=SYN-token"))
+                }
                 LifecycleClientBehavior::ConnectPending => {
                     std::future::pending::<anyhow::Result<()>>().await
                 }

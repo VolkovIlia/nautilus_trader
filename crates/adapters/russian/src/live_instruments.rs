@@ -1,6 +1,7 @@
 //! Native definitions shared by the instrument provider and execution clients.
 
 use anyhow::Context;
+use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{Params, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     accounts::margin_model::FUTURES_MARGIN_PER_LOT,
@@ -494,19 +495,20 @@ impl DefinitionPurpose {
     ) -> anyhow::Result<(&'static str, Price, UnixNanos)> {
         match (self, mark) {
             (_, FuturesMark::Close(_, at) | FuturesMark::Bid(_, at)) if at > now => {
-                anyhow::bail!("future-dated futures reference price")
+                anyhow::bail!(ClientConnectionIssue::FutureDatedReference)
             }
             (Self::Data, FuturesMark::Close(price, at)) => Ok(("close", price, at)),
             (Self::Data, FuturesMark::Bid(price, at)) => Ok(("bid", price, at)),
             (Self::Execution { max_age_ns }, FuturesMark::Bid(price, at)) => {
+                let age_ns = now.as_u64() - at.as_u64();
                 anyhow::ensure!(
-                    now.as_u64() - at.as_u64() <= max_age_ns,
-                    "stale futures quote for margin"
+                    age_ns <= max_age_ns,
+                    ClientConnectionIssue::StaleMarginQuote { age_ns, max_age_ns }
                 );
                 Ok(("bid", price, at))
             }
             (Self::Execution { .. }, FuturesMark::Close(..)) => {
-                anyhow::bail!("no executable futures quote for margin")
+                anyhow::bail!(ClientConnectionIssue::MissingMarginQuote)
             }
         }
     }
@@ -621,6 +623,27 @@ mod tests {
         let price = Price::from("12.34");
         let execution = || DefinitionPurpose::Execution { max_age_ns: 10 };
         let later = UnixNanos::from(101);
+
+        for (mark, issue) in [
+            (
+                FuturesMark::Bid(price, later),
+                ClientConnectionIssue::FutureDatedReference,
+            ),
+            (
+                FuturesMark::Close(price, now),
+                ClientConnectionIssue::MissingMarginQuote,
+            ),
+            (
+                FuturesMark::Bid(price, 89_u64.into()),
+                ClientConnectionIssue::StaleMarginQuote {
+                    age_ns: 11,
+                    max_age_ns: 10,
+                },
+            ),
+        ] {
+            let error = execution().reference(mark, now).unwrap_err();
+            assert_eq!(error.downcast_ref::<ClientConnectionIssue>(), Some(&issue));
+        }
         assert!(
             DefinitionPurpose::Data
                 .reference(FuturesMark::Bid(price, later), now)

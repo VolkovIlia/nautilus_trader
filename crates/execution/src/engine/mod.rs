@@ -56,7 +56,7 @@ use futures::future::join_all;
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::{
     cache::{Cache, PositionRef, external_netting_position_id, netting_position_id},
-    clients::ExecutionClient,
+    clients::{ClientConnectionIssue, ExecutionClient},
     clock::Clock,
     enums::LogColor,
     generators::position_id::PositionIdGenerator,
@@ -837,9 +837,10 @@ impl ExecutionEngine {
         let mut failed_clients = Vec::new();
 
         for (client_id, result) in results {
-            if result.is_err() {
-                log::error!("Failed to connect execution client {client_id}: connection failed");
-                failed_clients.push(client_id.to_string());
+            if let Err(e) = result {
+                let description = ClientConnectionIssue::describe_failure(client_id, &e);
+                log::error!("Failed to connect execution client {description}: connection failed");
+                failed_clients.push(description);
             }
         }
 

@@ -33,6 +33,51 @@ pub use execution::{
 };
 use nautilus_model::identifiers::ClientId;
 
+/// Connection diagnostics safe to expose through engine errors.
+///
+/// Keep all text static. Provider messages and arbitrary error context may
+/// contain credentials and must never be copied into a diagnostic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ClientConnectionIssue {
+    /// An exchange timestamp exceeded the local wait budget.
+    #[error("broker event exceeds clock skew limit: lead={lead_ns}ns, limit={limit_ms}ms")]
+    BrokerClockSkew {
+        /// Nanoseconds by which the event leads the local clock.
+        lead_ns: u64,
+        /// Configured maximum wait in milliseconds.
+        limit_ms: u64,
+    },
+    /// The local clock moved backwards while waiting for an event.
+    #[error("local clock regressed during broker event wait")]
+    ClockRegressed,
+    /// The reference price is newer than the valuation timestamp.
+    #[error("future-dated futures reference price")]
+    FutureDatedReference,
+    /// The quote used for initial margin is too old.
+    #[error("stale futures quote for margin: age={age_ns}ns, limit={max_age_ns}ns")]
+    StaleMarginQuote {
+        /// Observed age in nanoseconds.
+        age_ns: u64,
+        /// Maximum quote age in nanoseconds.
+        max_age_ns: u64,
+    },
+    /// No executable quote is available for margin valuation.
+    #[error("no executable futures quote for margin")]
+    MissingMarginQuote,
+}
+
+impl ClientConnectionIssue {
+    /// Identifies a failed client, including only a typed diagnostic if present.
+    #[must_use]
+    pub fn describe_failure(client_id: ClientId, error: &anyhow::Error) -> String {
+        match error.downcast_ref::<Self>() {
+            Some(issue) => format!("{client_id} ({issue})"),
+            None => client_id.to_string(),
+        }
+    }
+}
+
 #[inline(always)]
 fn log_not_implemented<T>(client_id: ClientId, _cmd: &T) {
     log::warn!(

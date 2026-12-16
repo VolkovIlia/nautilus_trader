@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use jiff::Timestamp;
+use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
@@ -16,11 +17,15 @@ use rust_decimal::Decimal;
 // A small lead of the exchange clock must not result in future data reaching
 // a strategy. Wait once, without rewriting the event or advancing the clock.
 fn event_delay(at: UnixNanos, now: UnixNanos) -> anyhow::Result<Duration> {
-    let delay = Duration::from_nanos(at.as_u64().saturating_sub(now.as_u64()));
+    const LIMIT_MS: u64 = 250;
+    let lead_ns = at.as_u64().saturating_sub(now.as_u64());
+    let delay = Duration::from_nanos(lead_ns);
     anyhow::ensure!(
-        delay <= Duration::from_millis(250),
-        "broker event exceeds clock skew limit: lead={}ns, limit=250ms",
-        delay.as_nanos()
+        delay <= Duration::from_millis(LIMIT_MS),
+        ClientConnectionIssue::BrokerClockSkew {
+            lead_ns,
+            limit_ms: LIMIT_MS
+        }
     );
     Ok(delay)
 }
@@ -34,10 +39,7 @@ pub(crate) async fn receipt_time(event: UnixNanos) -> anyhow::Result<UnixNanos> 
     }
     tokio::time::sleep(delay).await;
     let received = clock.get_time_ns();
-    anyhow::ensure!(
-        received >= event,
-        "local clock regressed during broker event wait"
-    );
+    anyhow::ensure!(received >= event, ClientConnectionIssue::ClockRegressed);
     Ok(received)
 }
 
@@ -262,6 +264,13 @@ mod tests {
             Duration::from_millis(250)
         );
         let excessive = event_delay(UnixNanos::from(1_250_000_001_u64), now).unwrap_err();
+        assert_eq!(
+            excessive.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::BrokerClockSkew {
+                lead_ns: 250_000_001,
+                limit_ms: 250
+            })
+        );
         assert!(excessive.to_string().contains("lead=250000001ns"));
         assert!(event_delay(UnixNanos::from(u64::MAX), now).is_err());
     }

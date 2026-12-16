@@ -1522,12 +1522,14 @@ impl ExecutionClient for TBankReconciliationClient {
                     owner.financial_stream(false)
                 )?
             };
-            orders.acknowledge().await.inspect_err(|e| {
-                log::warn!("T-Bank OrderStateStream acknowledgement failed: {e:#}");
-            })?;
-            trades.acknowledge(&orders).await.inspect_err(|e| {
-                log::warn!("T-Bank TradesStream handshake failed: {e:#}");
-            })?;
+            orders
+                .acknowledge()
+                .await
+                .context("T-Bank OrderStateStream acknowledgement failed")?;
+            trades
+                .acknowledge(&orders)
+                .await
+                .context("T-Bank TradesStream handshake failed")?;
 
             let (initial_positions, initial_portfolio) =
                 tokio::join!(positions.next_observation(), portfolio.next_observation(),);
@@ -1737,7 +1739,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 Err(e) => {
                     self.close_private_streams();
                     self.private_tasks.abort();
-                    log::warn!("T-Bank startup reconciliation failed: {e:#}");
+                    log::warn!("T-Bank startup reconciliation failed");
                     return Err(e);
                 }
             };

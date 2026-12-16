@@ -1099,6 +1099,14 @@ local receipt after the wait. Inconsistent event sequences still fail. Larger le
 the same time bound before recording the acknowledgement. An uncertain
 reply requires a status query on the original order.
 
+When a client fails to connect, the Rust node error and Python
+`RuntimeError` identify the failed client. A typed `ClientConnectionIssue`
+can also report clock skew, local clock regression, or a missing, stale
+or future-dated futures margin reference. The engines discard provider
+error text, including context wrapped around a typed issue. A closing
+price can supply market data but cannot replace an executable bid for
+margin valuation.
+
 Keep the host clock synchronized and monitor its offset independently
 of market data latency. A lagging host can exhaust the subscription
 reconnect budget even when the network is healthy. If logs report
