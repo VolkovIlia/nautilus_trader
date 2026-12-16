@@ -2353,6 +2353,7 @@ impl PyTBankSandboxAccount {
 pub struct TBankSandboxExecutionClientConfig {
     derivative_recovery: bool,
     require_exchange_session: bool,
+    max_reprice_book_age_ns: Option<u64>,
     max_short_lots: Option<i64>,
     reconciliation: TBankReconciliationConfig,
     terms: Vec<DatedTerms>,
@@ -2366,6 +2367,12 @@ impl TBankSandboxExecutionClientConfig {
     #[getter]
     fn require_exchange_session(&self) -> bool {
         self.require_exchange_session
+    }
+
+    /// Maximum age of a same-side book for passive repricing, in nanoseconds.
+    #[getter]
+    fn max_reprice_book_age_ns(&self) -> Option<u64> {
+        self.max_reprice_book_age_ns
     }
 
     #[getter]
@@ -2409,7 +2416,7 @@ impl TBankSandboxExecutionClientConfig {
 
     #[new]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None, require_exchange_session=false))]
+    #[pyo3(signature = (broker_account, token, journal_path, instruments, terms_json, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None, require_exchange_session=false, max_reprice_book_age_ns=None))]
     fn new(
         broker_account: String,
         token: String,
@@ -2421,10 +2428,12 @@ impl TBankSandboxExecutionClientConfig {
         max_age_ns: u64,
         max_short_lots: Option<i64>,
         require_exchange_session: bool,
+        max_reprice_book_age_ns: Option<u64>,
     ) -> PyResult<Self> {
         let config = Self {
             derivative_recovery: false,
-            require_exchange_session,
+            require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
+            max_reprice_book_age_ns,
             max_short_lots,
             reconciliation: TBankReconciliationConfig {
                 broker_account,
@@ -2440,6 +2449,15 @@ impl TBankSandboxExecutionClientConfig {
             terms: parse_terms(terms_json)?,
             max_age_ns,
         };
+
+        if let Some(window) = max_reprice_book_age_ns {
+            crate::execution_client::validate_reprice_window(
+                &config.reconciliation,
+                max_age_ns,
+                window,
+            )
+            .map_err(to_pyvalue_err)?;
+        }
 
         if let Some(limit) = max_short_lots {
             crate::execution_client::validate_short_limit(&config.reconciliation, limit)
@@ -2483,6 +2501,7 @@ impl TBankSandboxExecutionClientConfig {
         Ok(Self {
             derivative_recovery: true,
             require_exchange_session: false,
+            max_reprice_book_age_ns: None,
             max_short_lots: None,
             reconciliation: config.reconciliation,
             terms: config.terms,
@@ -3187,6 +3206,11 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                         policy
                     };
                     Ok(Box::new(policy) as Box<dyn ClientConfig>)
+                } else if let Some(window) = config.max_reprice_book_age_ns {
+                    Ok(Box::new(
+                        base.with_passive_repricing(window)
+                            .map_err(to_pyvalue_err)?,
+                    ) as Box<dyn ClientConfig>)
                 } else if config.require_exchange_session {
                     Ok(Box::new(base.with_exchange_session()) as Box<dyn ClientConfig>)
                 } else {

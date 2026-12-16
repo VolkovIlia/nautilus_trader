@@ -73,6 +73,7 @@ fn opening_quantities(
 #[derive(Debug)]
 pub struct SandboxOrderClient {
     pub(crate) require_exchange_session: bool,
+    pub(crate) max_reprice_book_age_ns: Option<u64>,
     journal: OrderJournal,
     client: TBankClient,
     bonds: Option<BondReferences>,
@@ -308,6 +309,7 @@ impl SandboxOrderClient {
             risk: None,
             bonds: None,
             require_exchange_session: false,
+            max_reprice_book_age_ns: None,
             class_terms: None,
         })
     }
@@ -329,6 +331,7 @@ impl SandboxOrderClient {
             risk: None,
             bonds: None,
             require_exchange_session: false,
+            max_reprice_book_age_ns: None,
             class_terms: None,
         })
     }
@@ -361,6 +364,7 @@ impl SandboxOrderClient {
             risk,
             bonds: None,
             require_exchange_session: false,
+            max_reprice_book_age_ns: None,
             class_terms: None,
         })
     }
@@ -2601,8 +2605,36 @@ impl SandboxOrderClient {
         if original.production_bond_nominal().is_some() {
             self.verify_bond_reference(&verified, at, command.ts_init)?;
         }
-        let revised =
-            original.prepare_replacement(command, cached, &verified, terms, at, max_age_ns)?;
+        let mut revised =
+            original.replacement_candidate(command, cached, &verified, terms, at, max_age_ns)?;
+        let reprice = self
+            .max_reprice_book_age_ns
+            .filter(|_| revised.moves_toward_market(&original));
+
+        if reprice.is_some() {
+            let initial = self.journal.submission_intent(target)?;
+            anyhow::ensure!(
+                self.environment() == Environment::Sandbox
+                    && self.require_exchange_session
+                    && matches!(
+                        manifest.family,
+                        crate::provider::InstrumentFamily::Share
+                            | crate::provider::InstrumentFamily::Fund
+                    )
+                    && working.is_none()
+                    && queued.is_none()
+                    && self.journal.pending() == [target]
+                    && initial.direct_submission().is_some()
+                    && initial.retained_event(cached)?.is_some()
+                    && initial.terms_id() == revised.terms_id()
+                    && crate::recovery::independent_day_limit(cached)
+                    && !cached.is_reduce_only()
+                    && revised.lots() == original.lots(),
+                "passive repricing requires one independent sandbox cash limit at unchanged size"
+            );
+        } else {
+            revised.validate_replacement(&original)?;
+        }
         let reduction = self.list_reduction(&original, &revised, cached)?;
 
         if queued.is_some() {
@@ -2635,8 +2667,8 @@ impl SandboxOrderClient {
             "replacement bracket ownership mismatch"
         );
 
-        if revised.lots() > original.lots() {
-            // Require capacity for the entire larger order without assuming
+        if reprice.is_some() || revised.lots() > original.lots() {
+            // Require capacity for the entire replacement without assuming
             // that a broker will immediately release the prior reservation.
             crate::risk::check_own_lots(&self.client, &revised, terms.money.currency).await?;
         }
@@ -2657,6 +2689,15 @@ impl SandboxOrderClient {
                 verify_working_wallet(&revised, broker, *native)?;
                 estimate = self.verify_working_buy_cost(&revised, native.free).await?;
             }
+        } else if reprice.is_some() {
+            let (available, _) = broker.recovery_cash_components()?;
+            let free = Money::from_decimal_exact(
+                rust_decimal::Decimal::try_from_i128_with_scale(available.amount_nanos, 9)?,
+                available.currency,
+            )?;
+            estimate = self
+                .verify_replacement_budget(target, &revised, broker, free)
+                .await?;
         } else if self.client.environment() == Environment::Production {
             use nautilus_model::{
                 enums::OrderSide,
@@ -2722,6 +2763,16 @@ impl SandboxOrderClient {
         if grouped {
             self.journal
                 .verify_working_limits(&self.journal.pending())?;
+        }
+
+        if let Some(window) = reprice {
+            let quote = self
+                .client
+                .order_book(&manifest.mapping, 1)
+                .await?
+                .quote
+                .context("passive repricing requires a two-sided book")?;
+            revised.retain_reprice_book(target, quote, now(), window);
         }
         let checked_at = now();
         anyhow::ensure!(

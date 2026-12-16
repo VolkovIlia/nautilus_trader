@@ -873,8 +873,10 @@ Specify the new total quantity in native units. Wait for a confirmed update
 before requesting another change to that order.
 
 For T-Bank shares, funds and production fixed-nominal RUB bonds the cash
-client converts native units to whole lots. A quantity-only change keeps the previous price. A changed price
-must decrease for a buy or increase for a sale. The client checks the
+client converts native units to whole lots. A quantity-only change keeps the previous price. By default a new price
+must decrease for a buy or increase for a sale. A standalone sandbox share
+or fund order can opt into [passive changes](#passive-limit-changes-in-the-sandbox)
+at unchanged size. The client checks the
 current venue ID, unfilled DAY order, active inventory and private streams.
 An increase must fit the broker's own-funds limit for the full new order
 even if the broker still blocks the old reservation. This conservative
@@ -1572,6 +1574,24 @@ the result of `with_futures_short_limit(lots)?`. The setting does not grant
 short permission or change cancellation rules. The default preserves
 ordinary sandbox admission. Existing mandatory checks for releases,
 production and scoped replacements cannot be disabled by this option.
+
+## Passive limit changes in the sandbox
+
+For shares and funds, set `max_reprice_book_age_ns=5_000_000_000` on
+`TBankSandboxExecutionClientConfig` or use `config.with_passive_repricing(5_000_000_000)?`
+in Rust. The window must be positive and at most `max_age_ns`. This also
+enables exchange session checks. The default keeps the existing restriction
+on price changes toward the market.
+
+Use ordinary `Strategy.modify_order` on a single unfilled DAY limit with
+unchanged quantity. Lists, linked orders, emulator releases, algorithms,
+reduce-only orders and concurrent working orders are excluded. The client
+checks own-lot capacity and reserves enough free cash for the new purchase
+and commissions without crediting the previous reservation. It samples a
+two-sided broker book before dispatch. A higher buy must stay at or below
+the bid and a lower sell at or above the ask. The journal retains the quote,
+target and age check for replay. This local check cannot guarantee passive
+execution if the market moves before the broker processes the change.
 
 ## Market price age in RiskEngine
 

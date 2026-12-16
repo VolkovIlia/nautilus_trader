@@ -15,6 +15,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
+    data::QuoteTick,
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::{OrderEventAny, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention},
@@ -436,6 +437,14 @@ impl BracketSubmission {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RepriceBook {
+    target: UUID4,
+    quote: QuoteTick,
+    checked_at: UnixNanos,
+    max_age_ns: u64,
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -463,6 +472,8 @@ pub struct PreparedOrder {
     release_submission: Option<Box<OrderSubmitted>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct_submission: Option<Box<OrderSubmitted>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reprice_book: Option<Box<RepriceBook>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bracket_submission: Option<Box<BracketSubmission>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,6 +668,7 @@ impl PreparedOrder {
             release_submission: None,
             list_submission: None,
             direct_submission: None,
+            reprice_book: None,
             bracket_submission: None,
             short_strategy: None,
             list_tail: Vec::new(),
@@ -1304,6 +1316,23 @@ impl PreparedOrder {
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
+        let revised =
+            self.replacement_candidate(command, cached, verified, terms, at, max_age_ns)?;
+        revised.validate_replacement(self)?;
+        Ok(revised)
+    }
+
+    // Only the sandbox cash client can collect a book after checking funds.
+    // Always validate the final request before encoding or journaling it.
+    pub(crate) fn replacement_candidate(
+        &self,
+        command: &ModifyOrder,
+        cached: &OrderAny,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
         if matches!(
             verified.manifest.family,
             InstrumentFamily::Future | InstrumentFamily::Option
@@ -1457,8 +1486,36 @@ impl PreparedOrder {
         revised.production_bond_nominal = self.production_bond_nominal;
         revised.reduction = self.reduction;
         revised.short_strategy = self.short_strategy;
-        revised.validate_replacement(self)?;
         Ok(revised)
+    }
+
+    pub(crate) fn moves_toward_market(&self, original: &Self) -> bool {
+        match (self.native_price, original.native_price) {
+            (Some(new), Some(old)) => {
+                (self.side == OrderSide::Buy && new > old)
+                    || (self.side == OrderSide::Sell && new < old)
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_reprice_book(&self) -> bool {
+        self.reprice_book.is_some()
+    }
+
+    pub(crate) fn retain_reprice_book(
+        &mut self,
+        target: UUID4,
+        quote: QuoteTick,
+        checked_at: UnixNanos,
+        max_age_ns: u64,
+    ) {
+        self.reprice_book = Some(Box::new(RepriceBook {
+            target,
+            quote,
+            checked_at,
+            max_age_ns,
+        }));
     }
 
     pub(crate) fn validate_replacement(&self, original: &Self) -> anyhow::Result<()> {
@@ -1510,6 +1567,40 @@ impl PreparedOrder {
         let new = self
             .native_price
             .context("replacement limit price missing")?;
+
+        if let Some(book) = &self.reprice_book {
+            let quote = &book.quote;
+            let bid = quote.bid_price.as_decimal();
+            let ask = quote.ask_price.as_decimal();
+            anyhow::ensure!(
+                book.target == original.request_id
+                    && self.moves_toward_market(original)
+                    && self.lots == original.lots
+                    && self.terms_id == original.terms_id
+                    && self.price_unit == PriceUnit::Currency
+                    && self.price_nanos == Some(ratio(new, Decimal::ONE, 9)?)
+                    && self.short_strategy.is_none()
+                    && self.reduction.is_none()
+                    && quote.instrument_id == self.instrument
+                    && bid > Decimal::ZERO
+                    && ask > bid
+                    && !quote.bid_size.is_zero()
+                    && !quote.ask_size.is_zero()
+                    && ((self.side == OrderSide::Buy && new <= bid)
+                        || (self.side == OrderSide::Sell && new >= ask)),
+                "invalid passive cash replacement or book"
+            );
+            anyhow::ensure!(
+                book.max_age_ns > 0
+                    && quote.ts_event.as_u64() > 0
+                    && quote.ts_event <= quote.ts_init
+                    && self.prepared_at <= quote.ts_init
+                    && quote.ts_init <= book.checked_at
+                    && book.checked_at.as_u64() - quote.ts_event.as_u64() <= book.max_age_ns,
+                "stale or inconsistent passive replacement book"
+            );
+            return Ok(());
+        }
         anyhow::ensure!(
             (self.lots != original.lots && new == old)
                 || (self.side == OrderSide::Buy && new < old)
@@ -2019,7 +2110,6 @@ pub(crate) mod tests {
     };
     use nautilus_model::{
         accounts::AccountAny,
-        data::QuoteTick,
         enums::{AccountType, TriggerType},
         events::AccountState,
         financial::{MarginRates, MoneyTerms},
@@ -4626,6 +4716,138 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[rstest::rstest]
+    #[case::buy(OrderSide::Buy, "100.30", "100.31", "100.32")]
+    #[case::sell(OrderSide::Sell, "100.20", "100.18", "100.19")]
+    fn passive_cash_replacement_requires_fresh_same_side_book(
+        #[case] side: OrderSide,
+        #[case] price: &str,
+        #[case] bid: &str,
+        #[case] ask: &str,
+    ) {
+        let mut original = prepared();
+        original.side = side;
+        let mut revised = original.clone();
+        revised.request_id = UUID4::new();
+        let limit = Price::from(price).as_decimal();
+        revised.native_price = Some(limit);
+        revised.price_nanos = Some(ratio(limit, Decimal::ONE, 9).unwrap());
+        assert!(revised.validate_replacement(&original).is_err());
+        let quote = QuoteTick::new_checked(
+            original.instrument,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(10),
+            Quantity::from(10),
+            12.into(),
+            13.into(),
+        )
+        .unwrap();
+        revised.retain_reprice_book(original.request_id, quote, 14.into(), 2);
+        revised.validate_replacement(&original).unwrap();
+        let raw = serde_json::to_vec(&revised).unwrap();
+        let decoded: PreparedOrder = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded, revised);
+        decoded.validate_replacement(&original).unwrap();
+        let mut larger = revised.clone();
+        larger.lots += 1;
+        assert!(larger.validate_replacement(&original).is_err());
+
+        for invalidate in [
+            (|b: &mut RepriceBook| b.checked_at = 15.into()) as fn(&mut RepriceBook),
+            |b| b.checked_at = 12.into(),
+            |b| b.quote.ts_event = 14.into(),
+            |b| b.target = UUID4::new(),
+            |b| b.quote.instrument_id = InstrumentId::from("OTHER.MOEX"),
+            |b| b.quote.bid_price = b.quote.ask_price,
+            |b| {
+                b.quote.bid_price = Price::from("100.23");
+                b.quote.ask_price = Price::from("100.27");
+            },
+        ] {
+            let mut changed = revised.clone();
+            invalidate(changed.reprice_book.as_mut().unwrap());
+            assert!(changed.validate_replacement(&original).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    fn passive_replacement_journal_checks_submission_and_replays_lost_reply(
+        #[values(false, true)] direct: bool,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("passive.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut original = prepared();
+        let mut revised = original.clone();
+        revised.request_id = UUID4::new();
+        revised.native_price = Some(Decimal::from(101));
+        revised.price_nanos = Some(101_000_000_000);
+        revised.prepared_at = 15.into();
+        let quote = QuoteTick::new_checked(
+            original.instrument,
+            Price::from("101.00"),
+            Price::from("101.01"),
+            Quantity::from(10),
+            Quantity::from(10),
+            16.into(),
+            17.into(),
+        )
+        .unwrap();
+        let target = original.request_id;
+        revised.retain_reprice_book(target, quote, 18.into(), 2);
+        assert!(journal.admit_submit(revised.clone()).is_err());
+
+        if direct {
+            let mut event = OrderSubmitted::new(
+                "TESTER-001".into(),
+                "S-001".into(),
+                original.instrument,
+                original.client_order_id,
+                Environment::Sandbox.account_id("account").unwrap(),
+                UUID4::new(),
+                12.into(),
+                12.into(),
+            );
+            event.causation_id = Some(UUID4::new());
+            original.direct_submission = Some(Box::new(event));
+        }
+        journal.admit_submit(original).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: target,
+                venue_order_id: "prior".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(13.into()),
+            })
+            .unwrap();
+        let result = journal.admit_replace(target, revised.clone());
+
+        if !direct {
+            assert!(result.is_err());
+            assert!(journal.unconfirmed_replacement().is_none());
+            return;
+        }
+        result.unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(reopened.unconfirmed_replacement(), Some(revised.request_id));
+        assert_eq!(reopened.order(revised.request_id), Some(&revised));
+        drop(reopened);
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let stale = contents.replace(r#""max_age_ns":2"#, r#""max_age_ns":1"#);
+        assert_ne!(contents, stale);
+        std::fs::write(&path, stale).unwrap();
+        assert!(OrderJournal::reopen(&path, "account").is_err());
     }
 
     pub(crate) fn prepared() -> PreparedOrder {

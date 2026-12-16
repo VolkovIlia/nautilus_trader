@@ -2630,6 +2630,10 @@ impl OrderJournal {
                 self.require_consistent_executions()?;
                 order.validate()?;
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
+                anyhow::ensure!(
+                    !order.has_reprice_book(),
+                    "unexpected replacement book on submission"
+                );
                 let mut shared = false;
 
                 if let Some(event) = order
@@ -2717,6 +2721,17 @@ impl OrderJournal {
                 order.validate_replacement(&original.order)?;
                 let pending = self.pending();
                 let initial = self.submission_intent(*target)?;
+
+                if order.has_reprice_book() {
+                    anyhow::ensure!(
+                        self.production_instrument.is_none()
+                            && matches!(record, Record::Replace { .. })
+                            && pending == [*target]
+                            && initial.direct_submission().is_some()
+                            && initial.terms_id() == order.terms_id(),
+                        "passive replacement requires an exclusive direct sandbox order"
+                    );
+                }
 
                 if let Record::ReduceCashListMember { list, init, .. }
                 | Record::ReduceClassListMember { list, init, .. } = record

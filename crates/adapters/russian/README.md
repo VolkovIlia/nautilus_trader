@@ -380,7 +380,10 @@ alone gives no authority over the account or its positions.
 The sandbox execution client handles single market and limit orders, scoped
 order and account queries, and cancellation of retained orders. It can replace
 an unfilled DAY limit repeatedly. A standalone order can change size in
-whole lots. A new price must move away from the market. Each replacement
+whole lots. By default a new price must move away from the market.
+For an independent order at unchanged size, the sandbox also supports
+[passive changes toward the market](PARITY.md#passive-limit-changes-in-the-sandbox).
+Each replacement
 requires a confirmed predecessor. The journal stores a fresh idempotency key
 before the broker call and checks both identities before emitting a native
 update. See [replacement and recovery](PARITY.md#changing-a-working-limit).

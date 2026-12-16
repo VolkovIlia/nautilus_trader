@@ -2767,6 +2767,7 @@ pub struct TBankSandboxOrderConfig {
     base: TBankSandboxExecutionConfig,
     max_short_lots: Option<i64>,
     require_exchange_session: bool,
+    max_reprice_book_age_ns: Option<u64>,
 }
 
 /// Sandbox order controls with an explicit futures short limit.
@@ -2789,7 +2790,23 @@ impl TBankSandboxExecutionConfig {
             base: self,
             max_short_lots: None,
             require_exchange_session: true,
+            max_reprice_book_age_ns: None,
         }
+    }
+
+    /// Allow a standalone share or fund limit to move toward the market
+    /// within the same side of a fresh book. Also require exchange trading.
+    ///
+    /// # Errors
+    /// Returns an error if the scope includes other instruments or the window is invalid.
+    pub fn with_passive_repricing(
+        self,
+        max_book_age_ns: u64,
+    ) -> anyhow::Result<TBankSandboxOrderConfig> {
+        validate_reprice_window(&self.reconciliation, self.max_age_ns, max_book_age_ns)?;
+        let mut policy = self.with_exchange_session();
+        policy.max_reprice_book_age_ns = Some(max_book_age_ns);
+        Ok(policy)
     }
 
     /// Cap the combined held and outstanding short exposure in broker lots.
@@ -2805,8 +2822,21 @@ impl TBankSandboxExecutionConfig {
             base: self,
             max_short_lots: Some(max_short_lots),
             require_exchange_session: false,
+            max_reprice_book_age_ns: None,
         })
     }
+}
+
+pub(crate) fn validate_reprice_window(
+    config: &TBankReconciliationConfig,
+    max_age_ns: u64,
+    window: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=max_age_ns).contains(&window) && !config.sandbox_equity_order_scope().is_empty(),
+        "passive repricing requires shares or funds and a positive book age within max_age_ns"
+    );
+    Ok(())
 }
 
 pub(crate) fn validate_short_limit(
@@ -2923,7 +2953,11 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
         }
         let client = TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?
             .with_sandbox(config, trader, cache, clock)?;
-        client.inner.try_lock()?.require_exchange_session = require_exchange_session;
+        {
+            let mut owner = client.inner.try_lock()?;
+            owner.require_exchange_session = require_exchange_session;
+            owner.max_reprice_book_age_ns = policy.and_then(|p| p.max_reprice_book_age_ns);
+        }
         Ok(Box::new(client))
     }
     fn name(&self) -> &'static str {
@@ -3436,8 +3470,14 @@ mod tests {
         assert_eq!(mapping.price_precision, 2);
         assert_eq!(mapping.size_precision, 0);
         assert_eq!(sandbox.equity_order_scope(), vec![instrument, fund_id]);
+        assert!(sandbox.clone().with_passive_repricing(0).is_err());
+        assert!(sandbox.clone().with_passive_repricing(2).is_err());
+        let policy = sandbox.clone().with_passive_repricing(1).unwrap();
+        assert!(policy.require_exchange_session);
+        assert_eq!(policy.max_reprice_book_age_ns, Some(1));
         sandbox.reconciliation.instruments[1].manifest.family = InstrumentFamily::Bond;
         assert!(sandbox.equity_order_scope().is_empty());
+        assert!(sandbox.clone().with_passive_repricing(1).is_err());
         sandbox.reconciliation.instruments[1].manifest.family = InstrumentFamily::Fund;
         sandbox.reconciliation.instruments[1].manifest.mapping.uid = "uid".into();
         assert!(sandbox.market_data_config(&[bar]).is_err());

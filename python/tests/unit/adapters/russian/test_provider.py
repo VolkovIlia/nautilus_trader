@@ -3993,6 +3993,9 @@ def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
     """
     args = ("demo-42", "test-token", tmp_path / "session.journal", [], "[]")
     assert not TBankSandboxExecutionClientConfig(*args).require_exchange_session
+    assert TBankSandboxExecutionClientConfig(*args).max_reprice_book_age_ns is None
+    with pytest.raises(ValueError, match="passive repricing"):
+        TBankSandboxExecutionClientConfig(*args, max_reprice_book_age_ns=1)
     assert TBankSandboxExecutionClientConfig(
         *args,
         require_exchange_session=True,
@@ -4029,6 +4032,8 @@ def test_sandbox_futures_short_limit_is_explicit_and_scoped(
     assert retained.max_short_lots is None
     args = ("demo-42", "test-token", path, retained.instruments, metadata)
     assert TBankSandboxExecutionClientConfig(*args).max_short_lots is None
+    with pytest.raises(ValueError, match="passive repricing"):
+        TBankSandboxExecutionClientConfig(*args, max_reprice_book_age_ns=1)
 
     for limit in (0, -1):
         with pytest.raises(ValueError, match="max_short_lots"):

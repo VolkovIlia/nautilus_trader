@@ -834,7 +834,7 @@ impl AccountObservation {
         Ok(())
     }
 
-    fn recovery_cash_components(&self) -> anyhow::Result<(ExactMoney, i128)> {
+    pub(crate) fn recovery_cash_components(&self) -> anyhow::Result<(ExactMoney, i128)> {
         let [free] = self.money.as_slice() else {
             anyhow::bail!("one explicit RUB recovery wallet required");
         };
