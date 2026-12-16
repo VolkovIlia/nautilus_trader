@@ -1622,8 +1622,10 @@ replay have local test coverage. Broker acceptance in production is unverified.
 
 Use `Strategy.modify_order` or `Strategy.modify_orders` for independent
 unfilled DAY limits, including members of a cash order list. Keep the
-quantity unchanged for each price change toward the market. Contingent
-orders, emulator releases, algorithms and reduce-only orders are excluded.
+quantity unchanged for each price change toward the market. Sandbox
+strategies can also modify an unfilled bracket entry individually while
+both exits are held. Other contingent orders, emulator releases, algorithms
+and reduce-only orders are excluded.
 Before each batch dispatch, the client validates every remaining price
 moving toward the market against the same fresh book. The next dispatch
 requires a new book and a reconciled account. A later refusal leaves
@@ -2060,7 +2062,10 @@ strictly between the stop and target. The sandbox client requires an active
 exchange session, a flat instrument and no other working orders. A working
 entry can be canceled. Use the strategy's standard `modify_order` to lower
 the price of an unfilled DAY limit while both original exits are still held.
-The new price must stay above the stop. You can also reduce the unfilled
+With passive repricing enabled, you can also raise the limit up to the
+current bid at unchanged size. Each new price must stay strictly between
+the original stop and target, including after a prior reduction or restart.
+You can also reduce the unfilled
 entry in whole lots, with or without a price change. For example, use
 `self.modify_order(entry_id, quantity=Quantity.from_int(10))` to reduce
 a 20-unit entry to one 10-unit lot. The entry cannot grow again. Lot size

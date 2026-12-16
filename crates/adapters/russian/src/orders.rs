@@ -1510,6 +1510,12 @@ impl PreparedOrder {
         self.reprice_book.is_some()
     }
 
+    pub(crate) fn has_bound_reprice_book(&self) -> bool {
+        self.reprice_book
+            .as_ref()
+            .is_some_and(|book| book.account_id.is_some())
+    }
+
     pub(crate) fn verify_reprice_account(&self, account: AccountId) -> anyhow::Result<()> {
         let book = self
             .reprice_book
@@ -1577,7 +1583,9 @@ impl PreparedOrder {
         }));
     }
 
-    pub(crate) fn validate_replacement(&self, original: &Self) -> anyhow::Result<()> {
+    // Immutable order terms and bracket trigger levels belong to the initial
+    // submission. The price direction and book belong to the immediate predecessor.
+    pub(crate) fn validate_replacement_scope(&self, original: &Self) -> anyhow::Result<()> {
         self.validate()?;
         anyhow::ensure!(
             self.request_id != original.request_id
@@ -1620,6 +1628,11 @@ impl PreparedOrder {
                 && self.prepared_at >= original.prepared_at,
             "replacement changes the retained order scope"
         );
+        Ok(())
+    }
+
+    pub(crate) fn validate_replacement(&self, original: &Self) -> anyhow::Result<()> {
+        self.validate_replacement_scope(original)?;
         let old = original
             .native_price
             .context("original limit price missing")?;
@@ -3177,7 +3190,15 @@ pub(crate) mod tests {
             .into_iter()
             .enumerate()
         {
-            let reduce = matches!(entry, Entry::Reduced(step) if i == step);
+            let passive = matches!(entry, Entry::Passive(step) if i == step)
+                || matches!(entry, Entry::RaiseTwice);
+            let price = match (entry, i) {
+                (Entry::RaiseTwice, 1) => "100.45",
+                _ if passive => "100.35",
+                _ => price,
+            };
+            let reduce = matches!(entry, Entry::Reduced(step) if i == step)
+                || matches!(entry, Entry::Passive(1)) && i == 0;
             let native = cache.order_owned(&id).unwrap();
             verify_bracket_amendment(&journal, &native, cache, client, account).unwrap();
             let command = ModifyOrder::new(
@@ -3195,7 +3216,7 @@ pub(crate) mod tests {
                 None,
                 None,
             );
-            let original = journal.order(prior.request_id).unwrap();
+            let original = &journal.order(prior.request_id).unwrap().clone();
             let prepare = |cmd: &ModifyOrder| {
                 original.prepare_replacement(cmd, &native, verified, terms, 13.into(), 10)
             };
@@ -3205,7 +3226,55 @@ pub(crate) mod tests {
             let mut crossed = command.clone();
             crossed.price = Some(Price::from("98.00"));
             let invalid = prepare(&crossed);
-            let revised = prepare(&command).unwrap();
+            let revised = if passive {
+                assert!(prepare(&command).is_err());
+                let candidate = |price: &str| {
+                    let mut change = command.clone();
+                    change.price = Some(Price::from(price));
+                    let mut order = original
+                        .replacement_candidate(&change, &native, verified, terms, 13.into(), 10)
+                        .unwrap();
+                    let quote = QuoteTick::new_checked(
+                        native.instrument_id(),
+                        Price::from("102.00"),
+                        Price::from("102.05"),
+                        Quantity::from(10),
+                        Quantity::from(10),
+                        13.into(),
+                        13.into(),
+                    )
+                    .unwrap();
+                    order.retain_reprice_book(
+                        prior.request_id,
+                        &[prior.request_id],
+                        account,
+                        quote,
+                        13.into(),
+                        1,
+                    );
+                    order
+                };
+                assert!(
+                    journal
+                        .admit_replace(prior.request_id, candidate("102.00"))
+                        .is_err()
+                );
+                let mut stale = candidate(price);
+                stale.reprice_book.as_mut().unwrap().quote.ts_event = 11.into();
+                assert!(journal.admit_replace(prior.request_id, stale).is_err());
+
+                if matches!(entry, Entry::RaiseTwice) && i == 1 {
+                    let mut replay = candidate(price);
+                    replay.reprice_book = original.reprice_book.clone();
+                    assert!(journal.admit_replace(prior.request_id, replay).is_err());
+                }
+                let mut unbound = candidate(price);
+                unbound.reprice_book.as_mut().unwrap().account_id = None;
+                assert!(journal.admit_replace(prior.request_id, unbound).is_err());
+                candidate(price)
+            } else {
+                prepare(&command).unwrap()
+            };
             let lots = prior.lots_requested - i64::from(reduce);
             assert_eq!(revised.lots(), lots);
             let body = revised
@@ -3309,13 +3378,18 @@ pub(crate) mod tests {
         }
         assert_eq!(
             restored.quantity(),
-            if matches!(entry, Entry::Reduced(_)) {
+            if matches!(entry, Entry::Reduced(_) | Entry::Passive(1)) {
                 parent.quantity() - Quantity::from(10)
             } else {
                 parent.quantity()
             }
         );
-        assert_eq!(restored.price(), Some(Price::from("100.05")));
+        let expected_price = match entry {
+            Entry::Passive(1) => "100.35",
+            Entry::RaiseTwice => "100.45",
+            _ => "100.05",
+        };
+        assert_eq!(restored.price(), Some(Price::from(expected_price)));
         assert!(
             retained_replacement_updates(&journal, prior.request_id, &restored)
                 .unwrap()
@@ -3588,6 +3662,33 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[case("98.00", 1)]
     #[case("102.00", 2)]
+    fn cash_bracket_passive_repricing_preserves_exits(
+        #[case] bid: &str,
+        #[case] leg: usize,
+        #[values(0, 1)] step: usize,
+        #[values(false, true)] restart: bool,
+    ) {
+        run_cash_bracket(
+            bid,
+            leg,
+            restart,
+            false,
+            Some(bid),
+            false,
+            Entry::Passive(step),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("98.00", 1)]
+    #[case("102.00", 2)]
+    fn cash_bracket_rechecks_passive_book_on_each_revision(#[case] bid: &str, #[case] leg: usize) {
+        run_cash_bracket(bid, leg, true, false, Some(bid), false, Entry::RaiseTwice);
+    }
+
+    #[rstest::rstest]
+    #[case("98.00", 1)]
+    #[case("102.00", 2)]
     fn cash_bracket_releases_only_reduced_fills(
         #[case] bid: &str,
         #[case] leg: usize,
@@ -3623,6 +3724,8 @@ pub(crate) mod tests {
         Market,
         Limit,
         Repriced,
+        Passive(usize),
+        RaiseTwice,
         Reduced(usize),
     }
 
@@ -3647,9 +3750,12 @@ pub(crate) mod tests {
         use crate::bracket::resolve_cash_order;
 
         let defer = terminal_bid.is_some();
-        let reduced = matches!(entry_kind, Entry::Reduced(_));
+        let reduced = matches!(entry_kind, Entry::Reduced(_) | Entry::Passive(1));
         let canceled_before_restart = restart && partial && (!defer || reduced);
-        let settle = defer && (reduced || (!partial && !restart));
+        let settle = defer
+            && (reduced
+                || matches!(entry_kind, Entry::Passive(_) | Entry::RaiseTwice)
+                || (!partial && !restart));
 
         let (verified, terms) = fixture();
         let id = terms.instrument;
@@ -3801,7 +3907,10 @@ pub(crate) mod tests {
             .order_owned(&parent.client_order_id())
             .unwrap();
 
-        let accepted = if matches!(entry_kind, Entry::Repriced | Entry::Reduced(_)) {
+        let accepted = if matches!(
+            entry_kind,
+            Entry::Repriced | Entry::Passive(_) | Entry::RaiseTwice | Entry::Reduced(_)
+        ) {
             journal = amend_bracket(
                 entry_kind,
                 &mut cache.borrow_mut(),
@@ -5562,7 +5671,7 @@ pub(crate) mod tests {
             refused.apply(denied).unwrap();
             assert_eq!(refused.status(), OrderStatus::Accepted);
             assert_eq!(refused.quantity(), native.quantity());
-            let original = journal.order(prior.request_id).unwrap();
+            let original = &journal.order(prior.request_id).unwrap().clone();
             let prepare = |command: &ModifyOrder| {
                 original.prepare_replacement(command, &native, &verified, &terms, at.into(), 10)
             };

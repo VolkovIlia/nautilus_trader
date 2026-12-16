@@ -2537,7 +2537,7 @@ impl SandboxOrderClient {
         let initial = self.journal.submission_intent(target)?;
         if let Some(entry) = &initial.bracket_submission {
             initial.retained_event(cached)?;
-            revised.validate_replacement(initial)?;
+            revised.validate_replacement_scope(initial)?;
             anyhow::ensure!(
                 self.environment() == Environment::Sandbox
                     && self.class_terms.is_none()
@@ -2609,18 +2609,28 @@ impl SandboxOrderClient {
             if initial.list_submission().is_some() {
                 self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
             }
+            let eligible = if initial.bracket_submission.is_some() {
+                self.environment() == Environment::Sandbox
+                    && self.class_terms.is_none()
+                    && self.journal.pending() == [target]
+                    && cached.is_buy()
+                    && cached.filled_qty().is_zero()
+            } else {
+                (initial.direct_submission().is_some() || initial.list_submission().is_some())
+                    && crate::recovery::retained_day_limit(&self.journal, target, cached)
+            };
             anyhow::ensure!(
-                matches!(
-                    family,
-                    crate::provider::InstrumentFamily::Share
-                        | crate::provider::InstrumentFamily::Fund
-                ) && (initial.direct_submission().is_some() || initial.list_submission().is_some())
+                eligible
+                    && matches!(
+                        family,
+                        crate::provider::InstrumentFamily::Share
+                            | crate::provider::InstrumentFamily::Fund
+                    )
                     && initial.retained_event(cached)?.is_some()
                     && initial.terms_id() == revised.terms_id()
-                    && crate::recovery::retained_day_limit(&self.journal, target, cached)
                     && !cached.is_reduce_only()
                     && revised.lots() == original.lots(),
-                "passive repricing requires an independent cash limit at unchanged size"
+                "passive repricing requires an eligible cash limit at unchanged size"
             );
         } else {
             revised.validate_replacement(original)?;

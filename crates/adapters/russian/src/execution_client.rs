@@ -2796,8 +2796,9 @@ impl TBankSandboxExecutionConfig {
         }
     }
 
-    /// Allow an independent share or fund limit to move toward the market
-    /// within the same side of a fresh book. Also require exchange trading.
+    /// Allow unfilled share or fund limits, including a single bracket entry,
+    /// to move toward the market within the same side of a fresh book.
+    /// Also require exchange trading.
     ///
     /// # Errors
     /// Returns an error if the scope includes other instruments or the window is invalid.

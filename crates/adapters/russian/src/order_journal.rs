@@ -2729,9 +2729,11 @@ impl OrderJournal {
                         matches!(record, Record::Replace { .. })
                             && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
                             && (initial.direct_submission().is_some()
-                                || initial.list_submission().is_some())
+                                || initial.list_submission().is_some()
+                                || initial.bracket_submission.is_some()
+                                    && order.has_bound_reprice_book())
                             && initial.terms_id() == order.terms_id(),
-                        "passive replacement requires an independent cash order"
+                        "passive replacement requires an eligible cash order"
                     );
                 }
 
@@ -2801,7 +2803,7 @@ impl OrderJournal {
                     // A successor carries no new submission. Recheck the original
                     // exit levels on every later amendment and on journal replay.
                     if initial.request_id() != *target {
-                        order.validate_replacement(initial)?;
+                        order.validate_replacement_scope(initial)?;
                     }
                 }
 
