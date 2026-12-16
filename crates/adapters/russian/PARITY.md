@@ -1030,6 +1030,53 @@ precedes all successful `OrderUpdated` events. A checkpoint restores the
 confirmed changes, remaining reservations and rate usage. This batch behavior
 applies to the mixed backtest. The broker limitations above still apply.
 
+## Account and instrument capabilities
+
+Use the same instrument provider as the node. In Rust, call
+`TBankClient::instrument_capabilities` with its `TBankInstrumentUniverse`,
+the native ID, broker account ID and maximum observation age in nanoseconds.
+The result is a serializable `InstrumentCapabilities` value. Python returns
+the same report as JSON.
+
+```python
+import json
+
+report = json.loads(
+    await client.instrument_capabilities(
+        provider,
+        instrument_id,
+        account=broker_account_id,
+        max_age_ns=15_000_000_000,
+    ),
+)
+own_buy_lots = report["own_funds"]["buy"]
+margin_sell_lots = report["margin"]["sell"]
+```
+
+Each report covers one account, environment, UID, board and terms revision.
+The client refreshes the instrument, reads the broker's default lot limits
+without submitting a price, and obtains current trading status. Account
+access is checked before and after the reads. A changed access level,
+clock regression, inconsistent terms, currency mismatch or exceeded time
+budget fails the request. The maximum budget is 120 seconds. These reads
+are separate observations. Keep the report private because it contains
+the native account ID and available capacity.
+
+`own_funds` and `margin` report whole lots. A missing side has JSON value
+`null`. Within a reported side an omitted protobuf count means zero.
+`buy` and `market_buy` can differ. The broker supplies a single `sell`
+limit per funding source. Multiply by `lot_size` for native units.
+The delivery instrument class follows the native currency pair or metal
+definition. Exchange flags combine the session phase and current API
+order flags. Check account access and instrument direction flags separately.
+
+The `reads` map records `sandbox_verified` or `production_verified` only
+for broker methods that completed during this request. A successful read
+can report zero capacity or a closed session. No order has been tested by
+this query. Order admission still requires a supported execution route,
+current terms, a fresh portfolio, risk checks and any price-specific
+limits. Recheck before acting. A saved report cannot authorize trading.
+
 ## Managed L2 books
 
 Use the standard strategy subscription to receive complete exchange books

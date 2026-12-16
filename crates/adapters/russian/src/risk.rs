@@ -40,17 +40,63 @@ pub enum OrderFunding {
     Margin,
 }
 
+/// Broker capacity in whole lots. A missing side has no reported limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+pub struct LotLimits {
+    pub buy: Option<i64>,
+    pub market_buy: Option<i64>,
+    pub sell: Option<i64>,
+}
+
+fn parse_limits(value: Value, currency: Currency) -> anyhow::Result<Limits> {
+    let limits: Limits = serde_json::from_value(value)?;
+    anyhow::ensure!(
+        limits.currency.to_ascii_uppercase() == currency.code.as_str(),
+        "broker limit currency mismatch"
+    );
+    Ok(limits)
+}
+
+fn lot_count(value: Option<&Value>) -> anyhow::Result<i64> {
+    // Omitted proto3 scalar fields in a present bucket represent zero.
+    let lots = value.map(integer).transpose()?.unwrap_or(0);
+    anyhow::ensure!(lots >= 0, "negative broker lot limit");
+    Ok(lots)
+}
+
+pub(crate) fn reported_limits(
+    value: Value,
+    currency: Currency,
+) -> anyhow::Result<(LotLimits, LotLimits)> {
+    let limits = parse_limits(value, currency)?;
+    let bucket = |buy: Option<BuyLimits>, sell: Option<SellLimits>| -> anyhow::Result<LotLimits> {
+        Ok(LotLimits {
+            buy: buy
+                .as_ref()
+                .map(|b| lot_count(b.buy_max_lots.as_ref()))
+                .transpose()?,
+            market_buy: buy
+                .as_ref()
+                .map(|b| lot_count(b.buy_max_market_lots.as_ref()))
+                .transpose()?,
+            sell: sell
+                .map(|s| lot_count(s.sell_max_lots.as_ref()))
+                .transpose()?,
+        })
+    };
+    Ok((
+        bucket(limits.buy_limits, limits.sell_limits)?,
+        bucket(limits.buy_margin_limits, limits.sell_margin_limits)?,
+    ))
+}
+
 pub(crate) fn verify(
     order: &PreparedOrder,
     value: Value,
     currency: Currency,
     funding: OrderFunding,
 ) -> anyhow::Result<i64> {
-    let limits: Limits = serde_json::from_value(value)?;
-    anyhow::ensure!(
-        limits.currency.to_ascii_uppercase() == currency.code.as_str(),
-        "broker limit currency mismatch"
-    );
+    let limits = parse_limits(value, currency)?;
     let (buys, sells) = match funding {
         OrderFunding::OwnFunds => (limits.buy_limits, limits.sell_limits),
         OrderFunding::Margin => (limits.buy_margin_limits, limits.sell_margin_limits),
@@ -70,8 +116,7 @@ pub(crate) fn verify(
                 .sell_max_lots
         }
     };
-    // Omitted proto3 scalar fields represent zero available lots
-    let lots = available.as_ref().map(integer).transpose()?.unwrap_or(0);
+    let lots = lot_count(available.as_ref())?;
     anyhow::ensure!(
         lots >= order.lots(),
         "broker {funding:?} lot limit insufficient ({lots} available)"
@@ -150,6 +195,16 @@ pub(crate) async fn check_class_capacity(
     Ok(())
 }
 
+impl TBankClient {
+    pub(crate) async fn max_lots(&self, body: Value) -> anyhow::Result<Value> {
+        let (service, method) = match self.environment() {
+            crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxMaxLots"),
+            crate::tbank::Environment::Production => ("OrdersService", "GetMaxLots"),
+        };
+        self.post(service, method, body).await
+    }
+}
+
 pub(crate) async fn check_own_lots(
     client: &TBankClient,
     order: &PreparedOrder,
@@ -159,11 +214,7 @@ pub(crate) async fn check_own_lots(
     if let Some(price) = order.cash_limit()? {
         body["price"] = price;
     }
-    let (service, method) = match client.environment() {
-        crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxMaxLots"),
-        crate::tbank::Environment::Production => ("OrdersService", "GetMaxLots"),
-    };
-    let value = client.post(service, method, body).await?;
+    let value = client.max_lots(body).await?;
     verify(order, value, currency, OrderFunding::OwnFunds)?;
     Ok(())
 }

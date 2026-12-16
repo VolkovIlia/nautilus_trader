@@ -162,7 +162,7 @@ pub struct AnonymousTrade {
 }
 
 /// Source trading permissions. Unknown flag values are not inferred as true.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct TradingStatus {
     pub instrument: InstrumentId,
     pub source_status: String,

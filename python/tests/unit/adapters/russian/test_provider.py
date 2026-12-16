@@ -1546,6 +1546,30 @@ async def test_trade_history_keeps_original_receipts_and_event_time_limits(tmp_p
         await client.trade_history(provider, [instrument, instrument], start, end, **options)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_instrument_capabilities_require_explicit_scope_before_io(environment: str) -> None:
+    """
+    Reject invalid budgets, accounts and unconfigured instruments before broker access.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    instrument_id = provider.mappings[0][0]
+    client = TBankHistoryClient(environment, "test-token")
+
+    for budget in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="invalid capability age budget"):
+            await client.instrument_capabilities(provider, instrument_id, "account", budget)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.instrument_capabilities(provider, instrument_id, "", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="unconfigured T-Bank instrument"):
+        await client.instrument_capabilities(
+            provider,
+            InstrumentId.from_str("OTHER.MOEX"),
+            "account",
+            10_000_000_000,
+        )
+
+
 def test_order_book_depth_rejects_bad_requests_before_network_access() -> None:
     """
     Reject unsupported depth and missing provider mappings locally.

@@ -859,6 +859,32 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Return a JSON report of broker permissions and lot limits for one account and listing.
+    /// Successful reads do not authorize orders or establish execution support.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn instrument_capabilities<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        instrument_id: InstrumentId,
+        account: String,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let report = client
+                .instrument_capabilities(
+                    &provider.get().universe,
+                    instrument_id,
+                    &account,
+                    max_age_ns,
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&report).map_err(to_pyvalue_err)
+        })
+    }
+
     /// Read a current exchange L2 snapshot. Depth is per side, from 1 to 50.
     /// Counts and sequence are zero because the broker does not supply them.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderBookDepth]", imports = ("typing", "nautilus_trader.model")))]

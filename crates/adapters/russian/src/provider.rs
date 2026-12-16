@@ -5,6 +5,7 @@
 
 mod accrual;
 mod bond_fx;
+mod capabilities;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,6 +15,7 @@ use std::{
 pub use accrual::BondAccrualSnapshot;
 use anyhow::Context;
 use async_trait::async_trait;
+pub use capabilities::{InstrumentCapabilities, ReadVerification};
 use jiff::Timestamp;
 use nautilus_common::providers::{InstrumentProvider, InstrumentStore};
 use nautilus_core::{
@@ -30,6 +32,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub use crate::risk::LotLimits;
 use crate::{
     BarMapping,
     catalog::{CatalogIdentity, InstrumentCatalog},

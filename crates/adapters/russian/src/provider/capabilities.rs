@@ -1,0 +1,387 @@
+//! Read-only broker observations for one configured account and listing.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use anyhow::Context;
+use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::{
+    identifiers::{AccountId, InstrumentId},
+    instruments::InstrumentAny,
+    types::Currency,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{InstrumentFamily, LotLimits, TBankInstrumentUniverse, VerifiedInstrument};
+use crate::{
+    accounts::AccountAccess,
+    live_instruments,
+    market::TradingStatus,
+    orders::OrderInstruction,
+    risk::reported_limits,
+    tbank::{Environment, TBankClient},
+};
+
+/// A successful read of the named broker method in the selected environment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadVerification {
+    SandboxVerified,
+    ProductionVerified,
+}
+
+/// Independent broker reads within a bounded interval. These observations
+/// neither reserve funds nor grant order admission to a strategy.
+#[derive(Clone, Debug, Serialize)]
+pub struct InstrumentCapabilities {
+    pub account_id: AccountId,
+    pub instrument_id: InstrumentId,
+    pub uid: String,
+    pub board: String,
+    pub instrument_class: &'static str,
+    pub environment: Environment,
+    pub terms_id: String,
+    pub currency: Currency,
+    pub lot_size: u32,
+    pub started_at: UnixNanos,
+    pub reference_at: UnixNanos,
+    pub limits_at: UnixNanos,
+    pub received_at: UnixNanos,
+    pub full_access: bool,
+    pub api_trade_available: bool,
+    pub buy_available: bool,
+    pub sell_available: bool,
+    pub trading_status: TradingStatus,
+    /// Exchange phase and broker API flags only, independent of wallet limits.
+    pub exchange_limit_orders: bool,
+    pub exchange_market_orders: bool,
+    pub own_funds: LotLimits,
+    pub margin: LotLimits,
+    /// Successful API reads only. An order operation never inherits these statuses.
+    pub reads: BTreeMap<&'static str, ReadVerification>,
+}
+
+struct Observation {
+    first: AccountAccess,
+    reference: VerifiedInstrument,
+    limits: Value,
+    limits_at: UnixNanos,
+    status: TradingStatus,
+    last: AccountAccess,
+}
+
+impl Observation {
+    fn report(
+        self,
+        provider: &TBankInstrumentUniverse,
+        environment: Environment,
+        max_age_ns: u64,
+    ) -> anyhow::Result<InstrumentCapabilities> {
+        let started_at = self.first.window.started_at;
+        let received_at = self.last.window.received_at;
+        self.first
+            .window
+            .validate(received_at, max_age_ns, max_age_ns)?;
+        self.last
+            .window
+            .validate(received_at, max_age_ns, max_age_ns)?;
+        let item = self.reference;
+        let manifest = &item.manifest;
+        let instrument_id = manifest.mapping.instrument;
+        anyhow::ensure!(
+            self.first.account == self.last.account
+                && self.first.full_access == self.last.full_access
+                && self.first.opened_at == self.last.opened_at
+                && self
+                    .first
+                    .opened_at
+                    .is_none_or(|opened| opened <= started_at),
+            "account changed during capability request"
+        );
+        anyhow::ensure!(
+            self.first.window.received_at <= item.observed_at
+                && item.observed_at <= self.limits_at
+                && self.limits_at <= self.status.observed_at
+                && self.status.observed_at <= self.last.window.started_at,
+            "capability observation clock regressed"
+        );
+        let terms = provider
+            .book
+            .resolve(instrument_id, received_at, received_at)?;
+        anyhow::ensure!(
+            self.status.instrument == instrument_id && terms.id == item.terms_id,
+            "capability status or terms mismatch"
+        );
+        let currency = terms.money.currency;
+        let (own_funds, margin) = reported_limits(self.limits, currency)?;
+        let instrument_class = match manifest.family {
+            InstrumentFamily::Share => "share",
+            InstrumentFamily::Fund => "fund",
+            InstrumentFamily::Bond => "bond",
+            InstrumentFamily::Future => "future",
+            InstrumentFamily::Option => "option",
+            InstrumentFamily::Currency => {
+                match live_instruments::definition(&item, &provider.book, None)?.instrument {
+                    InstrumentAny::Commodity(_) => "metal",
+                    InstrumentAny::CurrencyPair(_) => "currency",
+                    _ => anyhow::bail!("unexpected delivery instrument"),
+                }
+            }
+        };
+        let (verification, accounts, limits) = match environment {
+            Environment::Sandbox => (
+                ReadVerification::SandboxVerified,
+                "GetSandboxAccounts",
+                "GetSandboxMaxLots",
+            ),
+            Environment::Production => (
+                ReadVerification::ProductionVerified,
+                "GetAccounts",
+                "GetMaxLots",
+            ),
+        };
+        let reads = [
+            accounts,
+            manifest.family.method(),
+            limits,
+            "GetTradingStatus",
+        ]
+        .map(|method| (method, verification))
+        .into();
+        Ok(InstrumentCapabilities {
+            account_id: environment.account_id(&self.first.account)?,
+            instrument_id,
+            uid: manifest.mapping.uid.clone(),
+            board: manifest.class_code.clone(),
+            instrument_class,
+            environment,
+            terms_id: item.terms_id,
+            currency,
+            lot_size: manifest.mapping.lot_size,
+            started_at,
+            reference_at: item.observed_at,
+            limits_at: self.limits_at,
+            received_at,
+            full_access: self.first.full_access,
+            api_trade_available: item.api_trade_available,
+            buy_available: item.buy_available,
+            sell_available: item.sell_available,
+            exchange_limit_orders: self
+                .status
+                .require_exchange_order(OrderInstruction::LimitDay)
+                .is_ok(),
+            exchange_market_orders: self
+                .status
+                .require_exchange_order(OrderInstruction::Market)
+                .is_ok(),
+            trading_status: self.status,
+            own_funds,
+            margin,
+            reads,
+        })
+    }
+}
+
+impl TBankClient {
+    /// Reads account access, current instrument terms, unpriced lot limits and
+    /// exchange status, then checks account access again. The entire request
+    /// must fit the supplied budget of at most 120 seconds.
+    ///
+    /// # Errors
+    /// Returns an error if the account or instrument is unknown, observations are
+    /// stale or inconsistent, limits are invalid or a broker read fails.
+    pub async fn instrument_capabilities(
+        &self,
+        provider: &TBankInstrumentUniverse,
+        instrument_id: InstrumentId,
+        account: &str,
+        max_age_ns: u64,
+    ) -> anyhow::Result<InstrumentCapabilities> {
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid capability age budget"
+        );
+        provider.check_fx_environment(self)?;
+        let manifest = provider.manifest(&instrument_id)?;
+        let environment = self.environment();
+        environment.account_id(account)?;
+
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let first = self.account_access(account).await?;
+            let reference = self.verify_instrument(manifest, &provider.book).await?;
+            provider.check_listing(&reference)?;
+            let limits = self
+                .max_lots(json!({
+                    "accountId": account, "instrumentId": manifest.mapping.uid,
+                }))
+                .await?;
+            let limits_at = get_atomic_clock_realtime().get_time_ns();
+            let status = self.trading_status(&manifest.mapping).await?;
+            let last = self.account_access(account).await?;
+            Observation {
+                first,
+                reference,
+                limits,
+                limits_at,
+                status,
+                last,
+            }
+            .report(provider, environment, max_age_ns)
+        })
+        .await
+        .context("capability request timed out")?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{accounts::ObservationWindow, provider::tests::listing};
+
+    fn observed(family: InstrumentFamily, row: &Value) -> (TBankInstrumentUniverse, Observation) {
+        let universe =
+            TBankInstrumentUniverse::from_listings(&[(family, row.clone())], 1.into()).unwrap();
+        let id = universe.mappings().next().unwrap().instrument;
+        let reference = universe
+            .archived_reference(id, json!({"instrument":row}), 4.into())
+            .unwrap();
+        let first = AccountAccess {
+            account: "account".into(),
+            full_access: false,
+            opened_at: Some(1.into()),
+            window: ObservationWindow {
+                started_at: 2.into(),
+                received_at: 3.into(),
+            },
+        };
+        let last = AccountAccess {
+            window: ObservationWindow {
+                started_at: 7.into(),
+                received_at: 8.into(),
+            },
+            ..first.clone()
+        };
+        let status = TradingStatus {
+            instrument: id,
+            source_status: "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+            limit_orders: true,
+            market_orders: false,
+            api_trading: true,
+            observed_at: 6.into(),
+        };
+        let limits = json!({
+            "currency":"rub",
+            "buyLimits":{"buyMaxLots":"0"},
+            "buyMarginLimits":{"buyMaxLots":7,"buyMaxMarketLots":"5"},
+            "sellMarginLimits":{"sellMaxLots":"3"}
+        });
+        (
+            universe,
+            Observation {
+                first,
+                reference,
+                limits,
+                limits_at: 5.into(),
+                status,
+                last,
+            },
+        )
+    }
+
+    #[rstest::rstest]
+    #[case(
+        Environment::Sandbox,
+        "TBANK_SANDBOX-account",
+        "GetSandboxMaxLots",
+        "sandbox_verified"
+    )]
+    #[case(
+        Environment::Production,
+        "TBANK_PRODUCTION-account",
+        "GetMaxLots",
+        "production_verified"
+    )]
+    fn separates_read_evidence_from_permissions_and_missing_limits(
+        #[case] environment: Environment,
+        #[case] account: &str,
+        #[case] method: &str,
+        #[case] status: &str,
+    ) {
+        let (universe, observation) = observed(InstrumentFamily::Share, &listing());
+        let report = observation.report(&universe, environment, 6).unwrap();
+        assert_eq!(report.instrument_id, InstrumentId::from("SBER-TQBR.MOEX"));
+        assert_eq!(report.account_id, AccountId::from(account));
+        assert_eq!(report.board, "TQBR");
+        assert_eq!(report.instrument_class, "share");
+        assert_eq!(report.lot_size, 10);
+        assert!(report.exchange_limit_orders);
+        assert!(!report.exchange_market_orders);
+        assert!(!report.full_access);
+        assert!(!report.buy_available);
+        assert_eq!(report.own_funds.buy, Some(0));
+        assert_eq!(report.own_funds.market_buy, Some(0));
+        assert_eq!(report.own_funds.sell, None);
+        assert_eq!(report.margin.buy, Some(7));
+        assert_eq!(report.margin.market_buy, Some(5));
+        assert_eq!(report.margin.sell, Some(3));
+        assert_eq!(report.reads.len(), 4);
+        let value = serde_json::to_value(report).unwrap();
+        assert_eq!(value["reads"][method], status);
+        assert_eq!(value["reads"]["ShareBy"], status);
+        assert!(value["reads"].get("PostOrder").is_none());
+    }
+
+    #[rstest::rstest]
+    #[case("xau", "metal")]
+    #[case("cny", "currency")]
+    fn delivery_class_uses_verified_nominal(#[case] asset: &str, #[case] class: &str) {
+        let row = json!({
+            "uid":"uid", "positionUid":"position", "ticker":"ASSET_TOM",
+            "classCode":"CETS", "realExchange":"REAL_EXCHANGE_MOEX", "exchange":"FX",
+            "currency":"rub", "lot":1, "isoCurrencyName":asset,
+            "nominal":{"currency":asset,"units":"1"}, "minPriceIncrement":{"nano":2_500_000}
+        });
+        let (universe, mut observation) = observed(InstrumentFamily::Currency, &row);
+        observation.status.source_status = "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING".into();
+        observation.status.market_orders = true;
+        let report = observation
+            .report(&universe, Environment::Sandbox, 6)
+            .unwrap();
+        assert_eq!(report.instrument_class, class);
+        assert!(!report.exchange_limit_orders);
+        assert!(!report.exchange_market_orders);
+    }
+
+    #[rstest::rstest]
+    fn rejects_inconsistent_account_terms_and_permissions() {
+        let reject = |edit: fn(&mut Observation), budget| {
+            let (universe, mut observation) = observed(InstrumentFamily::Share, &listing());
+            edit(&mut observation);
+            assert!(
+                observation
+                    .report(&universe, Environment::Sandbox, budget)
+                    .is_err()
+            );
+        };
+        reject(|_| {}, 5);
+        reject(|o| o.last.account = "other".into(), 6);
+        reject(|o| o.last.full_access = true, 6);
+        reject(|o| o.last.opened_at = None, 6);
+        reject(|o| o.limits_at = 3.into(), 6);
+        reject(|o| o.status.observed_at = 8.into(), 6);
+        reject(
+            |o| o.status.instrument = InstrumentId::from("OTHER.MOEX"),
+            6,
+        );
+        reject(|o| o.reference.terms_id = "new".into(), 6);
+        reject(|o| o.limits["currency"] = json!("usd"), 6);
+        reject(
+            |o| o.limits["buyMarginLimits"]["buyMaxLots"] = json!("-1"),
+            6,
+        );
+        reject(
+            |o| o.limits["sellMarginLimits"]["sellMaxLots"] = json!(1.5),
+            6,
+        );
+    }
+}
