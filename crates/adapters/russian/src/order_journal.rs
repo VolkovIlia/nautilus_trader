@@ -246,6 +246,7 @@ pub struct OrderJournal {
     production_instrument: Option<InstrumentId>,
     production_scope: HashSet<InstrumentId>,
     bytes: u64,
+    order_progress: u64,
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
     verified_fee_correction: Option<crate::corrections::FeeCorrectionEvidence>,
@@ -301,6 +302,7 @@ impl OrderJournal {
             production_instrument,
             production_scope: production_instrument.into_iter().collect(),
             bytes: 0,
+            order_progress: 0,
             poisoned: false,
             execution_conflict: None,
             verified_fee_correction: None,
@@ -3606,10 +3608,39 @@ impl OrderJournal {
         Ok(())
     }
 
+    // Process-local watermark for the recovery timer. Reopening a journal
+    // verifies history at startup and must not signal every prior transition.
+    pub(crate) const fn order_progress(&self) -> u64 {
+        self.order_progress
+    }
+
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
         self.append(&record)?;
+        let changed = match &record {
+            Record::Observe(obs) => self.latest(obs.request_id).is_none_or(|prior| {
+                prior.status != obs.status
+                    || prior.lots_executed != obs.lots_executed
+                    || prior.actual_commission != obs.actual_commission
+            }),
+            Record::ConfirmReplace { .. } | Record::Costs { .. } => true,
+            Record::PrivateState(state) => {
+                !state.provisional
+                    && !self.is_obsolete_private_state(state)
+                    && self
+                        .private_state(&state.venue_order_id)
+                        .is_none_or(|prior| {
+                            prior.status != state.status || prior.executed != state.executed
+                        })
+            }
+            _ => false,
+        };
+        let trades = self.private_trades.len();
         self.install(record);
+
+        if changed || self.private_trades.len() != trades {
+            self.order_progress = self.bytes;
+        }
         Ok(())
     }
 
@@ -4785,12 +4816,16 @@ mod tests {
                 commission: money(7),
             }],
         };
+        let filled = journal.order_progress();
         journal
             .retain_costs(order.request_id(), matched.clone())
             .unwrap();
+        let settled = journal.order_progress();
+        assert!(settled > filled);
         journal
             .retain_costs(order.request_id(), matched.clone())
             .unwrap();
+        assert_eq!(journal.order_progress(), settled);
         drop(journal);
         let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
         journal
@@ -4938,8 +4973,11 @@ mod tests {
         provisional.venue_order_id = "transient".into();
         provisional.provisional = true;
         journal.observe_private_state(provisional).unwrap();
+        assert_eq!(journal.order_progress(), 0);
         assert!(journal.private_state("transient").is_none());
         journal.observe_private_state(state.clone()).unwrap();
+        let working = journal.order_progress();
+        assert_ne!(working, 0);
         assert!(journal.request_for_venue("venue").is_none());
         let mut conflict = state.clone();
         conflict.ordinal = 3;
@@ -4959,8 +4997,10 @@ mod tests {
             execution_at: 14_u64.into(),
         }];
         journal.observe_private_state(filled.clone()).unwrap();
+        assert!(journal.order_progress() > working);
         drop(journal);
         let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        assert_eq!(journal.order_progress(), 0);
         assert_eq!(journal.private_state("venue"), Some(&filled));
         let mut obs = BrokerOrderObservation {
             request_id: order.request_id(),
@@ -5013,6 +5053,7 @@ mod tests {
         };
         // Private evidence may arrive before the unary response binds the alias.
         journal.observe_private(batch.clone()).unwrap();
+        assert_ne!(journal.order_progress(), 0);
         assert!(journal.private_trades_for(order.request_id()).is_err());
         journal
             .observe(BrokerOrderObservation {
@@ -5034,7 +5075,9 @@ mod tests {
         assert!(journal.observe_private(batch.clone()).is_err());
         let mut replay = batch;
         replay.ordinal = 3;
+        let progress = journal.order_progress();
         journal.observe_private(replay.clone()).unwrap();
+        assert_eq!(journal.order_progress(), progress);
         replay.ordinal = 4;
         replay.trades[0].quantity = 20;
         replay.received_at = 16_u64.into();

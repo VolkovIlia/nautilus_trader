@@ -46,6 +46,29 @@ use crate::{
 pub(crate) const MAX_PENDING_ORDERS: usize = 128;
 const INTERVAL: Duration = Duration::from_secs(15);
 
+#[derive(Default)]
+struct SandboxPoll {
+    elapsed: Cell<u64>,
+    progress: Cell<u64>,
+}
+
+impl SandboxPoll {
+    fn advance(&self) {
+        self.elapsed
+            .set((self.elapsed.get() + 1).min(INTERVAL.as_secs()));
+    }
+
+    fn due(&self, journal: &OrderJournal, waiting: bool) -> bool {
+        let progress = journal.order_progress();
+        if !waiting && self.progress.get() == progress && self.elapsed.get() < INTERVAL.as_secs() {
+            return false;
+        }
+        self.elapsed.set(0);
+        self.progress.set(progress);
+        true
+    }
+}
+
 struct Busy(Arc<AtomicBool>);
 impl Drop for Busy {
     fn drop(&mut self) {
@@ -386,10 +409,10 @@ impl AutoRecovery {
                 .iter()
                 .any(|row| row.manifest.family == crate::provider::InstrumentFamily::Bond);
         let cancel = self.spawner.cancellation_token();
-        // While a group is in flight, observe when a broker reservation reaches
-        // the cache. Preserve the idle sandbox and production polling budgets.
+        // Inspect sandbox order progress on the core clock without issuing
+        // a broker query for every tick. Keep production on its own cadence.
         let interval = Duration::from_secs(if self.production { 3 } else { 1 });
-        let sandbox_ticks = Cell::new(0_u64);
+        let sandbox_poll = SandboxPoll::default();
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| {
             if cancel.is_cancelled()
                 || !self.startup_verified.load(Ordering::Acquire)
@@ -399,12 +422,7 @@ impl AutoRecovery {
             }
 
             if !self.production {
-                let elapsed = sandbox_ticks.get() + 1;
-                sandbox_ticks.set(elapsed % INTERVAL.as_secs());
-
-                if elapsed < INTERVAL.as_secs() && !self.list_sync.waiting() {
-                    return;
-                }
+                sandbox_poll.advance();
             }
             let Some(lease) = acquire(&busy) else {
                 return;
@@ -437,7 +455,13 @@ impl AutoRecovery {
                 last_bond_poll.set(Some(at));
             }
 
-            if let Err(e) = self.tick(lease, &cursor, poll_bonds, has_production_bond) {
+            if let Err(e) = self.tick(
+                lease,
+                &cursor,
+                &sandbox_poll,
+                poll_bonds,
+                has_production_bond,
+            ) {
                 log::debug!("T-Bank automatic recovery deferred: {e:#}");
             }
         });
@@ -456,11 +480,17 @@ impl AutoRecovery {
         &self,
         lease: Busy,
         cursor: &Cell<usize>,
+        sandbox_poll: &SandboxPoll,
         poll_bonds: bool,
         has_production_bond: bool,
     ) -> anyhow::Result<()> {
         let owner = self.owner.try_lock().context("sandbox command lane busy")?;
         let financial_source = self.health.financial_source()?;
+        // Consume a change only after acquiring both the recovery lease and
+        // the command lane. Repeated reports still use the idle cadence.
+        if !self.production && !sandbox_poll.due(owner.journal(), self.list_sync.waiting()) {
+            return Ok(());
+        }
         let requests = owner.journal().requests();
         let pending = CashCut::pending_orders(owner.journal());
 
@@ -801,6 +831,43 @@ impl AutoRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn sandbox_poll_coalesces_order_changes_and_ignores_duplicate_snapshots() {
+        use crate::{orders::BrokerOrderStatus, recovery::tests::working_pair};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("poll.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let poll = SandboxPoll::default();
+        assert!(!poll.due(&journal, false));
+        let pair = working_pair(&mut journal, true);
+        assert!(poll.due(&journal, false));
+        assert!(!poll.due(&journal, false));
+        let id = pair.snapshots[0].0;
+        let mut report = journal.latest(id).unwrap().clone();
+        report.observed_at = 14.into();
+        journal.observe(report.clone()).unwrap();
+        assert!(!poll.due(&journal, false));
+        report.status = BrokerOrderStatus::Cancelled;
+        report.observed_at = 15.into();
+        journal.observe(report.clone()).unwrap();
+        assert!(poll.due(&journal, false));
+        report.observed_at = 16.into();
+        journal.observe(report).unwrap();
+
+        for _ in 1..INTERVAL.as_secs() {
+            poll.advance();
+            assert!(!poll.due(&journal, false));
+        }
+        // A busy command lane must not consume the periodic fallback.
+        poll.advance();
+        poll.advance();
+        assert!(poll.due(&journal, false));
+        assert!(!poll.due(&journal, false));
+        assert!(poll.due(&journal, true));
+        assert!(!poll.due(&journal, false));
+    }
 
     #[rstest::rstest]
     fn cash_amendment_waits_for_exact_revision_and_cash_after_reopen(

@@ -847,6 +847,14 @@ check the live worker and the cached order identity. Other orders keep
 their own retry budgets. When the worker exits, normal polling resumes
 for unresolved orders, even if a durable intent remains.
 
+The sandbox cash client checks for order changes every second. A new
+broker status, execution, commission or confirmed replacement brings
+forward the next reconciliation. Duplicate observations leave the normal
+15-second schedule in place. Groups waiting for cash still check each tick.
+The production cash timer remains at three seconds. These intervals do
+not limit broker response time. Cancellation can arrive before the account
+event that releases funds. Wait for the reported balance before reusing them.
+
 The recovery timer, native account query and restart reconciliation verify each retained request,
 its venue identity, execution facts, positions and wallet. The account
 reports a single RUB block. Its amount must cover the sum of remaining buy
