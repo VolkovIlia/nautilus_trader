@@ -1,4 +1,4 @@
-//! Native order identity and durable dispatch evidence for independent sandbox limits.
+//! Native order identity and durable dispatch evidence for independent DAY limits.
 
 use std::sync::Arc;
 
@@ -112,12 +112,36 @@ pub(crate) fn list_commands(
     instrument: InstrumentId,
     cmd: &SubmitOrderList,
 ) -> anyhow::Result<Vec<SubmitOrder>> {
+    anyhow::ensure!(
+        environment == Environment::Sandbox,
+        "expected sandbox order list"
+    );
+    checked_commands(cache, client, trader, instrument, cmd)
+}
+
+pub(crate) fn cash_commands(
+    cache: &Cache,
+    owner: &crate::execution::SandboxOrderClient,
+    client: ClientId,
+    trader: TraderId,
+    cmd: &SubmitOrderList,
+) -> anyhow::Result<Vec<SubmitOrder>> {
+    owner.verify_cash_list_scope(cmd.instrument_id, cmd.strategy_id, cmd.order_list.len())?;
+    checked_commands(cache, client, trader, cmd.instrument_id, cmd)
+}
+
+fn checked_commands(
+    cache: &Cache,
+    client: ClientId,
+    trader: TraderId,
+    instrument: InstrumentId,
+    cmd: &SubmitOrderList,
+) -> anyhow::Result<Vec<SubmitOrder>> {
     let list = &cmd.order_list;
     list.validate()?;
     let stored = cache.try_order_list(&list.id)?;
     anyhow::ensure!(
-        environment == Environment::Sandbox
-            && cmd.trader_id == trader
+        cmd.trader_id == trader
             && cmd.client_id.is_none_or(|id| id == client)
             && cmd.instrument_id == instrument
             && cmd.position_id.is_none()
@@ -131,7 +155,7 @@ pub(crate) fn list_commands(
             && stored.strategy_id == list.strategy_id
             && stored.ts_init == list.ts_init
             && stored.client_order_ids == list.client_order_ids,
-        "unsupported or mismatched sandbox list"
+        "unsupported or mismatched order list"
     );
     let mut commands = Vec::with_capacity(list.len());
 
@@ -143,7 +167,7 @@ pub(crate) fn list_commands(
                 && init.strategy_id == cmd.strategy_id
                 && init.order_list_id == Some(list.id)
                 && init.order_side == cmd.order_inits[0].order_side,
-            "sandbox list leg identity or direction conflict"
+            "order list leg identity or direction conflict"
         );
         let mut leg = SubmitOrder::new(
             cmd.trader_id,
@@ -181,6 +205,14 @@ pub(crate) mod tests {
         client: ClientId,
         instrument: InstrumentId,
     ) -> (Cache, SubmitOrderList) {
+        cash_limits(client, instrument, OrderSide::Buy)
+    }
+
+    pub(crate) fn cash_limits(
+        client: ClientId,
+        instrument: InstrumentId,
+        side: OrderSide,
+    ) -> (Cache, SubmitOrderList) {
         let mut cache = Cache::default();
         let orders = ["first", "second"].map(|id| {
             OrderTestBuilder::new(OrderType::Limit)
@@ -188,7 +220,7 @@ pub(crate) mod tests {
                 .client_order_id(ClientOrderId::from(id))
                 .instrument_id(instrument)
                 .order_list_id(OrderListId::from("PAIR"))
-                .side(OrderSide::Buy)
+                .side(side)
                 .time_in_force(TimeInForce::Day)
                 .quantity(Quantity::from(20))
                 .price(Price::from("100.25"))

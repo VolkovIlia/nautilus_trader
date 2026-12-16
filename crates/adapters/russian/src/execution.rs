@@ -107,9 +107,48 @@ pub(crate) fn money_nanos(amount: Money) -> anyhow::Result<i128> {
 pub(crate) struct CashListBudget {
     debit: i128,
     units: i64,
+    fees: i128,
+    purchases: HashMap<UUID4, PurchaseCost>,
+    tail: Vec<PreparedOrder>,
+}
+
+/// The snapshot and cost evidence checked immediately before committing an intent.
+pub(crate) struct CashSubmissionRisk<'a> {
+    pub strategy: StrategyId,
+    pub snapshot: &'a crate::accounts::AccountObservation,
+    pub purchase: Option<&'a PurchaseBudget>,
+    pub list: Option<&'a CashListBudget>,
 }
 
 impl CashListBudget {
+    fn record_estimate(
+        &mut self,
+        order: &PreparedOrder,
+        quote: &ProductionOrderPreview,
+    ) -> anyhow::Result<()> {
+        self.fees = self
+            .fees
+            .checked_add(money_nanos(quote.commission)?)
+            .context("cash list fee overflow")?;
+
+        if order.side() == OrderSide::Buy {
+            let cost = PurchaseCost::new(order, quote)?;
+            anyhow::ensure!(
+                self.purchases.insert(cost.request, cost).is_none(),
+                "duplicate cash list estimate"
+            );
+        }
+        Ok(())
+    }
+
+    fn cost(&self, request: UUID4) -> anyhow::Result<PurchaseCost> {
+        self.purchases
+            .get(&request)
+            .copied()
+            .filter(|cost| cost.request == request)
+            .context("missing or mismatched cash list estimate")
+    }
+
     fn include(&mut self, cash: Money, units: i64) -> anyhow::Result<()> {
         let nanos = money_nanos(cash)?;
         anyhow::ensure!(
@@ -1573,11 +1612,16 @@ impl SandboxOrderClient {
             .order_list_id
             .context("missing cash list identity")?;
         anyhow::ensure!(
-            self.environment() == Environment::Sandbox
-                && self.journal.rest_spot_baseline().is_some()
-                && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
-            "cash list requires a dedicated sandbox cash account with recovery capacity"
+            self.journal.rest_spot_baseline().is_some()
+                && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS
+                && matches!(
+                    manifest.family,
+                    crate::provider::InstrumentFamily::Share
+                        | crate::provider::InstrumentFamily::Fund
+                ),
+            "cash list requires a reconciled share or fund account with recovery capacity"
         );
+        self.verify_cash_list_scope(first.instrument_id, first.strategy_id, remaining.len())?;
         let mut budget = CashListBudget::default();
         // Working principal is already excluded from free cash. Reserve fees
         // separately as a broker may block principal alone.
@@ -1590,6 +1634,14 @@ impl SandboxOrderClient {
                 .client
                 .cash_order_estimate(peer, OrderFunding::OwnFunds, peer.lots())
                 .await?;
+
+            if self.environment() == Environment::Production {
+                if peer.production_bond_nominal().is_some() {
+                    let reference = self.bond_reference(peer.instrument(), now(), None)?;
+                    crate::production_bonds::verify_accrued(&reference, peer, &estimate)?;
+                }
+                budget.record_estimate(peer, &estimate)?;
+            }
             budget.include(estimate.commission, 0)?;
         }
         let mut head = None;
@@ -1615,13 +1667,22 @@ impl SandboxOrderClient {
                 .cash_order_estimate(&order, OrderFunding::OwnFunds, order.lots())
                 .await?;
 
+            if self.environment() == Environment::Production {
+                budget.record_estimate(&order, &estimate)?;
+            }
+
             match order.side() {
                 OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
                 OrderSide::Sell => {
                     budget.include(estimate.commission, order.native_units(order.lots())?)?;
                 }
             }
-            head.get_or_insert(order);
+
+            if head.is_none() {
+                head = Some(order);
+            } else if self.environment() == Environment::Production {
+                budget.tail.push(order);
+            }
         }
         Ok((head.context("empty cash list")?, budget))
     }
@@ -1740,19 +1801,158 @@ impl SandboxOrderClient {
         Ok(order)
     }
 
+    pub(crate) fn verify_cash_list_scope(
+        &self,
+        instrument: InstrumentId,
+        strategy: StrategyId,
+        count: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(count > 0, "empty cash list");
+
+        if self.environment() == Environment::Sandbox {
+            return Ok(());
+        }
+        let risk = self
+            .risk
+            .as_ref()
+            .context("missing production cash risk profile")?;
+        anyhow::ensure!(
+            risk.allow_order_lists
+                && risk.exposure.is_some()
+                && risk.max_working_orders_per_instrument >= 2
+                && risk.profile.strategy_id == strategy
+                && risk.profile.limits.contains_key(&instrument)
+                && self.journal.production_scope().contains(&instrument),
+            "production cash list outside explicit risk scope"
+        );
+        self.verify_production_capacity(risk, &self.journal.pending(), Some((instrument, count)))
+    }
+
+    fn check_production_list(
+        &self,
+        strategy: StrategyId,
+        order: &PreparedOrder,
+        snapshot: &crate::accounts::AccountObservation,
+        at: UnixNanos,
+        max_age_ns: u64,
+        budget: &CashListBudget,
+    ) -> anyhow::Result<()> {
+        self.verify_cash_list_scope(order.instrument(), strategy, budget.tail.len() + 1)?;
+        let risk = self
+            .risk
+            .as_ref()
+            .context("missing production cash risk profile")?;
+        let (_, event) = order
+            .list_submission()
+            .context("missing production list event")?;
+        anyhow::ensure!(
+            event.strategy_id == strategy
+                && event.account_id == self.account_id()?
+                && self.journal.proves_not_dispatched(order.request_id())
+                && self
+                    .journal
+                    .request_for_client(order.client_order_id())
+                    .is_none()
+                && order.production_bond_nominal().is_none()
+                && order.price_unit() == crate::orders::PriceUnit::Currency
+                && order.short_strategy.is_none(),
+            "invalid production cash list head"
+        );
+
+        if !order.list_tail.is_empty() {
+            anyhow::ensure!(
+                order.list_tail.len() == budget.tail.len()
+                    && order.list_tail.iter().zip(&budget.tail).all(
+                        |((client, _, request), next)| *client == next.client_order_id()
+                            && *request == next.request_id()
+                    ),
+                "production list estimate differs from retained sequence"
+            );
+        }
+        let mut units = order.native_units(order.lots())?;
+        let mut purchases = Vec::new();
+        let mut ids = HashSet::from([order.request_id()]);
+        let mut clients = HashSet::from([order.client_order_id()]);
+
+        for id in self.journal.pending() {
+            let peer = self
+                .journal
+                .order(id)
+                .context("missing working cash list peer")?;
+            anyhow::ensure!(
+                ids.insert(id) && clients.insert(peer.client_order_id()),
+                "duplicate cash list peer"
+            );
+
+            if peer.instrument() == order.instrument() || peer.uid() == order.uid() {
+                self.journal.verify_cash_peer(peer, order)?;
+                units = units
+                    .checked_add(peer.native_units(peer.lots())?)
+                    .context("cash list quantity overflow")?;
+            }
+
+            if peer.side() == OrderSide::Buy {
+                purchases.push(budget.cost(id)?);
+            }
+        }
+        let mut purchase = if order.side() == OrderSide::Buy {
+            Some(PurchaseBudget {
+                proposed: budget.cost(order.request_id())?,
+                peers: purchases,
+            })
+        } else {
+            None
+        };
+        // Apply the single-order gate to the exact set of already working
+        // peers before including requests that have not yet been dispatched.
+        self.check_production_risk(strategy, order, snapshot, at, max_age_ns, purchase.as_ref())?;
+
+        for next in &budget.tail {
+            self.journal.verify_cash_peer(order, next)?;
+            anyhow::ensure!(
+                ids.insert(next.request_id())
+                    && clients.insert(next.client_order_id())
+                    && self.journal.proves_not_dispatched(next.request_id())
+                    && self
+                        .journal
+                        .request_for_client(next.client_order_id())
+                        .is_none()
+                    && next.terms_id() == order.terms_id()
+                    && next.account() == order.account()
+                    && next.prepared_at() <= at
+                    && at.as_u64() - next.prepared_at().as_u64() <= max_age_ns,
+                "invalid production cash list continuation"
+            );
+            risk.profile
+                .check(strategy, next, snapshot, at, max_age_ns, units)?;
+            units = units
+                .checked_add(next.native_units(next.lots())?)
+                .context("cash list quantity overflow")?;
+
+            if let Some(total) = &mut purchase {
+                total.peers.push(budget.cost(next.request_id())?);
+            }
+        }
+        risk.profile.check_equity(snapshot, budget.fees)?;
+        risk.check_cost(order, snapshot, purchase.as_ref())
+    }
+
     fn verify_production_capacity(
         &self,
         risk: &crate::production_risk::ProductionAdmissionRisk,
         pending: &[UUID4],
-        submitting: Option<InstrumentId>,
+        submitting: Option<(InstrumentId, usize)>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            pending.len() + usize::from(submitting.is_some()) <= risk.max_working_orders,
+            pending
+                .len()
+                .saturating_add(submitting.map_or(0, |(_, count)| count))
+                <= risk.max_working_orders,
             "production working order limit reached"
         );
         let mut counts = HashMap::new();
-        if let Some(instrument) = submitting {
-            counts.insert(instrument, 1_usize);
+        if let Some((instrument, count)) = submitting {
+            counts.insert(instrument, count);
         }
 
         for id in pending {
@@ -1781,7 +1981,7 @@ impl SandboxOrderClient {
                 .risk
                 .as_ref()
                 .context("missing production cash risk profile")?;
-            self.verify_production_capacity(risk, pending, submitting)?;
+            self.verify_production_capacity(risk, pending, submitting.map(|id| (id, 1)))?;
             anyhow::ensure!(
                 snapshots.iter().all(|(id, order)| !pending.contains(id)
                     || order.strategy_id() == risk.profile.strategy_id
@@ -1817,7 +2017,7 @@ impl SandboxOrderClient {
                 .copied()
                 .filter(|id| Some(*id) != target)
                 .collect::<Vec<_>>();
-            self.verify_production_capacity(risk, &peers, Some(order.instrument()))?;
+            self.verify_production_capacity(risk, &peers, Some((order.instrument(), 1)))?;
 
             if !peers.is_empty() {
                 self.journal.verify_working_limits(&pending)?;
@@ -2062,11 +2262,7 @@ impl SandboxOrderClient {
         &mut self,
         order: PreparedOrder,
         max_age_ns: u64,
-        admission: Option<(
-            StrategyId,
-            &crate::accounts::AccountObservation,
-            Option<&PurchaseBudget>,
-        )>,
+        admission: Option<CashSubmissionRisk<'_>>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
@@ -2080,10 +2276,27 @@ impl SandboxOrderClient {
             .context(crate::production_risk::AdmissionDenied::Stale)?;
 
         if self.client.environment() == Environment::Production {
-            let (strategy, snapshot, estimate) =
-                admission.context("missing production admission snapshot")?;
-            self.check_production_risk(strategy, &order, snapshot, at, max_age_ns, estimate)
-                .context(crate::production_risk::AdmissionDenied::Risk)?;
+            let evidence = admission.context("missing production admission snapshot")?;
+            match (order.list_submission(), evidence.list) {
+                (Some(_), Some(budget)) => self.check_production_list(
+                    evidence.strategy,
+                    &order,
+                    evidence.snapshot,
+                    at,
+                    max_age_ns,
+                    budget,
+                ),
+                (None, None) => self.check_production_risk(
+                    evidence.strategy,
+                    &order,
+                    evidence.snapshot,
+                    at,
+                    max_age_ns,
+                    evidence.purchase,
+                ),
+                _ => Err(anyhow::anyhow!("production list evidence mismatch")),
+            }
+            .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
         let mut body = order.request_body()?;
         self.apply_short_consent(&order, &mut body)?;
@@ -2834,6 +3047,163 @@ impl SandboxOrderClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn production_cash_list_reserves_all_remaining_requests(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] fund: bool,
+    ) {
+        use nautilus_model::{financial::ExactMoney, identifiers::ClientId};
+
+        use crate::{
+            accounts::{AccountObservation, Holding},
+            order_list,
+            orders::tests::fixture,
+            production_risk,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_with_limits, working_account, working_journal},
+            risk::OrderFunding,
+        };
+
+        let (mut verified, terms) = fixture();
+        let (_, mut snapshot, at) = production_risk::tests::setup();
+        verified.observed_at = at;
+        if fund {
+            verified.manifest.family = InstrumentFamily::Fund;
+        }
+        let client = ClientId::from("TBANK");
+        let account = working_account(true);
+        let (cache, cmd) = order_list::tests::cash_limits(client, terms.instrument, side);
+        let strategy = cmd.strategy_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        drop(working_journal(&path, true));
+        let mut owner = reopen_with_limits(&path, true, strategy, 3, 2, 40);
+        let commands = |owner: &SandboxOrderClient| {
+            order_list::cash_commands(&cache, owner, client, cmd.trader_id, &cmd)
+        };
+        assert!(commands(&owner).is_err());
+        owner.risk.as_mut().unwrap().allow_order_lists = true;
+        let legs: Vec<_> = commands(&owner)
+            .unwrap()
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        assert!(
+            owner
+                .verify_cash_list_scope(terms.instrument, strategy, 3)
+                .is_err()
+        );
+        assert!(
+            owner
+                .verify_cash_list_scope(terms.instrument, StrategyId::from("OTHER-001"), 2)
+                .is_err()
+        );
+        let mut budget = CashListBudget::default();
+        let mut prepared = Vec::new();
+        let rub = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        snapshot.money.push(rub(5_000_000_000_000));
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        snapshot.reported_portfolio_value = Some(rub(5_000_000_000_000));
+
+        if side == OrderSide::Sell {
+            snapshot.holdings.push(Holding {
+                instrument: terms.instrument,
+                uid: "uid".into(),
+                position_uid: "pos".into(),
+                terms_id: "terms".into(),
+                quantity: 40,
+                unblocked: 40,
+                blocked: 0,
+            });
+        }
+
+        for leg in &legs {
+            let mut wire = leg.as_ref().clone();
+            wire.order_init.order_list_id = None;
+            let order =
+                PreparedOrder::from_command("account", &wire, &verified, &terms, at, 1).unwrap();
+            let quote = ProductionOrderPreview {
+                lots: 2,
+                max_lots: 2,
+                funding: OrderFunding::OwnFunds,
+                principal: Money::from("2005 RUB"),
+                accrued_interest: None,
+                commission: Money::from("1 RUB"),
+                estimated_cash_movement: Money::from(if side == OrderSide::Buy {
+                    "2006 RUB"
+                } else {
+                    "2004 RUB"
+                }),
+            };
+            budget.record_estimate(&order, &quote).unwrap();
+            prepared.push(order);
+        }
+        let mut first = prepared.remove(0);
+        first.initial_submission_event(&legs[0], account, None, at);
+        order_list::retain_tail(&mut first, &legs[1..]);
+        first.validate().unwrap();
+        budget.tail = prepared;
+        let check =
+            |owner: &SandboxOrderClient, snapshot: &AccountObservation, budget: &CashListBudget| {
+                owner.check_production_list(strategy, &first, snapshot, at, 1, budget)
+            };
+        check(&owner, &snapshot, &budget).unwrap();
+        let tail = budget.tail.pop().unwrap();
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        budget.tail.push(tail);
+        snapshot.reported_portfolio_value = Some(rub(4_997_000_000_000));
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        snapshot.reported_portfolio_value = Some(rub(5_000_000_000_000));
+
+        if side == OrderSide::Buy {
+            snapshot.reported_cash_exposure_rub_nanos = Some(1);
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            snapshot.reported_cash_exposure_rub_nanos = Some(0);
+            snapshot.money[0] = rub(4_011_999_999_999);
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            snapshot.money[0] = rub(5_000_000_000_000);
+            let limit = owner
+                .risk
+                .as_mut()
+                .unwrap()
+                .profile
+                .limits
+                .get_mut(&terms.instrument)
+                .unwrap();
+            limit.max_position_units = 39;
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            owner
+                .risk
+                .as_mut()
+                .unwrap()
+                .profile
+                .limits
+                .get_mut(&terms.instrument)
+                .unwrap()
+                .max_position_units = 40;
+            let next = legs[1].command_id;
+            let quote = budget.purchases.remove(&next).unwrap();
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            budget.purchases.insert(next, quote);
+        } else {
+            snapshot.holdings[0].quantity = 39;
+            assert!(check(&owner, &snapshot, &budget).is_err());
+            snapshot.holdings[0].quantity = 40;
+        }
+        check(&owner, &snapshot, &budget).unwrap();
+        assert!(owner.journal.pending().is_empty());
+        owner.journal.admit_submit(first.clone()).unwrap();
+        assert!(check(&owner, &snapshot, &budget).is_err());
+        assert!(
+            owner
+                .verify_cash_list_scope(terms.instrument, strategy, 2)
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     fn cash_list_requires_all_fees_and_unblocked_units() {

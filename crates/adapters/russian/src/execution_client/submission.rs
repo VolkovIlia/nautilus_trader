@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    automatic_recovery::SubmissionSnapshot, bracket::CashAdmission,
+    automatic_recovery::SubmissionSnapshot, bracket::CashAdmission, execution::CashSubmissionRisk,
     private_supervisor::PrivateHealth, production_risk::AdmissionDenied,
 };
 
@@ -370,9 +370,13 @@ impl CashBatch {
                     local_cash == broker_cash,
                     "native and broker cash balances disagree"
                 );
-                let estimate = owner
-                    .verify_production_buy_cost(&order, broker_cash.free)
-                    .await?;
+                let estimate = if self.list {
+                    None
+                } else {
+                    owner
+                        .verify_production_buy_cost(&order, broker_cash.free)
+                        .await?
+                };
                 self.financial_source
                     .verify_inventory(owner.journal(), &after, false)?;
                 (order, after, estimate)
@@ -397,7 +401,7 @@ impl CashBatch {
                 (order, after, estimate)
             };
             after.verify_positions(&local_positions)?;
-            if let Some(budget) = budget {
+            if let Some(budget) = &budget {
                 budget.verify_inventory(&order, local_cash.free, &after)?;
             }
             owner
@@ -411,10 +415,10 @@ impl CashBatch {
                 self.health.is_healthy(),
                 "private stream generation lost during admission"
             );
-            Ok::<_, anyhow::Error>((order, after, estimate))
+            Ok::<_, anyhow::Error>((order, after, estimate, budget))
         })
         .await;
-        let (mut order, after, estimate) = match prepared {
+        let (mut order, after, estimate, budget) = match prepared {
             Ok(order) => order,
             Err(e) if self.list => return Err(e),
             Err(e) => {
@@ -453,7 +457,12 @@ impl CashBatch {
             .submit_after_admission(
                 order,
                 self.max_age,
-                Some((cmd.strategy_id, &after, estimate.as_ref())),
+                Some(CashSubmissionRisk {
+                    strategy: cmd.strategy_id,
+                    snapshot: &after,
+                    purchase: estimate.as_ref(),
+                    list: budget.as_ref(),
+                }),
                 || {
                     anyhow::ensure!(
                         self.health.is_healthy(),
@@ -567,11 +576,12 @@ mod tests {
     fn cash_list_restores_only_dispatched_limits_after_restart(
         #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
         #[values(1, 2)] dispatched: usize,
+        #[values(false, true)] production: bool,
     ) {
         let (mut verified, terms) = fixture();
         verified.manifest.family = family;
         let client = ClientId::from("TBANK");
-        let account = recovery::tests::working_account(false);
+        let account = recovery::tests::working_account(production);
         let (cache, cmd) = crate::order_list::tests::cash_pair(client, terms.instrument);
         let trader = cmd.trader_id;
         let legs: Vec<_> = crate::order_list::list_commands(
@@ -599,8 +609,11 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cash.jsonl");
-        let mut journal = OrderJournal::create(&path, "account").unwrap();
-        recovery::tests::retain_cash_baseline(&mut journal);
+        let mut journal = recovery::tests::working_journal(&path, production);
+
+        if !production {
+            recovery::tests::retain_cash_baseline(&mut journal);
+        }
         let mut reports = Vec::new();
 
         for (index, leg) in legs.iter().take(dispatched).enumerate() {
@@ -626,7 +639,11 @@ mod tests {
                 order_date: Some(13.into()),
             };
             reports.push(crate::reports::order_report(account, &order, &obs).unwrap());
-            journal.admit_submit(order).unwrap();
+            if production && index > 0 {
+                journal.admit_production_peer(order).unwrap();
+            } else {
+                journal.admit_submit(order).unwrap();
+            }
             journal.observe(obs).unwrap();
         }
         drop(journal);
@@ -638,7 +655,22 @@ mod tests {
             max_operation_pages: 1,
             instruments: vec![verified],
         };
-        let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+        let reopen = || {
+            if production {
+                let owner = recovery::tests::reopen_with_limits(
+                    &config.journal_path,
+                    true,
+                    cmd.strategy_id,
+                    3,
+                    3,
+                    60,
+                );
+                TBankReconciliationClient::from_owner(client, &config, owner).unwrap()
+            } else {
+                TBankReconciliationClient::new(client, &config).unwrap()
+            }
+        };
+        let adapter = reopen();
         let inner = adapter.inner.clone();
         let mut clock = VirtualClock::new();
         clock.advance_time(15.into(), true);
@@ -722,7 +754,12 @@ mod tests {
                 None,
                 None,
             );
-            let mut journal = OrderJournal::reopen(&config.journal_path, "account").unwrap();
+            let mut journal = OrderJournal::reopen_scoped(
+                &config.journal_path,
+                "account",
+                production.then_some(terms.instrument),
+            )
+            .unwrap();
             let mut resized = legs[0].as_ref().clone();
             resized.command_id = UUID4::new();
             resized.order_init.order_list_id = None;
@@ -773,7 +810,7 @@ mod tests {
             journal.confirm_replace(request).unwrap();
             drop(journal);
 
-            let adapter = TBankReconciliationClient::new(client, &config).unwrap();
+            let adapter = reopen();
             let owner = adapter.inner.try_lock().unwrap();
             let updates = retained_replacement_updates(owner.journal(), request, &order).unwrap();
             assert_eq!(updates.len(), 1);

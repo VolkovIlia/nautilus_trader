@@ -2393,11 +2393,18 @@ struct PyTBankProductionExecutionClientConfig {
     exposure_limits: Option<CashExposureLimits>,
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
+    allow_order_lists: bool,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankProductionExecutionClientConfig {
+    /// Whether this profile explicitly enables production share and fund lists.
+    #[getter]
+    fn allow_order_lists(&self) -> bool {
+        self.allow_order_lists
+    }
+
     /// Derive fixed-grid bar and quote mappings from the verified execution inventory.
     #[expect(
         clippy::needless_pass_by_value,
@@ -2434,7 +2441,7 @@ impl PyTBankProductionExecutionClientConfig {
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1))]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
     fn verify<'py>(
         py: Python<'py>,
@@ -2451,6 +2458,7 @@ impl PyTBankProductionExecutionClientConfig {
         exposure_limits_json: Option<&str>,
         max_working_orders: usize,
         max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let instrument = *order_scope
             .first()
@@ -2467,6 +2475,11 @@ impl PyTBankProductionExecutionClientConfig {
             max_working_orders,
             max_working_orders_per_instrument,
             exposure_limits,
+        )
+        .map_err(to_pyvalue_err)?;
+        crate::production_risk::ProductionAdmissionRisk::validate_lists(
+            allow_order_lists,
+            max_working_orders_per_instrument,
         )
         .map_err(to_pyvalue_err)?;
         if exposure_limits.is_some() && risk.is_none() {
@@ -2516,6 +2529,7 @@ impl PyTBankProductionExecutionClientConfig {
                 exposure_limits,
                 max_working_orders,
                 max_working_orders_per_instrument,
+                allow_order_lists,
             })
         })
     }
@@ -2755,6 +2769,16 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
                 match config.risk {
+                    Some(risk) if config.allow_order_lists => {
+                        Ok(config.execution.with_cash_order_lists(
+                            risk,
+                            config.exposure_limits.ok_or_else(|| {
+                                to_pyvalue_err("missing production list exposure limits")
+                            })?,
+                            config.max_working_orders,
+                            config.max_working_orders_per_instrument,
+                        ))
+                    }
                     Some(risk) => Ok(config.execution.with_instrument_order_limits(
                         risk,
                         config.exposure_limits,

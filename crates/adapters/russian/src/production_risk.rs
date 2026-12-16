@@ -75,6 +75,7 @@ impl CashExposureLimits {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ProductionAdmissionRisk {
+    pub allow_order_lists: bool,
     pub profile: ProductionCashRisk,
     pub exposure: Option<CashExposureLimits>,
     pub max_working_orders: usize,
@@ -113,7 +114,7 @@ pub(crate) struct PurchaseBudget {
 }
 
 /// Bind the verified broker estimate to exactly one prepared request.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct PurchaseCost {
     pub request: nautilus_core::UUID4,
     debit: i128,
@@ -144,6 +145,14 @@ impl PurchaseCost {
 }
 
 impl ProductionAdmissionRisk {
+    pub(crate) fn validate_lists(enabled: bool, per_instrument: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !enabled || per_instrument >= 2,
+            "production order lists require at least two working orders per instrument"
+        );
+        Ok(())
+    }
+
     pub(crate) fn validate_capacity(
         total: usize,
         per_instrument: usize,
@@ -223,7 +232,11 @@ impl ProductionAdmissionRisk {
 }
 
 impl ProductionCashRisk {
-    fn check_equity(&self, snapshot: &AccountObservation, fee: i128) -> anyhow::Result<()> {
+    pub(crate) fn check_equity(
+        &self,
+        snapshot: &AccountObservation,
+        fee: i128,
+    ) -> anyhow::Result<()> {
         let equity = snapshot
             .reported_portfolio_value
             .as_ref()
@@ -317,7 +330,7 @@ impl ProductionCashRisk {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_core::UUID4;
     use nautilus_model::{financial::ExactMoney, identifiers::ClientOrderId};
     use rust_decimal::Decimal;
@@ -333,7 +346,7 @@ mod tests {
         },
     };
 
-    fn setup() -> (ProductionCashRisk, AccountObservation, UnixNanos) {
+    pub(crate) fn setup() -> (ProductionCashRisk, AccountObservation, UnixNanos) {
         let order = prepared();
         let strategy = StrategyId::from("CASH-001");
         let start = 21 * 3600;
@@ -523,6 +536,7 @@ mod tests {
             exposure: None,
             max_working_orders: 1,
             max_working_orders_per_instrument: 1,
+            allow_order_lists: false,
         };
         snapshot
             .reported_portfolio_value
@@ -673,6 +687,7 @@ mod tests {
             profile: profile.clone(),
             max_working_orders: 1,
             max_working_orders_per_instrument: 1,
+            allow_order_lists: false,
             exposure: Some(CashExposureLimits {
                 max_purchase_rub_nanos: 1,
                 max_gross_exposure_rub_nanos: 1,

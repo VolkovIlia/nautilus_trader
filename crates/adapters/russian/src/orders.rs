@@ -818,7 +818,10 @@ impl PreparedOrder {
                         || (self.reduction.is_none()
                             && self.instruction == OrderInstruction::LimitDay))
                     && (event.account_id == Environment::Sandbox.account_id(&self.account)?
-                        || (self.direct_submission.is_some()
+                        || ((self.direct_submission.is_some()
+                            || self.list_submission.is_some()
+                                && self.price_unit == PriceUnit::Currency
+                                && self.production_bond_nominal.is_none())
                             && event.account_id
                                 == Environment::Production.account_id(&self.account)?
                             && self.instruction == OrderInstruction::LimitDay

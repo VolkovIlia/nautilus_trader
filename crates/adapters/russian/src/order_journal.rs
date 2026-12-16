@@ -2634,7 +2634,9 @@ impl OrderJournal {
 
                 if initial.list_submission().is_some() {
                     anyhow::ensure!(
-                        self.production_instrument.is_none()
+                        (self.production_instrument.is_none()
+                            || self.production_scope.contains(&initial.instrument())
+                                && initial.production_bond_nominal().is_none())
                             && order.lots() == initial.lots()
                             && order.terms_id() == initial.terms_id(),
                         "replacement changes retained list size or terms"

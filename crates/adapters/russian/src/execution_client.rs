@@ -1819,7 +1819,9 @@ impl ExecutionClient for TBankReconciliationClient {
             .as_ref()
             .context("read-only reconciliation mode")?;
         anyhow::ensure!(
-            self.production_order_scope.is_none()
+            self.production_order_scope
+                .as_ref()
+                .is_none_or(|scope| scope.contains(&cmd.instrument_id))
                 && self
                     .instruments
                     .iter()
@@ -1830,19 +1832,13 @@ impl ExecutionClient for TBankReconciliationClient {
                                 InstrumentFamily::Share | InstrumentFamily::Fund
                             )
                     ),
-            "cash lists require a verified sandbox share or fund"
+            "cash lists require a verified share or fund in scope"
         );
         let commands = {
             let cache = mode.cache.try_borrow()?;
             let owner = self.inner.try_lock()?;
-            let commands = crate::order_list::list_commands(
-                &cache,
-                owner.environment(),
-                self.id,
-                mode.trader,
-                cmd.instrument_id,
-                &cmd,
-            )?;
+            let commands =
+                crate::order_list::cash_commands(&cache, &owner, self.id, mode.trader, &cmd)?;
             anyhow::ensure!(
                 commands.iter().all(|leg| owner
                     .journal()
@@ -2390,10 +2386,10 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         let owner = self.inner.try_lock()?;
         anyhow::ensure!(
-            owner.environment() == crate::tbank::Environment::Sandbox
-                && order.order_list_id().is_some()
-                && order.contingency_type().is_none(),
-            "expected independent sandbox limit"
+            order.order_list_id().is_some()
+                && order.contingency_type().is_none()
+                && report.account_id == self.account,
+            "expected independent cash limit for this account"
         );
         crate::recovery::retained_submission(owner.journal(), order, report)
     }
@@ -3268,9 +3264,47 @@ impl TBankProductionExecutionConfig {
         max_working_orders: usize,
         max_working_orders_per_instrument: usize,
     ) -> Box<dyn ClientConfig> {
+        self.profiled_orders(
+            profile,
+            exposure,
+            max_working_orders,
+            max_working_orders_per_instrument,
+            false,
+        )
+    }
+
+    /// Opt in to sequential production DAY limit lists for shares and funds.
+    /// Both working order limits must allow at least two orders. Each dispatch
+    /// checks the entire remaining list against the account and exposure limits.
+    #[must_use]
+    pub fn with_cash_order_lists(
+        self,
+        profile: ProductionCashRisk,
+        exposure: crate::production_risk::CashExposureLimits,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+    ) -> Box<dyn ClientConfig> {
+        self.profiled_orders(
+            profile,
+            Some(exposure),
+            max_working_orders,
+            max_working_orders_per_instrument,
+            true,
+        )
+    }
+
+    fn profiled_orders(
+        self,
+        profile: ProductionCashRisk,
+        exposure: Option<crate::production_risk::CashExposureLimits>,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
+    ) -> Box<dyn ClientConfig> {
         Box::new(ProfiledProductionConfig {
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
+                allow_order_lists,
                 profile,
                 exposure,
                 max_working_orders,
@@ -3345,6 +3379,10 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 risk.max_working_orders,
                 risk.max_working_orders_per_instrument,
                 risk.exposure,
+            )?;
+            crate::production_risk::ProductionAdmissionRisk::validate_lists(
+                risk.allow_order_lists,
+                risk.max_working_orders_per_instrument,
             )?;
         }
         let scope = scope.into_iter().collect::<HashSet<_>>();

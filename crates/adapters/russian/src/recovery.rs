@@ -1682,6 +1682,7 @@ pub(crate) mod tests {
                 .collect(),
         };
         let risk = ProductionAdmissionRisk {
+            allow_order_lists: false,
             profile,
             exposure: Some(CashExposureLimits {
                 max_purchase_rub_nanos: 2_010_000_000_000,

@@ -1297,8 +1297,17 @@ Use the standard `Strategy.submit_order_list` API to send independent DAY
 limits in the sandbox. Use the cash client for shares and funds and the
 single-instrument class client for futures, options, bonds, currencies
 and metals. All orders must use the same strategy, instrument, side and
-execution client. Omit the position target and algorithm. Production
-routes reject direct lists.
+execution client. Omit the position target and algorithm.
+
+In production, only shares and funds support this route. Explicitly
+[enable cash lists](README.md#production-cash-admission) with a scoped
+daily risk profile, portfolio exposure limits and order count limits.
+Before each dispatch the client counts both working and remaining orders.
+It checks each purchase cap, combined gross exposure, aggregate position
+size, available cash and the equity floor after commissions. Only the
+remaining orders need new reservations. Unconfirmed orders prevent
+continuation. Journal recovery works with list submission disabled.
+Broker acceptance and recovery of a production list remain unverified.
 
 Shares and funds require a reconciled spot baseline and an open session.
 The cash client requests a broker estimate for each remaining limit and
@@ -1323,7 +1332,8 @@ its own broker request ID. The next order waits for the node to apply
 the previous acceptance or fill and checks the account and working orders
 against a fresh broker observation. The class client uses the five-second
 lifecycle poll. While a cash list waits for a reservation, the sandbox
-cash client checks recovery once per second. The whole list must still be
+cash client checks recovery once per second. The production client checks
+every three seconds. The whole list must still be
 within the configured observation age at admission of each leg.
 
 A list can have a partially submitted result. A failure stops subsequent

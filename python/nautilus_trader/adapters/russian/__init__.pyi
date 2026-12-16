@@ -407,6 +407,8 @@ class TBankOrderJournal:
 @typing.final
 class TBankProductionExecutionClientConfig:
     @property
+    def allow_order_lists(self) -> bool: ...
+    @property
     def equity_order_scope(self) -> list[model.InstrumentId]: ...
     @property
     def authorized_strategy_id(self) -> model.StrategyId | None: ...
@@ -428,6 +430,8 @@ class TBankProductionExecutionClientConfig:
         exposure_limits_json: str | None = None,
         max_working_orders: int = 1,
         max_working_orders_per_instrument: int = 1,
+        *,
+        allow_order_lists: bool = False,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def opening_order_status_report(
         self,

@@ -659,6 +659,20 @@ Orders must have the same side. Purchases count held units plus all working
 buys against the position cap. Sales in aggregate must be covered by holdings.
 A replacement counts the revised quantity once in place of its original.
 
+To enable `Strategy.submit_order_list` for production shares and funds,
+call `with_cash_order_lists(profile, limits, total, per_instrument)` in
+Rust. In Python, set `allow_order_lists=True` in
+`TBankProductionExecutionClientConfig.verify` with `risk_profile_json`,
+`exposure_limits_json`, `max_working_orders` and
+`max_working_orders_per_instrument`. Both counts must be at least two.
+The default is off, including profiles that allow several standalone orders.
+A group uses independent same-side DAY limits on one instrument. Each
+submission requires fresh capacity for all remaining orders and the
+broker's estimate of their fees. A later refusal can leave earlier limits
+working. See [order list recovery](PARITY.md#direct-order-lists-at-t-bank)
+before retrying an interrupted submission. Production list execution
+still requires broker validation.
+
 Wait for acceptance and a synchronized wallet before submitting
 another order. The client quotes every working buy again before adding or
 replacing a purchase. Combined estimated debits must fit total funds and
