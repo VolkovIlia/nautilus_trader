@@ -4444,6 +4444,61 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn submitted_bracket_rechecks_original_exit_instructions(#[values(1, 2)] leg: usize) {
+        use nautilus_model::orders::stubs::TestOrderEventStubs;
+
+        let (_, terms) = fixture();
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let orders = cash_bracket(
+            terms.instrument,
+            Rc::new(RefCell::new(VirtualClock::new())),
+            None,
+        );
+        let mut parent = orders[0].clone();
+        let submitted = TestOrderEventStubs::submitted(&parent, account);
+        parent.apply(submitted.clone()).unwrap();
+        let OrderEventAny::Submitted(event) = submitted else {
+            unreachable!()
+        };
+        let entry = BracketSubmission {
+            list: parent.order_list_id().unwrap(),
+            exits: [1, 2].map(|i| BracketExit::from_order(&orders[i]).unwrap()),
+            event,
+        };
+        let original = orders[leg].init_event();
+        let verify = |init| {
+            let mut cache = Cache::default();
+            let exit = OrderAny::try_from(init).unwrap();
+            assert_eq!(
+                BracketExit::from_order(&exit).unwrap(),
+                entry.exits[leg - 1]
+            );
+
+            for child in [exit, orders[3 - leg].clone()] {
+                cache.add_order(child, None, Some(client), false).unwrap();
+            }
+            crate::bracket::verify_bracket_entry(&entry, &parent, &cache, client, account)
+        };
+        verify(original.clone()).unwrap();
+        let mut invalid = original.clone();
+        invalid.reduce_only = false;
+        assert!(verify(invalid).is_err());
+        let mut invalid = original.clone();
+        invalid.linked_order_ids = Some(vec![parent.client_order_id()]);
+        assert!(verify(invalid).is_err());
+        let mut invalid = original.clone();
+        invalid.trigger_instrument_id = Some(InstrumentId::from("OTHER.MOEX"));
+        assert!(verify(invalid).is_err());
+        let mut invalid = original.clone();
+        invalid.order_side = OrderSide::Buy;
+        assert!(verify(invalid).is_err());
+        let mut invalid = original.clone();
+        invalid.quantity = Quantity::from(10);
+        assert!(verify(invalid).is_err());
+    }
+
+    #[rstest::rstest]
     fn recover_replaced_limit_without_original_acceptance(#[values(false, true)] bracket: bool) {
         let (verified, terms) = fixture();
         let limit = Price::from("100.25");

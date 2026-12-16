@@ -370,14 +370,34 @@ pub(crate) fn verify_bracket_entry(
     client: ClientId,
     account: AccountId,
 ) -> anyhow::Result<()> {
-    for retained in entry.exits {
+    // Validate the original instructions even after a fill. A child may have
+    // been resized or released as a market order since initialization.
+    let [first, second] = entry.exits;
+    for (retained, sibling) in [(first, second.id), (second, first.id)] {
         let id = retained.id;
         let exit = cache.try_order_owned(&id)?;
+        let init = exit.init_event();
         anyhow::ensure!(
             cache.client_id(&id) == Some(&client)
                 && orders::BracketExit::from_order(&exit)? == retained
-                && exit.init_event().parent_order_id == Some(order.client_order_id())
-                && exit.init_event().order_list_id == Some(entry.list)
+                && init.parent_order_id == Some(order.client_order_id())
+                && init.order_list_id == Some(entry.list)
+                && init.contingency_type == Some(ContingencyType::Oco)
+                && init.linked_order_ids.as_deref() == Some(&[sibling][..])
+                && init.order_side == OrderSide::Sell
+                && init.quantity == order.init_event().quantity
+                && init.time_in_force == TimeInForce::Day
+                && init.reduce_only
+                && !init.post_only
+                && !init.quote_quantity
+                && !init.reconciliation
+                && init.expire_time.is_none()
+                && init.exec_algorithm_id.is_none()
+                && init.exec_spawn_id.is_none()
+                && init.exec_algorithm_params.is_none()
+                && init
+                    .trigger_instrument_id
+                    .is_none_or(|v| v == order.instrument_id())
                 && exit.trader_id() == order.trader_id()
                 && exit.strategy_id() == order.strategy_id()
                 && exit.instrument_id() == order.instrument_id(),

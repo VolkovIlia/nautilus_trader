@@ -20,7 +20,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
-| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Verify amended bracket exits, take-profit release and broker partial fills for OCO. Production contingent orders, OUO and broker-side lists remain unsupported.                                          |
+| OrderEmulator      | [Native release checks](src/orders.rs) cover local OCO pairs, [cash brackets](src/bracket.rs), partial OTO recovery, stops and risk denial.                                               | Verify amended bracket exits and broker partial fills for OCO.                      Production contingent orders, OUO and broker-side lists remain unsupported.                                          |
 | LiveNode           | Native data and execution factories are registered for Rust and Python. Production requires live mode, risk checks and startup reconciliation.                                            | Verify long-running operation on the candidate build, resubscription, shared persistent state and account recovery under real failure conditions.                                                        |
 
 ## Native data configuration
@@ -2100,6 +2100,13 @@ the initialized parent, startup requires the two original held exits and a
 matching broker report. Recovery replays the submission without issuing a
 second buy. Earlier journals lack this evidence and cannot repair that gap.
 
+Startup checks the original instructions of both exits even if the entry
+has filled. The exits must still identify each other as OCO siblings under
+the same parent and list. Each must have started as a reduce-only DAY sale
+for the original entry quantity, triggered by the same instrument. This
+check uses the initialization events so an authorized resize or conversion
+to a market order does not invalidate the original protection.
+
 During a hold the broker has no protective order. If the feed stops, release
 can be delayed indefinitely. Readiness does not reserve the account. RiskEngine
 and the client repeat their admission checks after release, and changes in
@@ -2114,8 +2121,7 @@ above the bid and below the buy limit. After the entry filled, both exits
 were emulated. The next eligible quote released the stop as a reduce-only
 market sell. Its fill closed the position and canceled the local
 market-if-touched sibling. Only the entry and the stop reached the broker.
-This scenario exercises a trigger already crossed on activation. It does
-not establish take-profit execution or behavior on partial broker fills.
+This scenario exercises a trigger already crossed on activation.
 
 The fill and sibling cancellation can precede the final reported balance.
 In particular, zero open positions and zero locked cash can coincide with
@@ -2124,8 +2130,16 @@ against both fills and commissions before using the proceeds.
 In this run, LiveNode stopped before the final balance update. After
 restart with the retained journal and PostgreSQL cache, the strategy
 observed the broker's final balance, a flat position and both fills.
-The persisted order events were unchanged. Restart with an open position
-and two held exits still needs broker verification.
+The persisted order events were unchanged.
+
+A second OBLG run stopped after a one-lot market buy with both exits
+emulated. The sandbox confirmed the open position and no broker orders.
+On restart, the emulator restored the quote subscription without a
+strategy subscription. With the bid already above the take-profit trigger,
+a fresh quote released the market-if-touched exit. Its fill closed the
+position and canceled the local stop. The reported cash matched the two
+fills and both commissions. Neither run tested a partial broker fill or
+an amended entry. Local protection is inactive while the node is down.
 
 ## Execution boundaries
 
