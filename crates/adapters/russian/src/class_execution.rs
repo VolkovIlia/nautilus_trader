@@ -50,7 +50,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    class_recovery::{ClassCut, ClassScope, clock},
+    class_recovery::{ClassCut, ClassRefresh, ClassScope, clock},
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
@@ -412,7 +412,12 @@ impl ClassExecutionClient {
     async fn cut(&self) -> anyhow::Result<ClassCut> {
         let cut = self
             .scope
-            .reconcile(&self.client, &mut *self.owner.lock().await, self.account)
+            .reconcile(
+                &self.client,
+                &mut *self.owner.lock().await,
+                self.account,
+                ClassRefresh::Full,
+            )
             .await?;
 
         if let Some(retained) = self.get_account().and_then(|account| account.last_event()) {
@@ -897,6 +902,11 @@ impl LifecyclePoll {
             30_000_000_000
         };
         self.next.set(now.saturating_add(interval));
+        let refresh = if admission == ClassAdmission::Ready && self.requested_at.get().is_none() {
+            ClassRefresh::Current
+        } else {
+            ClassRefresh::Full
+        };
         let (send_cut, receive_cut) = tokio::sync::oneshot::channel();
         let client = self.client.clone();
         let mut scope = self.scope.clone();
@@ -914,7 +924,7 @@ impl LifecyclePoll {
                         retain_bond_reference(&bond_reference, &scope.verified)?;
                     }
                     let mut owner = owner.try_lock().context("sandbox order lane busy")?;
-                    scope.reconcile(&client, &mut owner, account).await
+                    scope.reconcile(&client, &mut owner, account, refresh).await
                 }
                 .await;
                 let _ = send_cut.send(result);
@@ -1370,7 +1380,7 @@ impl ExecutionClient for ClassExecutionClient {
         }
         let cut = self
             .scope
-            .reconcile(&self.client, &mut owner, self.account)
+            .reconcile(&self.client, &mut owner, self.account, ClassRefresh::Full)
             .await?;
         let state = cut.account_state(self.account, &self.scope);
         let account = match self.scope.account_type() {
@@ -2742,7 +2752,10 @@ async fn publish_order(
     let mut last = None;
 
     for _ in 0..6 {
-        match scope.reconcile(client, owner, account).await {
+        match scope
+            .reconcile(client, owner, account, ClassRefresh::Current)
+            .await
+        {
             Ok(cut) => {
                 let state = cut.account_state(account, scope);
                 let report = cut

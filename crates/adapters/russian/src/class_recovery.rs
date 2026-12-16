@@ -26,11 +26,35 @@ use crate::{
     execution::SandboxOrderClient,
     lifecycle::{self, ACCOUNT_EVIDENCE},
     order_journal::OrderJournal,
-    orders::{BrokerOrderStatus, OrderInstruction, PreparedOrder},
+    orders::{BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::{self, SandboxSettlement},
     tbank::TBankClient,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ClassRefresh {
+    Full,
+    Current,
+}
+
+impl ClassRefresh {
+    // The active inventory is independently checked on both sides of the
+    // cut. Only a dated cancellation without any economic effect is final
+    // enough to reuse between full broker reads.
+    fn needs_read(self, latest: Option<&BrokerOrderObservation>) -> bool {
+        matches!(self, Self::Full)
+            || !latest.is_some_and(|obs| {
+                obs.status == BrokerOrderStatus::Cancelled
+                    && obs.order_date.is_some()
+                    && obs.lots_executed == 0
+                    && obs.stages.is_empty()
+                    && obs
+                        .actual_commission
+                        .is_none_or(|fee| fee.amount_nanos == 0)
+            })
+    }
+}
 
 pub(crate) struct ClassCut {
     pub orders: Vec<OrderStatusReport>,
@@ -413,6 +437,7 @@ impl ClassScope {
         client: &TBankClient,
         owner: &mut SandboxOrderClient,
         account: AccountId,
+        refresh: ClassRefresh,
     ) -> anyhow::Result<ClassCut> {
         owner.journal().require_consistent_executions()?;
         let verified = std::slice::from_ref(&self.verified);
@@ -470,8 +495,20 @@ impl ClassScope {
         }
         let mut matched_ids = HashSet::new();
 
-        for observation in owner.recover_class_orders(&requests).await? {
-            let request = observation.request_id;
+        let reads: Vec<_> = requests
+            .iter()
+            .copied()
+            .filter(|id| refresh.needs_read(owner.journal().latest(*id)))
+            .collect();
+        owner.recover_class_orders(&reads).await?;
+
+        // Preserve the complete, deterministic report sequence, including
+        // earlier cancellations with their original broker observation times.
+        for request in requests {
+            let observation = owner
+                .journal()
+                .latest(request)
+                .context("missing class order after recovery")?;
             let working = active.contains(&request.to_string());
             let order = owner
                 .journal()
@@ -482,7 +519,7 @@ impl ClassScope {
                     && if working {
                         reserved_orders
                             .get(&request)
-                            .is_some_and(|prior| same_working_order(prior, &observation))
+                            .is_some_and(|prior| same_working_order(prior, observation))
                             && (observation.status == BrokerOrderStatus::Partial
                                 || (observation.status == BrokerOrderStatus::New
                                     && observation
@@ -493,7 +530,7 @@ impl ClassScope {
                     },
                 "scoped class order changed or belongs to another instrument"
             );
-            orders.push(reports::order_report(account, order, &observation)?);
+            orders.push(reports::order_report(account, order, observation)?);
             if observation.lots_executed == 0 {
                 continue;
             }
@@ -535,7 +572,7 @@ impl ClassScope {
                 let (flow, stages) = proof.working_execution(
                     account,
                     order,
-                    &observation,
+                    observation,
                     &self.verified,
                     &retained,
                 )?;
@@ -1354,6 +1391,50 @@ mod tests {
         assert!(check(-2, Some(guarantee), ClassReservation::Cover { units: 3 }).is_err());
         assert!(sale.combine(cover).is_err());
         assert!(sale.combine(ClassReservation::Sell { units: 1 }).is_err());
+    }
+
+    #[rstest]
+    fn class_refresh_reuses_only_dated_empty_cancellations() {
+        let cancelled = BrokerOrderObservation {
+            request_id: UUID4::new(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Cancelled,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        assert!(ClassRefresh::Full.needs_read(Some(&cancelled)));
+        assert!(!ClassRefresh::Current.needs_read(Some(&cancelled)));
+        assert!(ClassRefresh::Current.needs_read(None));
+
+        for status in [
+            BrokerOrderStatus::New,
+            BrokerOrderStatus::Partial,
+            BrokerOrderStatus::Filled,
+            BrokerOrderStatus::Rejected,
+        ] {
+            let other = BrokerOrderObservation {
+                status,
+                ..cancelled.clone()
+            };
+            assert!(ClassRefresh::Current.needs_read(Some(&other)));
+        }
+
+        let mut changed = cancelled.clone();
+        changed.order_date = None;
+        assert!(ClassRefresh::Current.needs_read(Some(&changed)));
+        changed = cancelled.clone();
+        changed.lots_executed = 1;
+        assert!(ClassRefresh::Current.needs_read(Some(&changed)));
+        changed = cancelled;
+        changed.actual_commission = Some(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 1,
+        });
+        assert!(ClassRefresh::Current.needs_read(Some(&changed)));
     }
 
     #[rstest]

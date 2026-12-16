@@ -2456,6 +2456,13 @@ Each restart repeats these checks. A mismatch stops startup before the
 strategy runs. The execution adapter checks client, account and venue
 identity before LiveNode reconciles the report.
 
+During routine sandbox class checks and order commands, the client can
+reuse a dated cancellation from the journal when there are no executed
+lots, trade stages or nonzero fees. The report retains its observation
+time. Working inventory, account operations, positions and balances
+still require fresh broker reads. Startup, mass status and recovery
+after an uncertain command reread the entire order history.
+
 In the T-Bank sandbox, LiveNode recovered two simultaneous one-lot OFZ
 26238 DAY buys with a combined reservation of 974.9245 RUB. Cancelling
 the first left the second open with 486.962 RUB blocked. After another

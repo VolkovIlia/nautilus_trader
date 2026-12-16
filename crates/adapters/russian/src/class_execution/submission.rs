@@ -450,7 +450,7 @@ impl Batch {
         command_time_left(self.command_at, clock(), self.scope.max_age_ns)?;
         let cut = self
             .scope
-            .reconcile(&self.client, owner, self.account)
+            .reconcile(&self.client, owner, self.account, ClassRefresh::Current)
             .await?;
         snapshot.verify(&cut)?;
 

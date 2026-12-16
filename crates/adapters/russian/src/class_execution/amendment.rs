@@ -352,7 +352,9 @@ impl Worker {
         let cached = &group[0];
         let cmd = &commands[0];
         command_time_left(cmd.ts_init, clock(), scope.max_age_ns)?;
-        let cut = scope.reconcile(client, owner, account).await?;
+        let cut = scope
+            .reconcile(client, owner, account, ClassRefresh::Current)
+            .await?;
         cut.verify_evidence(native)?;
         anyhow::ensure!(
             cut.units == units && cut.balances == native.balances,
@@ -487,7 +489,9 @@ impl Worker {
             .latest(request)
             .is_some_and(|obs| obs.lots_executed == 0)
         {
-            let after = scope.reconcile(client, owner, account).await?;
+            let after = scope
+                .reconcile(client, owner, account, ClassRefresh::Current)
+                .await?;
             let report = after
                 .orders
                 .iter()
