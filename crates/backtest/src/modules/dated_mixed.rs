@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::Context;
 use nautilus_common::{
-    cache::{Cache, MixedOrderMirrorCheckpoint},
+    cache::{Cache, MixedOrderMirrorCheckpoint, netting_position_id},
     messages::execution::{
         CancelOrder, ModifyOrder, SubmitOrder,
         bond::{BondCommandClock, BondCommandLane},
@@ -132,10 +132,22 @@ pub enum MixedRuntimeTreatment {
     },
 }
 
-// A list without an explicit position opens an independent cycle per leg.
-// Use the same key during reservation and native cache publication.
-fn list_position(id: ClientOrderId) -> anyhow::Result<PositionId> {
-    Ok(PositionId::new_checked(format!("P-{id}"))?)
+// Reserve and publish the same native identity. Independent list legs
+// keep their own cycles, while single orders share the NETTING cycle.
+fn implicit_position(
+    instrument: InstrumentId,
+    strategy: StrategyId,
+    order: ClientOrderId,
+    listed: bool,
+) -> anyhow::Result<PositionId> {
+    if listed {
+        return Ok(PositionId::new_checked(format!("P-{order}"))?);
+    }
+    anyhow::ensure!(
+        !strategy.is_external(),
+        "external mixed orders require an explicit position"
+    );
+    Ok(netting_position_id(instrument, strategy))
 }
 
 pub(crate) struct MixedRuntimeInstruction<'a> {
@@ -3775,12 +3787,20 @@ impl DatedMixedModule {
             for event in &events {
                 if let OrderEventAny::Accepted(accepted) = event
                     && cache.position_id(&accepted.client_order_id).is_none()
-                    && cache
-                        .order(&accepted.client_order_id)
-                        .is_some_and(|order| order.order_list_id().is_some())
                 {
+                    let listed = cache
+                        .order(&accepted.client_order_id)
+                        .context("missing accepted mixed order")?
+                        .order_list_id()
+                        .is_some();
+                    let position = implicit_position(
+                        accepted.instrument_id,
+                        accepted.strategy_id,
+                        accepted.client_order_id,
+                        listed,
+                    )?;
                     cache.add_position_id(
-                        &list_position(accepted.client_order_id)?,
+                        &position,
                         &accepted.instrument_id.venue,
                         &accepted.client_order_id,
                         &accepted.strategy_id,
@@ -4020,11 +4040,18 @@ impl DatedMixedModule {
                 .collateral(&state.committed.projection, &self.book, at)?;
         let mut next = state.committed.clone();
         let mut notionals = Vec::with_capacity(instructions.len());
+        let mut reduction = None;
 
         // Stage in command order against one private ledger. No wallet,
         // notification or rate capacity changes until every child validates.
         for item in instructions {
-            notionals.push(self.stage_instruction(lane, item, &state.committed, &mut next, at)?);
+            let (notional, dated) =
+                self.stage_instruction(lane, item, &state.committed, &mut next, at)?;
+            notionals.push(notional);
+
+            if dated.order_init.reduce_only {
+                reduction = Some(dated);
+            }
         }
         let mirror = self.runtime_cache.borrow();
         let allowed = mirror.as_ref().map(|mirror| mirror.ids.as_slice());
@@ -4055,9 +4082,9 @@ impl DatedMixedModule {
         } else {
             let notional = notionals[0];
 
-            if command.order_init.reduce_only {
+            if let Some(reduction) = reduction {
                 risk.admit_mixed_runtime_reduction(
-                    command,
+                    &reduction,
                     &state.committed.projection,
                     at,
                     &prior,
@@ -4090,7 +4117,7 @@ impl DatedMixedModule {
         committed: &Ledger,
         next: &mut Ledger,
         at: UnixNanos,
-    ) -> anyhow::Result<ExactMoney> {
+    ) -> anyhow::Result<(ExactMoney, SubmitOrder)> {
         let command = &item.command;
         let modification = item.modification;
         let (treatment, fee_bound) = item.evidence.clone();
@@ -4213,17 +4240,35 @@ impl DatedMixedModule {
         // The financial lanes consume individual GTD reservations. Keep the
         // original list and DAY instructions in the native cache and callbacks.
         let mut dated = command.clone();
-        if dated.order_init.order_list_id.take().is_some() && dated.position_id.is_none() {
-            let position = list_position(dated.client_order_id)?;
+        let listed = dated.order_init.order_list_id.take().is_some();
+        if dated.position_id.is_none() {
+            anyhow::ensure!(modification.is_none(), "missing original mixed position");
             let cache = mirror
                 .as_ref()
-                .context("missing mixed list cache")?
+                .context("missing mixed position cache")?
                 .cache
                 .try_borrow()?;
-            anyhow::ensure!(
-                modification.is_none() && cache.orders_for_position(&position).is_empty(),
-                "mixed list position already in use"
-            );
+            let position = implicit_position(
+                dated.instrument_id,
+                dated.strategy_id,
+                dated.client_order_id,
+                listed,
+            )?;
+            let previous = cache.orders_for_position(&position);
+            if listed {
+                anyhow::ensure!(previous.is_empty(), "mixed list position already in use");
+            } else {
+                anyhow::ensure!(
+                    previous
+                        .iter()
+                        .all(|order| order.instrument_id() == dated.instrument_id
+                            && order.strategy_id() == dated.strategy_id
+                            && order.trader_id() == dated.trader_id
+                            && cache.client_id(&order.client_order_id()).copied()
+                                == dated.client_id),
+                    "mixed netting position owner mismatch"
+                );
+            }
             dated.position_id = Some(position);
         }
 
@@ -4404,7 +4449,7 @@ impl DatedMixedModule {
             };
             self.observe(next, &id, at, transition)?;
         }
-        Ok(notional)
+        Ok((notional, dated))
     }
 
     pub(crate) fn stage_runtime_cancel(

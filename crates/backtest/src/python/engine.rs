@@ -388,7 +388,7 @@ impl PyBacktestEngine {
     }
 
     /// Adds a native mixed strategy venue using data-only historical policies.
-    /// The strategy submits explicit-position DAY or GTD limit orders.
+    /// Single DAY and GTD limits default to the strategy's NETTING position.
     #[pyo3(name = "add_mixed_strategy_replay_json")]
     fn py_add_mixed_strategy_replay_json(
         &mut self,
@@ -3033,6 +3033,41 @@ for chunk in (None, 1):
     finally:
         node.dispose()
 
+class NettingStrategy(CatalogStrategy):
+    def place_orders(self):
+        for instrument, price in zip(instruments, prices):
+            order = self.order_factory.limit(instrument, buy, quantity, price, **duration(7))
+            self.submit_order(order)
+
+node, netting = scheduled_node("netting", 1, NettingStrategy, signals, chunk_size=1, dispose_on_completion=False)
+result, = node.run()
+assert netting.fills == expected_fills
+check_quantities(netting)
+assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
+for order in netting.cache.orders():
+    assert str(netting.cache.position_id(order.client_order_id)) == f"{order.instrument_id}-{netting.strategy_id}"
+node.dispose()
+
+class CollisionStrategy(MixedStrategy):
+    def on_time_event(self, event):
+        stock = self.order_factory.limit(instruments[0], buy, quantity, prices[0], **duration(7))
+        bond = self.order_factory.limit(instruments[1], buy, quantity, prices[1], **duration(7))
+        self.submit_order(stock, position_id=positions[1])
+        self.submit_order(bond)
+
+    def on_order_denied(self, event):
+        self.rejection = (event.client_order_id, str(event.reason))
+
+if day:
+    node, collision = scheduled_node("conflict", 1, CollisionStrategy, dispose_on_completion=False)
+    node.run()
+    denied, reason = collision.rejection
+    assert "mixed netting position owner mismatch" in reason, reason
+    assert collision.cache.position_id(denied) is None
+    assert collision.accepted == [str(instruments[0])]
+    assert collision.portfolio.is_net_flat(instruments[1])
+    node.dispose()
+
 for invalid_config in (
     {"data": [internal_bar]},
     {"data": signals, "mixed_checkpoint_at": 4},
@@ -3078,16 +3113,27 @@ class ShortStrategy(MixedStrategy):
         super().on_start()
         self.fill_quantities = []
         self.fill_pnls = []
+        self.denied = []
         self.clock.set_time_alert_ns("cover", 9)
+
+    def on_order_denied(self, event):
+        self.denied.append((event.client_order_id, str(event.reason)))
 
     def on_time_event(self, event):
         closing = event.name == "cover"
+        if closing and self.implicit:
+            oversized = self.order_factory.limit(instruments[2], buy, twice, close_limit,
+                reduce_only=True, **duration(10))
+            self.submit_order(oversized)
         order = self.order_factory.limit(instruments[2], buy if closing else sell, quantity,
             close_limit if closing else prices[2], reduce_only=closing,
             **duration(10 if closing else 7))
-        self.submit_order(order, position_id=positions[2])
+        if self.implicit:
+            self.submit_order(order)
+        else:
+            self.submit_order(order, position_id=positions[2])
 
-def run_short(start, **kwargs):
+def run_short(start, implicit=False, **kwargs):
     config = BacktestRunConfig(
         id="short", venues=[], data=[], start=start, end=10, raise_exception=True,
         mixed_strategy=(short_json, definitions), dispose_on_completion=False, **kwargs,
@@ -3097,24 +3143,32 @@ def run_short(start, **kwargs):
     if "mixed_resume" in kwargs:
         node.set_trading_state("short", reducing)
     strategy = ShortStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy.implicit = implicit
     node.add_strategy("short", strategy)
     result, = node.run()
     assert len(strategy.accepted) == len(strategy.fills) == 2
     assert strategy.portfolio.is_completely_net_flat()
     assert strategy.portfolio.equity(account_id=mixed_account)[reporting_currency].as_decimal() == 898
+    if implicit:
+        (rejected, reason), = strategy.denied
+        assert "reduce-only" in reason, reason
+        assert strategy.cache.position_id(rejected) is None
+        assert [str(strategy.cache.position_id(o.client_order_id)) for o in strategy.cache.orders()
+                if o.client_order_id != rejected] == [f"{instruments[2]}-{strategy.strategy_id}"] * 2
     return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
 
-node, short, expected_short = run_short(1, mixed_checkpoint_at=4)
-assert short.fill_quantities == [-1, 0]
-saved, fingerprint = node.take_mixed_strategy_checkpoint("short")
-node.dispose()
-node, covered, replayed = run_short(4, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
-assert node.get_trading_state("short") == reducing
-assert covered.opening_quantities == [0, 0, -1, 0]
-assert covered.fill_quantities == [0]
-assert covered.fills == short.fills
-assert replayed == expected_short
-node.dispose()
+for implicit in (False, True):
+    node, short, expected_short = run_short(1, implicit=implicit, mixed_checkpoint_at=4)
+    assert short.fill_quantities == [-1, 0]
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("short")
+    node.dispose()
+    node, covered, replayed = run_short(4, implicit=implicit, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+    assert node.get_trading_state("short") == reducing
+    assert covered.opening_quantities == [0, 0, -1, 0]
+    assert covered.fill_quantities == [0]
+    assert covered.fills == short.fills
+    assert replayed == expected_short
+    node.dispose()
 
 class CancelStrategy(MixedStrategy):
     def on_start(self):
@@ -3346,7 +3400,7 @@ class PartialStrategy(MixedStrategy):
     def on_time_event(self, event):
         if event.name == "submit":
             order = self.order_factory.limit(instruments[self.index], buy, two, prices[self.index], **duration(7))
-            self.submit_order(order, position_id=positions[self.index])
+            self.submit_order(order, position_id=None if self.implicit else positions[self.index])
             return
         order, = self.cache.orders_open(instrument_id=instruments[self.index])
         assert order.filled_qty == order.leaves_qty == quantity
@@ -3364,7 +3418,7 @@ class PartialStrategy(MixedStrategy):
         order = self.cache.order(event.client_order_id)
         self.expired.append((event.ts_event, order.quantity, order.filled_qty, order.leaves_qty))
 
-def run_partial(index, mode, start, **kwargs):
+def run_partial(index, mode, start, implicit=False, **kwargs):
     # Bond clean value is 297. Revised dirty value is 315 including ACI.
     maximum = {0: 250, 1: 300, 2: 2500, 3: 50}[index] if mode == "ceiling" else 3000
     risk = RiskEngineConfig(max_notional_per_order={str(instruments[index]): maximum})
@@ -3378,6 +3432,7 @@ def run_partial(index, mode, start, **kwargs):
     strategy = PartialStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
     strategy.mode = mode
     strategy.index = index
+    strategy.implicit = implicit
     strategy.revised_price = option_price if index == 3 else resting_price
     node.add_strategy("partial", strategy)
     result, = node.run()
@@ -3394,15 +3449,18 @@ def run_partial(index, mode, start, **kwargs):
             assert not strategy.denied
     assert len(strategy.accepted) == 1 and len(set(strategy.fills)) == len(strategy.fills) == 2
     assert strategy.portfolio.net_position(instruments[index]) == 2
+    if implicit:
+        order, = strategy.cache.orders()
+        assert str(strategy.cache.position_id(order.client_order_id)) == f"{instruments[index]}-{strategy.strategy_id}"
     return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
 
 for index in (0, 1, 2, 3):
-    for mode in ("accepted", "ceiling", "filled"):
+    for mode, implicit in (("accepted", False), ("ceiling", False), ("filled", False), ("accepted", True)):
         for boundary in (4, 5):
-            node, initial, baseline = run_partial(index, mode, 1, mixed_checkpoint_at=boundary)
+            node, initial, baseline = run_partial(index, mode, 1, implicit=implicit, mixed_checkpoint_at=boundary)
             saved, fingerprint = node.take_mixed_strategy_checkpoint("partial")
             node.dispose()
-            node, resumed, replayed = run_partial(index, mode, boundary, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+            node, resumed, replayed = run_partial(index, mode, boundary, implicit=implicit, mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
             assert initial.fills == resumed.fills
             assert replayed == baseline
             node.dispose()

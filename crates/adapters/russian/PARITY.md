@@ -728,7 +728,14 @@ omit `mixed_checkpoint_at` and pass `mixed_resume=(checkpoint, digest, revision)
 Rust accepts `MixedStrategyResume` and exposes the captured bytes and digest
 on the engine. Implement strategy save and load hooks and restore future
 timers and subscriptions at startup. The current strategy route supports
-explicit-position DAY or GTD limits. It requires the scheduled input schema.
+DAY and GTD limits. It requires the scheduled input schema.
+
+For a single order, omit the position ID to use the standard NETTING ID
+for the instrument and strategy. The financial module checks ownership
+before reservation and publishes the ID to the cache on acceptance.
+Rejected orders receive no inferred ID. Partial fills, changes and
+checkpoint recovery retain the same ID. An explicit ID selects a specific
+cycle. Independent list legs without an explicit ID keep separate cycles.
 
 ### Reducing exposure during a scheduled replay
 
@@ -737,7 +744,9 @@ a node, `node.set_trading_state(run_config_id, TradingState.REDUCING)`.
 Inspect `engine.trading_state` or `node.get_trading_state(run_config_id)`.
 Rust callers can use `engine.kernel().risk_engine` on the selected engine.
 
-Submit a DAY or GTD limit with `reduce_only=True` and the original `position_id`.
+Submit a DAY or GTD limit with `reduce_only=True`. A single order without
+a position ID targets the strategy's NETTING position. For a different
+cycle, pass the original `position_id` explicitly.
 The mixed route checks the strategy, instrument, side and remaining size of
 that cycle. Existing title, collateral, rate and monetary limits still apply.
 Pending bond purchases cannot fund a sale before settlement. A halted
@@ -751,7 +760,9 @@ conversion.
 
 ### DAY limits across mixed replay and cash execution
 
-Use the native NETTING position ID for both orders in a long cash cycle.
+For a strategy shared with the T-Bank cash client, pass the native NETTING
+position ID explicitly on both orders in a long cash cycle. The live client
+requires the target for a reduce-only sale.
 Rust exposes `nautilus_common::cache::netting_position_id(instrument_id, strategy_id)`.
 Python exposes the same function in `nautilus_trader.common`. Use the
 execution configuration's `account_id` for Portfolio and cache queries.

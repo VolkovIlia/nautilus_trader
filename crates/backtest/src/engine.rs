@@ -1264,6 +1264,8 @@ impl BacktestEngine {
 
     /// Configure one standard mixed strategy from explicit native definitions,
     /// historical L3 and data-only fee/settlement policies.
+    /// Single orders without a position ID use the strategy's NETTING ID.
+    /// Independent list legs retain separate position IDs.
     ///
     /// # Errors
     /// Returns an error if it encounters invalid configuration, conflicting routes or unsupported
