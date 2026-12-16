@@ -958,20 +958,6 @@ pub(crate) fn working_spot_stages(
         "working spot order scope or quantity mismatch"
     );
     let stages = spot_operation_trades(order, observation, &op)?;
-    verify_execution_prefix(order, observation, &stages)?;
-
-    for stage in &stages {
-        let price = order.native_stage_quote(stage.price)?;
-        anyhow::ensure!(
-            verified.min_price_increment > Decimal::ZERO
-                && price.checked_rem(verified.min_price_increment) == Some(Decimal::ZERO)
-                && order.native_price().is_none_or(|limit| match order.side() {
-                    OrderSide::Buy => price <= limit,
-                    OrderSide::Sell => price >= limit,
-                }),
-            "working spot trade violates price grid or limit"
-        );
-    }
     let reported = op
         .commission
         .as_ref()
@@ -1011,7 +997,6 @@ fn spot_operation_trades(
         "broker operation refers to another venue order"
     );
     let mut stages = Vec::new();
-    let mut gross = 0_i128;
     let lot_size = order.native_units(1)?;
 
     for trade in &operation_data.trades_info.trades {
@@ -1024,13 +1009,6 @@ fn spot_operation_trades(
                 && quote.amount_nanos > 0,
             "invalid sandbox operation trade quantity, price or currency"
         );
-        let notional = quote
-            .amount_nanos
-            .checked_mul(i128::from(units))
-            .context("sandbox operation notional overflow")?;
-        gross = gross
-            .checked_add(notional)
-            .context("sandbox operation total overflow")?;
         stages.push(BrokerFillStage {
             trade_id: trade.num.clone(),
             lots: units / lot_size,
@@ -1038,21 +1016,6 @@ fn spot_operation_trades(
             execution_at: try_datetime_to_unix_nanos(trade.date)?,
         });
     }
-    let payment = operation_data
-        .payment
-        .as_ref()
-        .context("sandbox operation payment unavailable")?
-        .exact()?;
-    anyhow::ensure!(
-        payment.currency.code.as_str() == "RUB"
-            && payment.amount_nanos
-                == if order.side() == OrderSide::Buy {
-                    -gross
-                } else {
-                    gross
-                },
-        "sandbox operation payment disagrees with confirmed trades"
-    );
     Ok(stages)
 }
 
@@ -1197,26 +1160,33 @@ fn verify_spot_operation(
             && done.checked_add(rest) == Some(integer(&op.quantity)?),
         "operation cumulative quantity mismatch"
     );
+    verify_execution_prefix(order, obs, stages)?;
+    verify_execution_prefix_extension(&obs.stages, stages)?;
     let mut indexed = HashMap::new();
-    let mut total_lots = 0_i64;
+    let mut gross = 0_i128;
 
     for stage in stages {
+        let price = order.native_stage_quote(stage.price)?;
         anyhow::ensure!(
-            stage.lots > 0
-                && crate::orders::broker_timestamp_in_window(
-                    stage.execution_at,
-                    order.prepared_at(),
-                    obs.observed_at
-                )
-                && indexed.insert(stage.trade_id.as_str(), stage).is_none(),
-            "invalid retained stage"
+            stage.price.currency == Currency::RUB()
+                && verified.min_price_increment > Decimal::ZERO
+                && price.checked_rem(verified.min_price_increment) == Some(Decimal::ZERO)
+                && order.native_price().is_none_or(|limit| match order.side() {
+                    OrderSide::Buy => price <= limit,
+                    OrderSide::Sell => price >= limit,
+                }),
+            "spot trade violates currency, price grid or limit"
         );
-        total_lots = total_lots.checked_add(stage.lots).context("lot overflow")?;
+        let amount = stage
+            .price
+            .amount_nanos
+            .checked_mul(i128::from(order.native_units(stage.lots)?))
+            .context("spot trade consideration overflow")?;
+        gross = gross
+            .checked_add(amount)
+            .context("spot consideration overflow")?;
+        indexed.insert(stage.trade_id.as_str(), stage);
     }
-    anyhow::ensure!(
-        total_lots == obs.lots_executed,
-        "retained stage coverage incomplete"
-    );
     let mut matched = HashSet::new();
 
     for row in op.trades_info.trades {
@@ -1240,51 +1210,46 @@ fn verify_spot_operation(
         "operation trades incomplete"
     );
     let bond_cash = if bond {
-        let rub = Currency::RUB();
-        let clean_nanos = stages.iter().try_fold(0_i128, |sum, stage| {
-            anyhow::ensure!(
-                stage.price.currency == rub,
-                "non-RUB bond execution consideration"
-            );
-            let amount = stage
-                .price
-                .amount_nanos
-                .checked_mul(i128::from(order.native_units(stage.lots)?))
-                .context("bond clean consideration overflow")?;
-            sum.checked_add(amount)
-                .context("bond clean consideration overflow")
-        })?;
         let accrued = op
             .accrued_int
             .context("bond operation omitted accrued interest")?
             .exact()?;
-        let payment = op
-            .payment
-            .context("bond operation omitted total payment")?
-            .exact()?;
-        let cash = BondTradeCash {
-            clean_nanos,
-            accrued_nanos: accrued.amount_nanos,
-        };
-        let dirty = cash.dirty()?;
         anyhow::ensure!(
-            accrued.currency == rub
-                && payment.currency == rub
-                && payment.amount_nanos
-                    == if order.side() == OrderSide::Buy {
-                        -dirty
-                    } else {
-                        dirty
-                    },
-            "bond operation payment disagrees with clean price and accrued interest"
+            accrued.currency == Currency::RUB(),
+            "non-RUB bond accrued interest"
         );
-        Some(cash)
+        Some(BondTradeCash {
+            clean_nanos: gross,
+            accrued_nanos: accrued.amount_nanos,
+        })
     } else {
         None
     };
+    let consideration = match bond_cash {
+        Some(cash) => cash.dirty()?,
+        None => gross,
+    };
+    let payment = op
+        .payment
+        .context("spot operation omitted payment")?
+        .exact()?;
+    anyhow::ensure!(
+        payment.currency == Currency::RUB()
+            && payment.amount_nanos
+                == if order.side() == OrderSide::Buy {
+                    -consideration
+                } else {
+                    consideration
+                },
+        "spot payment disagrees with executed trades and accrued interest"
+    );
     let actual = obs
         .actual_commission
         .context("actual aggregate commission unavailable")?;
+    anyhow::ensure!(
+        actual.currency == Currency::RUB() && actual.amount_nanos >= 0,
+        "invalid spot commission"
+    );
     let reported = match op.commission {
         Some(commission) => commission.exact()?,
         None if production
@@ -1982,6 +1947,129 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(OrderSide::Buy, InstrumentFamily::Share, false)]
+    #[case(OrderSide::Sell, InstrumentFamily::Share, true)]
+    #[case(OrderSide::Buy, InstrumentFamily::Fund, true)]
+    #[case(OrderSide::Sell, InstrumentFamily::Fund, false)]
+    fn terminal_spot_payment_matches_each_execution(
+        #[case] side: OrderSide,
+        #[case] family: InstrumentFamily,
+        #[case] production: bool,
+    ) {
+        use nautilus_model::identifiers::ClientOrderId;
+        use serde_json::json;
+
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        let buy = side == OrderSide::Buy;
+        let order = PreparedOrder::prepare(
+            "account",
+            nautilus_core::UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(if buy { 10025 } else { 10000 }, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let at = "1970-01-01T00:00:00.000000012Z";
+        let money =
+            |units: i64, nano: i64| json!({"currency":"rub","units":units.to_string(),"nano":nano});
+        let sign = if buy { -1 } else { 1 };
+        let direction = if buy {
+            "ORDER_DIRECTION_BUY"
+        } else {
+            "ORDER_DIRECTION_SELL"
+        };
+        let kind = if buy {
+            "OPERATION_TYPE_BUY"
+        } else {
+            "OPERATION_TYPE_SELL"
+        };
+        let state = json!({
+            "orderId":"venue","orderRequestId":order.request_id().to_string(),
+            "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested":"2","lotsExecuted":"2","direction":direction,
+            "orderType":"ORDER_TYPE_LIMIT","executedCommission":money(1,0),
+            "stages":[
+                {"tradeId":"one","executionTime":at,"quantity":"1","price":money(100,0)},
+                {"tradeId":"two","executionTime":at,"quantity":"1","price":money(100,250_000_000)}
+            ]
+        });
+        let observation = BrokerOrderObservation::decode(&order, state, 20.into()).unwrap();
+        let operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "type":kind,"state":"OPERATION_STATE_EXECUTED","commission":money(-1,0),
+            "quantity":"20","quantityDone":"20","payment":money(sign*2002,sign*500_000_000),
+            "tradesInfo":{"trades":[
+                {"num":"two","date":at,"quantity":"10","price":money(100,250_000_000)},
+                {"num":"one","date":at,"quantity":"10","price":money(100,0)}
+            ]}
+        });
+        let check = |obs: &BrokerOrderObservation, op| {
+            match_terminal_costs_at_precision(
+                &order,
+                obs,
+                &obs.stages,
+                &verified,
+                op,
+                production,
+                false,
+            )
+        };
+        let costs = check(&observation, operation.clone()).unwrap();
+        assert_eq!(costs.costs.len(), 2);
+
+        for payment in [
+            Value::Null,
+            money(sign * 2002, sign * 500_000_001),
+            money(-sign * 2002, -sign * 500_000_000),
+            money(sign * 2002 - 1, sign * 500_000_000),
+            json!({"currency":"usd","units":(sign*2002).to_string(),"nano":sign*500_000_000}),
+        ] {
+            let mut bad = operation.clone();
+            bad["payment"] = payment;
+            assert!(check(&observation, bad).is_err());
+        }
+        let mut wrong = observation.stages.clone();
+        wrong[0].trade_id = "different".into();
+        let mut changed = operation.clone();
+        changed["tradesInfo"]["trades"][1]["num"] = json!("different");
+        assert!(
+            match_terminal_costs_at_precision(
+                &order,
+                &observation,
+                &wrong,
+                &verified,
+                changed,
+                production,
+                false
+            )
+            .is_err()
+        );
+
+        // Preserve the aggregate payment while moving both prices off grid
+        // or crossing the submitted limit on just one of the trades.
+        for delta in [1_000_000, -10_000_000] {
+            let mut obs = observation.clone();
+            let mut bad = operation.clone();
+            obs.stages[0].price.amount_nanos += i128::from(delta);
+            obs.stages[1].price.amount_nanos -= i128::from(delta);
+            bad["tradesInfo"]["trades"][1]["price"] = if delta < 0 {
+                money(99, 1_000_000_000 + delta)
+            } else {
+                money(100, delta)
+            };
+            bad["tradesInfo"]["trades"][0]["price"] = money(100, 250_000_000 - delta);
+            assert!(check(&obs, bad).is_err());
+        }
+    }
+
+    #[rstest::rstest]
     fn production_fund_zero_commission_needs_independent_order_evidence() {
         use serde_json::json;
 
@@ -2003,6 +2091,7 @@ mod tests {
             "id": "venue", "brokerAccountId": "account", "instrumentUid": "uid",
             "positionUid": "pos", "state": "OPERATION_STATE_EXECUTED", "type": "OPERATION_TYPE_BUY",
             "quantity": "20", "quantityDone": "20",
+            "payment": {"currency": "rub", "units": "-2000"},
             "tradesInfo": {"trades": [{
                 "num": "trade", "date": "1970-01-01T00:00:00.000000012Z",
                 "quantity": "20", "price": {"currency": "rub", "units": "100"}

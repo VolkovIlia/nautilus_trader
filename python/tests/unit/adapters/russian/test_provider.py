@@ -41,6 +41,7 @@ from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankTradeHistory
+from nautilus_trader.analysis import PortfolioAnalyzer
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
@@ -2663,6 +2664,85 @@ def _cash_equity(family: str) -> Equity:
     return equity
 
 
+class _CashRoundTrip(Strategy):
+    instrument_id: InstrumentId
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.ts_init == 1000:
+            side, price, tif = OrderSide.BUY, quote.ask_price, TimeInForce.IOC
+        elif quote.ts_init == 2000:
+            side, price, tif = OrderSide.SELL, quote.bid_price, TimeInForce.FOK
+        else:
+            return
+
+        self.submit_order(
+            self.order_factory.limit(
+                self.instrument_id,
+                side,
+                Quantity.from_int(1),
+                price,
+                time_in_force=tif,
+            ),
+        )
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_cash_round_trip_commission_reaches_portfolio(exact: bool) -> None:
+    """
+    Replay the sandbox fund prices with either currency rounding or fractional kopecks.
+    """
+    fund = _cash_equity("fund")
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    try:
+        engine.add_venue(
+            venue=fund.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal("19998.25148"), rub)],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal("0.0005"),
+                exact_commission=exact,
+            ),
+        )
+        engine.add_instrument(fund)
+        strategy = _CashRoundTrip(StrategyConfig())
+        strategy.instrument_id = fund.id
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10)
+        bid = Price.from_str("215.46")
+        ask = Price.from_str("215.50")
+        engine.add_data(
+            [QuoteTick(fund.id, bid, ask, size, size, ts, ts) for ts in (1000, 2000, 3000)],
+        )
+        engine.run()
+        (position,) = engine.cache.positions_closed()
+        entry, exit_fill = position.events()
+        assert entry.last_px == ask
+        assert exit_fill.last_px == bid
+        assert entry.commission.as_decimal() == Decimal("0.10775" if exact else "0.11")
+        assert exit_fill.commission.as_decimal() == Decimal("0.10773" if exact else "0.11")
+        expected = Decimal("-0.25548" if exact else "-0.26")
+        assert position.realized_pnl.as_decimal() == expected
+        assert strategy.portfolio.realized_pnl(fund.id).as_decimal() == expected
+        analyzer = PortfolioAnalyzer()
+        analyzer.add_positions([position])
+        (record,) = analyzer.realized_pnls(rub)
+        assert record[:2] == (str(position.id), exit_fill.ts_event)
+        assert Decimal(str(record[2])) == expected
+        account = engine.cache.account_for_venue(fund.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal("19998.25148") + expected
+        assert account.balance_locked(rub).as_decimal() == 0
+    finally:
+        engine.dispose()
+
+
 class _ImmediateCashLimit(Strategy):
     instrument_id: InstrumentId
     tif: TimeInForce
@@ -2690,6 +2770,7 @@ class _ImmediateCashLimit(Strategy):
         )
 
 
+@pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("chunk_size", [None, 1])
 @pytest.mark.parametrize("family", ["share", "fund"])
 @pytest.mark.parametrize("tif", [TimeInForce.IOC, TimeInForce.FOK])
@@ -2698,9 +2779,10 @@ def test_cash_immediate_limit_partial_depth(
     chunk_size: int | None,
     family: str,
     tif: TimeInForce,
+    split: bool,
 ) -> None:
     """
-    Cancel the unfilled IOC remainder or the entire FOK before fresh liquidity arrives.
+    Check IOC and FOK fills across price levels before fresh liquidity arrives.
     """
     equity = _cash_equity(family)
     rub = Currency.from_str("RUB")
@@ -2710,12 +2792,19 @@ def test_cash_immediate_limit_partial_depth(
     deltas = []
 
     for ts, units in [(200, 20), (300, 30)]:
+        asks = [BookOrder(OrderSide.SELL, Price.from_str("100.00"), Quantity.from_int(units), 0)]
+        if split and ts == 200:
+            asks.insert(
+                0,
+                BookOrder(OrderSide.SELL, Price.from_str("99.75"), Quantity.from_int(10), 0),
+            )
+
         depth = OrderBookDepth(
             equity.id,
             [BookOrder(OrderSide.BUY, Price.from_str("99.00"), Quantity.from_int(30), 0)],
-            [BookOrder(OrderSide.SELL, Price.from_str("100.00"), Quantity.from_int(units), 0)],
+            asks,
             [0],
-            [0],
+            [0] * len(asks),
             RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
             0,
             ts,
@@ -2735,7 +2824,11 @@ def test_cash_immediate_limit_partial_depth(
                 book_type=BookType.L2_MBP,
                 base_currency=rub,
                 starting_balances=["5000 RUB"],
-                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal("0.0005")),
+                fee_model=MakerTakerFeeModel(
+                    maker_rate=Decimal(0),
+                    taker_rate=Decimal("0.0005"),
+                    exact_commission=True,
+                ),
             ),
         ],
         data=[
@@ -2764,13 +2857,24 @@ def test_cash_immediate_limit_partial_depth(
         node.add_strategy(config.id, strategy)
         assert len(node.run()) == 1
         (order,) = strategy.cache.orders()
-        assert order.status == OrderStatus.CANCELED
+        assert order.status == (OrderStatus.FILLED if split else OrderStatus.CANCELED)
         assert order.time_in_force == tif
         assert order.ts_closed == 210
         account = strategy.cache.account_for_venue(equity.id.venue)
         assert account.balance_locked(rub).as_decimal() == 0
         fills = [event for event in order.events() if isinstance(event, OrderFilled)]
-        if tif == TimeInForce.IOC:
+        if split:
+            first, second = fills
+            assert first.last_px == Price.from_str("99.75")
+            assert first.last_qty == Quantity.from_int(10)
+            assert second.last_px == Price.from_str("100.00")
+            assert second.last_qty == Quantity.from_int(20)
+            assert first.commission.as_decimal() == Decimal("0.49875")
+            assert second.commission.as_decimal() == Decimal(1)
+            assert account.balance_total(rub).as_decimal() == Decimal("2001.00125")
+            (position,) = strategy.cache.positions_open()
+            assert position.quantity == order.filled_qty == Quantity.from_int(30)
+        elif tif == TimeInForce.IOC:
             (fill,) = fills
             assert fill.last_qty == order.filled_qty == Quantity.from_int(20)
             assert fill.commission.as_decimal() == Decimal(1)

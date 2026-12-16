@@ -320,16 +320,22 @@ impl MakerTakerFeeModel {
     /// Creates a new `MakerTakerFeeModel` with explicit default rates.
     ///
     /// Negative maker rates represent rebates where the venue supports them.
-    /// Use `Self.set_override` for exact per-instrument rates.
+    /// Use `overrides` for instrument-specific rates. Set `exact_commission`
+    /// to apply rates before currency rounding and retain fractional minor units.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (maker_rate, taker_rate, overrides=None))]
+    #[pyo3(signature = (maker_rate, taker_rate, overrides=None, *, exact_commission=false))]
     fn py_new(
         maker_rate: Decimal,
         taker_rate: Decimal,
         overrides: Option<HashMap<InstrumentId, (Decimal, Decimal)>>,
+        exact_commission: bool,
     ) -> PyClassInitializer<MakerTakerFeeModel> {
         let mut model = MakerTakerFeeModel::new(maker_rate, taker_rate);
+
+        if exact_commission {
+            model = model.with_exact_commission();
+        }
 
         if let Some(overrides) = overrides {
             for (instrument_id, (maker, taker)) in overrides {

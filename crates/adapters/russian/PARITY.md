@@ -2019,6 +2019,18 @@ and execution times. It cannot omit an earlier trade. This check does not
 map alternative trade IDs. A terminal response reporting fewer executed
 lots than the private stream blocks reconciliation.
 
+For share and fund backtests, use `MakerTakerFeeModel` with
+`exact_commission=True` in Python or `.with_exact_commission()` in Rust
+when the tariff retains fractional kopecks. The model applies the configured
+rate to each fill before currency rounding. A commission outside the native
+money precision returns an error. Default rounding remains unchanged.
+A broker can allocate an aggregate fee differently across trades.
+
+The client checks each execution against the reported order stages, the
+price increment and the submitted limit. The signed RUB payment must equal
+the sum of price times native quantity, including accrued interest for
+production bonds. Fees are reconciled separately.
+
 For terminal share, fund and production bond fills, the client reads the
 account operations for the order interval, including commissions. A fee
 row can arrive before its parent, on another page or without an instrument

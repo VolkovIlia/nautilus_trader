@@ -165,6 +165,42 @@ pub fn calculate_maker_taker_commission(
     Money::from_decimal(commission, notional.currency).map_err(Into::into)
 }
 
+/// Applies the rate before currency rounding and preserves fractional minor units.
+///
+/// # Errors
+///
+/// Returns an error if the notional is invalid or the commission cannot be
+/// represented exactly at the native money scale.
+pub fn calculate_maker_taker_commission_exact(
+    instrument: &InstrumentAny,
+    last_qty: Quantity,
+    last_px: Price,
+    fee_rate: Decimal,
+    use_quote_for_inverse: Option<bool>,
+) -> anyhow::Result<Money> {
+    let quote = use_quote_for_inverse.unwrap_or(false);
+    let currency = crate::instruments::notional_currency(instrument, quote)?;
+    let notional = crate::instruments::try_notional_amount(
+        last_qty,
+        last_px,
+        instrument.multiplier(),
+        instrument.instrument_class(),
+        instrument.is_inverse(),
+        quote,
+    )?;
+    // Decimal multiplication can round very small products to zero before
+    // Money validates the scale. Preserve both exponents until conversion.
+    let notional = notional.normalize();
+    let rate = fee_rate.normalize();
+    let mantissa = notional
+        .mantissa()
+        .abs()
+        .checked_mul(rate.mantissa())
+        .ok_or_else(|| anyhow::anyhow!("commission calculation overflow"))?;
+    let scale = i32::try_from(notional.scale() + rate.scale())?;
+    Money::from_exact_parts(mantissa, scale, currency).map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -218,6 +254,25 @@ mod tests {
                 .rate_for(InstrumentId::from("ETHUSDT.BINANCE"), LiquiditySide::Taker)
                 .unwrap(),
             dec!(0.002)
+        );
+    }
+
+    #[rstest]
+    fn exact_commission_rejects_underflow_instead_of_reporting_zero() {
+        let instrument = InstrumentAny::CurrencyPair(crate::instruments::stubs::audusd_sim());
+        let calculate = |rate| {
+            calculate_maker_taker_commission_exact(
+                &instrument,
+                Quantity::from(1),
+                Price::from("0.00001"),
+                rate,
+                None,
+            )
+        };
+        assert!(calculate(dec!(0.0000000000000000000000000001)).is_err());
+        assert_eq!(
+            calculate(Decimal::ZERO).unwrap().as_decimal(),
+            Decimal::ZERO
         );
     }
 

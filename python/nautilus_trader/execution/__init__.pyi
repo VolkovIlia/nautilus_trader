@@ -212,6 +212,8 @@ class MakerTakerFeeModel(FeeModel):
         taker_rate: decimal.Decimal,
         overrides: typing.Mapping[model.InstrumentId, tuple[decimal.Decimal, decimal.Decimal]]
         | None = None,
+        *,
+        exact_commission: bool = False,
     ) -> typing.Self: ...
     def get_commission(
         self,

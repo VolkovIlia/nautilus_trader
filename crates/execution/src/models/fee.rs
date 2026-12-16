@@ -17,7 +17,10 @@ use std::{fmt::Debug, rc::Rc};
 
 use nautilus_model::{
     enums::LiquiditySide,
-    fees::{MakerTakerFeeRates, MakerTakerFeeSchedule, calculate_maker_taker_commission},
+    fees::{
+        MakerTakerFeeRates, MakerTakerFeeSchedule, calculate_maker_taker_commission,
+        calculate_maker_taker_commission_exact,
+    },
     identifiers::{GENERIC_SPREAD_ID_SEPARATOR, InstrumentId, parse_generic_spread_id_legs},
     instruments::{Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -344,6 +347,7 @@ fn spread_contract_count(instrument: &InstrumentAny) -> anyhow::Result<Decimal> 
     )
 )]
 pub struct MakerTakerFeeModel {
+    exact_commission: bool,
     schedule: MakerTakerFeeSchedule,
 }
 
@@ -351,10 +355,12 @@ impl MakerTakerFeeModel {
     /// Creates a new [`MakerTakerFeeModel`] with explicit default rates.
     ///
     /// Negative maker rates represent rebates where the venue supports them.
-    /// Use [`Self::set_override`] for exact per-instrument rates.
+    /// Use `overrides` for instrument-specific rates. Set `exact_commission`
+    /// to apply rates before currency rounding and retain fractional minor units.
     #[must_use]
     pub fn new(maker_rate: Decimal, taker_rate: Decimal) -> Self {
         Self {
+            exact_commission: false,
             schedule: MakerTakerFeeSchedule::new(maker_rate, taker_rate),
         }
     }
@@ -363,8 +369,17 @@ impl MakerTakerFeeModel {
     #[must_use]
     pub fn zero() -> Self {
         Self {
+            exact_commission: false,
             schedule: MakerTakerFeeSchedule::zero(),
         }
+    }
+
+    /// Applies rates before currency rounding and retains fractional minor units.
+    /// Fails if the result cannot be represented at the native money scale.
+    #[must_use]
+    pub fn with_exact_commission(mut self) -> Self {
+        self.exact_commission = true;
+        self
     }
 
     /// Adds or replaces an exact instrument override.
@@ -395,6 +410,16 @@ impl FeeModel for MakerTakerFeeModel {
         }
 
         let rate = self.schedule.rate_for(instrument.id(), liquidity_side)?;
+
+        if self.exact_commission {
+            return calculate_maker_taker_commission_exact(
+                instrument,
+                fill_quantity,
+                fill_px,
+                rate,
+                Some(false),
+            );
+        }
         calculate_maker_taker_commission(instrument, fill_quantity, fill_px, rate, Some(false))
     }
 }
@@ -901,6 +926,42 @@ mod tests {
             .unwrap();
 
         assert_eq!(commission, Money::from("-25 USD"));
+    }
+
+    #[rstest]
+    #[case(LiquiditySide::Maker, dec!(-0.000100125))]
+    #[case(LiquiditySide::Taker, dec!(0.000500625))]
+    fn test_maker_taker_exact_commission_uses_unrounded_notional(
+        #[case] side: LiquiditySide,
+        #[case] expected: Decimal,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+        let price = Price::from("1.00125");
+        let quantity = Quantity::from(1);
+        let limit = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(price)
+            .quantity(quantity)
+            .build();
+        let fill = TestOrderStubs::make_filled_order(&limit, &instrument, side);
+        let mut model = MakerTakerFeeModel::zero().with_exact_commission();
+        model.set_override(
+            instrument.id(),
+            MakerTakerFeeRates::new(dec!(-0.0001), dec!(0.0005)),
+        );
+        let fee = model
+            .get_commission(&fill, quantity, price, &instrument)
+            .unwrap();
+        assert_eq!(fee.as_decimal(), expected);
+        assert_eq!(fee.currency, Currency::USD());
+        let tiny = dec!(0.00000000000000000001);
+        let invalid = MakerTakerFeeModel::new(tiny, tiny).with_exact_commission();
+        assert!(
+            invalid
+                .get_commission(&fill, quantity, price, &instrument)
+                .is_err()
+        );
     }
 
     #[rstest]

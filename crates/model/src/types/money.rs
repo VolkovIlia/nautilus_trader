@@ -658,7 +658,7 @@ impl Money {
         .map_err(|e| e.to_string())
     }
 
-    fn from_exact_parts(
+    pub(crate) fn from_exact_parts(
         mut mantissa: i128,
         mut precision: i32,
         currency: Currency,

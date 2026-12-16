@@ -673,19 +673,7 @@ pub trait Instrument: Any + Send {
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
         let use_quote_inverse = use_quote_for_inverse.unwrap_or(false);
-        let currency = if self.is_inverse() {
-            if use_quote_inverse {
-                self.quote_currency()
-            } else {
-                self.base_currency().ok_or_else(|| {
-                    anyhow::anyhow!("inverse instrument {} has no base currency", self.id())
-                })?
-            }
-        } else if self.is_quanto() {
-            self.settlement_currency()
-        } else {
-            self.quote_currency()
-        };
+        let currency = notional_currency(self, use_quote_inverse)?;
 
         try_notional_value(
             quantity,
@@ -825,6 +813,30 @@ pub trait Instrument: Any + Send {
     }
 }
 
+pub(crate) fn notional_currency(
+    instrument: &(impl Instrument + ?Sized),
+    use_quote_inverse: bool,
+) -> anyhow::Result<Currency> {
+    let currency = if instrument.is_inverse() {
+        if use_quote_inverse {
+            instrument.quote_currency()
+        } else {
+            instrument.base_currency().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "inverse instrument {} has no base currency",
+                    instrument.id()
+                )
+            })?
+        }
+    } else if instrument.is_quanto() {
+        instrument.settlement_currency()
+    } else {
+        instrument.quote_currency()
+    };
+
+    Ok(currency)
+}
+
 pub(crate) fn try_notional_value(
     quantity: Quantity,
     price: Price,
@@ -834,6 +846,25 @@ pub(crate) fn try_notional_value(
     use_quote_for_inverse: bool,
     currency: Currency,
 ) -> anyhow::Result<Money> {
+    let amount = try_notional_amount(
+        quantity,
+        price,
+        multiplier,
+        instrument_class,
+        is_inverse,
+        use_quote_for_inverse,
+    )?;
+    Money::from_decimal(amount, currency).map_err(Into::into)
+}
+
+pub(crate) fn try_notional_amount(
+    quantity: Quantity,
+    price: Price,
+    multiplier: Quantity,
+    instrument_class: InstrumentClass,
+    is_inverse: bool,
+    use_quote_for_inverse: bool,
+) -> anyhow::Result<Decimal> {
     anyhow::ensure!(
         instrument_class != InstrumentClass::Bond,
         "bond notional requires dated nominal and accrued interest"
@@ -858,7 +889,7 @@ pub(crate) fn try_notional_value(
             .ok_or_else(|| anyhow::anyhow!("notional calculation overflow"))?
     };
 
-    Money::from_decimal(amount, currency).map_err(Into::into)
+    Ok(amount)
 }
 
 impl Display for CurrencyPair {
