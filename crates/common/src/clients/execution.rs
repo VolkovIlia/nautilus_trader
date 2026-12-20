@@ -143,6 +143,12 @@ pub trait ExecutionClient {
 
     fn get_account(&self) -> Option<AccountAny>;
 
+    /// Whether standalone reduce-only orders need an owned NETTING position
+    /// linked before risk admission when the strategy omits the target.
+    fn requires_netting_reduction_target(&self) -> bool {
+        false
+    }
+
     /// Supplies a local stream readiness check for strategies at registration.
     /// Clients without a private stream readiness signal leave this unset.
     fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {

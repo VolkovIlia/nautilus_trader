@@ -779,6 +779,10 @@ impl ExecutionClient for LiveExecutionClient {
             .allows_reconciliation_overfill(order, report)
     }
 
+    fn requires_netting_reduction_target(&self) -> bool {
+        self.client.borrow().requires_netting_reduction_target()
+    }
+
     fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
         self.client.borrow().execution_stream_check()
     }
@@ -950,6 +954,10 @@ mod tests {
 
         fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
             Some(InstrumentId::from("FUT.REPORT"))
+        }
+
+        fn requires_netting_reduction_target(&self) -> bool {
+            true
         }
 
         fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
@@ -1183,6 +1191,7 @@ mod tests {
             None,
         );
         engine.register_client(Box::new(client)).unwrap();
+        assert!(cache.borrow().requires_netting_reduction_target(id));
         assert!(engine.validate_live_execution_fact_backing().is_err());
 
         for (symbol, allowed) in [("CNY.REPORT", true), ("OTHER.REPORT", false)] {

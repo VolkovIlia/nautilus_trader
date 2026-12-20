@@ -887,21 +887,27 @@ conversion.
 
 ### DAY limits across mixed replay and cash execution
 
-For a strategy shared with the T-Bank cash client, pass the native NETTING
-position ID explicitly on both orders in a long cash cycle. The live client
-requires the target for a reduce-only sale.
+For standalone DAY orders, the same Rust or Python strategy can omit the
+position ID in mixed replay and with the T-Bank cash client in sandbox or
+production. For a reduce-only sale, native Strategy submission binds the
+open NETTING position to the routed client before RiskEngine receives the
+order. The trader, strategy, instrument, account and opening client must
+match. A missing or mismatched position fails submission before caching.
+The cash client still verifies the retained opening trade and remaining size.
+
+Explicit targets retain precedence. Linked orders, order lists and execution
+algorithms keep their own routing rules. A direct cash execution command
+for a reduction still requires its target and matching cache links.
 Rust exposes `nautilus_common::cache::netting_position_id(instrument_id, strategy_id)`.
 Python exposes the same function in `nautilus_trader.common`. Use the
 execution configuration's `account_id` for Portfolio and cache queries.
 Rust callers can derive it from `tbank::Environment::account_id`.
 
 ```python
-from nautilus_trader.common import netting_position_id
 from nautilus_trader.model import OrderSide, TimeInForce
 
 
 def submit_cash_limit(self, instrument_id, quantity, price, closing):
-    target = netting_position_id(instrument_id, self.strategy_id)
     order = self.order_factory.limit(
         instrument_id,
         OrderSide.SELL if closing else OrderSide.BUY,
@@ -911,7 +917,7 @@ def submit_cash_limit(self, instrument_id, quantity, price, closing):
         post_only=False,
         reduce_only=closing,
     )
-    self.submit_order(order, position_id=target)
+    self.submit_order(order)
 ```
 
 For mixed replay, supply a `day_session` action for each instrument and

@@ -1243,6 +1243,10 @@ impl ExecutionClient for TBankReconciliationClient {
         let cache = mode.cache.try_borrow().ok()?;
         cache.account(&self.account).map(|account| account.cloned())
     }
+    fn requires_netting_reduction_target(&self) -> bool {
+        self.sandbox.is_some()
+    }
+
     fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
         self.sandbox.as_ref()?;
         // Registration precedes connect. Follow replacement generations without

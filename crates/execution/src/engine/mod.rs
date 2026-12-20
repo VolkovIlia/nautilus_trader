@@ -608,6 +608,7 @@ impl ExecutionEngine {
             anyhow::bail!("Client already registered with ID {client_id}");
         }
 
+        let target_required = client.requires_netting_reduction_target();
         let streams = client.execution_stream_check();
         let check = client.order_release_check();
         let adapter = ExecutionClientAdapter::new(client);
@@ -615,6 +616,7 @@ impl ExecutionEngine {
         {
             let mut cache = self.cache.borrow_mut();
             cache.add_client_account(client_id, adapter.account_id);
+            cache.set_netting_reduction_required(client_id, target_required);
             cache.set_execution_stream_check(client_id, streams);
             cache.set_order_release_check(client_id, check);
             cache.add_client_execution_settings(client_id, adapter.venue, adapter.oms_type);
@@ -628,12 +630,14 @@ impl ExecutionEngine {
     /// Registers a default execution client for fallback routing.
     pub fn register_default_client(&mut self, client: Box<dyn ExecutionClient>) {
         let client_id = client.client_id();
+        let target_required = client.requires_netting_reduction_target();
         let streams = client.execution_stream_check();
         let check = client.order_release_check();
         let adapter = ExecutionClientAdapter::new(client);
         {
             let mut cache = self.cache.borrow_mut();
             cache.add_client_account(client_id, adapter.account_id);
+            cache.set_netting_reduction_required(client_id, target_required);
             cache.set_execution_stream_check(client_id, streams);
             cache.set_order_release_check(client_id, check);
             cache.add_client_execution_settings(client_id, adapter.venue, adapter.oms_type);

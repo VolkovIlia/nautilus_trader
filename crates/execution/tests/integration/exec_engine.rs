@@ -27331,6 +27331,10 @@ impl LifecycleExecutionClient {
 
 #[async_trait::async_trait(?Send)]
 impl ExecutionClient for LifecycleExecutionClient {
+    fn requires_netting_reduction_target(&self) -> bool {
+        true
+    }
+
     fn execution_stream_check(&self) -> Option<ExecutionStreamCheck> {
         let calls = Rc::downgrade(&self.calls);
         let id = self.client_id;
@@ -27463,6 +27467,7 @@ fn execution_streams_ready_follows_registration_and_replacement(
     } else {
         execution_engine.register_client(client).unwrap();
     }
+    assert!(cache.borrow().requires_netting_reduction_target(client_id));
     assert_eq!(ready(), Some(false));
     poll_to_completion(execution_engine.connect()).unwrap();
     assert_eq!(ready(), Some(true));
@@ -27475,8 +27480,10 @@ fn execution_streams_ready_follows_registration_and_replacement(
         OmsType::Netting,
         None,
     )));
+    assert!(!cache.borrow().requires_netting_reduction_target(client_id));
     assert_eq!(ready(), None);
     execution_engine.deregister_client(client_id).unwrap();
+    assert!(!cache.borrow().requires_netting_reduction_target(client_id));
     assert_eq!(ready(), None);
 }
 

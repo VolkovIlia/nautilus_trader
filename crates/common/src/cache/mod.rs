@@ -200,6 +200,7 @@ pub struct Cache {
     yield_curves: AHashMap<String, YieldCurve>,
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
+    netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
     client_release_checks: AHashMap<ClientId, OrderReleaseCheck>,
     client_execution_settings: AHashMap<ClientId, (Venue, OmsType)>,
@@ -322,6 +323,7 @@ impl Cache {
             yield_curves: AHashMap::new(),
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
+            netting_reduction_clients: AHashSet::new(),
             client_stream_checks: AHashMap::new(),
             client_release_checks: AHashMap::new(),
             client_execution_settings: AHashMap::new(),
@@ -511,8 +513,24 @@ impl Cache {
     pub fn remove_client_account(&mut self, client_id: &ClientId) {
         self.client_accounts.remove(client_id);
         self.client_execution_settings.remove(client_id);
+        self.netting_reduction_clients.remove(client_id);
         self.client_stream_checks.remove(client_id);
         self.client_release_checks.remove(client_id);
+    }
+
+    /// Sets the execution client's position requirement at registration.
+    pub fn set_netting_reduction_required(&mut self, client_id: ClientId, required: bool) {
+        if required {
+            self.netting_reduction_clients.insert(client_id);
+        } else {
+            self.netting_reduction_clients.remove(&client_id);
+        }
+    }
+
+    /// Returns whether this client requires an owned NETTING target for reductions.
+    #[must_use]
+    pub fn requires_netting_reduction_target(&self, client_id: ClientId) -> bool {
+        self.netting_reduction_clients.contains(&client_id)
     }
 
     /// Replaces the local stream check when registering or replacing a client.

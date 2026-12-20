@@ -34,6 +34,7 @@ use nautilus_common::{
         Actor, DataActor,
         registry::{ActorAccessError, ActorEntry},
     },
+    cache::{Cache, netting_position_id},
     component::Component,
     enums::ComponentState,
     logging::{CMD, EVT, RECV, SEND},
@@ -47,7 +48,9 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, Params, UUID4};
 use nautilus_execution::order_manager::OrderManagerAction;
 use nautilus_model::{
-    enums::{InstrumentClass, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        InstrumentClass, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+    },
     events::{
         OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDenied,
         OrderDeniedCode, OrderDeniedReason, OrderEmulated, OrderEventAny, OrderExpired,
@@ -177,6 +180,10 @@ pub trait Strategy: DataActor {
 
     /// Submits an order.
     ///
+    /// For clients requiring a NETTING reduction target, an unlinked standalone
+    /// reduce-only order without a target uses the strategy's open position
+    /// on the routed client account.
+    ///
     /// # Errors
     ///
     /// Returns an error if:
@@ -184,6 +191,7 @@ pub trait Strategy: DataActor {
     /// - The supplied order is not `INITIALIZED`.
     /// - A cached order with the same client order ID is not `INITIALIZED`, `EMULATED`,
     ///   or `RELEASED`.
+    /// - A required NETTING target cannot be inferred for a standalone reduction.
     /// - Order submission fails.
     fn submit_order(
         &mut self,
@@ -2444,6 +2452,59 @@ pub(crate) fn log_market_exit_stop_failure(actor_id: ActorId, e: &anyhow::Error)
     log::error!("{actor_id} Failed to stop: {e}");
 }
 
+// Resolve before caching so initialization observers, risk and execution
+// all see the same owner. Never infer a different position for a linked leg.
+fn netting_reduction_route(
+    cache: &Cache,
+    order: &OrderAny,
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    client_id: Option<ClientId>,
+) -> anyhow::Result<Option<(ClientId, PositionId)>> {
+    if !order.is_reduce_only()
+        || order.contingency_type().is_some()
+        || order.order_list_id().is_some()
+        || order.parent_order_id().is_some()
+        || order.linked_order_ids().is_some()
+        || order.exec_algorithm_id().is_some()
+    {
+        return Ok(None);
+    }
+    let instrument = order.instrument_id();
+    let Some(client) = client_id.or_else(|| cache.client_id_for_venue(&instrument.venue).copied())
+    else {
+        return Ok(None);
+    };
+
+    if !cache.requires_netting_reduction_target(client) {
+        return Ok(None);
+    }
+
+    anyhow::ensure!(
+        !strategy_id.is_external()
+            && order.trader_id() == trader_id
+            && order.strategy_id() == strategy_id
+            && cache.resolve_oms_type(strategy_id, Some(client)) == OmsType::Netting,
+        "cannot infer a NETTING target for this strategy"
+    );
+    let target = netting_position_id(instrument, strategy_id);
+    let id = order.client_order_id();
+    anyhow::ensure!(
+        cache.position_id(&id).is_none_or(|prior| *prior == target)
+            && cache.client_id(&id).is_none_or(|prior| *prior == client)
+            && cache.position(&target).is_some_and(|position| {
+                position.is_open()
+                    && position.instrument_id == instrument
+                    && position.trader_id == trader_id
+                    && position.strategy_id == strategy_id
+                    && cache.account_id_for_client(&client) == Some(&position.account_id)
+                    && cache.client_id(&position.opening_order_id) == Some(&client)
+            }),
+        "no owned open NETTING position for reduction on {client}"
+    );
+    Ok(Some((client, target)))
+}
+
 pub(super) fn submit_order_native<T>(
     strategy: &mut T,
     order: &OrderAny,
@@ -2485,7 +2546,7 @@ where
 
     let params = params.filter(|params| !params.is_empty());
 
-    {
+    let (client_id, position_id) = {
         let cache_rc = core.cache_rc();
         let mut cache = cache_rc.try_borrow_mut().map_err(|_| {
             anyhow::anyhow!(
@@ -2501,10 +2562,20 @@ where
             anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
         }
 
+        let (client_id, position_id) = if position_id.is_none()
+            && let Some((client, target)) =
+                netting_reduction_route(&cache, order, trader_id, strategy_id, client_id)?
+        {
+            (Some(client), Some(target))
+        } else {
+            (client_id, position_id)
+        };
+
         if !should_deny_for_market_exit {
             cache.add_order(order.clone(), position_id, client_id, true)?;
         }
-    }
+        (client_id, position_id)
+    };
 
     if should_deny_for_market_exit {
         let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
@@ -4322,6 +4393,145 @@ mod tests {
         };
 
         assert_eq!(command.order_init, *order.init_event());
+    }
+
+    #[rstest]
+    #[case::routed("venue", true)]
+    #[case::fallback("default", true)]
+    #[case::explicit_client("client", true)]
+    #[case::explicit_position("position", true)]
+    #[case::ordinary_client("ordinary", true)]
+    #[case::foreign_account("account", false)]
+    #[case::foreign_client("origin", false)]
+    #[case::closed_position("closed", false)]
+    #[case::conflicting_link("conflict", false)]
+    #[case::missing_position("missing", false)]
+    #[case::hedging_override("hedging", false)]
+    fn test_submit_order_netting_reduction(#[case] mode: &str, #[case] accepted: bool) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let sid = strategy.core.strategy_id().unwrap();
+        let trader = TraderId::from("TRADER-001");
+        let client = ClientId::from("BROKER");
+        let account = AccountId::from("BROKER-001");
+        let target = netting_position_id(instrument.id(), sid);
+        let make = |id: &str, side: OrderSide| {
+            OrderTestBuilder::new(OrderType::Market)
+                .instrument_id(instrument.id())
+                .strategy_id(sid)
+                .trader_id(trader)
+                .client_order_id(ClientOrderId::from(id))
+                .side(side)
+                .quantity(Quantity::from(1))
+                .reduce_only(side == OrderSide::Sell)
+                .build()
+        };
+        let entry = make("ENTRY", OrderSide::Buy);
+        let sale = make("SALE", OrderSide::Sell);
+        let id = sale.client_order_id();
+        let fill = OrderFilledSpec::builder()
+            .trader_id(trader)
+            .strategy_id(sid)
+            .instrument_id(instrument.id())
+            .account_id(if mode == "account" {
+                AccountId::from("BROKER-002")
+            } else {
+                account
+            })
+            .client_order_id(entry.client_order_id())
+            .position_id(target)
+            .last_qty(Quantity::from(1))
+            .last_px(Price::from("10000.00"))
+            .build();
+        let mut position = Position::new(&instrument, fill);
+
+        if mode == "closed" {
+            let close = OrderFilledSpec::builder()
+                .trader_id(trader)
+                .strategy_id(sid)
+                .instrument_id(instrument.id())
+                .account_id(account)
+                .client_order_id(ClientOrderId::from("CLOSE"))
+                .position_id(target)
+                .trade_id(TradeId::from("T-CLOSE"))
+                .order_side(OrderSide::Sell)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from("10000.00"))
+                .build();
+            position.apply(&close);
+            assert!(position.is_closed());
+        }
+        let cache_rc = strategy.core.cache_rc();
+        {
+            let mut cache = cache_rc.borrow_mut();
+            cache.add_instrument(instrument.clone()).unwrap();
+            cache.add_client_account(client, account);
+            cache.add_client_execution_settings(client, instrument.id().venue, OmsType::Netting);
+            if mode == "default" {
+                cache.set_default_client(client);
+            } else if mode != "client" {
+                cache.add_client_route(client, instrument.id().venue);
+            }
+            cache.set_netting_reduction_required(client, mode != "ordinary");
+            if mode == "hedging" {
+                cache.set_strategy_oms_type(sid, OmsType::Hedging);
+            }
+            let origin = if mode == "origin" {
+                ClientId::from("OTHER")
+            } else {
+                client
+            };
+            cache
+                .add_order(entry, Some(target), Some(origin), false)
+                .unwrap();
+
+            if mode == "conflict" {
+                cache
+                    .add_position_id(
+                        &PositionId::from("OTHER"),
+                        &instrument.id().venue,
+                        &id,
+                        &sid,
+                    )
+                    .unwrap();
+            }
+
+            if mode != "missing" {
+                cache.add_position(&position, OmsType::Netting).unwrap();
+            }
+        }
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("RiskEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::risk_engine_queue_execute(),
+            handler,
+        );
+        let explicit = (mode == "position").then(|| PositionId::from("EXPLICIT"));
+        let result =
+            strategy.submit_order(sale, explicit, (mode == "client").then_some(client), None);
+        let messages = messages.get_messages();
+        let cache = cache_rc.borrow();
+
+        if !accepted {
+            assert!(result.is_err());
+            assert!(messages.is_empty());
+            assert!(!cache.order_exists(&id));
+            if mode == "conflict" {
+                assert_eq!(cache.position_id(&id), Some(&PositionId::from("OTHER")));
+            }
+            return;
+        }
+        result.unwrap();
+        let [TradingCommand::SubmitOrder(command)] = messages.as_slice() else {
+            panic!("Expected one SubmitOrder");
+        };
+        let inferred = mode != "ordinary" && explicit.is_none();
+        let expected = explicit.or(inferred.then_some(target));
+        assert_eq!(command.position_id, expected);
+        assert_eq!(command.client_id, inferred.then_some(client));
+        assert_eq!(cache.position_id(&id), expected.as_ref());
+        assert_eq!(cache.client_id(&id), command.client_id.as_ref());
     }
 
     #[rstest]
