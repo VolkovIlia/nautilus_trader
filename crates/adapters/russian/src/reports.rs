@@ -668,7 +668,13 @@ fn match_sandbox_operation(
         "order commission disagrees with executed operation",
     );
 
-    verify_fee_debit_scope(order, &op.id, fee, evidence.fee_debit.as_ref())?;
+    verify_fee_debit_scope(
+        order,
+        &op.id,
+        &op.position_uid,
+        fee,
+        evidence.fee_debit.as_ref(),
+    )?;
 
     let payment = op
         .payment
@@ -917,6 +923,7 @@ pub(crate) fn allocate_execution_commission(
 pub(crate) fn verify_fee_debit_scope(
     order: &PreparedOrder,
     operation_id: &str,
+    position_uid: &str,
     fee: ExactMoney,
     debit: Option<&Value>,
 ) -> anyhow::Result<()> {
@@ -927,6 +934,9 @@ pub(crate) fn verify_fee_debit_scope(
                 && debit
                     .get("instrumentUid")
                     .is_none_or(|uid| uid == order.uid())
+                && debit
+                    .get("positionUid")
+                    .is_none_or(|uid| uid == "" || uid == position_uid)
                 && debit.get("type").and_then(Value::as_str) == Some("OPERATION_TYPE_BROKER_FEE")
                 && debit.get("state").and_then(Value::as_str) == Some("OPERATION_STATE_EXECUTED"),
             "broker fee debit scope mismatch",
@@ -971,7 +981,7 @@ pub(crate) fn working_spot_stages(
             && reported.amount_nanos == -fee.amount_nanos,
         "invalid working spot commission"
     );
-    verify_fee_debit_scope(order, &id, fee, debit)?;
+    verify_fee_debit_scope(order, &id, &verified.manifest.position_uid, fee, debit)?;
     Ok(stages)
 }
 
@@ -1819,6 +1829,15 @@ mod tests {
                 .retain_working_spot_operation(id, &verified, op.clone(), Some(&foreign))
                 .is_err()
         );
+
+        let mut wrong_position = debit.clone();
+        wrong_position["positionUid"] = json!("foreign");
+        assert!(
+            journal
+                .retain_working_spot_operation(id, &verified, op.clone(), Some(&wrong_position))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
 
         let mut pending = debit.clone();
         pending["state"] = json!("OPERATION_STATE_PROGRESS");

@@ -2883,6 +2883,12 @@ Within one cash account, trade numbers are scoped to the instrument.
 The same number on a share and a fund identifies two separate trades.
 A duplicate on the same instrument fails reconciliation.
 
+Commission debits are joined by parent operation ID across all pages.
+When a debit identifies a position or instrument, its identifiers must agree
+with the execution. A conflict blocks reconciliation even if the two fees
+are equal and the cash balance matches. A fee without either identifier
+still requires the correct parent operation, account, currency and amount.
+
 When a partially filled sandbox share or fund order omits trade details,
 the execution client requests the executed operation and its fee debit.
 It checks the operation against the order, instrument, retained trades and

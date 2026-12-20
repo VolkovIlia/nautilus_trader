@@ -935,6 +935,14 @@ fn replay_spot_history(
     let mut operation_ids = HashSet::new();
     let mut trade_ids = HashSet::new();
     let mut fees = HashMap::new();
+    let by_id: HashMap<_, _> = instruments
+        .iter()
+        .map(|v| (v.manifest.mapping.instrument, &v.manifest))
+        .collect();
+    anyhow::ensure!(
+        by_id.len() == instruments.len(),
+        "duplicate history instrument ID"
+    );
     let instrument_count = instruments.len();
     let instruments: HashMap<_, _> = instruments
         .iter()
@@ -1003,8 +1011,9 @@ fn replay_spot_history(
                     .parent_operation_id
                     .filter(|id| !id.is_empty())
                     .context("fee parent missing")?;
+                let debit = (payment, operation.instrument_uid, operation.position_uid);
                 anyhow::ensure!(
-                    payment < 0 && fees.insert(parent, payment).is_none(),
+                    payment < 0 && fees.insert(parent, debit).is_none(),
                     "invalid or duplicate history fee"
                 );
                 continue;
@@ -1140,7 +1149,16 @@ fn replay_spot_history(
     }
 
     for execution in &executions {
-        let payment = fees.remove(&execution.operation_id).unwrap_or_default();
+        let (payment, uid, position) = fees.remove(&execution.operation_id).unwrap_or_default();
+        let manifest = by_id[&execution.instrument_id];
+        anyhow::ensure!(
+            uid.as_deref()
+                .is_none_or(|id| id.is_empty() || id == manifest.mapping.uid)
+                && position
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || id == manifest.position_uid),
+            "history fee instrument or position differs from its parent"
+        );
         anyhow::ensure!(
             payment == -execution.commission_nanos,
             "history fee disagrees with broker debit"
@@ -1624,8 +1642,42 @@ mod tests {
         fee["parentOperationId"] = json!("buy-fund");
         operations.extend([buy, fee]);
         let instruments = [share, fund];
+        let unscoped = replay(
+            "account",
+            start,
+            end,
+            operations.clone(),
+            &inventory,
+            &instruments,
+        )
+        .unwrap();
+
+        // Both commissions have the same amount. The parent must still match
+        // every instrument and position identity supplied with its debit.
+        operations[2]["instrumentUid"] = json!("share");
+        operations[2]["positionUid"] = json!("position");
+        operations[4]["instrumentUid"] = json!("fund");
+        operations[4]["positionUid"] = json!("fund-position");
+        for (field, wrong) in [
+            ("instrumentUid", "share"),
+            ("positionUid", "position"),
+            ("parentOperationId", "buy"),
+        ] {
+            let mut rows = operations.clone();
+            rows[4][field] = json!(wrong);
+            if field == "parentOperationId" {
+                rows[2][field] = json!("buy-fund");
+            }
+            rows.reverse();
+            assert!(
+                replay("account", start, end, rows, &inventory, &instruments).is_err(),
+                "accepted a fee with a conflicting {field}"
+            );
+        }
         let mut history =
             replay("account", start, end, operations, &inventory, &instruments).unwrap();
+
+        assert!(history.verify_replay(&unscoped).is_ok());
 
         for execution in &history.executions {
             let venue = &execution.operation_id;

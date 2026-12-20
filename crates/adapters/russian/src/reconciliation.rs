@@ -51,6 +51,7 @@ pub(crate) async fn terminal_operation_stages(
     crate::reports::verify_fee_debit_scope(
         order,
         &observation.venue_order_id,
+        &verified.manifest.position_uid,
         expected_fee,
         fee_debit.as_ref(),
     )?;
@@ -138,7 +139,10 @@ fn verified_terminal_operation(
     let operation_id = operation["id"]
         .as_str()
         .context("missing executed operation ID")?;
-    crate::reports::verify_fee_debit_scope(order, operation_id, fee, debit.as_ref())?;
+    let position_uid = operation["positionUid"]
+        .as_str()
+        .context("missing executed operation position UID")?;
+    crate::reports::verify_fee_debit_scope(order, operation_id, position_uid, fee, debit.as_ref())?;
     Ok((operation, debit))
 }
 
@@ -393,6 +397,8 @@ mod tests {
         for (field, invalid) in [
             ("brokerAccountId", json!("foreign")),
             ("instrumentUid", json!("different")),
+            ("positionUid", json!("different")),
+            ("positionUid", json!(1)),
             ("state", json!("OPERATION_STATE_PROGRESS")),
             ("type", json!("OPERATION_TYPE_BUY")),
             ("parentOperationId", json!("foreign")),

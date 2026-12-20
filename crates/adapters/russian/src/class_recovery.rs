@@ -1340,6 +1340,21 @@ mod tests {
             Some(&debit),
         )
         .unwrap();
+        let mut foreign_fee = debit.clone();
+        foreign_fee["positionUid"] = json!("other-position");
+        let foreign = reports::SandboxSettlementEvidence::new(
+            &verified,
+            &terms,
+            operation.clone(),
+            Some(&foreign_fee),
+        )
+        .unwrap();
+        assert!(
+            foreign
+                .working_execution(account, &order, &partial, &verified, &[])
+                .is_err()
+        );
+
         let (flow, stages) = proof
             .working_execution(account, &order, &partial, &verified, &[])
             .unwrap();

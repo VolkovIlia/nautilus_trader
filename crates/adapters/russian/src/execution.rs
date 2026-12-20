@@ -598,6 +598,7 @@ impl SandboxOrderClient {
             crate::reports::verify_fee_debit_scope(
                 order,
                 &observation.venue_order_id,
+                &verified.manifest.position_uid,
                 commission,
                 debit.as_ref(),
             )?;
