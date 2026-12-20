@@ -1750,6 +1750,11 @@ impl ExecutionClient for ClassExecutionClient {
             "unsupported class cancel-all routing"
         );
         let commands = cancel_all_targets(&self.cache, self.id, self.account, &cmd)?;
+        {
+            let cache = self.cache.try_borrow()?;
+            self.active_list.interrupt_all(&cache, self.id, &cmd)?;
+        }
+
         if commands.is_empty() {
             return Ok(());
         }
@@ -1859,10 +1864,16 @@ impl ClassExecutionClient {
     }
 
     fn cancel_commands(&self, commands: &[CancelOrder]) -> anyhow::Result<()> {
-        self.command_scope()
-            .run(commands.iter().map(Request::from), |dispatch| {
-                self.schedule_cancels(commands.to_vec(), dispatch)
-            })
+        let scope = self.command_scope();
+        scope.run(commands.iter().map(Request::from), |dispatch| {
+            if let [cmd] = commands {
+                let cache = scope.cache.try_borrow()?;
+                if self.active_list.interrupt_local(&cache, self.id, cmd)? {
+                    return Ok(());
+                }
+            }
+            self.schedule_cancels(commands.to_vec(), dispatch)
+        })
     }
 
     fn schedule_cancels(
@@ -1874,6 +1885,7 @@ impl ClassExecutionClient {
             !self.derivative_recovery,
             "derivative recovery is read-only"
         );
+
         validate_cancel_targets(
             &self.cache,
             self.id,

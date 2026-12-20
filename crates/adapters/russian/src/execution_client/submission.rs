@@ -467,7 +467,7 @@ impl CashBatch {
             self.command_age,
             prepared,
         );
-        let prepared = until_cancel(self.active.as_deref(), prepared).await;
+        let prepared = crate::order_list::admit(self.active.as_deref(), cmd, prepared).await;
         let (mut order, after, estimate, budget, at) = match prepared {
             Ok(order) => order,
             Err(e) if self.list => return Err(e),

@@ -1057,10 +1057,16 @@ impl TBankReconciliationClient {
     }
 
     fn cancel_commands(&self, commands: &[CancelOrder]) -> anyhow::Result<()> {
-        self.command_scope()?
-            .run(commands.iter().map(Request::from), |dispatch| {
-                self.schedule_cancels(commands.to_vec(), dispatch)
-            })
+        let scope = self.command_scope()?;
+        scope.run(commands.iter().map(Request::from), |dispatch| {
+            if let [cmd] = commands {
+                let cache = scope.cache.try_borrow()?;
+                if self.active_list.interrupt_local(&cache, self.id, cmd)? {
+                    return Ok(());
+                }
+            }
+            self.schedule_cancels(commands.to_vec(), dispatch)
+        })
     }
 
     fn schedule_cancels(
@@ -1080,6 +1086,7 @@ impl TBankReconciliationClient {
             .find(|v| v.manifest.mapping.instrument == first.instrument_id)
             .context("missing cancel instrument")?
             .clone();
+
         validate_cancel_targets(
             &mode.cache,
             self.id,
@@ -1893,6 +1900,11 @@ impl ExecutionClient for TBankReconciliationClient {
             "unsupported cancel-all routing"
         );
         let commands = cancel_all_targets(&mode.cache, self.id, self.account, &cmd)?;
+        {
+            let cache = mode.cache.try_borrow()?;
+            self.active_list.interrupt_all(&cache, self.id, &cmd)?;
+        }
+
         if commands.is_empty() {
             return Ok(());
         }

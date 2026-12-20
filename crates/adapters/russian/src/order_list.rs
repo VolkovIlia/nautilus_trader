@@ -3,13 +3,13 @@
 use std::{
     cell::RefCell,
     fmt::Display,
-    sync::{Arc, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
-    messages::execution::{CancelOrder, SubmitOrder, SubmitOrderList},
+    messages::execution::{CancelAllOrders, CancelOrder, SubmitOrder, SubmitOrderList},
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
@@ -30,7 +30,8 @@ pub(crate) struct ActiveList(RefCell<Weak<ListAdmission>>);
 
 #[derive(Debug)]
 pub(crate) struct ListAdmission {
-    members: Vec<(ClientOrderId, UUID4)>,
+    members: Vec<Arc<SubmitOrder>>,
+    admitted: Mutex<usize>,
     stop: CancellationToken,
 }
 
@@ -42,14 +43,81 @@ impl ActiveList {
         let mut slot = self.0.borrow_mut();
         anyhow::ensure!(slot.strong_count() == 0, "another list is active");
         let active = Arc::new(ListAdmission {
-            members: commands
-                .iter()
-                .map(|cmd| (cmd.client_order_id, cmd.order_init.event_id))
-                .collect(),
+            members: commands.to_vec(),
+            admitted: Mutex::new(0),
             stop: CancellationToken::new(),
         });
         *slot = Arc::downgrade(&active);
         Ok(active)
+    }
+
+    pub(crate) fn interrupt_local(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &CancelOrder,
+    ) -> anyhow::Result<bool> {
+        self.interrupt_waiting(cache, client, |leg| {
+            cmd.client_order_id == leg.client_order_id
+                && cmd.venue_order_id.is_none()
+                && cmd.params.is_none()
+                && cmd.client_id.is_none_or(|id| id == client)
+                && cmd.trader_id == leg.trader_id
+                && cmd.strategy_id == leg.strategy_id
+                && cmd.instrument_id == leg.instrument_id
+                && cmd.ts_init >= leg.ts_init
+        })
+    }
+
+    pub(crate) fn interrupt_all(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &CancelAllOrders,
+    ) -> anyhow::Result<bool> {
+        self.interrupt_waiting(cache, client, |leg| {
+            cmd.params.is_none()
+                && cmd.client_id.is_none_or(|id| id == client)
+                && cmd.trader_id == leg.trader_id
+                && cmd.strategy_id == leg.strategy_id
+                && cmd.instrument_id == leg.instrument_id
+                && cmd
+                    .order_side
+                    .is_none_or(|side| side == leg.order_init.order_side)
+                && cmd.ts_init >= leg.ts_init
+        })
+    }
+
+    // The native cache can still show Initialized after a worker has committed
+    // to dispatch. Serialize that boundary with local cancellation.
+    fn interrupt_waiting(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        matches: impl Fn(&SubmitOrder) -> bool,
+    ) -> anyhow::Result<bool> {
+        let Some(active) = self.0.borrow().upgrade() else {
+            return Ok(false);
+        };
+        // Lists are admitted in order, so only the last matching member
+        // needs to be checked against the admitted prefix.
+        let Some(index) = active.members.iter().rposition(|leg| matches(leg)) else {
+            return Ok(false);
+        };
+
+        if check_leg(cache, client, &active.members[index]).is_err() {
+            return Ok(false);
+        }
+        let admitted = active
+            .admitted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("list admission lock poisoned"))?;
+
+        if index < *admitted {
+            return Ok(false);
+        }
+        active.interrupt();
+        Ok(true)
     }
 
     // Call only after validating the cancellation route and every target.
@@ -64,9 +132,10 @@ impl ActiveList {
             .any(|cmd| {
                 cache.order(&cmd.client_order_id).is_some_and(|order| {
                     order.ts_init() <= cmd.ts_init
-                        && active
-                            .members
-                            .contains(&(cmd.client_order_id, order.init_id()))
+                        && active.members.iter().any(|leg| {
+                            leg.client_order_id == cmd.client_order_id
+                                && leg.order_init.event_id == order.init_id()
+                        })
                 })
             })
             .then_some(active)
@@ -74,9 +143,37 @@ impl ActiveList {
 }
 
 impl ListAdmission {
+    fn claim(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        let mut admitted = self
+            .admitted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("list admission lock poisoned"))?;
+        anyhow::ensure!(!self.stop.is_cancelled(), ListInterrupted);
+        anyhow::ensure!(
+            self.members
+                .get(*admitted)
+                .is_some_and(|next| next.command_id == cmd.command_id),
+            "unexpected list dispatch sequence"
+        );
+        *admitted += 1;
+        Ok(())
+    }
+
     pub(crate) fn interrupt(&self) {
         self.stop.cancel();
     }
+}
+
+pub(crate) async fn admit<T>(
+    active: Option<&ListAdmission>,
+    cmd: &SubmitOrder,
+    read: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let value = until_cancel(active, read).await?;
+    if let Some(active) = active {
+        active.claim(cmd)?;
+    }
+    Ok(value)
 }
 
 // Cancellation may interrupt native synchronization and read-only admission.
@@ -375,7 +472,7 @@ fn checked_commands(
 pub(crate) mod tests {
     use nautilus_model::{
         enums::OrderSide,
-        identifiers::OrderListId,
+        identifiers::{OrderListId, StrategyId},
         orders::{OrderList, OrderTestBuilder},
         types::{Price, Quantity},
     };
@@ -394,12 +491,12 @@ pub(crate) mod tests {
         assert_eq!(submission_age(false, 30, limit), 30);
     }
 
-    #[tokio::test]
-    async fn order_list_cancel_interrupts_only_matching_admission_reads() {
-        let client = ClientId::from("TBANK");
-        let instrument = "TEST.MOEX".parse().unwrap();
+    fn waiting_pair(
+        client: ClientId,
+        instrument: InstrumentId,
+    ) -> (Cache, SubmitOrderList, Vec<Arc<SubmitOrder>>) {
         let (cache, list) = cash_pair(client, instrument);
-        let legs: Vec<_> = list_commands(
+        let commands: Vec<_> = list_commands(
             &cache,
             Environment::Sandbox,
             client,
@@ -411,6 +508,133 @@ pub(crate) mod tests {
         .into_iter()
         .map(Arc::new)
         .collect();
+        (cache, list, commands)
+    }
+
+    #[rstest::rstest]
+    #[case(None, 0)]
+    #[case(Some(OrderSide::Buy), 1)]
+    fn order_list_cancel_all_checks_scope_before_stopping_waiting_legs(
+        #[case] side: Option<OrderSide>,
+        #[case] admitted: usize,
+    ) {
+        let client = ClientId::from("TBANK");
+        let instrument = "TEST.MOEX".parse().unwrap();
+        let (cache, list, commands) = waiting_pair(client, instrument);
+        let slot = ActiveList::default();
+        let active = slot.register(&commands).unwrap();
+        for cmd in &commands[..admitted] {
+            active.claim(cmd).unwrap();
+        }
+        let cancel = CancelAllOrders::new(
+            list.trader_id,
+            Some(client),
+            list.strategy_id,
+            instrument,
+            side,
+            UUID4::new(),
+            11.into(),
+            None,
+            None,
+        );
+        let stop = |cmd: &CancelAllOrders| slot.interrupt_all(&cache, client, cmd).unwrap();
+        let mut wrong = cancel.clone();
+        wrong.order_side = Some(OrderSide::Sell);
+        assert!(!stop(&wrong));
+        wrong = cancel.clone();
+        wrong.ts_init = 10.into();
+        assert!(!stop(&wrong));
+        wrong = cancel.clone();
+        wrong.strategy_id = StrategyId::from("OTHER-001");
+        assert!(!stop(&wrong));
+        assert!(!active.stop.is_cancelled());
+        assert!(stop(&cancel));
+        assert!(
+            active
+                .claim(&commands[admitted])
+                .unwrap_err()
+                .is::<ListInterrupted>()
+        );
+        drop(active);
+        let complete = slot.register(&commands).unwrap();
+        for cmd in &commands {
+            complete.claim(cmd).unwrap();
+        }
+        assert!(!stop(&cancel));
+        assert!(!complete.stop.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn order_list_cancel_local_cannot_claim_an_admitted_order() {
+        let client = ClientId::from("TBANK");
+        let instrument = "TEST.MOEX".parse().unwrap();
+        let (cache, list, commands) = waiting_pair(client, instrument);
+        let slot = ActiveList::default();
+        let active = slot.register(&commands).unwrap();
+        let cancel = |index: usize| {
+            CancelOrder::new(
+                list.trader_id,
+                Some(client),
+                list.strategy_id,
+                instrument,
+                commands[index].client_order_id,
+                None,
+                UUID4::new(),
+                12.into(),
+                None,
+                None,
+            )
+        };
+        let local = |cmd: CancelOrder| slot.interrupt_local(&cache, client, &cmd).unwrap();
+
+        let mut stale = cancel(1);
+        stale.ts_init = 10.into();
+        assert!(!local(stale));
+        let mut foreign = cancel(1);
+        foreign.client_id = Some(ClientId::from("OTHER"));
+        assert!(!local(foreign));
+        let (other, _) = cash_pair(client, instrument);
+        assert!(!slot.interrupt_local(&other, client, &cancel(1)).unwrap());
+
+        assert!(active.claim(&commands[1]).is_err());
+        admit(Some(&active), &commands[0], async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!local(cancel(0)));
+        assert!(!active.stop.is_cancelled());
+        let waiting = admit(
+            Some(&active),
+            &commands[1],
+            std::future::pending::<anyhow::Result<()>>(),
+        );
+        let (result, canceled) = tokio::join!(biased; waiting, async { local(cancel(1)) });
+        assert!(canceled);
+        assert!(result.unwrap_err().is::<ListInterrupted>());
+        assert!(
+            active
+                .claim(&commands[1])
+                .unwrap_err()
+                .is::<ListInterrupted>()
+        );
+        assert!(!local(cancel(0)));
+        drop(active);
+        assert!(!local(cancel(1)));
+
+        let fresh = slot.register(&commands).unwrap();
+        assert!(local(cancel(0)));
+        assert!(
+            fresh
+                .claim(&commands[0])
+                .unwrap_err()
+                .is::<ListInterrupted>()
+        );
+    }
+
+    #[tokio::test]
+    async fn order_list_cancel_interrupts_only_matching_admission_reads() {
+        let client = ClientId::from("TBANK");
+        let instrument = "TEST.MOEX".parse().unwrap();
+        let (cache, list, legs) = waiting_pair(client, instrument);
         let slot = ActiveList::default();
         let active = slot.register(&legs).unwrap();
         assert!(slot.register(&legs).is_err());

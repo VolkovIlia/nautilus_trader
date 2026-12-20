@@ -399,7 +399,7 @@ impl Batch {
                     entry.as_ref(),
                 )),
             );
-            let prepared = until_cancel(self.active.as_deref(), prepared).await;
+            let prepared = crate::order_list::admit(self.active.as_deref(), cmd, prepared).await;
             let mut order = match prepared {
                 Ok(order) => order,
                 Err(e) => {

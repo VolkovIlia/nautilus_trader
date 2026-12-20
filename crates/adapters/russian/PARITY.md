@@ -2201,6 +2201,20 @@ reconciliation. Unsent orders receive an `OrderDenied` with the reason
 `VALIDATION_FAILED: T-Bank list interrupted by cancellation`. This does
 not confirm that the broker canceled the targeted order.
 
+A strategy can also call `cancel_order` for a member still in
+`INITIALIZED` while the list is active. The client verifies the original
+initialization and route and checks whether the worker has admitted the
+order. If the order is still waiting, cancellation stops admission for
+all remaining members without a broker request. Previously accepted
+orders remain active. If the worker already admitted the target, the
+client cannot confirm a local cancellation from the cached status.
+Check the native order events and cancel the accepted order separately
+if needed. Batch cancellation excludes local orders. A scoped
+`cancel_all_orders` also stops waiting members of a matching list, even
+before the first order has reached the broker. The strategy, instrument,
+client and optional side must match, and the command must be at least
+as recent as the list.
+
 A list can have a partially submitted result. A failure stops subsequent
 dispatch and produces denials for unsent orders. An uncertain request
 stays under reconciliation. Already accepted orders remain active and
