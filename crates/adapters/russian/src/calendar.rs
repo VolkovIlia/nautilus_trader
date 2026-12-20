@@ -81,7 +81,7 @@ impl HistoricalCalendar {
     }
 
     /// Assess full fixed-width UTC candle slots within the requested range.
-    /// Grid origin is Unix epoch (Moscow UTC+3 aligns with supported intervals).
+    /// Grid origin is the Unix epoch. Live recovery uses the observed exchange grid.
     /// Complexity: O(number of sessions + expected slots + observed bars).
     pub fn assess(
         &self,
@@ -92,10 +92,25 @@ impl HistoricalCalendar {
         as_of: UnixNanos,
         bars: &[Bar],
     ) -> anyhow::Result<CoverageReport> {
+        anyhow::ensure!(
+            board == self.board,
+            "calendar does not cover historical request"
+        );
+        self.assess_on_grid(mapping, from, to, as_of, bars, UnixNanos::default())
+    }
+
+    pub(crate) fn assess_on_grid(
+        &self,
+        mapping: crate::BarMapping,
+        from: UnixNanos,
+        to: UnixNanos,
+        as_of: UnixNanos,
+        bars: &[Bar],
+        origin: UnixNanos,
+    ) -> anyhow::Result<CoverageReport> {
         self.validate_schedule(as_of)?;
         anyhow::ensure!(
             mapping.bar_type.instrument_id() == self.instrument
-                && board == self.board
                 && self.from <= from
                 && from < to
                 && to <= as_of
@@ -107,6 +122,7 @@ impl HistoricalCalendar {
             .checked_mul(60_000_000_000)
             .context("calendar interval overflow")?;
         anyhow::ensure!(step > 0, "zero calendar candle interval");
+        let phase = origin.as_u64() % step;
         crate::common::ordered(bars)?;
         let mut report = CoverageReport {
             expected_full_slots: 0,
@@ -125,8 +141,14 @@ impl HistoricalCalendar {
             if lower >= upper {
                 continue;
             }
+            let remainder = lower % step;
+            let offset = if remainder <= phase {
+                phase - remainder
+            } else {
+                step - (remainder - phase)
+            };
             let first_start = lower
-                .checked_add((step - lower % step) % step)
+                .checked_add(offset)
                 .context("calendar grid overflow")?;
             let Some(mut close) = first_start.checked_add(step) else {
                 continue;

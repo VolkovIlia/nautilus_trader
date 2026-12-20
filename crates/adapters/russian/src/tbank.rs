@@ -632,6 +632,16 @@ fn history_windows(
     to: Timestamp,
     max_requests: usize,
 ) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
+    history_windows_on_grid(mapping, from, to, max_requests, Timestamp::UNIX_EPOCH)
+}
+
+fn history_windows_on_grid(
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    max_requests: usize,
+    origin: Timestamp,
+) -> anyhow::Result<Vec<(Timestamp, Timestamp)>> {
     let minutes = mapping.minutes()?;
     interval(minutes)?;
     anyhow::ensure!(
@@ -653,12 +663,13 @@ fn history_windows(
             windows.len() < max_requests,
             "T-Bank history request budget exhausted"
         );
-        // Interior boundaries are aligned to UTC candle starts. The
-        // requested outer boundaries retain their original containment semantics.
+        // Keep each interior cut on the same grid as the source candles.
+        // Preserve the requested outer bounds even for partial intervals.
         let next = if end - cursor <= span {
             end
         } else {
-            (cursor + span).div_euclid(step) * step
+            let boundary = cursor + span;
+            boundary - (boundary - origin.as_nanosecond()).rem_euclid(step)
         };
         anyhow::ensure!(next > cursor, "invalid T-Bank history partition");
         windows.push((
@@ -707,9 +718,20 @@ pub fn dated_history_windows(
     to: Timestamp,
     max_requests: usize,
 ) -> anyhow::Result<Vec<DatedCandleWindow>> {
+    dated_windows_on_grid(mapping, book, from, to, max_requests, Timestamp::UNIX_EPOCH)
+}
+
+fn dated_windows_on_grid(
+    mapping: BarMapping,
+    book: &TermsBook,
+    from: Timestamp,
+    to: Timestamp,
+    max_requests: usize,
+    origin: Timestamp,
+) -> anyhow::Result<Vec<DatedCandleWindow>> {
     use nautilus_core::datetime::try_datetime_to_unix_nanos;
     use nautilus_model::types::{Price, Quantity};
-    validate_history_range(mapping, from, to, max_requests)?;
+    history_windows_on_grid(mapping, from, to, max_requests, origin)?;
     let instrument = mapping.bar_type.instrument_id();
     let start = try_datetime_to_unix_nanos(from)?;
     let end = try_datetime_to_unix_nanos(to)?;
@@ -772,7 +794,7 @@ pub fn dated_history_windows(
                 continue;
             }
             anyhow::ensure!(
-                segment_from.as_nanosecond().rem_euclid(step) == 0,
+                (segment_from.as_nanosecond() - origin.as_nanosecond()).rem_euclid(step) == 0,
                 "dated terms change inside a candle"
             );
         }
@@ -792,7 +814,9 @@ pub fn dated_history_windows(
             .checked_sub(result.len())
             .context("dated history budget exhausted")?;
 
-        for (start, end) in history_windows(segment.mapping, segment.from, segment.to, budget)? {
+        for (start, end) in
+            history_windows_on_grid(segment.mapping, segment.from, segment.to, budget, origin)?
+        {
             result.push(DatedCandleWindow {
                 from: start,
                 to: end,
@@ -1518,6 +1542,38 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, max_requests)?;
+        self.bars_for_windows(instrument, mapping, windows).await
+    }
+
+    // Recovery bounds are complete candle edges derived from the live feed.
+    // Preflight every page and dated revision before making the first request.
+    pub(crate) async fn repair_bars(
+        &self,
+        instrument: &str,
+        mapping: BarMapping,
+        terms: Option<&TermsBook>,
+        from: Timestamp,
+        to: Timestamp,
+        budget: usize,
+    ) -> anyhow::Result<Vec<Bar>> {
+        segment(instrument)?;
+
+        if let Some(book) = terms {
+            let windows = dated_windows_on_grid(mapping, book, from, to, budget, from)?;
+            let histories = self.dated_pages(instrument, windows).await?;
+            Ok(histories.into_iter().flat_map(|(_, h)| h.bars).collect())
+        } else {
+            let windows = history_windows_on_grid(mapping, from, to, budget, from)?;
+            self.bars_for_windows(instrument, mapping, windows).await
+        }
+    }
+
+    async fn bars_for_windows(
+        &self,
+        instrument: &str,
+        mapping: BarMapping,
+        windows: Vec<(Timestamp, Timestamp)>,
+    ) -> anyhow::Result<Vec<Bar>> {
         let mut all = Vec::new();
 
         for (start, end) in windows {
@@ -1553,6 +1609,14 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<(DatedCandleWindow, CandleHistory)>> {
         segment(instrument)?;
         let windows = dated_history_windows(mapping, book, from, to, max_requests)?;
+        self.dated_pages(instrument, windows).await
+    }
+
+    async fn dated_pages(
+        &self,
+        instrument: &str,
+        windows: Vec<DatedCandleWindow>,
+    ) -> anyhow::Result<Vec<(DatedCandleWindow, CandleHistory)>> {
         let mut total = 0_usize;
         let mut count = 0_usize;
         let mut previous = None;
@@ -2049,6 +2113,23 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("2-HOUR")]
+    #[case("4-HOUR")]
+    fn shifted_candle_grid_preserves_combined_page_budget(#[case] period: &str) {
+        let mapping = BarMapping {
+            bar_type: format!("SBER.MOEX-{period}-LAST-EXTERNAL").parse().unwrap(),
+            ..mapping()
+        };
+        let start = "2025-02-03T07:00:00Z".parse().unwrap();
+        let cut = "2025-02-03T19:00:00Z".parse().unwrap();
+        let end = "2025-02-04T07:00:00Z".parse().unwrap();
+        let pages = history_windows_on_grid(mapping, start, end, 2, start).unwrap();
+        assert_eq!(pages, [(start, cut), (cut, end)]);
+        assert!(history_windows_on_grid(mapping, start, end, 1, start).is_err());
+        assert!(history_windows(mapping, start, end, 2).is_err());
+    }
+
+    #[rstest::rstest]
     fn long_history_partitions_without_gaps_and_preflights_budget() {
         let from: Timestamp = "2025-02-03T07:00:30Z".parse().unwrap();
         let to: Timestamp = "2025-02-04T08:00:30Z".parse().unwrap();
@@ -2261,6 +2342,27 @@ mod tests {
         assert_eq!(windows[1].mapping.volume_multiplier, Decimal::ONE);
         assert_eq!(windows[1].terms_id, "new");
         assert!(dated_history_windows(mapping(), &book, from, to, 1).is_err());
+        let shifted = BarMapping {
+            bar_type: "SBER.MOEX-4-HOUR-LAST-EXTERNAL".parse().unwrap(),
+            ..mapping()
+        };
+        let shifted_book = |hour: u64| {
+            let at = (start.as_u64() + hour * 3_600_000_000_000_u64).into();
+            TermsBook::new(vec![
+                term("old", start, Some(at), start, 10_i64),
+                term("new", at, None, at, 1_i64),
+            ])
+            .unwrap()
+        };
+        let end = "2025-02-04T07:00:00Z".parse().unwrap();
+        let pages =
+            dated_windows_on_grid(shifted, &shifted_book(12_u64), from, end, 2, from).unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].to, pages[1].from);
+        assert_eq!(pages[1].mapping.volume_multiplier, Decimal::ONE);
+        // Midnight UTC grid alignment alone would allow a mid-candle change.
+        assert!(dated_windows_on_grid(shifted, &shifted_book(1_u64), from, end, 4, from).is_err());
+
         let late = DatedTerms {
             available_at: (change.as_u64() + 1).into(),
             ..second

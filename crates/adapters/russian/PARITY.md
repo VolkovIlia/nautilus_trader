@@ -1617,6 +1617,14 @@ the client retrieves missing completed bars from `GetCandles`. The same
 reconnect. The previous published bar must agree with history on time,
 OHLC and volume. A replay of this overlap is suppressed.
 
+The repair uses the minute-aligned exchange close on the live stream as its
+grid origin. For example, a four-hour candle opening at 07:00 UTC leads to
+a twelve-hour history page ending at 19:00 UTC. Interior page cuts, dated
+lot or tick changes and the calendar's expected closes all use that same
+grid. A change inside a candle fails before any repair request. A new
+close inconsistent with the previously published grid also fails. Regular
+historical requests and standalone calendar checks retain the UTC epoch grid.
+
 If the initial connection fails before the first candle, recovery starts
 at the requested cursor or, by default, the time the subscription started.
 Transport interruptions during connection and streaming share a budget of

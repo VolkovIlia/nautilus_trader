@@ -122,6 +122,10 @@ impl Window {
             .checked_mul(60_000_000_000)
             .context("candle interval overflow")?;
         let close = current.ts_event.as_u64();
+        anyhow::ensure!(
+            close.is_multiple_of(60_000_000_000),
+            "exchange candle close is not on a minute boundary"
+        );
         let to = close.checked_sub(step).context("invalid candle close")?;
         let from = if let Some(last) = previous {
             let at = last.ts_event.as_u64();
@@ -198,13 +202,13 @@ impl Window {
         }
 
         if let Some(calendar) = calendar {
-            let report = calendar.assess(
+            let report = calendar.assess_on_grid(
                 mapping,
-                &calendar.board,
                 self.from.into(),
                 self.to.into(),
                 now,
                 &rows,
+                self.from.into(),
             )?;
             anyhow::ensure!(
                 report.missing_full_slots.is_empty()
@@ -272,16 +276,9 @@ impl Recovery {
         } else {
             1
         };
-        let rows = if let Some(book) = &self.terms {
-            client
-                .dated_history(uid, mapping, book, from, to, budget)
-                .await?
-                .into_iter()
-                .flat_map(|(_, segment)| segment.bars)
-                .collect()
-        } else {
-            client.bars_range(uid, mapping, from, to, budget).await?
-        };
+        let rows = client
+            .repair_bars(uid, mapping, self.terms.as_deref(), from, to, budget)
+            .await?;
         let now = get_atomic_clock_realtime().get_time_ns();
         let repaired = window.verify(mapping, self.calendar.as_ref(), rows, now)?;
         // The pending live bar only becomes usable after reconciliation.
@@ -385,6 +382,62 @@ mod tests {
             .is_none()
         );
         assert!(Window::plan(mapping(), Some(STEP.into()), None, &bar(724), false, None).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(2)]
+    #[case(4)]
+    fn shifted_candle_grid_verifies_breaks_and_overlap(#[case] hours: u64) {
+        let mapping = BarMapping {
+            bar_type: format!("SBER-TQBR.MOEX-{hours}-HOUR-LAST-EXTERNAL")
+                .parse()
+                .unwrap(),
+            ..mapping()
+        };
+        let hour = 60 * STEP;
+        let close = |slot: u64| Bar {
+            bar_type: mapping.bar_type,
+            ..bar((7 + hours * slot) * 60)
+        };
+        let session = |open, end| TradingSession {
+            open: close(open).ts_event,
+            close: close(end).ts_event,
+            available_at: 1_u64.into(),
+            source_sha256: "a".repeat(64),
+        };
+        let calendar = HistoricalCalendar {
+            instrument: mapping.bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: hour.into(),
+            to: (60 * hour).into(),
+            sessions: vec![session(0, 3), session(6, 9)],
+        };
+        let current = close(9);
+        let range = Window::plan(
+            mapping,
+            None,
+            Some(close(1)),
+            &current,
+            true,
+            Some((&calendar, DEFAULT_DAYS)),
+        )
+        .unwrap()
+        .unwrap();
+        let rows = vec![close(1), close(2), close(3), close(7), close(8)];
+        let verify = |rows| range.verify(mapping, Some(&calendar), rows, current.ts_init);
+        assert_eq!(verify(rows.clone()).unwrap(), rows[1..]);
+        assert!(verify(rows[1..].to_vec()).is_err());
+        let mut missing = rows.clone();
+        missing.remove(3);
+        assert!(verify(missing).is_err());
+        let mut extra = rows;
+        extra.insert(3, close(5));
+        assert!(verify(extra).is_err());
+        let mut shifted = current;
+        shifted.ts_event = (current.ts_event.as_u64() + hour).into();
+        assert!(Window::plan(mapping, None, Some(close(1)), &shifted, true, None).is_err());
+        shifted.ts_event = (current.ts_event.as_u64() + 1).into();
+        assert!(Window::plan(mapping, Some(hour.into()), None, &shifted, false, None).is_err());
     }
 
     #[rstest::rstest]
