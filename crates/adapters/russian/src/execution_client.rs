@@ -949,14 +949,6 @@ impl TBankReconciliationClient {
         Ok(())
     }
 
-    fn has_production_bonds(&self) -> bool {
-        self.production_order_scope.is_some()
-            && self
-                .instruments
-                .iter()
-                .any(|issue| issue.manifest.family == InstrumentFamily::Bond)
-    }
-
     fn stage_opening_account(
         &self,
         trader: TraderId,
@@ -996,6 +988,7 @@ impl TBankReconciliationClient {
             Some(currency),
         );
 
+        history.attach_dividends(&mut account)?;
         if let Some((inventory, max_age)) = observation {
             history.attach_bond_values(&mut account, &self.instruments, inventory, max_age, &[])?;
         }
@@ -1975,7 +1968,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let cut = crate::automatic_recovery::CashCut::capture(owner.journal(), balance);
             (native, positions, orders, evidence, active, cut)
         };
-        let report_bonds = self.has_production_bonds();
+        let production = self.production_order_scope.is_some();
         let pages = self.max_pages;
         let cash = Arc::clone(&self.recovery_cash_cut);
         let inner = Arc::clone(&self.inner);
@@ -2005,7 +1998,7 @@ impl ExecutionClient for TBankReconciliationClient {
                             &native, max_age, pages).await?
                     } else {
                         let (balance,at) = owner.refresh_cash(&instruments,financial_source,&positions,max_age).await?;
-                        let event = if report_bonds {
+                        let event = if production {
                             Some(owner.production_cash_history_event(
                                 &native, &instruments, &positions, balance, max_age, pages,
                             ).await?)
@@ -2593,9 +2586,9 @@ impl ExecutionClient for TBankReconciliationClient {
         };
         let mut owner = self.inner.lock().await;
         let requests = owner.journal().requests();
-        let report_bonds = self.has_production_bonds();
+        let production = self.production_order_scope.is_some();
 
-        if requests.is_empty() && !report_bonds {
+        if requests.is_empty() && !production {
             return Ok(None);
         }
         let financial_source = self.private_health.borrow().financial_source()?;
@@ -2640,10 +2633,11 @@ impl ExecutionClient for TBankReconciliationClient {
                 &account,
                 balance,
                 inventory.portfolio_window.received_at,
-                report_bonds,
+                production,
             )?;
 
-            if report_bonds && let Some(state) = event.as_mut() {
+            if production && let Some(state) = event.as_mut() {
+                history.attach_dividends(state)?;
                 history.attach_bond_values(
                     state,
                     &self.instruments,
@@ -2651,7 +2645,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     mode.max_age_ns,
                     &facts,
                 )?;
-                owner.retain_spot_coupons(&history)?;
+                owner.retain_spot_income(&history)?;
             }
             return Ok(event);
         }
@@ -2675,7 +2669,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )
             .await?;
 
-        if native.cash == cash && !report_bonds {
+        if native.cash == cash && !production {
             return Ok(None);
         }
 
@@ -2727,7 +2721,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .account(&self.account)
             .context("native cash account unavailable")?;
 
-        if report_bonds {
+        if production {
             let mut event = crate::recovery::reported_cash_event(
                 &account,
                 cash,
@@ -2735,6 +2729,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 true,
             )?
             .context("missing startup bond event")?;
+            history.attach_dividends(&mut event)?;
             history.attach_bond_values(
                 &mut event,
                 &self.instruments,
@@ -2742,7 +2737,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 mode.max_age_ns,
                 &facts,
             )?;
-            owner.retain_spot_coupons(&history)?;
+            owner.retain_spot_income(&history)?;
             return Ok(Some(event));
         }
         crate::recovery::cash_refresh_event(&account, cash, history.as_of)
@@ -5296,6 +5291,7 @@ mod tests {
         .unwrap();
         let history = ReconciledSpotHistory {
             bond_coupons: vec![],
+            dividends: vec![],
             account: broker_account.to_owned(),
             opened_at: 1_u64.into(),
             as_of: at,

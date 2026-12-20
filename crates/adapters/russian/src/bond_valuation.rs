@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::{
     accounts::AccountObservation,
-    history_recovery::ReconciledSpotHistory,
+    history_recovery::{DIVIDEND_INFO, ReconciledSpotHistory},
     provider::{InstrumentFamily, VerifiedInstrument},
 };
 
@@ -229,13 +229,12 @@ pub(crate) fn renew_marks(
             "duplicate bond valuation"
         );
     }
-    let info = Params::new(
-        [(
-            ReportedBondValuation::KEY.to_owned(),
-            json!({"instruments":rows}),
-        )]
-        .into_iter()
-        .collect(),
+    // A mark renewal carries confirmed income forward without certifying a fresh cash query.
+    let mut info = prior.info.as_ref().map_or_default(Params::to_shared_map);
+    info.retain(|key, _| key == DIVIDEND_INFO);
+    info.insert(
+        ReportedBondValuation::KEY.to_owned(),
+        json!({"instruments":rows}).into(),
     );
     Ok(AccountState::new(
         account,
@@ -248,7 +247,7 @@ pub(crate) fn renew_marks(
         at,
         Some(Currency::RUB()),
     )
-    .with_info(Some(info)))
+    .with_info(Some(Params::from_shared(info))))
 }
 
 // The account cash total includes all instruments and external transfers.
@@ -683,6 +682,11 @@ mod tests {
             started_at: 35.into(),
             received_at: 36.into(),
         };
+        let mut event = event;
+        let mut info = event.info.as_ref().unwrap().to_shared_map();
+        let postings = json!([{"operation_id":"credit","amount_nanos":"12000000000"}]);
+        info.insert(DIVIDEND_INFO.to_owned(), postings.clone().into());
+        event.info = Some(Params::from_shared(info));
         let native = AccountAny::Cash(CashAccount::new(event.clone(), false, false));
         let mut changed = fresh.clone();
         changed.holdings[0].quantity += 1;
@@ -710,6 +714,10 @@ mod tests {
             values.clone(),
         )
         .unwrap();
+        assert_eq!(
+            renewed.info.as_ref().unwrap().get(DIVIDEND_INFO),
+            Some(&postings)
+        );
         assert!(renew_marks(&native, event.balances[0], 46.into(), &fresh, 10, values).is_err());
 
         for position in &positions {

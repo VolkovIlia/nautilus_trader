@@ -2021,6 +2021,7 @@ pub(crate) mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 bond_coupons: vec![],
+                dividends: vec![],
                 account: "account".into(),
                 opened_at: 1.into(),
                 as_of: 10.into(),

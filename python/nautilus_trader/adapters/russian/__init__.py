@@ -36,6 +36,7 @@ __all__ = [
     "TBankCandleHistory",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
+    "TBankDividendPosting",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOrderJournal",

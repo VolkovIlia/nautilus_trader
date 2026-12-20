@@ -2207,6 +2207,43 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
+/// A confirmed RUB dividend credit or dividend tax debit.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankDividendPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankDividendPosting {
+    inner: crate::history_recovery::DividendPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankDividendPosting {
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    /// Absent for account-level postings without a security identity.
+    #[getter]
+    fn instrument_id(&self) -> Option<InstrumentId> {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    /// Positive for income and negative for tax, in billionths of a ruble.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
+    }
+}
+
 /// Offline T-Bank journal queries without a broker connection or token.
 /// Each call exclusively locks an existing journal and releases it on return.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -2237,6 +2274,23 @@ impl PyTBankOrderJournal {
             account: broker_account,
             production_instrument,
         }
+    }
+
+    /// Read confirmed dividend credits and tax debits from a production journal.
+    /// Returns rows in broker operation ID order. Requires a confirmed opening history.
+    fn read_dividend_postings(&self, py: Python<'_>) -> PyResult<Vec<PyTBankDividendPosting>> {
+        let instrument = self
+            .production_instrument
+            .ok_or_else(|| to_pyvalue_err("dividend history requires a production journal"))?;
+        py.detach(|| {
+            OrderJournal::read_dividend_postings(&self.path, &self.account, instrument)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|inner| PyTBankDividendPosting { inner })
+                        .collect()
+                })
+                .map_err(to_pyruntime_err)
+        })
     }
 
     /// Read each local order's latest status. Bounds select terminal observations.
@@ -3248,6 +3302,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;
     m.add_class::<PyTBankProductionExecutionClientFactory>()?;

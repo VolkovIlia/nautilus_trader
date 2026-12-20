@@ -25,6 +25,7 @@ __all__ = [
     "TBankCandleHistory",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
+    "TBankDividendPosting",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOrderJournal",
@@ -253,6 +254,17 @@ class TBankDataClientFactory:
     def name(self) -> str: ...
 
 @typing.final
+class TBankDividendPosting:
+    @property
+    def operation_id(self) -> str: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId | None: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def amount_nanos(self) -> int: ...
+
+@typing.final
 class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
@@ -455,6 +467,7 @@ class TBankOrderJournal:
         *,
         production_instrument: model.InstrumentId | None = None,
     ) -> TBankOrderJournal: ...
+    def read_dividend_postings(self) -> list[TBankDividendPosting]: ...
     def read_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,

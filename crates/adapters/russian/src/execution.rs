@@ -1276,7 +1276,7 @@ impl SandboxOrderClient {
         )?;
         history.verify_replay(&next)?;
         history.as_of = next_cut;
-        self.journal.verify_spot_coupons(&history)?;
+        self.journal.verify_spot_income(&history)?;
         Ok((history, final_inventory, reports))
     }
 
@@ -1445,51 +1445,28 @@ impl SandboxOrderClient {
             !active.is_empty() && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
             "unsupported active order count for cash refresh"
         );
-        let partial = self.journal.pending().iter().any(|id| {
-            self.journal
-                .latest(*id)
-                .is_some_and(|observation| observation.lots_executed > 0)
-        });
-        let report_bonds = production
-            && verified
+        let mut facts = Vec::new();
+
+        for id in self.journal.requests() {
+            let order = self.journal.order(id).context("missing retained order")?;
+            let instrument = verified
                 .iter()
-                .any(|issue| issue.manifest.family == crate::provider::InstrumentFamily::Bond);
-        let mut valuation = None;
-        let expected = if report_bonds
-            || partial
-            || !production
-            || self.journal.production_scope().len() > 1
-        {
-            let mut facts = Vec::new();
-
-            for id in self.journal.requests() {
-                let order = self.journal.order(id).context("missing retained order")?;
-                let instrument = verified
-                    .iter()
-                    .find(|row| row.manifest.mapping.instrument == order.instrument())
-                    .context("missing verified instrument for active cash")?;
-                facts.extend(self.retained_execution_facts(id, instrument)?);
-            }
-            let history = self
-                .reconcile_spot_history(verified, max_pages, max_age_ns)
-                .await?;
-            self.journal
-                .rest_spot_baseline()
-                .context("missing opening cash history")?
-                .verify_retained_extension(&history, &facts, &active)?;
-            anyhow::ensure!(
-                &history.positions == local_positions,
-                "historical positions differ from native active cash scope"
-            );
-            let expected = history.cash_nanos;
-
-            if report_bonds {
-                valuation = Some((history, facts));
-            }
-            expected
-        } else {
-            native_total_nanos(crate::recovery::reported_rub_balance(native)?)?
-        };
+                .find(|row| row.manifest.mapping.instrument == order.instrument())
+                .context("missing verified instrument for active cash")?;
+            facts.extend(self.retained_execution_facts(id, instrument)?);
+        }
+        let history = self
+            .reconcile_spot_history(verified, max_pages, max_age_ns)
+            .await?;
+        self.journal
+            .rest_spot_baseline()
+            .context("missing opening cash history")?
+            .verify_retained_extension(&history, &facts, &active)?;
+        anyhow::ensure!(
+            &history.positions == local_positions,
+            "historical positions differ from native active cash scope"
+        );
+        let expected = history.cash_nanos;
         let observation = self
             .verify_active_recovery_inventory(verified, financial_source, max_age_ns)
             .await?;
@@ -1499,21 +1476,22 @@ impl SandboxOrderClient {
             native,
             balance,
             observation.portfolio_window.received_at,
-            valuation.is_some(),
+            production,
         )?;
 
-        if let (Some((history, facts)), Some(event)) = (valuation, event.as_mut()) {
+        if production && let Some(event) = event.as_mut() {
+            history.attach_dividends(event)?;
             history.attach_bond_values(event, verified, &observation, max_age_ns, &facts)?;
-            self.journal.retain_spot_coupons(&history)?;
+            self.journal.retain_spot_income(&history)?;
         }
         Ok((balance, event))
     }
 
-    pub(crate) fn retain_spot_coupons(
+    pub(crate) fn retain_spot_income(
         &mut self,
         history: &crate::history_recovery::ReconciledSpotHistory,
     ) -> anyhow::Result<()> {
-        self.journal.retain_spot_coupons(history)
+        self.journal.retain_spot_income(history)
     }
 
     pub(crate) async fn production_cash_history_event(
@@ -1560,8 +1538,9 @@ impl SandboxOrderClient {
             true,
         )?
         .context("missing verified cash event")?;
+        history.attach_dividends(&mut event)?;
         history.attach_bond_values(&mut event, instruments, &inventory, max_age_ns, &facts)?;
-        self.journal.retain_spot_coupons(&history)?;
+        self.journal.retain_spot_income(&history)?;
         Ok(event)
     }
 

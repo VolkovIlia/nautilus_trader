@@ -398,11 +398,28 @@ pub(crate) struct AutoRecovery {
     pub spawner: TaskSpawner,
 }
 
+// A flat production account can still receive dividends, withholding or coupons.
+// Held bonds also need mark renewal before the observation expires.
+fn production_cash_due(last: &Cell<Option<u64>>, at: u64, held_bond: bool, max_age: u64) -> bool {
+    let cadence = if held_bond {
+        (max_age / 2).clamp(3_000_000_000, 60_000_000_000)
+    } else {
+        60_000_000_000
+    };
+    let due = last
+        .get()
+        .is_some_and(|prior| at.saturating_sub(prior) >= cadence);
+    if last.get().is_none() || due {
+        last.set(Some(at));
+    }
+    due
+}
+
 impl AutoRecovery {
     pub(crate) fn install(self, clock: &Rc<RefCell<dyn Clock>>, name: &str) -> anyhow::Result<()> {
         let busy = Arc::new(AtomicBool::new(false));
         let cursor = Cell::new(0_usize);
-        let last_bond_poll = Cell::new(None::<u64>);
+        let last_cash_poll = Cell::new(None::<u64>);
         let has_production_bond = self.production
             && self
                 .instruments
@@ -440,28 +457,10 @@ impl AutoRecovery {
                             })
                         })
                 });
-            // Allow time to renew an open mark. Flat accounts only need a slow cash
-            // check for late coupons, with history requested on a balance change.
-            let cadence = if held {
-                (self.max_age / 2).clamp(3_000_000_000, 60_000_000_000)
-            } else {
-                60_000_000_000
-            };
-            let poll_bonds = has_production_bond
-                && last_bond_poll
-                    .get()
-                    .is_some_and(|last| at.saturating_sub(last) >= cadence);
-            if has_production_bond && (last_bond_poll.get().is_none() || poll_bonds) {
-                last_bond_poll.set(Some(at));
-            }
+            let poll_cash =
+                self.production && production_cash_due(&last_cash_poll, at, held, self.max_age);
 
-            if let Err(e) = self.tick(
-                lease,
-                &cursor,
-                &sandbox_poll,
-                poll_bonds,
-                has_production_bond,
-            ) {
+            if let Err(e) = self.tick(lease, &cursor, &sandbox_poll, poll_cash) {
                 log::debug!("T-Bank automatic recovery deferred: {e:#}");
             }
         });
@@ -481,8 +480,7 @@ impl AutoRecovery {
         lease: Busy,
         cursor: &Cell<usize>,
         sandbox_poll: &SandboxPoll,
-        poll_bonds: bool,
-        has_production_bond: bool,
+        poll_cash: bool,
     ) -> anyhow::Result<()> {
         let owner = self.owner.try_lock().context("sandbox command lane busy")?;
         let financial_source = self.health.financial_source()?;
@@ -494,7 +492,7 @@ impl AutoRecovery {
         let requests = owner.journal().requests();
         let pending = CashCut::pending_orders(owner.journal());
 
-        if requests.is_empty() && !poll_bonds {
+        if requests.is_empty() && !poll_cash {
             return Ok(());
         }
         anyhow::ensure!(
@@ -683,14 +681,14 @@ impl AutoRecovery {
                 .as_ref()
                 .is_some_and(|cut| cut.matches(&requests, &pending, &native_balance));
 
-            if !poll_bonds && !changed {
+            if !poll_cash && !changed {
                 return Ok(());
             }
             changed
         } else {
             false
         };
-        let renew_marks = poll_bonds
+        let renew_marks = poll_cash
             && self.instruments.iter().any(|row| {
                 row.manifest.family == crate::provider::InstrumentFamily::Bond
                     && positions
@@ -760,7 +758,7 @@ impl AutoRecovery {
                             let pending = CashCut::pending_orders(owner.journal());
                             let synchronized = cash.lock().map_err(|_|anyhow::anyhow!("cash cut lock poisoned"))?
                                 .as_ref().is_some_and(|cut|cut.matches(&requests, &pending, &native_balance));
-                            if complete && (!synchronized || poll_bonds) {
+                            if complete && (!synchronized || poll_cash) {
                                 evidence.verify_active_snapshots(&owner, account, trader, &snapshots, &instruments, &[])?;
                                 let (balance, event) = owner.refresh_active_cash(
                                     &instruments, financial_source, &positions, &native, max_age, pages,
@@ -805,7 +803,7 @@ impl AutoRecovery {
                         let (balance, at, inventory) = owner.refresh_cash_snapshot(
                             &instruments, financial_source, &positions, max_age,
                         ).await?;
-                        let verify_history = has_production_bond && (new_cash_cut || balance != native_balance || (renew_marks && prior_values.is_none()));
+                        let verify_history = production && (new_cash_cut || balance != native_balance || (renew_marks && prior_values.is_none()));
                         let event = if verify_history {
                             Some(owner.production_cash_history_event(
                                 &native, &instruments, &positions, balance, max_age, pages,
@@ -837,6 +835,19 @@ impl AutoRecovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn production_cash_poll_covers_flat_accounts_and_renews_bond_marks() {
+        let last = Cell::new(None);
+        let second = 1_000_000_000;
+        let age = 10 * second;
+        assert!(!production_cash_due(&last, second, false, age));
+        assert!(!production_cash_due(&last, 60 * second, false, age));
+        assert!(production_cash_due(&last, 61 * second, false, age));
+        assert!(!production_cash_due(&last, 61 * second, false, age));
+        assert!(!production_cash_due(&last, 65 * second, true, age));
+        assert!(production_cash_due(&last, 66 * second, true, age));
+    }
 
     #[rstest::rstest]
     fn sandbox_poll_coalesces_order_changes_and_ignores_duplicate_snapshots() {

@@ -2833,7 +2833,7 @@ selected order or execution fails the entire query.
 
 For the batch, `ts_last` records when the journal first observed the opening
 account snapshot. Both time bounds are inclusive on that timestamp, which
-stays fixed across later coupon credits. It does not identify the exact
+stays fixed across later income postings. It does not identify the exact
 terminal event time. The fresh broker observation supplies `ts_init`.
 
 For a running client, `ExecutionClient::generate_retained_execution_facts`
@@ -2848,6 +2848,46 @@ an unlocked journal and checks the configured instruments. Rust exposes
 `OrderJournal::read_execution_facts`. The time bounds include both endpoints
 and apply to trade time. Set `include_opening=True` to include verified
 executions from the opening cash history.
+
+Production cash reconciliation retains individual RUB dividend credits and
+dividend tax debits. A share or fund must match the verified instrument and
+position identifiers when supplied. A position alone must resolve uniquely.
+A posting without either identifier stays at account level, even when the
+account has a single holding. The client uses the signed payment supplied
+by the broker. It never computes a withholding rate.
+
+After a verified history refresh, Rust and Python strategies can read
+`AccountState.info` under `tbank.dividends.v1` when postings exist. The list
+contains the complete confirmed history in operation ID order. Each row has
+`operation_id`, optional `instrument_id`, `ts_event` in Unix nanoseconds,
+`type` (`dividend` or `dividend_tax`) and signed `amount_nanos` as a decimal
+integer string. Cash already includes these amounts. Use operation IDs to
+deduplicate repeated snapshots.
+
+With the production node stopped, use the account and original header
+instrument to read the last confirmed postings without a token.
+
+```python
+from nautilus_trader.adapters.russian import TBankOrderJournal
+
+journal = TBankOrderJournal(path, account, production_instrument=first_instrument)
+rows = journal.read_dividend_postings()
+net_nanos = sum(row.amount_nanos for row in rows)
+```
+
+Rust exposes `OrderJournal::read_dividend_postings` and
+`ProductionCashHistoryAudit.dividends`. The offline reader returns integer
+nanorubles and requires an opening snapshot. Older journals retain their
+original encoding. An empty list in an older journal cannot certify that no
+dividends occurred. A newly discovered payment that predates the confirmed
+cut requires manual reconciliation. Preserve the journal and compare it
+with broker history before resuming trading.
+
+Cash refreshes, including those for a single production share with an
+active order, now query the account history within the configured page
+budget. Missing history, a changed posting or a cash discrepancy prevents
+publication of the updated wallet. Live broker confirmation of actual
+dividend and tax receipts remains open.
 
 For a single bond, currency pair, future or option in the sandbox, a terminal
 order can report executed volume without listing the individual trades.

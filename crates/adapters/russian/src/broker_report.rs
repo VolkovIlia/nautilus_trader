@@ -535,6 +535,7 @@ mod tests {
         };
         let history = ReconciledSpotHistory {
             bond_coupons: vec![],
+            dividends: vec![],
             account: task.account.clone(),
             opened_at: UnixNanos::default(),
             as_of: at,

@@ -61,6 +61,7 @@ pub struct ProductionCashHistoryAudit {
     pub spot_executions: usize,
     pub trades: usize,
     pub bond_coupon_postings: usize,
+    pub dividends: Vec<history_recovery::DividendPosting>,
 }
 
 /// A checked private-stream startup cut and the provenance of its portfolio snapshot.
@@ -436,6 +437,7 @@ impl TBankClient {
                 .map(|execution| execution.trades.len())
                 .sum(),
             bond_coupon_postings: history.bond_coupons.len(),
+            dividends: history.dividends.clone(),
         };
         Ok((audit, history, verified))
     }

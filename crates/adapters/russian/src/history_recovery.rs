@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_common::cache::external_netting_position_id;
-use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
+use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
-    events::OrderFilled,
+    events::{AccountState, OrderFilled},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
     },
@@ -61,9 +61,82 @@ pub(crate) struct BondCouponPosting {
     amount_nanos: i128,
 }
 
+/// `AccountState` info key for the complete confirmed RUB dividend and tax history.
+pub const DIVIDEND_INFO: &str = "tbank.dividends.v1";
+
+/// A confirmed RUB dividend credit or dividend tax debit.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DividendPosting {
+    pub operation_id: String,
+    /// Absent for account-level postings without a security identity.
+    pub instrument_id: Option<InstrumentId>,
+    pub at: UnixNanos,
+    /// Positive for income and negative for tax, in billionths of a ruble.
+    pub amount_nanos: i128,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IncomeCut<'a> {
+    pub at: UnixNanos,
+    pub coupons: &'a [BondCouponPosting],
+    pub dividends: &'a [DividendPosting],
+}
+
+impl IncomeCut<'_> {
+    pub(crate) fn len(self) -> usize {
+        self.coupons.len() + self.dividends.len()
+    }
+
+    pub(crate) fn verify_extension(self, next: IncomeCut<'_>, cash: i128) -> anyhow::Result<i128> {
+        let mut cash = verify_coupon_postings(self.coupons, self.at, next.coupons, next.at, cash)?;
+        let mut prior: HashMap<_, _> = self
+            .dividends
+            .iter()
+            .map(|row| (row.operation_id.as_str(), row))
+            .collect();
+        let mut seen: HashSet<_> = next
+            .coupons
+            .iter()
+            .map(|row| row.operation_id.as_str())
+            .collect();
+
+        anyhow::ensure!(
+            next.dividends
+                .windows(2)
+                .all(|pair| pair[0].operation_id < pair[1].operation_id),
+            "unordered or duplicate dividend history"
+        );
+
+        for row in next.dividends {
+            anyhow::ensure!(
+                !row.operation_id.is_empty()
+                    && seen.insert(&row.operation_id)
+                    && row.at <= next.at
+                    && row.amount_nanos != 0,
+                "invalid or duplicate dividend posting"
+            );
+
+            if let Some(old) = prior.remove(row.operation_id.as_str()) {
+                anyhow::ensure!(old == row, "confirmed dividend or tax changed");
+            } else {
+                anyhow::ensure!(row.at >= self.at, "backdated dividend or tax");
+                cash = cash
+                    .checked_add(row.amount_nanos)
+                    .context("dividend cash overflow")?;
+            }
+        }
+        anyhow::ensure!(
+            prior.is_empty(),
+            "broker omitted a confirmed dividend or tax"
+        );
+        Ok(cash)
+    }
+}
+
 // Opening history owns the original wallet. Subsequent receipts must remain
 // immutable even when the journal has advanced beyond that opening cut.
-pub(crate) fn verify_coupon_postings(
+fn verify_coupon_postings(
     prior: &[BondCouponPosting],
     since: UnixNanos,
     next: &[BondCouponPosting],
@@ -129,6 +202,9 @@ pub struct ReconciledSpotHistory {
     pub orders: HashMap<String, HistoricalSpotOrder>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) bond_coupons: Vec<BondCouponPosting>,
+    /// Confirmed dividend and tax postings ordered by broker operation ID.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dividends: Vec<DividendPosting>,
 }
 
 fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
@@ -139,6 +215,46 @@ fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
 }
 
 impl ReconciledSpotHistory {
+    pub(crate) fn income(&self) -> IncomeCut<'_> {
+        IncomeCut {
+            at: self.as_of,
+            coupons: &self.bond_coupons,
+            dividends: &self.dividends,
+        }
+    }
+
+    pub(crate) fn attach_dividends(&self, event: &mut AccountState) -> anyhow::Result<()> {
+        if self.dividends.is_empty() {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            self.account == event.account_id.get_issuers_id()
+                && event.is_reported
+                && event.base_currency == Some(Currency::RUB())
+                && event.ts_event >= self.as_of
+                && matches!(event.balances.as_slice(), [wallet] if wallet.currency == Currency::RUB()
+                    && wallet.total.as_decimal() == Decimal::try_from_i128_with_scale(self.cash_nanos, 9)?),
+            "dividend account, balance or observation mismatch"
+        );
+        let rows: Vec<_> = self
+            .dividends
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "operation_id": row.operation_id,
+                    "instrument_id": row.instrument_id,
+                    "ts_event": row.at,
+                    "amount_nanos": row.amount_nanos.to_string(),
+                    "type": if row.amount_nanos > 0 { "dividend" } else { "dividend_tax" },
+                })
+            })
+            .collect();
+        let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
+        info.insert(DIVIDEND_INFO.to_owned(), Value::Array(rows).into());
+        event.info = Some(Params::from_shared(info));
+        Ok(())
+    }
+
     pub(crate) fn bond_income(&self, instrument: InstrumentId) -> anyhow::Result<i128> {
         self.bond_coupons
             .iter()
@@ -157,19 +273,20 @@ impl ReconciledSpotHistory {
                 && self.cash_nanos == next.cash_nanos
                 && self.positions == next.positions
                 && self.executions == next.executions
-                && self.bond_coupons == next.bond_coupons,
+                && self.bond_coupons == next.bond_coupons
+                && self.dividends == next.dividends,
             "sandbox execution history changed between reconciliation cuts"
         );
         Ok(())
     }
 
-    pub(crate) fn verify_coupon_extension(&self, next: &Self) -> anyhow::Result<()> {
+    pub(crate) fn verify_income_extension(&self, next: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.executions == next.executions
                 && self.orders == next.orders
                 && self.positions == next.positions
-                && self.bond_coupons.len() < next.bond_coupons.len(),
-            "coupon credit changed opening trades or positions"
+                && self.income().len() < next.income().len(),
+            "income posting changed opening trades or positions"
         );
         self.verify_retained_extension(next, &[], &HashSet::new())
     }
@@ -200,13 +317,9 @@ impl ReconciledSpotHistory {
             retained.len() == facts.len(),
             "duplicate retained trade identity"
         );
-        let mut cash = verify_coupon_postings(
-            &self.bond_coupons,
-            self.as_of,
-            &next.bond_coupons,
-            next.as_of,
-            self.cash_nanos,
-        )?;
+        let mut cash = self
+            .income()
+            .verify_extension(next.income(), self.cash_nanos)?;
 
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
@@ -954,6 +1067,7 @@ fn replay_spot_history(
     );
     let mut executions = Vec::new();
     let mut bond_coupons = Vec::new();
+    let mut dividends = Vec::new();
     let mut cash_nanos = 0_i128;
     let mut positions = HashMap::<_, Decimal>::new();
 
@@ -977,12 +1091,52 @@ fn replay_spot_history(
                 anyhow::ensure!(payment > 0, "invalid cash deposit");
                 continue;
             }
-            "OPERATION_TYPE_DIVIDEND" if production => {
-                anyhow::ensure!(payment > 0, "invalid production dividend credit");
-                continue;
-            }
-            "OPERATION_TYPE_DIVIDEND_TAX" if production => {
-                anyhow::ensure!(payment < 0, "invalid production dividend tax debit");
+            "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX" if production => {
+                let credit = operation.kind == "OPERATION_TYPE_DIVIDEND";
+                anyhow::ensure!(
+                    if credit { payment > 0 } else { payment < 0 },
+                    "invalid dividend payment sign"
+                );
+                let uid = operation
+                    .instrument_uid
+                    .as_deref()
+                    .filter(|id| !id.is_empty());
+                let position = operation
+                    .position_uid
+                    .as_deref()
+                    .filter(|id| !id.is_empty());
+                let issue = if let Some(uid) = uid {
+                    Some(
+                        *instruments
+                            .get(uid)
+                            .context("unverified dividend instrument")?,
+                    )
+                } else if let Some(position) = position {
+                    let mut matches = instruments
+                        .values()
+                        .filter(|v| v.manifest.position_uid == position);
+                    let issue = *matches.next().context("unverified dividend position")?;
+                    anyhow::ensure!(matches.next().is_none(), "ambiguous dividend position");
+                    Some(issue)
+                } else {
+                    None
+                };
+
+                if let Some(issue) = issue {
+                    anyhow::ensure!(
+                        matches!(
+                            issue.manifest.family,
+                            InstrumentFamily::Share | InstrumentFamily::Fund
+                        ) && position.is_none_or(|id| id == issue.manifest.position_uid),
+                        "invalid dividend instrument or position"
+                    );
+                }
+                dividends.push(DividendPosting {
+                    operation_id: operation.id,
+                    instrument_id: issue.map(|v| v.manifest.mapping.instrument),
+                    at,
+                    amount_nanos: payment,
+                });
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
@@ -1169,6 +1323,7 @@ fn replay_spot_history(
     inventory.verify_positions(&positions)?;
     inventory.recovery_cash_balance(cash_nanos)?;
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+    dividends.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     bond_coupons.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     Ok(ReconciledSpotHistory {
         account: account.to_owned(),
@@ -1179,6 +1334,7 @@ fn replay_spot_history(
         executions,
         orders: HashMap::new(),
         bond_coupons,
+        dividends,
     })
 }
 
@@ -1313,6 +1469,7 @@ mod tests {
             executions: vec![],
             orders: HashMap::new(),
             bond_coupons: vec![],
+            dividends: vec![],
         };
         baseline
             .verify_retained_extension(&history, &[fact], &HashSet::new())
@@ -1351,23 +1508,23 @@ mod tests {
         later.cash_nanos += posting.amount_nanos;
         later.bond_coupons.push(posting);
         later.as_of = UnixNanos::from(end.as_u64() + 1);
-        journal.retain_spot_coupons(&later).unwrap();
+        journal.retain_spot_income(&later).unwrap();
         drop(journal);
         let len = path.metadata().unwrap().len();
         let mut journal = crate::order_journal::OrderJournal::reopen(&path, "account").unwrap();
-        journal.retain_spot_coupons(&later).unwrap();
+        journal.retain_spot_income(&later).unwrap();
         assert_eq!(path.metadata().unwrap().len(), len);
         let mut omitted = history.clone();
         omitted.as_of = later.as_of;
-        assert!(journal.verify_spot_coupons(&omitted).is_err());
+        assert!(journal.verify_spot_income(&omitted).is_err());
         let mut revised = later.clone();
         revised.bond_coupons[1].instrument_id = InstrumentId::from("OTHER.MOEX");
-        assert!(journal.retain_spot_coupons(&revised).is_err());
+        assert!(journal.retain_spot_income(&revised).is_err());
         assert_eq!(
             journal.rest_spot_baseline().unwrap().cash_nanos,
             history.cash_nanos
         );
-        journal.verify_spot_coupons(&later).unwrap();
+        journal.verify_spot_income(&later).unwrap();
 
         let mut wrong = operations;
         wrong[1]["accruedInt"] = money("2", 340_000_000);
@@ -1483,6 +1640,7 @@ mod tests {
         let confirmed = verify_order(&execution, &instrument, raw, true, true).unwrap();
         let baseline = ReconciledSpotHistory {
             bond_coupons: vec![],
+            dividends: vec![],
             account: "account".into(),
             opened_at: 1_u64.into(),
             as_of: 2_u64.into(),
@@ -1619,6 +1777,207 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn production_dividends_reject_same_net_revisions() {
+        use nautilus_model::enums::AccountType;
+
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.money[0].amount_nanos += 8_000_000_000;
+        rows.extend([
+            json!({"id":"gross","brokerAccountId":"account","date":"2026-01-02T11:00:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+                "instrumentUid":"share","positionUid":"position","payment":{"currency":"rub","units":"10"}}),
+            json!({"id":"tax","brokerAccountId":"account","date":"2026-01-02T11:30:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND_TAX",
+                "payment":{"currency":"rub","units":"-2"}}),
+        ]);
+        let instruments = [verified];
+        let read = |rows| replay_production("account", start, end, rows, &inventory, &instruments);
+        let history = read(rows.clone()).unwrap();
+        assert_eq!(history.cash_nanos, 905_000_000_000);
+        history
+            .verify_replay(&read(rows.iter().rev().cloned().collect()).unwrap())
+            .unwrap();
+        let mut event = AccountState::new(
+            AccountId::from("TBANK_PRODUCTION-account"),
+            AccountType::Cash,
+            vec![inventory.recovery_cash_balance(history.cash_nanos).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            end,
+            end,
+            Some(Currency::RUB()),
+        )
+        .with_info(Some(Params::new(
+            [("tbank_cash_history_verified".to_owned(), json!(true))].into(),
+        )));
+        history.attach_dividends(&mut event).unwrap();
+        let event: AccountState =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        let info = event.info.as_ref().unwrap();
+        assert_eq!(info.get_bool("tbank_cash_history_verified"), Some(true));
+        let postings = info.get("tbank.dividends.v1").unwrap();
+        assert_eq!(postings[0]["instrument_id"], "SBER.MOEX");
+        assert_eq!(postings[0]["amount_nanos"], "10000000000");
+        assert_eq!(postings[1]["type"], "dividend_tax");
+        assert!(postings[1]["instrument_id"].is_null());
+        #[cfg(feature = "python")]
+        {
+            use pyo3::prelude::*;
+            Python::initialize();
+            Python::attach(|py| {
+                let native = Py::new(py, event).unwrap();
+                let info = native.bind(py).getattr("info").unwrap();
+                let tax = info
+                    .get_item("tbank.dividends.v1")
+                    .unwrap()
+                    .get_item(1)
+                    .unwrap();
+                assert_eq!(
+                    tax.get_item("amount_nanos")
+                        .unwrap()
+                        .extract::<String>()
+                        .unwrap(),
+                    "-2000000000"
+                );
+                assert!(tax.get_item("instrument_id").unwrap().is_none());
+            });
+        }
+        let mut changed = rows.clone();
+        changed[3]["payment"]["units"] = json!("11");
+        changed[4]["payment"]["units"] = json!("-3");
+        assert!(
+            history.verify_replay(&read(changed).unwrap()).is_err(),
+            "same net cash concealed revised dividend and tax"
+        );
+
+        for (index, key, value) in [
+            (3, "id", "replacement"),
+            (3, "date", "2026-01-02T11:01:00Z"),
+            (4, "instrumentUid", "share"),
+        ] {
+            let mut changed = rows.clone();
+            changed[index][key] = json!(value);
+            assert!(history.verify_replay(&read(changed).unwrap()).is_err());
+        }
+        let mut position_only = rows.clone();
+        position_only[3]["instrumentUid"] = json!("");
+        history
+            .verify_replay(&read(position_only.clone()).unwrap())
+            .unwrap();
+        let mut same_position = instruments[0].clone();
+        same_position.manifest.mapping.uid = "other".into();
+        same_position.manifest.mapping.instrument = InstrumentId::from("OTHER.MOEX");
+        assert!(
+            replay_production(
+                "account",
+                start,
+                end,
+                position_only,
+                &inventory,
+                &[instruments[0].clone(), same_position],
+            )
+            .is_err()
+        );
+        assert!(
+            replay(
+                "account",
+                start,
+                end,
+                rows.clone(),
+                &inventory,
+                &instruments
+            )
+            .is_err()
+        );
+        rows[3]["positionUid"] = json!("foreign");
+        assert!(read(rows).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::opening(false)]
+    #[case::after_submit(true)]
+    fn production_dividends_survive_journal_restart(#[case] submitted: bool) {
+        use crate::order_journal::OrderJournal;
+
+        let (start, end, _, _, _) = spot_fixture();
+        let order = crate::orders::tests::prepared();
+        let instrument = order.instrument();
+        let scope = Some(instrument);
+        let baseline = ReconciledSpotHistory {
+            account: "account".into(),
+            opened_at: start,
+            as_of: UnixNanos::from(end.as_u64() - 1),
+            cash_nanos: 100_000_000_000,
+            positions: HashMap::new(),
+            executions: vec![],
+            orders: HashMap::new(),
+            bond_coupons: vec![],
+            dividends: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("income.jsonl");
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        journal.retain_rest_spot_baseline(baseline.clone()).unwrap();
+        let original = std::fs::read_to_string(&path).unwrap();
+        assert!(!original.contains("dividends"));
+
+        if submitted {
+            journal.admit_submit(order).unwrap();
+        }
+        let mut later = baseline.clone();
+        later.as_of = end;
+        later.cash_nanos += 8_000_000_000;
+        later.dividends = vec![
+            DividendPosting {
+                operation_id: "credit".into(),
+                instrument_id: scope,
+                at: end,
+                amount_nanos: 10_000_000_000,
+            },
+            DividendPosting {
+                operation_id: "tax".into(),
+                instrument_id: None,
+                at: end,
+                amount_nanos: -2_000_000_000,
+            },
+        ];
+        baseline
+            .verify_retained_extension(&later, &[], &HashSet::new())
+            .unwrap();
+        let mut invalid = later.clone();
+        invalid.cash_nanos += 1;
+        assert!(
+            baseline
+                .verify_retained_extension(&invalid, &[], &HashSet::new())
+                .is_err()
+        );
+        let mut backdated = later.clone();
+        backdated.dividends[0].at = start;
+        assert!(journal.retain_spot_income(&backdated).is_err());
+        journal.retain_spot_income(&later).unwrap();
+        drop(journal);
+        let before = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        journal.retain_spot_income(&later).unwrap();
+        assert!(OrderJournal::read_dividend_postings(&path, "account", instrument).is_err());
+        drop(journal);
+        assert_eq!(
+            OrderJournal::read_dividend_postings(&path, "account", instrument).unwrap(),
+            later.dividends
+        );
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let mut revised = later.clone();
+        revised.dividends[0].amount_nanos += 1;
+        revised.dividends[1].amount_nanos -= 1;
+        assert!(journal.retain_spot_income(&revised).is_err());
+        let mut missing = later.clone();
+        missing.dividends.pop();
+        assert!(journal.retain_spot_income(&missing).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[rstest::rstest]
     fn one_account_can_recover_the_same_trade_number_on_a_share_and_a_fund() {
         let (start, end, share, mut inventory, mut operations) = spot_fixture();
         let mut fund = share.clone();
@@ -1706,6 +2065,7 @@ mod tests {
             executions: vec![],
             orders: HashMap::new(),
             bond_coupons: vec![],
+            dividends: vec![],
         };
         facts.reverse();
         for fact in &mut facts {

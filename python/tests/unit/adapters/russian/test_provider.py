@@ -35,6 +35,7 @@ from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankDividendPosting
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankOrderJournal
@@ -5781,6 +5782,50 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+def test_offline_journal_dividends_preserve_signed_tax_and_account_scope(tmp_path: Path) -> None:
+    """
+    Read exact income from a version 2 journal without a token or a connection.
+    """
+    path = tmp_path / "dividends.jsonl"
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
+
+    baseline = {
+        "account": "demo",
+        "opened_at": 1,
+        "as_of": 10,
+        "cash_nanos": 9_000_000_001,
+        "positions": {},
+        "executions": [],
+        "orders": {},
+        "dividends": [
+            {
+                "operation_id": "credit",
+                "instrument_id": str(instrument),
+                "at": 8,
+                "amount_nanos": 10_000_000_001,
+            },
+            {"operation_id": "tax", "instrument_id": None, "at": 9, "amount_nanos": -1_000_000_000},
+        ],
+    }
+
+    records = [{"Header": header}, {"RestSpotBaseline": baseline}]
+    data = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in records).encode()
+    path.write_bytes(data)
+    journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
+    credit, tax = journal.read_dividend_postings()
+    assert isinstance(credit, TBankDividendPosting)
+    assert (credit.operation_id, credit.instrument_id, credit.ts_event) == ("credit", instrument, 8)
+    assert credit.amount_nanos == 10_000_000_001
+    assert (tax.operation_id, tax.instrument_id, tax.ts_event) == ("tax", None, 9)
+    assert tax.amount_nanos == -1_000_000_000
+    with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+        TBankOrderJournal(path, "other", production_instrument=instrument).read_dividend_postings()
+    with pytest.raises(ValueError, match="production journal"):
+        TBankOrderJournal(path, "demo").read_dividend_postings()
+    assert path.read_bytes() == data
 
 
 def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:

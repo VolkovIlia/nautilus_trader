@@ -29,8 +29,8 @@ use crate::{
     common::segment,
     financial_stream::{FinancialObservation, FinancialPayload},
     history_recovery::{
-        BondCouponPosting, HistoricalSpotExecution, HistoricalSpotOrder, ReconciledSpotHistory,
-        verify_coupon_postings,
+        BondCouponPosting, DividendPosting, HistoricalSpotExecution, HistoricalSpotOrder,
+        IncomeCut, ReconciledSpotHistory,
     },
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
@@ -103,6 +103,8 @@ enum Record {
         account: String,
         as_of: UnixNanos,
         postings: Vec<BondCouponPosting>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dividends: Vec<DividendPosting>,
     },
     Costs {
         request_id: UUID4,
@@ -258,6 +260,7 @@ pub struct OrderJournal {
     opening_observed_at: Option<UnixNanos>,
     rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
+    retained_dividends: Vec<DividendPosting>,
     settlement_trades: HashSet<String>,
     settlement_operations: HashSet<String>,
     entries: HashMap<UUID4, Entry>,
@@ -314,6 +317,7 @@ impl OrderJournal {
             opening_observed_at: None,
             rest_spot_baseline: None,
             retained_coupons: None,
+            retained_dividends: Vec::new(),
             settlement_trades: HashSet::new(),
             settlement_operations: HashSet::new(),
             entries: HashMap::new(),
@@ -496,50 +500,49 @@ impl OrderJournal {
         self.rest_spot_baseline.as_deref()
     }
 
-    fn confirmed_coupons(&self) -> Option<(UnixNanos, &[BondCouponPosting])> {
+    fn confirmed_income(&self) -> Option<IncomeCut<'_>> {
         let baseline = self.rest_spot_baseline.as_ref()?;
         Some(match &self.retained_coupons {
-            Some((at, rows)) => (*at, rows),
-            None => (baseline.as_of, &baseline.bond_coupons),
+            Some((at, coupons)) => IncomeCut {
+                at: *at,
+                coupons,
+                dividends: &self.retained_dividends,
+            },
+            None => baseline.income(),
         })
     }
 
-    pub(crate) fn verify_spot_coupons(
-        &self,
-        history: &ReconciledSpotHistory,
-    ) -> anyhow::Result<()> {
-        let Some((at, prior)) = self.confirmed_coupons() else {
+    pub(crate) fn verify_spot_income(&self, history: &ReconciledSpotHistory) -> anyhow::Result<()> {
+        let Some(prior) = self.confirmed_income() else {
             return Ok(());
         };
 
-        if prior.is_empty() && history.bond_coupons.is_empty() {
+        if prior.len() == 0 && history.income().len() == 0 {
             return Ok(());
         }
-        anyhow::ensure!(history.account == self.account, "coupon account changed");
-        verify_coupon_postings(prior, at, &history.bond_coupons, history.as_of, 0)?;
+        anyhow::ensure!(history.account == self.account, "income account changed");
+        prior.verify_extension(history.income(), 0)?;
         Ok(())
     }
 
-    pub(crate) fn retain_spot_coupons(
+    pub(crate) fn retain_spot_income(
         &mut self,
         history: &ReconciledSpotHistory,
     ) -> anyhow::Result<()> {
-        self.verify_spot_coupons(history)?;
-
+        self.verify_spot_income(history)?;
         if self.entries.is_empty() {
             return self.retain_rest_spot_baseline(history.clone());
         }
-        let (_, prior) = self
-            .confirmed_coupons()
-            .context("missing coupon baseline")?;
-
-        if history.bond_coupons.len() == prior.len() {
+        let prior = self.confirmed_income().context("missing income baseline")?;
+        if history.income().len() == prior.len() {
             return Ok(());
         }
+        // Keep the original record tag and field order for canonical journal replay.
         self.commit(Record::RestSpotCoupons {
             account: history.account.clone(),
             as_of: history.as_of,
             postings: history.bond_coupons.clone(),
+            dividends: history.dividends.clone(),
         })
     }
 
@@ -554,7 +557,7 @@ impl OrderJournal {
         );
 
         if let Some(prior) = &self.rest_spot_baseline {
-            if history.bond_coupons.len() > prior.bond_coupons.len() {
+            if history.income().len() > prior.income().len() {
                 return self.commit(Record::RestSpotCouponCredit(Box::new(history)));
             }
             prior.verify_replay(&history)?;
@@ -689,6 +692,25 @@ impl OrderJournal {
             crate::tbank::Environment::Sandbox
         };
         environment.account_id(&self.account)
+    }
+
+    /// Reads confirmed dividend credits and tax debits from an offline production journal.
+    /// The original production header instrument identifies the account journal.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, invalid, outside the requested
+    /// scope or has no confirmed opening history.
+    pub fn read_dividend_postings(
+        path: &Path,
+        account: &str,
+        production_instrument: InstrumentId,
+    ) -> anyhow::Result<Vec<DividendPosting>> {
+        let journal = Self::read_scoped(path, account, Some(production_instrument))?;
+        journal.require_consistent_executions()?;
+        let income = journal
+            .confirmed_income()
+            .context("missing income baseline")?;
+        Ok(income.dividends.to_vec())
     }
 
     /// Read native order reports from an offline journal without opening a broker connection.
@@ -2918,18 +2940,22 @@ impl OrderJournal {
                 account,
                 as_of,
                 postings,
+                dividends,
             } => {
                 self.require_consistent_executions()?;
-                let (since, prior) = self
-                    .confirmed_coupons()
-                    .context("missing coupon baseline")?;
+                let prior = self.confirmed_income().context("missing income baseline")?;
+                let next = IncomeCut {
+                    at: *as_of,
+                    coupons: postings,
+                    dividends,
+                };
                 anyhow::ensure!(
                     !self.entries.is_empty()
                         && account == &self.account
-                        && postings.len() > prior.len(),
-                    "invalid retained coupon history"
+                        && next.len() > prior.len(),
+                    "invalid retained income history"
                 );
-                verify_coupon_postings(prior, since, postings, *as_of, 0)?;
+                prior.verify_extension(next, 0)?;
             }
             Record::RestSpotCouponCredit(history) => {
                 self.require_consistent_executions()?;
@@ -2939,9 +2965,9 @@ impl OrderJournal {
                     .context("missing opening history")?;
                 anyhow::ensure!(
                     self.entries.is_empty(),
-                    "coupon baseline after local orders"
+                    "income baseline after local orders"
                 );
-                prior.verify_coupon_extension(history)?;
+                prior.verify_income_extension(history)?;
             }
             Record::RestSpotBaseline(history) => {
                 self.require_consistent_executions()?;
@@ -2953,6 +2979,12 @@ impl OrderJournal {
                     "invalid broker history baseline"
                 );
                 history.validate_opening_orders()?;
+                IncomeCut {
+                    at: history.opened_at,
+                    coupons: &[],
+                    dividends: &[],
+                }
+                .verify_extension(history.income(), 0)?;
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
                 self.require_consistent_executions()?;
@@ -3741,12 +3773,16 @@ impl OrderJournal {
                 self.production_scope.extend(instruments);
             }
             Record::RestSpotCoupons {
-                as_of, postings, ..
+                as_of,
+                postings,
+                dividends,
+                ..
             } => {
                 self.retained_coupons = Some((as_of, postings));
+                self.retained_dividends = dividends;
             }
             Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
-                // Coupon credits can advance the account cut without moving
+                // Income postings can advance the account cut without moving
                 // the first durable observation of its historical orders.
                 self.opening_observed_at.get_or_insert(history.as_of);
                 self.opening_venues = history
@@ -4495,6 +4531,7 @@ mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 bond_coupons: vec![],
+                dividends: vec![],
                 account: "account".into(),
                 opened_at: 1_u64.into(),
                 as_of: 10_u64.into(),
@@ -4626,6 +4663,7 @@ mod tests {
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 bond_coupons: vec![],
+                dividends: vec![],
                 account: "account".into(),
                 opened_at: 1_u64.into(),
                 as_of: 11_u64.into(),
@@ -4766,6 +4804,7 @@ mod tests {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     bond_coupons: vec![],
+                    dividends: vec![],
                     account: "account".into(),
                     opened_at: 1_u64.into(),
                     as_of: 10_u64.into(),
@@ -4977,6 +5016,7 @@ mod tests {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     bond_coupons: vec![],
+                    dividends: vec![],
                     account: "account".into(),
                     opened_at: 1_u64.into(),
                     as_of: 10_u64.into(),
