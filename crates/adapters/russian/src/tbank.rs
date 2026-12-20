@@ -1216,7 +1216,8 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
     match (service, method) {
         (
             "MarketDataService",
-            "GetCandles" | "GetOrderBook" | "GetLastPrices" | "GetLastTrades" | "GetTradingStatus",
+            "GetCandles" | "GetClosePrices" | "GetOrderBook" | "GetLastPrices" | "GetLastTrades"
+            | "GetTradingStatus",
         ) => (RequestClass::Market, true),
         (
             "InstrumentsService",

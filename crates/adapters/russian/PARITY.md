@@ -1422,6 +1422,35 @@ apply each depth to an L2 `OrderBook` with `apply_depth` and write
 `NautilusDataType.OrderBookDelta` and `DataEngineConfig(buffer_deltas=True)`
 to preserve the snapshot boundaries across catalog chunks.
 
+### Session closes
+
+Subscribe with `self.subscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`
+and consume `on_instrument_close` on a standard strategy. Release it with
+`self.unsubscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`.
+The T-Bank data client reads
+[GetClosePrices](https://developer.tbank.ru/invest/services/quotes/marketdata)
+on subscription and polls again 30 seconds after each response. This is
+a latest-value subscription. A new subscription can repeat a previously
+seen close and gaps between observations are possible.
+
+For a single read use `await client.session_close(provider, instrument_id)`
+on `TBankHistoryClient` or `TBankClient::session_close` in Rust. Both use
+the configured UID and exact native price precision. The returned
+`InstrumentClose` carries `EndOfSession`, the reported session price and
+its source timestamp. The evening trade has separate semantics. A suspended
+instrument's last close can be years old. Check `ts_event` before using it.
+The adapter never substitutes a closing price or its timestamp for a live
+book. An empty REST book without exchange time is unavailable.
+
+Each subscription suppresses duplicates, conflicting prices at the same
+time and older observations. For registered non-binary instruments,
+the data engine updates the in-memory session close before callbacks.
+Existing settlement and expiration evidence takes precedence. Historical
+pipeline writes follow `disable_historical_cache`. Record events with
+`ParquetDataCatalog.write_instrument_closes` and replay them through
+`BacktestNode` with `NautilusDataType.InstrumentClose` to preserve the
+exchange and observation timestamps.
+
 ### Book freshness
 
 Set `max_book_age_ns` on `TBankDataClientConfig` or pass it to the sandbox

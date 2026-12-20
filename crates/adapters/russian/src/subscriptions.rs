@@ -354,12 +354,15 @@ impl Subscriptions {
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let label = match kind {
+            Kind::Close => "close",
             Kind::Index => "index",
             Kind::Status => "status",
         };
-        let (control, publication) = self.publication(endpoint(label, mapping.instrument), true);
+        let (control, publication) =
+            self.publication(endpoint(label, mapping.instrument), kind != Kind::Close);
         let task = self.tasks.spawn_named(
             match kind {
+                Kind::Close => "tbank-session-close",
                 Kind::Status => "tbank-instrument-status",
                 Kind::Index => "tbank-index-price",
             },
@@ -925,6 +928,11 @@ async fn run_snapshot(
             if !publish(event) {
                 return;
             }
+            // The broker exposes session closes only through GetClosePrices.
+            if kind == Kind::Close {
+                tokio::time::sleep(retry).await;
+                continue;
+            }
             let mut stream = match client.snapshot_stream(&mapping, kind).await {
                 Ok(stream) => stream,
                 Err(e) => {
@@ -1456,8 +1464,9 @@ mod tests {
     #[rstest::rstest]
     #[case(Kind::Status)]
     #[case(Kind::Index)]
+    #[case(Kind::Close)]
     fn reconnect_discards_old_response_without_suppressing_replacement(#[case] kind: Kind) {
-        use nautilus_model::types::Price;
+        use nautilus_model::{data::InstrumentClose, enums::InstrumentCloseType, types::Price};
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = EventSender::new(tx);
@@ -1467,6 +1476,13 @@ mod tests {
         let mut observer = snapshot::Observer::default();
         let mut send = |at: u64| {
             let frame = match kind {
+                Kind::Close => Observation::Close(InstrumentClose::new(
+                    instrument,
+                    Price::from("100.01"),
+                    InstrumentCloseType::EndOfSession,
+                    at.into(),
+                    15.into(),
+                )),
                 Kind::Status => Observation::Status(
                     "SECURITY_TRADING_STATUS_NORMAL_TRADING".to_owned(),
                     at.into(),

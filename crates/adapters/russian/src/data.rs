@@ -604,6 +604,27 @@ impl RussianHistoryDataClient {
         )
     }
 
+    fn subscribe_market_snapshot(
+        &mut self,
+        ids: &[InstrumentId],
+        params: Option<&Params>,
+        kind: Kind,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            is_live_subscription(params),
+            "snapshot resume offsets and provider-specific params are unsupported"
+        );
+        anyhow::ensure!(self.connected, "market client is disconnected");
+        execute_instrument_subscriptions(ids, |id| {
+            let Provider::TBank(client) = &self.provider else {
+                anyhow::bail!("MOEX ISS streaming is unsupported");
+            };
+            let mapping = self.market_mapping(id)?;
+            self.streams
+                .subscribe_snapshot(client.clone(), mapping, kind, self.sender.clone())
+        })
+    }
+
     fn market_mapping(&self, instrument: InstrumentId) -> anyhow::Result<MarketMapping> {
         anyhow::ensure!(
             !self
@@ -1347,27 +1368,11 @@ impl DataClient for RussianHistoryDataClient {
         &mut self,
         cmd: SubscribeInstrumentStatus,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            is_live_subscription(cmd.params.as_ref()),
-            "status resume offsets and provider-specific params are unsupported"
-        );
-        anyhow::ensure!(self.connected, "market client is disconnected");
-        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
-            let Provider::TBank(client) = &self.provider else {
-                anyhow::bail!("MOEX ISS streaming is unsupported");
-            };
-            let mapping = self.market_mapping(id)?;
-            self.streams.subscribe_snapshot(
-                client.clone(),
-                mapping,
-                Kind::Status,
-                self.sender.clone(),
-            )
-        })
+        self.subscribe_market_snapshot(&cmd.instrument_ids, cmd.params.as_ref(), Kind::Status)
     }
 
-    fn subscribe_instrument_close(&mut self, _cmd: SubscribeInstrumentClose) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+    fn subscribe_instrument_close(&mut self, cmd: SubscribeInstrumentClose) -> anyhow::Result<()> {
+        self.subscribe_market_snapshot(&cmd.instrument_ids, cmd.params.as_ref(), Kind::Close)
     }
 
     fn subscribe_option_greeks(&mut self, _cmd: SubscribeOptionGreeks) -> anyhow::Result<()> {
@@ -1485,9 +1490,16 @@ impl DataClient for RussianHistoryDataClient {
 
     fn unsubscribe_instrument_close(
         &mut self,
-        _cmd: &UnsubscribeInstrumentClose,
+        cmd: &UnsubscribeInstrumentClose,
     ) -> anyhow::Result<()> {
-        anyhow::bail!("historical-only client does not support subscriptions")
+        anyhow::ensure!(
+            cmd.params.is_none(),
+            "provider-specific unsubscribe params are unsupported"
+        );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            self.streams.unsubscribe_snapshot(id, Kind::Close);
+            Ok(())
+        })
     }
 
     fn unsubscribe_option_greeks(&mut self, _cmd: &UnsubscribeOptionGreeks) -> anyhow::Result<()> {

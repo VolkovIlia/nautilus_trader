@@ -275,6 +275,9 @@ class TBankHistoryClient:
         account: str,
         max_age_ns: int,
     ) -> typing.Awaitable[str]: ...
+    def session_close(
+        self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
+    ) -> typing.Awaitable[model.InstrumentClose]: ...
     def order_book_depth(
         self,
         provider: TBankInstrumentProvider,

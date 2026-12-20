@@ -14,8 +14,8 @@ use nautilus_core::{
     UnixNanos, datetime::try_datetime_to_unix_nanos, time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{BookOrder, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
-    enums::{BookType, MarketStatusAction, OrderSide, RecordFlag},
+    data::{BookOrder, InstrumentClose, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    enums::{BookType, InstrumentCloseType, MarketStatusAction, OrderSide, RecordFlag},
     financial::TermsBook,
     identifiers::InstrumentId,
     orderbook::OrderBook,
@@ -360,6 +360,13 @@ fn futures_mark(
 
 async fn book_receipt_time(value: &Value) -> anyhow::Result<UnixNanos> {
     let time = value.get("orderbookTs").unwrap_or(&value["orderBookTs"]);
+    if time.is_null() && empty_book(value) {
+        anyhow::bail!("T-Bank order book unavailable: empty book without exchange timestamp");
+    }
+    anyhow::ensure!(
+        !time.is_null(),
+        "missing T-Bank order book exchange timestamp"
+    );
     let event = try_datetime_to_unix_nanos(serde_json::from_value(time.clone())?)?;
     crate::common::receipt_time(event).await
 }
@@ -433,6 +440,40 @@ pub(crate) fn native_snapshot(
         received,
     )?;
     Ok(MarketSnapshot { depth, quote })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionPrice {
+    instrument_uid: String,
+    price: Quotation,
+    time: Timestamp,
+}
+
+async fn decode_close(value: Value, mapping: &MarketMapping) -> anyhow::Result<InstrumentClose> {
+    let rows = value["closePrices"]
+        .as_array()
+        .context("missing session close prices")?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!(
+            "expected exactly one session close for {}",
+            mapping.instrument
+        );
+    };
+    let close: SessionPrice = serde_json::from_value(row.clone())?;
+    mapping.identity(&close.instrument_uid)?;
+    let price = mapping.price(&close.price)?;
+    anyhow::ensure!(!price.is_zero(), "missing session close price");
+    let event = try_datetime_to_unix_nanos(close.time)?;
+    anyhow::ensure!(event.as_u64() > 0, "invalid session close timestamp");
+    let received = crate::common::receipt_time(event).await?;
+    Ok(InstrumentClose::new(
+        mapping.instrument,
+        price,
+        InstrumentCloseType::EndOfSession,
+        event,
+        received,
+    ))
 }
 
 async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
@@ -598,6 +639,24 @@ impl TradeHistory {
 }
 
 impl TBankClient {
+    /// Reads the latest reported session close in native quote units.
+    /// The broker's evening trade and the current order book are independent observations.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the response is ambiguous or its identity, price or time is invalid.
+    pub async fn session_close(&self, mapping: &MarketMapping) -> anyhow::Result<InstrumentClose> {
+        mapping.validate()?;
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetClosePrices",
+                json!({"instruments": [{"instrumentId": mapping.uid}]}),
+            )
+            .await?;
+        decode_close(value, mapping).await
+    }
+
     /// Read one current native L2 snapshot. Counts and sequence are unavailable
     /// from this endpoint; zero encodes unavailable metadata, not a live sequence.
     ///
@@ -888,6 +947,70 @@ mod tests {
         row["lastPrices"][0]["instrumentUid"] = json!("verified-uid");
         row["lastPrices"][0]["lastPriceType"] = json!("LAST_PRICE_DEALER");
         assert!(decode_last(row, &mapping()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_close_requires_one_dated_price_for_verified_uid() {
+        let row = json!({
+            "instrumentUid": "verified-uid",
+            "price": {"units":"100","nano":250_000_000},
+            "time":"2025-02-03T07:00:01Z",
+            "eveningSessionPrice": {"units":"101"},
+            "eveningSessionPriceTime":"2025-02-03T08:00:00Z"
+        });
+        let value = json!({"closePrices":[row]});
+        let close = decode_close(value.clone(), &mapping()).await.unwrap();
+        assert_eq!(close.instrument_id, mapping().instrument);
+        assert_eq!(close.close_price, Price::from("100.25"));
+        assert_eq!(close.close_type, InstrumentCloseType::EndOfSession);
+        assert_eq!(close.ts_event, received());
+        assert!(close.ts_init >= close.ts_event);
+
+        for prices in [json!([]), json!([row, row]), Value::Null] {
+            assert!(
+                decode_close(json!({"closePrices":prices}), &mapping())
+                    .await
+                    .is_err()
+            );
+        }
+
+        for (key, bad) in [
+            ("instrumentUid", json!("other")),
+            ("time", Value::Null),
+            ("time", json!("1970-01-01T00:00:00Z")),
+            ("time", json!("2100-01-01T00:00:00Z")),
+            ("price", json!({"units":"0"})),
+            ("price", json!({"units":"100","nano":1})),
+            ("price", Value::Null),
+        ] {
+            let mut invalid = value.clone();
+            invalid["closePrices"][0][key] = bad;
+            assert!(decode_close(invalid, &mapping()).await.is_err(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_book_never_borrows_a_session_price_or_timestamp() {
+        let mut row = json!({
+            "instrumentUid": "verified-uid", "depth": 2, "bids": [], "asks": [],
+            "closePrice": {"units":"101"}, "closePriceTs": "2025-02-03T07:00:00Z"
+        });
+        let err = book_receipt_time(&row).await.unwrap_err();
+        assert!(err.to_string().contains("order book unavailable"));
+        row["orderbookTs"] = Value::Null;
+        assert!(book_receipt_time(&row).await.is_err());
+        row["asks"] = book()["asks"].clone();
+        let err = book_receipt_time(&row).await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing T-Bank order book exchange timestamp")
+        );
+        row["asks"] = json!([]);
+        row["orderbookTs"] = json!("2025-02-03T07:00:01Z");
+        let init = book_receipt_time(&row).await.unwrap();
+        let snapshot = decode_book(row, &mapping(), 2, init).unwrap();
+        assert_eq!(snapshot.depth.ts_event, received());
+        assert!(snapshot.quote.is_none());
     }
 
     #[tokio::test]

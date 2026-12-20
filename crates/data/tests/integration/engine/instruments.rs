@@ -16,6 +16,7 @@
 #[cfg(feature = "defi")]
 use std::sync::Arc;
 
+use nautilus_common::msgbus::ShareableMessageHandler;
 #[cfg(feature = "defi")]
 use nautilus_model::defi::{Blockchain, Chain, DefiData, Pool, Token};
 
@@ -148,6 +149,126 @@ fn test_process_instrument_close(
     );
 
     assert_eq!(saver.get_messages(), vec![close]);
+}
+
+#[rstest]
+#[case::live(false, false)]
+#[case::live_disabled_history(false, true)]
+#[case::historical(true, false)]
+#[case::historical_disabled(true, true)]
+fn test_session_close_cached_before_publication(
+    #[case] pipeline: bool,
+    #[case] disable_historical_cache: bool,
+    audusd_sim: CurrencyPair,
+    _stub_msgbus: Rc<RefCell<MessageBus>>,
+) {
+    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let config = DataEngineConfig {
+        disable_historical_cache,
+        ..Default::default()
+    };
+    let mut engine = DataEngine::new(clock, Rc::clone(&cache), Some(config));
+    let topic = if pipeline {
+        switchboard::get_pipeline_instrument_close_topic(id)
+    } else {
+        switchboard::get_instrument_close_topic(id)
+    };
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let saved = Rc::clone(&observed);
+    let source = Rc::clone(&cache);
+    let handler = ShareableMessageHandler::from_typed(move |item: &InstrumentClose| {
+        saved.borrow_mut().push(
+            source
+                .borrow()
+                .instrument_close(&item.instrument_id)
+                .copied(),
+        );
+    });
+    msgbus::subscribe_any(topic.into(), handler, None);
+
+    let mut send = |close| {
+        if pipeline {
+            engine.process_pipeline(Data::InstrumentClose(close));
+        } else {
+            engine.process_data(Data::InstrumentClose(close));
+        }
+    };
+    let close = InstrumentClose::new(
+        id,
+        Price::from("0.8000"),
+        InstrumentCloseType::EndOfSession,
+        10.into(),
+        15.into(),
+    );
+    let latest = InstrumentClose {
+        ts_event: 12.into(),
+        ..close
+    };
+    send(close);
+    send(latest);
+    send(close);
+    send(InstrumentClose {
+        close_price: Price::from("0.8100"),
+        ..latest
+    });
+
+    if pipeline && disable_historical_cache {
+        assert_eq!(*observed.borrow(), vec![None; 4]);
+    } else {
+        assert_eq!(
+            *observed.borrow(),
+            vec![Some(close), Some(latest), Some(latest), Some(latest)]
+        );
+    }
+}
+
+#[rstest]
+fn test_session_close_preserves_execution_evidence(
+    audusd_sim: CurrencyPair,
+    data_engine: Rc<RefCell<DataEngine>>,
+) {
+    let mut engine = data_engine.borrow_mut();
+    let cache = Rc::clone(engine.cache());
+    let id = audusd_sim.id;
+    cache
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let session = InstrumentClose::new(
+        id,
+        Price::from("0.8000"),
+        InstrumentCloseType::EndOfSession,
+        10.into(),
+        15.into(),
+    );
+
+    for close_type in [
+        InstrumentCloseType::Settlement,
+        InstrumentCloseType::ContractExpired,
+    ] {
+        let prior = InstrumentClose {
+            close_type,
+            ts_event: 8.into(),
+            ..session
+        };
+        cache.borrow_mut().cache_instrument_close(prior);
+        engine.process_data(Data::InstrumentClose(session));
+        assert_eq!(cache.borrow().instrument_close(&id), Some(&prior));
+    }
+    let binary = InstrumentAny::BinaryOption(nautilus_model::instruments::stubs::binary_option());
+    let instrument_id = binary.id();
+    cache.borrow_mut().add_instrument(binary).unwrap();
+    engine.process_data(Data::InstrumentClose(InstrumentClose {
+        instrument_id,
+        ..session
+    }));
+    assert!(cache.borrow().instrument_close(&instrument_id).is_none());
 }
 
 #[rstest]

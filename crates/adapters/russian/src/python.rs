@@ -885,6 +885,28 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Return the latest dated session close, independently of order book availability.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.InstrumentClose]", imports = ("typing", "nautilus_trader.model")))]
+    fn session_close<'py>(
+        &self,
+        py: Python<'py>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mapping = provider
+            .universe
+            .mapping(instrument_id)
+            .cloned()
+            .ok_or_else(|| to_pyvalue_err("unmapped T-Bank instrument"))?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .session_close(&mapping)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read a current exchange L2 snapshot. Depth is per side, from 1 to 50.
     /// Counts and sequence are zero because the broker does not supply them.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderBookDepth]", imports = ("typing", "nautilus_trader.model")))]

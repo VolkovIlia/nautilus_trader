@@ -73,6 +73,8 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import CurrencyPair
 from nautilus_trader.model import Equity
 from nautilus_trader.model import FuturesContract
+from nautilus_trader.model import InstrumentClose
+from nautilus_trader.model import InstrumentCloseType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import LimitOrder
 from nautilus_trader.model import Money
@@ -1950,6 +1952,87 @@ def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> N
         assert node.trader_id == trader
     finally:
         node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_session_close_replay_keeps_price_and_observation_time(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Publish dated session prices to a strategy after updating the native cache.
+    """
+    row = currency_listing("xau", 1) | {"lot": 1}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([item])
+    closes = [
+        InstrumentClose(
+            item.id,
+            Price.from_str(price),
+            InstrumentCloseType.END_OF_SESSION,
+            ts,
+            ts + 10,
+        )
+        for price, ts in [("9800.0000", 200), ("9828.5000", 400)]
+    ]
+    catalog.write_instrument_closes(closes)
+    observed = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_instrument_close(item.id)
+
+        def on_instrument_close(self, close: InstrumentClose) -> None:
+            observed.append(
+                (close, self.clock.timestamp_ns(), self.cache.instrument_close(item.id)),
+            )
+
+        def on_stop(self) -> None:
+            self.unsubscribe_instrument_close(item.id)
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                starting_balances=["20000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.InstrumentClose,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=item.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        assert len(node.run()) == 1
+        assert observed == [(close, close.ts_init, close) for close in closes]
+    finally:
+        node.dispose()
+
+
+def test_session_close_requires_a_mapped_instrument_before_network_access() -> None:
+    """
+    Reject an unknown close request before opening a transport.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="unmapped"):
+        client.session_close(provider, InstrumentId.from_str("OTHER.MOEX"))
 
 
 def test_order_book_depth_rejects_bad_requests_before_network_access() -> None:

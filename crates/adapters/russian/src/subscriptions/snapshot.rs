@@ -1,4 +1,4 @@
-//! T-Bank trading status and index snapshots over `MarketDataServerSideStream`.
+//! T-Bank session close polling and streaming trading status and index snapshots.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
 use std::time::Duration;
@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::{Data, IndexPriceUpdate, InstrumentStatus},
+    data::{Data, IndexPriceUpdate, InstrumentClose, InstrumentStatus},
     identifiers::InstrumentId,
 };
 use prost::Message;
@@ -22,11 +22,13 @@ use crate::{
 pub(crate) enum Kind {
     Status,
     Index,
+    Close,
 }
 
 pub(super) enum Observation {
     Status(String, UnixNanos, UnixNanos),
     Index(MarketLastPrice),
+    Close(InstrumentClose),
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -231,6 +233,7 @@ impl SnapshotStream {
         timeout_secs: u64,
         kind: Kind,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(kind != Kind::Close, "session closes require REST polling");
         mapping.validate()?;
         let subscribe = || Subscribe {
             action: 1,
@@ -293,6 +296,7 @@ impl SnapshotStream {
 #[derive(Default)]
 pub(super) struct Observer {
     last_index: Option<IndexPriceUpdate>,
+    last_close: Option<InstrumentClose>,
     previous: Option<String>,
     last_event: Option<UnixNanos>,
 }
@@ -303,6 +307,19 @@ impl Observation {
         mapping: &MarketMapping,
         kind: Kind,
     ) -> Option<Self> {
+        if kind == Kind::Close {
+            return match client.session_close(mapping).await {
+                Ok(close) => Some(Self::Close(close)),
+                Err(e) => {
+                    log::warn!(
+                        "T-Bank session close unavailable for {}: {e:#}",
+                        mapping.instrument
+                    );
+                    None
+                }
+            };
+        }
+
         if kind == Kind::Index {
             return match client.last_price(mapping).await {
                 Ok(value) => Some(Self::Index(value)),
@@ -338,6 +355,25 @@ impl Observer {
     ) -> Option<Data> {
         match observation {
             Observation::Index(price) => self.index(price),
+            Observation::Close(close) => {
+                if close.instrument_id != instrument {
+                    return None;
+                }
+
+                if let Some(last) = self.last_close
+                    && close.ts_event <= last.ts_event
+                {
+                    if close.ts_event == last.ts_event && close.close_price != last.close_price {
+                        log::warn!(
+                            "Conflicting session closes at {} for {instrument}",
+                            close.ts_event
+                        );
+                    }
+                    return None;
+                }
+                self.last_close = Some(close);
+                Some(Data::InstrumentClose(close))
+            }
             Observation::Status(source, at, received) => self
                 .update(instrument, &source, at, received)
                 .map(Data::InstrumentStatus),
@@ -405,6 +441,33 @@ mod tests {
             size_precision: 0,
             lot_size: 10,
         }
+    }
+
+    #[rstest::rstest]
+    fn session_close_observer_ignores_duplicates_conflicts_and_regressions() {
+        use nautilus_model::{enums::InstrumentCloseType, types::Price};
+
+        let instrument = InstrumentId::from("GLDRUB_TOM-CETS.MOEX");
+        let mut observer = Observer::default();
+        let mut observe = |id, price: &str, time: u64| {
+            let close = InstrumentClose::new(
+                id,
+                Price::from(price),
+                InstrumentCloseType::EndOfSession,
+                time.into(),
+                15.into(),
+            );
+            observer.apply(instrument, Observation::Close(close))
+        };
+        assert!(observe(InstrumentId::from("OTHER.MOEX"), "100", 12).is_none());
+        assert!(matches!(
+            observe(instrument, "100", 10),
+            Some(Data::InstrumentClose(_))
+        ));
+        assert!(observe(instrument, "100", 10).is_none());
+        assert!(observe(instrument, "101", 10).is_none());
+        assert!(observe(instrument, "101", 9).is_none());
+        assert!(observe(instrument, "100", 11).is_some());
     }
 
     fn ack() -> Response {

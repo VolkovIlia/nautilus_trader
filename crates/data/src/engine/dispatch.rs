@@ -15,6 +15,7 @@
 
 #[cfg(feature = "defi")]
 use nautilus_common::defi::cache::IntegrityError;
+use nautilus_model::enums::InstrumentCloseType;
 
 use super::{
     Bar, Cache, CustomData, DataEngine, Display, FundingRateUpdate, IndexPriceUpdate, Instrument,
@@ -262,7 +263,32 @@ impl DataEngine {
         }
     }
 
+    // Only session observations belong to the market data path. Settlement and
+    // expiration are authoritative execution state, including on binary markets.
+    fn cache_session_close(&self, close: InstrumentClose) {
+        if close.close_type != InstrumentCloseType::EndOfSession {
+            return;
+        }
+        let mut cache = self.cache.borrow_mut();
+
+        if matches!(
+            cache.instrument(&close.instrument_id),
+            None | Some(InstrumentAny::BinaryOption(_))
+        ) {
+            return;
+        }
+
+        if let Some(previous) = cache.instrument_close(&close.instrument_id)
+            && (previous.close_type != InstrumentCloseType::EndOfSession
+                || previous.ts_event >= close.ts_event)
+        {
+            return;
+        }
+        cache.cache_instrument_close(close);
+    }
+
     pub(super) fn handle_instrument_close(&self, close: InstrumentClose) {
+        self.cache_session_close(close);
         let topic = switchboard::get_instrument_close_topic(close.instrument_id);
         msgbus::publish_any(topic, &close);
     }
@@ -424,6 +450,9 @@ impl DataEngine {
     }
 
     pub(super) fn handle_instrument_close_pipeline(&self, close: InstrumentClose) {
+        if self.pipeline_cache_writes_allowed() {
+            self.cache_session_close(close);
+        }
         let topic = switchboard::get_pipeline_instrument_close_topic(close.instrument_id);
         msgbus::publish_any(topic, &close);
     }
