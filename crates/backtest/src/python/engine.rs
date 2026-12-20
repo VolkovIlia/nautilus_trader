@@ -3017,13 +3017,13 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                     r#"
 import json
 
-def scheduled_node(name, start, strategy_type=MixedStrategy, data=None, **kwargs):
+def scheduled_node(name, start, strategy_type=MixedStrategy, data=None, replay_json=config_json, **kwargs):
     config = BacktestRunConfig(
         id=name, venues=[], data=data or [], start=start, end=10, raise_exception=True,
-        mixed_strategy=(config_json, definitions), **kwargs,
+        mixed_strategy=(replay_json, definitions), **kwargs,
     )
     replay, inventory = config.mixed_strategy
-    assert json.loads(replay) == json.loads(config_json)
+    assert json.loads(replay) == json.loads(replay_json)
     assert [inst.id for inst in inventory] == [inst.id for inst in definitions]
     node = BacktestNode([config])
     node.build()
@@ -3038,6 +3038,64 @@ def check_scheduled(node, strategy, name):
     assert strategy.fills == expected_fills
     check_quantities(strategy)
     assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
+
+class RetainedStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.times = {}
+        self.expired = []
+        self.updated = []
+        if self.mode == "stale":
+            self.clock.cancel_timer("submit")
+            self.clock.set_time_alert_ns("submit", 4)
+        elif self.mode == "amend":
+            self.clock.set_time_alert_ns("amend", 4)
+
+    def on_time_event(self, event):
+        if self.mode != "amend":
+            return super().on_time_event(event)
+        if event.name == "submit":
+            bids = [lower_price, bond_bid, lower_price, option_price]
+            for instrument, position, price in zip(instruments, positions, bids):
+                order = self.order_factory.limit(instrument, buy, quantity, price, **duration(7))
+                self.submit_order(order, position_id=position)
+            return
+        for instrument, price in zip(instruments, prices):
+            order, = self.cache.orders_open(instrument_id=instrument)
+            self.modify_order(order.client_order_id, price=price)
+
+    def on_order_updated(self, event):
+        self.updated.append(event.instrument_id)
+
+    def on_order_filled(self, event):
+        self.times[event.instrument_id] = event.ts_event
+        super().on_order_filled(event)
+
+    def on_order_expired(self, event):
+        self.expired.append((event.instrument_id, event.ts_event))
+
+for mode in ("submit", "stale", "amend"):
+    retained = json.loads(config_json)
+    offer_time = 3 if mode == "amend" else 2
+    for action in retained["historical"]["actions"]:
+        delta = action.get("market_delta")
+        if delta and delta["ts_init"] == 4:
+            delta.update(ts_init=offer_time, ts_event=offer_time)
+
+    RetainedStrategy.mode = mode
+    node, observed = scheduled_node("retained", 1, RetainedStrategy, replay_json=json.dumps(retained))
+    result, = node.run()
+    assert len(observed.accepted) == 4
+    if mode == "stale":
+        assert not observed.fills
+        assert set(observed.expired) == {(instrument, 7) for instrument in instruments}
+    else:
+        if mode == "amend":
+            assert len(observed.updated) == 4 and set(observed.updated) == set(instruments)
+        assert observed.times == {instrument: offer_time + 1 for instrument in instruments}, observed.times
+        assert len(observed.fills) == 4 and not observed.expired
+        assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
+    node.dispose()
 
 class CatalogStrategy(MixedStrategy):
     def on_start(self):

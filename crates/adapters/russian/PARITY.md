@@ -932,6 +932,13 @@ instruments do not add exposure. All supplied marks retain their time,
 terms and duplicate checks. Independent FX marks still require an actual
 conversion.
 
+In scheduled replay, a strategy limit or replacement can execute against
+retained L3 depth between updates. The engine checks the book at command
+time after applying updates for that timestamp. Depth at the configured
+`max_age_ns` boundary is eligible. Older depth cannot fill the order.
+This applies to stocks, bonds, futures and options in the mixed account.
+The fee, margin, settlement and expiry checks still apply.
+
 ### Bond settlement publications
 
 For a single eligible trade timestamp, use the existing

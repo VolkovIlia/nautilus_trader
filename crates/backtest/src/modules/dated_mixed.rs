@@ -1098,9 +1098,9 @@ struct Ledger {
     depth: BTreeMap<InstrumentId, BondReplayDepth>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
     bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
-    // A runtime submission can arrive inside a settlement window between L3 rows.
+    // Submissions and replacements can become marketable between L3 updates.
     // These same-clock matches must drain before any checkpoint can be captured.
-    pending_bond_matches: BTreeSet<(UnixNanos, InstrumentId)>,
+    pending_matches: BTreeSet<(UnixNanos, InstrumentId)>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
     expired: BTreeSet<InstrumentId>,
@@ -2211,7 +2211,7 @@ impl DatedMixedModule {
                 .collect(),
             auto_match: BTreeMap::new(),
             bond_evidence: BTreeMap::new(),
-            pending_bond_matches: BTreeSet::new(),
+            pending_matches: BTreeSet::new(),
             runtime_orders: BTreeMap::new(),
             notifications: Vec::new(),
             expired: BTreeSet::new(),
@@ -2640,7 +2640,7 @@ impl DatedMixedModule {
             split_clocks: checkpoint.split_clocks,
             auto_match: checkpoint.auto_match,
             bond_evidence: checkpoint.bond_evidence,
-            pending_bond_matches: BTreeSet::new(),
+            pending_matches: BTreeSet::new(),
             runtime_orders: checkpoint.runtime_orders,
             notifications: checkpoint.notifications,
             expired: checkpoint.expired,
@@ -4062,10 +4062,8 @@ impl DatedMixedModule {
         for item in instructions {
             let (notional, dated) =
                 self.stage_instruction(lane, item, &state.committed, &mut next, at)?;
-            if matches!(item.evidence.0, MixedRuntimeTreatment::Bond { .. }) {
-                next.pending_bond_matches
-                    .insert((at, item.command.instrument_id));
-            }
+            next.pending_matches
+                .insert((at, item.command.instrument_id));
             notionals.push(notional);
 
             if dated.order_init.reduce_only {
@@ -4562,7 +4560,7 @@ impl DatedMixedModule {
             .get(ledger.next_action)
             .map(MixedReplayAction::at)
             .into_iter()
-            .chain(ledger.pending_bond_matches.first().map(|(at, _)| *at))
+            .chain(ledger.pending_matches.first().map(|(at, _)| *at))
             .chain(ledger.clearing.next_deadline())
             .chain(ledger.orders.next_expiry())
             .chain(ledger.projection.next_bond_deadline())
@@ -6639,8 +6637,8 @@ impl DatedMixedModule {
         next.fx_margin_clock = Some(at);
         let mut touched = BTreeSet::new();
 
-        for (submitted, instrument) in std::mem::take(&mut next.pending_bond_matches) {
-            anyhow::ensure!(submitted == at, "missed mixed bond matching clock");
+        for (submitted, instrument) in std::mem::take(&mut next.pending_matches) {
+            anyhow::ensure!(submitted == at, "missed mixed matching clock");
             touched.insert(instrument);
         }
         let mut terminals = Vec::new();
@@ -7223,13 +7221,7 @@ impl SimulationModule for DatedMixedModule {
             .projection
             .next_bond_deadline()
             .into_iter()
-            .chain(
-                state
-                    .committed
-                    .pending_bond_matches
-                    .first()
-                    .map(|(at, _)| *at),
-            )
+            .chain(state.committed.pending_matches.first().map(|(at, _)| *at))
             .chain(state.committed.projection.next_premium_deadline())
             .chain(state.committed.projection.next_corporate_deadline())
             .chain(state.committed.orders.next_expiry())
