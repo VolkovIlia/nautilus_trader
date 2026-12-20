@@ -33,11 +33,13 @@ from nautilus_trader.indicators import DonchianChannel
 from nautilus_trader.indicators import ExponentialMovingAverage
 from nautilus_trader.indicators import RelativeStrengthIndex
 from nautilus_trader.model import Bar
+from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderDenied
 from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderSide
+from nautilus_trader.model import Position
 from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
@@ -47,6 +49,7 @@ from nautilus_trader.trading import Strategy
 
 MOSCOW = ZoneInfo("Europe/Moscow")
 RUB = Currency.from_str("RUB")
+SIGNAL_MAX_AGE_NS = 120_000_000_000
 
 
 def _whole_seconds_ns(value: datetime) -> int:
@@ -186,6 +189,7 @@ class WeeklyCash(Strategy):
         self.requested_close: datetime | None = None
         self.subscribed = False
         self.quote = None
+        self._pending_exit: tuple[ClientOrderId, int] | None = None
         self.stop_node: Callable[[], None] = self.stop
         self.poll_interval = timedelta(seconds=30)
 
@@ -252,6 +256,7 @@ class WeeklyCash(Strategy):
                 self.clock.cancel_timer("market-check")
 
             self.quote = None
+            self._pending_exit = None
 
             if self.subscribed:
                 self.unsubscribe_quotes(
@@ -265,13 +270,15 @@ class WeeklyCash(Strategy):
                 client_id=self.weekly_config.data_client,
             )
 
-    def _owned_units(self) -> Decimal:
-        positions = self.cache.positions_open(
+    def _owned_positions(self) -> list[Position]:
+        return self.cache.positions_open(
             instrument_id=self.weekly_config.instrument_id,
             strategy_id=self.strategy_id,
             account_id=self.weekly_config.account_id,
         )
-        return sum((position.signed_qty for position in positions), Decimal(0))
+
+    def _owned_units(self) -> Decimal:
+        return sum((position.signed_qty for position in self._owned_positions()), Decimal(0))
 
     def on_quote(self, quote) -> None:
         """
@@ -284,6 +291,69 @@ class WeeklyCash(Strategy):
             return
         self.quote = quote
         self.quotes += 1
+
+        if self._pending_exit is not None and not self._must_stop():
+            try:
+                self._retry_exit()
+            except Exception as e:
+                self.failure = e
+                self.stop_node()
+                raise
+
+    def _defer_exit(self, bar: Bar, *, working: bool) -> None:
+        if not self.weekly_config.live:
+            return
+
+        if working:
+            # A buy can still fill while its cancellation is in flight.
+            config = self.weekly_config
+            entries = [
+                order.client_order_id
+                for order in self.cache.orders(
+                    instrument_id=config.instrument_id,
+                    strategy_id=self.strategy_id,
+                )
+                if order.is_buy
+                and not order.is_closed
+                and (config.account_id is None or order.account_id in (None, config.account_id))
+            ]
+
+            if len(entries) != 1:
+                return
+            opening_id = entries[0]
+        else:
+            positions = self._owned_positions()
+            if len(positions) != 1 or positions[0].signed_qty <= 0:
+                return
+            opening_id = positions[0].opening_order_id
+
+        self._pending_exit = (opening_id, bar.ts_event)
+
+    def _retry_exit(self) -> None:
+        pending = self._pending_exit
+        if pending is None:
+            return
+        opening_id, signal_ts = pending
+        if not 0 <= self.clock.timestamp_ns() - signal_ts <= SIGNAL_MAX_AGE_NS:
+            self._pending_exit = None
+            return
+
+        if self.quote is None or not self.quote_fresh() or self.quote.ts_event < signal_ts:
+            return
+
+        if self._has_working_orders(self.weekly_config.instrument_id):
+            return
+        positions = self._owned_positions()
+
+        # NETTING reuses the position ID across separate trading cycles.
+        if (
+            len(positions) != 1
+            or positions[0].opening_order_id != opening_id
+            or positions[0].signed_qty <= 0
+        ):
+            self._pending_exit = None
+            return
+        self.place(OrderSide.SELL, positions[0].signed_qty, reference=self.quote.bid_price)
 
     def quote_fresh(self) -> bool:
         """
@@ -402,7 +472,7 @@ class WeeklyCash(Strategy):
                 if not self.quote_fresh():
                     self.update_indicators(bar)
                 else:
-                    if 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000:
+                    if 0 <= self.clock.timestamp_ns() - bar.ts_event <= SIGNAL_MAX_AGE_NS:
                         session = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
                         self.observed_sessions.add(session.date().isoformat())
                     self.on_bar(bar)
@@ -421,6 +491,7 @@ class WeeklyCash(Strategy):
         self.channel.handle_bar(bar)
         self.rsi.handle_bar(bar)
         self.last_bar = bar.ts_event
+        self._pending_exit = None
 
     def signals(self, bar, prior_upper) -> tuple[bool, bool]:
         """
@@ -495,7 +566,7 @@ class WeeklyCash(Strategy):
 
         if (
             self.weekly_config.live
-            and not 0 <= self.clock.timestamp_ns() - bar.ts_event <= 120_000_000_000
+            and not 0 <= self.clock.timestamp_ns() - bar.ts_event <= SIGNAL_MAX_AGE_NS
         ):
             return
         date = datetime.fromtimestamp(bar.ts_event // 1_000_000_000, tz=MOSCOW)
@@ -509,11 +580,12 @@ class WeeklyCash(Strategy):
 
     def _trade_bar(self, bar: Bar, enter: bool, exit_now: bool) -> None:
         working = self._has_working_orders(self.weekly_config.instrument_id)
-        if working and self.weekly_config.limit_offset_ticks is None:
+        if working and (exit_now or self.risk_halted):
+            self._defer_exit(bar, working=working)
+            self._cancel_resting_entry()
             return
 
-        if working and (exit_now or self.risk_halted):
-            self._cancel_resting_entry()
+        if working and self.weekly_config.limit_offset_ticks is None:
             return
         account = self.portfolio.account(**self.account_scope)
         balance = None if account is None else account.balance_free(RUB)
@@ -524,12 +596,13 @@ class WeeklyCash(Strategy):
 
         if working:
             if self.risk_halted:
+                self._defer_exit(bar, working=working)
                 self._cancel_resting_entry()
             return
         owned = self._owned_units()
         if exit_now or self.risk_halted:
-            if owned > 0:
-                self.place(OrderSide.SELL, owned, reference=bar.close)
+            if owned > 0 and not self.place(OrderSide.SELL, owned, reference=bar.close):
+                self._defer_exit(bar, working=working)
         elif owned == 0 and enter:
             self._place_entry(bar, cash)
 
@@ -613,25 +686,39 @@ class WeeklyCash(Strategy):
         if lots > 0:
             self.place(OrderSide.BUY, lot * lots, reference=bar.close)
 
-    def place(self, side, quantity, *, reference: Price | None = None) -> None:
+    def place(self, side, quantity, *, reference: Price | None = None) -> bool:
         """
-        Submit a DAY order with the configured price and position policy.
+        Return false if the routed client is still reconciling its cash or orders.
         """
         symbol = self.weekly_config.instrument_id
         size = Quantity.from_str(format(quantity, "f"))
         price = self._limit_price(side, reference)
+        closing = side == OrderSide.SELL
+
         if price is None:
-            order = self.order_factory.market(symbol, side, size, time_in_force=TimeInForce.DAY)
-            self.submit_order(order, client_id=self.weekly_config.exec_client)
-            return
-        target = netting_position_id(symbol, self.strategy_id)
-        limit = self.order_factory.limit(
-            symbol,
-            side,
-            size,
-            price,
-            time_in_force=TimeInForce.DAY,
-            post_only=False,
-            reduce_only=side == OrderSide.SELL,
+            order = self.order_factory.market(
+                symbol,
+                side,
+                size,
+                time_in_force=TimeInForce.DAY,
+                reduce_only=closing,
+            )
+        else:
+            order = self.order_factory.limit(
+                symbol,
+                side,
+                size,
+                price,
+                time_in_force=TimeInForce.DAY,
+                post_only=False,
+                reduce_only=closing,
+            )
+        client = self.weekly_config.exec_client
+        if not self.cache.can_release_order(order, client_id=client):
+            return False
+        target = (
+            netting_position_id(symbol, self.strategy_id) if closing or price is not None else None
         )
-        self.submit_order(limit, position_id=target, client_id=self.weekly_config.exec_client)
+        self._pending_exit = None
+        self.submit_order(order, position_id=target, client_id=client)
+        return True

@@ -54,6 +54,7 @@ from nautilus_trader.core import UUID4
 from nautilus_trader.data import DataEngineConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import OrderEmulatorConfig
+from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeBuilder
 from nautilus_trader.live import LiveNodeConfig
@@ -4492,6 +4493,141 @@ def test_weekly_resume_during_exit(entry_status: OrderStatus, units: int, halted
             assert sale.quantity == entry.filled_qty == size
             assert sale.position_id == entry.position_id
         assert not engine.cache.positions_open()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "offset"),
+    [
+        ("ready", None),
+        ("ready", 0),
+        ("expired", 0),
+        ("stopped", 0),
+        ("superseded", 0),
+        ("reopened", 0),
+        ("partial", 0),
+        ("late_fill", 0),
+    ],
+)
+def test_weekly_deferred_sale_rechecks_live_position_and_quote(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    offset: int | None,
+) -> None:
+    """
+    Retain one live exit while the client is busy, without resending stale decisions.
+    """
+    module = runpy.run_path(str(WEEKLY_EXAMPLES / "weekly_strategy.py"))
+    equity = _cash_equity("share")
+    bar_type = BarType.from_str(f"{equity.id}-1-HOUR-LAST-EXTERNAL")
+    second = 1_000_000_000
+    first = int(datetime(2026, 3, 16, 7, 15, tzinfo=UTC).timestamp()) * second
+    size = equity.lot_size
+    price = Price.from_str("100.00")
+    strategy = module["WeeklyCash"](
+        module["WeeklyCashConfig"](
+            instrument_id=equity.id,
+            account_id=AccountId("MOEX-001"),
+            live=True,
+            bar_type=bar_type,
+            signal="passive",
+            fast=1,
+            slow=2,
+            first_trade=first,
+            final_exit=first + 3600 * second,
+            limit_offset_ticks=offset,
+        ),
+    )
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+
+    def advance(seconds: int) -> None:
+        ts = first + seconds * second
+        bid = Price.from_str("101.00") if seconds >= 3 else price
+        ask = Price.from_str("101.01") if seconds >= 3 else price
+        if scenario == "late_fill" and seconds < 2:
+            ask = Price.from_str("100.01")
+        engine.clear_data()
+        engine.add_data([QuoteTick(equity.id, bid, ask, size, size, ts, ts)])
+        engine.run(streaming=True)
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5100), rub)],
+            liquidity_consumption=True,
+            latency_model=StaticLatencyModel(
+                cancel_latency_nanos=2 * second if scenario == "late_fill" else 0,
+            ),
+            bar_execution=False,
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        advance(0)
+        units = size.as_decimal() * (2 if scenario == "partial" else 1)
+        assert strategy.place(OrderSide.BUY, units, reference=price)
+        advance(1)
+        (entry,) = engine.cache.orders()
+        expected = {
+            "partial": OrderStatus.PARTIALLY_FILLED,
+            "late_fill": OrderStatus.ACCEPTED,
+        }.get(scenario, OrderStatus.FILLED)
+        assert entry.status == expected
+        cache_type = type(strategy.cache)
+        original = cache_type.can_release_order
+        monkeypatch.setattr(cache_type, "can_release_order", lambda *args, **kwargs: False)
+        ts = first + second
+        bar = Bar(bar_type, price, price, price, price, size, ts, ts)
+        strategy._trade_bar(bar, enter=False, exit_now=True)
+        advance(2)
+        assert len(engine.cache.orders()) == 1
+
+        if scenario == "stopped":
+            strategy.stop()
+            strategy.resume()
+        elif scenario == "superseded":
+            strategy.update_indicators(
+                Bar(bar_type, price, price, price, price, size, ts + second, ts + second),
+            )
+        elif scenario == "reopened":
+            for side in (OrderSide.SELL, OrderSide.BUY):
+                order = strategy.order_factory.market(equity.id, side, size)
+                strategy.submit_order(order)
+            advance(3)
+            (reopened,) = engine.cache.positions_open()
+            assert reopened.id == entry.position_id
+            assert reopened.opening_order_id != entry.client_order_id
+        monkeypatch.setattr(cache_type, "can_release_order", original)
+        release = {"expired": 122, "reopened": 5}.get(scenario, 3)
+        advance(release)
+        advance(release + 1)
+        advance(release + 2)
+        engine.end()
+        assert strategy.failure is None
+        assert strategy.denied_orders == 0
+
+        if scenario in {"ready", "partial", "late_fill"}:
+            assert not engine.cache.positions_open()
+            entry, sale = sorted(engine.cache.orders(), key=lambda order: order.ts_init)
+            assert sale.status == OrderStatus.FILLED
+            assert sale.is_reduce_only
+            assert sale.position_id == entry.position_id
+            assert sale.quantity == entry.filled_qty == size
+            if scenario == "partial":
+                assert entry.status == OrderStatus.CANCELED
+            else:
+                assert entry.status == OrderStatus.FILLED
+
+            if offset is not None:
+                assert sale.price == Price.from_str("101.00")
+        else:
+            assert len(engine.cache.orders()) == (3 if scenario == "reopened" else 1)
+            assert len(engine.cache.positions_open()) == 1
     finally:
         engine.dispose()
 

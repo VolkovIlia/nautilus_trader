@@ -131,8 +131,8 @@ class WeeklyTBank(WeeklyPaper):
                 self.portfolio.account(**self.account_scope).balance_total(RUB).as_decimal()
             )
             self.orders_before_leg = {order.client_order_id for order in orders}
-            self.place(OrderSide.BUY if self.phase == "buy" else OrderSide.SELL, quantity)
-            self.smoke_buy = True
+            side = OrderSide.BUY if self.phase == "buy" else OrderSide.SELL
+            self.smoke_buy = self.place(side, quantity)
         else:
             raise RuntimeError(f"unexpected position or orders before {self.phase} smoke leg")
 

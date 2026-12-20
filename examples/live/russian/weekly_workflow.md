@@ -108,11 +108,23 @@ The broker builder checks `equity_order_scope` separately because the
 reconciliation inventory can include other instruments.
 
 Use a NETTING cash venue in all modes. Keep the strategy ID stable across
-restarts. The strategy targets its own NETTING position and marks limit
-sales reduce-only. At the exit deadline it cancels any outstanding entry
+restarts. The strategy targets its own NETTING position and marks both market
+and limit sales reduce-only. At the exit deadline it cancels any outstanding entry
 before attempting to sell. The live deadline timer uses a fresh bid for
 the exit reference. A DAY limit can remain unfilled. Check the actual
 orders and positions before treating the run as flat.
+
+Before submitting, the strategy checks `cache.can_release_order`. When the
+client is busy, the strategy skips a new entry. A live bar exit can wait
+for the cash refresh or cancellation of the remaining buy. On the next
+fresh quote the strategy checks the opening order ID and remaining units,
+then recalculates the limit from the bid. A later NETTING position can
+have the same position ID but a different opening order.
+
+The deferred signal expires two minutes after the bar timestamp. A newer
+bar or stopping the strategy also clears it. No deferred signal is written
+to the journal or sent again after submission. The entry halt and final
+exit deadline continue to apply independently on each live poll.
 
 Production requires the production execution factory, an explicit order
 scope, an operator risk profile for the Moscow trading day and a configured

@@ -101,11 +101,9 @@ class WeeklyPaper(WeeklyCash):
             if not self.smoke_buy:
                 if instrument is None:
                     raise RuntimeError("paper instrument is missing from the native cache")
-                self.place(OrderSide.BUY, instrument.lot_size.as_decimal())
-                self.smoke_buy = True
+                self.smoke_buy = self.place(OrderSide.BUY, instrument.lot_size.as_decimal())
             elif owned > 0:
-                self.place(OrderSide.SELL, owned)
-                self.smoke_sell = True
+                self.smoke_sell = self.place(OrderSide.SELL, owned)
 
         if self.smoke_sell and owned == 0 and self.bars and not working:
             self.stop_node()
