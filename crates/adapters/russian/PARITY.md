@@ -2836,6 +2836,12 @@ account snapshot. Both time bounds are inclusive on that timestamp, which
 stays fixed across later coupon credits. It does not identify the exact
 terminal event time. The fresh broker observation supplies `ts_init`.
 
+For a running client, `ExecutionClient::generate_retained_execution_facts`
+refreshes journal-scoped trades for cash and single-instrument sandbox
+accounts. The class client holds the journal lock through broker and cache
+checks. A conflict fails the request. Use `generate_retained_execution_recovery`
+to obtain the associated order reports and option deliveries as well.
+
 Use `retained_execution_facts` on either execution config to inspect
 confirmed trades while a commission is still pending. The method reads
 an unlocked journal and checks the configured instruments. Rust exposes

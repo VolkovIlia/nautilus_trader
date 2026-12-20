@@ -421,14 +421,14 @@ impl ClassExecutionClient {
     }
 
     async fn cut(&self) -> anyhow::Result<ClassCut> {
+        let mut owner = self.owner.lock().await;
+        self.cut_with_owner(&mut owner).await
+    }
+
+    async fn cut_with_owner(&self, owner: &mut SandboxOrderClient) -> anyhow::Result<ClassCut> {
         let cut = self
             .scope
-            .reconcile(
-                &self.client,
-                &mut *self.owner.lock().await,
-                self.account,
-                ClassRefresh::Full,
-            )
+            .reconcile(&self.client, owner, self.account, ClassRefresh::Full)
             .await?;
 
         if let Some(retained) = self.get_account().and_then(|account| account.last_event()) {
@@ -1600,11 +1600,21 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(vec![self.position_report(&self.cut().await?)?])
     }
 
+    async fn generate_retained_execution_facts(
+        &self,
+    ) -> anyhow::Result<Option<Vec<ExecutionFillFact>>> {
+        Ok(self
+            .generate_retained_execution_recovery()
+            .await?
+            .map(|recovery| recovery.facts))
+    }
+
     async fn generate_retained_execution_recovery(
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
-        let cut = self.cut().await?;
-        let owner = self.owner.lock().await;
+        // Keep the journal stable from broker reconciliation through cache verification.
+        let mut owner = self.owner.lock().await;
+        let cut = self.cut_with_owner(&mut owner).await?;
         verify_class_working_orders(
             &*self.cache.try_borrow()?,
             self.trader,
@@ -5303,6 +5313,98 @@ mod tests {
         assert_eq!(settlement.fills.len(), 1);
         assert_eq!(settlement.fills[0].last_qty, Quantity::from(size));
         assert_eq!(settlement.fills[0].last_px.as_decimal(), Decimal::from(100));
+    }
+
+    #[tokio::test]
+    async fn class_retained_facts_require_a_consistent_journal_after_restart() {
+        use nautilus_common::clock::VirtualClock;
+
+        use crate::{
+            execution_client::TBankReconciliationConfig,
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture},
+        };
+
+        let (verified, terms) = bond_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("class-conflict.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let request_id = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request_id,
+            ClientOrderId::from("partial"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(2),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        journal.admit_submit(order).unwrap();
+        let mut observation = BrokerOrderObservation {
+            request_id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 2,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 14.into(),
+            order_date: Some(12.into()),
+        };
+        journal.observe(observation.clone()).unwrap();
+        observation.status = BrokerOrderStatus::New;
+        observation.lots_executed = 0;
+        observation.observed_at = 15.into();
+        assert!(journal.observe(observation).is_err());
+        assert!(journal.execution_conflict().is_some());
+        drop(journal);
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".to_owned(),
+                token: "test-token".to_owned().into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+        };
+        let client = ClassExecutionClient::new(
+            ClientId::from("TBANK"),
+            TraderId::from("TESTER-001"),
+            CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            &config,
+            false,
+        )
+        .unwrap();
+        let expected = client
+            .generate_retained_execution_recovery()
+            .await
+            .unwrap_err();
+        assert!(expected.to_string().contains("retained execution conflict"));
+        let error = client
+            .generate_retained_execution_facts()
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), expected.to_string());
+        assert!(
+            client
+                .owner
+                .lock()
+                .await
+                .journal()
+                .execution_conflict()
+                .is_some()
+        );
     }
 
     #[tokio::test]
