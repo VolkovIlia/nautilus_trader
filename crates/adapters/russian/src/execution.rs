@@ -2110,6 +2110,10 @@ impl SandboxOrderClient {
         // Apply the single-order gate to the exact set of already working
         // peers before including requests that have not yet been dispatched.
         self.check_production_risk(strategy, order, snapshot, at, max_age_ns, purchase.as_ref())?;
+        let adjusted = risk
+            .profile
+            .performance_snapshot(snapshot, self.journal.confirmed_transfers())?;
+        let snapshot = adjusted.as_ref();
 
         for next in &budget.tail {
             self.journal.verify_cash_peer(order, next)?;
@@ -2210,6 +2214,16 @@ impl SandboxOrderClient {
                 .risk
                 .as_ref()
                 .context("missing production cash risk profile")?;
+
+            let adjusted = if order.side() == OrderSide::Buy {
+                Some(
+                    risk.profile
+                        .performance_snapshot(snapshot, self.journal.confirmed_transfers())?,
+                )
+            } else {
+                None
+            };
+            let snapshot = adjusted.as_deref().unwrap_or(snapshot);
 
             if order.instruction().is_immediate_limit() {
                 let account = self.account_id()?;
@@ -2436,8 +2450,12 @@ impl SandboxOrderClient {
             budget.reserve_replacement(order, &quote, id == target)?;
         }
         budget.verify(free, 0)?;
+
         if let Some(risk) = &self.risk {
-            risk.profile.check_equity(broker, budget.fees)?;
+            let adjusted = risk
+                .profile
+                .performance_snapshot(broker, self.journal.confirmed_transfers())?;
+            risk.profile.check_equity(&adjusted, budget.fees)?;
             if revised.side() == OrderSide::Buy {
                 let proposed = budget
                     .purchases
@@ -4316,6 +4334,27 @@ mod tests {
             snapshot.holdings[0].quantity = 40;
         }
         check(&owner, &snapshot, &budget).unwrap();
+        // A deposit must not mask a loss once both order fees are reserved.
+        // Confirm this through the same admission path after journal recovery.
+        let funded_path = dir.path().join("funded.jsonl");
+        let mut funded = working_journal(&funded_path, true);
+        let mut history = funded.rest_spot_baseline().unwrap().clone();
+        history.as_of = at;
+        history.cash_nanos += 3_000_000_000;
+        history.transfers = Some(vec![crate::history_recovery::CashTransferPosting {
+            operation_id: "funding".into(),
+            at,
+            amount_nanos: 3_000_000_000,
+        }]);
+        funded.retain_rest_spot_baseline(history).unwrap();
+        drop(funded);
+        let mut reopened = reopen_with_limits(&funded_path, true, strategy, 3, 2, 40);
+        reopened.risk.as_mut().unwrap().allow_order_lists = true;
+        assert!(check(&reopened, &snapshot, &budget).is_err());
+        let mut improved = snapshot.clone();
+        improved.reported_portfolio_value = Some(rub(5_000_000_000_001));
+        check(&reopened, &improved, &budget).unwrap();
+        assert!(reopened.journal.pending().is_empty());
         assert!(owner.journal.pending().is_empty());
         owner.journal.admit_submit(first.clone()).unwrap();
         assert!(check(&owner, &snapshot, &budget).is_err());

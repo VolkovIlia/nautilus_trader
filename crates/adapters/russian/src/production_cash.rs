@@ -62,6 +62,7 @@ pub struct ProductionCashHistoryAudit {
     pub trades: usize,
     pub bond_coupon_postings: usize,
     pub dividends: Vec<history_recovery::DividendPosting>,
+    pub transfers: Vec<history_recovery::CashTransferPosting>,
 }
 
 /// A checked private-stream startup cut and the provenance of its portfolio snapshot.
@@ -438,6 +439,10 @@ impl TBankClient {
                 .sum(),
             bond_coupon_postings: history.bond_coupons.len(),
             dividends: history.dividends.clone(),
+            transfers: history
+                .transfers
+                .clone()
+                .context("missing production transfer history")?,
         };
         Ok((audit, history, verified))
     }

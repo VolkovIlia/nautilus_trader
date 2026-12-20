@@ -2308,6 +2308,17 @@ impl PyTBankCashHistoryAudit {
         self.inner.bond_coupon_postings
     }
 
+    /// Confirmed external RUB deposits and withdrawals in broker operation ID order.
+    #[getter]
+    fn transfers(&self) -> Vec<PyTBankCashTransferPosting> {
+        self.inner
+            .transfers
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankCashTransferPosting { inner })
+            .collect()
+    }
+
     /// Includes signed tax debits even when no instrument was reported.
     #[getter]
     fn dividends(&self) -> Vec<PyTBankDividendPosting> {
@@ -2317,6 +2328,37 @@ impl PyTBankCashHistoryAudit {
             .cloned()
             .map(|inner| PyTBankDividendPosting { inner })
             .collect()
+    }
+}
+
+/// A confirmed external RUB deposit or withdrawal.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankCashTransferPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankCashTransferPosting {
+    inner: crate::history_recovery::CashTransferPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankCashTransferPosting {
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    /// Positive for deposits and negative for withdrawals, in billionths of a ruble.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
     }
 }
 
@@ -2387,6 +2429,23 @@ impl PyTBankOrderJournal {
             account: broker_account,
             production_instrument,
         }
+    }
+
+    /// Read confirmed deposits and withdrawals from a production journal.
+    /// Returns rows in broker operation ID order. Requires a confirmed opening history.
+    fn read_cash_transfers(&self, py: Python<'_>) -> PyResult<Vec<PyTBankCashTransferPosting>> {
+        let instrument = self
+            .production_instrument
+            .ok_or_else(|| to_pyvalue_err("transfer history requires a production journal"))?;
+        py.detach(|| {
+            OrderJournal::read_cash_transfers(&self.path, &self.account, instrument)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|inner| PyTBankCashTransferPosting { inner })
+                        .collect()
+                })
+                .map_err(to_pyruntime_err)
+        })
     }
 
     /// Read confirmed dividend credits and tax debits from a production journal.
@@ -3416,6 +3475,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
+    m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;

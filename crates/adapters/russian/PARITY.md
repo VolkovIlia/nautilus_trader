@@ -2985,6 +2985,8 @@ audit = await history_client.audit_production_cash_history(
     provider, broker_account, max_age_ns=30_000_000_000, max_pages=10
 )
 print(audit.balance.total, audit.holdings, audit.trades)
+for entry in audit.transfers:
+    print(entry.operation_id, entry.ts_event, entry.amount_nanos)
 for entry in audit.dividends:
     print(entry.instrument_id, entry.amount_nanos)
 ```
@@ -2999,6 +3001,7 @@ instrument to read the last confirmed postings without a token.
 from nautilus_trader.adapters.russian import TBankOrderJournal
 
 journal = TBankOrderJournal(path, account, production_instrument=first_instrument)
+transfers = journal.read_cash_transfers()
 rows = journal.read_dividend_postings()
 net_nanos = sum(row.amount_nanos for row in rows)
 ```
@@ -3010,6 +3013,18 @@ original encoding. An empty list in an older journal cannot certify that no
 dividends occurred. A newly discovered payment that predates the confirmed
 cut requires manual reconciliation. Preserve the journal and compare it
 with broker history before resuming trading.
+
+The Rust equivalents for external transfers are
+`ProductionCashHistoryAudit.transfers` and `OrderJournal::read_cash_transfers`.
+The Python record type is `TBankCashTransferPosting`. Deposits are positive
+and withdrawals negative. Timestamps are Unix nanoseconds. The production
+history reader accepts executed RUB `OPERATION_TYPE_INPUT` and
+`OPERATION_TYPE_OUTPUT` rows, checks the signed payment and reconciles the
+balance. It compares operation identities, timestamps and amounts on replay,
+including transfers that cancel out. A legacy journal without evidence
+raises an error on the offline transfer query. The next complete production
+reconciliation records the postings already reflected in opening cash
+without applying them again. An empty verified list is valid.
 
 Cash refreshes, including those for a single production share with an
 active order, now query the account history within the configured page
@@ -3424,5 +3439,15 @@ use the latest reconciled broker marks across the entire account. They assume
 exclusive control of the account. With multiple working orders the client
 checks all buy estimates against the exact retained request IDs. It excludes
 only the predecessor of the order being replaced and never credits projected
-sale proceeds. Margin, intraday cash-flow adjustments and post-fill price
-guarantees remain outside this check.
+sale proceeds. Margin and post-fill price guarantees remain outside this check.
+
+Set `opening_equity_rub_nanos` to the equity immediately before the
+authorized Moscow day starts. For daily loss checks the client subtracts
+net confirmed external transfers since that instant from reported equity
+before applying estimated fees. A deposit cannot offset a trading loss.
+Withdrawals do not count as losses. Fees, coupons, dividends and tax stay
+in performance. Cash available for purchases and exposure limits use the
+original broker observation. A missing transfer history or a transfer
+newer than the equity observation prevents the adjusted check. This
+requires a complete reconciliation and does not detect unreported cash
+movements. The production path still requires live verification.

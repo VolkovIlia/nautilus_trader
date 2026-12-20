@@ -33,6 +33,7 @@ import pytest
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankCandleHistory
+from nautilus_trader.adapters.russian import TBankCashTransferPosting
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankDividendPosting
@@ -6098,6 +6099,63 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+def test_offline_journal_cash_transfers_require_verified_history(tmp_path: Path) -> None:
+    """
+    Distinguish missing transfer evidence from a confirmed empty history.
+    """
+    path = tmp_path / "transfers.jsonl"
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
+    journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
+
+    def write(**extra: object) -> bytes:
+        baseline = {
+            "account": "demo",
+            "opened_at": 1,
+            "as_of": 10,
+            "cash_nanos": 0,
+            "positions": {},
+            "executions": [],
+            "orders": {},
+            **extra,
+        }
+
+        records = [{"Header": header}, {"RestSpotBaseline": baseline}]
+        data = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in records).encode()
+        path.write_bytes(data)
+        return data
+
+    legacy = write()
+    with pytest.raises(RuntimeError, match="missing verified transfer history"):
+        journal.read_cash_transfers()
+    assert path.read_bytes() == legacy
+    write(transfers=[])
+    assert journal.read_cash_transfers() == []
+    data = write(
+        transfers=[
+            {"operation_id": "deposit", "at": 4, "amount_nanos": 10_000_000_001},
+            {"operation_id": "withdraw", "at": 9, "amount_nanos": -10_000_000_001},
+        ],
+    )
+    deposit, withdrawal = journal.read_cash_transfers()
+    assert isinstance(deposit, TBankCashTransferPosting)
+    assert (deposit.operation_id, deposit.ts_event, deposit.amount_nanos) == (
+        "deposit",
+        4,
+        10_000_000_001,
+    )
+    assert (withdrawal.operation_id, withdrawal.ts_event, withdrawal.amount_nanos) == (
+        "withdraw",
+        9,
+        -10_000_000_001,
+    )
+    with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+        TBankOrderJournal(path, "other", production_instrument=instrument).read_cash_transfers()
+    with pytest.raises(ValueError, match="production journal"):
+        TBankOrderJournal(path, "demo").read_cash_transfers()
+    assert path.read_bytes() == data
 
 
 def test_offline_journal_dividends_preserve_signed_tax_and_account_scope(tmp_path: Path) -> None:

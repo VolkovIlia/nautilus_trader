@@ -24,6 +24,7 @@ __all__ = [
     "RussianTradingCalendar",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
+    "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankDividendPosting",
@@ -236,7 +237,18 @@ class TBankCashHistoryAudit:
     @property
     def bond_coupon_postings(self) -> int: ...
     @property
+    def transfers(self) -> list[TBankCashTransferPosting]: ...
+    @property
     def dividends(self) -> list[TBankDividendPosting]: ...
+
+@typing.final
+class TBankCashTransferPosting:
+    @property
+    def operation_id(self) -> str: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def amount_nanos(self) -> int: ...
 
 @typing.final
 class TBankDataClientConfig:
@@ -497,6 +509,7 @@ class TBankOrderJournal:
         *,
         production_instrument: model.InstrumentId | None = None,
     ) -> TBankOrderJournal: ...
+    def read_cash_transfers(self) -> list[TBankCashTransferPosting]: ...
     def read_dividend_postings(self) -> list[TBankDividendPosting]: ...
     def read_order_status_reports(
         self,

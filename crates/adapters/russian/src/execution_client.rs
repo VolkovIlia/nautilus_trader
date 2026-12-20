@@ -5292,6 +5292,7 @@ mod tests {
         let history = ReconciledSpotHistory {
             bond_coupons: vec![],
             dividends: vec![],
+            transfers: None,
             account: broker_account.to_owned(),
             opened_at: 1_u64.into(),
             as_of: at,

@@ -77,16 +77,27 @@ pub struct DividendPosting {
     pub amount_nanos: i128,
 }
 
+/// A confirmed external RUB deposit or withdrawal. Amounts are signed nanorubles.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CashTransferPosting {
+    pub operation_id: String,
+    pub at: UnixNanos,
+    pub amount_nanos: i128,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct IncomeCut<'a> {
     pub at: UnixNanos,
     pub coupons: &'a [BondCouponPosting],
     pub dividends: &'a [DividendPosting],
+    pub transfers: Option<&'a [CashTransferPosting]>,
 }
 
 impl IncomeCut<'_> {
     pub(crate) fn len(self) -> usize {
-        self.coupons.len() + self.dividends.len()
+        // A verified empty transfer history is distinct from a legacy journal.
+        self.coupons.len() + self.dividends.len() + self.transfers.map_or(0, |rows| rows.len() + 1)
     }
 
     pub(crate) fn verify_extension(self, next: IncomeCut<'_>, cash: i128) -> anyhow::Result<i128> {
@@ -131,6 +142,48 @@ impl IncomeCut<'_> {
             prior.is_empty(),
             "broker omitted a confirmed dividend or tax"
         );
+        let Some(rows) = next.transfers else {
+            anyhow::ensure!(
+                self.transfers.is_none(),
+                "missing confirmed transfer history"
+            );
+            return Ok(cash);
+        };
+        let mut previous: HashMap<_, _> = self
+            .transfers
+            .unwrap_or_default()
+            .iter()
+            .map(|row| (row.operation_id.as_str(), row))
+            .collect();
+        anyhow::ensure!(
+            rows.windows(2)
+                .all(|pair| pair[0].operation_id < pair[1].operation_id),
+            "unordered or duplicate transfer history"
+        );
+
+        for row in rows {
+            anyhow::ensure!(
+                !row.operation_id.trim().is_empty()
+                    && seen.insert(&row.operation_id)
+                    && row.at <= next.at
+                    && !row.at.is_zero()
+                    && row.amount_nanos != 0,
+                "invalid or duplicate transfer posting"
+            );
+
+            // Legacy journals include earlier transfers in opening cash but
+            // lack their IDs. The full replay must still reconcile the balance.
+            let included_in_opening = self.transfers.is_none() && row.at <= self.at;
+            if let Some(old) = previous.remove(row.operation_id.as_str()) {
+                anyhow::ensure!(old == row, "confirmed transfer changed");
+            } else if !included_in_opening {
+                anyhow::ensure!(row.at >= self.at, "backdated transfer");
+                cash = cash
+                    .checked_add(row.amount_nanos)
+                    .context("transfer cash overflow")?;
+            }
+        }
+        anyhow::ensure!(previous.is_empty(), "broker omitted a confirmed transfer");
         Ok(cash)
     }
 }
@@ -206,6 +259,9 @@ pub struct ReconciledSpotHistory {
     /// Confirmed dividend and tax postings ordered by broker operation ID.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dividends: Vec<DividendPosting>,
+    /// Complete external cash history. Absent for legacy and sandbox journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfers: Option<Vec<CashTransferPosting>>,
 }
 
 fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
@@ -221,6 +277,7 @@ impl ReconciledSpotHistory {
             at: self.as_of,
             coupons: &self.bond_coupons,
             dividends: &self.dividends,
+            transfers: self.transfers.as_deref(),
         }
     }
 
@@ -283,7 +340,8 @@ impl ReconciledSpotHistory {
                 && self.positions == next.positions
                 && self.executions == next.executions
                 && self.bond_coupons == next.bond_coupons
-                && self.dividends == next.dividends,
+                && self.dividends == next.dividends
+                && self.transfers == next.transfers,
             "sandbox execution history changed between reconciliation cuts"
         );
         Ok(())
@@ -441,6 +499,15 @@ impl ReconciledSpotHistory {
             self.orders.len() == self.executions.len(),
             "historical order evidence incomplete"
         );
+
+        if let Some(rows) = &self.transfers {
+            anyhow::ensure!(
+                rows.iter()
+                    .all(|row| row.at >= self.opened_at
+                        && !self.orders.contains_key(&row.operation_id)),
+                "transfer predates account opening or conflicts with an order"
+            );
+        }
         let mut venues = HashSet::new();
         let mut requests = HashSet::new();
         let mut trades = HashSet::new();
@@ -1077,6 +1144,7 @@ fn replay_spot_history(
     let mut executions = Vec::new();
     let mut bond_coupons = Vec::new();
     let mut dividends = Vec::new();
+    let mut transfers = Vec::new();
     let mut cash_nanos = 0_i128;
     let mut positions = HashMap::<_, Decimal>::new();
 
@@ -1096,6 +1164,21 @@ fn replay_spot_history(
             .checked_add(payment)
             .context("history cash overflow")?;
         let side = match operation.kind.as_str() {
+            "OPERATION_TYPE_INPUT" | "OPERATION_TYPE_OUTPUT" if production => {
+                let deposit = operation.kind == "OPERATION_TYPE_INPUT";
+                anyhow::ensure!(
+                    !operation.id.trim().is_empty()
+                        && !at.is_zero()
+                        && if deposit { payment > 0 } else { payment < 0 },
+                    "invalid production cash transfer"
+                );
+                transfers.push(CashTransferPosting {
+                    operation_id: operation.id,
+                    at,
+                    amount_nanos: payment,
+                });
+                continue;
+            }
             "OPERATION_TYPE_INPUT" => {
                 anyhow::ensure!(payment > 0, "invalid cash deposit");
                 continue;
@@ -1332,6 +1415,7 @@ fn replay_spot_history(
     inventory.verify_positions(&positions)?;
     inventory.recovery_cash_balance(cash_nanos)?;
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+    transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     dividends.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     bond_coupons.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     Ok(ReconciledSpotHistory {
@@ -1344,6 +1428,7 @@ fn replay_spot_history(
         orders: HashMap::new(),
         bond_coupons,
         dividends,
+        transfers: production.then_some(transfers),
     })
 }
 
@@ -1479,6 +1564,7 @@ mod tests {
             orders: HashMap::new(),
             bond_coupons: vec![],
             dividends: vec![],
+            transfers: None,
         };
         baseline
             .verify_retained_extension(&history, &[fact], &HashSet::new())
@@ -1650,6 +1736,7 @@ mod tests {
         let baseline = ReconciledSpotHistory {
             bond_coupons: vec![],
             dividends: vec![],
+            transfers: None,
             account: "account".into(),
             opened_at: 1_u64.into(),
             as_of: 2_u64.into(),
@@ -1827,6 +1914,7 @@ mod tests {
             trades: history.executions[0].trades.len(),
             bond_coupon_postings: history.bond_coupons.len(),
             dividends: history.dividends,
+            transfers: history.transfers.unwrap(),
         };
         Python::initialize();
         Python::attach(|py| {
@@ -1875,6 +1963,23 @@ mod tests {
                     .extract::<NativeMoney>()
                     .unwrap(),
                 NativeMoney::from_str_exact("905.000000001 RUB").unwrap()
+            );
+            let transfer = report.getattr("transfers").unwrap().get_item(0).unwrap();
+            assert_eq!(
+                transfer
+                    .getattr("operation_id")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "deposit"
+            );
+            assert_eq!(
+                transfer
+                    .getattr("amount_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                1_000_000_000_000
             );
             let rows = report.getattr("dividends").unwrap();
             assert_eq!(
@@ -1989,6 +2094,137 @@ mod tests {
             event.event_id = UUID4::new();
             portfolio.update_account(&event);
         }
+    }
+
+    #[rstest::rstest]
+    fn production_transfers_reconcile_exact_signed_amounts_and_reject_revisions() {
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.money[0].amount_nanos -= 1;
+        rows.push(json!({
+            "id": "withdraw", "brokerAccountId": "account", "date": "2026-01-02T11:00:00Z",
+            "type": "OPERATION_TYPE_OUTPUT", "state": "OPERATION_STATE_EXECUTED",
+            "payment": {"currency": "rub", "units": "0", "nano": -1}
+        }));
+        let instruments = [verified];
+        let read = |rows| replay_production("account", start, end, rows, &inventory, &instruments);
+        let history = read(rows.clone()).unwrap();
+        let postings = history.transfers.as_deref().unwrap();
+        assert_eq!(postings.len(), 2);
+        assert_eq!(postings[0].amount_nanos, 1_000_000_000_000);
+        assert_eq!(postings[1].amount_nanos, -1);
+        assert_eq!(history.cash_nanos, 896_999_999_999);
+        history
+            .verify_replay(&read(rows.iter().rev().cloned().collect()).unwrap())
+            .unwrap();
+        let mut changed = rows.clone();
+        changed[0]["id"] = json!("different");
+        let revised = read(changed).unwrap();
+        assert!(history.verify_replay(&revised).is_err());
+        assert!(
+            history
+                .income()
+                .verify_extension(revised.income(), 0)
+                .is_err()
+        );
+        let mut invalid = rows.clone();
+        invalid[3]["type"] = json!("OPERATION_TYPE_INPUT");
+        assert!(
+            read(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid production cash transfer")
+        );
+        let mut invalid = rows.clone();
+        invalid[0]["type"] = json!("OPERATION_TYPE_OUTPUT");
+        assert!(
+            read(invalid)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid production cash transfer")
+        );
+        assert!(replay("account", start, end, rows, &inventory, &instruments).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::before_submit(false)]
+    #[case::after_submit(true)]
+    fn production_transfers_upgrade_legacy_history_once_and_survive_restart(
+        #[case] submitted: bool,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let order = crate::orders::tests::prepared();
+        let instrument = order.instrument();
+        let scope = Some(instrument);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.jsonl");
+        let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
+        let baseline = ReconciledSpotHistory {
+            account: "account".into(),
+            opened_at: 1.into(),
+            as_of: 10.into(),
+            cash_nanos: 100,
+            positions: HashMap::new(),
+            executions: vec![],
+            orders: HashMap::new(),
+            bond_coupons: vec![],
+            dividends: vec![],
+            transfers: None,
+        };
+        journal.retain_rest_spot_baseline(baseline.clone()).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("transfers")
+        );
+
+        if submitted {
+            journal.admit_submit(order).unwrap();
+        }
+        let mut next = baseline.clone();
+        next.as_of = 12.into();
+        next.cash_nanos = 90;
+        next.transfers = Some(vec![
+            CashTransferPosting {
+                operation_id: "a".into(),
+                at: 5.into(),
+                amount_nanos: 100,
+            },
+            CashTransferPosting {
+                operation_id: "b".into(),
+                at: 11.into(),
+                amount_nanos: -10,
+            },
+        ]);
+        baseline
+            .verify_retained_extension(&next, &[], &HashSet::new())
+            .unwrap();
+        journal.retain_spot_income(&next).unwrap();
+        drop(journal);
+        let bytes = std::fs::read(&path).unwrap();
+        let transfers = OrderJournal::read_cash_transfers(&path, "account", instrument).unwrap();
+        assert_eq!(Some(transfers.as_slice()), next.transfers.as_deref());
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        journal.retain_spot_income(&next).unwrap();
+        let mut revised = next.clone();
+        revised.transfers.as_mut().unwrap()[0].amount_nanos += 1;
+        revised.transfers.as_mut().unwrap()[1].amount_nanos -= 1;
+        assert!(journal.retain_spot_income(&revised).is_err());
+        let mut backdated = next.clone();
+        backdated
+            .transfers
+            .as_mut()
+            .unwrap()
+            .push(CashTransferPosting {
+                operation_id: "c".into(),
+                at: 9.into(),
+                amount_nanos: 1,
+            });
+        assert!(journal.retain_spot_income(&backdated).is_err());
+        let mut omitted = next;
+        omitted.transfers = None;
+        assert!(journal.retain_spot_income(&omitted).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[rstest::rstest]
@@ -2129,6 +2365,7 @@ mod tests {
             orders: HashMap::new(),
             bond_coupons: vec![],
             dividends: vec![],
+            transfers: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("income.jsonl");
@@ -2281,6 +2518,7 @@ mod tests {
             orders: HashMap::new(),
             bond_coupons: vec![],
             dividends: vec![],
+            transfers: None,
         };
         facts.reverse();
         for fact in &mut facts {

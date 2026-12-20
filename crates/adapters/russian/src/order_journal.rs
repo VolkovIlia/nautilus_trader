@@ -29,8 +29,8 @@ use crate::{
     common::segment,
     financial_stream::{FinancialObservation, FinancialPayload},
     history_recovery::{
-        BondCouponPosting, DividendPosting, HistoricalSpotExecution, HistoricalSpotOrder,
-        IncomeCut, ReconciledSpotHistory,
+        BondCouponPosting, CashTransferPosting, DividendPosting, HistoricalSpotExecution,
+        HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
     },
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
@@ -105,6 +105,8 @@ enum Record {
         postings: Vec<BondCouponPosting>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         dividends: Vec<DividendPosting>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfers: Option<Vec<CashTransferPosting>>,
     },
     Costs {
         request_id: UUID4,
@@ -261,6 +263,7 @@ pub struct OrderJournal {
     rest_spot_baseline: Option<Box<crate::history_recovery::ReconciledSpotHistory>>,
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
     retained_dividends: Vec<DividendPosting>,
+    retained_transfers: Option<Vec<CashTransferPosting>>,
     settlement_trades: HashSet<String>,
     settlement_operations: HashSet<String>,
     entries: HashMap<UUID4, Entry>,
@@ -318,6 +321,7 @@ impl OrderJournal {
             rest_spot_baseline: None,
             retained_coupons: None,
             retained_dividends: Vec::new(),
+            retained_transfers: None,
             settlement_trades: HashSet::new(),
             settlement_operations: HashSet::new(),
             entries: HashMap::new(),
@@ -507,6 +511,7 @@ impl OrderJournal {
                 at: *at,
                 coupons,
                 dividends: &self.retained_dividends,
+                transfers: self.retained_transfers.as_deref(),
             },
             None => baseline.income(),
         })
@@ -543,6 +548,7 @@ impl OrderJournal {
             as_of: history.as_of,
             postings: history.bond_coupons.clone(),
             dividends: history.dividends.clone(),
+            transfers: history.transfers.clone(),
         })
     }
 
@@ -692,6 +698,27 @@ impl OrderJournal {
             crate::tbank::Environment::Sandbox
         };
         environment.account_id(&self.account)
+    }
+
+    pub(crate) fn confirmed_transfers(&self) -> Option<&[CashTransferPosting]> {
+        self.confirmed_income()?.transfers
+    }
+
+    /// Reads verified external transfers from an offline production journal.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, invalid or lacks verified transfer history.
+    pub fn read_cash_transfers(
+        path: &Path,
+        account: &str,
+        production_instrument: InstrumentId,
+    ) -> anyhow::Result<Vec<CashTransferPosting>> {
+        let journal = Self::read_scoped(path, account, Some(production_instrument))?;
+        journal.require_consistent_executions()?;
+        Ok(journal
+            .confirmed_transfers()
+            .context("missing verified transfer history")?
+            .to_vec())
     }
 
     /// Reads confirmed dividend credits and tax debits from an offline production journal.
@@ -2941,6 +2968,7 @@ impl OrderJournal {
                 as_of,
                 postings,
                 dividends,
+                transfers,
             } => {
                 self.require_consistent_executions()?;
                 let prior = self.confirmed_income().context("missing income baseline")?;
@@ -2948,6 +2976,7 @@ impl OrderJournal {
                     at: *as_of,
                     coupons: postings,
                     dividends,
+                    transfers: transfers.as_deref(),
                 };
                 anyhow::ensure!(
                     !self.entries.is_empty()
@@ -2983,6 +3012,7 @@ impl OrderJournal {
                     at: history.opened_at,
                     coupons: &[],
                     dividends: &[],
+                    transfers: history.transfers.as_ref().map(|_| &[][..]),
                 }
                 .verify_extension(history.income(), 0)?;
             }
@@ -3776,10 +3806,12 @@ impl OrderJournal {
                 as_of,
                 postings,
                 dividends,
+                transfers,
                 ..
             } => {
                 self.retained_coupons = Some((as_of, postings));
                 self.retained_dividends = dividends;
+                self.retained_transfers = transfers;
             }
             Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
                 // Income postings can advance the account cut without moving
@@ -4532,6 +4564,7 @@ mod tests {
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 bond_coupons: vec![],
                 dividends: vec![],
+                transfers: None,
                 account: "account".into(),
                 opened_at: 1_u64.into(),
                 as_of: 10_u64.into(),
@@ -4664,6 +4697,7 @@ mod tests {
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                 bond_coupons: vec![],
                 dividends: vec![],
+                transfers: None,
                 account: "account".into(),
                 opened_at: 1_u64.into(),
                 as_of: 11_u64.into(),
@@ -4805,6 +4839,7 @@ mod tests {
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     bond_coupons: vec![],
                     dividends: vec![],
+                    transfers: None,
                     account: "account".into(),
                     opened_at: 1_u64.into(),
                     as_of: 10_u64.into(),
@@ -5017,6 +5052,7 @@ mod tests {
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
                     bond_coupons: vec![],
                     dividends: vec![],
+                    transfers: None,
                     account: "account".into(),
                     opened_at: 1_u64.into(),
                     as_of: 10_u64.into(),

@@ -1,6 +1,6 @@
 //! Operator-supplied admission limits for the unleveraged production cash route.
 
-use std::{collections::HashMap, fmt::Display};
+use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -36,7 +36,7 @@ pub struct CashPositionLimits {
     pub max_position_units: i64,
 }
 
-/// Operator-owned, single Moscow day limits. Equity includes broker marks and cash flows.
+/// Operator-owned, single Moscow day limits. Opening equity precedes transfers at midnight.
 /// The cash route disables margin consent independently of this profile.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +247,47 @@ impl ProductionAdmissionRisk {
 }
 
 impl ProductionCashRisk {
+    // Keep spendable cash, marks and the original broker observation unchanged.
+    // Only the daily drawdown calculation excludes external capital movements.
+    pub(crate) fn performance_snapshot<'a>(
+        &self,
+        snapshot: &'a AccountObservation,
+        transfers: Option<&[crate::history_recovery::CashTransferPosting]>,
+    ) -> anyhow::Result<Cow<'a, AccountObservation>> {
+        let transfers = transfers.context("missing verified production transfer history")?;
+        anyhow::ensure!(
+            snapshot.account == self.broker_account,
+            "transfer account mismatch"
+        );
+        let mut net = 0_i128;
+
+        for transfer in transfers {
+            if transfer.at.as_u64() / 1_000_000_000 < self.day_start_secs {
+                continue;
+            }
+            anyhow::ensure!(
+                transfer.at <= snapshot.portfolio_window.started_at,
+                "transfer is newer than production equity observation"
+            );
+            net = net
+                .checked_add(transfer.amount_nanos)
+                .context("daily transfer overflow")?;
+        }
+        let mut adjusted = Cow::Borrowed(snapshot);
+        if net != 0 {
+            let equity = adjusted
+                .to_mut()
+                .reported_portfolio_value
+                .as_mut()
+                .context("missing production equity")?;
+            equity.amount_nanos = equity
+                .amount_nanos
+                .checked_sub(net)
+                .context("transfer-adjusted equity overflow")?;
+        }
+        Ok(adjusted)
+    }
+
     pub(crate) fn check_equity(
         &self,
         snapshot: &AccountObservation,
@@ -401,6 +442,43 @@ pub(crate) mod tests {
             futures_margin: None,
         };
         (profile, snapshot, now)
+    }
+
+    #[rstest::rstest]
+    fn transfers_exclude_midnight_funding_from_drawdown_without_changing_cash() {
+        use crate::history_recovery::CashTransferPosting;
+
+        let (risk, snapshot, now) = setup();
+        let posting = |id: &str, at: u64, amount_nanos| CashTransferPosting {
+            operation_id: id.into(),
+            at: at.into(),
+            amount_nanos,
+        };
+        let at = now.as_u64();
+        let mut rows = vec![posting("previous", at - 1, 200), posting("deposit", at, 1)];
+        assert!(risk.check_equity(&snapshot, 0).is_ok());
+        let adjusted = risk.performance_snapshot(&snapshot, Some(&rows)).unwrap();
+        assert!(risk.check_equity(&adjusted, 0).is_err());
+        rows.push(posting("withdrawal", at, -2));
+        let adjusted = risk.performance_snapshot(&snapshot, Some(&rows)).unwrap();
+        risk.check_equity(&adjusted, 1).unwrap();
+        assert!(risk.check_equity(&adjusted, 2).is_err());
+        assert_eq!(
+            snapshot
+                .reported_portfolio_value
+                .as_ref()
+                .unwrap()
+                .amount_nanos,
+            901
+        );
+        assert!(risk.performance_snapshot(&snapshot, None).is_err());
+        rows.push(posting("late", at + 1, -3));
+        assert!(risk.performance_snapshot(&snapshot, Some(&rows)).is_err());
+        let overflow = [posting("huge", at, i128::MIN)];
+        assert!(
+            risk.performance_snapshot(&snapshot, Some(&overflow))
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
