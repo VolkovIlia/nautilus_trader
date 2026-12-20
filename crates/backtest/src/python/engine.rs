@@ -3470,6 +3470,7 @@ class PartialStrategy(MixedStrategy):
         self.expired = []
         self.fill_quantities = []
         self.fill_pnls = []
+        self.fill_times = []
         if self.clock.timestamp_ns() < 5:
             self.clock.set_time_alert_ns("amend", 5)
 
@@ -3483,6 +3484,10 @@ class PartialStrategy(MixedStrategy):
         self.modify_order(order.client_order_id,
             quantity=quantity if self.mode == "filled" else three, price=self.revised_price)
 
+    def on_order_filled(self, event):
+        self.fill_times.append(event.ts_event)
+        super().on_order_filled(event)
+
     def on_order_modify_denied(self, event):
         self.denied.append(str(event.reason))
 
@@ -3494,14 +3499,14 @@ class PartialStrategy(MixedStrategy):
         order = self.cache.order(event.client_order_id)
         self.expired.append((event.ts_event, order.quantity, order.filled_qty, order.leaves_qty))
 
-def run_partial(index, mode, start, implicit=False, **kwargs):
+def run_partial(index, mode, start, implicit=False, replay_json=partial_json, **kwargs):
     # Bond clean value is 297. Revised dirty value is 315 including ACI.
     maximum = {0: 250, 1: 300, 2: 2500, 3: 50}[index] if mode == "ceiling" else 3000
     risk = RiskEngineConfig(max_notional_per_order={str(instruments[index]): maximum})
     config = BacktestRunConfig(
         id="partial", venues=[], data=[], start=start, end=10, raise_exception=True,
         engine=BacktestEngineConfig(risk_engine=risk),
-        mixed_strategy=(partial_json, definitions), dispose_on_completion=False, **kwargs,
+        mixed_strategy=(replay_json, definitions), dispose_on_completion=False, **kwargs,
     )
     node = BacktestNode([config])
     node.build()
@@ -3540,6 +3545,38 @@ for index in (0, 1, 2, 3):
             assert initial.fills == resumed.fills
             assert replayed == baseline
             node.dispose()
+
+# The first publication covers submission at 3 and the first fill at 4.
+# The amendment at 5 must use the next, more expensive accrual.
+window_config = json.loads(partial_json)
+actions = window_config["historical"]["actions"]
+first = next(a["bond_settlement_evidence"] for a in actions
+             if a.get("bond_settlement_evidence", {}).get("trade_at") == 3)
+actions[:] = [a for a in actions if a.get("bond_settlement_evidence", {}).get("trade_at") not in (3, 4)]
+actions.append({"bond_settlement_window": {
+    "evidence": dict(first, trade_at=2, available_at=2), "end_exclusive": 5,
+}})
+window_json = json.dumps(window_config)
+node, _, baseline = run_partial(1, "accepted", 1)
+node.dispose()
+node, initial, window_report = run_partial(1, "accepted", 1, replay_json=window_json, mixed_checkpoint_at=4)
+assert window_report == baseline
+saved, fingerprint = node.take_mixed_strategy_checkpoint("partial")
+node.dispose()
+node, resumed, replayed = run_partial(1, "accepted", 4, replay_json=window_json,
+    mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+assert initial.fills == resumed.fills and replayed == baseline
+node.dispose()
+
+# A marketable limit at 3 can consume the retained offer from 2 even
+# though neither the book nor the settlement window changes at 3.
+offer = next(a["market_delta"] for a in actions
+             if a.get("market_delta", {}).get("instrument_id") == str(instruments[1])
+             and a["market_delta"]["ts_init"] == 4)
+offer.update(ts_init=2, ts_event=2)
+node, inside, _ = run_partial(1, "accepted", 1, replay_json=json.dumps(window_config))
+assert inside.fill_times == [3, 5], inside.fill_times
+node.dispose()
 
 class ResizeStrategy(MixedStrategy):
     def on_start(self):

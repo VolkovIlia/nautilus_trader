@@ -100,6 +100,13 @@ pub struct MixedBondSettlementEvidence {
 }
 
 impl MixedBondSettlementEvidence {
+    fn quote_at(&self, at: UnixNanos, clean_percent: Decimal) -> PublishedBondQuote {
+        PublishedBondQuote {
+            trade_at: at,
+            ..self.quote(clean_percent)
+        }
+    }
+
     fn quote(&self, clean_percent: Decimal) -> PublishedBondQuote {
         PublishedBondQuote {
             instrument: self.instrument,
@@ -529,6 +536,12 @@ pub enum MixedReplayAction {
     },
     EnableMarginControl(MixedMarginPolicy),
     BondSettlementEvidence(MixedBondSettlementEvidence),
+    /// Fixed settlement economics for trades in `[evidence.trade_at, end_exclusive)`.
+    /// Supply a separate window for every change in settlement, terms or accrual.
+    BondSettlementWindow {
+        evidence: MixedBondSettlementEvidence,
+        end_exclusive: UnixNanos,
+    },
     SettleDerivative(MixedDerivativeSettlement),
     CashExpiry(MixedCashExpiry),
     FxConversion(MixedFxConversion),
@@ -592,6 +605,20 @@ pub enum MixedReplayAction {
     },
 }
 impl MixedReplayAction {
+    fn bond_publication(&self) -> Option<(&MixedBondSettlementEvidence, UnixNanos)> {
+        match self {
+            Self::BondSettlementEvidence(evidence) => Some((
+                evidence,
+                evidence.trade_at.as_u64().saturating_add(1).into(),
+            )),
+            Self::BondSettlementWindow {
+                evidence,
+                end_exclusive,
+            } => Some((evidence, *end_exclusive)),
+            _ => None,
+        }
+    }
+
     fn at(&self) -> UnixNanos {
         match self {
             Self::Financial(e)
@@ -603,7 +630,8 @@ impl MixedReplayAction {
             Self::EnableAutoMatch(policy) => policy.at,
             Self::DaySession { opens_at, .. } => *opens_at,
             Self::EnableMarginControl(policy) => policy.at,
-            Self::BondSettlementEvidence(evidence) => evidence.trade_at,
+            Self::BondSettlementEvidence(evidence)
+            | Self::BondSettlementWindow { evidence, .. } => evidence.trade_at,
             Self::SettleDerivative(settlement) => settlement.at,
             Self::CashExpiry(expiry) => expiry.at,
             Self::FxConversion(conversion) => conversion.at,
@@ -746,7 +774,7 @@ pub struct MixedStrategyReplayConfig {
 pub(crate) struct MixedStrategyEvidence {
     policies: BTreeMap<InstrumentId, (MixedStrategyInstrumentTreatment, MixedAutoMatchPolicy)>,
     bonds: BTreeMap<InstrumentId, Bond>,
-    settlements: BTreeMap<(InstrumentId, UnixNanos), MixedBondSettlementEvidence>,
+    settlements: BTreeMap<(InstrumentId, UnixNanos), (UnixNanos, MixedBondSettlementEvidence)>,
 }
 
 impl MixedStrategyReplayConfig {
@@ -767,6 +795,19 @@ impl MixedStrategyReplayConfig {
         let mut markets = BTreeSet::new();
 
         for action in &config.actions {
+            if let Some((evidence, end)) = action.bond_publication() {
+                anyhow::ensure!(
+                    settlements
+                        .insert(
+                            (evidence.instrument, evidence.trade_at),
+                            (end, evidence.clone())
+                        )
+                        .is_none(),
+                    "duplicate mixed strategy bond publication"
+                );
+                continue;
+            }
+
             match action {
                 MixedReplayAction::MarketDelta(delta) => {
                     markets.insert(delta.instrument_id);
@@ -775,14 +816,6 @@ impl MixedStrategyReplayConfig {
                     anyhow::ensure!(
                         fees.insert(policy.instrument, policy.clone()).is_none(),
                         "duplicate mixed strategy fee policy"
-                    );
-                }
-                MixedReplayAction::BondSettlementEvidence(evidence) => {
-                    anyhow::ensure!(
-                        settlements
-                            .insert((evidence.instrument, evidence.trade_at), evidence.clone())
-                            .is_none(),
-                        "duplicate mixed strategy bond publication"
                     );
                 }
                 MixedReplayAction::DaySession { .. }
@@ -964,7 +997,10 @@ impl MixedStrategyEvidence {
             MixedStrategyInstrumentTreatment::Bond => {
                 let evidence = self
                     .settlements
-                    .get(&(command.instrument_id, at))
+                    .range(..=(command.instrument_id, at))
+                    .next_back()
+                    .filter(|((id, _), (end, _))| *id == command.instrument_id && at < *end)
+                    .map(|(_, (_, evidence))| evidence)
                     .context("missing point-in-time bond settlement publication")?;
                 anyhow::ensure!(
                     evidence.available_at <= at,
@@ -981,7 +1017,7 @@ impl MixedStrategyEvidence {
                         .get(&command.instrument_id)
                         .context("missing bond definition")?
                         .clone(),
-                    limit: evidence.quote(price),
+                    limit: evidence.quote_at(at, price),
                     source_sha256: policy.source_sha256.clone(),
                 }
             }
@@ -1062,6 +1098,9 @@ struct Ledger {
     depth: BTreeMap<InstrumentId, BondReplayDepth>,
     auto_match: BTreeMap<InstrumentId, MixedAutoMatchPolicy>,
     bond_evidence: BTreeMap<InstrumentId, MixedBondSettlementEvidence>,
+    // A runtime submission can arrive inside a settlement window between L3 rows.
+    // These same-clock matches must drain before any checkpoint can be captured.
+    pending_bond_matches: BTreeSet<(UnixNanos, InstrumentId)>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
     expired: BTreeSet<InstrumentId>,
@@ -1213,6 +1252,7 @@ pub struct DatedMixedModule {
     deadlines: Vec<UnixNanos>,
     market_instruments: BTreeSet<InstrumentId>,
     day_sessions: BTreeMap<InstrumentId, BTreeMap<UnixNanos, UnixNanos>>,
+    bond_ends: BTreeMap<(InstrumentId, UnixNanos), UnixNanos>,
     expiries: BTreeMap<InstrumentId, UnixNanos>,
     initial: Ledger,
     state: RefCell<State>,
@@ -1438,7 +1478,7 @@ impl DatedMixedModule {
         let mut day_sessions: BTreeMap<InstrumentId, BTreeMap<UnixNanos, UnixNanos>> =
             BTreeMap::new();
         let mut automatic = BTreeSet::new();
-        let mut bond_publications = BTreeSet::new();
+        let mut bond_ends = BTreeMap::new();
         let mut terminal_publications = BTreeSet::new();
         let mut foreign_currencies = BTreeMap::new();
 
@@ -1628,10 +1668,18 @@ impl DatedMixedModule {
                 }
             }
 
-            if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
+            if let Some((evidence, end)) = action.bond_publication() {
+                let key = (evidence.instrument, evidence.trade_at);
+                // Actions are sorted by time, so only the preceding interval can overlap.
                 anyhow::ensure!(
                     market_instruments.contains(&evidence.instrument)
-                        && bond_publications.insert((evidence.instrument, evidence.trade_at))
+                        && evidence.trade_at < end
+                        && end <= evidence.settlement_at
+                        && bond_ends
+                            .range(..=key)
+                            .next_back()
+                            .is_none_or(|((id, _), prior)| *id != evidence.instrument
+                                || *prior <= evidence.trade_at)
                         && !evidence.available_at.is_zero()
                         && evidence.available_at <= evidence.trade_at
                         && evidence.trade_at < evidence.settlement_at
@@ -1643,6 +1691,7 @@ impl DatedMixedModule {
                             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
                     "invalid or duplicate mixed bond settlement publication"
                 );
+                bond_ends.insert(key, end);
             }
 
             if let MixedReplayAction::Reserve(order) = action {
@@ -2111,7 +2160,7 @@ impl DatedMixedModule {
                 );
             }
 
-            if let MixedReplayAction::BondSettlementEvidence(evidence) = action {
+            if let Some((evidence, _)) = action.bond_publication() {
                 let terms = book.resolve(
                     evidence.instrument,
                     evidence.settlement_at,
@@ -2162,6 +2211,7 @@ impl DatedMixedModule {
                 .collect(),
             auto_match: BTreeMap::new(),
             bond_evidence: BTreeMap::new(),
+            pending_bond_matches: BTreeSet::new(),
             runtime_orders: BTreeMap::new(),
             notifications: Vec::new(),
             expired: BTreeSet::new(),
@@ -2180,6 +2230,7 @@ impl DatedMixedModule {
             deadlines: deadlines.into_iter().collect(),
             market_instruments,
             day_sessions,
+            bond_ends,
             expiries,
             state: RefCell::new(State::new(initial.clone())),
             initial,
@@ -2478,7 +2529,11 @@ impl DatedMixedModule {
                 MixedReplayAction::EnableAutoMatch(policy) => {
                     policies.insert(policy.instrument, policy.clone());
                 }
-                MixedReplayAction::BondSettlementEvidence(publication) => {
+                MixedReplayAction::BondSettlementEvidence(publication)
+                | MixedReplayAction::BondSettlementWindow {
+                    evidence: publication,
+                    ..
+                } => {
                     evidence.insert(publication.instrument, publication.clone());
                 }
                 MixedReplayAction::EnableMarginControl(policy) => margin = Some(policy.clone()),
@@ -2585,6 +2640,7 @@ impl DatedMixedModule {
             split_clocks: checkpoint.split_clocks,
             auto_match: checkpoint.auto_match,
             bond_evidence: checkpoint.bond_evidence,
+            pending_bond_matches: BTreeSet::new(),
             runtime_orders: checkpoint.runtime_orders,
             notifications: checkpoint.notifications,
             expired: checkpoint.expired,
@@ -3607,6 +3663,7 @@ impl DatedMixedModule {
                         | MixedReplayAction::EnableAutoMatch(_)
                         | MixedReplayAction::DaySession { .. }
                         | MixedReplayAction::BondSettlementEvidence(_)
+                        | MixedReplayAction::BondSettlementWindow { .. }
                         | MixedReplayAction::SettleDerivative(_)
                         | MixedReplayAction::CashExpiry(_)
                         | MixedReplayAction::EnableMarginControl(_)
@@ -3827,6 +3884,7 @@ impl DatedMixedModule {
                         MixedReplayAction::MarketDelta(_)
                             | MixedReplayAction::DaySession { .. }
                             | MixedReplayAction::BondSettlementEvidence(_)
+                            | MixedReplayAction::BondSettlementWindow { .. }
                     ))
                 && self.samples.last().is_some_and(|sample| at < sample.at)
                 && state.samples.last().is_some_and(|sample| sample.at <= at),
@@ -4004,6 +4062,10 @@ impl DatedMixedModule {
         for item in instructions {
             let (notional, dated) =
                 self.stage_instruction(lane, item, &state.committed, &mut next, at)?;
+            if matches!(item.evidence.0, MixedRuntimeTreatment::Bond { .. }) {
+                next.pending_bond_matches
+                    .insert((at, item.command.instrument_id));
+            }
             notionals.push(notional);
 
             if dated.order_init.reduce_only {
@@ -4500,6 +4562,7 @@ impl DatedMixedModule {
             .get(ledger.next_action)
             .map(MixedReplayAction::at)
             .into_iter()
+            .chain(ledger.pending_bond_matches.first().map(|(at, _)| *at))
             .chain(ledger.clearing.next_deadline())
             .chain(ledger.orders.next_expiry())
             .chain(ledger.projection.next_bond_deadline())
@@ -4758,6 +4821,14 @@ impl DatedMixedModule {
         Ok(())
     }
 
+    fn bond_evidence_active(&self, evidence: &MixedBondSettlementEvidence, at: UnixNanos) -> bool {
+        evidence.trade_at <= at
+            && self
+                .bond_ends
+                .get(&(evidence.instrument, evidence.trade_at))
+                .is_some_and(|end| at < *end)
+    }
+
     fn match_automatic_bonds(
         &self,
         ledger: &mut Ledger,
@@ -4768,7 +4839,7 @@ impl DatedMixedModule {
         let Some(evidence) = ledger
             .bond_evidence
             .get(&instrument)
-            .filter(|e| e.trade_at == at)
+            .filter(|e| self.bond_evidence_active(e, at))
             .cloned()
         else {
             return Ok(());
@@ -4842,7 +4913,7 @@ impl DatedMixedModule {
                 ))?;
                 let digest = blake3::hash(&identity).to_hex();
                 let trade_id = format!("sim-{}", &digest.as_str()[..32]);
-                let quote = evidence.quote(preview.price.as_decimal());
+                let quote = evidence.quote_at(at, preview.price.as_decimal());
                 let action = if qty < order.delta.abs() {
                     FinancialAction::PartiallyExecuteReservedBondOrder {
                         order_id: id.clone(),
@@ -5513,7 +5584,7 @@ impl DatedMixedModule {
             let Some(evidence) = ledger
                 .bond_evidence
                 .get(&instrument)
-                .filter(|e| e.trade_at == at)
+                .filter(|e| self.bond_evidence_active(e, at))
             else {
                 continue;
             };
@@ -5592,7 +5663,7 @@ impl DatedMixedModule {
                 action: FinancialAction::ReserveBondFill {
                     position_id: id,
                     trade_id,
-                    quote: evidence.quote(preview.price.as_decimal()),
+                    quote: evidence.quote_at(at, preview.price.as_decimal()),
                     delta: -quantity,
                     commission,
                 },
@@ -6567,6 +6638,11 @@ impl DatedMixedModule {
         let mut next = ledger.clone();
         next.fx_margin_clock = Some(at);
         let mut touched = BTreeSet::new();
+
+        for (submitted, instrument) in std::mem::take(&mut next.pending_bond_matches) {
+            anyhow::ensure!(submitted == at, "missed mixed bond matching clock");
+            touched.insert(instrument);
+        }
         let mut terminals = Vec::new();
         let mut expirations = Vec::new();
         let mut fx_bids = Vec::new();
@@ -6788,7 +6864,8 @@ impl DatedMixedModule {
                     );
                     touched.insert(policy.instrument);
                 }
-                MixedReplayAction::BondSettlementEvidence(evidence) => {
+                MixedReplayAction::BondSettlementEvidence(evidence)
+                | MixedReplayAction::BondSettlementWindow { evidence, .. } => {
                     anyhow::ensure!(
                         next.bond_evidence
                             .get(&evidence.instrument)
@@ -7146,6 +7223,13 @@ impl SimulationModule for DatedMixedModule {
             .projection
             .next_bond_deadline()
             .into_iter()
+            .chain(
+                state
+                    .committed
+                    .pending_bond_matches
+                    .first()
+                    .map(|(at, _)| *at),
+            )
             .chain(state.committed.projection.next_premium_deadline())
             .chain(state.committed.projection.next_corporate_deadline())
             .chain(state.committed.orders.next_expiry())
@@ -10210,7 +10294,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn mixed_bond_liquidation_does_not_credit_cash_before_published_settlement() {
+    fn mixed_bond_liquidation_does_not_credit_cash_before_published_settlement(
+        #[values(false, true)] window: bool,
+    ) {
         use nautilus_model::{identifiers::Symbol, instruments::Bond};
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
@@ -10351,7 +10437,14 @@ mod tests {
                 expires_at: 9_u64.into(),
             }),
             delta(future, OrderSide::Sell, "100", 2, 5, 1),
-            MixedReplayAction::BondSettlementEvidence(evidence(6, 8)),
+            if window {
+                MixedReplayAction::BondSettlementWindow {
+                    evidence: evidence(5, 8),
+                    end_exclusive: 8_u64.into(),
+                }
+            } else {
+                MixedReplayAction::BondSettlementEvidence(evidence(6, 8))
+            },
             delta(bond_id, OrderSide::Buy, "100", 1, 6, 2),
         ]);
         let module = DatedMixedModule::new(MixedReplayConfig {
@@ -10397,6 +10490,9 @@ mod tests {
             sold.projection.reserved_bond_cash(currency).unwrap(),
             money(1).amount_nanos
         );
+        let sale = sold.projection.pending_bond_fills().next().unwrap();
+        assert_eq!(sale.quote.trade_at.as_u64(), 6);
+        assert_eq!(sale.quote.available_at.as_u64(), if window { 5 } else { 6 });
         assert_eq!(sold.margin_calls[0].deferred_bond_sales, 1);
         assert_eq!(
             sold.margin_calls[0].pending_bond_sale_net_nanos,
@@ -10449,7 +10545,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn mixed_automatic_bonds_require_visible_aci_and_settle_generated_trades() {
+    fn mixed_automatic_bonds_require_visible_aci_and_settle_generated_trades(
+        #[values(false, true)] window: bool,
+    ) {
         use nautilus_model::{identifiers::Symbol, instruments::Bond};
         let venue = Venue::from("MOEX");
         let currency: Currency = "RUB".parse().unwrap();
@@ -10534,7 +10632,7 @@ mod tests {
                 at.into(),
             )
         };
-        let module = DatedMixedModule::new(MixedReplayConfig {
+        let mut config = MixedReplayConfig {
             venue,
             dataset: scope.dataset,
             opening: money(500),
@@ -10556,8 +10654,66 @@ mod tests {
                 MixedReplayAction::MarketDelta(delta(2, "95", 5)),
                 MixedReplayAction::BondSettlementEvidence(evidence(5)),
             ],
-        })
-        .unwrap();
+        };
+
+        if window {
+            let publication = |end: u64| MixedReplayAction::BondSettlementWindow {
+                evidence: evidence(4),
+                end_exclusive: end.into(),
+            };
+            config
+                .actions
+                .retain(|a| !matches!(a, MixedReplayAction::BondSettlementEvidence(_)));
+
+            for end in [3, 4, 9] {
+                let mut invalid = config.clone();
+                invalid.actions.push(publication(end));
+                assert!(DatedMixedModule::new(invalid).is_err());
+            }
+            let mut late = config.clone();
+            late.actions.push(MixedReplayAction::BondSettlementWindow {
+                evidence: MixedBondSettlementEvidence {
+                    available_at: 5_u64.into(),
+                    ..evidence(4)
+                },
+                end_exclusive: 6_u64.into(),
+            });
+            assert!(DatedMixedModule::new(late).is_err());
+            let mut expired = config.clone();
+            expired.actions.push(publication(5));
+            let closed = DatedMixedModule::new(expired).unwrap();
+            let mut ledger = closed.initial.clone();
+            for at in 2_u64..=5 {
+                ledger = closed.stage(&ledger, at.into()).unwrap();
+            }
+            assert_eq!(
+                ledger
+                    .projection
+                    .reserved_bond_order("bond-order")
+                    .unwrap()
+                    .delta,
+                Decimal::ONE
+            );
+            config.actions.push(publication(6));
+
+            for conflict in [
+                MixedReplayAction::BondSettlementEvidence(evidence(5)),
+                MixedReplayAction::BondSettlementWindow {
+                    evidence: evidence(5),
+                    end_exclusive: 7_u64.into(),
+                },
+            ] {
+                let mut invalid = config.clone();
+                invalid.actions.insert(0, conflict);
+                assert!(DatedMixedModule::new(invalid).is_err());
+            }
+            let mut adjacent = config.clone();
+            adjacent
+                .actions
+                .push(MixedReplayAction::BondSettlementEvidence(evidence(6)));
+            DatedMixedModule::new(adjacent).unwrap();
+        }
+        let module = DatedMixedModule::new(config).unwrap();
         let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
         assert_eq!(
             reserved
@@ -10583,6 +10739,18 @@ mod tests {
             Decimal::ONE
         );
         let filled = module.stage(&partial, 5_u64.into()).unwrap();
+        let mut clocks = filled
+            .projection
+            .pending_bond_fills()
+            .map(|fill| {
+                (
+                    fill.quote.trade_at.as_u64(),
+                    fill.quote.available_at.as_u64(),
+                )
+            })
+            .collect::<Vec<_>>();
+        clocks.sort_unstable();
+        assert_eq!(clocks, [(4, 4), (5, if window { 4 } else { 5 })]);
         assert!(
             filled
                 .projection

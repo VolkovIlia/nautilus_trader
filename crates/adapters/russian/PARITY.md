@@ -932,6 +932,47 @@ instruments do not add exposure. All supplied marks retain their time,
 terms and duplicate checks. Independent FX marks still require an actual
 conversion.
 
+### Bond settlement publications
+
+For a single eligible trade timestamp, use the existing
+`bond_settlement_evidence` action. For an explicitly published interval of
+unchanged settlement economics, Rust accepts
+`MixedReplayAction::BondSettlementWindow`. In Python, append the following
+action to `historical.actions` in the same strategy configuration.
+
+```python
+actions.append(
+    {
+        "bond_settlement_window": {
+            "evidence": {
+                "instrument": str(bond.id),
+                "trade_at": first_eligible_ns,
+                "settlement_at": settlement_ns,
+                "available_at": publication_ns,
+                "terms_id": terms_id,
+                "accrual_source_sha256": source_digest,
+                "accrued_per_bond": str(accrued_per_bond),
+            },
+            "end_exclusive": first_ineligible_ns,
+        }
+    }
+)
+```
+
+The first eligible time is inclusive. The publication must be available
+by then. The exclusive end must be later than the start and at or before
+settlement. Intervals for one instrument can touch but cannot overlap,
+including with single timestamps. Leave gaps where evidence is unavailable.
+Use a new publication whenever the settlement date, terms or accrued
+interest changes. A current valuation snapshot cannot establish these
+conditions for a future settlement.
+
+Orders and replacements use the publication covering their command time.
+Each execution retains its own trade time and the original publication
+time. The schedule supplies accrued interest per security in settlement
+currency. Executable clean prices still come from historical L3 depth.
+The interval grants no trading permission and cannot extend a DAY order.
+
 ### DAY limits across mixed replay and cash execution
 
 For standalone DAY orders, the same Rust or Python strategy can omit the
