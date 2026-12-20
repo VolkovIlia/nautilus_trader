@@ -19,7 +19,7 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, QuoteTick, TradeTick},
+    data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -1503,6 +1503,28 @@ impl PyTBankInstrumentProvider {
             TBankInstrumentUniverse::from_shares(rows, observed_at_ns.into())
                 .map_err(to_pyvalue_err)?;
         Ok((Self { universe }, equities))
+    }
+
+    /// Return clean, accrued and dirty RUB nanounits at the accrual snapshot.
+    /// Quantity counts individual bonds. Close age is measured from exchange time.
+    #[pyo3(signature = (close, snapshot_json, quantity, *, max_close_age_ns))]
+    fn bond_close_valuation_nanos(
+        &self,
+        close: InstrumentClose,
+        snapshot_json: &str,
+        quantity: Decimal,
+        max_close_age_ns: u64,
+    ) -> PyResult<(i128, i128, i128)> {
+        let snapshot = serde_json::from_str(snapshot_json).map_err(to_pyvalue_err)?;
+        let value = self
+            .universe
+            .bond_close_valuation(&close, &snapshot, quantity, max_close_age_ns)
+            .map_err(to_pyvalue_err)?;
+        Ok((
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
+        ))
     }
 
     /// Reconcile both accrual sources and return a native bond and indicative quote JSON.

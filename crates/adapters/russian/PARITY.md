@@ -641,6 +641,27 @@ value supports a valuation at capture time only. Future settlement,
 historical publication times and actual coupon cash still require
 separate evidence.
 
+For a position observed across sessions, retain the provider catalog from
+before the close and the original `InstrumentClose` received by the strategy.
+Capture the accrual after receiving the close. In Rust, call
+`TBankInstrumentUniverse::bond_close_valuation` for a native
+`BondConsideration`. Python exposes the same calculation in RUB nanounits.
+
+```python
+clean, accrued, dirty = provider.bond_close_valuation_nanos(
+    close, snapshot_json, quantity, max_close_age_ns=max_close_age_ns
+)
+```
+
+Quantity counts individual securities. The explicit age bound runs from
+exchange time through the accrual snapshot, including weekends. This values
+the position at snapshot time, with the original clean percentage and the
+accrual observed at capture. An observation received after the snapshot,
+a catalog newer than the price, a different dated terms publication or
+an expiry or settlement event invalidates this valuation. Authenticate the
+archived inputs before replay. Future cash settlement still requires its
+own evidence.
+
 On 2026-12-13 the sandbox calendar agreed exactly for 154 of 172
 foreign-nominal bonds from the retained MOEX selection (94/111 USD,
 48/49 CNY, 10/10 EUR, 2/2 CHF) and for the RUB control SU26238RMFS4.

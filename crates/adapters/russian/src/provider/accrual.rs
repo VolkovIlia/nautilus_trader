@@ -4,9 +4,11 @@ use anyhow::Context;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    financial::{ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention},
+    data::InstrumentClose,
+    enums::InstrumentCloseType,
+    financial::{BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention},
     identifiers::InstrumentId,
-    instruments::{Bond, InstrumentAny},
+    instruments::{Bond, Instrument, InstrumentAny},
     types::Currency,
 };
 use rust_decimal::Decimal;
@@ -90,6 +92,54 @@ impl TBankClient {
 }
 
 impl TBankInstrumentUniverse {
+    /// Value a position at the accrual snapshot using an already observed session close.
+    /// The caller sets the maximum age from exchange time, including non-trading days.
+    /// This valuation does not establish a future settlement amount.
+    ///
+    /// # Errors
+    /// Returns an error if the close is stale or unavailable, terms changed, or the
+    /// accrual, instrument lifecycle or native quantity fails validation.
+    pub fn bond_close_valuation(
+        &self,
+        close: &InstrumentClose,
+        snapshot: &BondAccrualSnapshot,
+        quantity: Decimal,
+        max_close_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        let at = snapshot.available_at;
+        let id = close.instrument_id;
+        anyhow::ensure!(
+            close.close_type == InstrumentCloseType::EndOfSession
+                && !close.ts_event.is_zero()
+                && close.ts_event <= close.ts_init
+                && close.ts_init <= at
+                && max_close_age_ns > 0
+                && at.as_u64() - close.ts_event.as_u64() <= max_close_age_ns,
+            "invalid, unavailable or stale bond session close"
+        );
+
+        if let Some((observed_at, _)) = self.listing_details.get(&id) {
+            anyhow::ensure!(
+                *observed_at <= close.ts_event,
+                "bond session close predates catalog observation"
+            );
+        }
+        let original = self.book.resolve(id, close.ts_event, close.ts_event)?;
+        anyhow::ensure!(
+            original == self.book.resolve(id, at, at)?,
+            "bond terms changed since session close"
+        );
+        let (bond, quote) = self.bond_mark(id, snapshot, close.close_price.as_decimal())?;
+        anyhow::ensure!(
+            bond.activation_ns()
+                .is_none_or(|start| start <= close.ts_event),
+            "session close predates bond activation"
+        );
+        let value = bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?;
+        value.dirty()?;
+        Ok(value)
+    }
+
     /// Value a caller-supplied clean percentage at capture time. This indicative mark
     /// cannot establish the accrued amount or exchange rate at future settlement.
     ///
@@ -207,8 +257,7 @@ mod tests {
     use super::*;
     use crate::provider::tests::listing;
 
-    #[rstest::rstest]
-    fn zero_must_be_explicit_and_both_reads_must_share_a_moscow_day() {
+    fn bond_snapshot() -> (TBankInstrumentUniverse, InstrumentId, BondAccrualSnapshot) {
         let mut row = listing();
         row.as_object_mut().unwrap().remove("shareType");
         row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
@@ -223,7 +272,7 @@ mod tests {
         )
         .unwrap();
         let midnight = 21 * 3_600_000_000_000_u64;
-        let mut snapshot = BondAccrualSnapshot {
+        let snapshot = BondAccrualSnapshot {
             environment: Environment::Sandbox,
             uid: row["uid"].as_str().unwrap().into(),
             started_at: (midnight - 2).into(),
@@ -236,6 +285,83 @@ mod tests {
                 "value":{"nano":0}
             }]}),
         };
+        (universe, id, snapshot)
+    }
+
+    #[rstest::rstest]
+    fn closing_valuation_uses_exchange_age_and_observed_accrual() {
+        use nautilus_model::types::Price;
+
+        let (universe, id, mut snapshot) = bond_snapshot();
+        let at = snapshot.available_at.as_u64();
+        snapshot.started_at = at.into();
+        snapshot.reference_at = at.into();
+        snapshot.reference["instrument"]["aciValue"]["nano"] = json!(500_000_000);
+        snapshot.calendar["accruedInterests"][0]["value"] = json!({"nano":500_000_000});
+        let close = InstrumentClose::new(
+            id,
+            Price::from("99.00"),
+            InstrumentCloseType::EndOfSession,
+            (at - 5).into(),
+            (at - 1).into(),
+        );
+        let value = |event: InstrumentClose, age| {
+            universe.bond_close_valuation(&event, &snapshot, Decimal::TWO, age)
+        };
+        let mark = value(close, 5).unwrap();
+        assert_eq!(mark.clean.amount_nanos, 1_980_000_000_000);
+        assert_eq!(mark.accrued.amount_nanos, 1_000_000_000);
+        assert_eq!(mark.dirty().unwrap().amount_nanos, 1_981_000_000_000);
+        assert!(value(close, 4).is_err());
+        assert!(value(close, 0).is_err());
+
+        for invalid in [
+            InstrumentClose {
+                close_type: InstrumentCloseType::Settlement,
+                ..close
+            },
+            InstrumentClose {
+                close_type: InstrumentCloseType::ContractExpired,
+                ..close
+            },
+            InstrumentClose {
+                ts_init: (at + 1).into(),
+                ..close
+            },
+            InstrumentClose {
+                ts_event: at.into(),
+                ..close
+            },
+            InstrumentClose {
+                ts_event: 0_u64.into(),
+                ..close
+            },
+            InstrumentClose {
+                ts_event: 9_u64.into(),
+                ..close
+            },
+            InstrumentClose {
+                close_price: Price::from("99.001"),
+                ..close
+            },
+            InstrumentClose {
+                instrument_id: InstrumentId::from("OTHER.MOEX"),
+                ..close
+            },
+        ] {
+            assert!(value(invalid, at).is_err(), "{invalid:?}");
+        }
+        assert!(
+            universe
+                .bond_close_valuation(&close, &snapshot, Decimal::ZERO, 5)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn zero_must_be_explicit_and_both_reads_must_share_a_moscow_day() {
+        let (universe, id, mut snapshot) = bond_snapshot();
+        let midnight = snapshot.available_at.as_u64();
         let mark = |s: &BondAccrualSnapshot| universe.bond_mark(id, s, Decimal::from(100));
         assert!(mark(&snapshot).is_err());
         snapshot.started_at = midnight.into();

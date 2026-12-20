@@ -320,12 +320,41 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
         895_280_000_000_000,
     )
 
+    close = InstrumentClose(
+        instrument_id,
+        Price.from_str("99.00"),
+        InstrumentCloseType.END_OF_SESSION,
+        100,
+        101,
+    )
+
+    assert provider.bond_close_valuation_nanos(
+        close,
+        json.dumps(snapshot),
+        Decimal(10),
+        max_close_age_ns=2,
+    ) == marked.consideration_nanos(terms, mark_json, Decimal(10))
+    with pytest.raises(ValueError, match="session close"):
+        provider.bond_close_valuation_nanos(
+            close,
+            json.dumps(snapshot),
+            Decimal(10),
+            max_close_age_ns=1,
+        )
+
     # The calendar can round to kopecks while the exact amount is 228.3325 RUB.
     rounded = json.loads(json.dumps(snapshot))
     rounded["reference"]["instrument"]["aciValue"]["nano"] = 530_000_000
     rounded["calendar"]["accruedInterests"][0]["value"] = {"units": "228", "nano": 330_000_000}
     with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
         provider.bond_mark(instrument_id, json.dumps(rounded), Decimal(99))
+    with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
+        provider.bond_close_valuation_nanos(
+            close,
+            json.dumps(rounded),
+            Decimal(10),
+            max_close_age_ns=2,
+        )
 
     for change in ({"available_at": 100}, {"available_at": 120}, {"uid": "another"}):
         with pytest.raises(ValueError, match=r"chronology|missing published terms|identity"):

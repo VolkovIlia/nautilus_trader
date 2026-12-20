@@ -402,6 +402,14 @@ class TBankInstrumentProvider:
     def from_shares(
         shares_json: str, observed_at_ns: int
     ) -> tuple[TBankInstrumentProvider, list[model.Equity]]: ...
+    def bond_close_valuation_nanos(
+        self,
+        close: model.InstrumentClose,
+        snapshot_json: str,
+        quantity: decimal.Decimal,
+        *,
+        max_close_age_ns: int,
+    ) -> tuple[int, int, int]: ...
     def bond_mark(
         self, instrument_id: model.InstrumentId, snapshot_json: str, clean_percent: decimal.Decimal
     ) -> tuple[model.Bond, str]: ...
