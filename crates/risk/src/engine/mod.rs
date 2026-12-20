@@ -2979,7 +2979,19 @@ impl RiskEngine {
             ClosingCapacity::default()
         };
 
+        let cash_asset = if let AccountAny::Cash(cash) = &account {
+            match cash.cash_asset(instrument) {
+                Ok(asset) => asset,
+                Err(e) => {
+                    check.reject_orders(self, orders, &e.to_string());
+                    return None;
+                }
+            }
+        } else {
+            instrument.base_currency()
+        };
         let mut risk = AccountRisk {
+            cash_asset,
             engine: self,
             instrument,
             account,
@@ -3751,6 +3763,7 @@ struct AccountFunding {
 // Account balances and quotes stay fixed within one check; cached values expire before the next
 // command so it observes new balances, order states, and quotes.
 struct AccountRisk<'a> {
+    cash_asset: Option<Currency>,
     engine: &'a RiskEngine,
     instrument: &'a InstrumentAny,
     account: AccountAny,
@@ -4066,7 +4079,7 @@ impl AccountRisk<'_> {
                         && !is_reducing
                         && let Some(unleveraged) = cash_or_wallet_account(&self.account)
                         && unleveraged.base_currency().is_none()
-                        && let Some(base_currency) = self.instrument.base_currency()
+                        && let Some(base_currency) = self.cash_asset
                     {
                         let base_free = self.balance_free(order, base_currency)?;
                         self.engine.check_cash_sell_balance(
@@ -5119,7 +5132,7 @@ impl AccountRisk<'_> {
         original: Option<(Price, Quantity, bool)>,
         reducing: bool,
     ) -> bool {
-        let Some(base_currency) = self.instrument.base_currency() else {
+        let Some(base_currency) = self.cash_asset else {
             return true;
         };
 

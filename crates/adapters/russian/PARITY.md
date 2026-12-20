@@ -711,7 +711,17 @@ at a displayed price of 18.4525 costs 1,845.25 RUB before fees.
 The native multiplier is 0.01. The currency pair's
 `nautilus_quote_nominal` metadata also tells the cache to use a per-unit
 exchange rate. Precious metals retain the broker's delivery unit as
-commodities. Before registration the provider requires an integral
+commodities. The provider records the delivery code in
+`Commodity.info["nautilus_delivery_currency"]`. In a multi-currency cash
+account each filled unit credits or debits one venue unit. A working
+sell reserves the asset under the normal cash order rules. Portfolio
+equity includes the credited balance once. The cache does not infer a
+metal exchange rate from the quote. Keep venue units separate from
+ounce-denominated balances. Rebuild older metal catalogs from reference
+data to include the delivery code. Commodities without this field retain
+their original settlement behavior.
+
+Before registration the provider requires an integral
 quote nominal with an exactly representable reciprocal. Metals require
 a unit quote. The delivery asset must differ from the settlement currency.
 The ISO code and nominal currency must agree regardless of case. A compact

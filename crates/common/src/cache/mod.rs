@@ -880,6 +880,9 @@ impl Cache {
         // An adapter registers the loaded currencies before decoding their dependents; repeating
         // it here keeps the cached map consistent with the registry whatever the adapter did.
         register_loaded_currencies(&mut cache_map.currencies)?;
+        for instrument in cache_map.instruments.values() {
+            instrument.cash_asset_currency()?;
+        }
 
         if reload_general {
             self.clear_index();
@@ -947,12 +950,19 @@ impl Cache {
     ///
     /// Returns an error if loading instruments cache fails.
     pub async fn cache_instruments(&mut self) -> anyhow::Result<()> {
-        self.instruments = match &mut self.database {
+        let instruments = match &mut self.database {
             Some(db) => db.load_instruments().await?,
             None => AHashMap::new(),
         };
 
-        log::info!("Cached {} instruments from database", self.general.len());
+        for instrument in instruments.values() {
+            instrument.cash_asset_currency()?;
+        }
+        self.instruments = instruments;
+        log::info!(
+            "Cached {} instruments from database",
+            self.instruments.len()
+        );
         Ok(())
     }
 
@@ -1427,6 +1437,7 @@ impl Cache {
 
         let instrument = database.load_instrument_sync(instrument_id)?;
         if let Some(instrument) = &instrument {
+            instrument.cash_asset_currency()?;
             self.instruments.insert(instrument.id(), instrument.clone());
         }
 
@@ -3740,7 +3751,7 @@ impl Cache {
         let migration = self.check_instrument_migration(&instrument)?;
 
         // Ensure currencies exist in cache - safe to call repeatedly as add_currency is idempotent
-        if let Some(base_currency) = instrument.base_currency() {
+        if let Some(base_currency) = instrument.cash_asset_currency()? {
             self.add_currency(base_currency)?;
         }
 

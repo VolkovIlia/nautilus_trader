@@ -155,6 +155,14 @@ pub(crate) fn definition(
                         .instrument_id(mapping.instrument)
                         .raw_symbol(symbol)
                         .asset_class(AssetClass::Commodity)
+                        .info(Params::new(
+                            [(
+                                Commodity::DELIVERY_CURRENCY.to_owned(),
+                                json!(asset.code.as_str()),
+                            )]
+                            .into_iter()
+                            .collect(),
+                        ))
                         .quote_currency(currency)
                         .price_precision(mapping.price_precision)
                         .size_precision(0)

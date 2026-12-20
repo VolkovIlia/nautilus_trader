@@ -2491,19 +2491,30 @@ impl Portfolio {
             };
 
             let position_account = cache.account(&position.account_id);
-            let base_currency_is_credited = mode == MarkValueMode::Equity
-                && equity_account_id == Some(position.account_id)
-                && position_account.as_ref().is_some_and(|account| {
-                    matches!(&**account, AccountAny::Cash(_) | AccountAny::Wallet(_))
-                        && account.base_currency().is_none()
-                        && position.base_currency.is_some_and(|base| {
-                            position.settlement_currency != base
-                                && account.balances().contains_key(&base)
-                        })
-                });
 
-            if base_currency_is_credited {
-                continue;
+            if mode == MarkValueMode::Equity
+                && equity_account_id == Some(position.account_id)
+                && let Some(account) = position_account.as_ref()
+                && account.base_currency().is_none()
+                && matches!(&**account, AccountAny::Cash(_) | AccountAny::Wallet(_))
+            {
+                // A delivered commodity can be held in the account without being an FX base.
+                let credited_asset = match (&**account, instrument) {
+                    (AccountAny::Cash(cash), InstrumentAny::Commodity(_)) => {
+                        let Ok(asset) = cash.cash_asset(instrument) else {
+                            unpriced.insert(position.instrument_id);
+                            continue;
+                        };
+                        asset
+                    }
+                    _ => position.base_currency,
+                };
+
+                if credited_asset.is_some_and(|asset| {
+                    position.settlement_currency != asset && account.balances().contains_key(&asset)
+                }) {
+                    continue;
+                }
             }
 
             let notional = if position.instrument_class == InstrumentClass::Bond {

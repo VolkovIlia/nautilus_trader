@@ -597,6 +597,100 @@ def test_metal_is_native_commodity(code: str) -> None:
     assert item.multiplier.as_decimal() == Decimal(1)
 
 
+@pytest.mark.parametrize(("code", "lot"), [("xau", 1), ("xag", 100), ("xpt", 1), ("xpd", 1)])
+def test_metal_cash_delivery_reservation_and_sale(code: str, lot: int, tmp_path: Path) -> None:
+    """
+    Settle venue units on both legs and deny an uncovered second sale.
+    """
+    row = currency_listing(code, 1) | {"lot": lot}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([item])
+    (item,) = catalog.instruments([str(item.id)])
+    assert isinstance(item, Commodity)
+    assert item.info["nautilus_delivery_currency"] == code.upper()
+    asset = Currency.from_str(code.upper())
+    rub = Currency.from_str("RUB")
+    size = Quantity.from_int(lot)
+    equity = {}
+    balances = {}
+
+    class MetalCycle(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(item.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            account = self.cache.account_for_venue(item.id.venue)
+
+            balances[quote.ts_init] = (
+                account.balance_total(rub).as_decimal(),
+                account.balance_total(asset).as_decimal(),
+                account.balance_locked(asset).as_decimal(),
+            )
+
+            if quote.ts_init == 3000:
+                equity.update(self.portfolio.equity(venue=item.id.venue))
+
+            if quote.ts_init <= 3000:
+                buying = quote.ts_init == 1000
+                self.submit_order(
+                    self.order_factory.limit(
+                        item.id,
+                        OrderSide.BUY if buying else OrderSide.SELL,
+                        size,
+                        quote.ask_price if buying else Price.from_str("101.0000"),
+                        time_in_force=TimeInForce.DAY,
+                        post_only=False,
+                    ),
+                )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=item.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[
+                Money.from_str("20000 RUB"),
+                Money.from_decimal_exact(Decimal(0), asset),
+            ],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(item)
+        engine.add_strategy(MetalCycle(StrategyConfig()))
+        engine.add_data(
+            [
+                QuoteTick(
+                    item.id,
+                    Price.from_str("99.0000" if ts < 4000 else "101.0000"),
+                    Price.from_str("100.0000" if ts < 4000 else "102.0000"),
+                    size,
+                    size,
+                    ts,
+                    ts,
+                )
+                for ts in (1000, 2000, 3000, 4000, 5000)
+            ],
+        )
+        engine.run()
+        assert balances[2000] == (20000 - lot * 100, lot, 0)
+        assert balances[3000] == (20000 - lot * 100, lot, lot)
+        assert equity[rub].as_decimal() == 20000 - lot * 100
+        assert equity[asset].as_decimal() == lot
+        assert balances[5000] == (20000 + lot, 0, 0)
+        statuses = [order.status for order in engine.cache.orders()]
+        assert statuses.count(OrderStatus.FILLED) == 2
+        assert statuses.count(OrderStatus.DENIED) == 1
+        assert not engine.cache.positions_open()
+        assert (
+            engine.cache.get_xrate_in_window(item.id.venue, asset, rub, PriceType.ASK, 0, 5000)
+            is None
+        )
+    finally:
+        engine.dispose()
+
+
 def test_mixed_provider_rejects_ambiguous_family() -> None:
     """
     Reject a mislabeled or ambiguous listing before client registration.

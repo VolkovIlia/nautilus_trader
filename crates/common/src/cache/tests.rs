@@ -59,8 +59,8 @@ use nautilus_model::{
         PositionId, StrategyId, Symbol, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CryptoOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny, OptionContract,
-        SyntheticInstrument, stubs::*,
+        Commodity, CryptoOption, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
+        OptionContract, SyntheticInstrument, stubs::*,
     },
     orderbook::{OrderBook, own::OwnOrderBook},
     orders::{
@@ -4489,6 +4489,28 @@ fn test_greeks_and_yield_curves_remain_memory_only(#[case] with_database: bool) 
         cache.market_data_instrument_ids(),
         AHashSet::from([InstrumentId::from("SPY240315C00500000.OPRA")])
     );
+}
+
+#[rstest]
+fn test_invalid_commodity_delivery_is_never_cached() {
+    let mut commodity = commodity_gold();
+    commodity.info = Some(nautilus_core::Params::new(
+        [(Commodity::DELIVERY_CURRENCY.to_string(), json!("USD"))]
+            .into_iter()
+            .collect(),
+    ));
+    let instrument = InstrumentAny::Commodity(commodity);
+    let id = instrument.id();
+    let database = SnapshotBlobTestDatabase {
+        instruments: AHashMap::from([(id, instrument.clone())]),
+        ..Default::default()
+    };
+
+    let mut cache = Cache::new(None, Some(Box::new(database)));
+    assert!(cache.add_instrument(instrument).is_err());
+    assert!(cache.load_instrument(&id).is_err());
+    assert!(cache.instrument(&id).is_none());
+    assert!(cache.currencies.is_empty());
 }
 
 #[rstest]

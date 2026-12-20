@@ -17,7 +17,7 @@ use std::hash::{Hash, Hasher};
 
 use nautilus_core::{
     Params, UnixNanos,
-    correctness::{CorrectnessResult, check_equal_u8},
+    correctness::{CorrectnessError, CorrectnessResult, check_equal_u8},
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use ustr::Ustr;
 
 use super::{Instrument, any::InstrumentAny, tick_scheme::check_tick_scheme};
 use crate::{
-    enums::{AssetClass, InstrumentClass, OptionKind},
+    enums::{AssetClass, CurrencyType, InstrumentClass, OptionKind},
     identifiers::{InstrumentId, Symbol},
     types::{
         currency::Currency,
@@ -93,6 +93,27 @@ pub struct Commodity {
 
 #[bon::bon]
 impl Commodity {
+    /// Metadata key naming the metal credited one-for-one in venue delivery units.
+    pub const DELIVERY_CURRENCY: &'static str = "nautilus_delivery_currency";
+
+    pub(super) fn delivery_currency(
+        info: Option<&Params>,
+        quote: Currency,
+        size_precision: u8,
+    ) -> CorrectnessResult<Option<Currency>> {
+        let Some(value) = info.and_then(|params| params.get(Self::DELIVERY_CURRENCY)) else {
+            return Ok(None);
+        };
+        let currency = value.as_str().and_then(Currency::try_from_str).filter(|asset| {
+            asset.currency_type == CurrencyType::CommodityBacked
+                && *asset != quote
+                && asset.precision >= size_precision
+        }).ok_or_else(|| CorrectnessError::PredicateViolation {
+            message: format!("Invalid commodity delivery currency {value} for {quote} at size precision {size_precision}"),
+        })?;
+        Ok(Some(currency))
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn new_checked(
         instrument_id: InstrumentId,
@@ -132,6 +153,7 @@ impl Commodity {
         check_positive_price(price_increment, stringify!(price_increment))?;
         check_positive_quantity(size_increment, stringify!(size_increment))?;
         check_tick_scheme(tick_scheme)?;
+        Self::delivery_currency(info.as_ref(), quote_currency, size_precision)?;
 
         if let Some(lot_size) = lot_size {
             check_positive_quantity(lot_size, stringify!(lot_size))?;
@@ -379,13 +401,14 @@ impl Instrument for Commodity {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::Params;
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
     use crate::{
         enums::{AssetClass, InstrumentClass},
         identifiers::{InstrumentId, Symbol},
-        instruments::{Commodity, Instrument, stubs::*},
+        instruments::{Commodity, Instrument, InstrumentAny, stubs::*},
         types::{Currency, Money, Price, Quantity},
     };
 
@@ -456,6 +479,46 @@ mod tests {
         );
         let error = result.unwrap_err();
         assert!(error.to_string().contains("not positive"), "{error}");
+    }
+
+    #[rstest]
+    fn test_commodity_cash_asset_roundtrip(mut commodity_gold: Commodity) {
+        let plain = InstrumentAny::Commodity(commodity_gold.clone());
+        assert_eq!(plain.cash_asset_currency().unwrap(), None);
+        commodity_gold.info = Some(Params::new(
+            [(
+                Commodity::DELIVERY_CURRENCY.to_string(),
+                serde_json::json!("XAU"),
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        let encoded = serde_json::to_string(&commodity_gold).unwrap();
+        let restored = InstrumentAny::Commodity(serde_json::from_str(&encoded).unwrap());
+        assert_eq!(
+            restored.cash_asset_currency().unwrap(),
+            Some(Currency::XAU())
+        );
+        assert_eq!(restored.base_currency(), None);
+    }
+
+    #[rstest]
+    #[case(serde_json::json!("EUR"), Currency::USD(), 0)]
+    #[case(serde_json::json!("XAU"), Currency::XAU(), 0)]
+    #[case(serde_json::json!("XAU"), Currency::USD(), 3)]
+    #[case(serde_json::json!("unknown"), Currency::USD(), 0)]
+    #[case(serde_json::json!(42), Currency::USD(), 0)]
+    fn test_commodity_rejects_invalid_delivery(
+        #[case] code: serde_json::Value,
+        #[case] quote: Currency,
+        #[case] precision: u8,
+    ) {
+        let info = Params::new(
+            [(Commodity::DELIVERY_CURRENCY.to_string(), code)]
+                .into_iter()
+                .collect(),
+        );
+        assert!(Commodity::delivery_currency(Some(&info), quote, precision).is_err());
     }
 
     #[rstest]

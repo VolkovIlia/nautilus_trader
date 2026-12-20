@@ -1555,7 +1555,7 @@ impl AccountsManager {
 
         let disposal = if order.is_sell()
             && price.is_negative()
-            && (order.is_reduce_only() || instrument.base_currency().is_some())
+            && (order.is_reduce_only() || account.cash_asset(instrument)?.is_some())
         {
             Some(account.calculate_balance_locked(
                 instrument,

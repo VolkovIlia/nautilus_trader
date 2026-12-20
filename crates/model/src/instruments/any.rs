@@ -14,6 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use enum_dispatch::enum_dispatch;
+use nautilus_core::correctness::CorrectnessResult;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -28,7 +29,7 @@ use super::{
 };
 use crate::{
     enums::OptionPremiumStyle,
-    types::{Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -57,6 +58,23 @@ pub enum InstrumentAny {
 }
 
 impl InstrumentAny {
+    /// Returns the asset reserved and delivered in a multi-currency cash account.
+    /// Commodity delivery units are local to the venue and do not define an FX rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a stored commodity has invalid delivery metadata.
+    pub fn cash_asset_currency(&self) -> CorrectnessResult<Option<Currency>> {
+        match self {
+            Self::Commodity(item) => Commodity::delivery_currency(
+                item.info.as_ref(),
+                item.quote_currency,
+                item.size_precision,
+            ),
+            _ => Ok(self.base_currency()),
+        }
+    }
+
     #[must_use]
     pub fn get_base_quantity(&self, quantity: Quantity, last_px: Price) -> Quantity {
         self.calculate_base_quantity(quantity, last_px)

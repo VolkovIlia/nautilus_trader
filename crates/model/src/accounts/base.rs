@@ -421,6 +421,19 @@ impl BaseAccount {
         self.events = Arc::new(retained_events);
     }
 
+    /// Returns the asset held separately from settlement cash for this account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the delivery currency is invalid.
+    pub fn cash_asset(&self, instrument: &InstrumentAny) -> anyhow::Result<Option<Currency>> {
+        if self.account_type == AccountType::Cash && self.base_currency.is_none() {
+            Ok(instrument.cash_asset_currency()?)
+        } else {
+            Ok(instrument.base_currency())
+        }
+    }
+
     /// Calculates the amount of balance to lock for a new order based on the given side, quantity, and price.
     ///
     /// Projects the reservation at native [`Money`] precision with midpoint-to-even rounding.
@@ -451,7 +464,7 @@ impl BaseAccount {
                 Ok(notional.max(Money::zero(notional.currency)))
             }
             // No modeled base asset means nothing to reserve; inventory is venue-enforced.
-            OrderSide::Sell => match instrument.base_currency() {
+            OrderSide::Sell => match self.cash_asset(instrument)? {
                 Some(currency) => Ok(money_from_qty(quantity, currency)?),
                 None => Ok(Money::from_raw_checked(0, instrument.quote_currency())?),
             },
@@ -494,7 +507,7 @@ impl BaseAccount {
         fill_position_pnl(instrument, fill, position.as_ref())?;
 
         let mut pnls: IndexMap<Currency, Money> = IndexMap::new();
-        let base_currency = instrument.base_currency();
+        let base_currency = self.cash_asset(instrument)?;
 
         // No quantity capping (betting accounts cap to position qty, cash accounts don't)
         let fill_qty = fill.last_qty;

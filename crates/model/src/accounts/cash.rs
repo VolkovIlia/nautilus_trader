@@ -24,8 +24,8 @@
 //! - SELL orders lock base currency (assets being sold), unless marked `reduce_only`.
 //! - Negative-price SELL orders also lock the cash disposal cost, including `reduce_only` orders.
 //!
-//! Instruments that model no base currency (binary options, equities, and the other types whose
-//! `base_currency()` is `None`) have no asset to reserve, so a SELL locks only a negative-price
+//! Multi-currency accounts also reserve explicitly deliverable commodity units.
+//! Instruments without a cash asset (such as equities) lock only a negative-price
 //! disposal cost, when present. Inventory availability for those instruments is not
 //! tracked or checked locally, including across concurrent SELLs, and is left to the venue,
 //! whose rejections arrive through the normal order lifecycle.
@@ -56,7 +56,7 @@ use crate::{
     enums::{AccountType, OrderSide},
     events::{AccountState, OrderFilled},
     identifiers::InstrumentId,
-    instruments::{Instrument, InstrumentAny},
+    instruments::InstrumentAny,
     position::Position,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
@@ -221,7 +221,8 @@ impl Account for CashAccount {
         price: Price,
         use_quote_for_inverse: Option<bool>,
     ) -> anyhow::Result<Money> {
-        if side == OrderSide::Sell && price.is_negative() && instrument.base_currency().is_none() {
+        if side == OrderSide::Sell && price.is_negative() && self.cash_asset(instrument)?.is_none()
+        {
             return self.base_calculate_balance_locked(
                 instrument,
                 OrderSide::Buy,
