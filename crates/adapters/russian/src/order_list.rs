@@ -1,11 +1,15 @@
 //! Native order identity and durable dispatch evidence for independent DAY limits.
 
-use std::sync::Arc;
+use std::{
+    cell::RefCell,
+    fmt::Display,
+    sync::{Arc, Weak},
+};
 
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
-    messages::execution::{SubmitOrder, SubmitOrderList},
+    messages::execution::{CancelOrder, SubmitOrder, SubmitOrderList},
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
@@ -15,8 +19,96 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{order_journal::OrderJournal, orders::PreparedOrder, tbank::Environment};
+
+// Only the worker holds a strong reference. A late cancellation must never
+// stop another list, even if it runs on the same account and instrument.
+#[derive(Debug, Default)]
+pub(crate) struct ActiveList(RefCell<Weak<ListAdmission>>);
+
+#[derive(Debug)]
+pub(crate) struct ListAdmission {
+    members: Vec<(ClientOrderId, UUID4)>,
+    stop: CancellationToken,
+}
+
+impl ActiveList {
+    pub(crate) fn register(
+        &self,
+        commands: &[Arc<SubmitOrder>],
+    ) -> anyhow::Result<Arc<ListAdmission>> {
+        let mut slot = self.0.borrow_mut();
+        anyhow::ensure!(slot.strong_count() == 0, "another list is active");
+        let active = Arc::new(ListAdmission {
+            members: commands
+                .iter()
+                .map(|cmd| (cmd.client_order_id, cmd.order_init.event_id))
+                .collect(),
+            stop: CancellationToken::new(),
+        });
+        *slot = Arc::downgrade(&active);
+        Ok(active)
+    }
+
+    // Call only after validating the cancellation route and every target.
+    pub(crate) fn matching(
+        &self,
+        cache: &Cache,
+        commands: &[CancelOrder],
+    ) -> Option<Arc<ListAdmission>> {
+        let active = self.0.borrow().upgrade()?;
+        commands
+            .iter()
+            .any(|cmd| {
+                cache.order(&cmd.client_order_id).is_some_and(|order| {
+                    order.ts_init() <= cmd.ts_init
+                        && active
+                            .members
+                            .contains(&(cmd.client_order_id, order.init_id()))
+                })
+            })
+            .then_some(active)
+    }
+}
+
+impl ListAdmission {
+    pub(crate) fn interrupt(&self) {
+        self.stop.cancel();
+    }
+}
+
+// Cancellation may interrupt native synchronization and read-only admission.
+// It must never be selected against submission or settlement after journaling.
+pub(crate) async fn until_cancel<T>(
+    active: Option<&ListAdmission>,
+    read: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let Some(active) = active else {
+        return read.await;
+    };
+    let value = tokio::select! {
+        biased;
+        () = active.stop.cancelled() => Err(anyhow::Error::new(ListInterrupted)),
+        result = read => result,
+    }?;
+
+    // A read can finish in the same poll that observes a cancellation.
+    anyhow::ensure!(!active.stop.is_cancelled(), ListInterrupted);
+    Ok(value)
+}
+
+#[derive(Debug)]
+struct ListInterrupted;
+
+impl Display for ListInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank list interrupted by cancellation")
+    }
+}
+
+impl std::error::Error for ListInterrupted {}
 
 // A bracket entry or emulator release can retain its original list ID.
 // Only an actual SubmitOrderList is allowed to use the override.
@@ -49,6 +141,7 @@ pub(crate) async fn prepare_within_budget<T>(
 // the local wait timeout here, never a transport timeout during dispatch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ListStop {
+    Interrupted,
     Expired,
     Future,
     Sync,
@@ -60,6 +153,10 @@ pub(crate) enum ListStop {
 impl ListStop {
     pub(crate) fn classify(error: &anyhow::Error, fallback: Self) -> Self {
         use crate::{orders::CommandTimeError, production_risk::AdmissionDenied};
+
+        if error.is::<ListInterrupted>() {
+            return Self::Interrupted;
+        }
 
         if let Some(reason) = error.downcast_ref::<CommandTimeError>() {
             return match reason {
@@ -80,6 +177,7 @@ impl ListStop {
 
     pub(crate) fn denial(self, cmd: &SubmitOrder, at: UnixNanos) -> OrderDenied {
         let reason = match self {
+            Self::Interrupted => "T-Bank list interrupted by cancellation",
             Self::Expired => "T-Bank list command expired",
             Self::Future => "T-Bank list command timestamp in the future",
             Self::Sync => "T-Bank list native state unavailable",
@@ -294,6 +392,70 @@ pub(crate) mod tests {
     ) {
         assert_eq!(submission_age(true, 30, limit), expected);
         assert_eq!(submission_age(false, 30, limit), 30);
+    }
+
+    #[tokio::test]
+    async fn order_list_cancel_interrupts_only_matching_admission_reads() {
+        let client = ClientId::from("TBANK");
+        let instrument = "TEST.MOEX".parse().unwrap();
+        let (cache, list) = cash_pair(client, instrument);
+        let legs: Vec<_> = list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            list.trader_id,
+            instrument,
+            &list,
+        )
+        .unwrap()
+        .into_iter()
+        .map(Arc::new)
+        .collect();
+        let slot = ActiveList::default();
+        let active = slot.register(&legs).unwrap();
+        assert!(slot.register(&legs).is_err());
+        let cancel = |id| {
+            CancelOrder::new(
+                list.trader_id,
+                Some(client),
+                list.strategy_id,
+                instrument,
+                id,
+                None,
+                UUID4::new(),
+                12.into(),
+                None,
+                None,
+            )
+        };
+        let target = legs[0].client_order_id;
+        assert!(
+            slot.matching(&cache, &[cancel(ClientOrderId::from("other"))])
+                .is_none()
+        );
+        let (other, _) = cash_pair(client, instrument);
+        assert!(slot.matching(&other, &[cancel(target)]).is_none());
+        let interrupted = slot.matching(&cache, &[cancel(target)]).unwrap();
+        let read = until_cancel(Some(&active), std::future::pending::<anyhow::Result<()>>());
+        let (result, ()) = tokio::join!(read, async {
+            interrupted.interrupt();
+        });
+        let reason = ListStop::classify(&result.unwrap_err(), ListStop::Sync);
+        let event = reason.denial(&legs[1], 13.into());
+        assert_eq!(event.causation_id, Some(legs[1].order_init.event_id));
+        assert!(event.reason.contains("interrupted by cancellation"));
+        assert!(until_cancel(Some(&active), async { Ok(()) }).await.is_err());
+        drop(interrupted);
+        drop(active);
+        assert!(slot.matching(&cache, &[cancel(target)]).is_none());
+        let next = slot.register(&legs).unwrap();
+        until_cancel(Some(&next), async { Ok(()) }).await.unwrap();
+        let result = until_cancel(Some(&next), async {
+            next.interrupt();
+            Ok(())
+        })
+        .await;
+        assert!(result.unwrap_err().is::<ListInterrupted>());
     }
 
     #[tokio::test]

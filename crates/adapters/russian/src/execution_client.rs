@@ -654,6 +654,7 @@ pub struct TBankReconciliationClient {
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     tasks: Rc<TaskGroup>,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    active_list: crate::order_list::ActiveList,
     list_age_ns: Option<u64>,
     list_sync: CashListSync,
     dispatches: Dispatches,
@@ -847,6 +848,7 @@ impl TBankReconciliationClient {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             tasks: Rc::new(TaskGroup::new()),
             submissions: RefCell::default(),
+            active_list: crate::order_list::ActiveList::default(),
             list_age_ns: None,
             list_sync: CashListSync::default(),
             dispatches: Dispatches::default(),
@@ -1086,6 +1088,10 @@ impl TBankReconciliationClient {
             first.instrument_id,
             &commands,
         )?;
+        let list = {
+            let cache = mode.cache.try_borrow()?;
+            self.active_list.matching(&cache, &commands)
+        };
         let reservation = self.cancellations.reserve(&commands)?;
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner = Arc::clone(&self.inner);
@@ -1177,6 +1183,10 @@ impl TBankReconciliationClient {
                 }
             }
         })?;
+
+        if let Some(list) = list {
+            list.interrupt();
+        }
         Ok(())
     }
 

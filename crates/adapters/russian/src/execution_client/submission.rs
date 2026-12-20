@@ -5,7 +5,7 @@ use crate::{
     automatic_recovery::SubmissionSnapshot,
     bracket::CashAdmission,
     execution::{CashReference, CashSubmissionRisk},
-    order_list::{ListStop, prepare_within_budget},
+    order_list::{ListAdmission, ListStop, prepare_within_budget, until_cancel},
     orders::{command_time_left, submission_time},
     private_supervisor::PrivateHealth,
     production_risk::AdmissionDenied,
@@ -190,6 +190,9 @@ impl TBankReconciliationClient {
             working,
         };
         let batch = CashBatch {
+            active: list
+                .then(|| self.active_list.register(&commands))
+                .transpose()?,
             list,
             command_age: crate::order_list::submission_age(list, max_age, self.list_age_ns),
             command_at,
@@ -221,6 +224,7 @@ impl TBankReconciliationClient {
 }
 
 struct CashBatch {
+    active: Option<Arc<ListAdmission>>,
     command_age: u64,
     command_at: UnixNanos,
     list: bool,
@@ -260,7 +264,7 @@ impl CashBatch {
                     self.sync.next(&commands[index - 1], cmd, wait).await
                 };
 
-                match next.await {
+                match until_cancel(self.active.as_deref(), next).await {
                     Ok(next) => (next, CashAdmission::list_member()),
                     Err(e) => {
                         deny(
@@ -462,8 +466,8 @@ impl CashBatch {
             get_atomic_clock_realtime().get_time_ns(),
             self.command_age,
             prepared,
-        )
-        .await;
+        );
+        let prepared = until_cancel(self.active.as_deref(), prepared).await;
         let (mut order, after, estimate, budget, at) = match prepared {
             Ok(order) => order,
             Err(e) if self.list => return Err(e),

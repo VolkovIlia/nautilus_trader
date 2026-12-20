@@ -2190,7 +2190,16 @@ The same deadline bounds pre-dispatch reads. It never interrupts an
 admitted submission or its reconciliation. For unsent members, the
 strategy receives an `OrderDenied` linked to the initialization event.
 Its reason distinguishes expiry, a future timestamp, unavailable native
-state, admission refusal, production risk denial and pending recovery.
+state, admission refusal, production risk denial, cancellation and pending
+recovery.
+
+When the client schedules a cancellation for an active list member, it
+stops waiting for synchronization or read-only checks on the remaining
+orders. The broker receives cancellation requests only for the specified
+targets. Orders already admitted continue through submission and
+reconciliation. Unsent orders receive an `OrderDenied` with the reason
+`VALIDATION_FAILED: T-Bank list interrupted by cancellation`. This does
+not confirm that the broker canceled the targeted order.
 
 A list can have a partially submitted result. A failure stops subsequent
 dispatch and produces denials for unsent orders. An uncertain request

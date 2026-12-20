@@ -122,6 +122,7 @@ pub(crate) struct ClassExecutionClient {
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    active_list: crate::order_list::ActiveList,
     list_age_ns: Option<u64>,
     list_sync: submission::ListSync,
     amendment_sync: amendment::AmendmentSync,
@@ -262,6 +263,7 @@ impl ClassExecutionClient {
             commands: Arc::default(),
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
+            active_list: crate::order_list::ActiveList::default(),
             list_age_ns: None,
             list_sync: submission::ListSync::default(),
             amendment_sync: amendment::AmendmentSync::default(),
@@ -1772,6 +1774,13 @@ struct ClassCancellations {
 }
 
 impl ClassCancellations {
+    // Let cancellations queue on the broker owner while a list holds
+    // the mutation permit. All other commands remain excluded.
+    fn share_list(&self, permit: &Arc<tokio::sync::OwnedMutexGuard<()>>) {
+        *self.permit.borrow_mut() = Arc::downgrade(permit);
+        self.targets.borrow_mut().clear();
+    }
+
     fn reserve(
         &self,
         commands: &Arc<tokio::sync::Mutex<()>>,
@@ -1873,7 +1882,15 @@ impl ClassExecutionClient {
             self.scope.instrument(),
             &commands,
         )?;
+        let list = {
+            let cache = self.cache.try_borrow()?;
+            self.active_list.matching(&cache, &commands)
+        };
         self.schedule_order(ClassOrderAction::Cancel(commands, dispatch))?;
+
+        if let Some(list) = list {
+            list.interrupt();
+        }
         // A confirmed unfilled cancellation can precede the account cut.
         // Leave the reservation in place until the lifecycle poll verifies it.
         self.requested_at.set(Some(clock()));
@@ -3578,6 +3595,26 @@ mod tests {
                 assert!(check(&verified, wallet(2006, 2005), qty).is_err());
             }
         }
+    }
+
+    #[rstest::rstest]
+    fn class_list_shares_the_command_permit_only_with_cancellations() {
+        let commands = Arc::default();
+        let cancellations = ClassCancellations::default();
+        let active = Arc::new(reserve_command(&commands).unwrap());
+        cancellations.share_list(&active);
+        let id = ClientOrderId::from("first");
+        let cancel = cancellations.reserve(&commands, [id].into_iter()).unwrap();
+        assert!(Arc::ptr_eq(&active, &cancel));
+        assert!(reserve_command(&commands).is_err());
+        assert!(cancellations.reserve(&commands, [id].into_iter()).is_err());
+        drop(active);
+        assert!(reserve_command(&commands).is_err());
+        drop(cancel);
+        let single = reserve_command(&commands).unwrap();
+        assert!(cancellations.reserve(&commands, [id].into_iter()).is_err());
+        drop(single);
+        assert!(cancellations.reserve(&commands, [id].into_iter()).is_ok());
     }
 
     #[rstest::rstest]

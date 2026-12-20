@@ -4,7 +4,7 @@ use std::fmt::Debug;
 
 use super::*;
 use crate::{
-    order_list::{ListStop, check_leg, prepare_within_budget},
+    order_list::{ListAdmission, ListStop, check_leg, prepare_within_budget, until_cancel},
     orders::{command_time_left, submission_time},
 };
 
@@ -279,7 +279,15 @@ impl ClassExecutionClient {
             (release, entry, submission_time(cmd, &order, release)?)
         };
         drop(cache);
+        let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
+        let command = Arc::new(command);
+        if list {
+            self.cancellations.share_list(&command);
+        }
         let batch = Batch {
+            active: list
+                .then(|| self.active_list.register(&commands))
+                .transpose()?,
             list,
             command_age: crate::order_list::submission_age(
                 list,
@@ -297,7 +305,6 @@ impl ClassExecutionClient {
             sync: self.list_sync.clone(),
         };
         let owner = Arc::clone(&self.owner);
-        let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         *self.submissions.borrow_mut() = commands.iter().map(Arc::downgrade).collect();
 
         self.tasks.spawn(async move {
@@ -311,6 +318,7 @@ impl ClassExecutionClient {
 
 struct Batch {
     list: bool,
+    active: Option<Arc<ListAdmission>>,
     command_age: u64,
     command_at: UnixNanos,
     client: TBankClient,
@@ -363,15 +371,13 @@ impl Batch {
     ) {
         for (index, cmd) in commands.iter().enumerate() {
             if index != 0 {
-                match self
-                    .sync
-                    .snapshot(
-                        Arc::clone(&commands[index - 1]),
-                        Arc::clone(cmd),
-                        self.command_age,
-                    )
-                    .await
-                {
+                let next = self.sync.snapshot(
+                    Arc::clone(&commands[index - 1]),
+                    Arc::clone(cmd),
+                    self.command_age,
+                );
+
+                match until_cancel(self.active.as_deref(), next).await {
                     Ok(next) => snapshot = next,
                     Err(e) => {
                         log::warn!("T-Bank list stopped before dispatch: {e:#}");
@@ -392,8 +398,8 @@ impl Batch {
                     release_id,
                     entry.as_ref(),
                 )),
-            )
-            .await;
+            );
+            let prepared = until_cancel(self.active.as_deref(), prepared).await;
             let mut order = match prepared {
                 Ok(order) => order,
                 Err(e) => {
