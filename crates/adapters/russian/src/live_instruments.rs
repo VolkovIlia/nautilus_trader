@@ -55,6 +55,42 @@ fn asset_class(row: &Reference) -> anyhow::Result<AssetClass> {
     })
 }
 
+// Validate the unit conversion before a reference enters the provider or
+// execution client, and use the same conversion when building the instrument.
+pub(super) fn delivery_multiplier(
+    asset: Currency,
+    settlement: Currency,
+    units: Decimal,
+) -> anyhow::Result<Quantity> {
+    anyhow::ensure!(
+        asset != settlement,
+        "deliverable asset cannot be its settlement currency"
+    );
+    anyhow::ensure!(
+        units.is_integer() && units > Decimal::ZERO,
+        "invalid quote nominal"
+    );
+
+    if is_metal(asset) {
+        anyhow::ensure!(units == Decimal::ONE, "non-unit metal quote");
+    }
+    let multiplier = Quantity::from_decimal(
+        Decimal::ONE
+            .checked_div(units)
+            .context("invalid quote nominal")?
+            .normalize(),
+    )?;
+    anyhow::ensure!(
+        multiplier.as_decimal().checked_mul(units) == Some(Decimal::ONE),
+        "inexact deliverable multiplier"
+    );
+    Ok(multiplier)
+}
+
+fn is_metal(asset: Currency) -> bool {
+    matches!(asset.code.as_str(), "XAG" | "XAU" | "XPT" | "XPD")
+}
+
 pub(crate) struct MarketDefinition {
     pub instrument: InstrumentAny,
     /// A deliverable asset is held in an actual wallet at the sandbox broker.
@@ -109,29 +145,11 @@ pub(crate) fn definition(
         InstrumentFamily::Currency => {
             let nominal = row.nominal.context("missing deliverable nominal")?;
             let units = nominal.quote.decimal()?;
-            anyhow::ensure!(
-                units.is_integer() && units > Decimal::ZERO,
-                "invalid quote nominal"
-            );
-            let quote_units = u64::try_from(units)?;
-            let multiplier = Quantity::from_decimal(
-                Decimal::ONE
-                    .checked_div(units)
-                    .context("invalid quote nominal")?
-                    .normalize(),
-            )?;
-            anyhow::ensure!(
-                multiplier.as_decimal().checked_mul(units) == Some(Decimal::ONE),
-                "inexact deliverable multiplier"
-            );
             let asset: Currency = nominal.currency.to_ascii_uppercase().parse()?;
-            anyhow::ensure!(
-                asset != currency,
-                "deliverable asset cannot be its settlement currency"
-            );
+            let multiplier = delivery_multiplier(asset, currency, units)?;
+            let quote_units = u64::try_from(units)?;
             asset_wallet = Some(asset);
-            if matches!(asset.code.as_str(), "XAG" | "XAU" | "XPT" | "XPD") {
-                anyhow::ensure!(units == Decimal::ONE, "non-unit metal quote");
+            if is_metal(asset) {
                 InstrumentAny::Commodity(
                     Commodity::builder()
                         .instrument_id(mapping.instrument)

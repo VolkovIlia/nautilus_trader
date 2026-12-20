@@ -382,10 +382,17 @@ fn verify(
             InstrumentFamily::Currency,
             QuoteConvention::CurrencyPerQuoteNominal { quote_nominal },
         ) => {
-            // The base currency itself is explicit in the broker nominal; the caller must
-            // additionally bind it through the native FX definition before live admission.
             let nominal = row.nominal.as_ref().context("missing FX nominal")?;
-            let _: Currency = nominal.currency.to_ascii_uppercase().parse()?;
+
+            if let Some(code) = value["instrument"].get("isoCurrencyName") {
+                anyhow::ensure!(
+                    code.as_str()
+                        .is_some_and(|code| code.eq_ignore_ascii_case(&nominal.currency)),
+                    "delivery currency conflicts with catalog identity"
+                );
+            }
+            let asset = nominal.currency.to_ascii_uppercase().parse()?;
+            live_instruments::delivery_multiplier(asset, terms.money.currency, quote_nominal)?;
             anyhow::ensure!(
                 nominal.value.decimal()? == quote_nominal,
                 "FX quote nominal mismatch"
@@ -876,7 +883,12 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<List
         }
     };
     let details = match family {
-        InstrumentFamily::Currency => row["nominal"]["currency"].clone(),
+        InstrumentFamily::Currency => json!([
+            row["nominal"]["currency"]
+                .as_str()
+                .map(str::to_ascii_uppercase),
+            row["isoCurrencyName"].as_str().map(str::to_ascii_uppercase),
+        ]),
         InstrumentFamily::Bond => {
             let call: Option<Timestamp> = serde_json::from_value(row["callDate"].clone())?;
             let spread: Option<Quotation> = serde_json::from_value(row["rateSpreadPct"].clone())?;
@@ -1148,12 +1160,6 @@ impl TBankInstrumentUniverse {
                         .nominal
                         .as_ref()
                         .context("missing currency nominal")?;
-                    anyhow::ensure!(
-                        row["isoCurrencyName"]
-                            .as_str()
-                            .is_some_and(|code| code.eq_ignore_ascii_case(&nominal.currency)),
-                        "currency identity mismatch"
-                    );
                     QuoteConvention::CurrencyPerQuoteNominal {
                         quote_nominal: nominal.value.decimal()?,
                     }
@@ -1916,6 +1922,46 @@ pub(crate) mod tests {
         let mut changed = share();
         changed["instrument"]["lot"] = json!(1);
         assert!(universe.load_reference(id, changed, at).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("kzt", "100")]
+    #[case("xau", "1")]
+    fn delivery_refresh_checks_both_asset_codes(#[case] code: &str, #[case] units: &str) {
+        let mut row = json!({
+            "uid":"uid", "positionUid":"position", "ticker":"ASSET_TOM",
+            "classCode":"CETS", "realExchange":"REAL_EXCHANGE_MOEX", "exchange":"FX",
+            "currency":"rub", "lot":1, "isoCurrencyName":code,
+            "nominal":{"currency":code,"units":units}, "minPriceIncrement":{"nano":2_500_000}
+        });
+        let at = UnixNanos::from(20_u64);
+        let universe = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Currency, row.clone())],
+            at,
+        )
+        .unwrap();
+        let manifest = &universe.manifests[0];
+        let reference =
+            |row: &Value| manifest.verify_reference(json!({"instrument":row}), &universe.book, at);
+        let original = reference(&row).unwrap();
+        // A compact standalone archive may only identify the asset in its
+        // nominal. A refresh cannot lose an ISO code already on record.
+        row.as_object_mut().unwrap().remove("isoCurrencyName");
+        let compact = reference(&row).unwrap();
+        assert!(universe.check_listing(&compact).is_err());
+        assert!(original.check_execution_refresh(&compact).is_err());
+        row["isoCurrencyName"] = json!("cny");
+        assert!(reference(&row).is_err());
+        row["isoCurrencyName"] = json!(code.to_ascii_uppercase());
+        row["nominal"]["currency"] = row["isoCurrencyName"].clone();
+        let current = reference(&row).unwrap();
+        universe.check_listing(&current).unwrap();
+        original.check_execution_refresh(&current).unwrap();
+        row["isoCurrencyName"] = json!("cny");
+        row["nominal"]["currency"] = json!("cny");
+        let changed = reference(&row).unwrap();
+        assert!(universe.check_listing(&changed).is_err());
+        assert!(original.check_execution_refresh(&changed).is_err());
     }
 
     #[rstest::rstest]

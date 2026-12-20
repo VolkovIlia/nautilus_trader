@@ -711,7 +711,14 @@ at a displayed price of 18.4525 costs 1,845.25 RUB before fees.
 The native multiplier is 0.01. The currency pair's
 `nautilus_quote_nominal` metadata also tells the cache to use a per-unit
 exchange rate. Precious metals retain the broker's delivery unit as
-commodities. Currency identifiers follow the
+commodities. Before registration the provider requires an integral
+quote nominal with an exactly representable reciprocal. Metals require
+a unit quote. The delivery asset must differ from the settlement currency.
+The ISO code and nominal currency must agree regardless of case. A compact
+standalone archive can identify the asset by nominal alone. A catalog
+or live refresh cannot drop a previously supplied ISO code.
+
+Currency identifiers follow the
 [ISO 4217 list](https://www.six-group.com/dam/download/financial-information/data-center/iso-currrency/lists/list-one.xml).
 A catalog listing alone grants no permission to submit orders.
 A last price may predate the current trading session.

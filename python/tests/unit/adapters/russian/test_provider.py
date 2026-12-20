@@ -523,6 +523,68 @@ def test_mixed_provider_preserves_quote_nominal_and_selection_order() -> None:
         provider.load_reference(first[0], json.dumps({"instrument": fx}), 101)
 
 
+@pytest.mark.parametrize(("code", "units"), [("kzt", 100), ("xau", 1)])
+def test_delivery_refresh_checks_broker_asset_identity(code: str, units: int) -> None:
+    """
+    Reject a changed or missing ISO code even when the nominal remains unchanged.
+    """
+    row = currency_listing(code, units)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    instrument_id = provider.mappings[0][0]
+
+    for replacement in ("cny", None, ""):
+        changed = row | {"isoCurrencyName": replacement}
+        with pytest.raises(ValueError, match="delivery currency conflicts with catalog identity"):
+            provider.load_reference(instrument_id, json.dumps({"instrument": changed}), 101)
+
+    compact = {key: value for key, value in row.items() if key != "isoCurrencyName"}
+    with pytest.raises(ValueError, match="conflicts with catalog"):
+        provider.load_reference(instrument_id, json.dumps({"instrument": compact}), 101)
+
+    upper = row | {
+        "isoCurrencyName": code.upper(),
+        "nominal": row["nominal"] | {"currency": code.upper()},
+    }
+    item = provider.load_reference(instrument_id, json.dumps({"instrument": upper}), 102)
+    assert item.multiplier.as_decimal() == Decimal(1) / units
+
+
+def test_delivery_preserves_multi_unit_lot_notional() -> None:
+    """
+    Distinguish a million-unit lot from a quote for ten thousand units.
+    """
+    row = currency_listing("uzs", 10_000) | {"lot": 1_000_000}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
+    assert isinstance(item, CurrencyPair)
+    assert item.multiplier.as_decimal() == Decimal("0.0001")
+    assert item.lot_size == Quantity.from_int(1_000_000)
+    amount = item.notional_value(item.lot_size, Price.from_str("65.0025"))
+    assert amount.as_decimal() == Decimal("6500.25")
+    assert amount.currency == Currency.from_str("RUB")
+
+
+@pytest.mark.parametrize(
+    ("code", "units", "reason"),
+    [
+        ("rub", 1, "deliverable asset cannot be its settlement currency"),
+        ("xag", 100, "non-unit metal quote"),
+        ("kzt", 3, "inexact deliverable multiplier"),
+    ],
+)
+def test_delivery_rejects_unrepresentable_listing_before_registration(
+    code: str,
+    units: int,
+    reason: str,
+) -> None:
+    """
+    Reject self-delivery, non-unit metals and inexact native multipliers.
+    """
+    row = currency_listing(code, units)
+    with pytest.raises(ValueError, match=reason):
+        TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+
+
 @pytest.mark.parametrize("code", ["xau", "xag", "xpt", "xpd"])
 def test_metal_is_native_commodity(code: str) -> None:
     """
