@@ -2930,6 +2930,32 @@ impl Position {
         )
     }
 
+    /// Returns the signed quantity immediately before the current cycle settled.
+    ///
+    /// Returns `None` if settlement or the required replay history is unavailable.
+    #[must_use]
+    pub fn settled_signed_qty(&self) -> Option<Decimal> {
+        if !self.is_closed() || !self.is_settled() {
+            return None;
+        }
+
+        // Cumulative fill quantities exclude adjustments. Replay those cycles in
+        // order because a flip resets the buy and sell totals.
+        if self
+            .adjustments
+            .iter()
+            .any(|event| event.quantity_change.is_some())
+        {
+            let mut prior = self.clone();
+            prior.replay_events.pop();
+            prior.rebuild_from_replay(|_| {}).ok()?;
+            return prior.is_open().then_some(prior.signed_qty);
+        }
+
+        let remaining = sub(qty(self.buy_qty).ok()?, qty(self.sell_qty).ok()?).ok()?;
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
     /// Returns whether replaying the position's fills alone cannot rebuild its state.
     ///
     /// Fill voids, settlements, and price restatements change state without a new
@@ -7039,6 +7065,102 @@ mod tests {
         assert_eq!(restored.realized_pnl, position.realized_pnl);
         assert_eq!(restored.avg_px_close, position.avg_px_close);
         assert_eq!(restored.ts_closed, position.ts_closed);
+    }
+
+    #[rstest]
+    #[case::long(OrderSide::Buy, OrderSide::Sell, None, dec!(6))]
+    #[case::short(OrderSide::Sell, OrderSide::Buy, None, dec!(-6))]
+    #[case::adjusted(OrderSide::Buy, OrderSide::Sell, Some(dec!(-1)), dec!(5))]
+    fn test_option_delivery_matches_restored_partial_position(
+        binary_option: BinaryOption,
+        #[case] opening_side: OrderSide,
+        #[case] reducing_side: OrderSide,
+        #[case] adjustment: Option<Decimal>,
+        #[case] expected: Decimal,
+    ) {
+        let instrument = InstrumentAny::BinaryOption(binary_option);
+        let mut opening = binary_fill(&instrument, "T-OPEN", "10.00", "0.400", 100);
+        opening.order_side = opening_side;
+        let mut reduction = binary_fill(&instrument, "T-REDUCE", "4.00", "0.600", 200);
+        reduction.order_side = reducing_side;
+        let mut position = Position::new(&instrument, opening);
+        position.apply(&reduction);
+        let account = position.account_id;
+        if let Some(delta) = adjustment {
+            position
+                .apply_adjustment(PositionAdjusted::new(
+                    position.trader_id,
+                    position.strategy_id,
+                    position.instrument_id,
+                    position.id,
+                    account,
+                    PositionAdjustmentType::Commission,
+                    Some(delta),
+                    None,
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(250),
+                    UnixNanos::from(250),
+                ))
+                .unwrap();
+        }
+        assert_eq!(position.settled_signed_qty(), None);
+        let mut delivery = crate::reports::mass_status::OptionDelivery {
+            close: contract_expired(&instrument, "1.000"),
+            signed_qty: expected,
+        };
+        assert!(!delivery.matches_settled_position(account, &position));
+
+        position.apply_instrument_close(delivery.close).unwrap();
+        let snapshot = PositionSnapshot::from_replay_state(&position, None);
+        let restored: Position = serde_json::from_value(snapshot.replay_state.unwrap()).unwrap();
+        delivery.close.ts_init = UnixNanos::from(400);
+        assert!(delivery.matches_settled_position(account, &restored));
+        assert!(!delivery.matches_settled_position(AccountId::from("POLYMARKET-002"), &restored));
+        assert_eq!(restored.settled_signed_qty(), Some(expected));
+
+        if adjustment.is_some() {
+            delivery.signed_qty = dec!(6);
+            assert!(!delivery.matches_settled_position(account, &restored));
+        }
+
+        for wrong in [-expected, dec!(0), dec!(10), dec!(-10)] {
+            delivery.signed_qty = wrong;
+            assert!(!delivery.matches_settled_position(account, &restored));
+        }
+        delivery.signed_qty = expected;
+        delivery.close.ts_init = UnixNanos::from(299);
+        assert!(!delivery.matches_settled_position(account, &restored));
+
+        #[cfg(feature = "python")]
+        {
+            use pyo3::prelude::*;
+
+            delivery.close.ts_init = UnixNanos::from(400);
+            Python::initialize();
+            Python::attach(|py| {
+                let report = Py::new(py, delivery).unwrap();
+                let native = Py::new(py, restored).unwrap();
+                assert_eq!(
+                    native
+                        .bind(py)
+                        .getattr("settled_signed_qty")
+                        .unwrap()
+                        .extract::<Decimal>()
+                        .unwrap(),
+                    expected
+                );
+                let owner = Py::new(py, account).unwrap();
+                assert!(
+                    report
+                        .bind(py)
+                        .call_method1("matches_settled_position", (owner, native))
+                        .unwrap()
+                        .extract::<bool>()
+                        .unwrap()
+                );
+            });
+        }
     }
 
     #[rstest]

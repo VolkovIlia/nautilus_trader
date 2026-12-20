@@ -236,6 +236,20 @@ impl ExecutionMassStatus {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl OptionDelivery {
+    /// Returns whether the position settled this delivery in the specified account.
+    ///
+    /// Uses the signed exposure immediately before settlement, including partial
+    /// reductions and quantity adjustments. A later receipt time for the same
+    /// exchange event is allowed.
+    #[pyo3(name = "matches_settled_position")]
+    fn py_matches_settled_position(
+        &self,
+        account_id: AccountId,
+        position: &crate::position::Position,
+    ) -> bool {
+        self.matches_settled_position(account_id, position)
+    }
+
     #[getter]
     #[pyo3(name = "close")]
     const fn py_close(&self) -> crate::data::InstrumentClose {

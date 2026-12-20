@@ -827,6 +827,15 @@ fn test_reported_premium_option_delivery_is_idempotent(mut option_contract_appl:
         .borrow()
         .recover_reported_option_delivery(client, account, &delivery)
         .unwrap();
+    delivery.signed_qty = Decimal::TWO;
+    assert!(
+        engine
+            .borrow()
+            .recover_reported_option_delivery(client, account, &delivery)
+            .is_err(),
+        "settled quantity must still match on replay"
+    );
+    delivery.signed_qty = Decimal::ONE;
     delivery.close.close_price = Price::from("1.21");
     assert!(
         engine
@@ -834,6 +843,25 @@ fn test_reported_premium_option_delivery_is_idempotent(mut option_contract_appl:
             .recover_reported_option_delivery(client, account, &delivery)
             .is_err()
     );
+
+    let second_id = PositionId::from("POSITION-OPTION-002");
+    let mut second = fill.clone();
+    second.position_id = Some(second_id);
+    second.trade_id = TradeId::from("T-002");
+    second.event_id = UUID4::new();
+    cache
+        .borrow_mut()
+        .add_position_without_order(&Position::new(&instrument, second), OmsType::Netting)
+        .unwrap();
+    delivery.close = close;
+    assert!(
+        engine
+            .borrow()
+            .recover_reported_option_delivery(client, account, &delivery)
+            .is_err(),
+        "a replay must not settle another open position"
+    );
+    assert!(cache.borrow().is_position_open(&second_id));
     msgbus::unsubscribe_position_events("events.position.*".into(), &handler);
 
     assert_eq!(events.borrow().len(), 1);

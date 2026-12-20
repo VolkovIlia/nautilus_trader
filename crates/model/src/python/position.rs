@@ -341,6 +341,15 @@ impl Position {
         self.is_closed()
     }
 
+    /// Returns the signed quantity immediately before the current cycle settled.
+    ///
+    /// Returns `None` if settlement or the required replay history is unavailable.
+    #[getter]
+    #[pyo3(name = "settled_signed_qty")]
+    fn py_settled_signed_qty(&self) -> Option<Decimal> {
+        self.settled_signed_qty()
+    }
+
     /// Returns whether the position is long (positive quantity).
     #[getter]
     #[pyo3(name = "is_long")]

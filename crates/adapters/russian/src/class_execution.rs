@@ -40,7 +40,6 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
-    position::PositionReplayEvent,
     reports::{
         ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport,
         PositionStatusReport,
@@ -748,19 +747,21 @@ fn native_inventory(
     );
     let units: Decimal = positions.iter().map(|position| position.signed_qty).sum();
     if let Some(delivery) = &cut.delivery {
-        let closed = positions.iter().any(|position| {
-            matches!(position.replay_events.last(),
-                Some(PositionReplayEvent::InstrumentClosed(close))
-                    if close.ts_event == delivery.close.ts_event
-                        && close.close_price == delivery.close.close_price)
-        });
+        let mut settled = positions.iter().filter(|position| position.is_settled());
+        let closed = settled.next();
+        anyhow::ensure!(
+            settled.next().is_none()
+                && closed
+                    .is_none_or(|position| delivery.matches_settled_position(account, position)),
+            "native option settlement conflicts with the broker delivery"
+        );
 
         if units == cut.units {
-            anyhow::ensure!(closed, "native option settlement is missing");
+            anyhow::ensure!(closed.is_some(), "native option settlement is missing");
         } else {
             anyhow::ensure!(
                 matches!(check, InventoryCheck::PendingDelivery)
-                    && !closed
+                    && closed.is_none()
                     && units == delivery.signed_qty,
                 "native option exposure differs from broker settlement"
             );

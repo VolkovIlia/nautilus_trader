@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     data::InstrumentClose,
+    enums::InstrumentCloseType,
     identifiers::{AccountId, ClientId, InstrumentId, Venue, VenueOrderId},
+    position::{Position, PositionReplayEvent},
     reports::{
         fill::{ExecutionFillFact, FillReport},
         order::OrderStatusReport,
@@ -45,6 +47,31 @@ pub struct OptionDelivery {
     pub close: InstrumentClose,
     /// Signed position quantity that the venue delivered.
     pub signed_qty: Decimal,
+}
+
+impl OptionDelivery {
+    /// Returns whether the position settled this delivery in the specified account.
+    ///
+    /// Uses the signed exposure immediately before settlement, including partial
+    /// reductions and quantity adjustments. A later receipt time for the same
+    /// exchange event is allowed.
+    #[must_use]
+    pub fn matches_settled_position(&self, account_id: AccountId, position: &Position) -> bool {
+        let Some(PositionReplayEvent::InstrumentClosed(prior)) = position.replay_events.last()
+        else {
+            return false;
+        };
+
+        position.account_id == account_id
+            && position.instrument_id == self.close.instrument_id
+            && prior.instrument_id == self.close.instrument_id
+            && prior.close_type == InstrumentCloseType::ContractExpired
+            && self.close.close_type == prior.close_type
+            && self.close.ts_event == prior.ts_event
+            && self.close.ts_init >= self.close.ts_event
+            && self.close.close_price == prior.close_price
+            && position.settled_signed_qty() == Some(self.signed_qty)
+    }
 }
 
 /// Represents an execution mass status report for an execution client - including

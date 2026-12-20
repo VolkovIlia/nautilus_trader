@@ -8625,7 +8625,7 @@ impl ExecutionEngine {
                 None,
             );
 
-            if open.is_empty() {
+            {
                 let closed = cache.positions_closed_refs(
                     None,
                     Some(&close.instrument_id),
@@ -8633,11 +8633,16 @@ impl ExecutionEngine {
                     Some(&account_id),
                     None,
                 );
-                anyhow::ensure!(closed.iter().any(|position| {
-                    matches!(position.replay_events.last(), Some(PositionReplayEvent::InstrumentClosed(prior))
-                        if prior.ts_event == close.ts_event && prior.close_price == close.close_price)
-                }), "missing or conflicting retained option settlement");
-                return Ok(());
+                let mut settled = closed.iter().filter(|position| position.is_settled());
+                if let Some(position) = settled.next() {
+                    anyhow::ensure!(
+                        open.is_empty()
+                            && settled.next().is_none()
+                            && delivery.matches_settled_position(account_id, position),
+                        "conflicting retained option settlement"
+                    );
+                    return Ok(());
+                }
             }
             let [position] = open.as_slice() else {
                 anyhow::bail!("broker delivery requires one netted option position");

@@ -374,6 +374,7 @@ def test_position_close_long() -> None:
     assert not position.is_short
     assert not position.is_open
     assert position.is_closed
+    assert position.settled_signed_qty is None
     assert position.realized_pnl == Money(7.00, USD)
     assert position.unrealized_pnl(last) == Money(0, USD)
     assert position.total_pnl(last) == Money(7.00, USD)
@@ -403,6 +404,7 @@ def test_position_close_short() -> None:
 
     assert position.side == PositionSide.FLAT
     assert position.is_closed
+    assert position.settled_signed_qty is None
     assert position.avg_px_open == Decimal("1.00010")
     assert position.avg_px_close == Decimal("1.00000")
 

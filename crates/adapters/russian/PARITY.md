@@ -3144,6 +3144,15 @@ Each restart repeats these checks. A mismatch stops startup before the
 strategy runs. The execution adapter checks client, account and venue
 identity before LiveNode reconciles the report.
 
+On replay, the execution engine and the sandbox client require a single
+settled position for the account and instrument. The Rust and Python method
+`delivery.matches_settled_position(account_id, position)` checks the expiration
+time, settlement price and signed quantity remaining after partial closes.
+Rust `position.settled_signed_qty()` and Python `position.settled_signed_qty`
+include quantity adjustments and return `None` without settlement evidence.
+A repeated report can arrive later. A different quantity or direction
+blocks reconciliation even when the price and exchange timestamp match.
+
 If startup reports `securities transfer cannot verify option expiration`,
 compare the broker's operations, holdings and original contract. The
 [operation codes](https://developer.tbank.ru/invest/services/operations/methods)
