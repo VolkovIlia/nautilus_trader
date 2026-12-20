@@ -55,6 +55,7 @@ from nautilus_trader.data import DataEngineConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.execution import OrderEmulatorConfig
 from nautilus_trader.live import LiveNode
+from nautilus_trader.live import LiveNodeBuilder
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
@@ -2014,6 +2015,144 @@ async def test_cached_trade_rejects_invalid_evidence(
             cache_directory=tmp_path,
             offline=True,
         )
+
+
+def _historical_catalog_source(raw: Path, kind: str, dated: bool):
+    history, revised = _dated_candle_archives()
+    raw.mkdir()
+    history.publish_to_cache(raw)
+    first = history.start + timedelta(minutes=1)
+    last = history.end
+    _trade_minute(raw, first, [_trade_row(first), _trade_row(first)])
+    _trade_minute(raw, last, [_trade_row(last)])
+    provider = None
+    events = [first] if kind == "bars" else [first, first, last]
+    if dated:
+        provider = _dated_share_provider(int(last.timestamp()) * 10**9, "0.001")
+
+        if kind == "bars":
+            revised.publish_to_cache(raw)
+            events.append(revised.start + timedelta(minutes=1))
+            last = revised.end
+
+    return history, first, last, events, provider
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["bars", "trades"])
+@pytest.mark.parametrize("dated", [True, False])
+async def test_historical_catalog_round_trip_with_explicit_availability(
+    tmp_path: Path,
+    kind: str,
+    dated: bool,
+) -> None:
+    """
+    Replay the same inclusive window after a restart without access to the source cache.
+    """
+    raw = tmp_path / "source"
+    history, first, last, events, provider = _historical_catalog_source(raw, kind, dated)
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    bars = BarType.from_str(f"{instrument}-1-MINUTE-LAST-EXTERNAL")
+    delay = timedelta(seconds=2)
+    (tmp_path / "parquet").mkdir()
+    catalog_path = str(tmp_path / "parquet")
+
+    async def run(write: bool):
+        source = raw if write else tmp_path / "empty"
+        source.mkdir(exist_ok=True)
+
+        client = TBankDataClientConfig(
+            [(history.mapping, history.instrument_id)],
+            "sandbox",
+            "test-token",
+            provider=provider,
+            cache_directory=source,
+            offline=True,
+        )
+
+        config = LiveNodeConfig(
+            environment=Environment.SANDBOX,
+            trader_id=TraderId("CACHE-003"),
+            catalogs=[DataCatalogConfig(catalog_path, name="moex", read_only=not write)],
+        )
+
+        node = (
+            LiveNodeBuilder.from_config("TBANK-CATALOG", config)
+            .with_reconciliation(False)
+            .with_delay_post_stop_secs(0)
+            .add_data_client(None, TBankDataClientFactory(), client)
+            .build()
+        )
+        handle = node.handle()
+        received = []
+        completed = []
+
+        params = {
+            "assumed_delay_ns": 2_000_000_000,
+            "update_catalog": write,
+            "catalog_name": "moex",
+        }
+
+        class Reader(Strategy):
+            def on_start(self):
+                kwargs = {
+                    "start": first + delay,
+                    "end": last + delay,
+                    "client_id": TBANK_CLIENT_ID,
+                    "params": params,
+                }
+
+                if kind == "bars":
+                    self.request_id = self.request_bars(bars, **kwargs)
+                else:
+                    self.request_id = self.request_trades(instrument, **kwargs)
+
+            def on_data_response(self, response):
+                completed.append((response.correlation_id, response.failure_reason))
+                if response.completed:
+                    handle.stop()
+
+            def on_historical_trades(self, trades):
+                received.extend(trades)
+
+            def on_historical_bars(self, bars):
+                received.extend(bars)
+
+        reader = Reader(StrategyConfig())
+        node.add_strategy(reader)
+        timeout = asyncio.get_running_loop().call_later(5, handle.stop)
+        try:
+            await node.run_async()
+            assert completed == [(reader.request_id, None)]
+        finally:
+            timeout.cancel()
+            node.dispose()
+            del node
+
+        assert [row.ts_event for row in received] == [int(at.timestamp()) * 10**9 for at in events]
+        assert all(row.ts_init == row.ts_event + 2_000_000_000 for row in received)
+        if dated:
+            prices = [row.open if kind == "bars" else row.price for row in received]
+            assert all(price.precision == 3 for price in prices)
+            assert all(
+                price.as_decimal() == (100 if kind == "bars" else Decimal("100.25"))
+                for price in prices
+            )
+            quantities = [row.volume if kind == "bars" else row.size for row in received]
+            assert [q.as_decimal() for q in quantities] == (
+                [30, 3] if kind == "bars" else [30, 30, 3]
+            )
+        return received
+
+    snapshots = [await run(True), await run(False)]
+    assert snapshots[0] == snapshots[1]
+    catalog = ParquetDataCatalog(catalog_path)
+    if kind == "bars":
+        assert catalog.query_bars([str(bars)]) == snapshots[0]
+    else:
+        assert catalog.query_trades([str(instrument)]) == snapshots[0]
+        assert len({row.trade_id for row in snapshots[0]}) == 3
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")

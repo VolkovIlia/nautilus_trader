@@ -199,6 +199,46 @@ exclusive close in `ts_event`. Observed replay preserves the page receipt
 in `ts_init`, even when downloaded after the request interval. Only explicit
 `replay(assumed_delay_ns=...)` models availability relative to the close.
 
+### Historical bars and trades in Parquet
+
+Register a writable `DataCatalogConfig` on the node. In a strategy, use the
+same request parameters for T-Bank bars, T-Bank exchange trades and MOEX ISS
+bars. Rust clients accept the same keys in `RequestBars.params` and
+`RequestTrades.params`.
+
+```python
+params = {
+    "assumed_delay_ns": 1_000_000_000,
+    "update_catalog": True,
+    "catalog_name": "moex",
+}
+self.request_bars(bar_type, start=start, end=end, params=params)
+self.request_trades(instrument_id, start=start, end=end, params=params)
+```
+
+With an explicit delay, the inclusive UTC bounds select availability times
+(`ts_init = ts_event + assumed_delay_ns`). The client requests the underlying
+exchange interval, including the opening of a bar available exactly at the
+lower bound. Calendars and dated instrument terms apply at source time.
+Use zero for availability at the event itself. The delay models a research
+assumption. The source archive keeps its original receipt times.
+
+Without a delay, the ordinary broker request retains observed timestamps.
+The client rejects catalog writes in this mode because receipt times can
+fall outside the requested historical window. Write-back also requires an
+unlimited request. DataEngine owns catalog coverage and persistence.
+
+When a tick or lot revision changes precision within a write, the adapter
+first checks the dated grid and converts lots at each event. It then uses
+the highest price and size precision in that batch for each instrument.
+This preserves the exact values under a single Parquet schema.
+
+Use a separate catalog directory per delay and source. Catalog coverage is
+keyed by data type and identifier, so changing a request parameter alone
+cannot invalidate existing coverage. For offline replay, register the
+populated catalog as read-only and omit `update_catalog`. A fully covered
+interval works without a broker connection.
+
 ### Historical candles and receipt times
 
 T-Bank history, live closed bars and gap recovery share the same intraday

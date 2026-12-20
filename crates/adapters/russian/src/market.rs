@@ -567,7 +567,7 @@ impl TradeHistory {
         Self { ticks }
     }
 
-    fn into_batch(mut self, init: UnixNanos) -> anyhow::Result<Vec<TradeTick>> {
+    pub(crate) fn into_batch(mut self, init: UnixNanos) -> anyhow::Result<Vec<TradeTick>> {
         for tick in &mut self.ticks {
             anyhow::ensure!(
                 tick.ts_init <= init,

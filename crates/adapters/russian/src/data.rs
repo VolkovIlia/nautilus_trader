@@ -15,6 +15,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+use jiff::Timestamp;
 use nautilus_common::{
     cache::CacheView,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -27,7 +28,7 @@ use nautilus_common::{
 use nautilus_core::{Params, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
-    data::{Bar, BarType, Data},
+    data::{Bar, BarType, Data, TradeTick},
     enums::BookType,
     financial::TermsBook,
     identifiers::{ClientId, InstrumentId, Venue},
@@ -36,12 +37,118 @@ use nautilus_model::{
 
 use crate::{
     BarMapping,
+    common::ReplayAvailability,
     market::MarketMapping,
     moex::{MoexIssClient, Security},
     provider::{TBankInstrumentProvider, TBankInstrumentUniverse},
     subscriptions::{Consumer, Subscriptions, candles, snapshot::Kind},
     tbank::{Environment, TBankClient},
 };
+
+// Catalog intervals are inclusive and indexed by availability. Broker bar
+// requests instead start at the opening of the first complete candle.
+fn history_window(
+    params: Option<&Params>,
+    start: Timestamp,
+    end: Timestamp,
+    bar: Option<BarMapping>,
+    limited: bool,
+) -> anyhow::Result<(Timestamp, Timestamp, ReplayAvailability)> {
+    let mut delay = None;
+    let mut write = false;
+
+    if let Some(params) = params {
+        for (key, value) in params {
+            match key.as_str() {
+                "assumed_delay_ns" => {
+                    delay = Some(value.as_u64().context("expected unsigned replay delay")?);
+                }
+                "update_catalog" => {
+                    write = value.as_bool().context("expected boolean update_catalog")?;
+                }
+                "skip_catalog_data" => {
+                    anyhow::ensure!(value.is_boolean(), "expected boolean skip_catalog_data");
+                }
+                "catalog_name" => {
+                    anyhow::ensure!(
+                        value.as_str().is_some_and(|name| !name.trim().is_empty()),
+                        "expected non-empty catalog name"
+                    );
+                }
+                _ => anyhow::bail!("unsupported historical request parameter: {key}"),
+            }
+        }
+    }
+    anyhow::ensure!(!write || !limited, "cannot persist limited history");
+    let Some(delay) = delay else {
+        anyhow::ensure!(!write, "historical catalog writes require assumed_delay_ns");
+        return Ok((start, end, ReplayAvailability::Observed));
+    };
+    anyhow::ensure!(
+        start <= end && end <= get_atomic_clock_realtime().get_time_ns().to_datetime_utc(),
+        "invalid historical availability window"
+    );
+    let duration = match bar {
+        Some(mapping) => i128::try_from(mapping.minutes()?)? * 60_000_000_000,
+        None => 0,
+    };
+    let from = start.as_nanosecond() - i128::from(delay) - duration;
+    anyhow::ensure!(from >= 0, "historical window precedes Unix epoch");
+    Ok((
+        Timestamp::from_nanosecond(from)?,
+        Timestamp::from_nanosecond(end.as_nanosecond() - i128::from(delay))?,
+        ReplayAvailability::AssumedDelayNs(delay),
+    ))
+}
+
+// Parquet stores one precision pair per identifier in a batch. Widen
+// display precision only after checking each row against its dated terms.
+// Nautilus fixed-point raw values are independent of display precision.
+fn align_catalog_bars(bars: &mut [Bar]) {
+    let mut price = 0;
+    let mut size = 0;
+
+    for bar in bars.iter() {
+        price = price
+            .max(bar.open.precision)
+            .max(bar.high.precision)
+            .max(bar.low.precision)
+            .max(bar.close.precision);
+        size = size.max(bar.volume.precision);
+    }
+
+    for bar in bars {
+        bar.open.precision = price;
+        bar.high.precision = price;
+        bar.low.precision = price;
+        bar.close.precision = price;
+        bar.volume.precision = size;
+    }
+}
+
+fn align_catalog_trades(ticks: &mut [TradeTick]) {
+    let mut precisions = HashMap::new();
+
+    for tick in ticks.iter() {
+        let (price, size) = precisions.entry(tick.instrument_id).or_insert((0, 0));
+        *price = (*price).max(tick.price.precision);
+        *size = (*size).max(tick.size.precision);
+    }
+
+    for tick in ticks {
+        let (price, size) = precisions[&tick.instrument_id];
+        tick.price.precision = price;
+        tick.size.precision = size;
+    }
+}
+
+fn writes_catalog(params: Option<&Params>) -> bool {
+    params.and_then(|p| p.get_bool("update_catalog")) == Some(true)
+}
+
+fn completed_history(response: DataResponse) -> DataEvent {
+    DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
+}
 
 // The data engine supplies a null start_ns when no catalog resume point exists
 fn is_live_subscription(params: Option<&Params>) -> bool {
@@ -743,13 +850,16 @@ impl DataClient for RussianHistoryDataClient {
             .get(&bar_type)
             .context("unmapped bar type")?
             .clone();
-        let from = request.start.context("explicit UTC start is required")?;
-        let to = request.end.context("explicit UTC end is required")?;
+        let start = request.start.context("explicit UTC start is required")?;
+        let end = request.end.context("explicit UTC end is required")?;
+        let (from, to, availability) = history_window(
+            request.params.as_ref(),
+            start,
+            end,
+            Some(selection.mapping()),
+            request.limit.is_some(),
+        )?;
         anyhow::ensure!(from < to, "invalid historical window");
-        anyhow::ensure!(
-            request.params.is_none(),
-            "provider-specific request params are unsupported"
-        );
         let historical_terms = self.historical_terms.clone();
         #[cfg(unix)]
         let history_cache = self.history_cache.clone();
@@ -810,7 +920,7 @@ impl DataClient for RussianHistoryDataClient {
                 biased;
                 () = cancel.cancelled() => return,
                 result = async {
-                    let bars: Vec<Bar> = async {
+                    let mut bars: Vec<Bar> = async {
                     match (provider, selection) {
                         (Provider::Moex(client, pages), Selection::Moex(mapping, security)) => {
                             if let Some(book) = historical_terms {
@@ -871,6 +981,11 @@ impl DataClient for RussianHistoryDataClient {
                                 report.partial_or_unaligned.len());
                         }
                     }
+                    availability.apply(&mut bars)?;
+                    if matches!(availability, ReplayAvailability::AssumedDelayNs(_)) {
+                        // ISS may close a short auction candle inside the leading interval.
+                        bars.retain(|bar| bar.ts_init.to_datetime_utc() >= start && bar.ts_init.to_datetime_utc() <= end);
+                    }
                     Ok(bars)
                 } => result,
             };
@@ -881,6 +996,10 @@ impl DataClient for RussianHistoryDataClient {
                     if let Some(limit) = request.limit {
                         bars.drain(..bars.len().saturating_sub(limit.get()));
                     }
+
+                    if writes_catalog(request.params.as_ref()) {
+                        align_catalog_bars(&mut bars);
+                    }
                     let response = DataResponse::Bars(BarsResponse::new(
                         request.request_id, client_id, bar_type, bars,
                         // Both sources bound candle time. BarsResponse would filter by
@@ -889,7 +1008,7 @@ impl DataClient for RussianHistoryDataClient {
                         get_atomic_clock_realtime().get_time_ns(), request.params,
                     ));
 
-                    if sender.send(DataEvent::Response(response)).is_err() {
+                    if sender.send(completed_history(response)).is_err() {
                         log::error!("historical data receiver closed");
                     }
                 }
@@ -911,10 +1030,6 @@ impl DataClient for RussianHistoryDataClient {
             "historical request admission exhausted"
         );
         anyhow::ensure!(
-            request.params.is_none(),
-            "provider-specific trade request params are unsupported"
-        );
-        anyhow::ensure!(
             !request.instrument_ids.is_empty() && request.instrument_ids.len() <= 16,
             "trade request expects 1..=16 instruments"
         );
@@ -931,6 +1046,13 @@ impl DataClient for RussianHistoryDataClient {
         let to = request
             .end
             .unwrap_or_else(|| get_atomic_clock_realtime().get_time_ns().to_datetime_utc());
+        let (from, to, availability) = history_window(
+            request.params.as_ref(),
+            from,
+            to,
+            None,
+            request.limit.is_some(),
+        )?;
         let mappings = request
             .instrument_ids
             .iter()
@@ -947,7 +1069,7 @@ impl DataClient for RussianHistoryDataClient {
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return,
-                result = client.historical_trades(
+                result = client.trade_history(
                     &mappings, from, to, request.limit.map(|n| n.get()),
                     terms.as_deref(), history.as_ref(),
                 ) => result,
@@ -956,11 +1078,19 @@ impl DataClient for RussianHistoryDataClient {
             if cancel.is_cancelled() {
                 return;
             }
+            let init = get_atomic_clock_realtime().get_time_ns();
+            let result = result.and_then(|history| match availability {
+                ReplayAvailability::Observed => history.into_batch(init),
+                ReplayAvailability::AssumedDelayNs(_) => history.replay(availability),
+            });
             // The broker bounds apply to ts_event. Applying them to the
             // later batch ts_init would discard the complete response.
             let event = match result {
-                Ok((ticks, init)) => {
-                    DataEvent::Response(DataResponse::Trades(TradesResponse::new(
+                Ok(mut ticks) => {
+                    if writes_catalog(request.params.as_ref()) {
+                        align_catalog_trades(&mut ticks);
+                    }
+                    completed_history(DataResponse::Trades(TradesResponse::new(
                         request.request_id,
                         client_id,
                         request.instrument_ids,
@@ -1566,7 +1696,6 @@ impl DataClientFactory for TBankDataClientFactory {
 
 #[cfg(test)]
 mod tests {
-    use jiff::Timestamp;
     use nautilus_common::live::runner::set_data_event_sender;
     use nautilus_core::UUID4;
     use nautilus_model::instruments::{Instrument, InstrumentAny};
@@ -1574,6 +1703,51 @@ mod tests {
 
     use super::*;
     use crate::provider::tests::listing;
+
+    #[rstest::rstest]
+    fn history_window_maps_inclusive_availability_to_broker_bounds() {
+        let start = Timestamp::from_second(100).unwrap();
+        let mapping = BarMapping {
+            bar_type: "SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            price_precision: 2,
+            size_precision: 0,
+            volume_multiplier: 10.into(),
+        };
+        let params: Params = serde_json::from_value(json!({
+            "assumed_delay_ns": 7, "update_catalog": true, "catalog_name": "moex",
+            "skip_catalog_data": false
+        }))
+        .unwrap();
+        let window = |bar| history_window(Some(&params), start, start, bar, false).unwrap();
+        let (from, to, policy) = window(Some(mapping));
+        assert_eq!(from.as_nanosecond(), 39_999_999_993);
+        assert_eq!(to.as_nanosecond(), 99_999_999_993);
+        assert!(matches!(policy, ReplayAvailability::AssumedDelayNs(7)));
+        let (first, last, _) = window(None);
+        assert_eq!((first, last), (to, to));
+        assert!(history_window(Some(&params), start, start, None, true).is_err());
+        assert!(history_window(Some(&params), Timestamp::UNIX_EPOCH, start, None, false).is_err());
+        let (from, to, policy) = history_window(None, start, start, None, false).unwrap();
+        assert_eq!((from, to), (start, start));
+        assert!(matches!(policy, ReplayAvailability::Observed));
+    }
+
+    #[rstest::rstest]
+    fn history_window_rejects_ambiguous_clocks_and_invalid_params() {
+        let at = Timestamp::from_second(100).unwrap();
+        for input in [
+            json!({"update_catalog": true}),
+            json!({"assumed_delay_ns": -1}),
+            json!({"assumed_delay_ns": 0.1}),
+            json!({"update_catalog": "true"}),
+            json!({"skip_catalog_data": 1}),
+            json!({"catalog_name": ""}),
+            json!({"unknown": true}),
+        ] {
+            let params = serde_json::from_value(input).unwrap();
+            assert!(history_window(Some(&params), at, at, None, false).is_err());
+        }
+    }
 
     #[rstest::rstest]
     fn provider_calendar_requires_the_verified_class_code() {
