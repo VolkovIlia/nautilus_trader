@@ -1480,7 +1480,7 @@ impl SandboxOrderClient {
         )?;
 
         if production && let Some(event) = event.as_mut() {
-            history.attach_dividends(event)?;
+            history.attach_cash_postings(event)?;
             history.attach_bond_values(event, verified, &observation, max_age_ns, &facts)?;
             self.journal.retain_spot_income(&history)?;
         }
@@ -1538,7 +1538,7 @@ impl SandboxOrderClient {
             true,
         )?
         .context("missing verified cash event")?;
-        history.attach_dividends(&mut event)?;
+        history.attach_cash_postings(&mut event)?;
         history.attach_bond_values(&mut event, instruments, &inventory, max_age_ns, &facts)?;
         self.journal.retain_spot_income(&history)?;
         Ok(event)

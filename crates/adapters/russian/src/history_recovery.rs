@@ -9,7 +9,7 @@ use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nan
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderFilled},
-    financial::ReportedDividendIncome,
+    financial::{ReportedCashTransfers, ReportedDividendIncome},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
     },
@@ -281,8 +281,8 @@ impl ReconciledSpotHistory {
         }
     }
 
-    pub(crate) fn attach_dividends(&self, event: &mut AccountState) -> anyhow::Result<()> {
-        if self.dividends.is_empty() {
+    pub(crate) fn attach_cash_postings(&self, event: &mut AccountState) -> anyhow::Result<()> {
+        if self.dividends.is_empty() && self.transfers.is_none() {
             return Ok(());
         }
         anyhow::ensure!(
@@ -292,8 +292,23 @@ impl ReconciledSpotHistory {
                 && event.ts_event >= self.as_of
                 && matches!(event.balances.as_slice(), [wallet] if wallet.currency == Currency::RUB()
                     && wallet.total.as_decimal() == Decimal::try_from_i128_with_scale(self.cash_nanos, 9)?),
-            "dividend account, balance or observation mismatch"
+            "cash posting account, balance or observation mismatch"
         );
+        let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
+
+        if let Some(transfers) = &self.transfers {
+            let net = transfers.iter().try_fold(0_i128, |net, row| {
+                net.checked_add(row.amount_nanos)
+                    .context("external capital overflow")
+            })?;
+            let value = ReportedCashTransfers::encode(event, net)?;
+            info.insert(ReportedCashTransfers::KEY.to_owned(), value.into());
+        }
+
+        if self.dividends.is_empty() {
+            event.info = Some(Params::from_shared(info));
+            return Ok(());
+        }
         let rows: Vec<_> = self
             .dividends
             .iter()
@@ -307,7 +322,6 @@ impl ReconciledSpotHistory {
                 })
             })
             .collect();
-        let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
         let income = ReportedDividendIncome::encode(
             event,
             Venue::from("MOEX"),
@@ -2003,6 +2017,93 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn production_transfers_exclude_external_capital_after_replay_and_purge() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_model::{
+            accounts::{AccountAny, CashAccount},
+            enums::AccountType,
+        };
+        use nautilus_portfolio::Portfolio;
+
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.holdings.clear();
+        inventory.money[0].amount_nanos = 1_000_000_000_000;
+        rows.truncate(1);
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let currency = Currency::RUB();
+        let instruments = [verified];
+        let statement = |at, rows, inventory: &AccountObservation| {
+            let history =
+                replay_production("account", start, at, rows, inventory, &instruments).unwrap();
+            let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
+            let mut event = AccountState::new(
+                account,
+                AccountType::Cash,
+                vec![balance],
+                vec![],
+                true,
+                UUID4::new(),
+                at,
+                at,
+                Some(currency),
+            );
+            history.attach_cash_postings(&mut event).unwrap();
+            serde_json::from_slice::<AccountState>(&serde_json::to_vec(&event).unwrap()).unwrap()
+        };
+        let open = try_datetime_to_unix_nanos("2026-01-02T01:00:00Z".parse().unwrap()).unwrap();
+        let opening = statement(open, rows.clone(), &inventory);
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(opening, false, false)))
+            .unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(end);
+        let mut portfolio = Portfolio::new(clock, Rc::clone(&cache), None);
+        rows.extend([
+            json!({"id":"in","brokerAccountId":"account","date":"2026-01-02T11:00:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_INPUT",
+                "payment":{"currency":"rub","units":"200"}}),
+            json!({"id":"out","brokerAccountId":"account","date":"2026-01-02T11:05:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_OUTPUT",
+                "payment":{"currency":"rub","units":"-50"}}),
+            json!({"id":"div","brokerAccountId":"account","date":"2026-01-02T11:30:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+                "payment":{"currency":"rub","units":"10","nano":1}}),
+        ]);
+        inventory.money[0].amount_nanos = 1_160_000_000_001;
+        let mut event = statement(end, rows, &inventory);
+
+        for _ in 0..3 {
+            portfolio.update_account(&event);
+            event.event_id = UUID4::new();
+        }
+
+        for purge in [false, true] {
+            if purge {
+                cache
+                    .borrow_mut()
+                    .purge_account_events(end, 0, false)
+                    .unwrap();
+            }
+            assert_eq!(
+                portfolio.build_snapshot(&account).unwrap().total_equity,
+                vec![NativeMoney::from_str_exact("1160.000000001 RUB").unwrap()]
+            );
+
+            for analyzer in [portfolio.analyzer(), portfolio.try_analyzer().unwrap()] {
+                assert!(
+                    (analyzer.total_pnl(Some(&currency), None).unwrap() - 10.000000001).abs()
+                        < 1e-12
+                );
+                assert!(analyzer.positions.is_empty());
+            }
+        }
+    }
+
+    #[rstest::rstest]
     fn production_dividends_reach_flat_portfolio_without_crediting_cash_twice() {
         use std::{cell::RefCell, rc::Rc};
 
@@ -2042,7 +2143,7 @@ mod tests {
             end,
             Some(currency),
         );
-        history.attach_dividends(&mut event).unwrap();
+        history.attach_cash_postings(&mut event).unwrap();
         let mut cache = Cache::new(None, None);
         cache
             .add_account(AccountAny::Cash(CashAccount::new(
@@ -2262,7 +2363,7 @@ mod tests {
         .with_info(Some(Params::new(
             [("tbank_cash_history_verified".to_owned(), json!(true))].into(),
         )));
-        history.attach_dividends(&mut event).unwrap();
+        history.attach_cash_postings(&mut event).unwrap();
         let event: AccountState =
             serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
         let info = event.info.as_ref().unwrap();

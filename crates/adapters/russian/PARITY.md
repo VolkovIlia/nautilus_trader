@@ -3026,6 +3026,23 @@ raises an error on the offline transfer query. The next complete production
 reconciliation records the postings already reflected in opening cash
 without applying them again. An empty verified list is valid.
 
+For a newly initialized production cash account, the opening wallet
+already includes earlier deposits and withdrawals. Each verified account
+statement carries the cumulative signed total in
+`AccountState.info["nautilus.reported_transfers.v1"]`. The amount in
+`total_nanos` is a decimal integer string in billionths of the account
+currency. Use the journal for individual postings.
+
+Rust `Portfolio::try_analyzer` and Python `portfolio.statistics()` remove
+only the change in external capital since the opening statement. The
+first observation incorporating the change supplies the time of the
+cash flow for returns. Repeated observations of the same funding total
+contribute no additional flow. The account event purge retains the
+opening observation, funding changes and daily closing balances. It skips
+cleanup if the transfer history fails validation. An incomplete series
+cannot establish performance across a migration. Reconcile from a
+verified opening before using the statistics.
+
 Cash refreshes, including those for a single production share with an
 active order, now query the account history within the configured page
 budget. Missing history, a changed posting or a cash discrepancy prevents

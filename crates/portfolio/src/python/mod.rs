@@ -1138,6 +1138,53 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
+    fn test_python_statistics_remove_only_external_transfers_since_opening() {
+        use nautilus_core::Params;
+        use nautilus_model::financial::ReportedCashTransfers;
+
+        Python::initialize();
+        let id = AccountId::from("BROKER-001");
+        let currency = Currency::USD();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut portfolio = Portfolio::new(
+            Rc::<RefCell<VirtualClock>>::clone(&clock),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+
+        for (ts, balance, funding) in [
+            (1_u64, "1000 USD", 1_000_000_000_000_i128),
+            (2, "1210 USD", 1_200_000_000_000),
+            (3, "1160 USD", 1_150_000_000_000),
+        ] {
+            let at = UnixNanos::from(ts);
+            clock.borrow_mut().set_time(at);
+            let mut state = cash_account_state(id, Money::zero(currency));
+            let amount = Money::from(balance);
+            state.balances[0] = AccountBalance::new(amount, Money::zero(currency), amount);
+            state.ts_event = at;
+            state.ts_init = at;
+            let value = ReportedCashTransfers::encode(&state, funding).unwrap();
+            state.info = Some(Params::new(
+                [(ReportedCashTransfers::KEY.to_owned(), value)].into(),
+            ));
+            portfolio.update_account(&state);
+        }
+        let portfolio = PyPortfolio::from_rc(Rc::new(RefCell::new(portfolio)));
+        Python::attach(|py| {
+            let native = Py::new(py, portfolio).unwrap();
+            let statistics = native.bind(py).call_method0("statistics").unwrap();
+            let pnls = statistics.getattr("pnls").unwrap().get_item("USD").unwrap();
+            let total = pnls
+                .get_item("PnL (total)")
+                .unwrap()
+                .extract::<f64>()
+                .unwrap();
+            assert!((total - 10.0).abs() < 1e-12);
+        });
+    }
+
     #[rstest]
     fn test_python_dividend_scopes_with_and_without_positions() {
         use nautilus_core::Params;

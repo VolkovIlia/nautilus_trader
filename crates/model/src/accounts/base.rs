@@ -33,6 +33,7 @@ use crate::{
     enums::{AccountType, InstrumentClass, LiquiditySide, OrderSide},
     events::{AccountState, OrderFilled, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     fees::{MakerTakerFeeRates, calculate_maker_taker_commission},
+    financial::ReportedCashTransfers,
     identifiers::{AccountId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     position::{Position, amount, money_from_qty, notional},
@@ -400,6 +401,10 @@ impl BaseAccount {
             })
         });
 
+        let Some(funding_history) = self.funding_history_to_keep() else {
+            return;
+        };
+
         for (index, event) in self.events.iter().enumerate() {
             // Fee receipts are accounting evidence, not disposable telemetry.
             // Always keep the latest balance snapshot even when an older
@@ -410,6 +415,7 @@ impl BaseAccount {
                 .is_some_and(|info| info.contains_key("execution.deferred_fee.v1"));
 
             if fee_receipt
+                || funding_history.contains(&index)
                 || index + 1 == self.events.len()
                 || correction_prefix.is_some_and(|last| index <= last)
                 || purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff)
@@ -419,6 +425,38 @@ impl BaseAccount {
         }
 
         self.events = Arc::new(retained_events);
+    }
+
+    // Keep the opening statement, each external flow and the closing balance
+    // of each UTC day used by the analyzer. Never purge evidence of a gap.
+    fn funding_history_to_keep(&self) -> Option<AHashSet<usize>> {
+        let mut keep = AHashSet::new();
+        if !ReportedCashTransfers::present(&self.events) {
+            return Some(keep);
+        }
+        let changes = match ReportedCashTransfers::changes(self.id, &self.events) {
+            Ok(changes) => changes,
+            Err(e) => {
+                log::warn!(
+                    "Cannot purge unverified funding history for {}: {e}",
+                    self.id
+                );
+                return None;
+            }
+        };
+        keep.insert(0);
+        keep.extend(changes.into_iter().map(|(index, _)| index));
+        let mut closes = AHashMap::new();
+
+        for (index, event) in self.events.iter().enumerate() {
+            if !event.balances.is_empty() {
+                let day = event.ts_event.floor(DurationNanos::from_days(1));
+                let close = closes.entry(day).or_insert((event.ts_event, index));
+                *close = (*close).max((event.ts_event, index));
+            }
+        }
+        keep.extend(closes.into_values().map(|(_, index)| index));
+        Some(keep)
     }
 
     /// Returns the asset held separately from settlement cash for this account.

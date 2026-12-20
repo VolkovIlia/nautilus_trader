@@ -28,6 +28,7 @@ mod projection;
 mod replay;
 mod reported_bond;
 mod reported_dividend;
+mod reported_transfer;
 mod terminal;
 mod terms;
 mod wire;
@@ -53,6 +54,7 @@ pub use projection::{
 pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
 pub use reported_bond::{ReportedBondHistory, ReportedBondTrade, ReportedBondValuation};
 pub use reported_dividend::ReportedDividendIncome;
+pub use reported_transfer::ReportedCashTransfers;
 pub use terminal::{
     DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind,
     PhysicalDelivery, SettlementMode, TerminalContract, TerminalSettlement,

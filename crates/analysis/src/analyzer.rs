@@ -23,7 +23,8 @@ use nautilus_core::{
 };
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    events::PortfolioSnapshot,
+    events::{AccountState, PortfolioSnapshot},
+    financial::ReportedCashTransfers,
     identifiers::{AccountId, PositionId},
     position::Position,
     types::{
@@ -77,6 +78,27 @@ pub struct PortfolioAnalyzer {
     /// Contains portfolio returns when available, otherwise position returns.
     /// Kept as a public field for API stability; prefer the `returns()` accessor.
     pub returns: Returns,
+}
+
+// Transfers already included in the opening wallet are starting capital.
+// Each later change is attributed to the first observation incorporating it.
+fn reported_flows(
+    account: &dyn Account,
+    events: &[AccountState],
+) -> CorrectnessResult<Vec<(AccountId, UnixNanos, Money)>> {
+    if !ReportedCashTransfers::present(events) {
+        return Ok(Vec::new());
+    }
+    let account_id = account.id();
+    let changes = ReportedCashTransfers::changes(account_id, events).map_err(|e| {
+        CorrectnessError::PredicateViolation {
+            message: format!("Cannot verify transfers for {account_id}: {e}"),
+        }
+    })?;
+    Ok(changes
+        .into_iter()
+        .map(|(index, delta)| (account_id, events[index].ts_event, delta))
+        .collect())
 }
 
 impl Default for PortfolioAnalyzer {
@@ -211,7 +233,38 @@ impl PortfolioAnalyzer {
 
         self.add_positions(positions);
 
-        match Self::calculate_account_returns(account) {
+        let events = account.events();
+        let flows = match reported_flows(account, &events) {
+            Ok(flows) => flows,
+            Err(e) => {
+                self.account_balances.clear();
+                self.account_balances_starting.clear();
+                log::error!("Cannot verify transfers for {}: {e}", account.id());
+                return;
+            }
+        };
+        let mut daily_flows = BTreeMap::new();
+
+        for (_, at, amount) in flows {
+            let day = at.floor(DurationNanos::from_days(1));
+            let net = daily_flows
+                .entry(day)
+                .or_insert_with(|| Money::zero(amount.currency));
+            let Some((total, adjusted)) = net.checked_add(amount).zip(
+                self.account_balances
+                    .get(&amount.currency)
+                    .and_then(|balance| balance.checked_sub(amount)),
+            ) else {
+                self.account_balances.clear();
+                self.account_balances_starting.clear();
+                log::error!("Cannot adjust transfers for {}", account.id());
+                return;
+            };
+            *net = total;
+            self.account_balances.insert(amount.currency, adjusted);
+        }
+
+        match Self::calculate_account_returns(account, events, &daily_flows) {
             Ok(Some(account_returns)) => {
                 self.portfolio_returns = account_returns;
                 self.sync_returns_alias();
@@ -258,6 +311,22 @@ impl PortfolioAnalyzer {
         portfolio_snapshots: impl IntoIterator<Item = &'a PortfolioSnapshot>,
         recorded_realized_pnls: AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>>,
     ) -> Self {
+        if accounts
+            .iter()
+            .any(|account| ReportedCashTransfers::present(account.events_ref()))
+        {
+            return Self::try_from_accounts_with_snapshots(
+                accounts,
+                positions,
+                position_snapshots,
+                portfolio_snapshots,
+                recorded_realized_pnls,
+            )
+            .unwrap_or_else(|e| {
+                log::error!("Cannot analyze reported transfers: {e}");
+                Self::default()
+            });
+        }
         let (mut analyzer, account_ids, _, invalid_totals) = Self::build_from_accounts(
             accounts,
             positions,
@@ -333,13 +402,29 @@ impl PortfolioAnalyzer {
 
         balance_result?;
         let mut flows = AHashMap::new();
+        let mut reported = Vec::new();
+        let mut reporting_accounts = IndexSet::new();
 
-        for (account_id, at, amount) in transfers {
-            if !account_ids.contains(&account_id) {
+        for account in accounts {
+            if ReportedCashTransfers::present(account.events_ref()) {
+                reporting_accounts.insert(account.id());
+                reported.extend(reported_flows(account, account.events_ref())?);
+            }
+        }
+
+        let external = transfers.into_iter().map(|(id, at, amount)| {
+            if !account_ids.contains(&id) || reporting_accounts.contains(&id) {
                 return Err(CorrectnessError::PredicateViolation {
-                    message: format!("Unknown transfer account {account_id}"),
+                    message: format!(
+                        "Unknown transfer account or conflicting transfer source for {id}"
+                    ),
                 });
             }
+            Ok((id, at, amount))
+        });
+
+        for transfer in external.chain(reported.into_iter().map(Ok)) {
+            let (account_id, at, amount) = transfer?;
             let balance = analyzer
                 .account_balances
                 .get_mut(&amount.currency)
@@ -606,8 +691,11 @@ impl PortfolioAnalyzer {
     ///
     /// Multi-currency accounts are not yet supported; the caller silently
     /// receives per-position returns in that case.
-    fn calculate_account_returns(account: &dyn Account) -> CorrectnessResult<Option<Returns>> {
-        let mut events = account.events();
+    fn calculate_account_returns(
+        account: &dyn Account,
+        mut events: Vec<AccountState>,
+        daily_flows: &BTreeMap<UnixNanos, Money>,
+    ) -> CorrectnessResult<Option<Returns>> {
         if events.len() < 2 {
             return Ok(None);
         }
@@ -650,10 +738,7 @@ impl PortfolioAnalyzer {
             daily_balances.insert(day_start, balance.total.as_f64());
         }
 
-        Ok(Self::calculate_daily_returns(
-            &daily_balances,
-            &BTreeMap::new(),
-        ))
+        Ok(Self::calculate_daily_returns(&daily_balances, daily_flows))
     }
 
     fn calculate_snapshot_returns<'a>(
@@ -2223,6 +2308,108 @@ mod tests {
         assert_eq!(analyzer.statistics.len(), 1);
         assert_eq!(stats.len(), 1);
         assert_eq!(stats["Custom"], 3.25);
+    }
+
+    #[rstest]
+    fn test_transfer_purge_preserves_daily_closes_and_invalid_evidence() {
+        use nautilus_core::Params;
+
+        let day = NANOSECONDS_IN_DAY;
+        let statement = |ts, balance| {
+            let mut state = create_account_state(balance, Currency::USD(), ts);
+            let value = ReportedCashTransfers::encode(&state, 1_000_000_000_000).unwrap();
+            state.info = Some(Params::new(
+                [(ReportedCashTransfers::KEY.to_owned(), value)].into(),
+            ));
+            state
+        };
+        let mut account = CashAccount::new(statement(day, 1000.0), false, false);
+        account.apply(statement(2 * day, 1050.0)).unwrap();
+        account.apply(statement(2 * day + 1, 1100.0)).unwrap();
+        account.apply(statement(3 * day, 1210.0)).unwrap();
+        account.purge_account_events((4 * day).into(), 0);
+        assert_eq!(account.events().len(), 3);
+        let mut analyzer = PortfolioAnalyzer::new();
+        analyzer.calculate_statistics(&account, &[]);
+        let values = analyzer.portfolio_returns();
+        assert_eq!(values.len(), 2);
+        for value in values.values() {
+            assert!(approx_eq!(f64, *value, 0.1, epsilon = 1e-12));
+        }
+
+        let mut invalid = statement(4 * day, 1210.0);
+        invalid.info = statement(5 * day, 1210.0).info;
+        account.apply(invalid).unwrap();
+        account.apply(statement(4 * day + 1, 1210.0)).unwrap();
+        account.purge_account_events((6 * day).into(), 0);
+        assert_eq!(account.events().len(), 5);
+        assert!(
+            PortfolioAnalyzer::try_from_accounts_with_snapshots(
+                &[AccountAny::Cash(account)],
+                &[],
+                &[],
+                [],
+                AHashMap::new(),
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest]
+    fn test_reported_transfers_preserve_daily_returns_and_account_cash() {
+        use nautilus_core::Params;
+
+        let currency = Currency::USD();
+        let day = NANOSECONDS_IN_DAY;
+        let statement = |ts, balance, funding| {
+            let mut state = create_account_state(balance, currency, ts);
+            let value = ReportedCashTransfers::encode(&state, funding).unwrap();
+            state.info = Some(Params::new(
+                [(ReportedCashTransfers::KEY.to_owned(), value)].into(),
+            ));
+            state
+        };
+        let mut account = CashAccount::new(statement(day, 1000.0, 1_000_000_000_000), false, false);
+        account
+            .apply(statement(2 * day, 1500.0, 1_500_000_000_000))
+            .unwrap();
+        account
+            .apply(statement(3 * day, 1450.0, 1_300_000_000_000))
+            .unwrap();
+        let mut analyzer = PortfolioAnalyzer::new();
+        analyzer.calculate_statistics(&account, &[]);
+        let values: Vec<_> = analyzer.portfolio_returns().values().copied().collect();
+        assert_eq!(values.len(), 2);
+        assert!(approx_eq!(f64, values[0], 0.0, epsilon = 1e-12));
+        assert!(approx_eq!(f64, values[1], 0.1, epsilon = 1e-12));
+        let pnl = analyzer.total_pnl(Some(&currency), None).unwrap();
+        assert!(approx_eq!(f64, pnl, 150.0, epsilon = 1e-12));
+        assert_eq!(account.balances_total()[&currency], Money::from("1450 USD"));
+        let id = account.id();
+        assert!(
+            PortfolioAnalyzer::try_from_accounts_with_transfers(
+                &[AccountAny::Cash(account.clone())],
+                &[],
+                &[],
+                [],
+                AHashMap::new(),
+                [(id, (2 * day).into(), Money::from("500 USD"))],
+            )
+            .is_err()
+        );
+        let mut bad = statement(4 * day, 1450.0, 1_300_000_000_000);
+        bad.info = None;
+        account.apply(bad).unwrap();
+        assert!(
+            PortfolioAnalyzer::try_from_accounts_with_snapshots(
+                &[AccountAny::Cash(account)],
+                &[],
+                &[],
+                [],
+                AHashMap::new(),
+            )
+            .is_err()
+        );
     }
 
     #[rstest]

@@ -988,7 +988,7 @@ impl TBankReconciliationClient {
             Some(currency),
         );
 
-        history.attach_dividends(&mut account)?;
+        history.attach_cash_postings(&mut account)?;
         if let Some((inventory, max_age)) = observation {
             history.attach_bond_values(&mut account, &self.instruments, inventory, max_age, &[])?;
         }
@@ -2637,7 +2637,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )?;
 
             if production && let Some(state) = event.as_mut() {
-                history.attach_dividends(state)?;
+                history.attach_cash_postings(state)?;
                 history.attach_bond_values(
                     state,
                     &self.instruments,
@@ -2729,7 +2729,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 true,
             )?
             .context("missing startup bond event")?;
-            history.attach_dividends(&mut event)?;
+            history.attach_cash_postings(&mut event)?;
             history.attach_bond_values(
                 &mut event,
                 &self.instruments,

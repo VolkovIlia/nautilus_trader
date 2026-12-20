@@ -3987,6 +3987,68 @@ mod serial_tests {
         assert_entirely_equal(account_result.unwrap(), account);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_reported_transfers_recover_after_cache_reconnect() {
+        const CHILD: &str = "NAUTILUS_POSTGRES_REPORTED_TRANSFERS_CHILD";
+
+        if std::env::var_os(CHILD).is_some() {
+            check_reported_transfer_recovery().await;
+            return;
+        }
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.env(CHILD, "1");
+        run_postgres_test_in_schema(
+            command,
+            stringify!(test_reported_transfers_recover_after_cache_reconnect),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn check_reported_transfer_recovery() {
+        use nautilus_model::financial::ReportedCashTransfers;
+
+        let trader = TraderId::from(format!("CASH-FLOW-{}", UUID4::new()));
+        let mut writer = get_test_pg_cache_database_for_trader(trader).await.unwrap();
+        let statement = |ts: u64, balance: &str, funding| {
+            let mut state = cash_account_state_million_usd(balance, "0 USD", balance);
+            state.ts_event = ts.into();
+            state.ts_init = state.ts_event;
+            let value = ReportedCashTransfers::encode(&state, funding).unwrap();
+            state.with_info(Some(Params::new(indexmap! {
+                ReportedCashTransfers::KEY.to_owned() => value,
+            })))
+        };
+        let open = 1_800_000_000_000_000_001;
+        let initial = statement(open, "1000 USD", 1_000_000_000_000);
+        let mut account = AccountAny::Cash(CashAccount::new(initial, false, false));
+        writer.add_currency(&Currency::USD()).unwrap();
+        writer.add_account(&account).unwrap();
+        for update in [
+            statement(open + 1, "1200 USD", 1_200_000_000_000),
+            statement(open + 2, "1160 USD", 1_150_000_000_000),
+            statement(open + 3, "1160 USD", 1_150_000_000_000),
+        ] {
+            account.apply(update).unwrap();
+            writer.update_account(&account).unwrap();
+        }
+        writer.close().unwrap();
+
+        let mut reader = get_test_pg_cache_database_for_trader(trader).await.unwrap();
+        let restored = reader.load_account(&account.id()).await.unwrap().unwrap();
+        reader.close().unwrap();
+        let events = restored.events();
+        assert_eq!(
+            serde_json::to_value(&events).unwrap(),
+            serde_json::to_value(account.events()).unwrap()
+        );
+        assert_eq!(
+            ReportedCashTransfers::changes(account.id(), &events).unwrap(),
+            vec![(1, Money::from("200 USD")), (2, Money::from("-50 USD"))],
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_account_info_round_trip() {
         let mut pg_cache = get_test_pg_cache_database().await.unwrap();
