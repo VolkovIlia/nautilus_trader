@@ -869,6 +869,10 @@ impl SandboxOrderClient {
         state: crate::private_stream::PrivateOrderState,
     ) -> anyhow::Result<()> {
         self.journal.require_consistent_executions()?;
+        if let Some(request) = self.journal.private_cancel_recheck(&state) {
+            self.recover(request).await?;
+        }
+
         if let Err(e) = self.journal.observe_private_state(state)
             && !Box::pin(self.recheck_immediate_cancellation()).await?
         {

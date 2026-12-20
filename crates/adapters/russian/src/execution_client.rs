@@ -137,6 +137,14 @@ pub(crate) fn publish_execution_facts(
     if facts.is_empty() {
         return Ok(());
     }
+    send_execution_facts(client_id, facts, sender)
+}
+
+fn send_execution_facts(
+    client_id: ClientId,
+    facts: Vec<ExecutionFillFact>,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
     let batch = ExecutionFactBatch { client_id, facts };
     batch.validate()?;
     sender
@@ -145,6 +153,43 @@ pub(crate) fn publish_execution_facts(
         ))))
         .map_err(|_| anyhow::anyhow!("execution fact receiver closed"))?;
     Ok(())
+}
+
+// The final cancellation report must wait for actual costs. A complete
+// authenticated trade prefix can update exposure while the fee is unknown.
+pub(crate) fn publish_cancel_facts_before_fee(
+    owner: &SandboxOrderClient,
+    request: UUID4,
+    verified: &VerifiedInstrument,
+    client_id: ClientId,
+    cached: Option<(&OrderAny, TraderId)>,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<bool> {
+    let journal = owner.journal();
+    let obs = journal
+        .latest(request)
+        .context("missing cancellation observation")?;
+
+    if obs.status != crate::orders::BrokerOrderStatus::Cancelled
+        || obs.lots_executed == 0
+        || obs.actual_commission.is_some()
+        || !journal.has_cancel_intent(request)
+        || journal.matched_costs(request).is_some()
+    {
+        return Ok(false);
+    }
+    let intent = journal.order(request).context("missing canceled order")?;
+    let report = crate::reports::order_report(owner.account_id()?, intent, obs)?;
+    let facts = owner.retained_execution_facts(request, verified)?;
+    if let Some((order, trader)) = cached {
+        if crate::recovery::verify_unsettled_fact_prefix(order, trader, &report, &facts)? {
+            return Ok(true);
+        }
+    } else {
+        crate::recovery::broker_fact_prefix(&report, &facts)?;
+    }
+    send_execution_facts(client_id, facts, sender)?;
+    Ok(true)
 }
 
 // A fresh submission needs the broker's acceptance before the authoritative
@@ -1050,14 +1095,24 @@ impl TBankReconciliationClient {
         self.tasks.spawn(async move {
             let _reservation = reservation;
             let work = async {
-                let mut owner = inner.lock().await;
-                let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
+                let targets = {
+                    let mut owner = inner.lock().await;
+                    dispatch
+                        .cancel_orders(&mut owner, commands, &sender)
+                        .await?
+                };
 
-                for (command_id, id) in plan {
+                // Queued single-order cancellations get a turn before expensive
+                // operation and fee lookups. Recheck ownership after each wait.
+                for id in targets {
                     let result = async {
-                        if let Err(e) = dispatch.cancel(&mut owner, command_id, id, &sender).await {
-                            log::warn!("T-Bank cancellation needs reconciliation: {e:#}");
-                        }
+                        let mut owner = inner.lock().await;
+                        let journal = owner.journal();
+                        let order = journal.order(id).context("missing cancellation target")?;
+                        anyhow::ensure!(
+                            journal.current_query_request(order.client_order_id(), None)? == id,
+                            "cancellation target superseded during reconciliation"
+                        );
                         // A timeout or lost acknowledgement is not proof of cancellation.
                         let obs = owner.recover(id).await?;
                         let order = owner
@@ -1076,6 +1131,17 @@ impl TBankReconciliationClient {
                                 false,
                                 &sender,
                             );
+                        }
+
+                        if publish_cancel_facts_before_fee(
+                            &owner,
+                            id,
+                            &verified,
+                            source_client,
+                            None,
+                            &sender,
+                        )? {
+                            return Ok(());
                         }
                         let fills = owner
                             .fills_for_observation(account, id, &obs, &verified, pages)
@@ -2034,6 +2100,9 @@ impl ExecutionClient for TBankReconciliationClient {
                         let accept=cached.as_ref().is_some_and(|order| order.status()==OrderStatus::Submitted);
                         publish_partial(report,ExecutionFactBatch{client_id:source_client,facts},accept,&sender)?;
                         return Ok::<_,anyhow::Error>(None);
+                    }
+                    if publish_cancel_facts_before_fee(&owner,id,&verified,source_client,cached.as_ref().map(|order| (order,cmd.trader_id)),&sender)? {
+                        return Ok(None);
                     }
                     let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
                     if obs.lots_executed>0{
@@ -4333,6 +4402,149 @@ mod tests {
             rx.try_recv().unwrap(),
             ExecutionEvent::Report(ExecutionReport::Facts(_))
         ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn cancelled_partial_reports_only_verified_trades_until_fees_arrive(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] sparse: bool,
+    ) {
+        use nautilus_model::{events::OrderFilled, financial::ExactMoney, reports::FillCommission};
+
+        use crate::{
+            orders::{BrokerFillStage, BrokerOrderStatus},
+            recovery::tests::{reopen_working, working_journal, working_pair},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = working_journal(&path, production);
+        let pair = working_pair(&mut journal, true);
+        let (id, cached) = &pair.snapshots[0];
+        let verified = &pair.instruments[0];
+        let client = ClientId::from("TBANK");
+        journal.admit_cancel(UUID4::new(), *id, 14.into()).unwrap();
+        let mut obs = journal.latest(*id).unwrap().clone();
+        obs.status = BrokerOrderStatus::Cancelled;
+        obs.observed_at = 17.into();
+        obs.lots_executed = 1;
+        if !sparse {
+            obs.stages.push(BrokerFillStage {
+                trade_id: "TRADE-CANCEL".into(),
+                lots: 1,
+                price: ExactMoney {
+                    currency: Currency::RUB(),
+                    amount_nanos: 100_250_000_000,
+                },
+                execution_at: 15.into(),
+            });
+        }
+        journal.observe(obs.clone()).unwrap();
+        drop(journal);
+
+        let owner = reopen_working(&path, production, cached.strategy_id(), 2);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let publish = |order: Option<&OrderAny>| {
+            publish_cancel_facts_before_fee(
+                &owner,
+                *id,
+                verified,
+                client,
+                order.map(|native| (native, cached.trader_id())),
+                &sender,
+            )
+        };
+        assert!(publish(Some(&pair.snapshots[1].1)).is_err());
+        assert!(rx.try_recv().is_err());
+
+        for snapshot in [None, Some(cached)] {
+            if sparse {
+                assert!(publish(snapshot).is_err());
+            } else {
+                assert!(publish(snapshot).unwrap());
+                let ExecutionEvent::Report(ExecutionReport::Facts(batch)) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected only retained trade facts");
+                };
+                assert_eq!(batch.client_id, client);
+                assert_eq!(batch.facts.len(), 1);
+                let trade = &batch.facts[0];
+                assert_eq!(trade.client_order_id, Some(cached.client_order_id()));
+                assert_eq!(trade.trade_id.as_str(), "TRADE-CANCEL");
+                assert_eq!(trade.last_qty, Quantity::from(10));
+                assert_eq!(trade.last_px, Price::from("100.25"));
+                assert_eq!(trade.commission, FillCommission::Unknown);
+
+                let mut applied = cached.clone();
+                let fill = OrderFilled::new(
+                    cached.trader_id(),
+                    cached.strategy_id(),
+                    trade.instrument_id,
+                    cached.client_order_id(),
+                    trade.venue_order_id,
+                    trade.account_id,
+                    trade.trade_id,
+                    trade.order_side,
+                    cached.order_type(),
+                    trade.last_qty,
+                    trade.last_px,
+                    Currency::RUB(),
+                    trade.liquidity_side,
+                    UUID4::new(),
+                    trade.ts_event,
+                    trade.ts_init,
+                    true,
+                    None,
+                    None,
+                    None,
+                );
+                applied.apply(OrderEventAny::Filled(fill)).unwrap();
+                assert!(publish(Some(&applied)).unwrap());
+                assert!(
+                    publish_cancel_facts_before_fee(
+                        &owner,
+                        *id,
+                        verified,
+                        client,
+                        Some((cached, TraderId::from("OTHER-001"))),
+                        &sender,
+                    )
+                    .is_err()
+                );
+            }
+            assert!(rx.try_recv().is_err());
+        }
+        assert!(owner.journal().matched_costs(*id).is_none());
+        drop(owner);
+
+        // Even a reported zero must pass the normal terminal cost checks.
+        let mut journal = OrderJournal::reopen_scoped(
+            &path,
+            "account",
+            production.then_some(cached.instrument_id()),
+        )
+        .unwrap();
+        obs.actual_commission = Some(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 0,
+        });
+        obs.observed_at = 18.into();
+        journal.observe(obs).unwrap();
+        drop(journal);
+        let owner = reopen_working(&path, production, cached.strategy_id(), 2);
+        assert!(
+            !publish_cancel_facts_before_fee(
+                &owner,
+                *id,
+                verified,
+                client,
+                Some((cached, cached.trader_id())),
+                &sender
+            )
+            .unwrap()
+        );
         assert!(rx.try_recv().is_err());
     }
 

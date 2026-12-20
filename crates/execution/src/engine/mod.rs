@@ -3017,10 +3017,22 @@ impl ExecutionEngine {
                 return;
             };
 
-            if !matches!(
-                order.status(),
-                OrderStatus::Accepted | OrderStatus::PartiallyFilled
-            ) || cache.client_id(&order_id) != Some(&client_id)
+            // A cancellation can race a genuine trade. Only a client with
+            // durable facts may advance the accepted order before fees arrive.
+            let eligible = match order.status() {
+                OrderStatus::Accepted | OrderStatus::PartiallyFilled => true,
+                OrderStatus::PendingCancel => {
+                    order.ts_accepted().is_some()
+                        && self
+                            .clients
+                            .get(&client_id)
+                            .is_some_and(|client| client.requires_durable_execution_facts())
+                }
+                _ => false,
+            };
+
+            if !eligible
+                || cache.client_id(&order_id) != Some(&client_id)
                 || order.account_id() != Some(fact.account_id)
                 || order.instrument_id() != fact.instrument_id
                 || order.venue_order_id() != Some(fact.venue_order_id)
@@ -9898,6 +9910,8 @@ mod tests {
         #[case] gated: bool,
         #[case] oms: OmsType,
         #[case] applied: bool,
+        #[values(false, true)] pending_cancel: bool,
+        #[values(40, 100)] units: u64,
     ) {
         use nautilus_model::reports::{ExecutionFillFact, FillCommission};
 
@@ -9929,13 +9943,33 @@ mod tests {
             .claim_order_clients(&[(order_id, client_id)])
             .unwrap();
         let at = engine.cache.borrow().order(&order_id).unwrap().ts_last();
+        if pending_cancel {
+            let order = engine.cache.borrow().order(&order_id).unwrap().cloned();
+            let pending = OrderPendingCancel::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order_id,
+                Some(account_id),
+                UUID4::new(),
+                at,
+                at,
+                false,
+                order.venue_order_id(),
+            );
+            engine
+                .cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::PendingCancel(pending))
+                .unwrap();
+        }
         let mut fact = ExecutionFillFact {
             account_id,
             instrument_id: instrument.id(),
             venue_order_id: VenueOrderId::from("V-NACK"),
             trade_id: TradeId::from("T-DEFERRED"),
             order_side: OrderSide::Buy,
-            last_qty: Quantity::from(40),
+            last_qty: Quantity::from(units),
             last_px: Price::from("1.00000"),
             commission: FillCommission::Unknown,
             liquidity_side: LiquiditySide::Taker,
@@ -9970,6 +10004,29 @@ mod tests {
         }
         assert_eq!(state, ExecutionFactApplicationState::FeePending);
         assert_eq!(observe(&mut engine, &fact), state);
+        let expected = if units == 100 {
+            OrderStatus::Filled
+        } else if pending_cancel {
+            OrderStatus::PendingCancel
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+        {
+            let cache = engine.cache.borrow();
+            let order = cache.order(&order_id).unwrap();
+            assert_eq!(order.status(), expected);
+            assert_eq!(
+                order.has_pending_cancel_command(),
+                pending_cancel && units < 100
+            );
+            assert_eq!(order.filled_qty(), fact.last_qty);
+            assert!(order.commissions().is_empty());
+            let position = cache
+                .position(cache.position_id(&order_id).unwrap())
+                .unwrap();
+            assert_eq!(position.quantity, fact.last_qty);
+            assert!(position.commissions().is_empty());
+        }
         fact.commission = FillCommission::Final(Money::from("0.12 USD"));
         fact.ts_init = (at.as_u64() + 1).into();
 
@@ -9981,8 +10038,13 @@ mod tests {
             let cache = engine.cache.borrow();
             let order = cache.order(&order_id).unwrap();
             assert_eq!(order.filled_qty(), fact.last_qty);
-            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(order.status(), expected);
             assert_eq!(order.trade_ids().len(), 1);
+            let position = cache
+                .position(cache.position_id(&order_id).unwrap())
+                .unwrap();
+            assert_eq!(position.quantity, fact.last_qty);
+            assert_eq!(position.commissions(), vec![Money::from("0.12 USD")]);
             let account = cache.account(&account_id).unwrap();
             assert_eq!(
                 account.balance(None).unwrap().total,

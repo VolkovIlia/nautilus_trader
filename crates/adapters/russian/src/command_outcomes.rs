@@ -187,7 +187,26 @@ pub(crate) struct Dispatch {
 }
 
 impl Dispatch {
-    pub(crate) async fn admit_cancels(
+    // Send all admitted cancellations before settling any individual order.
+    // A failed RPC still needs an independent broker status read.
+    pub(crate) async fn cancel_orders(
+        &self,
+        owner: &mut SandboxOrderClient,
+        commands: Vec<CancelOrder>,
+        sender: &EventSender<ExecutionEvent>,
+    ) -> anyhow::Result<Vec<UUID4>> {
+        let plan = self.admit_cancels(owner, commands, sender).await?;
+        let mut targets = Vec::with_capacity(plan.len());
+        for (command, target) in plan {
+            if let Err(e) = self.cancel(owner, command, target, sender).await {
+                log::warn!("T-Bank cancellation needs reconciliation: {e:#}");
+            }
+            targets.push(target);
+        }
+        Ok(targets)
+    }
+
+    async fn admit_cancels(
         &self,
         owner: &SandboxOrderClient,
         commands: Vec<CancelOrder>,
@@ -210,7 +229,7 @@ impl Dispatch {
         admission
     }
 
-    pub(crate) async fn cancel(
+    async fn cancel(
         &self,
         owner: &mut SandboxOrderClient,
         command: UUID4,

@@ -1354,11 +1354,23 @@ pub(crate) fn verify_active_fact_prefix(
     report: &OrderStatusReport,
     facts: &[ExecutionFillFact],
 ) -> anyhow::Result<bool> {
-    verify_order_report_identity(order, trader, report)?;
     anyhow::ensure!(
         report.order_status.is_open(),
         "active recovery requires an open broker order"
     );
+    let applied = verify_unsettled_fact_prefix(order, trader, report, facts)?;
+    Ok(applied && order.status() == report.order_status)
+}
+
+// A canceled remainder can be confirmed before the last trade's fee.
+// Verify economic progress separately from the native lifecycle status.
+pub(crate) fn verify_unsettled_fact_prefix(
+    order: &OrderAny,
+    trader: TraderId,
+    report: &OrderStatusReport,
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<bool> {
+    verify_order_report_identity(order, trader, report)?;
     anyhow::ensure!(
         !order.is_closed(),
         "closed native order conflicts with active broker order"
@@ -1389,7 +1401,6 @@ pub(crate) fn verify_active_fact_prefix(
     );
     Ok(by_id.is_empty()
         && order.filled_qty() == report.filled_qty
-        && order.status() == report.order_status
         && order.venue_order_id() == Some(report.venue_order_id))
 }
 

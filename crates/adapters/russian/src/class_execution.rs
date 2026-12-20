@@ -1920,22 +1920,12 @@ impl ClassExecutionClient {
                         );
                         vec![ClassPublication::Query(request, cached)]
                     }
-                    ClassOrderAction::Cancel(commands, dispatch) => {
-                        let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
-                        let mut requests = Vec::with_capacity(plan.len());
-
-                        // Finish the batch before reconciling the remaining reservations.
-                        // Reconcile even after a lost reply.
-                        for (command, request) in plan {
-                            if let Err(e) =
-                                dispatch.cancel(&mut owner, command, request, &sender).await
-                            {
-                                log::warn!("T-Bank class cancellation needs reconciliation: {e:#}");
-                            }
-                            requests.push(ClassPublication::Cancel(request));
-                        }
-                        requests
-                    }
+                    ClassOrderAction::Cancel(commands, dispatch) => dispatch
+                        .cancel_orders(&mut owner, commands, &sender)
+                        .await?
+                        .into_iter()
+                        .map(ClassPublication::Cancel)
+                        .collect(),
                 };
 
                 for publication in requests {

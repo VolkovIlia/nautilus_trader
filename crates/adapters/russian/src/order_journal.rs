@@ -1970,6 +1970,36 @@ impl OrderJournal {
         })
     }
 
+    // A sandbox cancellation may arrive before the cancellation worker's
+    // status read. The unary clock can identify a candidate for another read,
+    // but only the terminal observation below can authorize a different clock.
+    pub(crate) fn private_cancel_recheck(&self, state: &PrivateOrderState) -> Option<UUID4> {
+        if self.production_instrument.is_some()
+            || state.status != crate::orders::BrokerOrderStatus::Cancelled
+            || state.account != self.account
+        {
+            return None;
+        }
+        let prior = self.private_state(&state.venue_order_id)?;
+        if state.creation_matches(prior, None) {
+            return None;
+        }
+        let request = self.request_for_venue(&state.venue_order_id)?;
+        let observation = self.latest(request)?;
+        if !self.has_cancel_intent(request)
+            || observation.status.is_terminal()
+            || observation.venue_order_id != state.venue_order_id
+            || observation.lots_executed > state.executed
+            || state.received_at < observation.observed_at
+        {
+            return None;
+        }
+        state.validate().ok()?;
+        state.matches_order(self.order(request)?).ok()?;
+        state.follows(prior, observation.order_date).ok()?;
+        Some(request)
+    }
+
     fn confirmed_private_cancellation_date(&self, state: &PrivateOrderState) -> Option<UnixNanos> {
         let request = self.request_for_venue(&state.venue_order_id)?;
         let observation = self.latest(request)?;
@@ -5337,6 +5367,106 @@ mod tests {
         journal
             .admit_cancel(UUID4::new(), id, 17_u64.into())
             .unwrap();
+    }
+
+    #[rstest::rstest]
+    fn private_cancel_recheck_requires_local_intent_and_exact_creation_clock(
+        #[values(false, true)] production: bool,
+    ) {
+        use crate::{
+            orders::BrokerOrderStatus,
+            recovery::tests::{working_journal, working_pair},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = working_journal(&path, production);
+        let pair = working_pair(&mut journal, true);
+        let id = pair.snapshots[0].0;
+        let mut obs = journal.latest(id).unwrap().clone();
+        let first = PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: obs.venue_order_id.clone(),
+            request_id: Some(id.to_string()),
+            instrument_uid: journal.order(id).unwrap().uid().into(),
+            side: OrderSide::Buy,
+            status: BrokerOrderStatus::New,
+            order_type: 1,
+            time_in_force: 1,
+            lot_size: 10,
+            requested: 2,
+            executed: 0,
+            left: 2,
+            cancelled: 0,
+            created_at: Some(13.into()),
+            completion_at: None,
+            received_at: 14.into(),
+            trades: vec![],
+            provisional: false,
+        };
+        journal.observe_private_state(first.clone()).unwrap();
+        let cancel = PrivateOrderState {
+            status: BrokerOrderStatus::Cancelled,
+            ordinal: 2,
+            created_at: obs.order_date,
+            completion_at: Some(16.into()),
+            received_at: 17.into(),
+            left: 0,
+            cancelled: 2,
+            ..first.clone()
+        };
+        assert_eq!(journal.private_cancel_recheck(&cancel), None);
+        journal.admit_cancel(UUID4::new(), id, 15.into()).unwrap();
+        assert_eq!(
+            journal.private_cancel_recheck(&cancel),
+            (!production).then_some(id)
+        );
+
+        for wrong in [
+            PrivateOrderState {
+                created_at: first.created_at,
+                ..cancel.clone()
+            },
+            PrivateOrderState {
+                created_at: Some(11.into()),
+                ..cancel.clone()
+            },
+            PrivateOrderState {
+                request_id: None,
+                ..cancel.clone()
+            },
+            PrivateOrderState {
+                request_id: Some(UUID4::new().to_string()),
+                ..cancel.clone()
+            },
+            PrivateOrderState {
+                account: "other".into(),
+                ..cancel.clone()
+            },
+        ] {
+            assert!(journal.private_cancel_recheck(&wrong).is_none());
+        }
+        assert!(journal.observe_private_state(cancel.clone()).is_err());
+        assert_eq!(journal.private_state(&obs.venue_order_id), Some(&first));
+        obs.status = BrokerOrderStatus::Cancelled;
+        obs.observed_at = 18.into();
+        journal.observe(obs.clone()).unwrap();
+        assert!(journal.private_cancel_recheck(&cancel).is_none());
+        journal.observe_private_state(cancel).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen_scoped(
+            &path,
+            "account",
+            production.then_some(pair.instruments[0].manifest.mapping.instrument),
+        )
+        .unwrap();
+        let retained = journal.private_state(&obs.venue_order_id).unwrap();
+        assert_eq!(retained.created_at, first.created_at);
+        assert_eq!(retained.status, BrokerOrderStatus::Cancelled);
     }
 
     #[rstest::rstest]

@@ -778,6 +778,12 @@ impl AutoRecovery {
                             }
                             return Ok::<(),anyhow::Error>(());
                         }
+                        anyhow::ensure!(health.is_current(financial_source),"private generation changed during cancellation recovery");
+                        if crate::execution_client::publish_cancel_facts_before_fee(
+                            &owner,*id,verified,client_id,Some((cached,trader)),&sender,
+                        )? {
+                            return Ok(());
+                        }
                         let fills=owner.fills_for_observation(account,*id,&obs,verified,pages).await?;
                         let (complete,fee_pending)=evidence.preflight_terminal_report(cached,trader,&report,&fills)?;
                         anyhow::ensure!(health.is_current(financial_source),"private generation changed during order recovery");

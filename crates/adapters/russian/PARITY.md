@@ -1016,6 +1016,25 @@ new command ID arrives. It does not send a second cancellation or infer
 a denial from a missing response. Broker cancellations commit individually.
 A timeout can leave some orders working until reconciliation.
 
+Both clients attempt the remaining cancellations in an admitted batch
+before looking up final trades and commissions. The cash client releases
+the journal lock between dispatch and reconciliation so queued commands
+can proceed. Each subsequent status read checks the current order identity.
+
+An accepted order awaiting cancellation can still receive a trade. With
+durable execution facts, the native execution engine can reflect confirmed
+quantity before the commission arrives. A partial fill preserves the
+pending cancellation. A full fill closes the order. For a cash cancellation
+with a complete trade history and no reported fee, the adapter publishes
+the verified trades and withholds the terminal order report until costs
+are matched. Missing trade details never produce an inferred fill.
+
+The sandbox can timestamp cancellation with the REST creation time before
+the client receives a terminal REST status. For a known cancellation with
+matching request and venue IDs, the client queries that order immediately.
+The journal still requires the exact creation timestamp, terminal status
+and executed quantity. A discrepancy invalidates the stream generation.
+
 The sandbox cash client checks for order changes every second. A new
 broker status, execution, commission or confirmed replacement brings
 forward the next reconciliation. Duplicate observations leave the normal
