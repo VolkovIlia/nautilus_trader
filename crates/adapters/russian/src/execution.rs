@@ -418,7 +418,8 @@ impl SandboxOrderClient {
             self.bond_reference(verified.manifest.mapping.instrument, at, Some(command_at))?;
         anyhow::ensure!(
             verified.bond_accrued()? == reference.bond_accrued()?
-                && verified.production_bond_nominal()? == reference.production_bond_nominal()?
+                && verified.production_bond_order_nominal()?
+                    == reference.production_bond_order_nominal()?
                 && verified.terms_id == reference.terms_id,
             "bond reference changed after risk admission"
         );

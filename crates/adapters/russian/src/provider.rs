@@ -488,6 +488,17 @@ impl VerifiedInstrument {
         Ok(())
     }
 
+    // A current nominal equal to the original amount does not rule out
+    // indexation. Require explicit evidence for new exposure and repricing,
+    // without blocking reconciliation of older orders.
+    pub(crate) fn production_bond_order_nominal(&self) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            self.source["instrument"]["indexedNominalFlag"] == false,
+            "production bond order requires an explicitly non-indexed nominal"
+        );
+        self.production_bond_nominal()
+    }
+
     pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
         anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
@@ -866,15 +877,26 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<List
     };
     let details = match family {
         InstrumentFamily::Currency => row["nominal"]["currency"].clone(),
-        InstrumentFamily::Bond => json!([
-            row["placementDate"],
-            row["maturityDate"],
-            row["perpetualFlag"],
-            row["amortizationFlag"],
-            row["floatingCouponFlag"],
-            row["couponQuantityPerYear"],
-            row["bondType"]
-        ]),
+        InstrumentFamily::Bond => {
+            let call: Option<Timestamp> = serde_json::from_value(row["callDate"].clone())?;
+            let spread: Option<Quotation> = serde_json::from_value(row["rateSpreadPct"].clone())?;
+            let spread = spread.as_ref().map(Quotation::decimal).transpose()?;
+            json!([
+                row["placementDate"],
+                row["maturityDate"],
+                row["perpetualFlag"],
+                row["amortizationFlag"],
+                row["floatingCouponFlag"],
+                row["couponQuantityPerYear"],
+                row["bondType"],
+                row["issueKind"],
+                row["indexedNominalFlag"],
+                row["subordinatedFlag"],
+                row["baseTypeName"],
+                call,
+                spread.map(|value| value.normalize().to_string())
+            ])
+        }
         InstrumentFamily::Future => json!([row["basicAsset"], row["assetType"]]),
         InstrumentFamily::Option => json!([
             row["basicAsset"],
@@ -1967,6 +1989,14 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    #[case::indexed("indexedNominalFlag", json!(true))]
+    #[case::subordinated("subordinatedFlag", json!(true))]
+    #[case::issue("issueKind", json!("documentary"))]
+    #[case::call("callDate", json!("2029-01-01T00:00:00Z"))]
+    #[case::base("baseTypeName", json!("different"))]
+    #[case::spread("rateSpreadPct", json!({"units":"2","nano":1}))]
+    #[case::lost_spread("rateSpreadPct", Value::Null)]
+    #[case::bad_spread("rateSpreadPct", json!({"units":"2","nano":-1}))]
     #[case::repayment("amortizationFlag", json!(true))]
     #[case::coupon("floatingCouponFlag", json!(true))]
     #[case::schedule("couponQuantityPerYear", json!(4))]
@@ -1981,6 +2011,12 @@ pub(crate) mod tests {
         row["bondType"] = json!("BOND_TYPE_UNSPECIFIED");
         row["amortizationFlag"] = json!(false);
         row["floatingCouponFlag"] = json!(false);
+        row["indexedNominalFlag"] = json!(false);
+        row["subordinatedFlag"] = json!(false);
+        row["issueKind"] = json!("non_documentary");
+        row["callDate"] = json!("2028-01-01T00:00:00Z");
+        row["baseTypeName"] = json!("fixed");
+        row["rateSpreadPct"] = json!({"units":"2"});
         row["couponQuantityPerYear"] = json!(2);
         row["initialNominal"] = json!({"currency":"rub","units":"1000"});
         row["nominal"] = row["initialNominal"].clone();
@@ -1990,6 +2026,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let id = universe.manifests[0].mapping.instrument;
+        row["rateSpreadPct"] = json!({"units":2,"nano":0});
+        row["callDate"] = json!("2028-01-01T03:00:00+03:00");
         row["aciValue"] = json!({"currency":"rub","units":"4"});
         universe
             .archived_reference(id, json!({"instrument":row}), 11.into())
@@ -2046,6 +2084,30 @@ pub(crate) mod tests {
         }
         let current = reference(&row, 12);
         assert!(original.check_execution_refresh(&current).is_err());
+    }
+
+    #[rstest::rstest]
+    fn production_bond_order_requires_explicit_non_indexed_nominal() {
+        let (mut reference, _) = crate::orders::tests::fixture();
+        reference.manifest.family = InstrumentFamily::Bond;
+        reference.manifest.mapping.lot_size = 1;
+        reference.source = json!({"instrument": {
+            "nominal":{"currency":"rub","units":"1000"},
+            "initialNominal":{"currency":"rub","units":"1000"},
+            "floatingCouponFlag":false,"perpetualFlag":false,"amortizationFlag":false
+        }});
+        let nominal = Decimal::from(1000);
+        assert_eq!(reference.production_bond_nominal().unwrap(), nominal);
+        assert!(reference.production_bond_order_nominal().is_err());
+
+        for flag in [json!(true), json!("false"), Value::Null] {
+            reference.source["instrument"]["indexedNominalFlag"] = flag;
+            assert!(reference.production_bond_order_nominal().is_err());
+        }
+        reference.source["instrument"]["indexedNominalFlag"] = json!(false);
+        assert_eq!(reference.production_bond_order_nominal().unwrap(), nominal);
+        reference.source["instrument"]["amortizationFlag"] = json!(true);
+        assert!(reference.production_bond_order_nominal().is_err());
     }
 
     #[rstest::rstest]

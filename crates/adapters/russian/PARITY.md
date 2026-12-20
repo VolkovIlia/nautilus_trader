@@ -429,7 +429,11 @@ a new listing or change a pinned lot or price grid. Rust clients use
 For a selection built from listings, the provider checks the broker's
 asset UID alongside the FIGI and listing identifiers. It also checks
 share class and nominal, fund investment focus, original bond nominal, bond type,
-amortization, floating coupon flag and coupon frequency. Monetary
+issue form, subordination, indexation, call date, amortization, floating
+coupon flag, coupon frequency, rate basis and spread. Equivalent call
+timestamps and exact spread amounts compare equal across wire formats.
+A change in the reported call date requires review even if the remaining
+cash flows have not yet changed. Monetary
 comparisons use exact amounts and currency codes. A compact legacy share
 response can omit the class marker when neither source specifies an asset
 UID or nominal. Changes in accrued interest and trading availability do

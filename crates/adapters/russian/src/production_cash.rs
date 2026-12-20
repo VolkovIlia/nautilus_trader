@@ -507,7 +507,8 @@ impl TBankClient {
         )?;
 
         if instrument.manifest.family == InstrumentFamily::Bond {
-            order = order.with_production_bond_nominal(instrument.production_bond_nominal()?)?;
+            order =
+                order.with_production_bond_nominal(instrument.production_bond_order_nominal()?)?;
         }
         let order_params = json!({"accountId": account, "instrumentId": order.uid(), "price": order.cash_limit()?});
         let limits = self

@@ -173,7 +173,10 @@ def test_fund_refresh_rejects_revised_focus() -> None:
         )
 
 
-@pytest.mark.parametrize("flag", ["amortizationFlag", "floatingCouponFlag"])
+@pytest.mark.parametrize(
+    "flag",
+    ["amortizationFlag", "floatingCouponFlag", "indexedNominalFlag", "subordinatedFlag"],
+)
 def test_bond_refresh_preserves_repayment_and_coupon_terms(flag: str) -> None:
     """
     Allow current accrual changes while requiring the original contract.
@@ -186,6 +189,8 @@ def test_bond_refresh_preserves_repayment_and_coupon_terms(flag: str) -> None:
         "placementDate": "1970-01-01T00:00:00.000000001Z",
         "maturityDate": "1971-01-01T00:00:00Z",
         "amortizationFlag": False,
+        "indexedNominalFlag": False,
+        "subordinatedFlag": False,
         "floatingCouponFlag": False,
     }
     provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)

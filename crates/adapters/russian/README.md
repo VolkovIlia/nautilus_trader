@@ -497,7 +497,11 @@ journal anchor or in Python's `order_scope`. Keep historical issues in
 the reconciliation inventory even after removing them from the order scope.
 Each order may contain multiple whole securities, subject to the issue's
 order and position limits. Each lot must contain one security. The selected
-bonds require fixed coupons, a fixed RUB nominal and no amortization. Nautilus uses clean percentage prices for
+bonds require fixed coupons, a fixed RUB nominal and no amortization.
+Order previews, submissions and replacements require an explicit
+`indexedNominalFlag=false` even if current and initial nominal values
+agree. This additional check does not apply to historical reconciliation.
+Nautilus uses clean percentage prices for
 orders and positions, including `max_price` and `min_sell_price` in the
 production cycle. The adapter sends the clean RUB equivalent to the
 broker cost and capacity endpoints, and verifies clean consideration,
