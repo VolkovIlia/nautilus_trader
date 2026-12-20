@@ -147,6 +147,32 @@ def test_share_refresh_rejects_revised_security_terms(field: str, replacement: o
         )
 
 
+def test_fund_refresh_rejects_revised_focus() -> None:
+    """
+    Reject a different investment focus under an unchanged fund listing.
+    """
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "TESTFUND",
+        "classCode": "TQBR",
+        "focusType": "fixed_income",
+        "lot": 1,
+    }
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["fund", row]]), 100)
+    instrument_id = provider.mappings[0][0]
+    updated = row | {"buyAvailableFlag": False}
+    assert (
+        provider.load_reference(instrument_id, json.dumps({"instrument": updated}), 101).id
+        == instrument_id
+    )
+
+    with pytest.raises(ValueError, match="conflicts with catalog listing"):
+        provider.load_reference(
+            instrument_id,
+            json.dumps({"instrument": row | {"focusType": "equity"}}),
+            102,
+        )
+
+
 @pytest.mark.parametrize("flag", ["amortizationFlag", "floatingCouponFlag"])
 def test_bond_refresh_preserves_repayment_and_coupon_terms(flag: str) -> None:
     """

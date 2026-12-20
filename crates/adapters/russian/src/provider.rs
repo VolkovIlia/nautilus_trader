@@ -464,9 +464,7 @@ impl VerifiedInstrument {
             "execution reference predates original verification"
         );
         anyhow::ensure!(
-            listing_details(family, original)? == listing_details(family, row)?
-                && original["isin"] == row["isin"]
-                && (family != InstrumentFamily::Fund || original["focusType"] == row["focusType"]),
+            listing_details(family, original)? == listing_details(family, row)?,
             "broker definition conflicts with verified execution reference"
         );
         Ok(())
@@ -846,6 +844,7 @@ fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<V
 // These fields affect the native definition but are absent from MoneyTerms.
 #[derive(Clone, Debug, PartialEq)]
 struct ListingDetails {
+    isin: Option<String>,
     figi: Option<String>,
     asset_uid: Option<String>,
     contract: Value,
@@ -885,9 +884,10 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<List
             row["strikePrice"]
         ]),
         InstrumentFamily::Share => row["shareType"].clone(),
-        InstrumentFamily::Fund => Value::Null,
+        InstrumentFamily::Fund => row["focusType"].clone(),
     };
     Ok(ListingDetails {
+        isin: row["isin"].as_str().map(str::to_owned),
         figi: row["figi"]
             .as_str()
             .filter(|v| !v.is_empty())
@@ -1796,6 +1796,37 @@ pub(crate) mod tests {
         universe
             .load_reference(item.manifest.mapping.instrument, item.source, 5.into())
             .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case("isin", json!("RU0000000000"))]
+    #[case("isin", Value::Null)]
+    #[case("focusType", json!("equity"))]
+    #[case("focusType", Value::Null)]
+    fn manifest_refresh_pins_fund_identity_and_focus(#[case] field: &str, #[case] change: Value) {
+        let mut selected = manifest();
+        selected.family = InstrumentFamily::Fund;
+        selected.isin = None;
+        let universe = TBankInstrumentUniverse::new(
+            vec![selected.clone()],
+            Arc::new(TermsBook::new(vec![terms()]).unwrap()),
+        )
+        .unwrap();
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["focusType"] = json!("fixed_income");
+        row["isin"] = json!("RU0000000001");
+        let reference = |row: &Value, time: u64| {
+            verify(json!({"instrument":row}), &selected, &terms(), time.into()).unwrap()
+        };
+        let original = reference(&row, 10);
+        universe.retain_live_details([&original]).unwrap();
+        let worker = universe.clone();
+        row["buyAvailableFlag"] = json!(false);
+        worker.retain_live_details([&reference(&row, 11)]).unwrap();
+        row[field] = change;
+        assert!(worker.retain_live_details([&reference(&row, 12)]).is_err());
+        universe.retain_live_details([&original]).unwrap();
     }
 
     #[rstest::rstest]

@@ -428,7 +428,7 @@ a new listing or change a pinned lot or price grid. Rust clients use
 
 For a selection built from listings, the provider checks the broker's
 asset UID alongside the FIGI and listing identifiers. It also checks
-share class and nominal, and the original bond nominal, bond type,
+share class and nominal, fund investment focus, original bond nominal, bond type,
 amortization, floating coupon flag and coupon frequency. Monetary
 comparisons use exact amounts and currency codes. A compact legacy share
 response can omit the class marker when neither source specifies an asset
@@ -457,7 +457,8 @@ The client never retries the replacement RPC on that basis. A batch can
 finish partially, so inspect each member's native order events.
 
 For explicit manifests without catalog rows, the first successful live
-verification of each instrument establishes these details. Rust universe
+verification of each instrument establishes these details, including the
+observed ISIN even when the manifest omits it. Rust universe
 clones, repeated Python `load` calls, subscription workers and account
 checks using the same selection share that evidence. A failed batch adds
 no new details. Historical replay uses the retained response and dated
