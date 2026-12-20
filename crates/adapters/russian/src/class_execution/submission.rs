@@ -4,7 +4,7 @@ use std::fmt::Debug;
 
 use super::*;
 use crate::{
-    order_list::check_leg,
+    order_list::{ListStop, check_leg, prepare_within_budget},
     orders::{command_time_left, submission_time},
 };
 
@@ -280,6 +280,7 @@ impl ClassExecutionClient {
         };
         drop(cache);
         let batch = Batch {
+            list,
             command_at,
             client: self.client.clone(),
             scope: self.scope.clone(),
@@ -304,6 +305,7 @@ impl ClassExecutionClient {
 }
 
 struct Batch {
+    list: bool,
     command_at: UnixNanos,
     client: TBankClient,
     scope: ClassScope,
@@ -316,19 +318,23 @@ struct Batch {
 }
 
 impl Batch {
-    fn deny(&self, commands: &[Arc<SubmitOrder>]) {
+    fn deny(&self, commands: &[Arc<SubmitOrder>], reason: ListStop) {
         for cmd in commands {
             let at = clock();
-            let event = OrderDenied::new(
-                cmd.trader_id,
-                cmd.strategy_id,
-                cmd.instrument_id,
-                cmd.client_order_id,
-                "T-Bank class admission refused".into(),
-                UUID4::new(),
-                at,
-                at,
-            );
+            let event = if self.list {
+                reason.denial(cmd, at)
+            } else {
+                OrderDenied::new(
+                    cmd.trader_id,
+                    cmd.strategy_id,
+                    cmd.instrument_id,
+                    cmd.client_order_id,
+                    "T-Bank class admission refused".into(),
+                    UUID4::new(),
+                    at,
+                    at,
+                )
+            };
 
             if let Err(e) = send(
                 &self.sender,
@@ -363,26 +369,33 @@ impl Batch {
                     Ok(next) => snapshot = next,
                     Err(e) => {
                         log::warn!("T-Bank list stopped before dispatch: {e:#}");
-                        self.deny(&commands[index..]);
+                        self.deny(&commands[index..], ListStop::classify(&e, ListStop::Sync));
                         return;
                     }
                 }
             }
 
-            let prepared = self
-                .prepare_leg(
+            let prepared = prepare_within_budget(
+                self.list.then_some(self.command_at),
+                clock(),
+                self.scope.max_age_ns,
+                Box::pin(self.prepare_leg(
                     owner,
                     &commands[index..],
                     &snapshot,
                     release_id,
                     entry.as_ref(),
-                )
-                .await;
+                )),
+            )
+            .await;
             let mut order = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
-                    self.deny(&commands[index..]);
+                    self.deny(
+                        &commands[index..],
+                        ListStop::classify(&e, ListStop::Admission),
+                    );
                     return;
                 }
             };
@@ -403,7 +416,10 @@ impl Batch {
                 .await
             {
                 if e.is::<crate::production_risk::AdmissionDenied>() {
-                    self.deny(&commands[index..]);
+                    self.deny(
+                        &commands[index..],
+                        ListStop::classify(&e, ListStop::Admission),
+                    );
                     return;
                 }
                 log::warn!("T-Bank class submission needs recovery: {e:#}");
@@ -429,7 +445,7 @@ impl Batch {
                 self.admission.transition(ClassAdmission::Ready, next);
                 log::warn!("T-Bank class execution requires reconciliation: {e:#}");
                 // Never deny the leg whose dispatch is uncertain.
-                self.deny(&commands[index + 1..]);
+                self.deny(&commands[index + 1..], ListStop::Recovery);
                 return;
             }
         }

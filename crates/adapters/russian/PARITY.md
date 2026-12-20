@@ -2147,7 +2147,10 @@ continuation. Journal recovery works with list submission disabled.
 Broker acceptance and recovery of a production list remain unverified.
 
 Shares and funds require a reconciled spot baseline and an open session.
-The cash client requests a broker estimate for each remaining limit and
+Before each dispatch the cash client refreshes account access and the
+instrument once for the remaining limits. For each price it checks the
+own-funds lot limit and requests a broker estimate concurrently. It
+compares the active broker orders before and after each pair of reads and
 checks the combined purchase cost or unblocked sale quantity. The fee
 reserve includes commissions for working limits. The client waits for
 the native account to reflect the new broker reserve before continuing.
@@ -2172,6 +2175,11 @@ lifecycle poll. While a cash list waits for a reservation, the sandbox
 cash client checks recovery once per second. The production client checks
 every three seconds. The whole list must still be
 within the configured observation age at admission of each leg.
+The same deadline bounds pre-dispatch reads. It never interrupts an
+admitted submission or its reconciliation. For unsent members, the
+strategy receives an `OrderDenied` linked to the initialization event.
+Its reason distinguishes expiry, a future timestamp, unavailable native
+state, admission refusal, production risk denial and pending recovery.
 
 A list can have a partially submitted result. A failure stops subsequent
 dispatch and produces denials for unsent orders. An uncertain request

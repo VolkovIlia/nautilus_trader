@@ -5,7 +5,7 @@
 //! Preparation has no I/O. Broker response prices and commissions are not
 //! synthesized into per-fill economics from aggregate order totals.
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, fmt::Display, time::Duration};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -55,6 +55,21 @@ pub(crate) fn submission_time(
     Ok(release.ts_init)
 }
 
+#[derive(Debug)]
+pub(crate) enum CommandTimeError {
+    Future,
+    Stale,
+}
+
+impl Display for CommandTimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Future => "future T-Bank command",
+            Self::Stale => "stale T-Bank command",
+        })
+    }
+}
+
 // Use one budget for the entire native command, including waits between legs.
 pub(crate) fn command_time_left(
     start: UnixNanos,
@@ -64,11 +79,10 @@ pub(crate) fn command_time_left(
     let elapsed = now
         .as_u64()
         .checked_sub(start.as_u64())
-        .context("future T-Bank command")?;
-    anyhow::ensure!(
-        max_age_ns > 0 && elapsed <= max_age_ns,
-        "stale T-Bank command"
-    );
+        .context(CommandTimeError::Future)?;
+    (max_age_ns > 0 && elapsed <= max_age_ns)
+        .then_some(())
+        .context(CommandTimeError::Stale)?;
     Ok(Duration::from_nanos(max_age_ns - elapsed))
 }
 

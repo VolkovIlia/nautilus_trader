@@ -5,6 +5,7 @@ use crate::{
     automatic_recovery::SubmissionSnapshot,
     bracket::CashAdmission,
     execution::{CashReference, CashSubmissionRisk},
+    order_list::{ListStop, prepare_within_budget},
     orders::{command_time_left, submission_time},
     private_supervisor::PrivateHealth,
     production_risk::AdmissionDenied,
@@ -252,25 +253,28 @@ impl CashBatch {
                 first
             } else {
                 let now = get_atomic_clock_realtime().get_time_ns();
-                let Ok(wait) = command_time_left(cmd.ts_init, now, self.max_age) else {
-                    deny(remaining, &self.sender);
-                    return;
+                let next = async {
+                    let wait = command_time_left(cmd.ts_init, now, self.max_age)?;
+                    self.sync.next(&commands[index - 1], cmd, wait).await
                 };
 
-                match self.sync.next(&commands[index - 1], cmd, wait).await {
+                match next.await {
                     Ok(next) => (next, CashAdmission::list_member()),
-                    Err(_) => {
-                        deny(remaining, &self.sender);
+                    Err(e) => {
+                        deny(
+                            remaining,
+                            &self.sender,
+                            ListStop::classify(&e, ListStop::Sync),
+                        );
                         return;
                     }
                 }
             };
             let mut owner = self.inner.lock().await;
 
-            if self
+            if let Err(e) = self
                 .dispatch(&mut owner, remaining, snapshot, admission, index == 0)
                 .await
-                .is_err()
             {
                 if self.list {
                     // A request already in the journal can have reached the venue.
@@ -281,7 +285,12 @@ impl CashBatch {
                                 .request_for_client(cmd.client_order_id)
                                 .is_some(),
                     );
-                    deny(&remaining[skip..], &self.sender);
+                    let reason = if skip == 0 {
+                        ListStop::classify(&e, ListStop::Admission)
+                    } else {
+                        ListStop::Recovery
+                    };
+                    deny(&remaining[skip..], &self.sender, reason);
                 }
                 log::warn!("T-Bank submission or reconciliation stopped");
                 return;
@@ -445,7 +454,13 @@ impl CashBatch {
             let at = get_atomic_clock_realtime().get_time_ns();
             command_time_left(self.command_at, at, self.max_age)?;
             Ok::<_, anyhow::Error>((order, after, estimate, budget, at))
-        })
+        });
+        let prepared = prepare_within_budget(
+            self.list.then_some(self.command_at),
+            get_atomic_clock_realtime().get_time_ns(),
+            self.max_age,
+            prepared,
+        )
         .await;
         let (mut order, after, estimate, budget, at) = match prepared {
             Ok(order) => order,
@@ -553,20 +568,9 @@ impl CashBatch {
     }
 }
 
-fn deny(commands: &[Arc<SubmitOrder>], sender: &EventSender<ExecutionEvent>) {
+fn deny(commands: &[Arc<SubmitOrder>], sender: &EventSender<ExecutionEvent>, reason: ListStop) {
     for command in commands {
-        let at = get_atomic_clock_realtime().get_time_ns();
-        let mut event = OrderDenied::new(
-            command.trader_id,
-            command.strategy_id,
-            command.instrument_id,
-            command.client_order_id,
-            "VALIDATION_FAILED: T-Bank list dispatch stopped".into(),
-            UUID4::new(),
-            at,
-            at,
-        );
-        event.causation_id = Some(command.order_init.event_id);
+        let event = reason.denial(command, get_atomic_clock_realtime().get_time_ns());
 
         if sender
             .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))

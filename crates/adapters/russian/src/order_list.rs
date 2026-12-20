@@ -7,15 +7,90 @@ use nautilus_common::{
     cache::Cache,
     messages::execution::{SubmitOrder, SubmitOrderList},
 };
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderStatus, OrderType, TimeInForce},
+    events::OrderDenied,
     identifiers::{ClientId, ClientOrderId, InstrumentId, TraderId},
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
 };
 
 use crate::{order_journal::OrderJournal, orders::PreparedOrder, tbank::Environment};
+
+// Bound only pre-dispatch reads. Once a submission can reach the journal,
+// its outcome belongs to reconciliation even if the command has expired.
+pub(crate) async fn prepare_within_budget<T>(
+    list_start: Option<UnixNanos>,
+    now: UnixNanos,
+    max_age_ns: u64,
+    prepare: impl Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    let Some(start) = list_start else {
+        return prepare.await;
+    };
+    let wait = crate::orders::command_time_left(start, now, max_age_ns)?;
+    tokio::time::timeout(wait, prepare)
+        .await
+        .context(crate::orders::CommandTimeError::Stale)?
+}
+
+// Keep provider error details out of persistent order events. Only classify
+// the local wait timeout here, never a transport timeout during dispatch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ListStop {
+    Expired,
+    Future,
+    Sync,
+    Admission,
+    Risk,
+    Recovery,
+}
+
+impl ListStop {
+    pub(crate) fn classify(error: &anyhow::Error, fallback: Self) -> Self {
+        use crate::{orders::CommandTimeError, production_risk::AdmissionDenied};
+
+        if let Some(reason) = error.downcast_ref::<CommandTimeError>() {
+            return match reason {
+                CommandTimeError::Future => Self::Future,
+                CommandTimeError::Stale => Self::Expired,
+            };
+        }
+
+        match error.downcast_ref::<AdmissionDenied>() {
+            Some(AdmissionDenied::Risk) => Self::Risk,
+            Some(AdmissionDenied::Stale) => Self::Expired,
+            None if matches!(fallback, Self::Sync) && error.is::<tokio::time::error::Elapsed>() => {
+                Self::Expired
+            }
+            None => fallback,
+        }
+    }
+
+    pub(crate) fn denial(self, cmd: &SubmitOrder, at: UnixNanos) -> OrderDenied {
+        let reason = match self {
+            Self::Expired => "T-Bank list command expired",
+            Self::Future => "T-Bank list command timestamp in the future",
+            Self::Sync => "T-Bank list native state unavailable",
+            Self::Admission => "T-Bank list admission refused",
+            Self::Risk => "T-Bank list production risk denied",
+            Self::Recovery => "T-Bank list prior order requires reconciliation",
+        };
+        let mut event = OrderDenied::new(
+            cmd.trader_id,
+            cmd.strategy_id,
+            cmd.instrument_id,
+            cmd.client_order_id,
+            format!("VALIDATION_FAILED: {reason}").into(),
+            UUID4::new(),
+            at,
+            at,
+        );
+        event.causation_id = Some(cmd.order_init.event_id);
+        event
+    }
+}
 
 pub(crate) fn retain_tail(order: &mut PreparedOrder, tail: &[Arc<SubmitOrder>]) {
     order.list_tail = tail
@@ -198,6 +273,72 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    #[tokio::test]
+    async fn list_command_deadline_bounds_preparation_and_preserves_causation() {
+        use crate::production_risk::AdmissionDenied;
+
+        let client = ClientId::from("TBANK");
+        let instrument = "TEST.MOEX".parse().unwrap();
+        let (cache, list) = cash_pair(client, instrument);
+        let legs = list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            list.trader_id,
+            instrument,
+            &list,
+        )
+        .unwrap();
+        let cmd = &legs[1];
+        let expired = prepare_within_budget(
+            Some(cmd.ts_init),
+            12.into(),
+            5,
+            std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        let future = prepare_within_budget(Some(cmd.ts_init), 10.into(), 5, async { Ok(()) })
+            .await
+            .unwrap_err();
+        let stale = prepare_within_budget(Some(cmd.ts_init), 17.into(), 5, async { Ok(()) })
+            .await
+            .unwrap_err();
+        // An emulator release can retain its original list ID and timestamp.
+        prepare_within_budget(None, 17.into(), 5, async { Ok(()) })
+            .await
+            .unwrap();
+        let risk = None::<()>.context(AdmissionDenied::Risk).unwrap_err();
+        for (error, fallback, expected) in [
+            (expired, ListStop::Admission, "command expired"),
+            (future, ListStop::Sync, "timestamp in the future"),
+            (stale, ListStop::Sync, "command expired"),
+            (risk, ListStop::Admission, "production risk denied"),
+            (
+                anyhow::anyhow!("sensitive"),
+                ListStop::Sync,
+                "native state unavailable",
+            ),
+            (
+                anyhow::anyhow!("sensitive"),
+                ListStop::Admission,
+                "admission refused",
+            ),
+            (
+                anyhow::anyhow!("sensitive"),
+                ListStop::Recovery,
+                "prior order requires reconciliation",
+            ),
+        ] {
+            let cause = ListStop::classify(&error.context("sensitive"), fallback);
+            let denial = cause.denial(cmd, 18.into());
+            assert!(denial.reason.as_str().ends_with(expected));
+            assert!(!denial.reason.as_str().contains("sensitive"));
+            assert_eq!(denial.causation_id, Some(cmd.order_init.event_id));
+            assert_eq!(denial.client_order_id, cmd.client_order_id);
+        }
+    }
 
     pub(crate) fn cash_pair(
         client: ClientId,

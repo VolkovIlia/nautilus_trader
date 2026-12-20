@@ -1789,6 +1789,12 @@ impl SandboxOrderClient {
             }
             budget.include(estimate.commission, 0)?;
         }
+
+        // Refresh once for the remaining limits on this instrument. The next
+        // dispatch obtains a new reference after the previous reservation.
+        let verified = self
+            .cash_admission_reference(first, CashReference::Retained(reference), book, working)
+            .await?;
         let mut head = None;
 
         for leg in remaining {
@@ -1797,26 +1803,25 @@ impl SandboxOrderClient {
                 wire.order_init.order_list_id.take() == Some(list)
                     && wire.order_init.order_side == first.order_init.order_side
                     && wire.strategy_id == first.strategy_id
+                    && self
+                        .journal
+                        .request_for_client(wire.client_order_id)
+                        .is_none()
                     && self.journal.proves_not_dispatched(wire.command_id),
                 "cash list changed before preparation"
             );
-            let order = self
-                .prepare_cash_command(
-                    &wire,
-                    CashReference::Retained(reference),
-                    book,
-                    max_age_ns,
-                    working,
-                )
-                .await?;
+            let order =
+                self.cash_order_from_reference(&wire, &verified, book, max_age_ns, working)?;
             anyhow::ensure!(
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
                 "cash list requires DAY limits"
             );
-            let estimate = self
-                .client
-                .cash_order_estimate(&order, OrderFunding::OwnFunds, order.lots())
-                .await?;
+            let ((), estimate) = tokio::try_join!(
+                crate::risk::check_own_lots(&self.client, &order, Currency::RUB()),
+                self.client
+                    .cash_order_estimate(&order, OrderFunding::OwnFunds, order.lots()),
+            )?;
+            self.verify_cash_working(working).await?;
 
             if self.environment() == Environment::Production {
                 budget.record_estimate(&order, &estimate)?;
@@ -1846,20 +1851,53 @@ impl SandboxOrderClient {
         max_age_ns: u64,
         working: &HashSet<String>,
     ) -> anyhow::Result<PreparedOrder> {
-        use nautilus_model::financial::QuoteConvention;
+        let verified = self
+            .cash_admission_reference(command, reference, book, working)
+            .await?;
+        let order =
+            self.cash_order_from_reference(command, &verified, book, max_age_ns, working)?;
+        crate::risk::check_own_lots(&self.client, &order, Currency::RUB()).await?;
+        self.verify_cash_working(working).await?;
+        Ok(order)
+    }
 
+    async fn verify_cash_working(&self, working: &HashSet<String>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.active_requests().await? == *working,
+            "unexpected active broker orders during admission"
+        );
+        Ok(())
+    }
+
+    async fn cash_admission_reference(
+        &self,
+        command: &SubmitOrder,
+        reference: CashReference<'_>,
+        book: &TermsBook,
+        working: &HashSet<String>,
+    ) -> anyhow::Result<crate::provider::VerifiedInstrument> {
         use crate::provider::InstrumentFamily;
+
         let manifest = match reference {
             CashReference::Initial(manifest) => manifest,
             CashReference::Retained(item) => &item.manifest,
         };
-        self.journal.require_consistent_executions()?;
         anyhow::ensure!(
             self.journal
                 .request_for_client(command.client_order_id)
                 .is_none(),
             "existing submission must be recovered"
         );
+        let production_bond = self.client.environment() == Environment::Production
+            && manifest.family == InstrumentFamily::Bond;
+        anyhow::ensure!(
+            matches!(
+                manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            ) || production_bond,
+            "unsupported cash order instrument"
+        );
+        self.journal.require_consistent_executions()?;
 
         for id in self.journal.requests() {
             let obs = self
@@ -1881,15 +1919,6 @@ impl SandboxOrderClient {
                 );
             }
         }
-        let production_bond = self.client.environment() == Environment::Production
-            && manifest.family == InstrumentFamily::Bond;
-        anyhow::ensure!(
-            matches!(
-                manifest.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund
-            ) || production_bond,
-            "unsupported cash order instrument"
-        );
         anyhow::ensure!(
             self.journal
                 .pending()
@@ -1899,10 +1928,7 @@ impl SandboxOrderClient {
                 == *working,
             "unresolved retained order blocks new admission"
         );
-        anyhow::ensure!(
-            self.active_requests().await? == *working,
-            "unexpected active broker orders during admission"
-        );
+        self.verify_cash_working(working).await?;
         let access = self.account_access().await?;
         anyhow::ensure!(access.full_access, "sandbox account lacks full access");
         let verified = match reference {
@@ -1911,6 +1937,24 @@ impl SandboxOrderClient {
             }
             CashReference::Retained(item) => item.refreshed(&self.client, book).await?,
         };
+        Ok(verified)
+    }
+
+    fn cash_order_from_reference(
+        &self,
+        command: &SubmitOrder,
+        verified: &crate::provider::VerifiedInstrument,
+        book: &TermsBook,
+        max_age_ns: u64,
+        working: &HashSet<String>,
+    ) -> anyhow::Result<PreparedOrder> {
+        use nautilus_model::financial::QuoteConvention;
+
+        use crate::provider::InstrumentFamily;
+
+        let manifest = &verified.manifest;
+        let production_bond = self.client.environment() == Environment::Production
+            && manifest.family == InstrumentFamily::Bond;
         let at = now();
         let terms = book.resolve(manifest.mapping.instrument, at, at)?;
         anyhow::ensure!(
@@ -1925,14 +1969,14 @@ impl SandboxOrderClient {
         let mut order = PreparedOrder::from_command(
             self.journal.account(),
             command,
-            &verified,
+            verified,
             terms,
             at,
             max_age_ns,
         )?;
 
         if production_bond {
-            self.verify_bond_reference(&verified, at, command.ts_init)?;
+            self.verify_bond_reference(verified, at, command.ts_init)?;
             order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
         }
 
@@ -1960,11 +2004,6 @@ impl SandboxOrderClient {
                 self.journal.verify_cash_peer(peer, &order)?;
             }
         }
-        crate::risk::check_own_lots(&self.client, &order, terms.money.currency).await?;
-        anyhow::ensure!(
-            self.active_requests().await? == *working,
-            "active broker inventory changed during admission"
-        );
         Ok(order)
     }
 
@@ -4075,6 +4114,62 @@ mod tests {
         );
         order.set_order_list_id(OrderListId::from("OTHER"));
         assert!(owner.list_reduction(&original, &revised, &order).is_err());
+    }
+
+    #[rstest::rstest]
+    fn cash_list_shared_reference_checks_each_limit(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] fund: bool,
+    ) {
+        use nautilus_model::{identifiers::ClientId, types::Price};
+
+        use crate::{
+            order_list,
+            orders::tests::fixture,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_with_limits, working_journal},
+        };
+
+        let (mut verified, terms) = fixture();
+        if fund {
+            verified.manifest.family = InstrumentFamily::Fund;
+        }
+        let client = ClientId::from("TBANK");
+        let (cache, list) = order_list::tests::cash_pair(client, terms.instrument);
+        let mut legs = order_list::list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            list.trader_id,
+            terms.instrument,
+            &list,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        drop(working_journal(&path, production));
+        let owner = reopen_with_limits(&path, production, list.strategy_id, 3, 2, 40);
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let prepare = |cmd: &SubmitOrder, reference: &crate::provider::VerifiedInstrument| {
+            owner.cash_order_from_reference(cmd, reference, &book, 30_000_000_000, &HashSet::new())
+        };
+
+        for leg in &mut legs {
+            leg.order_init.order_list_id = None;
+        }
+        legs[1].order_init.price = Some(Price::from("100.26"));
+        assert!(prepare(&legs[1], &verified).is_err());
+        verified.observed_at = now();
+        let first = prepare(&legs[0], &verified).unwrap();
+        let second = prepare(&legs[1], &verified).unwrap();
+        assert_ne!(first.cash_limit().unwrap(), second.cash_limit().unwrap());
+        assert_eq!(second.request_id(), legs[1].command_id);
+        legs[1].order_init.price = Some(Price::from("100.261"));
+        assert!(prepare(&legs[1], &verified).is_err());
+        legs[1].instrument_id = "OTHER.MOEX".parse().unwrap();
+        legs[1].order_init.instrument_id = legs[1].instrument_id;
+        legs[1].order_init.price = legs[0].order_init.price;
+        assert!(prepare(&legs[1], &verified).is_err());
     }
 
     #[rstest::rstest]
