@@ -26,6 +26,8 @@ pub mod dated_mixed;
 pub mod futures_order_notifications;
 pub mod fx_rollover;
 
+mod dated_position;
+
 use std::{
     fmt::{Debug, Display},
     rc::Rc,

@@ -1292,9 +1292,9 @@ impl DynamicBondSettlementModule {
             .iter()
             .map(|notification| notification.event.clone())
             .collect();
-        cache
-            .borrow_mut()
-            .apply_bond_order_observations(self.account, &events)?;
+        let mut cache = cache.try_borrow_mut()?;
+        cache.apply_bond_order_observations(self.account, &events)?;
+        super::dated_position::publish(&mut cache, &events)?;
         Ok(true)
     }
 
@@ -1387,7 +1387,7 @@ impl DynamicBondSettlementModule {
         let mut state = self.state.borrow_mut();
         let clock = self.native_command_clock(lane, &state, now, source_sha256)?;
 
-        if let Some(cache) = self.native_order_cache.borrow().as_ref() {
+        let resolved = if let Some(cache) = self.native_order_cache.borrow().as_ref() {
             let cache = cache.borrow();
             let order = cache
                 .order_owned(&command.client_order_id)
@@ -1398,7 +1398,12 @@ impl DynamicBondSettlementModule {
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "native order mirror differs from submit command"
             );
-        }
+
+            super::dated_position::resolve_single(&cache, command)?
+        } else {
+            None
+        };
+        let command = resolved.as_ref().unwrap_or(command);
         let event =
             lane.submit_event(command, bond, &self.book, quote.clone(), fee_bound, &clock)?;
         let mut staged = state.projection.clone();

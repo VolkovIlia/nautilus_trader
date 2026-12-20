@@ -1680,10 +1680,11 @@ impl DatedFuturesClearingModule {
         }
 
         if apply {
-            cache
+            let mut cache = cache
                 .try_borrow_mut()
-                .context("futures mirror cache is borrowed")?
-                .apply_futures_order_observations(self.account, instrument, &events)
+                .context("futures mirror cache is borrowed")?;
+            cache.apply_futures_order_observations(self.account, instrument, &events)?;
+            super::dated_position::publish(&mut cache, &events)
         } else {
             cache
                 .try_borrow()
@@ -1891,7 +1892,7 @@ impl DatedFuturesClearingModule {
             .as_ref()
             .context("runtime futures lane not registered")?;
 
-        if let Some(cache) = self.runtime_cache.borrow().as_ref() {
+        let resolved = if let Some(cache) = self.runtime_cache.borrow().as_ref() {
             let cache = cache.borrow();
             let cached = cache
                 .order_owned(&command.client_order_id)
@@ -1902,7 +1903,12 @@ impl DatedFuturesClearingModule {
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
                 "futures native order mirror differs from submit command"
             );
-        }
+
+            super::dated_position::resolve_single(&cache, command)?
+        } else {
+            None
+        };
+        let command = resolved.as_ref().unwrap_or(command);
         let order = lane.submit_intent(command, &self.book, formula, fee_bound, at)?;
         let terms = self.book.resolve(contract.id, at, at)?;
         anyhow::ensure!(

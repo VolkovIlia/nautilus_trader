@@ -25,7 +25,7 @@ use std::{
 
 use anyhow::Context;
 use nautilus_common::{
-    cache::{Cache, MixedOrderMirrorCheckpoint, netting_position_id},
+    cache::{Cache, MixedOrderMirrorCheckpoint},
     messages::execution::{
         CancelOrder, ModifyOrder, SubmitOrder,
         bond::{BondCommandClock, BondCommandLane},
@@ -50,9 +50,7 @@ use nautilus_model::{
         PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead, RightKind, Side,
         TerminalSettlement, TermsBook, VariationFormula,
     },
-    identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue,
-    },
+    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Bond, Instrument, InstrumentAny},
     orders::{Order, OrderList},
     types::{Currency, Money},
@@ -130,24 +128,6 @@ pub enum MixedRuntimeTreatment {
         limit: PublishedBondQuote,
         source_sha256: String,
     },
-}
-
-// Reserve and publish the same native identity. Independent list legs
-// keep their own cycles, while single orders share the NETTING cycle.
-fn implicit_position(
-    instrument: InstrumentId,
-    strategy: StrategyId,
-    order: ClientOrderId,
-    listed: bool,
-) -> anyhow::Result<PositionId> {
-    if listed {
-        return Ok(PositionId::new_checked(format!("P-{order}"))?);
-    }
-    anyhow::ensure!(
-        !strategy.is_external(),
-        "external mixed orders require an explicit position"
-    );
-    Ok(netting_position_id(instrument, strategy))
 }
 
 pub(crate) struct MixedRuntimeInstruction<'a> {
@@ -3784,30 +3764,7 @@ impl DatedMixedModule {
             let mut cache = cache.try_borrow_mut()?;
             cache.apply_mixed_order_observations(self.account, ids, &events)?;
 
-            for event in &events {
-                if let OrderEventAny::Accepted(accepted) = event
-                    && cache.position_id(&accepted.client_order_id).is_none()
-                {
-                    let listed = cache
-                        .order(&accepted.client_order_id)
-                        .context("missing accepted mixed order")?
-                        .order_list_id()
-                        .is_some();
-                    let position = implicit_position(
-                        accepted.instrument_id,
-                        accepted.strategy_id,
-                        accepted.client_order_id,
-                        listed,
-                    )?;
-                    cache.add_position_id(
-                        &position,
-                        &accepted.instrument_id.venue,
-                        &accepted.client_order_id,
-                        &accepted.strategy_id,
-                    )?;
-                }
-            }
-            Ok(())
+            super::dated_position::publish(&mut cache, &events)
         } else {
             cache
                 .try_borrow()?
@@ -4248,28 +4205,7 @@ impl DatedMixedModule {
                 .context("missing mixed position cache")?
                 .cache
                 .try_borrow()?;
-            let position = implicit_position(
-                dated.instrument_id,
-                dated.strategy_id,
-                dated.client_order_id,
-                listed,
-            )?;
-            let previous = cache.orders_for_position(&position);
-            if listed {
-                anyhow::ensure!(previous.is_empty(), "mixed list position already in use");
-            } else {
-                anyhow::ensure!(
-                    previous
-                        .iter()
-                        .all(|order| order.instrument_id() == dated.instrument_id
-                            && order.strategy_id() == dated.strategy_id
-                            && order.trader_id() == dated.trader_id
-                            && cache.client_id(&order.client_order_id()).copied()
-                                == dated.client_id),
-                    "mixed netting position owner mismatch"
-                );
-            }
-            dated.position_id = Some(position);
+            dated.position_id = Some(super::dated_position::resolve(&cache, command, listed)?);
         }
 
         if dated.order_init.time_in_force == TimeInForce::Day {

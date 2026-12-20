@@ -737,6 +737,15 @@ Rejected orders receive no inferred ID. Partial fills, changes and
 checkpoint recovery retain the same ID. An explicit ID selects a specific
 cycle. Independent list legs without an explicit ID keep separate cycles.
 
+The native strategy routes registered by `register_bond_strategy_route`
+and `add_futures_strategy_replay` use the same default for single orders.
+The Python futures API exposes `add_futures_strategy_replay_json`.
+The bond ledger permits one active reservation per cycle. A second order
+cannot reserve the same NETTING position while the first is working or
+its fills await settlement. Use distinct explicit IDs for independent
+bond cycles. Low-level financial commands without a native cache still
+require an explicit position ID.
+
 ### Reducing exposure during a scheduled replay
 
 Use `engine.set_trading_state(TradingState.REDUCING)` or, after building

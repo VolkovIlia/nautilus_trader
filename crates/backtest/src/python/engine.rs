@@ -473,7 +473,8 @@ impl PyBacktestEngine {
     }
 
     /// Adds one isolated L3 futures venue and routes the configured strategy's
-    /// ordinary explicit-position GTD limit orders through native dated risk.
+    /// ordinary GTD limit orders through native dated risk. Orders without a
+    /// position ID use the strategy's NETTING position.
     /// The contract must be a native `FuturesContract`, not a generic spot instrument.
     #[pyo3(name = "add_futures_strategy_replay_json")]
     fn py_add_futures_strategy_replay_json(
@@ -3062,7 +3063,7 @@ if day:
     node, collision = scheduled_node("conflict", 1, CollisionStrategy, dispose_on_completion=False)
     node.run()
     denied, reason = collision.rejection
-    assert "mixed netting position owner mismatch" in reason, reason
+    assert "dated netting position owner mismatch" in reason, reason
     assert collision.cache.position_id(denied) is None
     assert collision.accepted == [str(instruments[0])]
     assert collision.portfolio.is_net_flat(instruments[1])
@@ -3666,7 +3667,7 @@ for boundary in (3, 4):
     }
 
     #[rstest]
-    fn moex_cash_schedule_python_strategy_round_trip() {
+    fn moex_cash_schedule_python_strategy_round_trip(#[values(false, true)] implicit: bool) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::{AssetClass, BookAction, OrderSide, TimeInForce},
@@ -3795,7 +3796,10 @@ for boundary in (3, 4):
                 .unwrap();
             globals.set_item("instrument", instrument).unwrap();
             globals
-                .set_item("position", PositionId::from("PY-POS-001"))
+                .set_item(
+                    "position",
+                    (!implicit).then(|| PositionId::from("PY-POS-001")),
+                )
                 .unwrap();
             globals.set_item("buy", OrderSide::Buy).unwrap();
             globals.set_item("sell", OrderSide::Sell).unwrap();
@@ -3823,6 +3827,9 @@ class RoundTrip(Strategy):
         self.submit_order(order, position_id=position)
 
     def on_order_filled(self, event):
+        expected = str(position) if position is not None else f"{instrument}-{self.strategy_id}"
+        assert str(event.position_id) == expected
+        assert self.cache.position_id(event.client_order_id) == event.position_id
         self.fills.append(str(event.trade_id))
 
 strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())

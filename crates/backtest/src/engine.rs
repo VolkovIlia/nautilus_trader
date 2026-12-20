@@ -1588,6 +1588,8 @@ impl BacktestEngine {
     }
 
     /// Register a single scoped bond strategy route before a fresh run.
+    /// Orders without a position ID use the strategy's NETTING ID. Each
+    /// bond cycle permits one active reservation at a time.
     /// Submit/cancel use the ordinary strategy command queues; market-data
     /// matching still requires the explicit typed L3 execution API.
     ///
@@ -1809,6 +1811,7 @@ impl BacktestEngine {
     /// Configure an isolated native strategy lane using an explicit fee
     /// policy and L3 market data. The ordinary Strategy submit/cancel routes
     /// remain subject to the dated financial risk and order cache owners.
+    /// Orders without a position ID use the strategy's NETTING ID.
     ///
     /// # Errors
     /// Returns an error if it encounters invalid configuration, cache/route ownership or venue
@@ -6030,6 +6033,9 @@ mod tests {
     #[case(2)]
     fn moex_cash_schedule_strategy_bond_route_updates_native_cache_without_positions(
         #[case] mode: u8,
+        #[values(None, Some("O-FILL"), Some("O-CANCEL"), Some("O-EXPIRE"))] implicit: Option<
+            &'static str,
+        >,
     ) {
         use nautilus_common::messages::execution::{
             CancelOrder, SubmitOrder, TradingCommand, bond::BondCommandLane,
@@ -6318,13 +6324,22 @@ mod tests {
         let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
             let mut ids = Vec::new();
 
-            for (name, pos) in [
+            let orders = [
                 ("O-FILL", "P-FILL"),
                 ("O-CANCEL", "P-CANCEL"),
                 ("O-EXPIRE", "P-EXPIRE"),
-            ] {
+            ];
+            // The ledger permits only one active reservation per bond cycle.
+            // Test every lifecycle with an implicit target and reject a second
+            // concurrent reservation against that same NETTING position.
+            for (name, pos) in orders
+                .into_iter()
+                .chain(implicit.map(|_| ("O-CONFLICT", "")))
+            {
                 let id = ClientOrderId::from(name);
-                let position_id = PositionId::from(pos);
+                let conflict = name == "O-CONFLICT";
+                let position_id =
+                    (!conflict && implicit != Some(name)).then(|| PositionId::from(pos));
                 let order = OrderTestBuilder::new(OrderType::Limit)
                     .trader_id(lane.trader_id)
                     .strategy_id(lane.strategy_id)
@@ -6349,7 +6364,7 @@ mod tests {
                     id,
                     order.init_event().clone(),
                     None,
-                    Some(position_id),
+                    position_id,
                     None,
                     UUID4::new(),
                     trade,
@@ -6357,14 +6372,28 @@ mod tests {
                 );
                 cache
                     .borrow_mut()
-                    .add_order(order, Some(position_id), None, false)
+                    .add_order(order, position_id, None, false)
                     .unwrap();
                 risk.borrow_mut()
                     .execute(TradingCommand::SubmitOrder(command));
+
+                if conflict {
+                    assert_eq!(
+                        cache.borrow().order(&id).unwrap().status(),
+                        OrderStatus::Denied
+                    );
+                    assert!(cache.borrow().position_id(&id).is_none());
+                    assert_eq!(handle.projection().revision(), 3);
+                    continue;
+                }
                 assert_eq!(
                     cache.borrow().order(&id).unwrap().status(),
                     OrderStatus::Accepted
                 );
+                let expected = position_id.unwrap_or_else(|| {
+                    nautilus_common::cache::netting_position_id(instrument, lane.strategy_id)
+                });
+                assert_eq!(cache.borrow().position_id(&id), Some(&expected));
                 ids.push(id);
             }
             let venue_order = cache.borrow().order(&ids[1]).unwrap().venue_order_id();
