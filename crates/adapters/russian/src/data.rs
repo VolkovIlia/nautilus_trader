@@ -411,6 +411,55 @@ impl RussianHistoryDataClient {
         Ok(store)
     }
 
+    fn send_instrument_response(&self, response: DataResponse) -> anyhow::Result<()> {
+        // Only a complete, verified snapshot is eligible for DataEngine catalog writes.
+        let envelope = DataResponseEnvelope::new(response, true, None);
+        self.sender
+            .send(DataEvent::ResponseEnvelope(envelope))
+            .map_err(|_| anyhow::anyhow!("instrument response receiver closed"))
+    }
+
+    fn request_selection(
+        &self,
+        params: Option<&Params>,
+    ) -> anyhow::Result<Option<Vec<InstrumentId>>> {
+        let Some(params) = params.filter(|params| !params.is_empty()) else {
+            return Ok(None);
+        };
+        let mut filters = HashMap::new();
+
+        for (key, value) in params {
+            // DataEngine owns catalog routing and persistence. Preserve its
+            // parameters on the response without treating them as listing fields.
+            match key.as_str() {
+                "force_instrument_update" | "update_catalog" => {
+                    anyhow::ensure!(
+                        value.is_boolean(),
+                        "expected boolean instrument routing flag"
+                    );
+                    continue;
+                }
+                "catalog_name" => {
+                    anyhow::ensure!(
+                        value.as_str().is_some_and(|name| !name.trim().is_empty()),
+                        "expected non-empty catalog name"
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            let value = value
+                .as_str()
+                .context("expected string instrument filter")?;
+            filters.insert(key.clone(), value.to_owned());
+        }
+        let source = self
+            .instruments
+            .as_ref()
+            .context("missing instrument provider")?;
+        source.universe().matching_ids(&filters).map(Some)
+    }
+
     fn update_definitions(
         &mut self,
         ids: Option<&[InstrumentId]>,
@@ -615,8 +664,13 @@ impl DataClient for RussianHistoryDataClient {
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let id = request.single_instrument_id()?;
         anyhow::ensure!(
-            request.start.is_none() && request.end.is_none() && request.params.is_none(),
+            request.start.is_none() && request.end.is_none(),
             "only current instrument snapshots are supported"
+        );
+        anyhow::ensure!(
+            self.request_selection(request.params.as_ref())?
+                .is_none_or(|ids| ids.contains(&id)),
+            "requested instrument outside filtered selection"
         );
         let item = self
             .instrument_store(request.client_id)?
@@ -631,13 +685,9 @@ impl DataClient for RussianHistoryDataClient {
             None,
             None,
             get_atomic_clock_realtime().get_time_ns(),
-            None,
+            request.params,
         );
-        self.sender
-            .send(DataEvent::Response(DataResponse::Instrument(Box::new(
-                response,
-            ))))
-            .map_err(|_| anyhow::anyhow!("instrument response receiver closed"))
+        self.send_instrument_response(DataResponse::Instrument(Box::new(response)))
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
@@ -645,16 +695,26 @@ impl DataClient for RussianHistoryDataClient {
         anyhow::ensure!(
             request.start.is_none()
                 && request.end.is_none()
-                && request.params.is_none()
                 && request.venue.is_none_or(|v| v == venue),
             "only current MOEX instrument snapshots are supported"
         );
-        let items = self
-            .instrument_store(request.client_id)?
-            .get_all()
-            .values()
-            .cloned()
-            .collect();
+        let selected = self.request_selection(request.params.as_ref())?;
+        let items = {
+            let store = self.instrument_store(request.client_id)?;
+
+            match selected {
+                Some(ids) => ids
+                    .iter()
+                    .map(|id| {
+                        store
+                            .find(id)
+                            .cloned()
+                            .context("missing selected instrument definition")
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?,
+                None => store.get_all().values().cloned().collect(),
+            }
+        };
         let response = InstrumentsResponse::new(
             request.request_id,
             self.id,
@@ -663,11 +723,9 @@ impl DataClient for RussianHistoryDataClient {
             None,
             None,
             get_atomic_clock_realtime().get_time_ns(),
-            None,
+            request.params,
         );
-        self.sender
-            .send(DataEvent::Response(DataResponse::Instruments(response)))
-            .map_err(|_| anyhow::anyhow!("instrument response receiver closed"))
+        self.send_instrument_response(DataResponse::Instruments(response))
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -1620,6 +1678,16 @@ mod tests {
 
     #[rstest::rstest]
     fn current_instrument_requests_preserve_correlation_and_scope() {
+        let completed = |event| {
+            let DataEvent::ResponseEnvelope(envelope) = event else {
+                panic!("expected an explicit instrument response envelope");
+            };
+            assert!(envelope.completed());
+            assert!(envelope.failure_reason().is_none());
+            let response = envelope.response().unwrap();
+            assert_eq!(envelope.correlation_id(), response.correlation_id());
+            response.clone()
+        };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
         set_data_event_sender(tx);
         let (universe, mut equities) =
@@ -1652,11 +1720,34 @@ mod tests {
         client.connected = true;
         assert_eq!(client.market_mapping(id).unwrap().uid, "uid");
         client.request_instrument(single.clone()).unwrap();
-        let DataEvent::Response(DataResponse::Instrument(response)) = rx.try_recv().unwrap() else {
+        let DataResponse::Instrument(response) = completed(rx.try_recv().unwrap()) else {
             panic!("expected single definition");
         };
         assert_eq!(response.instrument_id, id);
         assert_eq!(response.correlation_id, single.request_id);
+        let filters = |board: &str| {
+            Params::new(
+                [
+                    ("force_instrument_update".to_owned(), json!(true)),
+                    ("update_catalog".to_owned(), json!(true)),
+                    ("catalog_name".to_owned(), json!("moex")),
+                    ("family".to_owned(), json!("share")),
+                    ("class_code".to_owned(), json!(board)),
+                ]
+                .into_iter()
+                .collect(),
+            )
+        };
+        let mut filtered = single.clone();
+        filtered.params = Some(filters("TQTF"));
+        assert!(client.request_instrument(filtered.clone()).is_err());
+        filtered.params = Some(filters("TQBR"));
+        client.request_instrument(filtered.clone()).unwrap();
+        let DataResponse::Instrument(response) = completed(rx.try_recv().unwrap()) else {
+            panic!("expected filtered definition");
+        };
+        assert_eq!(response.instrument_id, id);
+        assert_eq!(response.params, filtered.params);
         single.client_id = Some(ClientId::from("OTHER"));
         assert!(client.request_instrument(single).is_err());
         let mut all = RequestInstruments::new(
@@ -1669,13 +1760,46 @@ mod tests {
             None,
         );
         client.request_instruments(all.clone()).unwrap();
-        let DataEvent::Response(DataResponse::Instruments(response)) = rx.try_recv().unwrap()
-        else {
+        let DataResponse::Instruments(response) = completed(rx.try_recv().unwrap()) else {
             panic!("expected instrument collection");
         };
         assert_eq!(response.data.len(), 1);
         assert_eq!(response.data[0].id(), id);
         assert_eq!(response.correlation_id, all.request_id);
+        for (board, expected) in [("TQTF", 0), ("TQBR", 1)] {
+            let mut query = all.clone();
+            query.params = Some(filters(board));
+            client.request_instruments(query.clone()).unwrap();
+            let DataResponse::Instruments(response) = completed(rx.try_recv().unwrap()) else {
+                panic!("expected filtered definitions");
+            };
+            assert_eq!(response.correlation_id, query.request_id);
+            assert_eq!(response.params, query.params);
+            assert_eq!(response.data.len(), expected);
+        }
+
+        let mut write = all.clone();
+        write.params = Some(serde_json::from_value(json!({"update_catalog": true})).unwrap());
+        client.request_instruments(write.clone()).unwrap();
+        let DataResponse::Instruments(response) = completed(rx.try_recv().unwrap()) else {
+            panic!("expected unfiltered definitions for catalog");
+        };
+        assert_eq!(response.params, write.params);
+        assert_eq!(response.data.len(), 1);
+        assert_eq!(response.data[0].id(), id);
+
+        for (key, value) in [
+            ("ticker", json!(1)),
+            ("unknown", json!("x")),
+            ("force_instrument_update", json!("true")),
+            ("update_catalog", json!(1)),
+            ("catalog_name", json!(false)),
+            ("catalog_name", json!("  ")),
+        ] {
+            let mut query = all.clone();
+            query.params = Some(Params::new([(key.to_owned(), value)].into_iter().collect()));
+            assert!(client.request_instruments(query).is_err());
+        }
         all.venue = Some(Venue::from("OTHER"));
         assert!(client.request_instruments(all.clone()).is_err());
         all.venue = None;

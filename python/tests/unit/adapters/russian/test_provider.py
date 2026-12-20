@@ -434,6 +434,39 @@ def currency_listing(code: str, nominal: int) -> dict:
     }
 
 
+@pytest.mark.asyncio
+async def test_provider_filters_preserve_listing_order_and_reject_mismatched_ids() -> None:
+    """
+    Query local identities and reject an inconsistent batch before broker I/O.
+    """
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps(
+            [["share", other], ["currency", currency_listing("kzt", 100)], ["share", SHARE]],
+        ),
+        100,
+    )
+    first, pair, last = (row[0] for row in provider.mappings)
+    assert provider.matching_ids({}) == [first, pair, last]
+    assert provider.matching_ids({"ticker": "SBER", "family": "share"}) == [first, last]
+    assert provider.matching_ids({"class_code": "TQBR", "exchange": "moex"}) == [last]
+    assert provider.matching_ids({"family": "currency"}) == [pair]
+    assert provider.matching_ids({"ticker": "sber"}) == []
+
+    for invalid, reason in (
+        ({"board": "TQBR"}, "unsupported T-Bank instrument filter"),
+        ({"family": "stocks"}, "unknown instrument family"),
+        ({"ticker": " SBER"}, "invalid manifest identity"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            provider.matching_ids(invalid)
+
+    with pytest.raises(RuntimeError, match="outside filtered selection"):
+        await provider.load("sandbox", "test-token", [first, pair], filters={"family": "share"})
+
+    assert await provider.load("sandbox", "test-token", filters={"family": "future"}) == []
+
+
 def test_mixed_provider_preserves_quote_nominal_and_selection_order() -> None:
     """
     Price a multi-unit quote in RUB and reject changes to the deliverable.

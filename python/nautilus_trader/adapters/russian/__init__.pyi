@@ -415,12 +415,15 @@ class TBankInstrumentProvider:
     def load_futures_reference(
         self, source_json: str, observed_at_ns: int, quote: model.QuoteTick
     ) -> model.FuturesContract: ...
+    def matching_ids(self, filters: typing.Mapping[str, str]) -> list[model.InstrumentId]: ...
     def load(
         self,
         environment: str,
         token: str,
         instrument_ids: typing.Sequence[model.InstrumentId] | None = None,
         timeout_secs: int = 30,
+        *,
+        filters: typing.Mapping[str, str] | None = None,
     ) -> typing.Awaitable[
         list[
             model.Equity

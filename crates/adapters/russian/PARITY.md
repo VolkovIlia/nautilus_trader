@@ -32,6 +32,7 @@ application, resolve the selected listings using a market-data token.
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
 from nautilus_trader.adapters.russian import TBankHistoryClient
+from nautilus_trader.live import RoutingConfig
 from nautilus_trader.model import InstrumentId
 
 client = TBankHistoryClient("sandbox", token)
@@ -43,8 +44,65 @@ provider = await client.moex_instruments(
 )
 instruments = await provider.load("sandbox", token)
 data = TBankDataClientConfig([], "sandbox", token, provider=provider)
-builder = builder.add_data_client(None, TBankDataClientFactory(), data)
+builder = builder.add_data_client(
+    None,
+    TBankDataClientFactory(),
+    data,
+    routing=RoutingConfig(venues=["MOEX"]),
+)
 ```
+
+The venue route lets strategies request MOEX data without naming the client.
+When multiple feeds serve MOEX, omit this route on secondary feeds and pass
+an explicit `client_id` to select one. The adapter does not claim an implicit
+default route.
+
+### Selecting configured listings
+
+`TBankInstrumentUniverse::matching_ids` in Rust and
+`TBankInstrumentProvider.matching_ids` in Python search the configured
+listings locally. Combine exact, case-sensitive values for `family`,
+`class_code`, `ticker` and `exchange`. The family names are `share`, `fund`,
+`currency`, `bond`, `future` and `option`. A ticker may match multiple boards.
+
+```python
+filters = {"family": "share", "class_code": "TQBR"}
+ids = provider.matching_ids(filters)
+shares = await provider.load("sandbox", token, filters=filters)
+```
+
+With no explicit IDs, results follow the configured listing order. Rust
+`InstrumentProvider::load_all` replaces its store with the verified
+selection, including an empty selection. Explicit IDs retain request order.
+If any ID is unknown, duplicated or excluded, the entire request fails
+before contacting the broker. Rust `load_ids` and `load` update just those
+definitions on success.
+
+For current definitions from the connected data client, pass the same
+fields in the `params` of `request_instruments` or `request_instrument`.
+With a catalog registered, set `force_instrument_update=True` in `params`
+to route the request to the client. The client returns its current verified
+definitions. This request does not trigger a new broker fetch or filter
+historical catalog records.
+
+For example, a strategy using the venue route above can request only currency
+pairs in `on_start`. Each matching definition arrives in `on_instrument`.
+
+```python
+from nautilus_trader.model import Venue
+
+self.request_instruments(
+    venue=Venue("MOEX"),
+    params={"family": "currency", "force_instrument_update": True},
+)
+```
+
+To persist selected definitions, register a writable catalog on the node
+and include `"update_catalog": True` in the request parameters. Set
+`"catalog_name": "moex"` to target the catalog registered as `moex`.
+The standard DataEngine writes the returned definitions. By default it
+skips existing instrument IDs. Use `force_instrument_update` to request
+a write even when a definition is present.
 
 ### MOEX ISS history in LiveNode
 

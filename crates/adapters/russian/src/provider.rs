@@ -178,6 +178,17 @@ struct WireResponse {
     instrument: WireInstrument,
 }
 
+fn validate_identity(field: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !field.is_empty()
+            && field.len() <= 128
+            && field.trim() == field
+            && !field.chars().any(char::is_control),
+        "invalid manifest identity"
+    );
+    Ok(())
+}
+
 impl InstrumentManifest {
     fn validate(&self) -> anyhow::Result<()> {
         self.mapping.validate()?;
@@ -188,13 +199,7 @@ impl InstrumentManifest {
             &self.class_code,
             &self.exchange,
         ] {
-            anyhow::ensure!(
-                !field.is_empty()
-                    && field.len() <= 128
-                    && field.trim() == field
-                    && !field.chars().any(char::is_control),
-                "invalid manifest identity"
-            );
+            validate_identity(field)?;
         }
 
         if let Some(isin) = &self.isin {
@@ -1474,13 +1479,67 @@ impl TBankInstrumentUniverse {
             .with_context(|| format!("unconfigured T-Bank instrument {id}"))
     }
 
-    fn select(&self, ids: &[InstrumentId]) -> anyhow::Result<Vec<&InstrumentManifest>> {
-        let mut seen = HashSet::new();
+    /// Select configured IDs in listing order using exact `family`, `class_code`,
+    /// `exchange` and `ticker` filters. All supplied fields must match.
+    ///
+    /// # Errors
+    /// Returns an error if a filter or family is unknown or an identifier is invalid.
+    pub fn matching_ids(
+        &self,
+        filters: &HashMap<String, String>,
+    ) -> anyhow::Result<Vec<InstrumentId>> {
+        Ok(self
+            .select(None, Some(filters))?
+            .into_iter()
+            .map(|m| m.mapping.instrument)
+            .collect())
+    }
 
+    fn select(
+        &self,
+        ids: Option<&[InstrumentId]>,
+        filters: Option<&HashMap<String, String>>,
+    ) -> anyhow::Result<Vec<&InstrumentManifest>> {
+        let mut family = None;
+        let mut board = None;
+        let mut ticker = None;
+        let mut exchange = None;
+
+        for (key, value) in filters.into_iter().flatten() {
+            validate_identity(value)?;
+
+            match key.as_str() {
+                "family" => {
+                    family = Some(
+                        serde_json::from_value::<InstrumentFamily>(Value::String(value.clone()))
+                            .context("unknown instrument family")?,
+                    );
+                }
+                "class_code" => board = Some(value),
+                "ticker" => ticker = Some(value),
+                "exchange" => exchange = Some(value),
+                _ => anyhow::bail!("unsupported T-Bank instrument filter: {key}"),
+            }
+        }
+        let matches = |m: &InstrumentManifest| {
+            family.is_none_or(|f| f == m.family)
+                && board.is_none_or(|v| v == &m.class_code)
+                && ticker.is_none_or(|v| v == &m.ticker)
+                && exchange.is_none_or(|v| v == &m.exchange)
+        };
+        let Some(ids) = ids else {
+            return Ok(self.manifests.iter().filter(|m| matches(m)).collect());
+        };
+        let mut seen = HashSet::new();
         ids.iter()
             .map(|id| {
                 anyhow::ensure!(seen.insert(id), "duplicate requested instrument {id}");
-                self.manifest(id)
+                let manifest = self.manifest(id)?;
+                anyhow::ensure!(
+                    matches(manifest),
+                    "requested instrument {id} outside filtered selection"
+                );
+                Ok(manifest)
             })
             .collect()
     }
@@ -1566,11 +1625,16 @@ impl TBankInstrumentProvider {
 
     // Stage the whole selection before replacing any cached definition.
     pub(crate) async fn refresh(&mut self, ids: Option<&[InstrumentId]>) -> anyhow::Result<()> {
+        self.refresh_filtered(ids, None).await
+    }
+
+    pub(crate) async fn refresh_filtered(
+        &mut self,
+        ids: Option<&[InstrumentId]>,
+        filters: Option<&HashMap<String, String>>,
+    ) -> anyhow::Result<()> {
         self.universe.check_fx_environment(&self.client)?;
-        let manifests = match ids {
-            Some(ids) => self.universe.select(ids)?,
-            None => self.universe.manifests.iter().collect(),
-        };
+        let manifests = self.universe.select(ids, filters)?;
         let mut staged = Vec::with_capacity(manifests.len());
 
         for manifest in manifests {
@@ -1612,14 +1676,6 @@ impl TBankInstrumentProvider {
     pub fn universe(&self) -> &TBankInstrumentUniverse {
         &self.universe
     }
-
-    fn check_filters(filters: Option<&HashMap<String, String>>) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            filters.is_none_or(HashMap::is_empty),
-            "unsupported T-Bank instrument filters"
-        );
-        Ok(())
-    }
 }
 
 #[async_trait(?Send)]
@@ -1633,8 +1689,7 @@ impl InstrumentProvider for TBankInstrumentProvider {
     }
 
     async fn load_all(&mut self, filters: Option<&HashMap<String, String>>) -> anyhow::Result<()> {
-        Self::check_filters(filters)?;
-        self.refresh(None).await
+        self.refresh_filtered(None, filters).await
     }
 
     async fn load_ids(
@@ -1642,8 +1697,7 @@ impl InstrumentProvider for TBankInstrumentProvider {
         ids: &[InstrumentId],
         filters: Option<&HashMap<String, String>>,
     ) -> anyhow::Result<()> {
-        Self::check_filters(filters)?;
-        self.refresh(Some(ids)).await
+        self.refresh_filtered(Some(ids), filters).await
     }
 
     async fn load(
@@ -2209,6 +2263,42 @@ pub(crate) mod tests {
         let mut foreign = listing();
         foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
         assert!(TBankInstrumentUniverse::from_shares(vec![foreign], 20_u64.into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn provider_filters_are_ordered_and_validate_all_ids_before_io() {
+        let first = listing();
+        let mut other = first.clone();
+        other["classCode"] = json!("TQTF");
+        other["uid"] = json!("second");
+        let (universe, equities) =
+            TBankInstrumentUniverse::from_shares(vec![other, first], 20_u64.into()).unwrap();
+        let ids = [equities[0].id, equities[1].id];
+        let mut filters = HashMap::from([
+            ("family".to_string(), "share".to_string()),
+            ("exchange".to_string(), "MOEX".to_string()),
+            ("ticker".to_string(), "SBER".to_string()),
+        ]);
+        assert_eq!(universe.matching_ids(&filters).unwrap(), ids);
+        filters.insert("class_code".into(), "TQTF".into());
+        assert_eq!(universe.matching_ids(&filters).unwrap(), [ids[0]]);
+        let client =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+        let mut provider = TBankInstrumentProvider::new(client, universe);
+        provider
+            .store_mut()
+            .add(InstrumentAny::Equity(equities[0].clone()));
+        let error = provider.load_ids(&ids, Some(&filters)).await.unwrap_err();
+        assert!(error.to_string().contains("outside filtered selection"));
+        assert!(provider.load(&ids[1], Some(&filters)).await.is_err());
+        filters.insert("family".into(), "unknown".into());
+        assert!(provider.load_all(Some(&filters)).await.is_err());
+        assert!(provider.store().contains(&ids[0]));
+        assert!(!provider.store().is_initialized());
+        filters.insert("family".into(), "bond".into());
+        provider.load_all(Some(&filters)).await.unwrap();
+        assert!(provider.store().is_initialized());
+        assert_eq!(provider.store().count(), 0);
     }
 
     #[tokio::test]

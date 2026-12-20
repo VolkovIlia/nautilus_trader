@@ -1533,8 +1533,17 @@ impl PyTBankInstrumentProvider {
         instrument_any_to_pyobject(py, item)
     }
 
-    /// Verify the selected instruments in order. Omitting IDs loads the configured universe.
-    #[pyo3(signature = (environment, token, instrument_ids=None, timeout_secs=30))]
+    /// Return configured IDs matching all exact filters without network access.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned mapping"
+    )]
+    fn matching_ids(&self, filters: HashMap<String, String>) -> PyResult<Vec<InstrumentId>> {
+        self.universe.matching_ids(&filters).map_err(to_pyvalue_err)
+    }
+
+    /// Verify the selection in order. Explicit IDs must all match the filters.
+    #[pyo3(signature = (environment, token, instrument_ids=None, timeout_secs=30, *, filters=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Equity | nautilus_trader.model.CurrencyPair | nautilus_trader.model.Commodity | nautilus_trader.model.Bond | nautilus_trader.model.FuturesContract | nautilus_trader.model.OptionContract]]", imports = ("typing","nautilus_trader.model")))]
     fn load<'py>(
         &self,
@@ -1543,6 +1552,7 @@ impl PyTBankInstrumentProvider {
         token: String,
         instrument_ids: Option<Vec<InstrumentId>>,
         timeout_secs: u64,
+        filters: Option<HashMap<String, String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = TBankClient::new(
             parse_tbank_environment(environment)?,
@@ -1553,7 +1563,7 @@ impl PyTBankInstrumentProvider {
         let mut provider = TBankInstrumentProvider::new(client, self.universe.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             provider
-                .refresh(instrument_ids.as_deref())
+                .refresh_filtered(instrument_ids.as_deref(), filters.as_ref())
                 .await
                 .map_err(to_pyruntime_err)?;
             Python::attach(|py| {
