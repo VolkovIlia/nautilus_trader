@@ -105,7 +105,7 @@ impl Publication {
     // interval and its closing event together before moving the recovery cursor.
     fn publish_feed(
         &mut self,
-        repaired: Vec<Bar>,
+        mut repaired: Vec<Bar>,
         data: Data,
         sender: &EventSender<DataEvent>,
     ) -> anyhow::Result<bool> {
@@ -122,6 +122,27 @@ impl Publication {
                 .is_none_or(|last| at > last || (equal_allowed && at == last)),
             "duplicate candle or regressing market event"
         );
+
+        if !repaired.is_empty() {
+            let Data::Bar(current) = &data else {
+                anyhow::bail!("unexpected candle repair on trade feed");
+            };
+            let mut previous = self.last_event;
+            // Earlier pages were unavailable to the strategy until the complete
+            // gap passed verification. Preserve exchange closes for replay.
+            for bar in &mut repaired {
+                anyhow::ensure!(
+                    bar.bar_type == current.bar_type
+                        && previous.is_none_or(|last| last < bar.ts_event)
+                        && bar.ts_event < at
+                        && bar.ts_event <= bar.ts_init
+                        && bar.ts_init <= current.ts_init,
+                    "inconsistent candle repair at publication"
+                );
+                previous = Some(bar.ts_event);
+                bar.ts_init = current.ts_init;
+            }
+        }
 
         for event in repaired
             .into_iter()
@@ -1558,6 +1579,52 @@ mod tests {
         }
         assert_eq!(publication.lock().unwrap().last_event, Some(13.into()));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    fn candle_repair_becomes_available_only_after_full_reconciliation() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let mut publication = Publication::new(SocketStateSink::new(|_| {}));
+        let bar = |close: u64, received: u64| Bar {
+            ts_event: close.into(),
+            ts_init: received.into(),
+            ..Bar::default()
+        };
+        let pending = Data::Bar(bar(13, 30));
+        assert!(
+            publication
+                .publish_feed(vec![bar(11, 20), bar(12, 25)], pending.clone(), &sender)
+                .unwrap()
+        );
+
+        for close in 11..=13 {
+            let DataEvent::Data(Data::Bar(item)) =
+                rx.try_recv().unwrap().dispatch(std::convert::identity)
+            else {
+                panic!("expected candle");
+            };
+            assert_eq!(item, bar(close, 30));
+            assert_eq!(item.ts_init, UnixNanos::from(30_u64));
+        }
+        assert!(rx.try_recv().is_err());
+
+        let mut publication = Publication::new(SocketStateSink::new(|_| {}));
+
+        for invalid in [
+            vec![bar(11, 20), bar(12, 31)],
+            vec![bar(11, 20), bar(11, 21)],
+            vec![bar(11, 20), bar(13, 22)],
+            vec![bar(11, 20), bar(12, 11)],
+        ] {
+            assert!(
+                publication
+                    .publish_feed(invalid, pending.clone(), &sender)
+                    .is_err()
+            );
+            assert!(rx.try_recv().is_err());
+            assert!(publication.last_event.is_none());
+        }
     }
 
     #[rstest::rstest]

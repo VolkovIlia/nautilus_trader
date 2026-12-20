@@ -1868,6 +1868,9 @@ and the selected limit. Each scheduled repair allows two historical
 calls per configured day plus two extra calls for dated term changes.
 Each call covers at most 12 hours. The default budget remains 16 calls.
 No recovered bars are published until the whole batch passes validation.
+The repaired bars and pending live bar share the availability time
+(`ts_init`) of the validated batch. Each `ts_event` retains its exchange
+close. Direct historical requests retain their original page receipt times.
 Breaks remain empty. Missing evidence, an unaligned interval or an unresolved
 conflict stops publication.
 

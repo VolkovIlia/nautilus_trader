@@ -272,7 +272,10 @@ impl Recovery {
         let now = get_atomic_clock_realtime().get_time_ns();
         let repaired = window.verify(mapping, self.calendar.as_ref(), rows, now)?;
         // The pending live bar only becomes usable after reconciliation.
-        current.ts_init = now.max(current.ts_init);
+        current.ts_init = get_atomic_clock_realtime()
+            .get_time_ns()
+            .max(now)
+            .max(current.ts_init);
         log::info!(
             "T-Bank reconciled {} closed bars for {}",
             repaired.len(),
