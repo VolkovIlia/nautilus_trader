@@ -16,7 +16,11 @@
 //! Cash dividends for a native simulated equity account, using the exact
 //! settled-title claim model. Only explicit settlement calendars are accepted.
 
-use std::{cell::RefCell, collections::HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -35,10 +39,44 @@ use nautilus_model::{
     orders::Order,
     types::{Currency, Money},
 };
+use nautilus_portfolio::portfolio::Portfolio;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleResult};
+#[cfg(feature = "python")]
+use crate::python::modules::PySimulationModule;
+
+/// Absolute withholding for one dividend claim, supplied independently at payment.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DividendWithholding {
+    pub tax: ExactMoney,
+    pub source_sha256: String,
+    pub available_at: UnixNanos,
+}
+
+impl DividendWithholding {
+    pub(super) fn validate(
+        &self,
+        dividend: &DatedDividend,
+        currency: Currency,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.available_at.is_zero()
+                && self.available_at <= dividend.payment_at
+                && self.tax.currency == currency
+                && self.tax.amount_nanos >= 0
+                && self.source_sha256.len() == 64
+                && self
+                    .source_sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid dividend withholding evidence"
+        );
+        Ok(())
+    }
+}
 
 /// A caller-sourced trading interval with its exact settlement timestamp.
 /// Intervals are half-open and must not overlap. Gaps are not inferred.
@@ -150,7 +188,7 @@ enum Boundary {
     Detach(usize),
     Pay(usize),
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct State {
     next: usize,
     projection: FinancialProjection,
@@ -159,16 +197,22 @@ struct State {
 }
 
 /// One module per simulated account. Claims survive sale of the security.
-/// Only gross, long-only equity dividends are supported; withholding is a
-/// separate explicitly sourced cash operation, not estimated by this module.
-#[derive(Debug)]
+/// Only long equity holdings are supported. Withholding requires an
+/// explicit amount and source for each affected claim.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")
+)]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "nautilus_trader.backtest", extends = PySimulationModule, unsendable))]
 pub struct DatedDividendModule {
     venue: Venue,
     account: AccountId,
     scope: FinancialScope,
-    book: TermsBook,
+    book: Arc<TermsBook>,
     currency: Currency,
     events: Vec<DatedDividend>,
+    withholding: HashMap<String, DividendWithholding>,
     schedule: Vec<(UnixNanos, Boundary)>,
     state: RefCell<State>,
 }
@@ -189,6 +233,10 @@ impl DatedDividendModule {
         anyhow::ensure!(
             !events.is_empty() && events.len() <= 5000,
             "invalid dividend schedule size"
+        );
+        anyhow::ensure!(
+            account.get_issuer() == venue,
+            "dividend account venue mismatch"
         );
         let book = TermsBook::new(terms)?;
         let currency: Currency = "RUB".parse()?;
@@ -230,9 +278,10 @@ impl DatedDividendModule {
             venue,
             account,
             scope,
-            book,
+            book: Arc::new(book),
             currency,
             events,
+            withholding: HashMap::new(),
             schedule,
             state: RefCell::new(State {
                 next: 0,
@@ -241,6 +290,40 @@ impl DatedDividendModule {
                 failed: false,
             }),
         })
+    }
+
+    /// Attach explicit tax amounts by claim ID before the schedule starts.
+    ///
+    /// # Errors
+    /// Returns an error if a claim is unknown, repeated, already in progress,
+    /// or the withholding source, currency or publication time is invalid.
+    pub fn with_withholding(
+        mut self,
+        rows: Vec<(String, DividendWithholding)>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.state.get_mut().next == 0,
+            "dividend schedule already started"
+        );
+        let claims: HashMap<_, _> = self
+            .events
+            .iter()
+            .map(|event| (event.claim_id.as_str(), event))
+            .collect();
+
+        for (id, evidence) in rows {
+            let dividend = claims
+                .get(id.as_str())
+                .context("unknown dividend withholding claim")?;
+            evidence.validate(dividend, self.currency)?;
+            let amount = Decimal::try_from_i128_with_scale(evidence.tax.amount_nanos, 9)?;
+            Money::from_decimal_exact(amount, self.currency)?;
+            anyhow::ensure!(
+                self.withholding.insert(id, evidence).is_none(),
+                "duplicate dividend withholding"
+            );
+        }
+        Ok(self)
     }
 
     /// Return the detached quantity and gross outstanding nanounits.
@@ -428,8 +511,15 @@ impl DatedDividendModule {
             .context("dividend title was not detached")?;
         anyhow::ensure!(!claim.settled(), "dividend already paid");
         let total = claim.outstanding().context("dividend amount unavailable")?;
+        let evidence = self.withholding.get(&dividend.claim_id);
+        let tax = evidence.map_or(0, |row| row.tax.amount_nanos);
+        anyhow::ensure!(
+            tax <= total,
+            "dividend withholding exceeds gross entitlement"
+        );
+        let net = total.checked_sub(tax).context("net dividend overflow")?;
         let mut next = state.clone();
-        let event = self.event(
+        let mut event = self.event(
             state,
             dividend,
             dividend.payment_at,
@@ -440,22 +530,26 @@ impl DatedDividendModule {
                 kind: RightKind::Dividend,
                 total,
                 paid: total,
-                tax: 0,
+                tax,
                 final_payment: true,
                 supersedes: None,
                 funding: vec![],
             }),
         )?;
+
+        if let Some(evidence) = evidence {
+            event.source_sha256.clone_from(&evidence.source_sha256);
+        }
         let receipt = next.apply(&self.book, event)?;
         anyhow::ensure!(
             receipt.calculated_effects
                 == vec![ExactMoney {
                     currency: self.currency,
-                    amount_nanos: total
+                    amount_nanos: net
                 }],
             "unexpected dividend cash leg"
         );
-        let amount = Decimal::try_from_i128_with_scale(total, 9)?;
+        let amount = Decimal::try_from_i128_with_scale(net, 9)?;
         let money = Money::from_decimal_exact(amount, self.currency)?;
         anyhow::ensure!(
             money.as_decimal() == amount,
@@ -512,6 +606,33 @@ impl SimulationModule for DatedDividendModule {
         deadlines.dedup();
         deadlines
     }
+    fn open_portfolio(&self, portfolio: &Portfolio, _: UnixNanos) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        anyhow::ensure!(
+            state.next == 0 && state.pending.is_none() && !state.failed,
+            "dividend schedule requires reset"
+        );
+        portfolio.sync_calculated_dividends(self.account, &state.projection)
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        anyhow::ensure!(
+            !state.failed && state.pending.is_none(),
+            "unresolved dividend adjustment"
+        );
+
+        if state.projection.last_effective() == Some(at)
+            && matches!(
+                self.schedule[..state.next].last(),
+                Some((_, Boundary::Pay(_)))
+            )
+        {
+            portfolio.sync_calculated_dividends(self.account, &state.projection)?;
+        }
+        Ok(())
+    }
+
     fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
         Ok(())
     }
@@ -616,6 +737,7 @@ mod tests {
     use nautilus_model::financial::{MarginRates, MoneyTerms};
 
     use super::*;
+    use crate::modules::AccountAdjustmentError;
 
     fn fixture() -> (DatedTerms, DatedDividend) {
         let instrument: InstrumentId = "TEST.MOEX".parse().unwrap();
@@ -707,8 +829,57 @@ mod tests {
         assert_eq!(money.as_decimal(), Decimal::new(125, 1));
         assert!(paid.claim("div").unwrap().settled());
         assert!(module.payment(&paid, &dividend).is_err());
+        let evidence = DividendWithholding {
+            tax: ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: 12_500_000_001,
+            },
+            source_sha256: "b".repeat(64),
+            available_at: dividend.payment_at,
+        };
+        let taxed = module
+            .with_withholding(vec![(dividend.claim_id.clone(), evidence)])
+            .unwrap();
+        assert!(taxed.payment(&projection, &dividend).is_err());
+        assert!(!projection.claim("div").unwrap().settled());
         assert!(dividend.settled_at(8_u64.into()).is_err());
     }
+    fn cash_portfolio(calculated: bool) -> Portfolio {
+        use std::rc::Rc;
+
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_core::UUID4;
+        use nautilus_model::{
+            accounts::{AccountAny, CashAccount},
+            enums::AccountType,
+            events::AccountState,
+            types::AccountBalance,
+        };
+
+        let currency = Currency::RUB();
+        let cash = Money::from("1032.50 RUB");
+        let account = AccountState::new(
+            AccountId::from("MOEX-001"),
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(currency), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(currency),
+        );
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(
+                account, calculated, false,
+            )))
+            .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(10.into());
+        Portfolio::new(clock, Rc::new(RefCell::new(cache)), None)
+    }
+
     #[rstest::rstest]
     fn moex_cash_schedule_dividend_batches_shared_deadlines_atomically() {
         let (terms, first) = fixture();
@@ -734,6 +905,14 @@ mod tests {
             module.scheduled_deadlines(),
             vec![UnixNanos::from(7_u64), UnixNanos::from(10_u64)]
         );
+        let mut portfolio = cash_portfolio(true);
+        assert!(
+            module
+                .open_portfolio(&cash_portfolio(false), 1.into())
+                .is_err()
+        );
+        module.open_portfolio(&portfolio, 1.into()).unwrap();
+        assert!(module.open_portfolio(&portfolio, 1.into()).is_err());
         let titles = |_: &DatedDividend| {
             Ok(vec![TitleMovement {
                 title_id: "trade".into(),
@@ -772,15 +951,53 @@ mod tests {
             assert!(!state.projection.claim("div").unwrap().settled());
             state.pending = Some((paid, cursor));
         }
+        assert!(module.sample_portfolio(&portfolio, 10.into()).is_err());
+        let failed = module.clone();
+        assert!(
+            failed
+                .acknowledge(&[AccountAdjustmentOutcome::Failed(
+                    AccountAdjustmentError::MissingBalance(Currency::RUB()),
+                )])
+                .is_err()
+        );
+        assert!(failed.sample_portfolio(&portfolio, 10.into()).is_err());
+        assert!(
+            portfolio
+                .realized_pnls(&module.venue, None, None)
+                .unwrap()
+                .is_empty()
+        );
         module
             .acknowledge(&[AccountAdjustmentOutcome::Applied])
             .unwrap();
         assert_eq!(module.state.borrow().next, 4);
         assert!(module.claim("div").unwrap().2);
         assert!(module.claim("other").unwrap().2);
+        for _ in 0..2 {
+            module.sample_portfolio(&portfolio, 10.into()).unwrap();
+            let snapshot = portfolio.build_snapshot(&module.account).unwrap();
+            assert_eq!(snapshot.realized_pnls, vec![Money::from("32.50 RUB")]);
+            assert_eq!(snapshot.total_equity, vec![Money::from("1032.50 RUB")]);
+            assert_eq!(
+                portfolio.realized_pnl(&InstrumentId::from("TEST.MOEX")),
+                Some(Money::from("12.50 RUB"))
+            );
+            assert_eq!(
+                portfolio.realized_pnl(&InstrumentId::from("OTHER.MOEX")),
+                Some(Money::from("20.00 RUB"))
+            );
+        }
+        portfolio.reset();
+        assert!(
+            portfolio
+                .realized_pnls(&module.venue, None, None)
+                .unwrap()
+                .is_empty()
+        );
         module.reset().unwrap();
         assert!(module.claim("div").is_none());
         assert_eq!(module.state.borrow().next, 0);
+        module.open_portfolio(&portfolio, 1.into()).unwrap();
     }
     #[rstest::rstest]
     fn moex_cash_schedule_dividend_rejects_unknown_calendar_and_lookahead() {

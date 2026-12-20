@@ -15,6 +15,7 @@
 
 //! Provides a generic `Portfolio` for all environments.
 
+mod dividends;
 mod mixed_snapshots;
 
 use std::{
@@ -103,6 +104,8 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
+    calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
+    calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
     dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
     mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
@@ -309,6 +312,8 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
+            calculated_transfers: BTreeMap::new(),
+            calculated_dividends: AHashMap::new(),
             dated_bond_values: AHashMap::new(),
             mixed_instrument_values: AHashMap::new(),
             dated_futures_observation_accounts: AHashMap::new(),
@@ -325,6 +330,8 @@ impl PortfolioState {
         self.net_positions.clear();
         self.mixed_position_owners.clear();
         self.mixed_position_revisions.clear();
+        self.calculated_transfers.clear();
+        self.calculated_dividends.clear();
         self.unrealized_pnls.clear();
         self.recorded_closes.clear();
         self.processed_fill_voids.clear();
@@ -1421,26 +1428,33 @@ impl Portfolio {
             }
         }
 
-        for income in self.reported_dividends(account_id, Some(*venue))? {
-            let net = self.convert_dividend(*venue, income.net, target_currency)?;
-            checked_add_money_map(&mut realized_pnls, net, "reported dividends")?;
+        for (_, amount) in self.settled_dividends(account_id, Some(*venue), None)? {
+            let net = self.convert_dividend(*venue, amount, target_currency)?;
+            checked_add_money_map(&mut realized_pnls, net, "settled dividends")?;
         }
 
         Some(realized_pnls)
     }
 
-    // Only the latest cumulative statement is authoritative. The broker has already
-    // included these payments in cash, and they are never closed-position returns.
-    fn reported_dividends(
+    // Both sources are cumulative. Cash already includes these payments.
+    fn settled_dividends(
         &self,
         account_id: Option<&AccountId>,
         venue: Option<Venue>,
-    ) -> Option<Vec<ReportedDividendIncome>> {
+        instrument: Option<InstrumentId>,
+    ) -> Option<Vec<(Venue, Money)>> {
         let cache = self.cache.borrow();
         let mut incomes = Vec::new();
 
         let mut collect = |account: &AccountAny| -> Option<()> {
             if account.calculated_account_state() {
+                let state = self.inner.borrow();
+                if let Some(income) = state.calculated_dividends.get(&account.id())
+                    && venue.is_none_or(|v| v == account.id().get_issuer())
+                    && let Some(amount) = income.amount(instrument)
+                {
+                    incomes.push((account.id().get_issuer(), amount));
+                }
                 return Some(());
             }
             let Some(event) = account.events_ref().last() else {
@@ -1463,10 +1477,14 @@ impl Portfolio {
             if event.account_id != account.id() {
                 return None;
             }
-            incomes.push(ReportedDividendIncome::resolve(
-                event,
-                self.clock.borrow().timestamp_ns(),
-            )?);
+            let income =
+                ReportedDividendIncome::resolve(event, self.clock.borrow().timestamp_ns())?;
+
+            if let Some(amount) =
+                instrument.map_or(Some(income.net), |id| income.for_instrument(id))
+            {
+                incomes.push((income.venue, amount));
+            }
             Some(())
         };
 
@@ -1484,9 +1502,9 @@ impl Portfolio {
 
     pub(crate) fn dividend_venues(&self, account_id: Option<&AccountId>) -> Option<Vec<Venue>> {
         Some(
-            self.reported_dividends(account_id, None)?
+            self.settled_dividends(account_id, None, None)?
                 .into_iter()
-                .map(|income| income.venue)
+                .map(|(venue, _)| venue)
                 .collect(),
         )
     }
@@ -1661,14 +1679,14 @@ impl Portfolio {
 
         let mut dividends = None;
 
-        for income in self.reported_dividends(account_id, Some(instrument_id.venue))? {
-            if let Some(amount) = income.for_instrument(*instrument_id) {
-                let amount = self.convert_dividend(income.venue, amount, target_currency)?;
-                dividends = Some(match dividends {
-                    Some(total) => checked_add_money(total, amount, "instrument dividends")?,
-                    None => amount,
-                });
-            }
+        for (venue, amount) in
+            self.settled_dividends(account_id, Some(instrument_id.venue), Some(*instrument_id))?
+        {
+            let amount = self.convert_dividend(venue, amount, target_currency)?;
+            dividends = Some(match dividends {
+                Some(total) => checked_add_money(total, amount, "instrument dividends")?,
+                None => amount,
+            });
         }
 
         // Income may outlive both the holding and its instrument in the cache.
@@ -3657,7 +3675,8 @@ impl Portfolio {
     pub fn analyzer(&self) -> PortfolioAnalyzer {
         let has_dated_snapshot = {
             let state = self.inner.borrow();
-            !state.bond_snapshot_accounts.is_empty()
+            !state.calculated_transfers.is_empty()
+                || !state.bond_snapshot_accounts.is_empty()
                 || !state.futures_snapshot_accounts.is_empty()
                 || !state.mixed_snapshot_accounts.is_empty()
         };
@@ -3678,6 +3697,45 @@ impl Portfolio {
         .unwrap_or_else(|never| match never {})
     }
 
+    /// Record acknowledged external capital for performance analysis. This does
+    /// not adjust balances or generate a realized trade.
+    ///
+    /// # Errors
+    /// Returns an error if the account, timestamp or transfer identity is invalid.
+    pub fn record_calculated_transfer(
+        &self,
+        account_id: AccountId,
+        event_id: &str,
+        at: UnixNanos,
+        amount: Money,
+    ) -> anyhow::Result<()> {
+        let cache = self.cache.borrow();
+        let account = cache
+            .account_ref(&account_id)
+            .ok_or_else(|| anyhow::anyhow!("transfer account missing"))?;
+        let mut state = self.inner.borrow_mut();
+        anyhow::ensure!(
+            account.is_cash_account()
+                && account.calculated_account_state()
+                && account.balance(Some(amount.currency)).is_some()
+                && !state.mixed_snapshot_accounts.contains(&account_id)
+                && !state.bond_snapshot_accounts.contains(&account_id)
+                && !event_id.trim().is_empty()
+                && event_id.len() <= 512
+                && !amount.is_zero()
+                && !at.is_zero()
+                && at == self.clock.borrow().timestamp_ns(),
+            "invalid calculated transfer"
+        );
+        let value = (at, amount);
+        let prior = state
+            .calculated_transfers
+            .entry((account_id, event_id.to_owned()))
+            .or_insert(value);
+        anyhow::ensure!(*prior == value, "conflicting calculated transfer");
+        Ok(())
+    }
+
     /// Builds an analyzer from the current accounts, positions, and portfolio snapshots.
     ///
     /// # Errors
@@ -3686,8 +3744,13 @@ impl Portfolio {
     pub fn try_analyzer(&self) -> anyhow::Result<PortfolioAnalyzer> {
         let mut analyzer =
             self.build_analyzer(|accounts, positions, history, snapshots, pnls| {
-                PortfolioAnalyzer::try_from_accounts_with_snapshots(
-                    accounts, positions, history, snapshots, pnls,
+                let state = self.inner.borrow();
+                let flows = state
+                    .calculated_transfers
+                    .iter()
+                    .map(|((id, _), (at, amount))| (*id, *at, *amount));
+                PortfolioAnalyzer::try_from_accounts_with_transfers(
+                    accounts, positions, history, snapshots, pnls, flows,
                 )
             })?;
 

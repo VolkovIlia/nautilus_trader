@@ -25,12 +25,15 @@ use nautilus_model::{
     data::Data,
     financial::{CashReason, ExactMoney},
     identifiers::{AccountId, Venue},
-    types::Money,
+    types::{AccountBalance, Money},
 };
+use nautilus_portfolio::portfolio::Portfolio;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
 use super::{AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleResult};
+#[cfg(feature = "python")]
+use crate::python::modules::PySimulationModule;
 
 /// A published absolute cash movement, not a simulated trade or inferred entitlement.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -43,7 +46,7 @@ pub struct DatedCashAdjustment {
     pub amount: ExactMoney,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct State {
     next: usize,
     pending: bool,
@@ -53,7 +56,12 @@ struct State {
 /// Books explicit taxes and external cash transfers into the native simulated
 /// account at scheduled deadlines, once per run. No currency conversion,
 /// coupon entitlement, or acquisition basis is inferred.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.backtest")
+)]
+#[cfg_attr(feature = "python", pyo3::pyclass(module = "nautilus_trader.backtest", extends = PySimulationModule, unsendable))]
 pub struct DatedCashModule {
     venue: Venue,
     account: AccountId,
@@ -76,6 +84,7 @@ impl DatedCashModule {
             !events.is_empty() && events.len() <= 10_000,
             "invalid cash schedule size"
         );
+        anyhow::ensure!(account.get_issuer() == venue, "cash account venue mismatch");
         events.sort_unstable_by_key(|e| e.effective_at);
         let mut ids = HashSet::new();
         let mut prior = None;
@@ -148,13 +157,60 @@ impl DatedCashModule {
     }
 }
 
+pub(crate) fn checked_cash_adjustment(
+    balance: AccountBalance,
+    money: Money,
+) -> anyhow::Result<AccountBalance> {
+    let free = balance
+        .free
+        .checked_add(money)
+        .context("cash adjustment free overflow")?;
+    let total = balance
+        .total
+        .checked_add(money)
+        .context("cash adjustment total overflow")?;
+    anyhow::ensure!(
+        !free.is_negative() && !total.is_negative(),
+        "cash adjustment exceeds available funds"
+    );
+    Ok(AccountBalance {
+        free,
+        total,
+        ..balance
+    })
+}
+
 impl SimulationModule for DatedCashModule {
+    fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        Box::new(
+            self.schedule
+                .iter()
+                .map(|(event, _)| event.event_id.as_str()),
+        )
+    }
+
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
         self.schedule
             .iter()
             .map(|(event, _)| event.effective_at)
             .collect()
     }
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        let state = self.state.borrow();
+        anyhow::ensure!(
+            !state.failed && !state.pending,
+            "unresolved cash adjustment"
+        );
+
+        if let Some((event, amount)) = self.schedule[..state.next].last()
+            && event.effective_at == at
+            && event.reason == CashReason::Transfer
+        {
+            portfolio.record_calculated_transfer(self.account, &event.event_id, at, *amount)?;
+        }
+        Ok(())
+    }
+
     fn pre_process(&self, _: &Data) -> anyhow::Result<()> {
         Ok(())
     }
@@ -178,18 +234,7 @@ impl SimulationModule for DatedCashModule {
         let balance = account
             .balance(Some(money.currency))
             .context("cash schedule currency missing")?;
-        let free = balance
-            .free
-            .checked_add(money)
-            .context("cash adjustment free overflow")?;
-        let total = balance
-            .total
-            .checked_add(money)
-            .context("cash adjustment total overflow")?;
-        anyhow::ensure!(
-            !free.is_negative() && !total.is_negative(),
-            "cash adjustment exceeds available funds"
-        );
+        checked_cash_adjustment(*balance, money)?;
         self.state.borrow_mut().pending = true;
         Ok(SimulationModuleResult::Completed(vec![money]))
     }

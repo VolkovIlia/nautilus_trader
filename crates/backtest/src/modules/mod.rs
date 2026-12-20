@@ -35,6 +35,8 @@ use std::{
 
 use ahash::AHashMap;
 pub use cfd_swap::{CfdSwapModule, CfdSwapRate};
+pub use dated_cash::DatedCashModule;
+pub use dated_dividend::DatedDividendModule;
 pub use fx_rollover::FXRolloverInterestModule;
 use indexmap::IndexMap;
 use nautilus_common::cache::Cache;
@@ -66,19 +68,45 @@ pub struct ExchangeContext<'a> {
 #[derive(Clone, Debug)]
 pub enum SimulationModuleAny {
     CfdSwap(CfdSwapModule),
+    DatedCash(Box<DatedCashModule>),
+    DatedDividend(Box<DatedDividendModule>),
     FXRolloverInterest(FXRolloverInterestModule),
     #[cfg(feature = "python")]
     Python(crate::python::modules::PythonSimulationModule),
 }
 
-impl SimulationModule for SimulationModuleAny {
-    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+impl SimulationModuleAny {
+    fn module(&self) -> &dyn SimulationModule {
         match self {
-            Self::CfdSwap(module) => module.pre_process(data),
-            Self::FXRolloverInterest(module) => module.pre_process(data),
+            Self::CfdSwap(module) => module,
+            Self::DatedCash(module) => module.as_ref(),
+            Self::DatedDividend(module) => module.as_ref(),
+            Self::FXRolloverInterest(module) => module,
             #[cfg(feature = "python")]
-            Self::Python(module) => module.pre_process(data),
+            Self::Python(module) => module,
         }
+    }
+}
+
+impl SimulationModule for SimulationModuleAny {
+    fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        self.module().cash_event_ids()
+    }
+
+    fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
+        self.module().scheduled_deadlines()
+    }
+
+    fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.module().open_portfolio(portfolio, at)
+    }
+
+    fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
+        self.module().sample_portfolio(portfolio, at)
+    }
+
+    fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
+        self.module().pre_process(data)
     }
 
     fn process(
@@ -86,39 +114,19 @@ impl SimulationModule for SimulationModuleAny {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        match self {
-            Self::CfdSwap(module) => module.process(ts_now, ctx),
-            Self::FXRolloverInterest(module) => module.process(ts_now, ctx),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.process(ts_now, ctx),
-        }
+        self.module().process(ts_now, ctx)
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.acknowledge(outcomes),
-            Self::FXRolloverInterest(module) => module.acknowledge(outcomes),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.acknowledge(outcomes),
-        }
+        self.module().acknowledge(outcomes)
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.log_diagnostics(),
-            Self::FXRolloverInterest(module) => module.log_diagnostics(),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.log_diagnostics(),
-        }
+        self.module().log_diagnostics()
     }
 
     fn reset(&self) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.reset(),
-            Self::FXRolloverInterest(module) => module.reset(),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.reset(),
-        }
+        self.module().reset()
     }
 }
 
@@ -159,6 +167,10 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        self.0.cash_event_ids()
+    }
+
     fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> {
         self.0.mixed_run_report()
     }
@@ -367,6 +379,12 @@ pub trait SimulationModule {
         _at: UnixNanos,
     ) -> anyhow::Result<Option<dated_futures_clearing::FuturesRunReport>> {
         Ok(None)
+    }
+
+    /// External cash event IDs owned by this module. Each must be unique
+    /// across all transfer and tax schedules for the same venue.
+    fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        Box::new(std::iter::empty())
     }
 
     /// Explicit simulation-clock deadlines, including those with no market data.

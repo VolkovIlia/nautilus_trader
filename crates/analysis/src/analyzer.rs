@@ -289,6 +289,31 @@ impl PortfolioAnalyzer {
         portfolio_snapshots: impl IntoIterator<Item = &'a PortfolioSnapshot>,
         recorded_realized_pnls: AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>>,
     ) -> CorrectnessResult<Self> {
+        Self::try_from_accounts_with_transfers(
+            accounts,
+            positions,
+            position_snapshots,
+            portfolio_snapshots,
+            recorded_realized_pnls,
+            std::iter::empty(),
+        )
+    }
+
+    /// Build performance statistics excluding acknowledged deposits and
+    /// withdrawals from profit. The analyzer uses ending equity net of
+    /// external capital. Daily returns treat transfers as end-of-period
+    /// flows and use actual closing equity for the next period.
+    ///
+    /// # Errors
+    /// Returns an error if balances, transfers or snapshot values cannot be represented.
+    pub fn try_from_accounts_with_transfers<'a>(
+        accounts: &[AccountAny],
+        positions: &[Position],
+        position_snapshots: &[Position],
+        portfolio_snapshots: impl IntoIterator<Item = &'a PortfolioSnapshot>,
+        recorded_realized_pnls: AHashMap<Currency, Vec<(PositionId, UnixNanos, f64)>>,
+        transfers: impl IntoIterator<Item = (AccountId, UnixNanos, Money)>,
+    ) -> CorrectnessResult<Self> {
         check_position_pnl_precision(positions.iter().chain(position_snapshots))?;
 
         for currency in recorded_realized_pnls.keys() {
@@ -307,7 +332,40 @@ impl PortfolioAnalyzer {
         );
 
         balance_result?;
-        analyzer.try_set_portfolio_returns_from_snapshots(&account_ids, portfolio_snapshots)?;
+        let mut flows = AHashMap::new();
+
+        for (account_id, at, amount) in transfers {
+            if !account_ids.contains(&account_id) {
+                return Err(CorrectnessError::PredicateViolation {
+                    message: format!("Unknown transfer account {account_id}"),
+                });
+            }
+            let balance = analyzer
+                .account_balances
+                .get_mut(&amount.currency)
+                .ok_or_else(|| CorrectnessError::PredicateViolation {
+                    message: format!("Missing transfer balance for {}", amount.currency),
+                })?;
+            *balance = balance.checked_sub(amount).ok_or_else(|| {
+                CorrectnessError::PredicateViolation {
+                    message: format!("Transfer-adjusted balance overflow for {}", amount.currency),
+                }
+            })?;
+            flows
+                .entry(account_id)
+                .or_insert_with(Vec::new)
+                .push((at, amount));
+        }
+
+        if flows.is_empty() {
+            analyzer.try_set_portfolio_returns_from_snapshots(&account_ids, portfolio_snapshots)?;
+        } else {
+            analyzer.portfolio_returns =
+                Self::snapshot_returns_with_transfers(&account_ids, portfolio_snapshots, &flows)?
+                    .unwrap_or_default();
+            analyzer.sync_returns_alias();
+        }
+
         Ok(analyzer)
     }
 
@@ -592,13 +650,25 @@ impl PortfolioAnalyzer {
             daily_balances.insert(day_start, balance.total.as_f64());
         }
 
-        Ok(Self::calculate_daily_returns(&daily_balances))
+        Ok(Self::calculate_daily_returns(
+            &daily_balances,
+            &BTreeMap::new(),
+        ))
     }
 
     fn calculate_snapshot_returns<'a>(
         account_ids: &[AccountId],
         snapshots: impl IntoIterator<Item = &'a PortfolioSnapshot>,
     ) -> CorrectnessResult<Option<Returns>> {
+        Self::snapshot_returns_with_transfers(account_ids, snapshots, &AHashMap::new())
+    }
+
+    fn snapshot_returns_with_transfers<'a>(
+        account_ids: &[AccountId],
+        snapshots: impl IntoIterator<Item = &'a PortfolioSnapshot>,
+        transfers: &AHashMap<AccountId, Vec<(UnixNanos, Money)>>,
+    ) -> CorrectnessResult<Option<Returns>> {
+        let mut observations: AHashMap<AccountId, BTreeMap<UnixNanos, UnixNanos>> = AHashMap::new();
         let expected_accounts: IndexSet<AccountId> = account_ids.iter().copied().collect();
         if expected_accounts.is_empty() {
             return Ok(None);
@@ -643,6 +713,12 @@ impl PortfolioAnalyzer {
 
             let daily_equity = equity_by_account.entry(snapshot.account_id).or_default();
             let day_start = Self::snapshot_day_start(snapshot, daily_equity.is_empty());
+            if transfers.contains_key(&snapshot.account_id) {
+                observations
+                    .entry(snapshot.account_id)
+                    .or_default()
+                    .insert(snapshot.ts_event, day_start);
+            }
             daily_equity.insert(day_start, equity.as_f64());
         }
 
@@ -651,7 +727,33 @@ impl PortfolioAnalyzer {
         }
 
         let daily_equity = Self::aggregate_daily_equity(&expected_accounts, &equity_by_account);
-        Ok(daily_equity.and_then(|equity| Self::calculate_daily_returns(&equity)))
+        let mut daily_flows = BTreeMap::new();
+
+        for (id, entries) in transfers {
+            let Some(times) = observations.get(id) else {
+                return Ok(None);
+            };
+
+            for (at, amount) in entries {
+                if Some(amount.currency) != currency {
+                    return Ok(None);
+                }
+                // A missing snapshot carries forward the previous equity.
+                // Match each flow to the first valuation that includes it.
+                if let Some((_, day)) = times.range(*at..).next() {
+                    let net = daily_flows
+                        .entry(*day)
+                        .or_insert_with(|| Money::zero(amount.currency));
+                    *net = net.checked_add(*amount).ok_or_else(|| {
+                        CorrectnessError::PredicateViolation {
+                            message: format!("Daily transfer overflow for {id}"),
+                        }
+                    })?;
+                }
+            }
+        }
+
+        Ok(daily_equity.and_then(|equity| Self::calculate_daily_returns(&equity, &daily_flows)))
     }
 
     fn aggregate_daily_equity(
@@ -712,7 +814,10 @@ impl PortfolioAnalyzer {
         }
     }
 
-    fn calculate_daily_returns(daily_equity: &BTreeMap<UnixNanos, f64>) -> Option<Returns> {
+    fn calculate_daily_returns(
+        daily_equity: &BTreeMap<UnixNanos, f64>,
+        daily_flows: &BTreeMap<UnixNanos, Money>,
+    ) -> Option<Returns> {
         if daily_equity.len() < 2 {
             return None;
         }
@@ -733,7 +838,8 @@ impl PortfolioAnalyzer {
             if let Some(previous) = previous_balance
                 && previous != 0.0
             {
-                let value: f64 = (balance / previous) - 1.0;
+                let flow = daily_flows.get(&current_day).map_or(0.0, Money::as_f64);
+                let value: f64 = ((balance - flow) / previous) - 1.0;
                 if value.is_finite() {
                     returns.insert(current_day, value);
                 }
@@ -1616,6 +1722,32 @@ mod tests {
             UnixNanos::from(ts_event),
             UnixNanos::from(ts_event),
         )
+    }
+
+    #[rstest]
+    fn test_snapshot_returns_exclude_transfers_and_retain_invested_capital() {
+        let id = AccountId::new("SIM-001");
+        let currency = Currency::USD();
+        let day = NANOSECONDS_IN_DAY;
+        let snapshots = [
+            create_portfolio_snapshot(id, Decimal::from(1000), currency, day),
+            create_portfolio_snapshot(id, Decimal::from(1500), currency, 2 * day),
+            create_portfolio_snapshot(id, Decimal::from(1450), currency, 3 * day),
+        ];
+        let flows = AHashMap::from_iter([(
+            id,
+            vec![
+                ((day + 1).into(), Money::from("500 USD")),
+                ((3 * day).into(), Money::from("-200 USD")),
+            ],
+        )]);
+        let returns = PortfolioAnalyzer::snapshot_returns_with_transfers(&[id], &snapshots, &flows)
+            .unwrap()
+            .unwrap();
+        let values: Vec<_> = returns.values().copied().collect();
+        assert_eq!(values.len(), 2);
+        assert!(approx_eq!(f64, values[0], 0.0, epsilon = 1e-12));
+        assert!(approx_eq!(f64, values[1], 0.1, epsilon = 1e-12));
     }
 
     #[rstest]

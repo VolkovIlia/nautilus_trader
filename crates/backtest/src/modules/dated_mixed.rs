@@ -352,15 +352,7 @@ impl MixedFxLiquidationBid {
     }
 }
 
-/// Historical actions and explicit opt-in simulated matching.
-/// Independently sourced absolute withholding in dividend settlement currency.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MixedDividendWithholding {
-    pub tax: ExactMoney,
-    pub source_sha256: String,
-    pub available_at: UnixNanos,
-}
+pub use super::dated_dividend::DividendWithholding as MixedDividendWithholding;
 
 /// Published instrument-wide split with exact share ratio and successor terms.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2110,18 +2102,7 @@ impl DatedMixedModule {
                         )?
                         .money
                         .currency;
-                    anyhow::ensure!(
-                        !withholding.available_at.is_zero()
-                            && withholding.available_at <= dividend.payment_at
-                            && withholding.tax.currency == currency
-                            && withholding.tax.amount_nanos >= 0
-                            && withholding.source_sha256.len() == 64
-                            && withholding
-                                .source_sha256
-                                .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-                        "invalid mixed dividend withholding evidence"
-                    );
+                    withholding.validate(dividend, currency)?;
                     native(withholding.tax)?;
                 }
                 _ => {}

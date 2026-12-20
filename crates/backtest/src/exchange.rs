@@ -393,6 +393,14 @@ impl SimulatedExchange {
     }
 
     pub(crate) fn scheduled_module_deadlines(&self) -> anyhow::Result<Vec<UnixNanos>> {
+        let mut cash_events = AHashSet::new();
+
+        for module in &self.modules {
+            for id in module.cash_event_ids() {
+                anyhow::ensure!(cash_events.insert(id), "duplicate scheduled cash event");
+            }
+        }
+
         let mut deadlines: Vec<_> = self
             .modules
             .iter()
@@ -2205,6 +2213,46 @@ impl SimulatedExchange {
         }
     }
 
+    // Modules prepare against the same snapshot. Check the running balance in
+    // application order before publishing any part of a scheduled cash batch.
+    fn validate_scheduled_cash_batch(
+        &self,
+        results: &[(usize, SimulationModuleResult)],
+    ) -> anyhow::Result<()> {
+        let payments = results.iter().filter_map(|(index, result)| match result {
+            SimulationModuleResult::Completed(amounts) if !amounts.is_empty() => {
+                Some((*index, amounts))
+            }
+            _ => None,
+        });
+
+        if payments.clone().nth(1).is_none()
+            || !payments
+                .clone()
+                .any(|(index, _)| self.modules[index].cash_event_ids().next().is_some())
+        {
+            return Ok(());
+        }
+
+        let cache = self.cache.borrow();
+        let account = cache
+            .account_for_venue(&self.id)
+            .ok_or(AccountAdjustmentError::MissingAccount(self.id))?;
+        let mut balances = AHashMap::new();
+
+        for (_, amounts) in payments {
+            for amount in amounts {
+                let current = balances
+                    .get(&amount.currency)
+                    .or_else(|| account.balance(Some(amount.currency)))
+                    .ok_or(AccountAdjustmentError::MissingBalance(amount.currency))?;
+                let next = super::modules::dated_cash::checked_cash_adjustment(*current, *amount)?;
+                balances.insert(amount.currency, next);
+            }
+        }
+        Ok(())
+    }
+
     /// Runs all simulation modules for the given timestamp.
     ///
     /// Must be called once per time step after all command queues have fully
@@ -2247,6 +2295,11 @@ impl SimulatedExchange {
                 return Err(self.store_module_error(module_index, "process", &error));
             }
         };
+
+        if let Err(e) = self.validate_scheduled_cash_batch(&results) {
+            self.callback_error = Some(e.to_string());
+            return Err(e);
+        }
 
         for (module_index, result) in results {
             let outcomes = match result {

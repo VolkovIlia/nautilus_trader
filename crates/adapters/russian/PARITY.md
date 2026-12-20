@@ -756,6 +756,107 @@ A last price may predate the current trading session.
 
 ## Scheduled financial backtests
 
+### Cash dividends on the standard simulated exchange
+
+For a RUB cash venue, pass one `DatedDividendModule` in `modules` to
+`BacktestEngine.add_venue` or `BacktestVenueConfig`. Matching, fees and
+order handling stay with the ordinary exchange. The strategy needs no
+dividend callback. The schedule registers timers for the later of the
+ex-date and record cutoff and for payment, including times between quotes.
+
+`terms` is an array of native `DatedTerms` publications. Each dividend
+requires a unique `claim_id`, native `instrument`, matching `terms_id` and
+`source_sha256`, publication time `available_at`, `history_start`, `ex_at`,
+`record_at`, `payment_at`, decimal string `amount_per_unit`, `calendar_id`
+and an array of `windows`. Each window maps trades in the half-open interval
+from `from` to `until` to `settled_at`. Times are Unix nanoseconds. Retain
+complete native fill history from a flat start. The calendar must cover
+every fill used at the cutoff. The entitlement survives a subsequent sale.
+
+Omit `withholding_json` for gross payments. Otherwise supply an array of
+pairs as in this example. The tax is an absolute amount for the claim,
+in billionths of a ruble. The source digest and publication time belong to
+the tax evidence. The module does not infer a rate.
+
+```python
+withholding = [
+    [
+        claim_id,
+        {
+            "tax": {"currency": "RUB", "amount_nanos": 250_000_000},
+            "source_sha256": tax_source_sha256,
+            "available_at": tax_published_ns,
+        },
+    ],
+]
+```
+
+```python
+import json
+
+from nautilus_trader.backtest import DatedDividendModule
+from nautilus_trader.model import AccountId, Venue
+
+module = DatedDividendModule(
+    Venue("MOEX"),
+    AccountId("MOEX-001"),
+    "cash-study",
+    json.dumps(terms),
+    json.dumps(dividends),
+    withholding_json=json.dumps(withholding),
+)
+```
+
+Rust callers use `DatedDividendModule::new` and optionally
+`with_withholding` with pairs of claim IDs and `DividendWithholding`.
+The native configuration variant is `SimulationModuleAny::DatedDividend`.
+After the exchange acknowledges the net payment the portfolio includes
+it in realized and total PnL. The closed position keeps its trading result.
+Reset clears the calculated income. This module covers long RUB equities
+and funds represented as equities. It does not value pending rights before
+payment or handle short dividend obligations. Use a single schedule per
+account and keep it separate from mixed financial replay.
+
+### External transfers and separate tax payments
+
+Use a native `DatedCashModule` for explicitly sourced account movements.
+Supply signed RUB amounts in billionths of a ruble. For example, an
+external deposit of ten rubles can use the following configuration.
+
+```python
+from nautilus_trader.backtest import DatedCashModule
+
+deposit = {
+    "event_id": "deposit-1",
+    "source_sha256": statement_digest,
+    "effective_at": deposit_ns,
+    "available_at": statement_publication_ns,
+    "reason": "Transfer",
+    "amount": {"currency": "RUB", "amount_nanos": 10_000_000_000},
+}
+cash = DatedCashModule(Venue("MOEX"), AccountId("MOEX-001"), json.dumps([deposit]))
+```
+
+Pass `modules=[module, cash]` to the venue to run both schedules. In Rust
+use `DatedCashModule::new` with `DatedCashAdjustment` entries. Use negative
+transfers for withdrawals. The `Tax` reason requires a debit. Each schedule
+accepts one movement per timestamp. Cash event IDs must be unique across
+the venue. The exchange checks simultaneous movements in module order
+before applying any of them. Withdrawals cannot consume locked funds.
+These movements change the balance and equity without contributing to
+instrument PnL. Exclude tax already recorded in the dividend schedule to
+avoid double counting.
+
+In backtest statistics, external deposits and withdrawals are removed
+from total PnL. A separate tax debit remains an account expense. The
+analyzer uses closing balances net of external capital for performance
+reporting. Query the account for the actual cash balance. For daily
+portfolio returns, each transfer is deducted from the first observed
+closing equity that includes it. The next interval starts with the
+actual equity including the transfer.
+
+### Mixed financial schedules
+
 Pass a `MixedStrategyReplayConfig` and native instruments to the Rust
 `BacktestRunConfig` builder with `.mixed_strategy((replay, definitions))`.
 Python accepts the same versioned configuration as JSON and a list of native

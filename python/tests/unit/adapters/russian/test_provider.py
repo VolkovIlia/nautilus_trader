@@ -49,6 +49,8 @@ from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.backtest import BacktestVenueConfig
+from nautilus_trader.backtest import DatedCashModule
+from nautilus_trader.backtest import DatedDividendModule
 from nautilus_trader.common import Environment
 from nautilus_trader.common import netting_position_id
 from nautilus_trader.core import UUID4
@@ -3226,6 +3228,297 @@ class _CashRoundTrip(Strategy):
                 time_in_force=tif,
             ),
         )
+
+
+def _cash_event(at: int, amount: int, reason: str) -> dict:
+    return {
+        "event_id": f"cash-{at}",
+        "source_sha256": "c" * 64,
+        "effective_at": at,
+        "available_at": 1,
+        "reason": reason,
+        "amount": {"currency": "RUB", "amount_nanos": amount},
+    }
+
+
+def test_cash_schedule_rejects_invalid_scope_and_positive_tax() -> None:
+    """
+    Reject a different account issuer or a positive tax debit.
+    """
+    venue = _cash_equity("fund").id.venue
+    account = AccountId("MOEX-001")
+    transfer = json.dumps([_cash_event(1500, 1, "Transfer")])
+
+    with pytest.raises(ValueError, match="venue mismatch"):
+        DatedCashModule(venue, AccountId("OTHER-001"), transfer)
+
+    with pytest.raises(ValueError, match="tax debit"):
+        DatedCashModule(venue, account, json.dumps([_cash_event(1500, 1, "Tax")]))
+
+
+@pytest.mark.parametrize(
+    ("second_id", "amount", "error"),
+    [
+        ("cash-1500", -1, "duplicate scheduled cash event"),
+        ("second", -600_000_000_000, "cash adjustment exceeds available funds"),
+        ("second", -400_000_000_000, None),
+    ],
+)
+def test_cash_schedule_simultaneous_debits(
+    second_id: str,
+    amount: int,
+    error: str | None,
+) -> None:
+    """
+    Check all simultaneous debits against the same available balance.
+    """
+    venue = _cash_equity("fund").id.venue
+    account = AccountId("MOEX-001")
+    first = _cash_event(1500, amount, "Transfer")
+    second = {**first, "event_id": second_id}
+    modules = [DatedCashModule(venue, account, json.dumps([row])) for row in (first, second)]
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+
+    try:
+        engine.add_venue(
+            venue=venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_str("1000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            modules=modules,
+        )
+
+        if error is not None:
+            with pytest.raises(RuntimeError, match=error):
+                engine.run(start=1000, end=2000)
+
+            if second_id == "second":
+                assert engine.cache.account_for_venue(venue).balance_total(rub).as_decimal() == 1000
+        else:
+            engine.run(start=1000, end=2000)
+            assert engine.cache.account_for_venue(venue).balance_total(rub).as_decimal() == 200
+    finally:
+        engine.dispose()
+
+
+def _dated_cash_dividend(
+    equity: Equity,
+    withholding: str | None = None,
+    *,
+    ex_at: int = 1400,
+    settled_at: int = 1300,
+) -> DatedDividendModule:
+    terms = {
+        "id": "fund",
+        "instrument": str(equity.id),
+        "effective_from": 1,
+        "available_at": 1,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": "1",
+            "quantity_increment": "1",
+            "price_increment": "0.01",
+            "quotation": "CurrencyPerUnit",
+            "margin": {},
+        },
+    }
+
+    payment = {
+        "claim_id": "distribution",
+        "instrument": str(equity.id),
+        "terms_id": "fund",
+        "source_sha256": "a" * 64,
+        "available_at": 1,
+        "history_start": 1,
+        "ex_at": ex_at,
+        "record_at": 1500,
+        "payment_at": 2500,
+        "amount_per_unit": "1.250000001",
+        "calendar_id": "fixture",
+        "windows": [{"from": 1, "until": 1200, "settled_at": settled_at}],
+    }
+
+    return DatedDividendModule(
+        equity.id.venue,
+        AccountId("MOEX-001"),
+        "cash",
+        json.dumps([terms]),
+        json.dumps([payment]),
+        withholding_json=withholding,
+    )
+
+
+def _cash_withholding(amount: int, available: int = 2500) -> str:
+    evidence = {
+        "tax": {"currency": "RUB", "amount_nanos": amount},
+        "source_sha256": "b" * 64,
+        "available_at": available,
+    }
+
+    return json.dumps([["distribution", evidence]])
+
+
+def test_cash_dividend_schedule_rejects_bad_withholding() -> None:
+    """
+    Reject late, negative, duplicated or unrelated tax evidence.
+    """
+    fund = _cash_equity("fund")
+    valid = _cash_withholding(1)
+
+    for invalid in (
+        _cash_withholding(-1),
+        _cash_withholding(1, available=2501),
+        valid.replace("RUB", "USD"),
+        valid.replace("distribution", "other"),
+        json.dumps(json.loads(valid) * 2),
+    ):
+        with pytest.raises(ValueError, match="withholding"):
+            _dated_cash_dividend(fund, invalid)
+
+
+@pytest.mark.parametrize("route", ["engine", "node", "stream"])
+@pytest.mark.parametrize(
+    ("ex_at", "settled_at", "tax_nanos", "expected_pnl"),
+    [
+        pytest.param(1400, 1300, 0, "1.210000001", id="gross"),
+        pytest.param(1400, 1500, 250_000_000, "0.960000001", id="settled-at-record"),
+        pytest.param(1400, 1300, 1_250_000_001, "-0.04", id="fully-withheld"),
+        pytest.param(1000, 1300, 0, "-0.04", id="bought-at-ex"),
+        pytest.param(1400, 1501, 0, "-0.04", id="settled-after-record"),
+    ],
+)
+def test_cash_dividend_after_sale_reaches_portfolio(
+    tmp_path: Path,
+    route: str,
+    ex_at: int,
+    settled_at: int,
+    tax_nanos: int,
+    expected_pnl: str,
+) -> None:
+    """
+    Pay the retained claim between ticks after the strategy sells.
+    """
+    fund = _cash_equity("fund")
+    rub = Currency.from_str("RUB")
+    module = _dated_cash_dividend(
+        fund,
+        _cash_withholding(tax_nanos) if tax_nanos else None,
+        ex_at=ex_at,
+        settled_at=settled_at,
+    )
+
+    movements = [
+        _cash_event(2700, -3_250_000_000, "Tax"),
+        _cash_event(1100, 10_250_000_001, "Transfer"),
+        _cash_event(1800, -1, "Transfer"),
+    ]
+
+    cash = DatedCashModule(fund.id.venue, AccountId("MOEX-001"), json.dumps(movements))
+    fee = MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0))
+    strategy = _CashRoundTrip(StrategyConfig())
+    strategy.instrument_id = fund.id
+    size = Quantity.from_int(10)
+    quotes = [
+        QuoteTick(fund.id, Price.from_str("215.46"), Price.from_str("215.50"), size, size, ts, ts)
+        for ts in (1000, 2000, 3000)
+    ]
+    engine_config = BacktestEngineConfig(bypass_logging=True, run_analysis=False)
+    if route == "engine":
+        engine = BacktestEngine(engine_config)
+        engine.add_venue(
+            venue=fund.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_str("1000 RUB")],
+            fee_model=fee,
+            modules=[module, cash],
+        )
+        engine.add_instrument(fund)
+        engine.add_strategy(strategy)
+        engine.add_data(quotes)
+    else:
+        catalog = ParquetDataCatalog(str(tmp_path))
+        catalog.write_instruments([fund])
+        catalog.write_quotes(quotes)
+
+        venue = BacktestVenueConfig(
+            name="MOEX",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            book_type=BookType.L1_MBP,
+            base_currency=rub,
+            starting_balances=["1000 RUB"],
+            fee_model=fee,
+            modules=[module, cash],
+        )
+
+        assert isinstance(venue.modules[0], type(module))
+        assert isinstance(venue.modules[1], DatedCashModule)
+
+        config = BacktestRunConfig(
+            venues=[venue],
+            data=[
+                BacktestDataConfig(
+                    data_type=NautilusDataType.QuoteTick,
+                    catalog=DataCatalogConfig(path=str(tmp_path)),
+                    instrument_id=fund.id,
+                ),
+            ],
+            engine=engine_config,
+            chunk_size=1 if route == "stream" else None,
+            raise_exception=True,
+            dispose_on_completion=False,
+        )
+
+        engine = BacktestNode([config])
+        engine.build()
+        engine.add_strategy(config.id, strategy)
+
+    try:
+        if isinstance(engine, BacktestEngine):
+            engine.run()
+            result = engine.get_result()
+        else:
+            (result,) = engine.run()
+
+        (position,) = strategy.cache.positions_closed()
+        assert position.realized_pnl.as_decimal() == Decimal("-0.04")
+        account = strategy.cache.account_for_venue(fund.id.venue)
+        expected = Decimal(expected_pnl)
+        # Transfers and the separate account tax change cash, outside instrument PnL.
+        closing_cash = 1000 + 7 + expected
+        assert account.balance_total(rub).as_decimal() == closing_cash
+        portfolio = strategy.portfolio
+        assert portfolio.realized_pnl(fund.id).as_decimal() == expected
+        assert portfolio.total_pnl(fund.id).as_decimal() == expected
+        assert portfolio.realized_pnls()[rub].as_decimal() == expected
+        assert portfolio.total_pnls()[rub].as_decimal() == expected
+        snapshot = portfolio.build_snapshot(AccountId("MOEX-001"))
+        assert snapshot.realized_pnls[0].as_decimal() == expected
+        assert snapshot.total_equity[0].as_decimal() == closing_cash
+
+        # Only external transfers are capital flows. The separate tax remains an expense.
+        after_tax = expected - Decimal("3.25")
+        statistics = result.stats_pnls["RUB"]
+        assert statistics["PnL (total)"] == pytest.approx(float(after_tax), abs=1e-12)
+        assert statistics["PnL% (total)"] == pytest.approx(float(after_tax / 10), abs=1e-12)
+
+        if isinstance(engine, BacktestEngine):
+            engine.reset()
+            assert portfolio.realized_pnls() == {}
+            engine.run()
+            assert portfolio.realized_pnl(fund.id).as_decimal() == expected
+            assert (
+                strategy.cache.account_for_venue(fund.id.venue).balance_total(rub).as_decimal()
+                == closing_cash
+            )
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("exact", [False, True])

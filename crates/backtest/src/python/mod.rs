@@ -42,6 +42,8 @@ pub fn backtest(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<modules::PyAccountAdjustmentOutcome>()?;
     m.add_class::<crate::modules::cfd_swap::CfdSwapRate>()?;
     m.add_class::<crate::modules::cfd_swap::CfdSwapModule>()?;
+    m.add_class::<crate::modules::DatedCashModule>()?;
+    m.add_class::<crate::modules::DatedDividendModule>()?;
     m.add_class::<crate::modules::fx_rollover::InterestRateRecord>()?;
     m.add_class::<crate::modules::fx_rollover::FXRolloverInterestModule>()?;
     Ok(())

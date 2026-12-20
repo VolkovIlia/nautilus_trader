@@ -28,6 +28,8 @@ __all__ = [
     "BacktestVenueConfig",
     "CfdSwapModule",
     "CfdSwapRate",
+    "DatedCashModule",
+    "DatedDividendModule",
     "FXRolloverInterestModule",
     "InterestRateRecord",
     "SimulationModule",
@@ -578,6 +580,25 @@ class CfdSwapRate:
         long_rate: decimal.Decimal,
         short_rate: decimal.Decimal,
     ) -> CfdSwapRate: ...
+
+@typing.final
+class DatedCashModule(SimulationModule):
+    def __new__(
+        cls, venue: model.Venue, account_id: model.AccountId, events_json: str
+    ) -> typing.Self: ...
+
+@typing.final
+class DatedDividendModule(SimulationModule):
+    def __new__(
+        cls,
+        venue: model.Venue,
+        account_id: model.AccountId,
+        dataset: str,
+        terms_json: str,
+        dividends_json: str,
+        *,
+        withholding_json: str | None = None,
+    ) -> typing.Self: ...
 
 @typing.final
 class FXRolloverInterestModule(SimulationModule):

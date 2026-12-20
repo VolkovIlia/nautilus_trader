@@ -25,7 +25,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::Data,
-    identifiers::{InstrumentId, Venue},
+    identifiers::{AccountId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     position::Position,
@@ -41,9 +41,9 @@ use pyo3::{
 use rust_decimal::Decimal;
 
 use crate::modules::{
-    AccountAdjustmentOutcome, CfdSwapModule, CfdSwapRate, ExchangeContext,
-    FXRolloverInterestModule, SimulationModule, SimulationModuleAny, SimulationModuleHandle,
-    SimulationModuleResult, fx_rollover::InterestRateRecord,
+    AccountAdjustmentOutcome, CfdSwapModule, CfdSwapRate, DatedCashModule, DatedDividendModule,
+    ExchangeContext, FXRolloverInterestModule, SimulationModule, SimulationModuleAny,
+    SimulationModuleHandle, SimulationModuleResult, fx_rollover::InterestRateRecord,
 };
 
 /// Function pointer for extracting a linked native simulation module from Python.
@@ -332,6 +332,16 @@ fn pyobject_to_builtin_simulation_module_any(
         return Some(SimulationModuleAny::CfdSwap((*module).clone()));
     }
 
+    if let Ok(module) = obj.extract::<PyRef<'_, DatedCashModule>>() {
+        return Some(SimulationModuleAny::DatedCash(Box::new((*module).clone())));
+    }
+
+    if let Ok(module) = obj.extract::<PyRef<'_, DatedDividendModule>>() {
+        return Some(SimulationModuleAny::DatedDividend(Box::new(
+            (*module).clone(),
+        )));
+    }
+
     if let Ok(module) = obj.extract::<PyRef<'_, FXRolloverInterestModule>>() {
         return Some(SimulationModuleAny::FXRolloverInterest((*module).clone()));
     }
@@ -415,6 +425,16 @@ pub fn simulation_module_any_to_pyobject(
             PyClassInitializer::from(PySimulationModule).add_subclass(module.clone()),
         )?
         .into_any()),
+        SimulationModuleAny::DatedCash(module) => Ok(Py::new(
+            py,
+            PyClassInitializer::from(PySimulationModule).add_subclass(module.as_ref().clone()),
+        )?
+        .into_any()),
+        SimulationModuleAny::DatedDividend(module) => Ok(Py::new(
+            py,
+            PyClassInitializer::from(PySimulationModule).add_subclass(module.as_ref().clone()),
+        )?
+        .into_any()),
         SimulationModuleAny::Python(module) => Ok(module.clone_ref(py)),
     }
 }
@@ -434,6 +454,57 @@ impl InterestRateRecord {
 
     fn __repr__(&self) -> String {
         format!("{self:?}")
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl DatedCashModule {
+    /// Books explicit taxes and external cash transfers into the native simulated
+    /// account at scheduled deadlines, once per run. No currency conversion,
+    /// coupon entitlement, or acquisition basis is inferred.
+    #[new]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
+    fn py_new(
+        venue: Venue,
+        account_id: AccountId,
+        events_json: &str,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let events = serde_json::from_str(events_json).map_err(to_pyvalue_err)?;
+        let module = Self::new(venue, account_id, events).map_err(to_pyvalue_err)?;
+        Ok(PyClassInitializer::from(PySimulationModule).add_subclass(module))
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl DatedDividendModule {
+    /// One module per simulated account. Claims survive sale of the security.
+    /// Only long equity holdings are supported. Withholding requires an
+    /// explicit amount and source for each affected claim.
+    #[new]
+    #[pyo3(signature = (venue, account_id, dataset, terms_json, dividends_json, *, withholding_json=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
+    fn py_new(
+        venue: Venue,
+        account_id: AccountId,
+        dataset: String,
+        terms_json: &str,
+        dividends_json: &str,
+        withholding_json: Option<&str>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let terms = serde_json::from_str(terms_json).map_err(to_pyvalue_err)?;
+        let dividends = serde_json::from_str(dividends_json).map_err(to_pyvalue_err)?;
+        let module =
+            Self::new(venue, account_id, dataset, terms, dividends).map_err(to_pyvalue_err)?;
+        let module = if let Some(rows) = withholding_json {
+            module
+                .with_withholding(serde_json::from_str(rows).map_err(to_pyvalue_err)?)
+                .map_err(to_pyvalue_err)?
+        } else {
+            module
+        };
+        Ok(PyClassInitializer::from(PySimulationModule).add_subclass(module))
     }
 }
 
