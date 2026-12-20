@@ -2154,6 +2154,32 @@ impl OrderJournal {
                 .is_some_and(|request| self.request_for_venue(venue.as_str()) == Some(request))
     }
 
+    // A replay of the same cancellation may recover the target, but a
+    // command retained for a different mutation must invalidate the batch.
+    pub(crate) fn validate_cancel_identity(
+        &self,
+        command: UUID4,
+        target: UUID4,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.poisoned && self.unconfirmed_replacement.is_none(),
+            "cancellation requires journal recovery"
+        );
+        anyhow::ensure!(
+            !self.entries.contains_key(&command)
+                && self
+                    .cancellations
+                    .get(&command)
+                    .is_none_or(|cancel| cancel.target == target),
+            "cancellation command conflicts with a retained request"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn has_cancel_intent(&self, target: UUID4) -> bool {
+        self.cancelled_targets.contains(&target)
+    }
+
     // Cancel-all can generate a per-order UUID different from the native
     // pending marker. Check the target as well as the command identity.
     pub(crate) fn cancel_undispatched(

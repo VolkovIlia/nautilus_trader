@@ -1004,6 +1004,18 @@ check the live worker and the cached order identity. Other orders keep
 their own retry budgets. When the worker exits, normal polling resumes
 for unresolved orders, even if a durable intent remains.
 
+Strategy-scoped cash cancellation accepts separate commands for up to
+128 distinct orders while the broker client is busy. Each target has at
+most one queued cancellation. The broker requests still run serially.
+
+The cash and class clients resolve every cancellation target and check
+each command ID against the journal before contacting the broker. An ID
+retained for another operation invalidates the batch. If a target already
+has a cancellation on record, the client queries its status even when a
+new command ID arrives. It does not send a second cancellation or infer
+a denial from a missing response. Broker cancellations commit individually.
+A timeout can leave some orders working until reconciliation.
+
 The sandbox cash client checks for order changes every second. A new
 broker status, execution, commission or confirmed replacement brings
 forward the next reconciliation. Duplicate observations leave the normal

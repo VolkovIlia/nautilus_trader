@@ -571,6 +571,35 @@ impl ClientConfig for TBankReconciliationConfig {
     }
 }
 
+// Strategy-scoped cancel-all fans out into individual commands. Bound
+// outstanding work by distinct targets, independently of status queries.
+#[derive(Debug, Default)]
+struct CashCancellations(RefCell<HashMap<ClientOrderId, Weak<()>>>);
+
+impl CashCancellations {
+    fn reserve(&self, commands: &[CancelOrder]) -> anyhow::Result<Arc<()>> {
+        let mut active = self.0.borrow_mut();
+        active.retain(|_, lease| lease.strong_count() > 0);
+        anyhow::ensure!(
+            !commands.is_empty()
+                && active.len().saturating_add(commands.len())
+                    <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "invalid cash cancellation group size"
+        );
+        let mut targets = HashSet::new();
+
+        for cmd in commands {
+            anyhow::ensure!(
+                !active.contains_key(&cmd.client_order_id) && targets.insert(cmd.client_order_id),
+                "cash cancellation already reserved for this order"
+            );
+        }
+        let lease = Arc::new(());
+        active.extend(targets.into_iter().map(|id| (id, Arc::downgrade(&lease))));
+        Ok(lease)
+    }
+}
+
 /// Native T-Bank client. The reconciliation factory only permits reads.
 /// Execution factories additionally bind a trader, cache and verified instruments.
 #[derive(Debug)]
@@ -582,6 +611,7 @@ pub struct TBankReconciliationClient {
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
     list_sync: CashListSync,
     dispatches: Dispatches,
+    cancellations: CashCancellations,
     private_tasks: TaskGroup,
     private_health: Rc<RefCell<crate::private_supervisor::PrivateHealth>>,
     opening_account: Option<ExecutionStartupAccount>,
@@ -773,6 +803,7 @@ impl TBankReconciliationClient {
             submissions: RefCell::default(),
             list_sync: CashListSync::default(),
             dispatches: Dispatches::default(),
+            cancellations: CashCancellations::default(),
             private_tasks: TaskGroup::new(),
             private_health: Rc::default(),
             opening_account: None,
@@ -952,6 +983,9 @@ impl TBankReconciliationClient {
                     && targets.insert(id),
                 "duplicate or mismatched journal target"
             );
+            owner
+                .journal()
+                .validate_cancel_identity(cmd.command_id, id)?;
             plan.push((cmd.command_id, id));
         }
         Ok(plan)
@@ -991,7 +1025,6 @@ impl TBankReconciliationClient {
             .as_ref()
             .context("read-only reconciliation mode")?;
         let first = commands.first().context("empty cancellation batch")?;
-        anyhow::ensure!(self.tasks.len() < 2, "T-Bank command lane is full");
         let verified = self
             .instruments
             .iter()
@@ -1006,6 +1039,7 @@ impl TBankReconciliationClient {
             first.instrument_id,
             &commands,
         )?;
+        let reservation = self.cancellations.reserve(&commands)?;
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let inner = Arc::clone(&self.inner);
         let account = self.account;
@@ -1014,6 +1048,7 @@ impl TBankReconciliationClient {
         let cancel = self.tasks.cancellation_token();
 
         self.tasks.spawn(async move {
+            let _reservation = reservation;
             let work = async {
                 let mut owner = inner.lock().await;
                 let plan = dispatch.admit_cancels(&owner, commands, &sender).await?;
@@ -4384,6 +4419,119 @@ mod tests {
     }
 
     #[rstest]
+    fn cash_cancel_reservations_are_bounded_and_atomic() {
+        let slots = CashCancellations::default();
+        let batch = cancellation_batch();
+        let commands: Vec<_> = (0..=crate::automatic_recovery::MAX_PENDING_ORDERS)
+            .map(|index| {
+                let mut cmd = batch.cancels[0].clone();
+                cmd.client_order_id = ClientOrderId::from(format!("C-{index}").as_str());
+                cmd.command_id = UUID4::new();
+                cmd
+            })
+            .collect();
+        let first = slots.reserve(&commands[1..2]).unwrap();
+        assert!(slots.reserve(&commands[..2]).is_err());
+        let next = slots.reserve(&commands[..1]).unwrap();
+        drop(first);
+        let rest = slots.reserve(&commands[1..commands.len() - 1]).unwrap();
+        assert!(slots.reserve(&commands[commands.len() - 1..]).is_err());
+        drop(next);
+        let last = slots.reserve(&commands[commands.len() - 1..]).unwrap();
+        drop((rest, last));
+        assert!(slots.reserve(&commands).is_err());
+        assert!(
+            slots
+                .reserve(&[commands[0].clone(), commands[0].clone()])
+                .is_err()
+        );
+        assert!(slots.reserve(&commands[..2]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cash_cancel_all_accepts_distinct_commands_while_the_owner_is_busy() {
+        use nautilus_common::{
+            cache::Cache, clock::VirtualClock, live::runner::set_exec_event_sender,
+        };
+        use nautilus_model::{
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        drop(OrderJournal::create(&path, "account").unwrap());
+        let (verified, terms) = crate::orders::tests::fixture();
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".to_string(),
+                token: "test-token".to_owned().into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+        };
+        let batch = cancellation_batch();
+        let client_id = batch.client_id.unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let mut cache = Cache::default();
+        let mut commands = Vec::new();
+
+        for id in ["A", "B", "C", "D"] {
+            let mut cmd = batch.cancels[0].clone();
+            cmd.command_id = UUID4::new();
+            cmd.client_order_id = ClientOrderId::from(id);
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(cmd.trader_id)
+                .strategy_id(cmd.strategy_id)
+                .instrument_id(cmd.instrument_id)
+                .client_order_id(cmd.client_order_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.25"))
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account))
+                .unwrap();
+            cache
+                .add_order(order, None, Some(client_id), false)
+                .unwrap();
+            commands.push(cmd);
+        }
+        let mut client = TBankReconciliationClient::new(client_id, &config.reconciliation)
+            .unwrap()
+            .with_sandbox(
+                &config,
+                batch.trader_id,
+                CacheView::new(Rc::new(RefCell::new(cache))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap();
+        client.connected = true;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        set_exec_event_sender(tx);
+        let guard = client.inner.lock().await;
+        for cmd in &commands {
+            client.cancel_order(cmd.clone()).unwrap();
+        }
+        let mut duplicate = commands[0].clone();
+        duplicate.command_id = UUID4::new();
+        assert!(client.cancel_order(duplicate).is_err());
+        assert_eq!(client.tasks.len(), commands.len());
+        client.tasks.abort();
+        drop(guard);
+        client
+            .tasks
+            .finish_shutdown(Duration::from_secs(2), Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(client.cancellations.reserve(&commands).is_ok());
+    }
+
+    #[rstest]
     fn cancellation_batch_rejects_mixed_authority_and_duplicate_targets() {
         let mut batch = cancellation_batch();
         let client = batch.client_id.unwrap();
@@ -4408,6 +4556,80 @@ mod tests {
         assert!(validate_cancel_batch(&batch, client).is_err());
         batch.cancels.clear();
         assert!(validate_cancel_batch(&batch, client).is_err());
+    }
+
+    #[rstest]
+    fn cancellation_batch_checks_retained_command_ids_before_dispatch() {
+        use crate::orders::{
+            BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder,
+            tests::{fixture, prepared},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut batch = cancellation_batch();
+        let first = prepared();
+        let target = first.request_id();
+        journal.admit_submit(first).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: target,
+                venue_order_id: "V0".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 13.into(),
+                order_date: Some(12.into()),
+            })
+            .unwrap();
+        let (verified, terms) = fixture();
+        let second = UUID4::new();
+        journal
+            .admit_submit(
+                PreparedOrder::prepare(
+                    "account",
+                    second,
+                    batch.cancels[1].client_order_id,
+                    &verified,
+                    &terms,
+                    OrderSide::Buy,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(20),
+                    Some(Decimal::new(10025, 2)),
+                    11.into(),
+                    5,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let retained = batch.cancels[0].command_id;
+        journal.admit_cancel(retained, target, 20.into()).unwrap();
+        drop(journal);
+
+        let owner = SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let plan = TBankReconciliationClient::cancel_plan;
+        assert_eq!(
+            plan(&owner, batch.cancels.clone()).unwrap(),
+            vec![(retained, target), (batch.cancels[1].command_id, second)]
+        );
+        batch.cancels[0].command_id = UUID4::new();
+        for conflict in [target, second, retained] {
+            batch.cancels[1].command_id = conflict;
+            assert!(validate_cancel_batch(&batch, batch.client_id.unwrap()).is_ok());
+            assert!(plan(&owner, batch.cancels.clone()).is_err());
+        }
+        // The first leg is fresh, but the second reuses a submission UUID.
+        batch.cancels.swap(0, 1);
+        batch.cancels[0].command_id = UUID4::new();
+        batch.cancels[1].command_id = second;
+        validate_cancel_batch(&batch, batch.client_id.unwrap()).unwrap();
+        assert!(plan(&owner, batch.cancels).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[rstest]

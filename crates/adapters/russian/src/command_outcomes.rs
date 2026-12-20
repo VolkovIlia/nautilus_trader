@@ -118,6 +118,10 @@ impl Request {
         if account.get_issuer().as_str() != issuer
             || account.get_issuers_id() != journal.account()
             || !journal.proves_not_dispatched(self.id)
+            || (self.kind == OrderStatus::PendingCancel
+                && journal
+                    .request_for_client(self.order)
+                    .is_some_and(|target| journal.has_cancel_intent(target)))
         {
             return None;
         }
@@ -214,7 +218,11 @@ impl Dispatch {
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<()> {
         let result = async {
-            if !owner.recover(target).await?.status.is_terminal() {
+            // The caller reconciles every target after dispatch. A retained
+            // cancellation may still be in flight, even under a different UUID.
+            if !owner.journal().has_cancel_intent(target)
+                && !owner.recover(target).await?.status.is_terminal()
+            {
                 owner.cancel(command, target).await?;
             }
             Ok::<(), anyhow::Error>(())
@@ -664,8 +672,8 @@ mod tests {
         assert!(owner.journal().requests().is_empty());
     }
 
-    #[rstest]
-    fn retained_cancel_is_never_denied_after_restart() {
+    #[tokio::test]
+    async fn retained_cancel_is_never_denied_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orders.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
@@ -696,5 +704,28 @@ mod tests {
         let journal = OrderJournal::reopen(&path, "account").unwrap();
         assert!(request.denial(&journal, account).is_none());
         assert!(native.is_pending_cancel());
+        drop(journal);
+
+        // A new native command may arrive before the first broker response.
+        let mut owner =
+            SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
+                .unwrap();
+        let mut retry_order = accepted();
+        let retry = cancellation(&mut retry_order);
+        let dispatch = Dispatch {
+            _lease: Arc::new(()),
+            account,
+            pending: vec![Request::from(&retry)],
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        dispatch.deny(owner.journal(), None, &sender).unwrap();
+        dispatch
+            .cancel(&mut owner, retry.command_id, id, &sender)
+            .await
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert!(owner.journal().proves_not_dispatched(retry.command_id));
+        assert!(retry_order.is_pending_cancel());
     }
 }
