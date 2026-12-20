@@ -206,6 +206,8 @@ pub fn value_account_with_fx(
         !match &event.action {
             FinancialAction::Fill { .. } | FinancialAction::Clearing { .. }
                 | FinancialAction::DeferredOptionFill(_) | FinancialAction::PayPremium { .. } => true,
+            FinancialAction::ExternalCash { money, .. } =>
+                money.currency == currency && event.available_at <= at && money.amount_nanos != 0,
             FinancialAction::SettleDerivative(instruction) => matches!(
                 instruction.contract, TerminalContract::Future { .. }
                     | TerminalContract::Option { .. })
@@ -222,7 +224,7 @@ pub fn value_account_with_fx(
                     _ => false,
                 },
             _ => false,
-        }), "futures valuation requires futures fills, clearing or supported terminal settlement");
+        }), "unsupported futures valuation event or unpublished cash movement");
     let mut index = BTreeMap::new();
 
     for mark in marks {

@@ -7778,12 +7778,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn moex_cash_schedule_futures_equity_without_market_data(#[case] future_only: bool) {
+    #[case(false, false, false)]
+    #[case(true, false, false)]
+    #[case(false, true, false)]
+    #[case(false, true, true)]
+    fn moex_cash_schedule_futures_equity_without_market_data(
+        #[case] future_only: bool,
+        #[case] funded: bool,
+        #[case] insufficient: bool,
+    ) {
         use nautilus_model::financial::{
-            DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
-            MoneyTerms, QuoteConvention, VariationFormula,
+            CashReason, DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+            MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
         };
         use nautilus_portfolio::futures::FuturesMark;
         use rust_decimal::Decimal;
@@ -7870,20 +7876,41 @@ mod tests {
         } else {
             vec![mark(middle, 110_i64), mark(end, 105_i64)]
         };
-        let module = Rc::new(
-            DatedFuturesClearingModule::new(
-                venue,
-                account,
-                "futures-equity".into(),
-                money(1000),
-                vec![terms],
-                vec![fill],
-                vec![session],
-            )
-            .unwrap()
-            .with_equity_sampling(marks, 0)
-            .unwrap(),
-        );
+        let module = DatedFuturesClearingModule::new(
+            venue,
+            account,
+            "futures-equity".into(),
+            money(1000),
+            vec![terms],
+            vec![fill],
+            vec![session],
+        )
+        .unwrap()
+        .with_equity_sampling(marks, 0)
+        .unwrap();
+        let module = if funded {
+            use crate::modules::dated_cash::DatedCashAdjustment;
+            let adjustment = |id: &str, at, amount| DatedCashAdjustment {
+                event_id: id.into(),
+                effective_at: at,
+                available_at: start,
+                source_sha256: "c".repeat(64),
+                reason: CashReason::Transfer,
+                amount: money(amount),
+            };
+            let mut withdrawal = adjustment("withdrawal", end, -150);
+            if insufficient {
+                withdrawal.effective_at = middle;
+                withdrawal.amount.amount_nanos = -1_050_000_000_001;
+            }
+            module
+                .with_cash_adjustments(vec![adjustment("deposit", middle, 200), withdrawal])
+                .unwrap()
+        } else {
+            module
+        };
+        let module = Rc::new(module);
+        let final_equity = if funded { 1100 } else { 1050 };
         engine
             .add_venue(
                 SimulatedVenueConfig::builder()
@@ -7901,6 +7928,24 @@ mod tests {
 
         for _ in 0..2 {
             let result = engine.run(Some(start), Some(end), None, false);
+            if insufficient {
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("cash movement exceeds free futures collateral"),
+                    "{error:#}"
+                );
+                let projection = module.projection();
+                assert_eq!(projection.balance(currency), Some(money(1000).amount_nanos));
+                assert_eq!(projection.net_transfers_at(currency, middle).unwrap(), None);
+                let cache = engine.kernel.cache.borrow();
+                let wallet = cache.account(&account).unwrap();
+                assert_eq!(
+                    wallet.balance(Some(currency)).unwrap().total,
+                    Money::from("1000 RUB")
+                );
+                return;
+            }
+
             if future_only {
                 let error = result.unwrap_err();
                 assert!(
@@ -7912,7 +7957,7 @@ mod tests {
             result.unwrap();
             assert_eq!(
                 module.projection().balance(currency),
-                Some(money(1100).amount_nanos)
+                Some(money(if funded { 1150 } else { 1100 }).amount_nanos)
             );
             {
                 let portfolio = engine.kernel.portfolio.borrow();
@@ -7923,11 +7968,23 @@ mod tests {
                 assert_eq!(samples[1].ts_event, middle);
                 assert_eq!(samples[2].ts_event, end);
                 assert_eq!(samples[0].total_equity, vec![Money::from("1000 RUB")]);
-                assert_eq!(samples[1].total_equity, vec![Money::from("1100 RUB")]);
-                assert_eq!(samples[2].total_equity, vec![Money::from("1050 RUB")]);
+                assert_eq!(
+                    samples[1].total_equity,
+                    vec![Money::from(if funded { "1300 RUB" } else { "1100 RUB" })]
+                );
+                assert_eq!(
+                    samples[2].total_equity,
+                    vec![Money::from(if funded { "1100 RUB" } else { "1050 RUB" })]
+                );
                 let analyzer = portfolio.try_analyzer().unwrap();
                 assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 50.0).abs() < 1e-8);
                 assert!(!analyzer.portfolio_returns().is_empty());
+                if funded {
+                    let values: Vec<_> = analyzer.portfolio_returns().values().copied().collect();
+                    assert_eq!(values.len(), 2);
+                    assert!((values[0] - 0.1).abs() < 1e-12);
+                    assert!((values[1] + 50.0 / 1300.0).abs() < 1e-12);
+                }
             }
             let reports = engine.futures_run_reports().unwrap();
             assert_eq!(reports.len(), 1);
@@ -7936,7 +7993,7 @@ mod tests {
             assert!(!report.cash_default && !report.failed);
             assert_eq!(report.cash_debt_nanos, 0);
             let exact = report.valuation.as_ref().unwrap();
-            assert_eq!(exact.equity_nanos, money(1050).amount_nanos);
+            assert_eq!(exact.equity_nanos, money(final_equity).amount_nanos);
             assert_eq!(exact.unrealized_nanos, money(-50).amount_nanos);
             assert_eq!(
                 exact.exposures[0].gross_notional_nanos,
@@ -7951,7 +8008,7 @@ mod tests {
             assert_eq!(wire["schema"], "nautilus-futures-run-report/v1");
             assert_eq!(
                 wire["accounts"][0]["valuation"]["equity_nanos"],
-                "1050000000000"
+                money(final_equity).amount_nanos.to_string()
             );
             assert_eq!(
                 wire["accounts"][0]["sampled_drawdown"]["max_drawdown_nanos"],
@@ -8388,6 +8445,7 @@ mod tests {
                     formula,
                 }],
             }],
+            cash_adjustments: vec![],
             order_actions: vec![],
             fill_orders: std::collections::BTreeMap::new(),
             liquidation_fills: std::collections::BTreeSet::new(),
@@ -8683,6 +8741,7 @@ mod tests {
             terms: vec![terms],
             fills: vec![],
             expiry_settlements: vec![],
+            cash_adjustments: vec![],
             order_actions: vec![],
             option_fills: vec![fill],
             option_settlements: if confirmed { vec![terminal] } else { vec![] },
@@ -9012,6 +9071,7 @@ mod tests {
                 terms("underlying", underlying, futures),
             ],
             fills: vec![],
+            cash_adjustments: vec![],
             order_actions: vec![],
             sessions,
             fill_orders: std::collections::BTreeMap::new(),
@@ -10204,6 +10264,7 @@ mod tests {
                     option_settlements: vec![],
                     sessions: vec![session],
                     expiry_settlements: vec![],
+                    cash_adjustments: vec![],
                     order_actions: vec![],
                     fill_orders: std::collections::BTreeMap::new(),
                     liquidation_fills: std::collections::BTreeSet::new(),

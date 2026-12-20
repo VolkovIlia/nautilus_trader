@@ -167,3 +167,48 @@ def test_mixed_cash_flows_change_equity_without_creating_drawdown() -> None:
         assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 0.0
     finally:
         engine.dispose()
+
+
+def test_futures_cash_adjustments_preserve_margin_wallet_and_adjust_drawdown() -> None:
+    """
+    Exclude withdrawals from drawdown while retaining tax expenses.
+    """
+    day = 86_400_000_000_000
+
+    config = {
+        "schema": "nautilus-historical-futures-replay/v1",
+        "venue": "MOEX",
+        "dataset": "funding-only",
+        "opening_cash_nanos": "1000000000000",
+        "terms": [],
+        "fills": [],
+        "sessions": [],
+        "equity_sampling": {"marks": [], "max_age_ns": 0},
+        "cash_adjustments": [
+            {
+                "event_id": name,
+                "effective_at": at,
+                "available_at": day,
+                "source_sha256": "a" * 64,
+                "reason": reason,
+                "amount": {"currency": "RUB", "amount_nanos": amount},
+            }
+            for name, at, amount, reason in [
+                ("withdraw", day * 2, -500_000_000_001, "Transfer"),
+                ("tax", day * 2 + 1, -3_000_000_000, "Tax"),
+                ("deposit", day * 3, 500_000_000_001, "Transfer"),
+            ]
+        ],
+    }
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_futures_replay_json(json.dumps(config))
+        engine.run(start=day, end=3 * day)
+        report = json.loads(engine.futures_run_reports_json())["accounts"][0]
+        assert report["valuation"]["equity_nanos"] == "997000000000"
+        assert report["sampled_drawdown"]["max_drawdown_nanos"] == "3000000000"
+        assert engine.get_result().stats_pnls["RUB"]["PnL (total)"] == -3.0
+        assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == -3.0
+    finally:
+        engine.dispose()

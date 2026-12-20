@@ -39,13 +39,13 @@ use nautilus_model::{
     data::{Data, OrderBookDelta, OrderBookDeltas},
     enums::OrderStatus,
     financial::{
-        CashAuthority, DatedTerms, DeferredOptionFill, DeliveryConvention, DeliveryTarget,
-        ExactMoney, ExerciseAction, FinancialAction, FinancialEvent, FinancialProjection,
-        FinancialScope, FuturesCashMarginStatus, FuturesClearingResult, FuturesClearingSchedule,
-        FuturesClearingSession, FuturesCollateral, FuturesOrderIntent, FuturesOrderReservations,
-        OptionKind, PhysicalDelivery, PositionTreatment, PremiumFunding, QuantityUnit,
-        QuoteConvention, SettlementMode, Side, TerminalContract, TerminalSettlement, TermsBook,
-        VariationFormula,
+        CashAuthority, CashReason, DatedTerms, DeferredOptionFill, DeliveryConvention,
+        DeliveryTarget, ExactMoney, ExerciseAction, FinancialAction, FinancialEvent,
+        FinancialProjection, FinancialScope, FuturesCashMarginStatus, FuturesClearingResult,
+        FuturesClearingSchedule, FuturesClearingSession, FuturesCollateral, FuturesOrderIntent,
+        FuturesOrderReservations, OptionKind, PhysicalDelivery, PositionTreatment, PremiumFunding,
+        QuantityUnit, QuoteConvention, SettlementMode, Side, TerminalContract, TerminalSettlement,
+        TermsBook, VariationFormula,
     },
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::FuturesContract,
@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule,
     SimulationModuleResult,
+    dated_cash::DatedCashAdjustment,
     futures_order_notifications::{FuturesOrderNotification, Transition, notification},
 };
 
@@ -300,7 +301,7 @@ pub struct FuturesLiquidationReport {
     pub residual: Vec<FuturesLiquidationResidual>,
 }
 
-/// Absolute drawdown over observed equity samples, in currency nanos.
+/// Absolute drawdown over observed equity net of transfers, in currency nanos.
 /// No intraday extrema or unobserved values are inferred.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuturesSampledDrawdown {
@@ -363,6 +364,8 @@ pub struct FuturesRunReport {
     pub liquidation_report: Option<FuturesLiquidationReport>,
     pub valuation: Option<FuturesAccountSnapshot>,
     pub valuation_error: Option<String>,
+    /// Net deposits and withdrawals reflected in the reported wallet.
+    pub net_transfers_nanos: i128,
     pub sampled_drawdown: Option<FuturesSampledDrawdown>,
 }
 
@@ -413,6 +416,7 @@ pub struct FuturesCashDefault {
 struct ReplayState {
     projection: FinancialProjection,
     clearing: FuturesClearingSchedule,
+    next_cash: usize,
     next_fill: usize,
     next_option_fill: usize,
     next_option_settlement: usize,
@@ -447,6 +451,7 @@ pub struct DatedFuturesClearingModule {
     account: AccountId,
     opening: ExactMoney,
     book: TermsBook,
+    cash_adjustments: Vec<DatedCashAdjustment>,
     fills: Vec<ScheduledFuturesFill>,
     option_fills: Vec<ScheduledOptionFill>,
     option_settlements: Vec<ScheduledOptionSettlement>,
@@ -480,6 +485,8 @@ pub struct HistoricalFuturesReplayConfig {
     pub opening_cash_nanos: String,
     pub terms: Vec<DatedTerms>,
     pub fills: Vec<ScheduledFuturesFill>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cash_adjustments: Vec<DatedCashAdjustment>,
     #[serde(default)]
     pub option_fills: Vec<ScheduledOptionFill>,
     #[serde(default)]
@@ -873,6 +880,10 @@ impl HistoricalFuturesReplayConfig {
                 sampling.max_age_ns,
             )?;
         }
+
+        if !self.cash_adjustments.is_empty() {
+            module = module.with_cash_adjustments(self.cash_adjustments)?;
+        }
         Ok((module, balance))
     }
 }
@@ -901,6 +912,37 @@ impl DatedFuturesClearingModule {
         let mut balances = vec![native_money(self.opening)?];
         balances.extend(self.foreign_wallets(&self.initial.projection)?);
         Ok(balances)
+    }
+
+    /// Schedule explicit RUB movements before orders at their effective time.
+    /// Source order is retained for simultaneous movements.
+    ///
+    /// # Errors
+    /// Returns an error if a movement is invalid, repeated or outside the schedule budget.
+    pub fn with_cash_adjustments(
+        mut self,
+        mut events: Vec<DatedCashAdjustment>,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.cash_adjustments.is_empty() && !events.is_empty() && events.len() <= 10_000,
+            "invalid futures cash schedule"
+        );
+        let mut ids = HashSet::new();
+
+        for event in &events {
+            event.validate()?;
+            anyhow::ensure!(
+                ids.insert(event.event_id.as_str()),
+                "duplicate futures cash event"
+            );
+        }
+        events.sort_by_key(|event| event.effective_at);
+        self.deadlines
+            .extend(events.iter().map(|event| event.effective_at));
+        self.deadlines.sort_unstable();
+        self.deadlines.dedup();
+        self.cash_adjustments = events;
+        Ok(self)
     }
 
     /// Build a deterministic replay from explicit historical fills and marks.
@@ -974,6 +1016,7 @@ impl DatedFuturesClearingModule {
         let initial = ReplayState {
             projection,
             clearing,
+            next_cash: 0,
             next_fill: 0,
             next_option_fill: 0,
             next_option_settlement: 0,
@@ -995,6 +1038,7 @@ impl DatedFuturesClearingModule {
             opening,
             book,
             fills,
+            cash_adjustments: Vec::new(),
             option_fills: Vec::new(),
             option_settlements: Vec::new(),
             option_cutoffs: Vec::new(),
@@ -2728,7 +2772,14 @@ impl DatedFuturesClearingModule {
             sampled_drawdown = Some(FuturesSampledDrawdown::push(
                 Some(previous),
                 at,
-                value.equity_nanos,
+                value
+                    .equity_nanos
+                    .checked_sub(
+                        projection
+                            .net_transfers_at(self.opening.currency, at)?
+                            .unwrap_or_default(),
+                    )
+                    .context("futures default equity adjustment overflow")?,
             )?);
         }
         Ok(FuturesRunReport {
@@ -2752,6 +2803,9 @@ impl DatedFuturesClearingModule {
             liquidation_report,
             valuation,
             valuation_error,
+            net_transfers_nanos: projection
+                .net_transfers_at(self.opening.currency, at)?
+                .unwrap_or_default(),
             sampled_drawdown,
         })
     }
@@ -2807,6 +2861,11 @@ impl DatedFuturesClearingModule {
             .get(state.next_fill)
             .map(|fill| fill.at)
             .into_iter()
+            .chain(
+                self.cash_adjustments
+                    .get(state.next_cash)
+                    .map(|event| event.effective_at),
+            )
             .chain(state.clearing.next_deadline())
             .chain(state.projection.next_premium_deadline())
             .chain(
@@ -3175,6 +3234,51 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    fn apply_cash_adjustments(&self, next: &mut ReplayState, at: UnixNanos) -> anyhow::Result<()> {
+        while let Some(cash) = self
+            .cash_adjustments
+            .get(next.next_cash)
+            .filter(|cash| cash.effective_at == at)
+        {
+            let before = next.projection.revision();
+            let event = FinancialEvent {
+                scope: next.projection.scope().clone(),
+                event_id: cash.event_id.clone(),
+                source_sha256: cash.source_sha256.clone(),
+                effective_at: at,
+                available_at: at,
+                sequence: next
+                    .projection
+                    .last_sequence()
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .context("futures cash sequence overflow")?,
+                expected_revision: before,
+                action: FinancialAction::ExternalCash {
+                    money: cash.amount,
+                    reason: cash.reason,
+                },
+            };
+            let receipt = next.projection.apply(&self.book, event)?;
+            anyhow::ensure!(
+                receipt.revision > before && receipt.cash_applied,
+                "unacknowledged futures cash event"
+            );
+
+            if cash.amount.amount_nanos < 0 {
+                let collateral = next
+                    .reservations
+                    .collateral(&next.projection, &self.book, at)?;
+                anyhow::ensure!(
+                    collateral.available()?.amount_nanos >= 0,
+                    "cash movement exceeds free futures collateral"
+                );
+            }
+            next.next_cash += 1;
+        }
+        Ok(())
+    }
+
     fn stage(&self, state: &ReplayState, at: UnixNanos) -> anyhow::Result<ReplayState> {
         let mut next = state.clone();
         let before_payment = next.projection.revision();
@@ -3213,7 +3317,10 @@ impl DatedFuturesClearingModule {
             for order in expired {
                 self.observe(&mut next, &order, at, Transition::Expired)?;
             }
+        }
+        self.apply_cash_adjustments(&mut next, at)?;
 
+        if !self.order_actions.is_empty() || self.matching.is_some() {
             while let Some(action) = self
                 .order_actions
                 .get(next.next_order_action)
@@ -3342,6 +3449,12 @@ impl SimulationModule for DatedFuturesClearingModule {
         end: UnixNanos,
         streaming: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.cash_adjustments
+                .iter()
+                .all(|cash| cash.effective_at > start && cash.effective_at <= end),
+            "futures cash movement outside replay window"
+        );
         let Some(sampling) = &self.equity_sampling else {
             return Ok(());
         };
@@ -3378,6 +3491,21 @@ impl SimulationModule for DatedFuturesClearingModule {
 
     fn sample_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
         let Some(sampling) = &self.equity_sampling else {
+            let next = self.state.borrow().committed.next_cash;
+            for cash in self.cash_adjustments[..next]
+                .iter()
+                .rev()
+                .take_while(|cash| cash.effective_at == at)
+            {
+                if cash.reason == CashReason::Transfer {
+                    portfolio.record_calculated_transfer(
+                        self.account,
+                        &cash.event_id,
+                        at,
+                        native_money(cash.amount)?,
+                    )?;
+                }
+            }
             return Ok(());
         };
         {
@@ -3401,7 +3529,17 @@ impl SimulationModule for DatedFuturesClearingModule {
         schedule.drawdown = Some(FuturesSampledDrawdown::push(
             schedule.drawdown.as_ref(),
             at,
-            exact.equity_nanos,
+            exact
+                .equity_nanos
+                .checked_sub(
+                    self.state
+                        .borrow()
+                        .committed
+                        .projection
+                        .net_transfers_at(self.opening.currency, at)?
+                        .unwrap_or_default(),
+                )
+                .context("futures equity adjustment overflow")?,
         )?);
         schedule.next += 1;
         Ok(())

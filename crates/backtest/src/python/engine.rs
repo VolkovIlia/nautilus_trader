@@ -3969,13 +3969,16 @@ for boundary in (3, 4):
     }
 
     #[rstest]
-    fn moex_cash_schedule_python_strategy_round_trip(#[values(false, true)] implicit: bool) {
+    fn moex_cash_schedule_python_strategy_round_trip(
+        #[values(false, true)] implicit: bool,
+        #[values(false, true)] funded: bool,
+    ) {
         use nautilus_model::{
             data::{OrderBookDelta, order::BookOrder},
             enums::{AssetClass, BookAction, OrderSide, TimeInForce},
             financial::{
-                DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession, MarginRates,
-                MoneyTerms, QuoteConvention, VariationFormula,
+                CashReason, DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
+                MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
             },
             identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
             instruments::FuturesContract,
@@ -4022,6 +4025,22 @@ for boundary in (3, 4):
                 },
             },
         };
+        let adjustments = if funded {
+            use crate::modules::dated_cash::DatedCashAdjustment;
+            [(3_u64, 200), (7, -50)]
+                .into_iter()
+                .map(|(at, amount)| DatedCashAdjustment {
+                    event_id: format!("transfer-{at}"),
+                    source_sha256: "d".repeat(64),
+                    effective_at: at.into(),
+                    available_at: 1_u64.into(),
+                    amount: money(amount),
+                    reason: CashReason::Transfer,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
         let config = FuturesStrategyReplayConfig {
             schema: "nautilus-futures-strategy-replay/v1".into(),
             historical: HistoricalFuturesReplayConfig {
@@ -4034,6 +4053,7 @@ for boundary in (3, 4):
                 option_fills: vec![],
                 option_settlements: vec![],
                 expiry_settlements: vec![],
+                cash_adjustments: adjustments,
                 order_actions: vec![],
                 fill_orders: std::collections::BTreeMap::new(),
                 liquidation_fills: std::collections::BTreeSet::new(),
@@ -4192,9 +4212,26 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
             let wire: serde_json::Value =
                 serde_json::from_str(&engine.py_futures_run_reports_json().unwrap()).unwrap();
             let report = &wire["accounts"][0];
-            assert_eq!(report["revision"], "3");
-            assert_eq!(report["collateral"]["cash_nanos"], "1190000000000");
-            assert_eq!(report["valuation"]["equity_nanos"], "1190000000000");
+            assert_eq!(report["revision"], if funded { "5" } else { "3" });
+            let expected = if funded {
+                "1340000000000"
+            } else {
+                "1190000000000"
+            };
+            assert_eq!(
+                report["net_transfers_nanos"],
+                if funded { "150000000000" } else { "0" }
+            );
+            assert_eq!(report["collateral"]["cash_nanos"], expected);
+            assert_eq!(report["valuation"]["equity_nanos"], expected);
+            py.run(
+                c_str!(
+                    "assert strategy.portfolio.statistics().pnls['RUB']['PnL (total)'] == 190.0"
+                ),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
             assert_eq!(report["residual"].as_array().unwrap().len(), 0);
             assert_eq!(report["cash_default"], false);
             engine.py_dispose();

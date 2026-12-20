@@ -245,6 +245,7 @@ pub(crate) fn futures_reports_json(
             "at_ns": r.at.as_u64().to_string(),
             "revision": r.revision.to_string(),
             "acknowledged_revision": r.acknowledged_revision.to_string(),
+            "net_transfers_nanos": r.net_transfers_nanos.to_string(),
             "cash_default": r.cash_default,
             "failed": r.failed,
             "collateral": collateral(&r.collateral),

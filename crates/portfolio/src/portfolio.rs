@@ -106,7 +106,7 @@ struct PortfolioState {
     mixed_snapshot_accounts: AHashSet<AccountId>,
     mixed_net_transfers: AHashMap<AccountId, i128>,
     calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
-    bond_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
+    dated_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
     calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
     dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
     mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
@@ -271,16 +271,16 @@ enum UnrealizedPnlError {
 }
 
 impl PortfolioState {
-    // Reconcile the transfer prefix before committing the next bond valuation.
+    // Reconcile the transfer prefix before committing the next isolated valuation.
     // The projected wallet includes these events already.
-    fn reconcile_bond_transfers(
+    fn reconcile_dated_transfers(
         &mut self,
         id: AccountId,
         projection: &FinancialProjection,
         at: UnixNanos,
         currency: Currency,
     ) -> anyhow::Result<()> {
-        let prior = self.bond_transfers.get(&id).map_or(&[][..], Vec::as_slice);
+        let prior = self.dated_transfers.get(&id).map_or(&[][..], Vec::as_slice);
         let last = self
             .portfolio_snapshots
             .get(&id)
@@ -296,17 +296,14 @@ impl PortfolioState {
             let FinancialAction::ExternalCash { money, reason } = &event.action else {
                 continue;
             };
-            anyhow::ensure!(
-                event.available_at <= at,
-                "unpublished bond account cash event"
-            );
+            anyhow::ensure!(event.available_at <= at, "unpublished account cash event");
 
             if *reason != CashReason::Transfer {
                 continue;
             }
             anyhow::ensure!(
                 money.currency == currency && money.amount_nanos != 0 && receipt.cash_applied,
-                "invalid bond account transfer"
+                "invalid dated account transfer"
             );
 
             if receipt.revision <= revision {
@@ -314,22 +311,22 @@ impl PortfolioState {
                     prior
                         .get(next.len())
                         .is_some_and(|(previous, _)| previous == event),
-                    "changed bond transfer history"
+                    "changed dated transfer history"
                 );
             } else {
                 anyhow::ensure!(
                     next.len() >= prior.len()
                         && last.is_some_and(|row| row.ts_event < event.available_at),
-                    "missing or backdated bond transfer"
+                    "missing or backdated transfer"
                 );
             }
             let decimal = Decimal::try_from_i128_with_scale(money.amount_nanos, 9)?;
             let amount = Money::from_decimal_exact(decimal, currency)?;
             next.push((event.clone(), amount));
         }
-        anyhow::ensure!(next.len() >= prior.len(), "missing bond transfer history");
+        anyhow::ensure!(next.len() >= prior.len(), "missing dated transfer history");
         if !next.is_empty() {
-            self.bond_transfers.insert(id, next);
+            self.dated_transfers.insert(id, next);
         }
         Ok(())
     }
@@ -379,7 +376,7 @@ impl PortfolioState {
             mixed_snapshot_accounts: AHashSet::new(),
             mixed_net_transfers: AHashMap::new(),
             calculated_transfers: BTreeMap::new(),
-            bond_transfers: AHashMap::new(),
+            dated_transfers: AHashMap::new(),
             calculated_dividends: AHashMap::new(),
             dated_bond_values: AHashMap::new(),
             mixed_instrument_values: AHashMap::new(),
@@ -399,7 +396,7 @@ impl PortfolioState {
         self.mixed_position_revisions.clear();
         self.calculated_transfers.clear();
         self.mixed_net_transfers.clear();
-        self.bond_transfers.clear();
+        self.dated_transfers.clear();
         self.calculated_dividends.clear();
         self.unrealized_pnls.clear();
         self.recorded_closes.clear();
@@ -703,6 +700,10 @@ impl Portfolio {
                 && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
+                && !state
+                    .calculated_transfers
+                    .keys()
+                    .any(|(id, _)| *id == account_id)
                 && !state.equity_curve_finalized,
             "register futures account before generic equity sampling"
         );
@@ -975,6 +976,7 @@ impl Portfolio {
                 .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP),
             "futures equity sample capacity exceeded"
         );
+        state.reconcile_dated_transfers(account_id, projection, exact.at, exact.currency)?;
         push_bounded(
             &mut state.portfolio_snapshots,
             account_id,
@@ -1076,7 +1078,7 @@ impl Portfolio {
                 .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP),
             "bond equity sample capacity exceeded"
         );
-        state.reconcile_bond_transfers(account_id, projection, exact.at, exact.currency)?;
+        state.reconcile_dated_transfers(account_id, projection, exact.at, exact.currency)?;
         push_bounded(
             &mut state.portfolio_snapshots,
             account_id,
@@ -3776,8 +3778,9 @@ impl Portfolio {
             .ok_or_else(|| anyhow::anyhow!("transfer account missing"))?;
         let mut state = self.inner.borrow_mut();
         anyhow::ensure!(
-            account.is_cash_account()
+            (account.is_cash_account() || account.is_margin_account())
                 && account.calculated_account_state()
+                && !state.futures_snapshot_accounts.contains(&account_id)
                 && account.balance(Some(amount.currency)).is_some()
                 && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.bond_snapshot_accounts.contains(&account_id)
@@ -3810,7 +3813,7 @@ impl Portfolio {
                     .calculated_transfers
                     .iter()
                     .map(|((id, _), (at, amount))| (*id, *at, *amount))
-                    .chain(state.bond_transfers.iter().flat_map(|(id, entries)| {
+                    .chain(state.dated_transfers.iter().flat_map(|(id, entries)| {
                         entries
                             .iter()
                             .map(move |(event, amount)| (*id, event.available_at, *amount))
@@ -3882,11 +3885,11 @@ impl Portfolio {
             }
             let mut adjusted = finish;
 
-            if let Some(entries) = state.bond_transfers.get(id) {
+            if let Some(entries) = state.dated_transfers.get(id) {
                 for (_, amount) in entries {
-                    adjusted = adjusted
-                        .checked_sub(*amount)
-                        .ok_or_else(|| anyhow::anyhow!("bond transfer-adjusted equity overflow"))?;
+                    adjusted = adjusted.checked_sub(*amount).ok_or_else(|| {
+                        anyhow::anyhow!("dated transfer-adjusted equity overflow")
+                    })?;
                 }
             }
             analyzer.account_balances.insert(finish.currency, adjusted);

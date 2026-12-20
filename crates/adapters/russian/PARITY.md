@@ -866,6 +866,34 @@ A tax debit remains an expense. The final analyzer balance reflects bond
 equity net of external transfers. The dynamic bond order interface still
 requires a separate funding source.
 
+### Futures wallet transfers
+
+For an isolated derivatives account use
+`DatedFuturesClearingModule::with_cash_adjustments` or the
+`cash_adjustments` list in `HistoricalFuturesReplayConfig`. Existing JSON
+without this list loads with an empty schedule. Rust struct literals need
+`cash_adjustments: vec![]` when no movements are scheduled. Use the same
+deposit object as above in Python.
+
+```python
+futures_config["historical"]["cash_adjustments"] = [deposit]
+engine.add_futures_strategy_replay_json(json.dumps(futures_config), contract)
+```
+
+All movements must occur after the opening and no later than the end of
+the run. At the same timestamp, due premiums and order expiry precede
+cash adjustments. The module processes adjustments in input order before
+new reservations, fills and clearing. A debit must leave enough collateral
+for positions, premiums and outstanding orders. Record a tax debit only
+once. Neither a tax rate nor a tax base is inferred.
+
+The report returned by `engine.futures_run_reports_json()` includes the
+signed `net_transfers_nanos` for each account. Cash, margin and economic
+equity reflect the actual wallet. The analyzer subtracts funding from
+performance. With equity sampling enabled, the peak and absolute
+drawdown are also measured net of transfers. Marks are still required
+to value open positions.
+
 ### Mixed financial schedules
 
 Pass a `MixedStrategyReplayConfig` and native instruments to the Rust
