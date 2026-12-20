@@ -18,6 +18,16 @@ use nautilus_model::{
 
 use crate::{order_journal::OrderJournal, orders::PreparedOrder, tbank::Environment};
 
+// A bracket entry or emulator release can retain its original list ID.
+// Only an actual SubmitOrderList is allowed to use the override.
+pub(crate) fn submission_age(list: bool, max_age: u64, list_age: Option<u64>) -> u64 {
+    if list {
+        list_age.unwrap_or(max_age)
+    } else {
+        max_age
+    }
+}
+
 // Bound only pre-dispatch reads. Once a submission can reach the journal,
 // its outcome belongs to reconciliation even if the command has expired.
 pub(crate) async fn prepare_within_budget<T>(
@@ -273,6 +283,18 @@ pub(crate) mod tests {
     };
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case(None, 30)]
+    #[case(Some(10), 10)]
+    #[case(Some(60), 60)]
+    fn order_list_age_only_applies_to_list_submissions(
+        #[case] limit: Option<u64>,
+        #[case] expected: u64,
+    ) {
+        assert_eq!(submission_age(true, 30, limit), expected);
+        assert_eq!(submission_age(false, 30, limit), 30);
+    }
 
     #[tokio::test]
     async fn list_command_deadline_bounds_preparation_and_preserves_causation() {

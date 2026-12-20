@@ -190,8 +190,9 @@ impl TBankReconciliationClient {
             working,
         };
         let batch = CashBatch {
-            command_at,
             list,
+            command_age: crate::order_list::submission_age(list, max_age, self.list_age_ns),
+            command_at,
             inner,
             sync,
             sender,
@@ -220,6 +221,7 @@ impl TBankReconciliationClient {
 }
 
 struct CashBatch {
+    command_age: u64,
     command_at: UnixNanos,
     list: bool,
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
@@ -254,7 +256,7 @@ impl CashBatch {
             } else {
                 let now = get_atomic_clock_realtime().get_time_ns();
                 let next = async {
-                    let wait = command_time_left(cmd.ts_init, now, self.max_age)?;
+                    let wait = command_time_left(cmd.ts_init, now, self.command_age)?;
                     self.sync.next(&commands[index - 1], cmd, wait).await
                 };
 
@@ -339,7 +341,7 @@ impl CashBatch {
             command_time_left(
                 self.command_at,
                 get_atomic_clock_realtime().get_time_ns(),
-                self.max_age,
+                self.command_age,
             )?;
             anyhow::ensure!(
                 self.health.is_current(self.financial_source),
@@ -452,13 +454,13 @@ impl CashBatch {
                 "private stream generation lost during admission"
             );
             let at = get_atomic_clock_realtime().get_time_ns();
-            command_time_left(self.command_at, at, self.max_age)?;
+            command_time_left(self.command_at, at, self.command_age)?;
             Ok::<_, anyhow::Error>((order, after, estimate, budget, at))
         });
         let prepared = prepare_within_budget(
             self.list.then_some(self.command_at),
             get_atomic_clock_realtime().get_time_ns(),
-            self.max_age,
+            self.command_age,
             prepared,
         )
         .await;

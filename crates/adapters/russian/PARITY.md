@@ -1186,13 +1186,24 @@ netting position, cannot grow and requires exclusive admission.
 
 ### Command freshness
 
-For live T-Bank execution, `max_age_ns` bounds submission and replacement
+By default, `max_age_ns` bounds T-Bank submission and replacement
 age as well as the age of broker observations. The client checks the command
 before broker verification and again before dispatch. Members of an order
 list or modification batch share the original command timestamp. Waiting
 for earlier members consumes the same budget. An expired command cannot
 authorize another request. Previously dispatched orders still require
 reconciliation. Cancellations remain available independently of this check.
+
+To set a separate deadline for `Strategy.submit_order_list`, pass
+`max_list_age_ns` to `TBankSandboxExecutionClientConfig` or
+`TBankProductionExecutionClientConfig.verify`. In Rust, pass the boxed
+execution configuration to `execution_client::with_order_list_age`.
+The value must be positive and at most 120 seconds in nanoseconds.
+For example, `max_age_ns=30_000_000_000` and `max_list_age_ns=60_000_000_000`
+allow a minute for the entire list while broker observations, single
+orders and modifications keep their 30-second limit. Each member still
+requires a fresh admission check. Production requires explicit list
+permission and a compatible risk profile.
 
 For a locally held order the clock starts at the verified `OrderReleased`
 event. Time spent waiting for the trigger does not consume this budget.
@@ -2173,8 +2184,8 @@ the previous acceptance or fill and checks the account and working orders
 against a fresh broker observation. The class client uses the five-second
 lifecycle poll. While a cash list waits for a reservation, the sandbox
 cash client checks recovery once per second. The production client checks
-every three seconds. The whole list must still be
-within the configured observation age at admission of each leg.
+every three seconds. Each leg must pass admission before the shared
+[list deadline](#command-freshness).
 The same deadline bounds pre-dispatch reads. It never interrupts an
 admitted submission or its reconciliation. For unsent members, the
 strategy receives an `OrderDenied` linked to the initialization event.

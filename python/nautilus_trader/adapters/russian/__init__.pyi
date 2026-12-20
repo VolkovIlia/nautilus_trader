@@ -462,6 +462,8 @@ class TBankOrderJournal:
 @typing.final
 class TBankProductionExecutionClientConfig:
     @property
+    def max_list_age_ns(self) -> int | None: ...
+    @property
     def max_reprice_book_age_ns(self) -> int | None: ...
     @property
     def allow_immediate_limits(self) -> bool: ...
@@ -495,6 +497,7 @@ class TBankProductionExecutionClientConfig:
         allow_order_lists: bool = False,
         max_reprice_book_age_ns: int | None = None,
         allow_immediate_limits: bool = False,
+        max_list_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def opening_order_status_report(
         self,
@@ -566,6 +569,8 @@ class TBankSandboxAccount:
 @typing.final
 class TBankSandboxExecutionClientConfig:
     @property
+    def max_list_age_ns(self) -> int | None: ...
+    @property
     def require_exchange_session(self) -> bool: ...
     @property
     def max_reprice_book_age_ns(self) -> int | None: ...
@@ -606,6 +611,7 @@ class TBankSandboxExecutionClientConfig:
         max_short_lots: int | None = None,
         require_exchange_session: bool = False,
         max_reprice_book_age_ns: int | None = None,
+        max_list_age_ns: int | None = None,
     ) -> TBankSandboxExecutionClientConfig: ...
     @staticmethod
     def for_derivative_recovery(

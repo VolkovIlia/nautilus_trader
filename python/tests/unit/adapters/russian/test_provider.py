@@ -5138,6 +5138,38 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         builder.build()
 
 
+def test_order_list_age_does_not_grant_production_permissions(tmp_path: Path) -> None:
+    """
+    Reject invalid list deadlines and unauthorized profiles before any I/O.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "list.journal"
+    args = ("demo-42", "test-token", path, [], "[]")
+    assert TBankSandboxExecutionClientConfig(*args).max_list_age_ns is None
+
+    configured = TBankSandboxExecutionClientConfig(
+        *args,
+        max_age_ns=30_000_000_000,
+        max_list_age_ns=60_000_000_000,
+        require_exchange_session=True,
+    )
+
+    assert configured.max_list_age_ns == 60_000_000_000
+    assert configured.require_exchange_session
+
+    for invalid in (0, 120_000_000_001):
+        with pytest.raises(ValueError, match="list command age"):
+            TBankSandboxExecutionClientConfig(*args, max_list_age_ns=invalid)
+    with pytest.raises(ValueError, match="production list permission"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            [InstrumentId.from_str("TEST.MOEX")],
+            max_list_age_ns=60_000_000_000,
+        )
+    assert not path.exists()
+
+
 def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
     """
     Preserve ordinary sandbox admission unless the strategy requests session checks.

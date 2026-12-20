@@ -122,6 +122,7 @@ pub(crate) struct ClassExecutionClient {
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    list_age_ns: Option<u64>,
     list_sync: submission::ListSync,
     amendment_sync: amendment::AmendmentSync,
     cancellations: ClassCancellations,
@@ -261,6 +262,7 @@ impl ClassExecutionClient {
             commands: Arc::default(),
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
+            list_age_ns: None,
             list_sync: submission::ListSync::default(),
             amendment_sync: amendment::AmendmentSync::default(),
             cancellations: ClassCancellations::default(),
@@ -277,7 +279,9 @@ impl ClassExecutionClient {
         mut self,
         limit: Option<i64>,
         require_exchange_session: bool,
+        list_age_ns: Option<u64>,
     ) -> anyhow::Result<Self> {
+        self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
         self.owner.try_lock()?.require_exchange_session = require_exchange_session;
         Ok(self)

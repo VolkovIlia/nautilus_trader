@@ -654,6 +654,7 @@ pub struct TBankReconciliationClient {
     inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
     tasks: Rc<TaskGroup>,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    list_age_ns: Option<u64>,
     list_sync: CashListSync,
     dispatches: Dispatches,
     cancellations: CashCancellations,
@@ -846,6 +847,7 @@ impl TBankReconciliationClient {
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             tasks: Rc::new(TaskGroup::new()),
             submissions: RefCell::default(),
+            list_age_ns: None,
             list_sync: CashListSync::default(),
             dispatches: Dispatches::default(),
             cancellations: CashCancellations::default(),
@@ -3106,6 +3108,61 @@ struct SandboxMode {
     max_age_ns: u64,
 }
 
+#[derive(Debug)]
+struct ListAgeConfig {
+    base: Box<dyn ClientConfig>,
+    age_ns: u64,
+}
+
+impl ClientConfig for ListAgeConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+pub(crate) fn validate_list_age(age_ns: u64) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=120_000_000_000).contains(&age_ns),
+        "invalid T-Bank list command age"
+    );
+    Ok(())
+}
+
+/// Set a single dispatch deadline for a native DAY order list, measured
+/// from its creation. This leaves observation freshness and single-order
+/// deadlines unchanged. Omit this override to use the observation age.
+///
+/// # Errors
+/// Returns an error if the duration is zero or exceeds 120 seconds,
+/// the configuration is read-only or the profile lacks list permission.
+pub fn with_order_list_age(
+    config: Box<dyn ClientConfig>,
+    age_ns: u64,
+) -> anyhow::Result<Box<dyn ClientConfig>> {
+    validate_list_age(age_ns)?;
+    let base = config.as_any();
+    anyhow::ensure!(
+        base.is::<TBankSandboxExecutionConfig>()
+            || base.is::<TBankSandboxOrderConfig>()
+            || base
+                .downcast_ref::<ProfiledProductionConfig>()
+                .is_some_and(|p| p.risk.allow_order_lists),
+        "list deadline requires an execution config with order lists enabled"
+    );
+    Ok(Box::new(ListAgeConfig {
+        base: config,
+        age_ns,
+    }))
+}
+
+fn list_age_config(config: &dyn ClientConfig) -> (&dyn ClientConfig, Option<u64>) {
+    if let Some(policy) = config.as_any().downcast_ref::<ListAgeConfig>() {
+        (policy.base.as_ref(), Some(policy.age_ns))
+    } else {
+        (config, None)
+    }
+}
+
 /// Separate opt-in factory; the existing reconciliation factory remains read-only.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TBankSandboxExecutionFactory;
@@ -3118,6 +3175,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let (config, list_age_ns) = list_age_config(config);
         let recovery = config
             .as_any()
             .downcast_ref::<TBankSandboxDerivativeRecoveryConfig>();
@@ -3150,10 +3208,13 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
             return Ok(Box::new(client.with_order_policy(
                 policy.and_then(|p| p.max_short_lots),
                 require_exchange_session,
+                list_age_ns,
             )?));
         }
-        let client = TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?
-            .with_sandbox(config, trader, cache, clock)?;
+        let mut client =
+            TBankReconciliationClient::new(ClientId::from(name), &config.reconciliation)?
+                .with_sandbox(config, trader, cache, clock)?;
+        client.list_age_ns = list_age_ns;
         {
             let mut owner = client.inner.try_lock()?;
             owner.require_exchange_session = require_exchange_session;
@@ -3548,6 +3609,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let (config, list_age_ns) = list_age_config(config);
         let (config, risk, reprice) =
             if let Some(profiled) = config.as_any().downcast_ref::<ProfiledProductionConfig>() {
                 (
@@ -3620,6 +3682,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         let mut client =
             TBankReconciliationClient::from_owner(ClientId::from(name), broker, owner)?;
         client.production_order_scope = Some(scope);
+        client.list_age_ns = list_age_ns;
         let terms = TBankSandboxExecutionConfig {
             reconciliation: broker.clone(),
             terms: config.terms.clone(),
@@ -3894,6 +3957,149 @@ mod tests {
         assert_eq!(production.equity_order_scope(), vec![instrument]);
         production.additional_instruments.push(fund_id);
         assert_eq!(production.equity_order_scope(), vec![instrument, fund_id]);
+    }
+
+    #[rstest]
+    fn list_age_is_independent_of_observation_freshness_and_permissions() {
+        use crate::production_risk::{CashExposureLimits, tests::setup};
+        let (verified, terms) = crate::orders::tests::fixture();
+        let (risk, _, _) = setup();
+        let sandbox = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: risk.broker_account.clone(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms: vec![terms.clone()],
+            max_age_ns: 10,
+        };
+        assert_eq!(list_age_config(&sandbox).1, None);
+        for invalid in [0, 120_000_000_001, u64::MAX] {
+            assert!(with_order_list_age(Box::new(sandbox.clone()), invalid).is_err());
+        }
+        let policy = sandbox.clone().with_passive_repricing(5).unwrap();
+        let wrapped = with_order_list_age(Box::new(policy), 120_000_000_000).unwrap();
+        let (inner, age) = list_age_config(wrapped.as_ref());
+        assert_eq!(age, Some(120_000_000_000));
+        let policy = inner
+            .as_any()
+            .downcast_ref::<TBankSandboxOrderConfig>()
+            .unwrap();
+        assert_eq!(policy.base.max_age_ns, 10);
+        assert!(policy.require_exchange_session);
+        assert_eq!(policy.max_reprice_book_age_ns, Some(5));
+        assert!(with_order_list_age(wrapped, 1).is_err());
+        let execution = TBankProductionExecutionConfig {
+            reconciliation: sandbox.reconciliation,
+            instrument: terms.instrument,
+            terms: vec![terms],
+            additional_instruments: vec![],
+            max_age_ns: 10,
+        };
+        let exposure = CashExposureLimits {
+            max_purchase_rub_nanos: 100,
+            max_gross_exposure_rub_nanos: 200,
+        };
+        let base = execution
+            .clone()
+            .with_risk_and_exposure(risk.clone(), Some(exposure));
+        assert!(with_order_list_age(base, 20).is_err());
+        let profiled = execution.with_cash_order_lists(risk, exposure, 3, 2);
+        let wrapped = with_order_list_age(profiled, 20).unwrap();
+        let (inner, age) = list_age_config(wrapped.as_ref());
+        assert_eq!(age, Some(20));
+        let profile = inner
+            .as_any()
+            .downcast_ref::<ProfiledProductionConfig>()
+            .unwrap();
+        assert_eq!(profile.execution.max_age_ns, 10);
+        assert!(profile.risk.allow_order_lists);
+        assert_eq!(profile.risk.max_working_orders, 3);
+    }
+
+    #[rstest]
+    #[case::cash(false, false)]
+    #[case::class(false, true)]
+    #[case::production(true, false)]
+    fn order_list_age_routes_to_the_original_factory(#[case] production: bool, #[case] bond: bool) {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+
+        use crate::{
+            orders::tests::{bond_fixture, fixture},
+            production_risk::{CashExposureLimits, tests::setup},
+            tbank::Environment as BrokerEnvironment,
+        };
+
+        let (verified, terms) = if bond { bond_fixture() } else { fixture() };
+        let (risk, _, _) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.jsonl");
+        let account = risk.broker_account.clone();
+        let reconciliation = TBankReconciliationConfig {
+            broker_account: account.clone(),
+            token: "test-token".to_owned().into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let (config, environment): (Box<dyn ClientConfig>, _) = if production {
+            let config = TBankProductionExecutionConfig {
+                reconciliation,
+                instrument: terms.instrument,
+                terms: vec![terms],
+                additional_instruments: vec![],
+                max_age_ns: 10,
+            };
+            config.create_journal().unwrap();
+            let exposure = CashExposureLimits {
+                max_purchase_rub_nanos: 100,
+                max_gross_exposure_rub_nanos: 200,
+            };
+            (
+                config.with_cash_order_lists(risk, exposure, 3, 2),
+                BrokerEnvironment::Production,
+            )
+        } else {
+            drop(OrderJournal::create(&path, &account).unwrap());
+            let config = TBankSandboxExecutionConfig {
+                reconciliation,
+                terms: vec![terms],
+                max_age_ns: 10,
+            };
+            (
+                Box::new(config.with_exchange_session()),
+                BrokerEnvironment::Sandbox,
+            )
+        };
+        let wrapped = with_order_list_age(config, 20).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let create = |factory: &dyn ExecutionClientFactory| {
+            factory.create(
+                TraderId::from("TRADER-001"),
+                "TBANK",
+                wrapped.as_ref(),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+        };
+
+        let client = if production {
+            assert!(create(&TBankSandboxExecutionFactory).is_err());
+            create(&TBankProductionExecutionFactory).unwrap()
+        } else {
+            assert!(create(&TBankProductionExecutionFactory).is_err());
+            create(&TBankSandboxExecutionFactory).unwrap()
+        };
+        assert_eq!(
+            client.account_id(),
+            environment.account_id(&account).unwrap()
+        );
+        drop(client);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[rstest]

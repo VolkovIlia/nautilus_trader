@@ -281,6 +281,11 @@ impl ClassExecutionClient {
         drop(cache);
         let batch = Batch {
             list,
+            command_age: crate::order_list::submission_age(
+                list,
+                self.scope.max_age_ns,
+                self.list_age_ns,
+            ),
             command_at,
             client: self.client.clone(),
             scope: self.scope.clone(),
@@ -306,6 +311,7 @@ impl ClassExecutionClient {
 
 struct Batch {
     list: bool,
+    command_age: u64,
     command_at: UnixNanos,
     client: TBankClient,
     scope: ClassScope,
@@ -362,7 +368,7 @@ impl Batch {
                     .snapshot(
                         Arc::clone(&commands[index - 1]),
                         Arc::clone(cmd),
-                        self.scope.max_age_ns,
+                        self.command_age,
                     )
                     .await
                 {
@@ -378,7 +384,7 @@ impl Batch {
             let prepared = prepare_within_budget(
                 self.list.then_some(self.command_at),
                 clock(),
-                self.scope.max_age_ns,
+                self.command_age,
                 Box::pin(self.prepare_leg(
                     owner,
                     &commands[index..],
@@ -463,7 +469,7 @@ impl Batch {
             self.admission.state() == ClassAdmission::Ready,
             "class command lane closed"
         );
-        command_time_left(self.command_at, clock(), self.scope.max_age_ns)?;
+        command_time_left(self.command_at, clock(), self.command_age)?;
         let cut = self
             .scope
             .reconcile(&self.client, owner, self.account, ClassRefresh::Current)
@@ -543,7 +549,7 @@ impl Batch {
             }
         }
 
-        command_time_left(self.command_at, clock(), self.scope.max_age_ns)?;
+        command_time_left(self.command_at, clock(), self.command_age)?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
             "class command lane closed before dispatch"
