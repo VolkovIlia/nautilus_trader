@@ -49,8 +49,8 @@ use nautilus_model::{
     },
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
-        CashAuthority, CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations,
-        ReportedBondValuation, ReportedDividendIncome, TermsBook,
+        CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection,
+        FuturesOrderReservations, ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -105,6 +105,7 @@ struct PortfolioState {
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
     calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
+    bond_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
     calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
     dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
     mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
@@ -269,6 +270,69 @@ enum UnrealizedPnlError {
 }
 
 impl PortfolioState {
+    // Reconcile the transfer prefix before committing the next bond valuation.
+    // The projected wallet includes these events already.
+    fn reconcile_bond_transfers(
+        &mut self,
+        id: AccountId,
+        projection: &FinancialProjection,
+        at: UnixNanos,
+        currency: Currency,
+    ) -> anyhow::Result<()> {
+        let prior = self.bond_transfers.get(&id).map_or(&[][..], Vec::as_slice);
+        let last = self
+            .portfolio_snapshots
+            .get(&id)
+            .and_then(|ring| ring.back());
+        let revision = self
+            .dated_snapshot_revisions
+            .get(&id)
+            .copied()
+            .unwrap_or_default();
+        let mut next = Vec::new();
+
+        for (event, receipt) in projection.committed_events() {
+            let FinancialAction::ExternalCash { money, reason } = &event.action else {
+                continue;
+            };
+            anyhow::ensure!(
+                event.available_at <= at,
+                "unpublished bond account cash event"
+            );
+
+            if *reason != CashReason::Transfer {
+                continue;
+            }
+            anyhow::ensure!(
+                money.currency == currency && money.amount_nanos != 0 && receipt.cash_applied,
+                "invalid bond account transfer"
+            );
+
+            if receipt.revision <= revision {
+                anyhow::ensure!(
+                    prior
+                        .get(next.len())
+                        .is_some_and(|(previous, _)| previous == event),
+                    "changed bond transfer history"
+                );
+            } else {
+                anyhow::ensure!(
+                    next.len() >= prior.len()
+                        && last.is_some_and(|row| row.ts_event < event.available_at),
+                    "missing or backdated bond transfer"
+                );
+            }
+            let decimal = Decimal::try_from_i128_with_scale(money.amount_nanos, 9)?;
+            let amount = Money::from_decimal_exact(decimal, currency)?;
+            next.push((event.clone(), amount));
+        }
+        anyhow::ensure!(next.len() >= prior.len(), "missing bond transfer history");
+        if !next.is_empty() {
+            self.bond_transfers.insert(id, next);
+        }
+        Ok(())
+    }
+
     fn new(
         clock: Rc<RefCell<dyn Clock>>,
         cache: Rc<RefCell<Cache>>,
@@ -313,6 +377,7 @@ impl PortfolioState {
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
             calculated_transfers: BTreeMap::new(),
+            bond_transfers: AHashMap::new(),
             calculated_dividends: AHashMap::new(),
             dated_bond_values: AHashMap::new(),
             mixed_instrument_values: AHashMap::new(),
@@ -331,6 +396,7 @@ impl PortfolioState {
         self.mixed_position_owners.clear();
         self.mixed_position_revisions.clear();
         self.calculated_transfers.clear();
+        self.bond_transfers.clear();
         self.calculated_dividends.clear();
         self.unrealized_pnls.clear();
         self.recorded_closes.clear();
@@ -607,6 +673,10 @@ impl Portfolio {
                 && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
+                && !state
+                    .calculated_transfers
+                    .keys()
+                    .any(|(id, _)| *id == account_id)
                 && !state.equity_curve_finalized,
             "register bond account before generic equity sampling starts"
         );
@@ -936,19 +1006,6 @@ impl Portfolio {
         marks: &[crate::bond::BondMark],
         max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
-        anyhow::ensure!(
-            !projection
-                .committed_events()
-                .iter()
-                .any(|(event, _)| matches!(
-                    &event.action,
-                    FinancialAction::ExternalCash {
-                        reason: CashReason::Transfer,
-                        ..
-                    }
-                )),
-            "external transfers require flow-adjusted bond returns"
-        );
         let exact = self.bond_account_snapshot(account_id, projection, book, marks, max_age_ns)?;
         let money = |nanos| -> anyhow::Result<Money> {
             let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
@@ -1016,6 +1073,7 @@ impl Portfolio {
                 .is_none_or(|ring| ring.len() < SNAPSHOT_BUFFER_CAP),
             "bond equity sample capacity exceeded"
         );
+        state.reconcile_bond_transfers(account_id, projection, exact.at, exact.currency)?;
         push_bounded(
             &mut state.portfolio_snapshots,
             account_id,
@@ -3748,7 +3806,12 @@ impl Portfolio {
                 let flows = state
                     .calculated_transfers
                     .iter()
-                    .map(|((id, _), (at, amount))| (*id, *at, *amount));
+                    .map(|((id, _), (at, amount))| (*id, *at, *amount))
+                    .chain(state.bond_transfers.iter().flat_map(|(id, entries)| {
+                        entries
+                            .iter()
+                            .map(move |(event, amount)| (*id, event.available_at, *amount))
+                    }));
                 PortfolioAnalyzer::try_from_accounts_with_transfers(
                     accounts, positions, history, snapshots, pnls, flows,
                 )
@@ -3814,7 +3877,16 @@ impl Portfolio {
                     .account_balances_starting
                     .retain(|currency, _| *currency == start.currency);
             }
-            analyzer.account_balances.insert(finish.currency, finish);
+            let mut adjusted = finish;
+
+            if let Some(entries) = state.bond_transfers.get(id) {
+                for (_, amount) in entries {
+                    adjusted = adjusted
+                        .checked_sub(*amount)
+                        .ok_or_else(|| anyhow::anyhow!("bond transfer-adjusted equity overflow"))?;
+                }
+            }
+            analyzer.account_balances.insert(finish.currency, adjusted);
         }
         Ok(analyzer)
     }
@@ -7083,6 +7155,142 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn test_bond_snapshot_transfer_reconciliation_and_returns() {
+        use nautilus_model::{
+            accounts::CashAccount,
+            financial::{ExactMoney, FinancialEvent, FinancialScope},
+        };
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let portfolio = Portfolio::new(
+            Rc::<RefCell<VirtualClock>>::clone(&clock),
+            Rc::clone(&cache),
+            None,
+        );
+        let currency = Currency::RUB();
+        let id = AccountId::from("MOEX-001");
+        let day = 86_400_000_000_000_u64;
+        let wallet = |at, amount: &str| {
+            let cash = Money::from(amount);
+            AccountState::new(
+                id,
+                AccountType::Cash,
+                vec![AccountBalance::new(cash, Money::zero(currency), cash)],
+                vec![],
+                true,
+                UUID4::new(),
+                at,
+                at,
+                Some(currency),
+            )
+        };
+        let open = UnixNanos::from(day + 1);
+        clock.borrow_mut().set_time(open);
+        let mut account = AccountAny::Cash(CashAccount::new(wallet(open, "1000 RUB"), true, false));
+        cache.borrow_mut().add_account(account.clone()).unwrap();
+        portfolio.register_bond_snapshot_account(id).unwrap();
+        let scope = FinancialScope {
+            dataset: "bond".into(),
+            environment: "backtest".into(),
+            account: id.to_string(),
+        };
+        let money = |nanos| ExactMoney {
+            currency,
+            amount_nanos: nanos,
+        };
+        let mut projection = FinancialProjection::new(
+            scope.clone(),
+            CashAuthority::Calculated,
+            vec![money(1_000_000_000_000)],
+        )
+        .unwrap();
+        let book = TermsBook::new(vec![]).unwrap();
+        let sample = |projection: &FinancialProjection| {
+            portfolio.record_bond_snapshot(id, projection, &book, &[], 0)
+        };
+        sample(&projection).unwrap();
+        let deposit_at = UnixNanos::from(2 * day + 1);
+        let deposit = FinancialEvent {
+            scope,
+            event_id: "deposit".into(),
+            source_sha256: "a".repeat(64),
+            effective_at: deposit_at,
+            available_at: deposit_at,
+            sequence: 1,
+            expected_revision: 0,
+            action: FinancialAction::ExternalCash {
+                reason: CashReason::Transfer,
+                money: money(200_000_000_000),
+            },
+        };
+        let mut unpublished = projection.clone();
+        let mut late = deposit.clone();
+        late.available_at = UnixNanos::from(2 * day + 2);
+        unpublished.apply(&book, late).unwrap();
+        let mut changed = projection.clone();
+        let mut other = deposit.clone();
+        other.event_id = "changed".into();
+        changed.apply(&book, other).unwrap();
+        projection.apply(&book, deposit.clone()).unwrap();
+        clock.borrow_mut().set_time(deposit_at);
+        assert!(sample(&projection).is_err());
+        assert_eq!(portfolio.snapshots(&id).len(), 1);
+        account.apply(wallet(deposit_at, "1200 RUB")).unwrap();
+        cache.borrow_mut().update_account(&account).unwrap();
+        assert!(sample(&unpublished).is_err());
+        assert_eq!(portfolio.snapshots(&id).len(), 1);
+        sample(&projection).unwrap();
+        let at = UnixNanos::from(3 * day + 1);
+        clock.borrow_mut().set_time(at);
+        assert!(sample(&changed).is_err());
+        assert_eq!(portfolio.snapshots(&id).len(), 2);
+
+        for (sequence, reason, amount_nanos) in [
+            (2, CashReason::Transfer, -50_000_000_000),
+            (3, CashReason::Tax, -12_000_000_000),
+        ] {
+            projection
+                .apply(
+                    &book,
+                    FinancialEvent {
+                        event_id: format!("cash-{sequence}"),
+                        sequence,
+                        expected_revision: sequence - 1,
+                        effective_at: at,
+                        available_at: at,
+                        action: FinancialAction::ExternalCash {
+                            reason,
+                            money: money(amount_nanos),
+                        },
+                        ..deposit.clone()
+                    },
+                )
+                .unwrap();
+        }
+        account.apply(wallet(at, "1138 RUB")).unwrap();
+        cache.borrow_mut().update_account(&account).unwrap();
+        sample(&projection).unwrap();
+        let analyzer = portfolio.try_analyzer().unwrap();
+        assert_eq!(analyzer.account_balances[&currency], Money::from("988 RUB"));
+        assert_eq!(
+            account.balance(Some(currency)).unwrap().total,
+            Money::from("1138 RUB")
+        );
+        let returns = analyzer.portfolio_returns();
+        assert!(returns.values().any(|r| (*r + 0.01).abs() < 1e-12));
+        assert!(
+            returns
+                .values()
+                .all(|r| r.abs() < 1e-12 || (*r + 0.01).abs() < 1e-12)
+        );
+        assert_eq!(
+            portfolio.try_analyzer().unwrap().account_balances,
+            analyzer.account_balances
+        );
+    }
+
+    #[rstest::rstest]
     fn everdeep_bond_portfolio_native_samples_drive_checked_analyzer() {
         use nautilus_model::{
             accounts::CashAccount,
@@ -7230,7 +7438,7 @@ mod tests {
         set_time(&portfolio, final_at);
         assert!(portfolio.build_snapshot(&account_id).is_none());
         assert!(portfolio.try_analyzer().is_err());
-        let mark = BondMark {
+        let mut mark = BondMark {
             bond,
             quote: PublishedBondQuote {
                 trade_at: final_at,
@@ -7242,7 +7450,13 @@ mod tests {
             },
         };
         let snapshot = portfolio
-            .record_bond_snapshot(account_id, &projection, &book, &[mark], 0)
+            .record_bond_snapshot(
+                account_id,
+                &projection,
+                &book,
+                std::slice::from_ref(&mark),
+                0,
+            )
             .unwrap();
         assert_eq!(snapshot.equity_nanos, 2_020_320_000_000);
         assert_eq!(
@@ -7268,6 +7482,57 @@ mod tests {
                 .total,
             cash
         );
+
+        // An external deposit between the trade and settlement must not
+        // change the earned return, including accrued interest and fees.
+        let funded_at = UnixNanos::from(2 * day + 2);
+        set_time(&portfolio, funded_at);
+        projection
+            .apply(
+                &book,
+                FinancialEvent {
+                    scope: projection.scope().clone(),
+                    event_id: "deposit-after-trade".into(),
+                    source_sha256: "d".repeat(64),
+                    effective_at: funded_at,
+                    available_at: funded_at,
+                    sequence: 2,
+                    expected_revision: 1,
+                    action: FinancialAction::ExternalCash {
+                        reason: CashReason::Transfer,
+                        money: ExactMoney {
+                            currency,
+                            amount_nanos: 100_000_000_000,
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let funded = Money::from("2100 RUB");
+        portfolio.update_account(&AccountState::new(
+            account_id,
+            AccountType::Cash,
+            vec![AccountBalance::new(funded, Money::zero(currency), funded)],
+            vec![],
+            false,
+            UUID4::new(),
+            funded_at,
+            funded_at,
+            Some(currency),
+        ));
+        mark.quote.trade_at = funded_at;
+        mark.quote.settlement_at = funded_at;
+        mark.quote.available_at = funded_at;
+        let snapshot = portfolio
+            .record_bond_snapshot(account_id, &projection, &book, &[mark], 0)
+            .unwrap();
+        assert_eq!(snapshot.equity_nanos, 2_120_320_000_000);
+        let adjusted = portfolio.try_analyzer().unwrap();
+        assert_eq!(adjusted.account_balances, analyzer.account_balances);
+        assert!((adjusted.total_pnl(Some(&currency), None).unwrap() - 20.32).abs() < 1e-8);
+        for (day, value) in analyzer.portfolio_returns() {
+            assert!((adjusted.portfolio_returns()[day] - value).abs() < 1e-12);
+        }
         portfolio.reset();
         assert!(portfolio.snapshots(&account_id).is_empty());
         assert!(portfolio.try_analyzer().is_err());

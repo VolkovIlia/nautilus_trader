@@ -855,6 +855,17 @@ portfolio returns, each transfer is deducted from the first observed
 closing equity that includes it. The next interval starts with the
 actual equity including the transfer.
 
+For isolated bond valuations in Rust, pass the calculated
+`FinancialProjection` to `Portfolio::record_bond_snapshot`. Start with a
+revision-zero sample. Post transfers to the projection as
+`FinancialAction::ExternalCash` with `CashReason::Transfer`. Reconcile
+the cash account before sampling. The portfolio verifies the previously
+accepted transfer history, requires publication by the sample time and
+attributes each new transfer to the first valuation after publication.
+A tax debit remains an expense. The final analyzer balance reflects bond
+equity net of external transfers. These checks do not add a cash schedule
+to the dynamic bond order interface or mixed replay.
+
 ### Mixed financial schedules
 
 Pass a `MixedStrategyReplayConfig` and native instruments to the Rust
