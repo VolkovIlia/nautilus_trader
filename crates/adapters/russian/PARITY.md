@@ -744,8 +744,12 @@ strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
 
 For strategies driven by market observations, pass standard
-`BacktestDataConfig` entries in `data` for quotes, trades or explicit external
-bar types on instruments in the inventory. Subscribe in the strategy as usual.
+`BacktestDataConfig` entries in `data` for quotes, trades, explicit external
+bars or session closes on instruments in the inventory. For session closes,
+use `NautilusDataType.InstrumentClose` and subscribe with
+`subscribe_instrument_close`. The catalog must contain only `EndOfSession`
+events with a nonzero exchange timestamp at or before the observation time.
+Settlement and expiry come from the financial schedule.
 The data engine delivers observations at initialization time. The financial
 module matches orders against scheduled depth and values positions using
 scheduled marks. A catalog tick cannot independently fill an order.

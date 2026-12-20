@@ -1962,8 +1962,8 @@ mod model_tests {
         stock: InstrumentId,
     ) -> tempfile::TempDir {
         use nautilus_model::{
-            data::{NautilusDataType, QuoteTick, TradeTick},
-            enums::AggressorSide,
+            data::{InstrumentClose, NautilusDataType, QuoteTick, TradeTick},
+            enums::{AggressorSide, InstrumentCloseType},
             identifiers::TradeId,
         };
         use nautilus_persistence::{
@@ -2063,6 +2063,51 @@ mod model_tests {
             )
             .unwrap();
         let other = InstrumentId::from("BOND.MOEX");
+        let close = InstrumentClose::new(
+            other,
+            px,
+            InstrumentCloseType::EndOfSession,
+            3.into(),
+            6.into(),
+        );
+        catalog
+            .write_to_parquet(&[close], None, None, None)
+            .unwrap();
+        globals.set_item("session_close", close).unwrap();
+        globals
+            .set_item(
+                "close_feed",
+                feed(NautilusDataType::InstrumentClose, Some(other), None),
+            )
+            .unwrap();
+
+        for (name, close_type, event) in [
+            ("early_close", InstrumentCloseType::EndOfSession, 7_u64),
+            ("undated_close", InstrumentCloseType::EndOfSession, 0),
+            ("settlement_feed", InstrumentCloseType::Settlement, 3),
+            ("expiry_feed", InstrumentCloseType::ContractExpired, 3),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            let invalid = InstrumentClose::new(other, px, close_type, event.into(), 6_u64.into());
+            ParquetDataCatalog::builder()
+                .uri(path.as_path())
+                .build()
+                .unwrap()
+                .write_to_parquet(&[invalid], None, None, None)
+                .unwrap();
+            let config = BacktestDataConfig::builder()
+                .catalog(DataCatalogConfig::new(
+                    path.to_str().unwrap().to_owned(),
+                    None,
+                    None,
+                ))
+                .data_type(NautilusDataType::InstrumentClose)
+                .instrument_id(other)
+                .build()
+                .unwrap();
+            globals.set_item(name, config).unwrap();
+        }
         let premature = QuoteTick::new(other, px, px, size, size, 4_u64.into(), 2_u64.into());
         catalog
             .write_to_parquet(&[premature], None, None, None)
@@ -3033,6 +3078,36 @@ for chunk in (None, 1):
         raise AssertionError("look-ahead observation accepted")
     finally:
         node.dispose()
+
+class SessionStrategy(CatalogStrategy):
+    def on_start(self):
+        super().on_start()
+        self.closes = []
+        self.subscribe_instrument_close(instruments[1])
+
+    def on_instrument_close(self, close):
+        self.closes.append((close, self.clock.timestamp_ns(), self.cache.instrument_close(close.instrument_id)))
+
+for chunk in (None, 1):
+    node, observed = scheduled_node("close", 1, SessionStrategy, [*signals, close_feed], chunk_size=chunk)
+    check_scheduled(node, observed, "close")
+    assert observed.closes == [(session_close, 6, session_close)], observed.closes
+    node.dispose()
+    for bad_feed, reason in [
+        (early_close, "precedes its event"),
+        (undated_close, "missing session close event time"),
+        (expiry_feed, "financial schedule"),
+        (settlement_feed, "financial schedule"),
+    ]:
+        node, _ = scheduled_node("invalid-close", 1, data=[bad_feed], chunk_size=chunk)
+        try:
+            node.run()
+        except RuntimeError as err:
+            assert reason in str(err), err
+        else:
+            raise AssertionError("invalid close entered scheduled replay")
+        finally:
+            node.dispose()
 
 class NettingStrategy(CatalogStrategy):
     def place_orders(self):

@@ -1305,6 +1305,7 @@ impl BacktestRunConfig {
                     NautilusDataType::QuoteTick
                         | NautilusDataType::TradeTick
                         | NautilusDataType::Bar
+                        | NautilusDataType::InstrumentClose
                 );
                 let scoped = feed.query_identifiers().is_some_and(|ids| {
                     ids.iter().all(|identifier| {
@@ -1326,7 +1327,7 @@ impl BacktestRunConfig {
                     supported && scoped,
                     ConfigError::invalid_value(
                         "mixed_strategy",
-                        "expected quotes, trades or explicit bars for scheduled instruments",
+                        "expected quotes, trades, explicit bars or session closes for scheduled instruments",
                     ),
                 );
             }

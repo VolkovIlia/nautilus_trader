@@ -59,7 +59,7 @@ use nautilus_execution::models::{fee::FeeModel, fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, DataBatch, DataRef, HasTsInit},
-    enums::{AccountType, AggregationSource, BookType, OmsType},
+    enums::{AccountType, AggregationSource, BookType, InstrumentCloseType, OmsType},
     financial::{ExactMoney, VariationFormula},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Bond, FuturesContract, Instrument, InstrumentAny},
@@ -2116,10 +2116,18 @@ impl BacktestEngine {
                     DataRef::Quote(quote) => quote.ts_event,
                     DataRef::Trade(trade) => trade.ts_event,
                     DataRef::Bar(bar) => bar.ts_event,
+                    DataRef::InstrumentClose(close) => close.ts_event,
                     _ => continue,
                 };
 
                 if risk.has_mixed_submit_route(item.instrument_id()) {
+                    if let DataRef::InstrumentClose(close) = item {
+                        anyhow::ensure!(
+                            close.close_type == InstrumentCloseType::EndOfSession,
+                            "scheduled replay requires settlement and expiry in the financial schedule"
+                        );
+                        anyhow::ensure!(!event.is_zero(), "missing session close event time");
+                    }
                     anyhow::ensure!(
                         event <= item.ts_init(),
                         "scheduled observation precedes its event time"
@@ -2708,10 +2716,13 @@ impl BacktestEngine {
             // The financial module owns matching from scheduled depth. Catalog
             // observations still reach the cache and native strategy subscriptions.
             let scheduled = self.mixed_strategy_runtime.is_some()
-                && matches!(
-                    data,
-                    DataRef::Quote(_) | DataRef::Trade(_) | DataRef::Bar(_)
-                )
+                && match data {
+                    DataRef::Quote(_) | DataRef::Trade(_) | DataRef::Bar(_) => true,
+                    DataRef::InstrumentClose(close) => {
+                        close.close_type == InstrumentCloseType::EndOfSession
+                    }
+                    _ => false,
+                }
                 && self
                     .kernel
                     .risk_engine
