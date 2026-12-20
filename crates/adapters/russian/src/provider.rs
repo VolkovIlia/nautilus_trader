@@ -39,6 +39,7 @@ use crate::{
     common::segment,
     live_instruments,
     market::MarketMapping,
+    production_cash::ProductionCashHistoryAudit,
     tbank::{Environment, InstrumentKind, Quotation, TBankClient, evidence_digest},
 };
 
@@ -1340,6 +1341,39 @@ impl TBankInstrumentUniverse {
             "ambiguous position UID in account inventory, select one listing per broker position"
         );
         Ok(())
+    }
+
+    /// Reconcile confirmed production cash flows against two inventory observations.
+    /// Requires a quiet account and one verified listing per broker position.
+    ///
+    /// # Errors
+    /// Returns an error if scope, freshness, history or current custody cannot be verified.
+    pub async fn audit_production_cash_history(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<ProductionCashHistoryAudit> {
+        anyhow::ensure!(
+            client.environment() == Environment::Production,
+            "production endpoint required"
+        );
+        Environment::Production.account_id(account)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
+            "invalid cash audit limits"
+        );
+        self.check_position_scope()?;
+        self.check_fx_environment(client)?;
+        let (audit, _, verified) = client
+            .production_cash_history(account, &self.manifests, &self.book, max_age_ns, max_pages)
+            .await?;
+
+        for listing in &verified {
+            self.check_listing(listing)?;
+        }
+        Ok(audit)
     }
 
     /// Reverify every configured manifest against the selected broker environment.

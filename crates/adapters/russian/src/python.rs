@@ -27,6 +27,7 @@ use nautilus_model::{
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    types::AccountBalance,
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -51,6 +52,7 @@ use crate::{
     market::{MarketMapping, TradeHistory},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::OrderJournal,
+    production_cash::ProductionCashHistoryAudit,
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
@@ -856,6 +858,30 @@ impl PyTBankHistoryClient {
             }
             .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
+    /// Read a production cash history and verify it against current holdings.
+    /// Requires no working orders or stops. Does not access the order journal.
+    #[pyo3(signature = (provider, account, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankCashHistoryAudit]", imports = ("typing",)))]
+    fn audit_production_cash_history<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = provider
+                .get()
+                .universe
+                .audit_production_cash_history(&client, &account, max_age_ns, max_pages)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankCashHistoryAudit::from(inner))
         })
     }
 
@@ -2207,6 +2233,93 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
+/// Read-only cash history verified against current broker inventory.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankCashHistoryAudit",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankCashHistoryAudit {
+    inner: ProductionCashHistoryAudit,
+}
+
+impl From<ProductionCashHistoryAudit> for PyTBankCashHistoryAudit {
+    fn from(inner: ProductionCashHistoryAudit) -> Self {
+        Self { inner }
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankCashHistoryAudit {
+    #[getter]
+    fn account_id(&self) -> PyResult<AccountId> {
+        Environment::Production
+            .account_id(&self.inner.account.access.account)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Local receipt time of the last portfolio response in Unix nanoseconds.
+    #[getter]
+    fn portfolio_received_at_ns(&self) -> u64 {
+        self.inner
+            .account
+            .inventory
+            .portfolio_window
+            .received_at
+            .as_u64()
+    }
+
+    #[getter]
+    fn balance(&self) -> AccountBalance {
+        self.inner.account.balance
+    }
+
+    /// Quantities in native units, including blocked securities.
+    #[getter]
+    fn holdings(&self) -> HashMap<InstrumentId, i64> {
+        self.inner
+            .account
+            .inventory
+            .holdings
+            .iter()
+            .map(|row| (row.instrument, row.quantity))
+            .collect()
+    }
+
+    #[getter]
+    fn operations(&self) -> usize {
+        self.inner.operations
+    }
+
+    #[getter]
+    fn spot_executions(&self) -> usize {
+        self.inner.spot_executions
+    }
+
+    #[getter]
+    fn trades(&self) -> usize {
+        self.inner.trades
+    }
+
+    #[getter]
+    fn bond_coupon_postings(&self) -> usize {
+        self.inner.bond_coupon_postings
+    }
+
+    /// Includes signed tax debits even when no instrument was reported.
+    #[getter]
+    fn dividends(&self) -> Vec<PyTBankDividendPosting> {
+        self.inner
+            .dividends
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankDividendPosting { inner })
+            .collect()
+    }
+}
+
 /// A confirmed RUB dividend credit or dividend tax debit.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -3302,6 +3415,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankCashHistoryAudit>()?;
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;

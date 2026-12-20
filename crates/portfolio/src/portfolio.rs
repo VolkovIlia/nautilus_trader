@@ -49,7 +49,7 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
         CashAuthority, CashReason, FinancialAction, FinancialProjection, FuturesOrderReservations,
-        ReportedBondValuation, TermsBook,
+        ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -1387,9 +1387,10 @@ impl Portfolio {
         Some((unrealized_pnls, unpriced))
     }
 
-    /// Returns the realized PnLs for all positions at the given venue.
+    /// Returns realized PnLs at the venue, including settled dividend income.
     ///
-    /// Calculates total realized profit and loss from closed positions.
+    /// Account-level withholding is included even without a remaining position.
+    /// Instrument queries include only payments attributed to that instrument.
     #[must_use]
     pub fn realized_pnls(
         &mut self,
@@ -1404,10 +1405,6 @@ impl Portfolio {
         let instrument_ids = {
             let cache = self.cache.borrow();
             let positions = cache.positions(Some(venue), None, None, account_id, None);
-
-            if positions.is_empty() {
-                return Some(IndexMap::new()); // Nothing to calculate
-            }
 
             let instrument_ids: IndexSet<InstrumentId> =
                 positions.iter().map(|p| p.instrument_id).collect();
@@ -1424,7 +1421,91 @@ impl Portfolio {
             }
         }
 
+        for income in self.reported_dividends(account_id, Some(*venue))? {
+            let net = self.convert_dividend(*venue, income.net, target_currency)?;
+            checked_add_money_map(&mut realized_pnls, net, "reported dividends")?;
+        }
+
         Some(realized_pnls)
+    }
+
+    // Only the latest cumulative statement is authoritative. The broker has already
+    // included these payments in cash, and they are never closed-position returns.
+    fn reported_dividends(
+        &self,
+        account_id: Option<&AccountId>,
+        venue: Option<Venue>,
+    ) -> Option<Vec<ReportedDividendIncome>> {
+        let cache = self.cache.borrow();
+        let mut incomes = Vec::new();
+
+        let mut collect = |account: &AccountAny| -> Option<()> {
+            if account.calculated_account_state() {
+                return Some(());
+            }
+            let Some(event) = account.events_ref().last() else {
+                return Some(());
+            };
+            let Some(value) = event
+                .info
+                .as_ref()
+                .and_then(|info| info.get(ReportedDividendIncome::KEY))
+            else {
+                return Some(());
+            };
+
+            if let Some(venue) = venue
+                && value["venue"].as_str()? != venue.as_str()
+            {
+                return Some(());
+            }
+
+            if event.account_id != account.id() {
+                return None;
+            }
+            incomes.push(ReportedDividendIncome::resolve(
+                event,
+                self.clock.borrow().timestamp_ns(),
+            )?);
+            Some(())
+        };
+
+        if let Some(id) = account_id {
+            if let Some(account) = cache.account_ref(id) {
+                collect(&account)?;
+            }
+        } else {
+            for account in cache.accounts_all_refs() {
+                collect(&account)?;
+            }
+        }
+        Some(incomes)
+    }
+
+    pub(crate) fn dividend_venues(&self, account_id: Option<&AccountId>) -> Option<Vec<Venue>> {
+        Some(
+            self.reported_dividends(account_id, None)?
+                .into_iter()
+                .map(|income| income.venue)
+                .collect(),
+        )
+    }
+
+    fn convert_dividend(
+        &self,
+        venue: Venue,
+        amount: Money,
+        target: Option<Currency>,
+    ) -> Option<Money> {
+        let Some(target) = target.filter(|currency| *currency != amount.currency) else {
+            return Some(amount);
+        };
+        let rate = self.calculate_xrate(venue, amount.currency, target, false)?;
+        let converted = amount
+            .as_decimal()
+            .checked_mul(rate)?
+            .round_dp(u32::from(target.precision));
+        Money::from_decimal_exact(converted, target).ok()
     }
 
     #[must_use]
@@ -1555,17 +1636,66 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
+        self.realized_result(instrument_id, account_id, target_currency)
+            .map(|(amount, _)| amount)
+    }
+
+    // The flag identifies a statement with no remaining exposure. It has no
+    // unrealized component, even if the instrument is no longer subscribed.
+    fn realized_result(
+        &self,
+        instrument_id: &InstrumentId,
+        account_id: Option<&AccountId>,
+        target_currency: Option<Currency>,
+    ) -> Option<(Money, bool)> {
         if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
-            return self.mixed_value(
-                &ids,
-                Some(*instrument_id),
-                target_currency,
-                MixedMetric::Realized,
-            );
+            return self
+                .mixed_value(
+                    &ids,
+                    Some(*instrument_id),
+                    target_currency,
+                    MixedMetric::Realized,
+                )
+                .map(|amount| (amount, false));
         }
 
+        let mut dividends = None;
+
+        for income in self.reported_dividends(account_id, Some(instrument_id.venue))? {
+            if let Some(amount) = income.for_instrument(*instrument_id) {
+                let amount = self.convert_dividend(income.venue, amount, target_currency)?;
+                dividends = Some(match dividends {
+                    Some(total) => checked_add_money(total, amount, "instrument dividends")?,
+                    None => amount,
+                });
+            }
+        }
+
+        // Income may outlive both the holding and its instrument in the cache.
+        if dividends.is_some() {
+            let cache = self.cache.borrow();
+            if cache
+                .positions(None, Some(instrument_id), None, account_id, None)
+                .is_empty()
+                && cache.position_snapshot_ids(instrument_id).is_empty()
+            {
+                return dividends.map(|amount| (amount, true));
+            }
+        }
         self.ensure_snapshot_pnls_cached_for(instrument_id);
-        self.aggregate_realized_pnl_by_account(instrument_id, account_id, target_currency)
+        let pnl =
+            self.aggregate_realized_pnl_by_account(instrument_id, account_id, target_currency)?;
+
+        let Some(amount) = dividends else {
+            return Some((pnl, false));
+        };
+        let realized = checked_add_money(pnl, amount, "realized PnL with dividends")?;
+        let flat = self
+            .cache
+            .borrow()
+            .positions_open(None, Some(instrument_id), None, account_id, None)
+            .is_empty();
+        Some((realized, flat))
     }
 
     /// Returns the total PnL for the given instrument ID.
@@ -1584,7 +1714,12 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
-        let realized = self.realized_pnl_for_account(instrument_id, account_id, target_currency)?;
+        let (realized, settled_only) =
+            self.realized_result(instrument_id, account_id, target_currency)?;
+
+        if settled_only {
+            return Some(realized);
+        }
         let unrealized =
             self.unrealized_pnl_for_account(instrument_id, price, account_id, target_currency)?;
 
@@ -1892,13 +2027,15 @@ impl Portfolio {
             AccountAny::Cash(_) | AccountAny::Betting(_) | AccountAny::Wallet(_) => Vec::new(),
         };
 
-        let all_venues: AHashSet<Venue> = self
+        let mut all_venues: AHashSet<Venue> = self
             .cache
             .borrow()
             .positions(None, None, None, Some(account_id), None)
             .iter()
             .map(|p| p.instrument_id.venue)
             .collect();
+        let dividend_venues = self.dividend_venues(Some(account_id))?;
+        all_venues.extend(dividend_venues.iter().copied());
         let mut unrealized: IndexMap<Currency, Money> = IndexMap::new();
         let mut realized: IndexMap<Currency, Money> = IndexMap::new();
         let mut snapshot_unpriced = AHashSet::new();
@@ -1920,7 +2057,11 @@ impl Portfolio {
         for venue in &all_venues {
             let realized_pnls = match self.realized_pnls(venue, Some(account_id), None) {
                 Some(pnls) => pnls,
-                None if !self.has_nonzero_realized_pnl(*venue, *account_id) => IndexMap::new(),
+                None if !dividend_venues.contains(venue)
+                    && !self.has_nonzero_realized_pnl(*venue, *account_id) =>
+                {
+                    IndexMap::new()
+                }
                 None => return None,
             };
 

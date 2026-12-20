@@ -387,7 +387,7 @@ impl TBankClient {
         Ok((audit, coverage))
     }
 
-    async fn production_cash_history(
+    pub(crate) async fn production_cash_history(
         &self,
         account: &str,
         manifests: &[InstrumentManifest],

@@ -34,6 +34,7 @@ __all__ = [
     "RussianBarMapping",
     "RussianTradingCalendar",
     "TBankCandleHistory",
+    "TBankCashHistoryAudit",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankDividendPosting",

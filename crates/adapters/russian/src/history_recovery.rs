@@ -9,8 +9,9 @@ use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nan
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderFilled},
+    financial::ReportedDividendIncome,
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     position::Position,
@@ -250,6 +251,14 @@ impl ReconciledSpotHistory {
             })
             .collect();
         let mut info = event.info.as_ref().map_or_default(Params::to_shared_map);
+        let income = ReportedDividendIncome::encode(
+            event,
+            Venue::from("MOEX"),
+            self.dividends
+                .iter()
+                .map(|row| (row.instrument_id, row.amount_nanos)),
+        )?;
+        info.insert(ReportedDividendIncome::KEY.to_owned(), income.into());
         info.insert(DIVIDEND_INFO.to_owned(), Value::Array(rows).into());
         event.info = Some(Params::from_shared(info));
         Ok(())
@@ -1774,6 +1783,212 @@ mod tests {
             }),
         ];
         (start, end, verified, inventory, operations)
+    }
+
+    #[cfg(feature = "python")]
+    #[rstest::rstest]
+    fn production_cash_history_audit_exposes_typed_balance_positions_and_income() {
+        use pyo3::prelude::*;
+
+        use crate::{
+            accounts::AccountAccess,
+            production_cash::{ProductionCashAudit, ProductionCashHistoryAudit},
+            python::PyTBankCashHistoryAudit,
+        };
+
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.money[0].amount_nanos += 8_000_000_001;
+        rows.extend([
+            json!({"id":"gross","brokerAccountId":"account","date":"2026-01-02T11:00:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+                "instrumentUid":"share","payment":{"currency":"rub","units":"10","nano":1}}),
+            json!({"id":"tax","brokerAccountId":"account","date":"2026-01-02T11:30:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND_TAX",
+                "payment":{"currency":"rub","units":"-2"}}),
+        ]);
+        let instrument = verified.manifest.mapping.instrument;
+        let operations = rows.len();
+        let history =
+            replay_production("account", start, end, rows, &inventory, &[verified]).unwrap();
+        let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
+        let audit = ProductionCashHistoryAudit {
+            account: ProductionCashAudit {
+                access: AccountAccess {
+                    account: inventory.account.clone(),
+                    full_access: false,
+                    opened_at: Some(start),
+                    window: inventory.positions_window,
+                },
+                balance,
+                inventory,
+            },
+            operations,
+            spot_executions: history.executions.len(),
+            trades: history.executions[0].trades.len(),
+            bond_coupon_postings: history.bond_coupons.len(),
+            dividends: history.dividends,
+        };
+        Python::initialize();
+        Python::attach(|py| {
+            let native = Py::new(py, PyTBankCashHistoryAudit::from(audit)).unwrap();
+            let report = native.bind(py);
+            assert_eq!(
+                report
+                    .getattr("account_id")
+                    .unwrap()
+                    .extract::<AccountId>()
+                    .unwrap(),
+                AccountId::from("TBANK_PRODUCTION-account")
+            );
+            assert_eq!(
+                report
+                    .getattr("portfolio_received_at_ns")
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap(),
+                end.as_u64()
+            );
+            assert_eq!(
+                report
+                    .getattr("operations")
+                    .unwrap()
+                    .extract::<usize>()
+                    .unwrap(),
+                5
+            );
+            assert_eq!(
+                report
+                    .getattr("holdings")
+                    .unwrap()
+                    .get_item(instrument)
+                    .unwrap()
+                    .extract::<i64>()
+                    .unwrap(),
+                10
+            );
+            assert_eq!(
+                report
+                    .getattr("balance")
+                    .unwrap()
+                    .getattr("total")
+                    .unwrap()
+                    .extract::<NativeMoney>()
+                    .unwrap(),
+                NativeMoney::from_str_exact("905.000000001 RUB").unwrap()
+            );
+            let rows = report.getattr("dividends").unwrap();
+            assert_eq!(
+                rows.get_item(0)
+                    .unwrap()
+                    .getattr("amount_nanos")
+                    .unwrap()
+                    .extract::<i128>()
+                    .unwrap(),
+                10_000_000_001
+            );
+            assert!(
+                rows.get_item(1)
+                    .unwrap()
+                    .getattr("instrument_id")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(report.setattr("operations", 0).is_err());
+        });
+    }
+
+    #[rstest::rstest]
+    fn production_dividends_reach_flat_portfolio_without_crediting_cash_twice() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+        use nautilus_model::{
+            accounts::{AccountAny, CashAccount},
+            enums::AccountType,
+        };
+        use nautilus_portfolio::Portfolio;
+
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.holdings.clear();
+        inventory.money[0].amount_nanos = 1_008_000_000_001;
+        rows.truncate(1);
+        rows.extend([
+            json!({"id":"gross","brokerAccountId":"account","date":"2026-01-02T11:00:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+                "instrumentUid":"share","payment":{"currency":"rub","units":"10","nano":1}}),
+            json!({"id":"tax","brokerAccountId":"account","date":"2026-01-02T11:30:00Z",
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND_TAX",
+                "payment":{"currency":"rub","units":"-2"}}),
+        ]);
+        let instrument = verified.manifest.mapping.instrument;
+        let history =
+            replay_production("account", start, end, rows, &inventory, &[verified]).unwrap();
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let currency = Currency::RUB();
+        let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
+        let mut event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            end,
+            end,
+            Some(currency),
+        );
+        history.attach_dividends(&mut event).unwrap();
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(
+                event.clone(),
+                false,
+                false,
+            )))
+            .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(end);
+        let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
+        let net = NativeMoney::from_str_exact("8.000000001 RUB").unwrap();
+        let gross = NativeMoney::from_str_exact("10.000000001 RUB").unwrap();
+        for _ in 0..2 {
+            let snapshot = portfolio.build_snapshot(&account).unwrap();
+            assert_eq!(snapshot.total_equity, vec![balance.total]);
+            assert_eq!(
+                snapshot.realized_pnls,
+                vec![net],
+                "flat account lost dividend income"
+            );
+            assert_eq!(
+                portfolio
+                    .realized_pnls(&instrument.venue, Some(&account), None)
+                    .unwrap()[&currency],
+                net
+            );
+            assert_eq!(
+                portfolio.realized_pnl_for_account(&instrument, Some(&account), None),
+                Some(gross)
+            );
+            assert_eq!(portfolio.realized_pnl(&instrument), Some(gross));
+            assert_eq!(portfolio.total_pnl(&instrument), Some(gross));
+            assert_eq!(
+                portfolio.total_pnls(&instrument.venue, None, None).unwrap()[&currency],
+                net
+            );
+            assert!(
+                portfolio
+                    .realized_pnl_for_account(&instrument, Some(&account), Some(Currency::USD()))
+                    .is_none()
+            );
+            assert!(
+                portfolio
+                    .realized_pnls(&Venue::from("OTHER"), None, None)
+                    .unwrap()
+                    .is_empty()
+            );
+            event.event_id = UUID4::new();
+            portfolio.update_account(&event);
+        }
     }
 
     #[rstest::rstest]

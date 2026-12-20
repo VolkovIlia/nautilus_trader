@@ -258,7 +258,7 @@ impl PyPortfolio {
     ) -> PyResult<Py<PyDict>> {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
-            let venues = self.valuation_venues(false, account_id.as_ref());
+            let venues = self.realized_venues(account_id.as_ref())?;
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 portfolio.realized_pnls(venue, account_id.as_ref(), target_currency)
             });
@@ -307,7 +307,7 @@ impl PyPortfolio {
         self.validate_query_scope(venue.as_ref(), account_id.as_ref())?;
         let Some(venue) = venue else {
             // Closed-only venues still contribute realized PnL.
-            let venues = self.valuation_venues(false, account_id.as_ref());
+            let venues = self.realized_venues(account_id.as_ref())?;
             return self.aggregate_currency_maps(py, venues, |portfolio, venue| {
                 portfolio.total_pnls(venue, account_id.as_ref(), target_currency)
             });
@@ -629,7 +629,13 @@ impl PyPortfolio {
             .positions(Some(venue), None, None, Some(account_id), None)
             .is_empty();
 
-        if account_exists && (account_issued_under_venue || account_has_venue_position) {
+        if account_exists
+            && (account_issued_under_venue
+                || account_has_venue_position
+                || portfolio
+                    .dividend_venues(Some(account_id))
+                    .is_some_and(|venues| venues.contains(venue)))
+        {
             return Ok(());
         }
 
@@ -649,6 +655,21 @@ impl PyPortfolio {
         }
 
         self.with_account_for_query(venue, account_id, read)
+    }
+
+    fn realized_venues(&self, account_id: Option<&AccountId>) -> PyResult<Vec<Venue>> {
+        let mut venues = self.valuation_venues(false, account_id);
+        for venue in self
+            .0
+            .borrow()
+            .dividend_venues(account_id)
+            .ok_or_else(|| to_pyruntime_err("invalid reported dividend income"))?
+        {
+            if !venues.contains(&venue) {
+                venues.push(venue);
+            }
+        }
+        Ok(venues)
     }
 
     fn valuation_venues(&self, open_only: bool, account_id: Option<&AccountId>) -> Vec<Venue> {
@@ -1115,6 +1136,136 @@ mod tests {
                 "RuntimeError: portfolio query total for USD exceeds Money bounds"
             );
         });
+    }
+
+    #[rstest]
+    fn test_python_dividend_scopes_with_and_without_positions() {
+        use nautilus_core::Params;
+        use nautilus_model::{financial::ReportedDividendIncome, identifiers::InstrumentId};
+
+        Python::initialize();
+        let venue = Venue::from("SIM");
+        let instrument =
+            InstrumentAny::CurrencyPair(default_fx_ccy(Symbol::from("AUD/USD"), Some(venue)));
+        let other = InstrumentId::from("XYZ.SIM");
+        let flat = AccountId::from("BROKER-001");
+        let active = AccountId::from("BROKER-002");
+        let currency = Currency::USD();
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(instrument.clone()).unwrap();
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(cache)),
+            None,
+        );
+
+        for (account, payment) in [(flat, 10_000_000_000), (active, 20_000_000_000)] {
+            let mut state = cash_account_state(account, Money::zero(currency));
+            let value = ReportedDividendIncome::encode(
+                &state,
+                venue,
+                [
+                    (Some(instrument.id()), payment),
+                    (Some(instrument.id()), -1_000_000_000),
+                    (Some(other), 3_000_000_000),
+                    (None, -2_000_000_000),
+                ],
+            )
+            .unwrap();
+            state.info = Some(Params::new(
+                [(ReportedDividendIncome::KEY.to_owned(), value)].into(),
+            ));
+            portfolio.update_account(&state);
+        }
+        portfolio
+            .cache()
+            .borrow_mut()
+            .add_position(
+                &position_with_realized_pnl(
+                    &instrument,
+                    active,
+                    PositionId::from("P-INCOME"),
+                    Money::from("7.00 USD"),
+                ),
+                OmsType::Hedging,
+            )
+            .unwrap();
+        assert!(portfolio.recorded_realized_pnl_amounts(currency).is_empty());
+        let portfolio = PyPortfolio::from_rc(Rc::new(RefCell::new(portfolio)));
+        Python::attach(|py| {
+            for venue_filter in [None, Some(venue)] {
+                for (account, amount) in [
+                    (Some(flat), "10.00 USD"),
+                    (Some(active), "27.00 USD"),
+                    (None, "37.00 USD"),
+                ] {
+                    let result = portfolio
+                        .py_realized_pnls(py, venue_filter, account, None)
+                        .unwrap();
+                    let money = result
+                        .bind(py)
+                        .get_item(currency)
+                        .unwrap()
+                        .unwrap()
+                        .extract::<Money>()
+                        .unwrap();
+                    assert_eq!(money, Money::from(amount));
+                }
+                let total = portfolio
+                    .py_total_pnls(py, venue_filter, Some(flat), None)
+                    .unwrap();
+                assert_eq!(
+                    total
+                        .bind(py)
+                        .get_item(currency)
+                        .unwrap()
+                        .unwrap()
+                        .extract::<Money>()
+                        .unwrap(),
+                    Money::from("10.00 USD")
+                );
+            }
+            assert_eq!(
+                portfolio.py_realized_pnl(instrument.id(), None, None),
+                Some(Money::from("35.00 USD"))
+            );
+            assert_eq!(
+                portfolio.py_total_pnl(other, None, Some(flat), None),
+                Some(Money::from("3.00 USD"))
+            );
+            assert!(
+                portfolio
+                    .py_realized_pnls(py, Some(Venue::from("OTHER")), Some(flat), None)
+                    .is_err()
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_dividend_statement_rejects_foreign_or_future_income() {
+        use nautilus_core::Params;
+        use nautilus_model::financial::ReportedDividendIncome;
+
+        let mut state =
+            cash_account_state(AccountId::from("BROKER-001"), Money::zero(Currency::USD()));
+        let venue = Venue::from("SIM");
+        state.ts_event = UnixNanos::from(1_u64);
+        let value = ReportedDividendIncome::encode(&state, venue, [(None, 1)]).unwrap();
+        state.info = Some(Params::new(
+            [(ReportedDividendIncome::KEY.to_owned(), value)].into(),
+        ));
+        assert!(ReportedDividendIncome::resolve(&state, UnixNanos::default()).is_none());
+        assert!(ReportedDividendIncome::resolve(&state, state.ts_event).is_some());
+        state.account_id = AccountId::from("BROKER-002");
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        assert!(ReportedDividendIncome::resolve(&state, state.ts_event).is_none());
+        portfolio.update_account(&state);
+        assert!(portfolio.build_snapshot(&state.account_id).is_none());
+        assert!(portfolio.realized_pnls(&venue, None, None).is_none());
     }
 
     #[rstest]

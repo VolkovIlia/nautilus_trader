@@ -1922,6 +1922,29 @@ async def test_trade_history_keeps_original_receipts_and_event_time_limits(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_production_cash_history_audit_checks_scope_before_io() -> None:
+    """
+    Reject invalid scope before contacting the broker.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_cash_history(provider, "account")
+    client = TBankHistoryClient("production", "test-token")
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.audit_production_cash_history(provider, "")
+
+    for age, pages in [(0, 1), (120_000_000_001, 1), (1, 0), (1, 101)]:
+        with pytest.raises(RuntimeError, match="invalid cash audit limits"):
+            await client.audit_production_cash_history(
+                provider,
+                "account",
+                max_age_ns=age,
+                max_pages=pages,
+            )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["sandbox", "production"])
 async def test_instrument_capabilities_require_explicit_scope_before_io(environment: str) -> None:
     """

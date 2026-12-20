@@ -10,7 +10,7 @@ use nautilus_model::{
     events::AccountState,
     financial::{
         ExactMoney, FinancialPosition, MarginRates, MoneyTerms, PositionTreatment, QuantityUnit,
-        QuoteConvention, ReportedBondHistory, ReportedBondValuation,
+        QuoteConvention, ReportedBondHistory, ReportedBondValuation, ReportedDividendIncome,
     },
     reports::{ExecutionFillFact, FillCommission, FillReport},
     types::{AccountBalance, Currency},
@@ -231,7 +231,7 @@ pub(crate) fn renew_marks(
     }
     // A mark renewal carries confirmed income forward without certifying a fresh cash query.
     let mut info = prior.info.as_ref().map_or_default(Params::to_shared_map);
-    info.retain(|key, _| key == DIVIDEND_INFO);
+    info.retain(|key, _| key == DIVIDEND_INFO || key == ReportedDividendIncome::KEY);
     info.insert(
         ReportedBondValuation::KEY.to_owned(),
         json!({"instruments":rows}).into(),
@@ -303,7 +303,9 @@ impl ReconciledSpotHistory {
             .filter(|fact| issues.contains(&fact.instrument_id))
         {
             anyhow::ensure!(
-                retained_bonds.insert(fact.trade_id, fact).is_none(),
+                retained_bonds
+                    .insert((fact.instrument_id, fact.trade_id), fact)
+                    .is_none(),
                 "duplicate retained bond trade"
             );
         }
@@ -314,7 +316,7 @@ impl ReconciledSpotHistory {
             }
             let mut fill = fact.into_final_report()?;
 
-            if let Some(actual) = retained_bonds.remove(&fill.trade_id) {
+            if let Some(actual) = retained_bonds.remove(&(fill.instrument_id, fill.trade_id)) {
                 // Operations may truncate the OrderState time to milliseconds.
                 // Keep the exact native ordering, including ties on partial fills.
                 anyhow::ensure!(
@@ -338,7 +340,9 @@ impl ReconciledSpotHistory {
                 }
             }
             anyhow::ensure!(
-                fills.insert(fill.trade_id, fill).is_none(),
+                fills
+                    .insert((fill.instrument_id, fill.trade_id), fill)
+                    .is_none(),
                 "duplicate bond trade"
             );
         }
@@ -380,7 +384,7 @@ impl ReconciledSpotHistory {
 
                 for trade in &execution.trades {
                     let fill = fills
-                        .remove(&trade.id)
+                        .remove(&(instrument, trade.id))
                         .context("missing settled bond trade")?;
                     let units = fill.last_qty.as_decimal();
                     quantity = quantity
@@ -517,12 +521,14 @@ mod tests {
     };
 
     #[rstest]
-    #[case::clean(1011, true)]
-    #[case::dirty(1020, true)]
-    #[case::partial_interest(1015, false)]
+    #[case::clean(1011, true, false)]
+    #[case::dirty(1020, true, false)]
+    #[case::partial_interest(1015, false, false)]
+    #[case::same_trade_number(1020, true, true)]
     fn mixed_bond_account_reconciles_cost_income_and_marks(
         #[case] bond_total: i64,
         #[case] priced: bool,
+        #[case] same_trade_number: bool,
     ) {
         let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
         let mut verified = Vec::new();
@@ -566,11 +572,16 @@ mod tests {
                 "instrumentType":"bond","quantity":{"units":"1"},
                 "currentPrice":rub(clean+1),"currentNkd":rub(accrued+2)}),
             );
+            let number = if same_trade_number {
+                "trade-1".to_string()
+            } else {
+                format!("trade-{uid}")
+            };
             operations.push(json!({"id":uid,"type":"OPERATION_TYPE_BUY",
                 "instrumentUid":uid,"positionUid":issue.manifest.position_uid,
                 "quantity":"1","quantityDone":"1","commission":rub(-1),
                 "payment":rub(-clean-accrued),"accruedInt":rub(accrued),
-                "tradesInfo":{"trades":[{"num":format!("trade-{uid}"),
+                "tradesInfo":{"trades":[{"num":number,
                 "quantity":"1","price":rub(clean),"date":date}]}}));
             operations.push(json!({"id":format!("fee-{uid}"),"parentOperationId":uid,
                 "type":"OPERATION_TYPE_BROKER_FEE","payment":rub(-1)}));
@@ -648,6 +659,23 @@ mod tests {
             .native_positions_for_account(account, TraderId::from("TEST-001"), &instruments)
             .unwrap();
         let mut facts = history.opening_execution_facts(account, &verified).unwrap();
+        if same_trade_number {
+            assert_eq!(facts[0].trade_id, facts[1].trade_id);
+            assert_ne!(facts[0].instrument_id, facts[1].instrument_id);
+            let mut observed = event.clone();
+            facts.reverse();
+            history
+                .attach_bond_values(&mut observed, &verified, &inventory, 10, &facts)
+                .unwrap();
+            assert_eq!(observed.info, event.info);
+            let duplicate = [facts[0].clone(), facts[0].clone()];
+            assert!(
+                history
+                    .attach_bond_values(&mut observed, &verified, &inventory, 10, &duplicate)
+                    .is_err()
+            );
+            assert_eq!(observed.info, event.info);
+        }
         let pending_issue = facts[0].instrument_id;
         facts[0].commission = FillCommission::Unknown;
         let mut partial = event.clone();
@@ -685,9 +713,18 @@ mod tests {
         let mut event = event;
         let mut info = event.info.as_ref().unwrap().to_shared_map();
         let postings = json!([{"operation_id":"credit","amount_nanos":"12000000000"}]);
+        let income = ReportedDividendIncome::encode(
+            &event,
+            positions[0].instrument_id.venue,
+            [(None, 12_000_000_000)],
+        )
+        .unwrap();
         info.insert(DIVIDEND_INFO.to_owned(), postings.clone().into());
-        event.info = Some(Params::from_shared(info));
-        let native = AccountAny::Cash(CashAccount::new(event.clone(), false, false));
+        event.info = Some(Params::from_shared(info.clone()));
+        let mut with_income = event.clone();
+        info.insert(ReportedDividendIncome::KEY.to_owned(), income.into());
+        with_income.info = Some(Params::from_shared(info));
+        let native = AccountAny::Cash(CashAccount::new(with_income, false, false));
         let mut changed = fresh.clone();
         changed.holdings[0].quantity += 1;
         assert!(
@@ -717,6 +754,12 @@ mod tests {
         assert_eq!(
             renewed.info.as_ref().unwrap().get(DIVIDEND_INFO),
             Some(&postings)
+        );
+        assert_eq!(
+            ReportedDividendIncome::resolve(&renewed, 38.into())
+                .unwrap()
+                .net,
+            Money::from("12.00 RUB")
         );
         assert!(renew_marks(&native, event.balances[0], 46.into(), &fresh, 10, values).is_err());
 

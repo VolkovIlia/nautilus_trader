@@ -3039,6 +3039,40 @@ def check_scheduled(node, strategy, name):
     check_quantities(strategy)
     assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
+# Replay the same strategy with a settled dividend and an explicit tax.
+# Resume between detachment and payment to exercise the outstanding claim.
+income_config = json.loads(config_json)
+income_config["historical"]["actions"].append({"dividend_with_tax": {
+    "dividend": {
+        "claim_id": "stock-dividend", "instrument": "STOCK.MOEX", "terms_id": "stock",
+        "source_sha256": "a" * 64, "available_at": 1, "history_start": 1,
+        "record_at": 7, "ex_at": 6, "payment_at": 9, "amount_per_unit": "10.000000001",
+        "calendar_id": "explicit", "windows": [{"from": 1, "until": 6, "settled_at": 6}],
+    },
+    "withholding": {
+        "tax": {"currency": "RUB", "amount_nanos": 2000000000},
+        "source_sha256": "d" * 64, "available_at": 9,
+    },
+}})
+income_resume = None
+for name, start in [("income", 1), ("income-restored", 7)]:
+    options = {"mixed_checkpoint_at": 7} if income_resume is None else {"mixed_resume": income_resume}
+    node, observed = scheduled_node(name, start, replay_json=json.dumps(income_config),
+                                    dispose_on_completion=False, **options)
+    result, = node.run()
+    assert observed.fills == expected_fills
+    portfolio = observed.portfolio
+    assert portfolio.realized_pnl(instruments[0], mixed_account).as_decimal() * 10**9 == 7000000001
+    assert portfolio.realized_pnls()[reporting_currency].as_decimal() * 10**9 == 104000000001
+    assert portfolio.total_pnls()[reporting_currency].as_decimal() * 10**9 == int(expected_pnl) + 8000000001
+    sample = portfolio.snapshots(mixed_account)[-1]
+    assert sample.balances[0].total.as_decimal() * 10**9 == 889000000001
+    assert sample.total_equity[0].as_decimal() * 10**9 == int(expected_equity) + 8000000001
+    if income_resume is None:
+        saved, digest = node.take_mixed_strategy_checkpoint(name)
+        income_resume = (saved, digest, json.loads(saved)["revision"])
+    node.dispose()
+
 class RetainedStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()

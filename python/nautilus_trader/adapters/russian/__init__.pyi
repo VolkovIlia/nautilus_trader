@@ -23,6 +23,7 @@ __all__ = [
     "RussianBarMapping",
     "RussianTradingCalendar",
     "TBankCandleHistory",
+    "TBankCashHistoryAudit",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
     "TBankDividendPosting",
@@ -217,6 +218,27 @@ class TBankCandleHistory:
     def replay(self, *, assumed_delay_ns: int | None = None) -> list[model.Bar]: ...
 
 @typing.final
+class TBankCashHistoryAudit:
+    @property
+    def account_id(self) -> model.AccountId: ...
+    @property
+    def portfolio_received_at_ns(self) -> int: ...
+    @property
+    def balance(self) -> model.AccountBalance: ...
+    @property
+    def holdings(self) -> dict[model.InstrumentId, int]: ...
+    @property
+    def operations(self) -> int: ...
+    @property
+    def spot_executions(self) -> int: ...
+    @property
+    def trades(self) -> int: ...
+    @property
+    def bond_coupon_postings(self) -> int: ...
+    @property
+    def dividends(self) -> list[TBankDividendPosting]: ...
+
+@typing.final
 class TBankDataClientConfig:
     @property
     def max_book_age_ns(self) -> int | None: ...
@@ -280,6 +302,14 @@ class TBankHistoryClient:
         broker_fx_account: str | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def audit_production_cash_history(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[TBankCashHistoryAudit]: ...
     def instrument_capabilities(
         self,
         provider: TBankInstrumentProvider,

@@ -2864,6 +2864,33 @@ contains the complete confirmed history in operation ID order. Each row has
 integer string. Cash already includes these amounts. Use operation IDs to
 deduplicate repeated snapshots.
 
+The native portfolio reads a cumulative summary from the same statement
+(`nautilus.reported_dividends.v1`). Rust and Python `realized_pnls` and
+`total_pnls` include signed payouts and withholding even after the last
+holding has been sold. Account snapshots include this income in realized
+PnL without adding it to equity a second time. Instrument queries include
+only explicitly attributed payments. For example, a dividend of 10 RUB on
+one share and an unallocated tax of 2 RUB contribute 10 RUB to that
+instrument and 8 RUB to the account. Neither payment creates a trade close.
+
+For a read-only account audit, pass the verified instrument selection to
+a production `TBankHistoryClient`. The client checks two inventory
+observations against broker operations since account opening. Active
+orders or stops, an incomplete inventory, and unverified operations block
+the audit. This query does not open the order journal or authorize trading.
+
+```python
+audit = await history_client.audit_production_cash_history(
+    provider, broker_account, max_age_ns=30_000_000_000, max_pages=10
+)
+print(audit.balance.total, audit.holdings, audit.trades)
+for entry in audit.dividends:
+    print(entry.instrument_id, entry.amount_nanos)
+```
+
+Rust callers can use `TBankInstrumentUniverse::audit_production_cash_history`
+with a production client and the same scope and limits.
+
 With the production node stopped, use the account and original header
 instrument to read the last confirmed postings without a token.
 
@@ -2920,7 +2947,9 @@ caller-supplied evidence. Neither query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
 Within one cash account, trade numbers are scoped to the instrument.
-The same number on a share and a fund identifies two separate trades.
+The same number on a share and a fund or on two bond issues identifies
+two separate trades. An unresolved fee on one bond does not suppress the
+valuation of the other issue.
 A duplicate on the same instrument fails reconciliation.
 
 Commission debits are joined by parent operation ID across all pages.
