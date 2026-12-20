@@ -2415,6 +2415,16 @@ pub struct TBankSandboxExecutionClientConfig {
     max_age_ns: u64,
 }
 
+impl TBankSandboxExecutionClientConfig {
+    fn settlement_config(&self) -> TBankSandboxExecutionConfig {
+        TBankSandboxExecutionConfig {
+            reconciliation: self.reconciliation.clone(),
+            terms: self.terms.clone(),
+            max_age_ns: self.max_age_ns,
+        }
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
@@ -2614,6 +2624,34 @@ impl TBankSandboxExecutionClientConfig {
     #[getter]
     fn max_age_ns(&self) -> u64 {
         self.max_age_ns
+    }
+
+    /// Verify terminal sandbox fills against a trusted JSON array of archived operation items.
+    /// Requires an unlocked journal. No network request or journal write is made.
+    fn replay_settled_fills(
+        &self,
+        py: Python<'_>,
+        operations_json: &str,
+    ) -> PyResult<Vec<FillReport>> {
+        let config = self.settlement_config();
+        py.detach(|| {
+            let operations = serde_json::from_str(operations_json).map_err(to_pyvalue_err)?;
+            config
+                .replay_settled_fills(operations)
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Refresh terminal sandbox fills from broker operations without modifying the journal.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn refresh_settled_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.settlement_config();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .refresh_settled_fills()
+                .await
+                .map_err(to_pyruntime_err)
+        })
     }
 
     /// Reconcile sandbox shares and funds before any local orders.

@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use crate::{
     accounts::{AccountObservation, FuturesMarginObservation},
     execution::SandboxOrderClient,
+    execution_client::TBankSandboxExecutionConfig,
     lifecycle::{self, ACCOUNT_EVIDENCE},
     order_journal::OrderJournal,
     orders::{BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder},
@@ -31,6 +32,179 @@ use crate::{
     reports::{self, SandboxSettlement},
     tbank::TBankClient,
 };
+
+struct ClassOperations {
+    rows: BTreeMap<String, Value>,
+    fees: HashMap<String, String>,
+}
+
+impl ClassOperations {
+    fn new(account: &str, rows: Vec<Value>) -> anyhow::Result<Self> {
+        let mut operations = BTreeMap::new();
+        let mut fees = HashMap::new();
+
+        for row in rows {
+            let id = row
+                .get("id")
+                .and_then(Value::as_str)
+                .context("missing broker operation ID")?;
+            anyhow::ensure!(
+                !id.is_empty() && row["brokerAccountId"] == account,
+                "operation account mismatch"
+            );
+
+            if row["type"] == "OPERATION_TYPE_BROKER_FEE" {
+                let parent = row["parentOperationId"]
+                    .as_str()
+                    .filter(|v| !v.is_empty())
+                    .context("missing class fee parent")?;
+                anyhow::ensure!(
+                    fees.insert(parent.to_owned(), id.to_owned()).is_none(),
+                    "duplicate class fee debit"
+                );
+            }
+            anyhow::ensure!(
+                operations.insert(id.to_owned(), row).is_none(),
+                "duplicate account operation"
+            );
+        }
+        Ok(Self {
+            rows: operations,
+            fees,
+        })
+    }
+
+    fn proof(
+        &self,
+        verified: &VerifiedInstrument,
+        book: &TermsBook,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+    ) -> anyhow::Result<reports::SandboxSettlementEvidence> {
+        let id = &observation.venue_order_id;
+        let operation = self
+            .rows
+            .get(id)
+            .context("executed class operation not yet available")?;
+        let debit = self.fees.get(id).and_then(|fee| self.rows.get(fee));
+        let terms = book.resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
+        reports::SandboxSettlementEvidence::new(verified, terms, operation.clone(), debit)
+    }
+}
+
+impl TBankSandboxExecutionConfig {
+    fn terminal_journal(&self) -> anyhow::Result<OrderJournal> {
+        let config = &self.reconciliation;
+        let [verified] = config.instruments.as_slice() else {
+            anyhow::bail!("settled fill query requires one sandbox instrument");
+        };
+        anyhow::ensure!(
+            matches!(
+                verified.manifest.family,
+                InstrumentFamily::Bond
+                    | InstrumentFamily::Future
+                    | InstrumentFamily::Option
+                    | InstrumentFamily::Currency
+            ),
+            "unsupported sandbox settlement family"
+        );
+        let journal =
+            OrderJournal::read_terminal_sandbox(&config.journal_path, &config.broker_account)?;
+
+        for request in journal.requests() {
+            let order = journal.order(request).context("missing sandbox order")?;
+            anyhow::ensure!(
+                order.instrument() == verified.manifest.mapping.instrument
+                    && order.uid() == verified.manifest.mapping.uid
+                    && order.price_precision() == verified.manifest.mapping.price_precision
+                    && order.size_precision() == verified.manifest.mapping.size_precision
+                    && order.terms_id() == verified.terms_id,
+                "sandbox journal outside instrument scope"
+            );
+        }
+        Ok(journal)
+    }
+
+    fn settled_fills(
+        &self,
+        journal: OrderJournal,
+        rows: Vec<Value>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let operations = ClassOperations::new(journal.account(), rows)?;
+        let book = TermsBook::new(self.terms.clone())?;
+        let mut settlements = Vec::new();
+
+        for request in journal.requests() {
+            let observation = journal
+                .latest(request)
+                .context("missing terminal sandbox observation")?;
+            if observation.lots_executed > 0 {
+                let order = journal.order(request).context("missing sandbox order")?;
+                let proof = operations.proof(
+                    &self.reconciliation.instruments[0],
+                    &book,
+                    order,
+                    observation,
+                )?;
+                settlements.push((request, proof));
+            }
+        }
+        let mut fills = journal.replay_settlements(settlements)?;
+        // An order observation can predate the operation supplying its trade IDs.
+        // Only this completed query makes the combined evidence available.
+        let verified_at = clock();
+
+        for fill in &mut fills {
+            anyhow::ensure!(
+                fill.ts_event <= verified_at && fill.ts_init <= verified_at,
+                "sandbox execution evidence is ahead of the query clock"
+            );
+            fill.ts_init = verified_at;
+        }
+        Ok(fills)
+    }
+
+    /// Replay terminal sandbox fills against trusted archived operation items.
+    /// The unlocked journal is read without modification. This is scoped to retained orders.
+    ///
+    /// # Errors
+    /// Returns an error if evidence is inconsistent, incomplete or outside the instrument scope.
+    pub fn replay_settled_fills(&self, operations: Vec<Value>) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            operations.len() <= 10_000,
+            "sandbox operation archive exceeds query budget"
+        );
+        self.settled_fills(self.terminal_journal()?, operations)
+    }
+
+    /// Refresh terminal sandbox fills from broker operations without changing the journal.
+    /// Requires an unlocked journal with an established opening snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if history is unavailable, evidence conflicts or orders remain unresolved.
+    pub async fn refresh_settled_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+        let journal = self.terminal_journal()?;
+        let opened_at = journal
+            .rest_spot_baseline()
+            .context("missing sandbox opening snapshot")?
+            .opened_at;
+        let config = &self.reconciliation;
+        let client = TBankClient::new(
+            crate::tbank::Environment::Sandbox,
+            config.token.clone(),
+            config.timeout_secs,
+        )?;
+        let rows = crate::reconciliation::account_operations(
+            &client,
+            journal.account(),
+            opened_at,
+            clock(),
+            config.max_operation_pages,
+        )
+        .await?;
+        self.settled_fills(journal, rows)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ClassRefresh {
@@ -467,31 +641,16 @@ impl ClassScope {
         let mut working_venues = HashSet::new();
         let mut working_stages = Vec::new();
         let mut settlements = Vec::new();
-        let mut operations = BTreeMap::new();
         let operations_at = clock();
-
-        for row in crate::reconciliation::account_operations(
+        let rows = crate::reconciliation::account_operations(
             client,
             owner.journal().account(),
             opened_at,
             operations_at,
             self.max_pages,
         )
-        .await?
-        {
-            let id = row
-                .get("id")
-                .and_then(Value::as_str)
-                .context("missing broker operation ID")?;
-            anyhow::ensure!(
-                !id.is_empty() && row["brokerAccountId"] == owner.journal().account(),
-                "operation account mismatch"
-            );
-            anyhow::ensure!(
-                operations.insert(id.to_owned(), row).is_none(),
-                "duplicate account operation"
-            );
-        }
+        .await?;
+        let operations = ClassOperations::new(owner.journal().account(), rows)?;
         let mut matched_ids = HashSet::new();
 
         let reads: Vec<_> = requests
@@ -531,35 +690,13 @@ impl ClassScope {
             if observation.lots_executed == 0 {
                 continue;
             }
-            let id = &observation.venue_order_id;
-            anyhow::ensure!(
-                matched_ids.insert(id.clone()),
-                "duplicate executed order ID"
-            );
-            let operation = operations
-                .get(id)
-                .context("executed class operation not yet available")?;
-            let fee_debits: Vec<_> = operations
-                .iter()
-                .filter(|(_, row)| {
-                    row["parentOperationId"] == id.as_str()
-                        && row["type"] == "OPERATION_TYPE_BROKER_FEE"
-                })
-                .collect();
-            anyhow::ensure!(fee_debits.len() <= 1, "duplicate class fee debit");
-            let debit = fee_debits.first().map(|(id, row)| {
-                matched_ids.insert((*id).clone());
-                *row
-            });
-            let terms =
-                self.book
-                    .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
-            let proof = reports::SandboxSettlementEvidence::new(
-                &self.verified,
-                terms,
-                operation.clone(),
-                debit,
-            )?;
+            let proof = operations.proof(&self.verified, &self.book, order, observation)?;
+            for id in proof.operation_ids() {
+                anyhow::ensure!(
+                    matched_ids.insert(id.to_owned()),
+                    "duplicate executed operation ID"
+                );
+            }
 
             if working {
                 let retained = owner
@@ -596,7 +733,7 @@ impl ClassScope {
         let mut evidence = BTreeMap::new();
         let mut delivery = None;
 
-        for (id, row) in &operations {
+        for (id, row) in &operations.rows {
             if matched_ids.contains(id) {
                 continue;
             }
@@ -1918,8 +2055,8 @@ mod tests {
             journal.observe(observation).unwrap();
             request
         };
-        let proof = |venue: &str, trade: &str| {
-            reports::SandboxSettlementEvidence::new(&verified, &terms, json!({
+        let operation = |venue: &str, trade: &str| {
+            json!({
                 "id":venue,"brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
                 "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
                 "quantity":"1","quantityDone":"1","quantityRest":"0",
@@ -1927,7 +2064,16 @@ mod tests {
                 "accruedInt":{"currency":"rub","units":"2"},
                 "tradesInfo":{"trades":[{"num":trade,"quantity":"1",
                     "date":"1970-01-01T00:00:00.000000013Z","price":{"currency":"rub","units":"1000"}}]}
-            }), None).unwrap()
+            })
+        };
+        let proof = |venue: &str, trade: &str| {
+            reports::SandboxSettlementEvidence::new(
+                &verified,
+                &terms,
+                operation(venue, trade),
+                None,
+            )
+            .unwrap()
         };
         let a = submit(&mut journal, "first");
         let first = (a, proof("first", "A"));
@@ -1955,9 +2101,74 @@ mod tests {
             assert!(journal.retain_sandbox_settlements(invalid).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), before);
         }
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: crate::execution_client::TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified.clone()],
+            },
+            terms: vec![terms.clone()],
+            max_age_ns: 100,
+        };
+        let rows = vec![
+            operation("third", "C"),
+            operation("second", "B"),
+            operation("first", "A"),
+        ];
+        assert!(config.replay_settled_fills(rows.clone()).is_err());
+        drop(journal);
+
+        // Only the first settlement is on disk. Replaying all three must
+        // check it against the archive without persisting the other two.
+        let started = clock();
+        let fills = config.replay_settled_fills(rows.clone()).unwrap();
+        let completed = clock();
+        assert!(fills.iter().all(|fill| {
+            fill.ts_event == UnixNanos::from(13_u64)
+                && started <= fill.ts_init
+                && fill.ts_init <= completed
+                && fill.ts_init == fills[0].ts_init
+        }));
+        assert_eq!(
+            fills
+                .iter()
+                .map(|fill| fill.trade_id.to_string())
+                .collect::<Vec<_>>(),
+            ["A", "B", "C"]
+        );
+        assert!(config.replay_settled_fills(rows[1..].to_vec()).is_err());
+        for (index, replacement) in [
+            (0, operation("third", "B")),
+            (0, operation("third", "A")),
+            (2, operation("first", "changed")),
+            (1, operation("third", "B")),
+        ] {
+            let mut invalid = rows.clone();
+            invalid[index] = replacement;
+            assert!(config.replay_settled_fills(invalid).is_err());
+        }
+        let mut foreign = rows.clone();
+        foreign[0]["brokerAccountId"] = json!("foreign");
+        assert!(config.replay_settled_fills(foreign).is_err());
+        let mut wrong_fee = rows.clone();
+        wrong_fee[0]["commission"]["units"] = json!("-1");
+        assert!(config.replay_settled_fills(wrong_fee).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
         let all = vec![first, second, third];
         journal.retain_sandbox_settlements(all.clone()).unwrap();
         drop(journal);
+        let recovered = config.replay_settled_fills(rows).unwrap();
+        assert_eq!(fills.len(), recovered.len());
+        for (original, replay) in fills.iter().zip(&recovered) {
+            assert!(replay.ts_init >= original.ts_init);
+            let mut expected = fact(original);
+            expected.ts_init = replay.ts_init;
+            assert_eq!(expected, fact(replay));
+        }
         let after = std::fs::read(&path).unwrap();
         let record: serde_json::Value = serde_json::from_slice(&after[before.len()..]).unwrap();
         assert_eq!(record["SandboxSettlements"].as_array().unwrap().len(), 2);

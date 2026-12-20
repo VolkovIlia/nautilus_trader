@@ -2849,6 +2849,36 @@ an unlocked journal and checks the configured instruments. Rust exposes
 and apply to trade time. Set `include_opening=True` to include verified
 executions from the opening cash history.
 
+For a single bond, currency pair, future or option in the sandbox, a terminal
+order can report executed volume without listing the individual trades.
+With the node stopped and its journal unlocked, request native fill reports
+through `TBankSandboxExecutionClientConfig`. Rust exposes the same methods
+on `TBankSandboxExecutionConfig`.
+
+```python
+fills = await execution_config.refresh_settled_fills()
+```
+
+The refresh reads broker operations from account opening through the query
+time and requires a recorded opening snapshot. For offline replay, pass the
+combined `items` from trusted archived operations pages, including commission
+debits. Python accepts a JSON array, Rust a vector of JSON values.
+
+```python
+items = [row for page in archived_pages for row in page["items"]]
+fills = execution_config.replay_settled_fills(json.dumps(items))
+```
+
+Both queries require terminal orders and return fills for the journal's
+retained orders in trade-time order. Each report preserves the exchange
+trade time in `ts_event`. All reports share the time the query completed
+verification in `ts_init`, including offline replay. Both queries check scope,
+quantities, transaction IDs, prices, fees and previously retained evidence
+before returning any fills. A missing operation for an executed order,
+duplicate trade or conflicting settlement fails the query. The archive is
+caller-supplied evidence. Neither query changes the journal or establishes
+current account reconciliation. Live startup still requires its own checks.
+
 Within one cash account, trade numbers are scoped to the instrument.
 The same number on a share and a fund identifies two separate trades.
 A duplicate on the same instrument fails reconciliation.

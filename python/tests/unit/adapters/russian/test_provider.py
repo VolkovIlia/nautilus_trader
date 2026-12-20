@@ -5431,6 +5431,14 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         recover(source.replace(b"270", b"275"))
 
     TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]").create_journal()
+    original = path.read_bytes()
+    assert config.replay_settled_fills("[]") == []
+    with pytest.raises(ValueError, match="expected a sequence"):
+        config.replay_settled_fills("{}")
+    with pytest.raises(RuntimeError, match="operation account mismatch"):
+        config.replay_settled_fills('[{"id": "one", "brokerAccountId": "foreign"}]')
+    assert path.read_bytes() == original
+
     builder = LiveNode.builder("RECOVERY", TraderId("TESTER-042"), Environment.SANDBOX)
     builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), config)
     with pytest.raises(RuntimeError, match="established account"):
@@ -5848,6 +5856,8 @@ async def test_opening_fills_require_verified_instruments_before_io(tmp_path: Pa
     """
     path = tmp_path / "opening.jsonl"
     config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    with pytest.raises(RuntimeError, match="one sandbox instrument"):
+        await config.refresh_settled_fills()
     with pytest.raises(RuntimeError, match="verified sandbox shares or funds"):
         await config.reconcile_opening_fills()
     assert not path.exists()

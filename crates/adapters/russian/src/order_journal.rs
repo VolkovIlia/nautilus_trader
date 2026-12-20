@@ -1222,6 +1222,18 @@ impl OrderJournal {
         &mut self,
         settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
     ) -> anyhow::Result<()> {
+        let mut fresh = self.fresh_settlements(settlements)?;
+        match fresh.len() {
+            0 => Ok(()),
+            1 => self.commit(Record::SandboxSettlement(fresh.remove(0))),
+            _ => self.commit(Record::SandboxSettlements(fresh)),
+        }
+    }
+
+    fn fresh_settlements(
+        &self,
+        settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
+    ) -> anyhow::Result<Vec<SettlementRow>> {
         self.require_consistent_executions()?;
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
@@ -1259,11 +1271,46 @@ impl OrderJournal {
             "incomplete sandbox settlement inventory"
         );
 
-        match fresh.len() {
-            0 => Ok(()),
-            1 => self.commit(Record::SandboxSettlement(fresh.remove(0))),
-            _ => self.commit(Record::SandboxSettlements(fresh)),
+        Ok(fresh)
+    }
+
+    pub(crate) fn read_terminal_sandbox(path: &Path, account: &str) -> anyhow::Result<Self> {
+        let journal = Self::read_scoped(path, account, None)?;
+        journal.verify_private_inventory()?;
+        anyhow::ensure!(
+            journal.unconfirmed_replacement.is_none() && journal.pending().is_empty(),
+            "settled fill query requires terminal sandbox orders"
+        );
+        Ok(journal)
+    }
+
+    // Consume a read-only snapshot. New evidence is validated as a complete
+    // batch and installed only in memory, never appended to the journal.
+    pub(crate) fn replay_settlements(
+        mut self,
+        settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let fresh = self.fresh_settlements(settlements)?;
+        self.validate_settlements(&fresh)?;
+
+        for row in fresh {
+            self.install_settlement(row);
         }
+        let account = self.report_account()?;
+        let mut fills = Vec::new();
+
+        for id in self.requests() {
+            let entry = &self.entries[&id];
+            if let Some(proof) = &entry.settlement {
+                fills.extend(
+                    proof
+                        .settlement(account, &entry.order, &self.settlement_observation(id)?)?
+                        .fills,
+                );
+            }
+        }
+        fills.sort_unstable_by_key(|row| (row.ts_event, row.instrument_id, row.trade_id));
+        Ok(fills)
     }
 
     fn validate_settlements(&self, rows: &[SettlementRow]) -> anyhow::Result<()> {
