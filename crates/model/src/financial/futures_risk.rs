@@ -20,6 +20,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Context;
+use indexmap::IndexSet;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 
@@ -272,6 +273,10 @@ struct ReservationCheckpoint {
     open: BTreeMap<String, FuturesOrderIntent>,
     cash_open: BTreeMap<String, CashOrderIntent>,
     seen: Vec<String>,
+    // Older checkpoints resolved same-clock ties by ID. Preserve their bytes
+    // when the admission queue already agrees with that deterministic order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admission_order: Vec<String>,
     fx_margin_marks: BTreeMap<String, FxMarginMark>,
 }
 
@@ -320,6 +325,7 @@ pub struct FuturesOrderReservations {
     open: BTreeMap<String, FuturesOrderIntent>,
     cash_open: BTreeMap<String, CashOrderIntent>,
     seen: HashSet<String>,
+    admission_order: IndexSet<String>,
     last_at: Option<UnixNanos>,
     mixed_cash: bool,
     fx_margin_marks: BTreeMap<String, FxMarginMark>,
@@ -402,6 +408,7 @@ impl FuturesOrderReservations {
             open: BTreeMap::new(),
             cash_open: BTreeMap::new(),
             seen: HashSet::new(),
+            admission_order: IndexSet::new(),
             last_at: None,
             mixed_cash: false,
             fx_margin_marks: BTreeMap::new(),
@@ -418,6 +425,28 @@ impl FuturesOrderReservations {
         let mut owner = Self::new(scope, currency)?;
         owner.mixed_cash = true;
         Ok(owner)
+    }
+
+    /// Returns the active reservation's relative admission rank for price-time ties.
+    /// A successful replacement rejoins the queue. Partial fills retain priority.
+    /// Ranks are local to the current snapshot and can change after removals.
+    #[must_use]
+    pub fn admission_rank(&self, id: &str) -> Option<usize> {
+        self.admission_order.get_index_of(id)
+    }
+
+    fn admission_time(&self, id: &str) -> Option<UnixNanos> {
+        self.open
+            .get(id)
+            .map(|o| o.at)
+            .or_else(|| self.cash_open.get(id).map(|o| o.at))
+    }
+
+    fn legacy_priority(&self) -> bool {
+        self.admission_order
+            .iter()
+            .map(|id| (self.admission_time(id), id))
+            .is_sorted()
     }
 
     /// Capture reservations at a validated observation boundary.
@@ -450,6 +479,11 @@ impl FuturesOrderReservations {
             open: self.open.clone(),
             cash_open: self.cash_open.clone(),
             seen,
+            admission_order: if self.legacy_priority() {
+                Vec::new()
+            } else {
+                self.admission_order.iter().cloned().collect()
+            },
             fx_margin_marks: self.fx_margin_marks.clone(),
         };
         let bytes = serde_json::to_vec(&checkpoint)?;
@@ -548,6 +582,29 @@ impl FuturesOrderReservations {
         owner.open = checkpoint.open;
         owner.cash_open = checkpoint.cash_open;
         owner.fx_margin_marks = checkpoint.fx_margin_marks;
+        if checkpoint.admission_order.is_empty() {
+            let mut ids: Vec<_> = owner.open.keys().chain(owner.cash_open.keys()).collect();
+            ids.sort_unstable_by_key(|id| (owner.admission_time(id), *id));
+            owner.admission_order = ids.into_iter().cloned().collect();
+        } else {
+            let count = checkpoint.admission_order.len();
+            owner.admission_order = checkpoint.admission_order.into_iter().collect();
+            anyhow::ensure!(
+                count == owner.open.len() + owner.cash_open.len()
+                    && owner.admission_order.len() == count
+                    && owner
+                        .admission_order
+                        .iter()
+                        .all(|id| owner.admission_time(id).is_some())
+                    && owner
+                        .admission_order
+                        .iter()
+                        .map(|id| owner.admission_time(id))
+                        .is_sorted()
+                    && !owner.legacy_priority(),
+                "invalid or noncanonical reservation admission order"
+            );
+        }
         owner.collateral(projection, book, at)?;
         Ok(owner)
     }
@@ -1696,6 +1753,7 @@ impl FuturesOrderReservations {
         }
         let mut staged = self.clone();
         staged.seen.insert(order.id.clone());
+        staged.admission_order.insert(order.id.clone());
         staged.open.insert(order.id.clone(), order);
         staged.last_at = Some(now);
         let collateral = staged.collateral(projection, book, now)?;
@@ -1862,6 +1920,7 @@ impl FuturesOrderReservations {
         self.cash_order_margin(projection, book, &order, now)?;
         let mut staged = self.clone();
         staged.seen.insert(order.id.clone());
+        staged.admission_order.insert(order.id.clone());
         staged.cash_open.insert(order.id.clone(), order);
         staged.last_at = Some(now);
         let collateral = staged.collateral(projection, book, now)?;
@@ -1983,6 +2042,7 @@ impl FuturesOrderReservations {
             remainder.fee_bound = remainder.fee_bound.checked_sub(commission)?;
         } else {
             staged.cash_open.remove(id);
+            staged.admission_order.shift_remove(id);
         }
         staged.last_at = Some(now);
         anyhow::ensure!(
@@ -2018,6 +2078,7 @@ impl FuturesOrderReservations {
         // Only this private copy may reuse the ID, and only for the active
         // reservation being replaced. Failure leaves the old lock intact.
         anyhow::ensure!(staged.seen.remove(id), "unknown replacement order");
+        staged.admission_order.shift_remove(id);
         let collateral = if let PositionTreatment::Futures(formula) = treatment {
             let old = staged
                 .open
@@ -2086,6 +2147,7 @@ impl FuturesOrderReservations {
             self.open.remove(id).is_some() || self.cash_open.remove(id).is_some(),
             "unknown order reservation"
         );
+        self.admission_order.shift_remove(id);
         self.last_at = Some(now);
         Ok(())
     }
@@ -2137,6 +2199,11 @@ impl FuturesOrderReservations {
         for id in &ids {
             self.open.remove(id);
             self.cash_open.remove(id);
+        }
+
+        if !ids.is_empty() {
+            self.admission_order
+                .retain(|id| self.open.contains_key(id) || self.cash_open.contains_key(id));
         }
         self.last_at = Some(now);
         Ok(ids)
@@ -2778,6 +2845,7 @@ impl FuturesOrderReservations {
                 .context("futures fee ceiling overflow")?;
         } else {
             staged.open.remove(id);
+            staged.admission_order.shift_remove(id);
         }
         staged.last_at = Some(now);
         anyhow::ensure!(
@@ -3249,8 +3317,7 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    fn everdeep_futures_reservation_is_atomic_and_releases_on_fill_or_cancel() {
+    fn reservation_fixture() -> (FinancialScope, TermsBook, FuturesOrderIntent) {
         let currency: Currency = "RUB".parse().unwrap();
         let money = |v: i128| ExactMoney {
             currency,
@@ -3287,24 +3354,115 @@ mod tests {
             },
         }])
         .unwrap();
-        let mut projection =
-            FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)])
-                .unwrap();
-        let mut orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
         let formula = VariationFormula::PriceDifferenceCurrentPointValue;
-        let intent = |id: &str, position_id: &str, side| FuturesOrderIntent {
-            id: id.into(),
-            position_id: position_id.into(),
+        let intent = FuturesOrderIntent {
+            id: "first".into(),
+            position_id: "long".into(),
             instrument,
             terms_id: "future".into(),
             source_sha256: "a".repeat(64),
             formula,
-            side,
+            side: Side::Buy,
             quantity: Decimal::ONE,
             limit: Decimal::from(100),
             fee_bound: money(5),
             at: 2_u64.into(),
             expires_at: 5_u64.into(),
+        };
+        (scope, book, intent)
+    }
+
+    #[rstest::rstest]
+    fn reservation_priority_survives_recovery_and_changes_only_on_success() {
+        let (scope, book, mut first) = reservation_fixture();
+        let currency = first.fee_bound.currency;
+        let wallet = FinancialProjection::new(
+            scope.clone(),
+            CashAuthority::Calculated,
+            vec![ExactMoney {
+                currency,
+                amount_nanos: 1_000_000_000_000,
+            }],
+        )
+        .unwrap();
+        let mut orders = FuturesOrderReservations::new(scope, currency).unwrap();
+        first.id = "z".into();
+        let at = first.at;
+        let second = FuturesOrderIntent {
+            id: "a".into(),
+            position_id: "other".into(),
+            ..first.clone()
+        };
+        orders.reserve(&wallet, &book, first.clone(), at).unwrap();
+        orders.reserve(&wallet, &book, second, at).unwrap();
+        let (bytes, digest) = orders.capture_checkpoint(&wallet, &book, at).unwrap();
+        let mut restored =
+            FuturesOrderReservations::restore_checkpoint(&bytes, &digest, &wallet, &book, at)
+                .unwrap();
+        assert_eq!(restored.admission_rank("z"), Some(0));
+        assert_eq!(restored.admission_rank("a"), Some(1));
+
+        let mut checkpoint: ReservationCheckpoint = serde_json::from_slice(&bytes).unwrap();
+        let mut restore = |queue: Vec<&str>| {
+            checkpoint.admission_order = queue.into_iter().map(String::from).collect();
+            let data = serde_json::to_vec(&checkpoint).unwrap();
+            let hash = blake3::hash(&data).to_hex();
+            FuturesOrderReservations::restore_checkpoint(&data, hash.as_str(), &wallet, &book, at)
+        };
+
+        for invalid in [
+            vec!["z"],
+            vec!["z", "z"],
+            vec!["z", "unknown"],
+            vec!["a", "z"],
+        ] {
+            assert!(restore(invalid).is_err());
+        }
+        let legacy = restore(vec![]).unwrap();
+        assert_eq!(legacy.admission_rank("a"), Some(0));
+        assert_eq!(legacy.admission_rank("z"), Some(1));
+
+        let treatment = PositionTreatment::Futures(first.formula);
+        assert!(
+            restored
+                .replace_limit(&wallet, &book, first.clone(), treatment, at)
+                .is_err()
+        );
+        assert_eq!(
+            restored.capture_checkpoint(&wallet, &book, at).unwrap(),
+            (bytes, digest)
+        );
+        first.limit = Decimal::from(101);
+        restored
+            .replace_limit(&wallet, &book, first.clone(), treatment, at)
+            .unwrap();
+        assert_eq!(restored.admission_rank("z"), Some(1));
+        restored.cancel("a", at).unwrap();
+        assert_eq!(restored.admission_rank("a"), None);
+        assert_eq!(restored.admission_rank("z"), Some(0));
+        restored.expire(first.expires_at).unwrap();
+        assert_eq!(restored.admission_rank("z"), None);
+    }
+
+    #[rstest::rstest]
+    fn everdeep_futures_reservation_is_atomic_and_releases_on_fill_or_cancel() {
+        let (scope, book, base) = reservation_fixture();
+        let currency = base.fee_bound.currency;
+        let instrument = base.instrument;
+        let formula = base.formula;
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
+        let mut projection =
+            FinancialProjection::new(scope.clone(), CashAuthority::Calculated, vec![money(300)])
+                .unwrap();
+        let mut orders = FuturesOrderReservations::new(scope.clone(), currency).unwrap();
+        let intent = |id: &str, position_id: &str, side| FuturesOrderIntent {
+            id: id.into(),
+            position_id: position_id.into(),
+            side,
+            ..base.clone()
         };
         let first = intent("first", "long", Side::Buy);
         let second = intent("second", "short", Side::Sell);
@@ -3456,6 +3614,7 @@ mod tests {
         partial
             .execute_partial(&mut wallet, &book, "partial", slice.clone(), 3_u64.into())
             .unwrap();
+        assert_eq!(partial.admission_rank("partial"), Some(0));
         let remainder = partial.order("partial").unwrap();
         assert_eq!(remainder.quantity, Decimal::ONE);
         assert_eq!(remainder.fee_bound, money(3));
@@ -3865,6 +4024,7 @@ mod tests {
             Decimal::from(-2)
         );
         assert!(partial.order("partial").is_none());
+        assert_eq!(partial.admission_rank("partial"), None);
 
         // A separate short account falls below maintenance at clearing.
         // Closing it does not require the impossible additional order reserve.

@@ -1369,7 +1369,12 @@ partially filled order, pass the new total quantity including prior fills.
 The new total must exceed the executed quantity. The per-order risk ceiling
 uses the full revised notional. Reservations and fee estimates cover the
 remaining quantity. The venue ID and expiry stay unchanged. A successful
-change resets priority time.
+change resets priority time. At equal price and timestamp, mixed and
+standalone futures matching use reservation acceptance order. Successful
+replacements join the back of that queue. Partial fills and rejected
+changes preserve the original order. Checkpoints retain this sequence.
+Older snapshots without sequence data keep their historical ID ordering
+for ties.
 
 For a bond amendment, publish settlement evidence at the modification time
 with the same settlement date and terms as the working order. The risk limit

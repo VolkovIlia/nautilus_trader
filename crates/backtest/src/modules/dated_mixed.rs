@@ -4657,7 +4657,12 @@ impl DatedMixedModule {
                     }
                 })
                 .then_with(|| a.3.cmp(&b.3))
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| {
+                    ledger
+                        .orders
+                        .admission_rank(&a.0)
+                        .cmp(&ledger.orders.admission_rank(&b.0))
+                })
         });
         let mut slices = 0_usize;
 

@@ -9457,14 +9457,16 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, true, true)]
-    #[case(true, true, true)]
-    #[case(true, false, true)]
-    #[case(true, true, false)]
+    #[case(false, true, true, false)]
+    #[case(true, true, true, false)]
+    #[case(true, false, true, false)]
+    #[case(true, true, false, false)]
+    #[case::same_time_priority(false, true, true, true)]
     fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(
         #[case] liquidate: bool,
         #[case] has_bid: bool,
         #[case] has_evidence: bool,
+        #[case] same_time_priority: bool,
     ) {
         #[derive(Debug)]
         struct Evidence {
@@ -9630,6 +9632,18 @@ mod tests {
             ScheduledFuturesOrderAction::Reserve(expires),
         ];
 
+        if same_time_priority {
+            // BUY arrived before AAA at the same price and time. Only one lot is available.
+            actions.push(ScheduledFuturesOrderAction::Reserve(submit(
+                "AAA",
+                "LATER",
+                2,
+                4,
+                OrderSide::Buy,
+                "100",
+            )));
+        }
+
         if !liquidate {
             actions.push(ScheduledFuturesOrderAction::Reserve(sell));
         }
@@ -9774,7 +9788,15 @@ mod tests {
                 [(3_u64, "500 RUB", "340 RUB"), (7_u64, "50 RUB", "50 RUB")]
             } else {
                 [
-                    (3_u64, "1000 RUB", "340 RUB"),
+                    (
+                        3_u64,
+                        "1000 RUB",
+                        if same_time_priority {
+                            "495 RUB"
+                        } else {
+                            "340 RUB"
+                        },
+                    ),
                     (7_u64, "1100 RUB", "335 RUB"),
                 ]
             } {

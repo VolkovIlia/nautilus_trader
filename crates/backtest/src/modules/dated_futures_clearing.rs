@@ -2258,7 +2258,7 @@ impl DatedFuturesClearingModule {
         }
         let mut orders: Vec<_> = state.reservations.orders().cloned().collect();
         // Sides consume disjoint books. More aggressive price then admission
-        // time and stable identity within each side; no passive queue fills.
+        // time and admission order within each side; no passive queue fills.
         orders.sort_by(|a, b| {
             let buy = a.side == Side::Buy;
             (b.side == Side::Buy)
@@ -2271,7 +2271,12 @@ impl DatedFuturesClearingModule {
                     }
                 })
                 .then_with(|| a.at.cmp(&b.at))
-                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| {
+                    state
+                        .reservations
+                        .admission_rank(&a.id)
+                        .cmp(&state.reservations.admission_rank(&b.id))
+                })
         });
         let mut slices = 0_usize;
 

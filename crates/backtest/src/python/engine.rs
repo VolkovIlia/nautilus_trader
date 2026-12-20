@@ -3479,6 +3479,62 @@ assert initial.fills == resumed.fills
 assert replayed == baseline
 node.dispose()
 
+class PriorityStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.executed = []
+        self.fill_quantities = []
+        self.fill_pnls = []
+        if self.amend and not getattr(self, "restored", False):
+            self.clock.set_time_alert_ns("amend", 4)
+
+    def on_time_event(self, event):
+        if event.name == "amend":
+            self.modify_orders([(key, quantity, None, None) for key in self.priority])
+            return
+        price = option_price if self.index == 3 else resting_price
+        orders = [self.order_factory.limit(instruments[self.index], buy,
+                  two if self.amend else quantity, price, **duration(7)) for _ in range(2)]
+        orders.sort(key=lambda order: str(order.client_order_id), reverse=True)
+        self.priority = [order.client_order_id for order in orders]
+        if self.amend:
+            orders.reverse()
+        for order, position in zip(orders, (positions[self.index], new_cycle)):
+            self.submit_order(order, position_id=position)
+
+    def on_order_filled(self, event):
+        self.executed.append((event.ts_event, event.client_order_id))
+        super().on_order_filled(event)
+
+def run_priority(index, amend, start, **kwargs):
+    config = BacktestRunConfig(
+        id="priority", venues=[], data=[], start=start, end=10, raise_exception=True,
+        mixed_strategy=(partial_json, definitions), dispose_on_completion=False, **kwargs,
+    )
+    node = BacktestNode([config])
+    node.build()
+    strategy = PriorityStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
+    strategy.index = index
+    strategy.amend = amend
+    node.add_strategy("priority", strategy)
+    result, = node.run()
+    assert len(strategy.accepted) == 2 and len(strategy.fills) == 1
+    return node, strategy, json.loads(result.summary["mixed_run_reports_json"])
+
+# One lot becomes executable at 5. The first accepted order or replacement
+# has the lexicographically larger ID. Recovery must preserve that ordering.
+for index in (0, 2, 3):
+    for amend in (False, True):
+        node, initial, baseline = run_priority(index, amend, 1, mixed_checkpoint_at=4)
+        assert initial.executed == [(5, initial.priority[0])], (initial.executed, initial.priority)
+        saved, fingerprint = node.take_mixed_strategy_checkpoint("priority")
+        node.dispose()
+        node, resumed, replayed = run_priority(index, amend, 4,
+            mixed_resume=(saved, fingerprint, json.loads(saved)["revision"]))
+        assert resumed.executed == initial.executed
+        assert replayed == baseline
+        node.dispose()
+
 class BondBatchStrategy(BatchStrategy):
     def on_time_event(self, event):
         if event.name == "submit":
