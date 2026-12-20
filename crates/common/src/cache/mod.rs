@@ -576,7 +576,9 @@ impl Cache {
         }
     }
 
-    /// Returns whether the routed client is ready for an emulated order.
+    /// Checks the routed client's current order release conditions.
+    ///
+    /// A missing check imposes no restriction. The result does not reserve the client.
     /// This does not replace risk or execution admission.
     #[must_use]
     pub fn can_release_order(&self, client_id: Option<ClientId>, order: &OrderAny) -> bool {

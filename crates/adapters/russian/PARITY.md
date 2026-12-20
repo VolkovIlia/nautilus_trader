@@ -1502,6 +1502,18 @@ An unknown client or a client without a check returns `None`.
 A true result describes stream readiness at the time of the call.
 Risk checks, order admission and account updates still apply.
 
+For a single sequential cash cycle, check
+`self.cache.can_release_order(order, client_id=client_id)` in Python or
+`cache.can_release_order(Some(client_id), &order)` in Rust. Omit the
+Python client ID or pass `None` in Rust to use the cached order route,
+then the venue or default route. A missing check imposes no restriction.
+The T-Bank cash client checks stream health, command availability, pending
+orders and the reconciled cash balance. A fill can arrive before this
+balance refresh. On a false result, evaluate the signal and holdings again
+on the next fresh quote. The check neither reserves the client nor submits
+the order. It is conservative for accounts with working orders and is
+also used by OrderEmulator.
+
 RiskEngine checks the selected client's stream readiness before reserving
 funds or forwarding a submission or amendment, including when standard risk
 checks are bypassed. A false result denies the whole list or batch with

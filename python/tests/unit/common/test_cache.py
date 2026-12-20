@@ -25,12 +25,14 @@ from nautilus_trader.core import UUID4
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import BarType
+from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
 from nautilus_trader.model import ExecAlgorithmId
 from nautilus_trader.model import LiquiditySide
+from nautilus_trader.model import MarketOrder
 from nautilus_trader.model import Money
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderListId
@@ -43,6 +45,7 @@ from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
+from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import Venue
@@ -340,6 +343,31 @@ def test_cache_add_get_reset_and_dispose() -> None:
     assert cache.get("key") is None
 
     cache.dispose()
+
+
+def test_can_release_order_without_client_check() -> None:
+    """
+    Query a standalone order before caching it with or without a client.
+    """
+    cache = Cache()
+
+    order = MarketOrder(
+        trader_id=TraderId("TESTER-001"),
+        strategy_id=STRATEGY_ID,
+        instrument_id=INSTRUMENT_ID,
+        client_order_id=CLIENT_ORDER_ID,
+        order_side=OrderSide.SELL,
+        quantity=Quantity.from_int(1),
+        init_id=UUID4(),
+        ts_init=0,
+        time_in_force=TimeInForce.DAY,
+        reduce_only=True,
+        quote_quantity=False,
+    )
+
+    assert cache.can_release_order(order)
+    assert cache.can_release_order(order, client_id=ClientId("SIM"))
+    assert cache.order(CLIENT_ORDER_ID) is None
 
 
 def _make_position(position_id: str = "P-SNAP-1", account_id: str = "SIM-000") -> Position:

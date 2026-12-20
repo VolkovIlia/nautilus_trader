@@ -4693,6 +4693,206 @@ def test_weekly_day_backtest_node(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert result["denied_orders"] == 0
 
 
+@pytest.mark.parametrize("family", ["share", "fund"])
+@pytest.mark.parametrize("offset", [None, 0, 10])
+def test_sandbox_cash_cycle_uses_native_replay_clock_and_position(
+    family: str,
+    offset: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Run the live quote strategy unchanged with a simulated account and clock.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_fund_cycle.py"))
+    instrument = _cash_equity(family)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=instrument.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(20000), rub)],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal("0.0005"),
+                exact_commission=True,
+            ),
+        )
+        engine.add_instrument(instrument)
+        strategy = cycle["FundCycle"]()
+        strategy.configure(
+            instrument.id,
+            instrument.lot_size,
+            AccountId("MOEX-001"),
+            limit_offset_ticks=offset,
+        )
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+        bid = Price.from_str("270.60")
+        ask = Price.from_str("270.61")
+        engine.add_data(
+            [
+                QuoteTick(instrument.id, bid, ask, size, size, ts, ts)
+                for ts in range(1000, 9000, 1000)
+            ],
+        )
+        engine.run()
+        assert len(engine.cache.orders()) == 2
+        buy = engine.cache.order(strategy.buy)
+        sell = engine.cache.order(strategy.sell)
+        assert buy.status == sell.status == OrderStatus.FILLED
+        assert buy.side == OrderSide.BUY
+        assert sell.side == OrderSide.SELL
+        if offset is None:
+            assert buy.order_type == sell.order_type == OrderType.MARKET
+        else:
+            step = instrument.price_increment.as_decimal()
+            assert buy.price.as_decimal() == ask.as_decimal() + step * offset
+            assert sell.price.as_decimal() == bid.as_decimal() - step * offset
+        assert not buy.is_reduce_only
+        assert sell.is_reduce_only
+        assert buy.quantity == sell.quantity == instrument.lot_size
+        assert (
+            buy.position_id
+            == sell.position_id
+            == netting_position_id(instrument.id, strategy.strategy_id)
+        )
+        assert not engine.cache.positions_open()
+        assert strategy.result["open_positions"] == []
+        assert Decimal(strategy.result["cash_locked"]) == 0
+        expected = Decimal(20000) - Decimal("0.280605") * instrument.lot_size.as_decimal()
+        assert Decimal(strategy.result["cash"]) == expected
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_sandbox_cash_cycle_replays_sber_through_node(
+    tmp_path: Path,
+    chunk_size: int | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Recover the observed one-share SBER cash result, including fractional kopecks.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_fund_cycle.py"))
+    _, (share,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE | {"lot": 1}]), 100)
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([share])
+    size = Quantity.from_int(100)
+    bid = Price.from_str("270.60")
+    ask = Price.from_str("270.61")
+    catalog.write_quotes(
+        [QuoteTick(share.id, bid, ask, size, size, ts, ts) for ts in (1000, 2000, 3000, 4000)],
+    )
+    rub = Currency.from_str("RUB")
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L1_MBP,
+                base_currency=rub,
+                starting_balances=["20000 RUB"],
+                fee_model=MakerTakerFeeModel(
+                    maker_rate=Decimal(0),
+                    taker_rate=Decimal("0.0005"),
+                    exact_commission=True,
+                ),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=NautilusDataType.QuoteTick,
+                catalog=DataCatalogConfig(path=str(tmp_path), read_only=True),
+                instrument_id=share.id,
+            ),
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=150,
+        end=5000,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = cycle["FundCycle"]()
+        strategy.configure(share.id, share.lot_size, AccountId("MOEX-001"), limit_offset_ticks=10)
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(config.id)
+        assert len(cache.orders()) == 2
+        (position,) = cache.positions_closed()
+        assert position.realized_pnl.as_decimal() == Decimal("-0.280605")
+        account = node.get_engine_portfolio(config.id).account(share.id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal("19999.719395")
+        assert Decimal(strategy.result["cash"]) == account.balance_total(rub).as_decimal()
+    finally:
+        node.dispose()
+
+
+def test_sandbox_cash_cycle_waits_for_release_before_selling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Wait through the interval between a fill and the broker cash refresh.
+    """
+    from functools import partial
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_fund_cycle.py"))
+    instrument = _cash_equity("share")
+    strategy = Mock()
+    strategy._submit = partial(cycle["FundCycle"]._submit, strategy)
+    cycle["FundCycle"].configure(
+        strategy,
+        instrument.id,
+        instrument.lot_size,
+        AccountId("MOEX-001"),
+        exec_client=cycle["EXEC"],
+        opening_order=ClientOrderId("ENTRY"),
+    )
+
+    strategy.positions.return_value = [
+        Mock(opening_order_id=strategy.buy, signed_qty=instrument.lot_size.as_decimal()),
+    ]
+
+    strategy.clock.timestamp_ns.return_value = 2000
+    strategy._limit_price.return_value = None
+    strategy.cache.can_release_order.side_effect = [False, True]
+
+    quote = QuoteTick(
+        instrument.id,
+        Price.from_str("270.60"),
+        Price.from_str("270.61"),
+        instrument.lot_size,
+        instrument.lot_size,
+        1000,
+        1000,
+    )
+
+    on_quote = cycle["FundCycle"].on_quote
+    on_quote(strategy, quote)
+    assert strategy.sell is None
+    strategy.submit_order.assert_not_called()
+    on_quote(strategy, quote)
+    on_quote(strategy, quote)
+    order = strategy.order_factory.market.return_value
+    assert strategy.sell == order.client_order_id
+    strategy.cache.can_release_order.assert_called_with(order, client_id=cycle["EXEC"])
+    strategy.submit_order.assert_called_once_with(order, client_id=cycle["EXEC"])
+
+
 def test_sandbox_class_replay_checks_all_fills_and_aggregate_debit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -121,6 +121,21 @@ impl PyCache {
         self.0.borrow().execution_streams_ready(client_id)
     }
 
+    /// Check the routed client's current order release conditions.
+    ///
+    /// An absent client check imposes no restriction. This snapshot does not
+    /// reserve the client or replace risk and execution admission.
+    #[pyo3(name = "can_release_order", signature = (order, client_id=None))]
+    fn py_can_release_order(
+        &self,
+        py: Python,
+        order: Py<PyAny>,
+        client_id: Option<ClientId>,
+    ) -> PyResult<bool> {
+        let order = pyobject_to_order_any(py, order)?;
+        Ok(self.0.borrow().can_release_order(client_id, &order))
+    }
+
     /// Return the writer's observed health, or None without a reporting backing.
     #[pyo3(name = "persistence_healthy")]
     fn py_persistence_healthy(&self) -> Option<bool> {

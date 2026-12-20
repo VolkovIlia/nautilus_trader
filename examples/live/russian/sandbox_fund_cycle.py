@@ -13,7 +13,7 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Run and reconcile a native LiveNode round trip for one RUB fund in the T-Bank sandbox.
+Run a RUB share or fund round trip in the T-Bank sandbox with LiveNode.
 """
 
 import argparse
@@ -25,7 +25,7 @@ import time
 import uuid
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
 from urllib.request import ProxyHandler
 from urllib.request import build_opener
 
@@ -54,6 +54,7 @@ from nautilus_trader.model import Currency
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Position
+from nautilus_trader.model import Price
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
@@ -95,10 +96,19 @@ def journal_cash(out: Path) -> Decimal | None:
     return cash
 
 
-def create_input(client, out, ticker) -> None:
+def _validate_offset(offset: int | None) -> None:
+    if offset is not None and (type(offset) is not int or offset < 0):
+        raise ValueError("limit_offset_ticks must be a nonnegative integer")
+
+
+def create_input(client, out, ticker, family="fund", limit_offset_ticks=None) -> None:
     """
-    Create a sandbox account and capture the broker fund reference data.
+    Create a sandbox account and capture the broker reference data.
     """
+    _validate_offset(limit_offset_ticks)
+
+    if family not in {"fund", "share"}:
+        raise ValueError("expected a fund or share")
     instrument_id = f"{ticker}-TQBR.MOEX"
     issuer = build_opener(ProxyHandler({}), NoRedirect())
     url = (
@@ -118,21 +128,31 @@ def create_input(client, out, ticker) -> None:
         raise ValueError("unexpected MOEX reference terms")
     instrument = client.read(
         "InstrumentsService",
-        "EtfBy",
+        "EtfBy" if family == "fund" else "ShareBy",
         {
             "idType": "INSTRUMENT_ID_TYPE_TICKER",
             "id": ticker,
             "classCode": "TQBR",
         },
     )["instrument"]
+
+    if (
+        instrument["ticker"] != ticker
+        or instrument["classCode"] != "TQBR"
+        or instrument["isin"] != listing["ISIN"]
+        or instrument["lot"] != listing["LOTSIZE"]
+        or exact(instrument["minPriceIncrement"]) != listing["MINSTEP"]
+    ):
+        raise ValueError("broker and MOEX listing terms disagree")
     status = client.read(
         "MarketDataService",
         "GetTradingStatus",
         {"instrumentId": instrument["uid"]},
     )
 
-    if not (status.get("marketOrderAvailableFlag") and status.get("apiTradeAvailableFlag")):
-        raise RuntimeError("broker reference session does not allow market orders")
+    flag = "marketOrderAvailableFlag" if limit_offset_ticks is None else "limitOrderAvailableFlag"
+    if not (status.get(flag) and status.get("apiTradeAvailableFlag")):
+        raise RuntimeError("broker reference session does not allow the configured orders")
     out.mkdir(mode=0o700)
     (out / "iss-reference.json").write_bytes(source)
     save(out, "instrument", instrument)
@@ -163,7 +183,7 @@ def create_input(client, out, ticker) -> None:
             "price_precision": listing["DECIMALS"],
             "size_precision": 0,
         },
-        "family": "fund",
+        "family": family,
         "ticker": ticker,
         "class_code": "TQBR",
         "isin": listing["ISIN"],
@@ -173,10 +193,14 @@ def create_input(client, out, ticker) -> None:
 
     save(out, "terms", [terms])
     save(out, "manifest", manifest)
-    name = f"nautilus-native-fund-{uuid.uuid4().hex[:8]}"
+    name = f"nautilus-native-{family}-{uuid.uuid4().hex[:8]}"
     save(out, "account-intent", {"name": name})
     account = client.read("SandboxService", "OpenSandboxAccount", {"name": name})["accountId"]
-    save(out, "account", {"accountId": account, "name": name})
+    save(
+        out,
+        "account",
+        {"accountId": account, "name": name, "limit_offset_ticks": limit_offset_ticks},
+    )
     client.read(
         "SandboxService",
         "SandboxPayIn",
@@ -188,32 +212,49 @@ def create_input(client, out, ticker) -> None:
     snapshot(client, out, account, "opening")
 
 
+class CycleResult(TypedDict):
+    """
+    Preserve exact quantities and monetary values in the saved checkpoint.
+    """
+
+    open_positions: list[str]
+    cash: str
+    cash_locked: str
+
+
 class FundCycle(Strategy):
     """
-    Exercise the native sandbox buy and sell cycle for a fund.
+    Exercise the native sandbox buy and sell cycle for a fund or share.
     """
 
-    def configure(self, out, handle, account, mapping, phase) -> None:
+    def configure(
+        self,
+        instrument: InstrumentId,
+        quantity: Quantity,
+        account: AccountId,
+        *,
+        data_client: ClientId | None = None,
+        exec_client: ClientId | None = None,
+        opening_order: ClientOrderId | None = None,
+        observe_only: bool = False,
+        limit_offset_ticks: int | None = None,
+        handle=None,
+    ) -> None:
         """
-        Initialize a new phase or recover a retained buy from the journal.
+        Use the same strategy for replay, a new cycle or a recovered entry.
         """
-        self.out = out
+        _validate_offset(limit_offset_ticks)
+        self.limit_offset_ticks = limit_offset_ticks
+        self.instrument = instrument
+        self.quantity = quantity
+        self.account = account
+        self.data_client = data_client
+        self.exec_client = exec_client
         self.handle = handle
-        self.account = AccountId(f"TBANK_SANDBOX-{account}")
-        self.instrument = InstrumentId.from_str(mapping["instrument"])
-        self.quantity = Quantity.from_str(str(mapping["lot_size"]))
-        self.observe_only = phase == "restart"
-        self.buy = None
+        self.observe_only = observe_only
+        self.buy = opening_order
         self.sell = None
-        self.result = None
-
-        if phase == "resume":
-            orders = [record["Submit"] for record in self.records() if "Submit" in record]
-            if len(orders) != 1 or orders[0]["side"] != "BUY":
-                raise RuntimeError("expected one retained buy and no retained sell")
-            self.buy = ClientOrderId(orders[0]["client_order_id"])
-            if not self.costs(self.buy):
-                raise RuntimeError("retained buy costs must be reconciled before resuming")
+        self.result: CycleResult | None = None
 
     def on_start(self) -> None:
         """
@@ -222,43 +263,20 @@ class FundCycle(Strategy):
         if self.observe_only:
             self.finish()
         else:
-            self.ready_at = time.monotonic() + 8
-            self.subscribe_quotes(self.instrument, client_id=DATA)
+            self.subscribe_quotes(self.instrument, client_id=self.data_client)
 
     def on_stop(self) -> None:
         """
         Unsubscribe from quotes after execution.
         """
         if not self.observe_only:
-            self.unsubscribe_quotes(self.instrument, client_id=DATA)
+            self.unsubscribe_quotes(self.instrument, client_id=self.data_client)
 
     def positions(self) -> list[Position]:
         """
         Return the scoped fund positions still open in the native cache.
         """
         return self.cache.positions_open(instrument_id=self.instrument, account_id=self.account)
-
-    def records(self) -> list[dict[str, Any]]:
-        """
-        Read the durable execution journal records.
-        """
-        return [json.loads(row) for row in (self.out / "orders.journal").read_text().splitlines()]
-
-    def costs(self, order_id) -> list[dict[str, Any]]:
-        """
-        Find the recorded costs for the given client order.
-        """
-        records = self.records()
-        request_ids = {
-            row["Submit"]["request_id"]
-            for row in records
-            if "Submit" in row and row["Submit"]["client_order_id"] == str(order_id)
-        }
-        return [
-            row["Costs"]
-            for row in records
-            if "Costs" in row and row["Costs"]["request_id"] in request_ids
-        ]
 
     def on_order_filled(self, event) -> None:
         """
@@ -280,7 +298,9 @@ class FundCycle(Strategy):
         """
         if event.client_order_id in (self.buy, self.sell):
             print("NATIVE_DENIED", event, flush=True)
-            self.handle.stop()
+
+            if self.handle is not None:
+                self.handle.stop()
 
     def on_order_rejected(self, event) -> None:
         """
@@ -288,56 +308,110 @@ class FundCycle(Strategy):
         """
         if event.client_order_id in (self.buy, self.sell):
             print("NATIVE_REJECTED", event, flush=True)
-            self.handle.stop()
+
+            if self.handle is not None:
+                self.handle.stop()
 
     def on_quote(self, quote) -> None:
         """
-        Advance the fund cycle when a fresh quote and journal evidence are available.
+        Advance one cycle on fresh quotes when the execution client is ready.
         """
         if (
-            time.monotonic() < self.ready_at
-            or not 0 <= time.time_ns() - quote.ts_event < 10_000_000_000
+            self.observe_only
+            or self.result is not None
+            or quote.instrument_id != self.instrument
+            or not 0 <= self.clock.timestamp_ns() - quote.ts_event < 10_000_000_000
         ):
             return
         bid, ask = quote.bid_price.as_decimal(), quote.ask_price.as_decimal()
         if not 0 < bid <= ask or (ask - bid) * 100 > ask:
             return
         positions = self.positions()
-        if self.buy is None and not positions:
-            account = self.cache.account(self.account)
-            if account is None:
-                raise RuntimeError("sandbox fund account is missing from the native cache")
-            balance = account.balance(RUB)
-            if ask * self.quantity.as_decimal() * Decimal("1.01") > balance.free.as_decimal():
-                return
-            order = self.order_factory.market(
-                self.instrument,
-                OrderSide.BUY,
-                self.quantity,
-                time_in_force=TimeInForce.DAY,
-            )
-            self.buy = order.client_order_id
-            print("NATIVE_BUY", self.buy, flush=True)
-            self.submit_order(order, client_id=EXEC)
-        elif self.sell is None and len(positions) == 1 and self.costs(self.buy):
-            position = positions[0]
+        if self.sell is not None:
+            if not positions:
+                exit_order = self.cache.order(self.sell)
 
+                if (
+                    exit_order is not None
+                    and exit_order.is_closed
+                    and self.cache.can_release_order(exit_order, client_id=self.exec_client)
+                ):
+                    self.finish()
+            return
+
+        if self.buy is None:
+            if positions:
+                return
+            side = OrderSide.BUY
+            reference = quote.ask_price
+        else:
             if (
-                position.opening_order_id != self.buy
-                or position.signed_qty != self.quantity.as_decimal()
+                len(positions) != 1
+                or positions[0].opening_order_id != self.buy
+                or positions[0].signed_qty != self.quantity.as_decimal()
             ):
                 return
+            side = OrderSide.SELL
+            reference = quote.bid_price
+
+        self._submit(side, reference)
+
+    def _submit(self, side: OrderSide, reference: Price) -> None:
+        price = self._limit_price(side, reference)
+        if side == OrderSide.BUY:
+            account = self.cache.account(self.account)
+            if account is None:
+                raise RuntimeError("cash account is missing from the native cache")
+            balance = account.balance(RUB)
+            cost = (reference if price is None else price).as_decimal() * self.quantity.as_decimal()
+            if balance is None or cost * Decimal("1.01") > balance.free.as_decimal():
+                return
+
+        if price is None:
             order = self.order_factory.market(
                 self.instrument,
-                OrderSide.SELL,
+                side,
                 self.quantity,
+                reduce_only=side == OrderSide.SELL,
                 time_in_force=TimeInForce.DAY,
             )
+        else:
+            order = self.order_factory.limit(
+                self.instrument,
+                side,
+                self.quantity,
+                price,
+                post_only=False,
+                reduce_only=side == OrderSide.SELL,
+                time_in_force=TimeInForce.DAY,
+            )
+
+        # A fill can precede the broker cash refresh for the opening order.
+        if not self.cache.can_release_order(order, client_id=self.exec_client):
+            return
+
+        if side == OrderSide.BUY:
+            self.buy = order.client_order_id
+            print("NATIVE_BUY", self.buy, flush=True)
+        else:
             self.sell = order.client_order_id
             print("NATIVE_SELL", self.sell, flush=True)
-            self.submit_order(order, position_id=position.id, client_id=EXEC)
-        elif self.sell is not None and not positions and self.costs(self.sell):
-            self.finish()
+        self.submit_order(order, client_id=self.exec_client)
+
+    def _limit_price(self, side: OrderSide, reference: Price) -> Price | None:
+        if self.limit_offset_ticks is None:
+            return None
+        instrument = self.cache.instrument(self.instrument)
+        if instrument is None:
+            raise RuntimeError("missing instrument for limit order")
+        step = instrument.price_increment.raw
+        if step <= 0 or reference.raw % step:
+            raise ValueError("quote is outside the instrument tick grid")
+        offset = step * self.limit_offset_ticks
+        raw = reference.raw + offset if side == OrderSide.BUY else reference.raw - offset
+        if raw <= 0:
+            raise ValueError("limit price must be positive")
+        return Price.from_raw(raw, instrument.price_precision)
 
     def finish(self) -> None:
         """
@@ -345,9 +419,9 @@ class FundCycle(Strategy):
         """
         account = self.cache.account(self.account)
         if account is None:
-            raise RuntimeError("sandbox fund account is missing from the native cache")
+            raise RuntimeError("cash account is missing from the native cache")
         balance = account.balance(RUB)
-        if balance is None or balance.total.as_decimal() != journal_cash(self.out):
+        if balance is None or balance.locked.as_decimal() != 0:
             return
 
         self.result = {
@@ -356,21 +430,26 @@ class FundCycle(Strategy):
             "cash_locked": str(balance.locked.as_decimal()),
         }
 
-        self.handle.stop()
+        if self.handle is not None:
+            self.handle.stop()
 
 
-def run_node(out, token, postgres, phase) -> dict[str, Any] | None:
+def run_node(out, token, postgres, phase) -> CycleResult | None:
     """
-    Run one fund phase using the native sandbox node.
+    Run one cash cycle phase using the native sandbox node.
     """
-    account = load(out, "account")["accountId"]
+    checkpoint = load(out, "account")
+    account = checkpoint["accountId"]
     manifest = load(out, "manifest")
     terms = json.dumps(load(out, "terms"))
     mapping = manifest["mapping"]
+    # Existing fund checkpoints predate the optional limit policy.
+    offset = checkpoint.get("limit_offset_ticks")
+    _validate_offset(offset)
 
     async def verify() -> TBankVerifiedInstrument:
         """
-        Verify the fund against the sandbox instrument catalog.
+        Verify the instrument against the sandbox instrument catalog.
         """
         return await verify_tbank_sandbox_instrument(token, json.dumps(manifest), terms, 12)
 
@@ -383,10 +462,24 @@ def run_node(out, token, postgres, phase) -> dict[str, Any] | None:
         [verified],
         terms,
         timeout_secs=12,
+        require_exchange_session=True,
     )
 
-    if phase == "trade":
-        journal = out / "orders.journal"
+    opening_order = None
+    journal = out / "orders.journal"
+    if phase == "resume":
+        records = [json.loads(row) for row in journal.read_text().splitlines()]
+        orders = [row["Submit"] for row in records if "Submit" in row]
+        if len(orders) != 1 or orders[0]["side"] != "BUY":
+            raise RuntimeError("expected one retained buy and no retained sell")
+
+        if not any(
+            "Costs" in row and row["Costs"]["request_id"] == orders[0]["request_id"]
+            for row in records
+        ):
+            raise RuntimeError("retained buy costs must be reconciled before resuming")
+        opening_order = ClientOrderId(orders[0]["client_order_id"])
+    elif phase == "trade":
         if not journal.exists():
             execution.create_journal()
         elif any("Submit" in json.loads(row) for row in journal.read_text().splitlines()):
@@ -410,7 +503,17 @@ def run_node(out, token, postgres, phase) -> dict[str, Any] | None:
         .build()
     )
     strategy = FundCycle()
-    strategy.configure(out, node.handle(), account, mapping, phase)
+    strategy.configure(
+        InstrumentId.from_str(mapping["instrument"]),
+        Quantity.from_str(str(mapping["lot_size"])),
+        AccountId(f"TBANK_SANDBOX-{account}"),
+        data_client=DATA,
+        exec_client=EXEC,
+        opening_order=opening_order,
+        observe_only=phase == "restart",
+        limit_offset_ticks=offset,
+        handle=node.handle(),
+    )
     node.add_strategy(strategy)
     timer = threading.Timer(240, node.handle().stop)
     timer.daemon = True
@@ -420,6 +523,9 @@ def run_node(out, token, postgres, phase) -> dict[str, Any] | None:
     finally:
         timer.cancel()
         node.dispose()
+
+    if strategy.result is not None and Decimal(strategy.result["cash"]) != journal_cash(out):
+        raise RuntimeError("retained fills and costs disagree with native cash")
     return strategy.result
 
 
@@ -442,15 +548,26 @@ def verify_checkpoint(out, label, native) -> None:
 
 def main() -> None:
     """
-    Parse and dispatch fund cycle and recovery commands.
+    Parse and dispatch cash cycle and recovery commands.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("phase", choices=("trade", "resume", "restart", "replay"))
     parser.add_argument("output", type=Path)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
-    parser.add_argument("--ticker", default="OBLG")
+    parser.add_argument("--ticker")
+    parser.add_argument("--family", choices=("fund", "share"))
+    parser.add_argument("--limit-offset-ticks", type=int)
     args = parser.parse_args()
+    creating = args.phase == "trade" and not args.output.exists()
+    if not creating and any(
+        item is not None for item in (args.limit_offset_ticks, args.family, args.ticker)
+    ):
+        parser.error("existing cycles use the original instrument and order policy")
+
+    if args.family == "share" and not args.ticker:
+        parser.error("select the share with --ticker")
+
     if args.phase == "replay":
         closing_label = "resume" if (args.output / "resume-native.json").exists() else "trade"
         restored = load(args.output, "restart-native")
@@ -464,8 +581,15 @@ def main() -> None:
     if args.token_file is None or args.postgres is None:
         parser.error("trade and restart require --token-file and --postgres")
     client = Sandbox(args.token_file)
-    if args.phase == "trade" and not args.output.exists():
-        create_input(client, args.output, args.ticker)
+
+    if creating:
+        create_input(
+            client,
+            args.output,
+            args.ticker or "OBLG",
+            args.family or "fund",
+            args.limit_offset_ticks,
+        )
     native = run_node(
         args.output,
         args.token_file.read_text().strip(),

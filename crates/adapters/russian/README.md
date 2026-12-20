@@ -780,7 +780,7 @@ operation payment is notional. The example verifies the booked fee and the
 observed wallet movement for the short test window. It does not model settlement
 across a clearing boundary.
 
-The fund example exercises the full `LiveNode` path. Supply a dedicated,
+The fund and share example exercises the full `LiveNode` path. Supply a dedicated,
 initialized PostgreSQL cache database through a JSON file with
 `host`, `port`, `username`, `password` and `database`.
 
@@ -793,8 +793,19 @@ python/.venv/bin/python examples/live/russian/sandbox_fund_cycle.py \
   replay /tmp/tbank-fund-live
 ```
 
-The `resume` phase can close one retained fund buy with confirmed costs after a
-restart.
+The default cycle trades one lot of OBLG with market orders. For a new
+share cycle, add `--family share --ticker SBER --limit-offset-ticks 10`
+to the trade command and use a separate output directory and database.
+The DAY buy limit sits ten ticks above the best ask and the sell limit
+ten ticks below the best bid. Zero selects the best opposite quote.
+An unfilled limit can remain open after the example stops. Inspect the
+sandbox account before recovery.
+
+The strategy waits for the execution client and the updated cash balance
+on fresh quotes before sending a reduce-only sale. The same
+`FundCycle.configure` accepts a backtest account and instrument with no
+live clients. The `resume` phase can close one retained buy with confirmed
+costs. Recovery uses the saved instrument and order policy.
 
 For a bond, currency pair, gold instrument, future or upfront-premium cash-settled
 option, the same execution factory selects a scoped client for one verified
