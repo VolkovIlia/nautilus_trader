@@ -90,6 +90,18 @@ pub enum ClientConnectionIssue {
     /// The local clock moved backwards while waiting for an event.
     #[error("local clock regressed during broker event wait")]
     ClockRegressed,
+    /// A securities transfer cannot establish option settlement.
+    #[error("securities transfer cannot verify option expiration")]
+    UnverifiedOptionTransfer,
+    /// The broker reported an account operation that the client cannot reconcile.
+    #[error("unrecognized account operation during reconciliation")]
+    UnrecognizedAccountOperation,
+    /// A retained execution has no corresponding broker operation.
+    #[error("broker operation missing for executed order")]
+    MissingExecutionOperation,
+    /// The broker balance or reservation disagrees with execution history.
+    #[error("account balance or reservations disagree with executed operations")]
+    ExecutionBalanceMismatch,
     /// The reference price is newer than the valuation timestamp.
     #[error("future-dated futures reference price")]
     FutureDatedReference,

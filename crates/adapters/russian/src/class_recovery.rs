@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
@@ -85,7 +86,7 @@ impl ClassOperations {
         let operation = self
             .rows
             .get(id)
-            .context("executed class operation not yet available")?;
+            .context(ClientConnectionIssue::MissingExecutionOperation)?;
         let debit = self.fees.get(id).and_then(|fee| self.rows.get(fee));
         let terms = book.resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
         reports::SandboxSettlementEvidence::new(verified, terms, operation.clone(), debit)
@@ -1082,7 +1083,7 @@ impl ClassScope {
         };
         anyhow::ensure!(
             rub >= locked && total == rub,
-            "class wallet or reservations disagree with executed operations"
+            ClientConnectionIssue::ExecutionBalanceMismatch
         );
         let mut balances = vec![balance(rub_currency, rub, locked)?];
 
@@ -2139,7 +2140,12 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B", "C"]
         );
-        assert!(config.replay_settled_fills(rows[1..].to_vec()).is_err());
+        let missing = config.replay_settled_fills(rows[1..].to_vec()).unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::MissingExecutionOperation)
+        );
+
         for (index, replacement) in [
             (0, operation("third", "B")),
             (0, operation("third", "A")),

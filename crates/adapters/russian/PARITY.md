@@ -3144,6 +3144,15 @@ Each restart repeats these checks. A mismatch stops startup before the
 strategy runs. The execution adapter checks client, account and venue
 identity before LiveNode reconciles the report.
 
+If startup reports `securities transfer cannot verify option expiration`,
+compare the broker's operations, holdings and original contract. The
+[operation codes](https://developer.tbank.ru/invest/services/operations/methods)
+distinguish a securities transfer from `OPERATION_TYPE_OPTION_EXPIRATION`.
+A transfer with zero payment and an empty position after expiry does not
+establish an option payout. Keep the original journal and cache intact.
+Obtain corrected broker evidence before resuming the strategy. A successful
+historical fill query covers the purchase and cannot settle the contract.
+
 During routine sandbox class checks and order commands, the client can
 reuse a dated cancellation from the journal when there are no executed
 lots, trade stages or nonzero fees. The report retains its observation

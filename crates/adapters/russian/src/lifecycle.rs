@@ -16,6 +16,7 @@
 //! Scope and validate non-order postings in the broker's executed operations.
 
 use anyhow::Context;
+use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     data::InstrumentClose,
@@ -55,7 +56,11 @@ impl Kind {
             (InstrumentFamily::Option, "OPERATION_TYPE_OPTION_EXPIRATION") => {
                 Self::OptionExpiration
             }
-            _ => anyhow::bail!("unexplained account operation {kind}"),
+            (
+                InstrumentFamily::Option,
+                "OPERATION_TYPE_INPUT_SECURITIES" | "OPERATION_TYPE_OUTPUT_SECURITIES",
+            ) => anyhow::bail!(ClientConnectionIssue::UnverifiedOptionTransfer),
+            _ => anyhow::bail!(ClientConnectionIssue::UnrecognizedAccountOperation),
         })
     }
 
@@ -406,6 +411,45 @@ mod tests {
         let mut row = operation("OPERATION_TYPE_WRITING_OFF_VARMARGIN", "-1", 0);
         row[field] = value;
         assert!(parse(InstrumentFamily::Future, &row).is_err());
+    }
+
+    #[rstest]
+    #[case("OPERATION_TYPE_INPUT_SECURITIES")]
+    #[case("OPERATION_TYPE_OUTPUT_SECURITIES")]
+    fn option_transfers_after_expiry_cannot_confirm_zero_delivery(#[case] kind: &str) {
+        use nautilus_model::identifiers::ClientId;
+
+        let mut row = operation(kind, "0", 0);
+        row["date"] = json!("2026-12-18T02:00:00.456352Z");
+        let result = posting(
+            &instrument(InstrumentFamily::Option),
+            &row,
+            "account",
+            time("2026-12-15T00:00:00Z"),
+            time("2026-12-20T15:00:00Z"),
+            Some(time("2026-12-16T10:00:00Z")),
+        );
+        let Err(e) = result else {
+            panic!("a securities transfer must not settle an option");
+        };
+        let e = e.context("private account details");
+        assert_eq!(
+            ClientConnectionIssue::describe_failure(ClientId::from("TEST"), &e),
+            "TEST (securities transfer cannot verify option expiration)"
+        );
+    }
+
+    #[rstest]
+    fn unknown_lifecycle_operation_does_not_expose_provider_text() {
+        let row = operation("untrusted provider text", "0", 0);
+        let Err(e) = parse(InstrumentFamily::Option, &row) else {
+            panic!("unexpected lifecycle operation was accepted");
+        };
+        assert_eq!(
+            e.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::UnrecognizedAccountOperation)
+        );
+        assert!(!format!("{e:#}").contains("untrusted provider text"));
     }
 
     #[rstest]
