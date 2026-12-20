@@ -73,6 +73,9 @@ pub struct MixedAccountSnapshot {
     pub revision: u64,
     pub at: UnixNanos,
     pub collateral: FuturesCollateral,
+    /// Cumulative signed deposits and withdrawals already included in cash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_transfers_nanos: Option<i128>,
     /// Exact foreign cash translated to reporting currency, never collateral.
     pub foreign_cash_value_nanos: i128,
     /// Observation-FX value of cumulative currency exchange cash legs,
@@ -355,6 +358,7 @@ pub fn value_account_with_inventory(
         revision: projection.revision(),
         at,
         collateral,
+        net_transfers_nanos: projection.net_transfers_at(currency, at)?,
         foreign_cash_value_nanos,
         foreign_cash,
         foreign_cash_reserves,

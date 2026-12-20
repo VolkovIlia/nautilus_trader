@@ -56,6 +56,7 @@ pub(crate) fn mixed_reports_json(
             "at_ns": s.at.as_u64().to_string(), "revision": s.revision.to_string(),
             "currency": s.currency.code.as_str(),
             "cash_nanos": s.collateral.cash.amount_nanos.to_string(),
+            "net_transfers_nanos": s.net_transfers_nanos.unwrap_or_default().to_string(),
             "foreign_cash_value_nanos": s.foreign_cash_value_nanos.to_string(),
             "fx_cash_pnl_nanos": s.fx_cash_pnl_nanos.to_string(),
             "fx_margin_credit_nanos": s.collateral.fx_margin_credit.amount_nanos.to_string(),

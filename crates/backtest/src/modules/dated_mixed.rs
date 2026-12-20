@@ -68,6 +68,7 @@ use super::{
     AccountAdjustmentOutcome, ExchangeContext, IsolatedFuturesWalletUpdate, SimulationModule,
     SimulationModuleResult,
     dated_bond_settlement::ScheduledBondPrincipal,
+    dated_cash::DatedCashAdjustment,
     dated_dividend::DatedDividend,
     futures_order_notifications::{FuturesOrderNotification, Transition, notification},
 };
@@ -504,6 +505,8 @@ pub struct MixedCorporateResolution {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum MixedReplayAction {
+    /// An independently sourced deposit, withdrawal or tax on the RUB wallet.
+    CashAdjustment(DatedCashAdjustment),
     Financial(FinancialEvent),
     Reserve(FuturesOrderIntent),
     Execute {
@@ -613,6 +616,7 @@ impl MixedReplayAction {
 
     fn at(&self) -> UnixNanos {
         match self {
+            Self::CashAdjustment(cash) => cash.effective_at,
             Self::Financial(e)
             | Self::Execute { event: e, .. }
             | Self::MatchFutures { event: e, .. }
@@ -814,6 +818,7 @@ impl MixedStrategyReplayConfig {
                 | MixedReplayAction::SettleDerivative(_)
                 | MixedReplayAction::CashExpiry(_)
                 | MixedReplayAction::EnableMarginControl(_)
+                | MixedReplayAction::CashAdjustment(_)
                 | MixedReplayAction::FxConversion(_)
                 | MixedReplayAction::FxMarginMark(_)
                 | MixedReplayAction::FxLiquidationBid(_)
@@ -1031,14 +1036,14 @@ pub struct MixedRunReport {
 }
 
 impl MixedRunReport {
-    /// Completed, flow-free performance. Partial/default reports keep their
+    /// Completed, flow-adjusted performance. Partial/default reports keep their
     /// observations but do not claim a successful full-run statistic.
     ///
     /// # Errors
     /// Returns an error if it encounters inconsistent sample scope, revisions or equity
     /// observations.
     pub fn performance(&self) -> anyhow::Result<Option<MixedPerformance>> {
-        use nautilus_portfolio::mixed_performance::{EquityObservation, analyze};
+        use nautilus_portfolio::mixed_performance::{EquityObservation, analyze_with_transfers};
 
         if !self.complete || self.failed || self.cash_default_nanos.is_some() {
             return Ok(None);
@@ -1074,7 +1079,12 @@ impl MixedRunReport {
                 equity_nanos: sample.equity_nanos,
             })
             .collect();
-        analyze(&observations).map(Some)
+        let transfers = self
+            .samples
+            .iter()
+            .map(|sample| sample.net_transfers_nanos.unwrap_or_default())
+            .collect::<Vec<_>>();
+        analyze_with_transfers(&observations, &transfers).map(Some)
     }
 }
 
@@ -1480,6 +1490,7 @@ impl DatedMixedModule {
                 foreign_currencies.insert(currency.code.to_string(), currency);
             }
         }
+        let mut cash_ids = BTreeSet::new();
         let mut fx_ids = BTreeSet::new();
         let mut fx_margin_publications = BTreeSet::new();
         let mut fx_bid_ids = BTreeSet::new();
@@ -1565,6 +1576,14 @@ impl DatedMixedModule {
                 if run_end.is_none_or(|end| mark.valid_until <= end) {
                     deadlines.insert(mark.valid_until);
                 }
+            }
+
+            if let MixedReplayAction::CashAdjustment(cash) = action {
+                cash.validate()?;
+                anyhow::ensure!(
+                    cash_ids.insert(cash.event_id.clone()),
+                    "duplicate mixed cash event"
+                );
             }
 
             if let MixedReplayAction::FxConversion(conversion) = action {
@@ -1708,13 +1727,25 @@ impl DatedMixedModule {
                     event.scope == scope && event.effective_at == event.available_at,
                     "mixed event scope or availability mismatch"
                 );
+
+                if let FinancialAction::ExternalCash {
+                    money,
+                    reason: CashReason::Transfer,
+                } = &event.action
+                {
+                    anyhow::ensure!(
+                        matches!(action, MixedReplayAction::Financial(_))
+                            && money.currency == config.opening.currency
+                            && money.amount_nanos != 0
+                            && cash_ids.insert(event.event_id.clone()),
+                        "invalid mixed transfer"
+                    );
+                    native(*money)?;
+                }
                 anyhow::ensure!(
                     !matches!(
                         &event.action,
-                        FinancialAction::ExternalCash {
-                            reason: CashReason::Transfer,
-                            ..
-                        } | FinancialAction::FxConversion { .. }
+                        FinancialAction::FxConversion { .. }
                             | FinancialAction::StockSplit { .. }
                             | FinancialAction::Principal { .. }
                             | FinancialAction::DeferredPrincipal { .. }
@@ -1724,7 +1755,7 @@ impl DatedMixedModule {
                             | FinancialAction::PayCorporateCompensation { .. }
                             | FinancialAction::ResolveCorporateCompensation { .. }
                     ),
-                    "mixed replay requires explicit FX schedule and no external transfers"
+                    "mixed replay requires dedicated FX and corporate schedules"
                 );
             }
 
@@ -2422,6 +2453,90 @@ impl DatedMixedModule {
             .map(|_| ())
     }
 
+    // A transfer can fall between two valuations or between the last sample
+    // and a checkpoint. Match it against both the schedule and the receipt.
+    fn verify_transfers(
+        &self,
+        checkpoint: &MixedCoreCheckpoint,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<()> {
+        let mut scheduled = self.actions[..checkpoint.next_action]
+            .iter()
+            .filter_map(|action| match action {
+                MixedReplayAction::CashAdjustment(cash) => Some((
+                    &cash.event_id,
+                    cash.effective_at,
+                    &cash.source_sha256,
+                    cash.amount,
+                    cash.reason,
+                )),
+                MixedReplayAction::Financial(event) => match &event.action {
+                    FinancialAction::ExternalCash { money, reason } => Some((
+                        &event.event_id,
+                        event.effective_at,
+                        &event.source_sha256,
+                        *money,
+                        *reason,
+                    )),
+                    _ => None,
+                },
+                _ => None,
+            });
+        let mut samples = checkpoint.samples.iter().peekable();
+        let mut total: Option<i128> = None;
+
+        for (event, receipt) in projection.committed_events() {
+            let FinancialAction::ExternalCash { money, reason } = &event.action else {
+                continue;
+            };
+            anyhow::ensure!(
+                receipt.cash_applied
+                    && event.effective_at == event.available_at
+                    && scheduled.next()
+                        == Some((
+                            &event.event_id,
+                            event.effective_at,
+                            &event.source_sha256,
+                            *money,
+                            *reason
+                        )),
+                "restored mixed cash event differs from schedule"
+            );
+
+            if *reason != CashReason::Transfer {
+                continue;
+            }
+
+            while samples
+                .peek()
+                .is_some_and(|sample| sample.at < event.effective_at)
+            {
+                let sample = samples.next().context("missing mixed sample")?;
+                anyhow::ensure!(
+                    sample.net_transfers_nanos == total && sample.revision < receipt.revision,
+                    "restored mixed transfer sample mismatch"
+                );
+            }
+            anyhow::ensure!(
+                samples
+                    .peek()
+                    .is_none_or(|sample| sample.revision >= receipt.revision),
+                "restored mixed transfer revision mismatch"
+            );
+            total = Some(
+                total
+                    .unwrap_or_default()
+                    .checked_add(money.amount_nanos)
+                    .context("mixed transfer overflow")?,
+            );
+        }
+        anyhow::ensure!(
+            scheduled.next().is_none() && samples.all(|sample| sample.net_transfers_nanos == total),
+            "restored mixed transfer history mismatch"
+        );
+        Ok(())
+    }
+
     fn decode_core_checkpoint(
         &self,
         bytes: &[u8],
@@ -2552,6 +2667,7 @@ impl DatedMixedModule {
             book.ordered_versions() == self.book.ordered_versions(),
             "mixed core checkpoint terms mismatch"
         );
+        self.verify_transfers(&checkpoint, &projection)?;
         // A digest authenticates the bytes against the supplied reference.
         // Recompute any valuation that could become visible as current on resume.
         if let Some(last) = checkpoint.samples.last()
@@ -3648,6 +3764,7 @@ impl DatedMixedModule {
                         | MixedReplayAction::SettleDerivative(_)
                         | MixedReplayAction::CashExpiry(_)
                         | MixedReplayAction::EnableMarginControl(_)
+                        | MixedReplayAction::CashAdjustment(_)
                         | MixedReplayAction::FxConversion(_)
                         | MixedReplayAction::FxMarginMark(_)
                         | MixedReplayAction::FxLiquidationBid(_)
@@ -6807,6 +6924,37 @@ impl DatedMixedModule {
                     next.orders
                         .set_fx_margin_mark(&next.projection, mark.clone(), at)?;
                 }
+                MixedReplayAction::CashAdjustment(cash) => {
+                    let before = next.projection.revision();
+                    let event = FinancialEvent {
+                        scope: next.projection.scope().clone(),
+                        event_id: cash.event_id.clone(),
+                        source_sha256: cash.source_sha256.clone(),
+                        effective_at: at,
+                        available_at: at,
+                        sequence: next
+                            .projection
+                            .last_sequence()
+                            .unwrap_or(0)
+                            .checked_add(1)
+                            .context("mixed cash sequence overflow")?,
+                        expected_revision: before,
+                        action: FinancialAction::ExternalCash {
+                            money: cash.amount,
+                            reason: cash.reason,
+                        },
+                    };
+                    let receipt = next.orders.apply_mixed_event(
+                        &mut next.projection,
+                        &self.book,
+                        event,
+                        at,
+                    )?;
+                    anyhow::ensure!(
+                        receipt.revision > before && receipt.cash_applied,
+                        "unacknowledged mixed cash movement"
+                    );
+                }
                 MixedReplayAction::FxConversion(conversion) => {
                     let sequence = next
                         .projection
@@ -9233,7 +9381,7 @@ mod tests {
                 },
             },
         };
-        let module = DatedMixedModule::new(MixedReplayConfig {
+        let config = MixedReplayConfig {
             venue,
             dataset: "mixed-fx-margin".into(),
             opening: money(rub, 500),
@@ -9279,8 +9427,8 @@ mod tests {
                     expires_at: 9_u64.into(),
                 }),
             ],
-        })
-        .unwrap();
+        };
+        let module = DatedMixedModule::new(config.clone()).unwrap();
         let funded = module.stage(&module.initial, 2_u64.into()).unwrap();
         let reserved = module.stage(&funded, 3_u64.into()).unwrap();
         let collateral = reserved
@@ -9304,6 +9452,49 @@ mod tests {
             money(rub, 302).amount_nanos
         );
         assert_eq!(stale.margin_calls[0].after_required_nanos, 0);
+
+        // The FX haircut covers margin, but cannot fund a cash withdrawal
+        // out of the remaining two rubles reserved for the order fee.
+        for extra in [0_i128, 1] {
+            let mut scheduled = config.clone();
+            scheduled
+                .actions
+                .push(MixedReplayAction::CashAdjustment(DatedCashAdjustment {
+                    event_id: "withdraw".into(),
+                    source_sha256: "c".repeat(64),
+                    effective_at: 4_u64.into(),
+                    available_at: 1_u64.into(),
+                    reason: CashReason::Transfer,
+                    amount: ExactMoney {
+                        currency: rub,
+                        amount_nanos: -98_000_000_000 - extra,
+                    },
+                }));
+            let replay = DatedMixedModule::new(scheduled).unwrap();
+            let result = replay.stage(&reserved, 4_u64.into());
+            if extra == 0 {
+                let ledger = result.unwrap();
+                assert_eq!(ledger.projection.balance(rub), Some(2_000_000_000));
+                assert_eq!(
+                    ledger
+                        .projection
+                        .net_transfers_at(rub, 4_u64.into())
+                        .unwrap(),
+                    Some(-98_000_000_000)
+                );
+                assert!(ledger.orders.order("future").is_some());
+            } else {
+                assert!(result.is_err());
+                assert_eq!(reserved.projection.balance(rub), Some(100_000_000_000));
+                assert_eq!(
+                    reserved
+                        .projection
+                        .net_transfers_at(rub, 4_u64.into())
+                        .unwrap(),
+                    None
+                );
+            }
+        }
     }
 
     #[rstest::rstest]

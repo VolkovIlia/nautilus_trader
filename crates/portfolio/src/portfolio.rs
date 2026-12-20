@@ -104,6 +104,7 @@ struct PortfolioState {
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
+    mixed_net_transfers: AHashMap<AccountId, i128>,
     calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
     bond_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
     calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
@@ -376,6 +377,7 @@ impl PortfolioState {
             portfolio_snapshots: AHashMap::new(),
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
+            mixed_net_transfers: AHashMap::new(),
             calculated_transfers: BTreeMap::new(),
             bond_transfers: AHashMap::new(),
             calculated_dividends: AHashMap::new(),
@@ -396,6 +398,7 @@ impl PortfolioState {
         self.mixed_position_owners.clear();
         self.mixed_position_revisions.clear();
         self.calculated_transfers.clear();
+        self.mixed_net_transfers.clear();
         self.bond_transfers.clear();
         self.calculated_dividends.clear();
         self.unrealized_pnls.clear();

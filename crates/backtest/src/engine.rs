@@ -7213,6 +7213,96 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn moex_mixed_cash_transfers_reconcile_after_reset_and_reject_altered_history() {
+        use nautilus_model::financial::{CashReason, ExactMoney};
+
+        use crate::modules::{
+            dated_cash::DatedCashAdjustment,
+            dated_mixed::{DatedMixedModule, MixedReplayAction, MixedReplayConfig, MixedSample},
+        };
+
+        let currency = Currency::RUB();
+        let money = |v: i128| ExactMoney {
+            currency,
+            amount_nanos: v * 1_000_000_000,
+        };
+        let day = 86_400_000_000_000_u64;
+        let time = |index: u64| UnixNanos::from(day * index + 1);
+        let adjustment = |id: &str, when, amount, reason| {
+            MixedReplayAction::CashAdjustment(DatedCashAdjustment {
+                event_id: id.into(),
+                source_sha256: "a".repeat(64),
+                effective_at: time(when),
+                available_at: time(1),
+                reason,
+                amount: money(amount),
+            })
+        };
+        let config = MixedReplayConfig {
+            venue: Venue::from("MOEX"),
+            dataset: "mixed-transfers".into(),
+            opening: money(1000),
+            terms: vec![],
+            clearing: vec![],
+            max_mark_age_ns: 0,
+            actions: vec![
+                adjustment("deposit", 2, 200, CashReason::Transfer),
+                adjustment("withdrawal", 3, -50, CashReason::Transfer),
+                adjustment("tax", 3, -12, CashReason::Tax),
+            ],
+            samples: (2..=3)
+                .map(|d| MixedSample {
+                    at: time(d),
+                    marks: vec![],
+                })
+                .collect(),
+        };
+        let mut duplicate = config.clone();
+        duplicate.actions.push(config.actions[0].clone());
+        assert!(DatedMixedModule::new(duplicate).is_err());
+        let mut invalid = config.clone();
+        invalid
+            .actions
+            .push(adjustment("invalid", 3, 10, CashReason::Tax));
+        assert!(DatedMixedModule::new(invalid).is_err());
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let module = engine.install_mixed_replay(config).unwrap();
+        for _ in 0..2 {
+            engine
+                .run(Some(time(1)), Some(time(3)), None, false)
+                .unwrap();
+            let report = engine.mixed_run_reports().remove(0);
+            let metrics = report.performance().unwrap().unwrap();
+            assert_eq!(metrics.closing_equity_nanos, money(1138).amount_nanos);
+            assert_eq!(metrics.pnl_nanos, money(-12).amount_nanos);
+            assert!((metrics.total_return + 0.01).abs() < 1e-12);
+            assert_eq!(metrics.max_drawdown_nanos, money(12).amount_nanos);
+            let analyzer = engine.kernel.portfolio.borrow().try_analyzer().unwrap();
+            assert_eq!(analyzer.account_balances[&currency], Money::from("988 RUB"));
+            assert!(
+                (analyzer.portfolio_returns().last_key_value().unwrap().1 + 0.01).abs() < 1e-12
+            );
+
+            let (bytes, digest) = module.capture_core_checkpoint(time(3)).unwrap();
+            module
+                .verify_core_checkpoint(&bytes, &digest, 3, time(3))
+                .unwrap();
+            let mut changed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            changed["samples"][1]["net_transfers_nanos"] = serde_json::json!(200_000_000_001_i64);
+            let bytes = serde_json::to_vec(&changed).unwrap();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            let err = module
+                .verify_core_checkpoint(&bytes, &digest, 3, time(3))
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("transfer sample mismatch"),
+                "{err}"
+            );
+            engine.reset().unwrap();
+        }
+    }
+
+    #[rstest::rstest]
     #[case::current(false)]
     #[case::carried(true)]
     fn moex_mixed_json_replay_samples_and_resets_without_market_data(#[case] carried: bool) {

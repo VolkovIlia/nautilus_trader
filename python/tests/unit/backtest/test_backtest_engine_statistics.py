@@ -16,6 +16,7 @@
 Test backtest engine statistics behavior.
 """
 
+import json
 import math
 from decimal import Decimal
 
@@ -114,3 +115,55 @@ def test_engine_statistics_are_ordered_by_name() -> None:
     assert list(result.stats_pnls["USD"]) == sorted(result.stats_pnls["USD"])
     assert list(result.stats_returns) == sorted(result.stats_returns)
     engine.dispose()
+
+
+def test_mixed_cash_flows_change_equity_without_creating_drawdown() -> None:
+    """
+    Recover capital after a withdrawal without treating the round trip as a loss.
+    """
+    day = 86_400_000_000_000
+    actions = [
+        {
+            "cash_adjustment": {
+                "event_id": name,
+                "effective_at": at,
+                "available_at": day,
+                "source_sha256": "a" * 64,
+                "reason": "Transfer",
+                "amount": {"currency": "RUB", "amount_nanos": amount},
+            },
+        }
+        for name, at, amount in [
+            ("withdraw", day * 2, -500_000_000_001),
+            ("deposit", day * 3, 500_000_000_001),
+        ]
+    ]
+
+    config = {
+        "schema": "nautilus-historical-mixed-replay/v1",
+        "venue": "MOEX",
+        "dataset": "funding-only",
+        "opening_cash_nanos": "1000000000000",
+        "terms": [],
+        "actions": actions,
+        "samples": [{"at": day * index, "marks": []} for index in (2, 3)],
+        "max_mark_age_ns": 0,
+    }
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_mixed_replay_json(json.dumps(config))
+        engine.run(start=day, end=3 * day)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        assert report["complete"]
+        assert report["samples"][1]["equity_nanos"] == "499999999999"
+        assert report["samples"][1]["net_transfers_nanos"] == "-500000000001"
+        assert report["samples"][2]["net_transfers_nanos"] == "0"
+        assert report["performance"]["pnl_nanos"] == "0"
+        assert report["performance"]["max_drawdown_nanos"] == "0"
+        assert report["performance"]["max_drawdown"] == 0.0
+        assert report["performance"]["annualized_volatility"] == 0.0
+        assert engine.get_result().stats_pnls["RUB"]["PnL (total)"] == 0.0
+        assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 0.0
+    finally:
+        engine.dispose()

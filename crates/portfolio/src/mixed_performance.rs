@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Sampled economic-equity statistics for a ledger without external cash flows.
+//! Sampled economic-equity statistics for a ledger with optional external cash flows.
 //! Monetary changes remain exact; statistical ratios use binary64 explicitly.
 
 use anyhow::Context;
@@ -68,11 +68,34 @@ fn difference(a: i128, b: i128) -> anyhow::Result<i128> {
 /// # Errors
 /// Returns an error if it encounters fewer than two observations, invalid or unordered clocks,
 /// nonpositive opening capital, or unrepresentable exact monetary changes.
+pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerformance> {
+    analyze_with_transfers(observations, &[])
+}
+
+/// Analyze actual equity and cumulative external capital at each observation.
+/// Flows are booked at the end of the first period that includes them. Ratios
+/// link period returns. Monetary drawdown uses the cumulative trading result.
+///
+/// # Errors
+/// Returns an error if observations or transfers are invalid, arithmetic overflows,
+/// or a period has no positive base from which to compute a funded return.
 #[allow(
     clippy::cast_precision_loss,
     reason = "statistical ratios are intentionally binary64"
 )]
-pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerformance> {
+pub fn analyze_with_transfers(
+    observations: &[EquityObservation],
+    transfers: &[i128],
+) -> anyhow::Result<MixedPerformance> {
+    anyhow::ensure!(
+        transfers.is_empty()
+            || (transfers.len() == observations.len() && transfers.first() == Some(&0)),
+        "invalid mixed funding series"
+    );
+    let funded = transfers.iter().any(|total| *total != 0);
+    let mut growth = 0.0_f64;
+    let mut growth_peak = 0.0_f64;
+    let mut prior_total = 0;
     let first = observations
         .first()
         .context("missing opening equity observation")?;
@@ -84,6 +107,7 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
         "performance requires positive opening equity and two observations"
     );
     let mut peak = *first;
+    let mut growth_peak_at = first.at;
     let mut drawdown_peak_at = first.at;
     let mut drawdown_trough_at = first.at;
     let mut max_drawdown = 0.0;
@@ -96,7 +120,7 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
     let mut downside_sq = 0.0;
     let mut count = 0_u32;
 
-    for pair in observations.windows(2) {
+    for (index, pair) in observations.windows(2).enumerate() {
         let prior = pair[0];
         let current = pair[1];
         anyhow::ensure!(
@@ -110,24 +134,45 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
             interval = Some(delta_ns);
         }
 
-        if current.equity_nanos > peak.equity_nanos {
-            peak = current;
-        } else {
-            let loss = difference(peak.equity_nanos, current.equity_nanos)?;
-            let drawdown = loss as f64 / peak.equity_nanos as f64;
-            max_drawdown_nanos = max_drawdown_nanos.max(loss);
-
-            if drawdown > max_drawdown {
-                max_drawdown = drawdown;
-                drawdown_peak_at = peak.at;
-                drawdown_trough_at = current.at;
-            }
+        let total = transfers.get(index + 1).copied().unwrap_or_default();
+        let flow = difference(total, prior_total)?;
+        prior_total = total;
+        let adjusted = difference(current.equity_nanos, total)?;
+        let before_flow = difference(current.equity_nanos, flow)?;
+        let gain = difference(before_flow, prior.equity_nanos)?;
+        if adjusted > peak.equity_nanos {
+            peak = EquityObservation {
+                at: current.at,
+                equity_nanos: adjusted,
+            };
         }
-        solvent &= current.equity_nanos > 0;
+        let loss = difference(peak.equity_nanos, adjusted)?;
+        max_drawdown_nanos = max_drawdown_nanos.max(loss);
+        let ret = if prior.equity_nanos > 0 {
+            gain as f64 / prior.equity_nanos as f64
+        } else {
+            anyhow::ensure!(!funded || gain == 0, "funded return has no positive base");
+            0.0
+        };
+        let (drawdown, peak_at) = if funded {
+            growth = ret.mul_add(1.0 + growth, growth);
+            anyhow::ensure!(growth.is_finite(), "non-finite linked return");
+            if growth > growth_peak {
+                growth_peak = growth;
+                growth_peak_at = current.at;
+            }
+            ((growth_peak - growth) / (1.0 + growth_peak), growth_peak_at)
+        } else {
+            (loss as f64 / peak.equity_nanos as f64, peak.at)
+        };
+
+        if drawdown > max_drawdown {
+            max_drawdown = drawdown;
+            drawdown_peak_at = peak_at;
+            drawdown_trough_at = current.at;
+        }
+        solvent &= current.equity_nanos > 0 && before_flow > 0;
         if solvent {
-            // Difference before conversion preserves small changes on large balances.
-            let ret = difference(current.equity_nanos, prior.equity_nanos)? as f64
-                / prior.equity_nanos as f64;
             count = count
                 .checked_add(1)
                 .context("too many return observations")?;
@@ -138,10 +183,17 @@ pub fn analyze(observations: &[EquityObservation]) -> anyhow::Result<MixedPerfor
         }
     }
     let duration_ns = last.at.as_u64() - first.at.as_u64();
-    let pnl_nanos = difference(last.equity_nanos, first.equity_nanos)?;
-    let total_return = pnl_nanos as f64 / first.equity_nanos as f64;
+    let pnl_nanos = difference(
+        difference(last.equity_nanos, prior_total)?,
+        first.equity_nanos,
+    )?;
+    let total_return = if funded {
+        growth
+    } else {
+        pnl_nanos as f64 / first.equity_nanos as f64
+    };
     let uniform_period_ns = interval.filter(|_| uniform);
-    let cagr = if solvent {
+    let cagr = if solvent && (!funded || total_return > -1.0) {
         // log1p/expm1 avoid loss of significance close to a flat return.
         // Use the endpoint ratio when total_return rounds to -1.
         let log_growth = if total_return > -1.0 {
@@ -206,6 +258,35 @@ mod tests {
     }
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-10, "{a} != {b}");
+    }
+
+    #[rstest::rstest]
+    fn mixed_performance_neutralizes_cash_flows_and_links_returns() {
+        let series = [
+            point(0, 1000),
+            point(1, 1500),
+            point(2, 1450),
+            point(3, 1305),
+        ];
+        let result = analyze_with_transfers(&series, &[0, 500, 300, 300]).unwrap();
+        assert_eq!(result.pnl_nanos, 5);
+        assert_eq!(result.closing_equity_nanos, 1305);
+        close(result.total_return, -0.01);
+        close(result.max_drawdown, 0.1);
+        assert_eq!(result.max_drawdown_nanos, 145);
+        assert_eq!(result.drawdown_peak_at, series[2].at);
+        assert_eq!(result.drawdown_trough_at, series[3].at);
+        assert!(analyze_with_transfers(&series, &[0, 500]).is_err());
+        assert!(analyze_with_transfers(&series, &[1, 500, 300, 300]).is_err());
+        assert!(analyze_with_transfers(&series, &[0, i128::MIN, 0, 0]).is_err());
+        let flat = analyze_with_transfers(
+            &[point(0, 1000), point(1, 500), point(2, 1000)],
+            &[0, -500, 0],
+        )
+        .unwrap();
+        assert_eq!(flat.pnl_nanos, 0);
+        close(flat.total_return, 0.0);
+        close(flat.max_drawdown, 0.0);
     }
 
     #[rstest::rstest]

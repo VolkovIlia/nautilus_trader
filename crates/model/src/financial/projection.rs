@@ -480,6 +480,8 @@ pub struct FinancialProjection {
     // Net actual cash exchange legs, including delivery and FX fees.
     // These are not position PnL and are valued at the observation FX rate.
     fx_cash_flows: HashMap<Currency, i128>,
+    // Rebuilt from accepted cash receipts during recovery.
+    transfers: HashMap<Currency, (i128, UnixNanos)>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -642,6 +644,7 @@ impl FinancialProjection {
             corporate_receivables: BTreeMap::new(),
             corporate_losses: HashMap::new(),
             fx_cash_flows: HashMap::new(),
+            transfers: HashMap::new(),
             rights: HashSet::new(),
             receipts: HashMap::new(),
         })
@@ -910,6 +913,29 @@ impl FinancialProjection {
                 currency: *currency,
                 amount_nanos: *amount_nanos,
             })
+    }
+
+    /// Signed external capital since opening for a single reporting currency.
+    ///
+    /// # Errors
+    /// Returns an error if transfers require FX conversion or are not yet published.
+    pub fn net_transfers_at(
+        &self,
+        currency: Currency,
+        at: UnixNanos,
+    ) -> anyhow::Result<Option<i128>> {
+        if self.transfers.is_empty() {
+            return Ok(None);
+        }
+        let (amount, published) = self
+            .transfers
+            .get(&currency)
+            .context("foreign cash transfer")?;
+        anyhow::ensure!(
+            self.transfers.len() == 1 && *published <= at,
+            "unsupported foreign or unpublished cash transfer"
+        );
+        Ok(Some(*amount))
     }
 
     #[must_use]
@@ -3050,6 +3076,25 @@ impl FinancialProjection {
         }
         let cash_applied = reported.is_some() || !staged.is_empty();
 
+        let mut transfer = None;
+
+        if cash_applied
+            && let FinancialAction::ExternalCash {
+                money,
+                reason: CashReason::Transfer,
+            } = &event.action
+        {
+            let (prior, published) = self
+                .transfers
+                .get(&money.currency)
+                .copied()
+                .unwrap_or_default();
+            let total = prior
+                .checked_add(money.amount_nanos)
+                .context("net cash transfer overflow")?;
+            transfer = Some((money.currency, (total, published.max(event.available_at))));
+        }
+
         // Commit only after all fallible domain checks. No external I/O is performed.
         for (id, state) in replacements {
             self.positions.insert(id, state);
@@ -3107,6 +3152,7 @@ impl FinancialProjection {
         if let Some((currency, loss)) = corporate_loss {
             self.corporate_losses.insert(currency, loss);
         }
+        self.transfers.extend(transfer);
         self.fx_cash_flows.extend(fx_staged);
         self.balances.extend(staged);
         if let Some(money) = reported {

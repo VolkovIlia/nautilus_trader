@@ -3039,6 +3039,48 @@ def check_scheduled(node, strategy, name):
     check_quantities(strategy)
     assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9
 
+# An opening deposit, a later withdrawal and tax must survive checkpoint
+# recovery without changing the strategy or its four instrument PnLs.
+def cash_action(event_id, at, amount, reason="Transfer"):
+    return {"cash_adjustment": {
+        "event_id": event_id, "source_sha256": "a" * 64, "effective_at": at,
+        "available_at": 1, "reason": reason,
+        "amount": {"currency": "RUB", "amount_nanos": amount},
+    }}
+
+funded = json.loads(config_json)
+funded["historical"]["actions"].extend([
+    cash_action("deposit", 2, 200000000001),
+    cash_action("withdrawal", 8, -50000000000),
+    cash_action("tax", 9, -2000000000, "Tax"),
+])
+funded["historical"]["samples"].insert(0, {"at": 2, "marks": []})
+funded_resume = None
+for name, start in [("funded", 1), ("funded-restored", 8)]:
+    options = {"mixed_checkpoint_at": 8} if funded_resume is None else {"mixed_resume": funded_resume}
+    node, observed = scheduled_node(name, start, replay_json=json.dumps(funded),
+                                    dispose_on_completion=False, **options)
+    result, = node.run()
+    report = json.loads(result.summary["mixed_run_reports_json"])["accounts"][0]
+    assert report["complete"]
+    assert len(observed.fills) == 4
+    assert [r["net_transfers_nanos"] for r in report["samples"]] == ["0", "200000000001", "150000000001"]
+    assert int(report["samples"][-1]["equity_nanos"]) == int(expected_equity) + 148000000001
+    assert int(report["performance"]["pnl_nanos"]) == int(expected_pnl) - 2000000000
+    assert abs(report["performance"]["total_return"] - (int(expected_pnl) - 2000000000) / 1200000000001) < 1e-12
+    portfolio = observed.portfolio
+    assert portfolio.snapshots(mixed_account)[-1].balances[0].total.as_decimal() * 10**9 == 1029000000001
+    assert portfolio.total_pnls()[reporting_currency].as_decimal() * 10**9 == int(expected_pnl)
+    assert result.stats_pnls["RUB"]["PnL (total)"] == int(expected_pnl) / 10**9 - 2
+    assert portfolio.statistics().pnls["RUB"]["PnL (total)"] == result.stats_pnls["RUB"]["PnL (total)"]
+    if funded_resume is None:
+        funded_report = report
+        saved, digest = node.take_mixed_strategy_checkpoint(name)
+        funded_resume = (saved, digest, json.loads(saved)["revision"])
+    else:
+        assert report == funded_report
+    node.dispose()
+
 # Replay the same strategy with a settled dividend and an explicit tax.
 # Resume between detachment and payment to exercise the outstanding claim.
 income_config = json.loads(config_json)

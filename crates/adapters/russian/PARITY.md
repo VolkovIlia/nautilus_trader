@@ -863,8 +863,8 @@ the cash account before sampling. The portfolio verifies the previously
 accepted transfer history, requires publication by the sample time and
 attributes each new transfer to the first valuation after publication.
 A tax debit remains an expense. The final analyzer balance reflects bond
-equity net of external transfers. These checks do not add a cash schedule
-to the dynamic bond order interface or mixed replay.
+equity net of external transfers. The dynamic bond order interface still
+requires a separate funding source.
 
 ### Mixed financial schedules
 
@@ -875,6 +875,41 @@ instruments. The schedule supplies depth, fees, terms, settlement evidence,
 clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
+
+To schedule RUB funding or taxes on this shared wallet, use
+`MixedReplayAction::CashAdjustment(DatedCashAdjustment)` in Rust. Python
+can reuse the deposit object from the previous section in the historical
+actions of the mixed replay configuration.
+
+```python
+replay["historical"]["actions"].append({"cash_adjustment": deposit})
+config = BacktestRunConfig(
+    venues=[],
+    data=[],
+    start=start_ns,
+    end=end_ns,
+    mixed_strategy=(json.dumps(replay), definitions),
+)
+```
+
+Each movement needs a unique event ID and a source digest. Use signed
+amounts for transfers and negative amounts for taxes. A withdrawal must
+leave enough collateral for open positions and reservations. Keep the
+opening balance inclusive of all earlier flows and schedule movements
+strictly after registration. The module assigns financial sequence
+numbers as strategy orders and funding events occur.
+
+`net_transfers_nanos` in each JSON sample is cumulative from registration.
+Reported cash and equity include funding. Performance deducts changes in
+external capital from the first valuation that includes them. Tax remains
+an expense. The next interval uses the actual previous equity as its
+denominator. Sample returns are compounded for the total return and
+percentage drawdown. Monetary drawdown uses cumulative profit in integer
+nanorubles. Schedule a sample at each transfer to avoid combining it with
+later price changes. Daily portfolio statistics use daily closing values,
+so intraday sampling can produce different returns. Recovery validates
+transfer receipts against the schedule and cumulative amounts against
+the sample history.
 
 For strategies driven by market observations, pass standard
 `BacktestDataConfig` entries in `data` for quotes, trades, explicit external

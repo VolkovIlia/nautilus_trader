@@ -46,6 +46,42 @@ pub struct DatedCashAdjustment {
     pub amount: ExactMoney,
 }
 
+impl DatedCashAdjustment {
+    pub(super) fn validate(&self) -> anyhow::Result<Money> {
+        anyhow::ensure!(
+            !self.event_id.is_empty()
+                && self.event_id.len() <= 512
+                && self.event_id.trim() == self.event_id
+                && !self.event_id.chars().any(char::is_control),
+            "duplicate or invalid cash event identity"
+        );
+        anyhow::ensure!(
+            self.source_sha256.len() == 64
+                && self
+                    .source_sha256
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
+            "invalid cash source digest"
+        );
+        anyhow::ensure!(
+            !self.effective_at.is_zero() && self.available_at <= self.effective_at,
+            "invalid or repeated cash deadline"
+        );
+        anyhow::ensure!(
+            self.amount.currency.code.as_str() == "RUB" && self.amount.amount_nanos != 0,
+            "explicit nonzero RUB adjustment required"
+        );
+        anyhow::ensure!(
+            self.reason != CashReason::Tax || self.amount.amount_nanos < 0,
+            "tax debit must be negative"
+        );
+        let decimal = Decimal::try_from_i128_with_scale(self.amount.amount_nanos, 9)?;
+        let money = Money::from_decimal_exact(decimal, self.amount.currency)?;
+        anyhow::ensure!(money.as_decimal() == decimal, "inexact native adjustment");
+        Ok(money)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct State {
     next: usize,
@@ -90,39 +126,15 @@ impl DatedCashModule {
         let mut prior = None;
         let mut schedule = Vec::with_capacity(events.len());
         for event in events {
+            let money = event.validate()?;
             anyhow::ensure!(
-                !event.event_id.is_empty()
-                    && event.event_id.len() <= 512
-                    && event.event_id.trim() == event.event_id
-                    && !event.event_id.chars().any(char::is_control)
-                    && ids.insert(event.event_id.clone()),
+                ids.insert(event.event_id.clone()),
                 "duplicate or invalid cash event identity"
             );
             anyhow::ensure!(
-                event.source_sha256.len() == 64
-                    && event
-                        .source_sha256
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
-                "invalid cash source digest"
-            );
-            anyhow::ensure!(
-                !event.effective_at.is_zero()
-                    && event.available_at <= event.effective_at
-                    && prior.is_none_or(|at| at < event.effective_at),
+                prior.is_none_or(|at| at < event.effective_at),
                 "invalid or repeated cash deadline"
             );
-            anyhow::ensure!(
-                event.amount.currency.code.as_str() == "RUB" && event.amount.amount_nanos != 0,
-                "explicit nonzero RUB adjustment required"
-            );
-            anyhow::ensure!(
-                event.reason != CashReason::Tax || event.amount.amount_nanos < 0,
-                "tax debit must be negative"
-            );
-            let decimal = Decimal::try_from_i128_with_scale(event.amount.amount_nanos, 9)?;
-            let money = Money::from_decimal_exact(decimal, event.amount.currency)?;
-            anyhow::ensure!(money.as_decimal() == decimal, "inexact native adjustment");
             prior = Some(event.effective_at);
             schedule.push((event, money));
         }

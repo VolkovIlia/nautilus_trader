@@ -163,6 +163,7 @@ fn snapshot(
     if registration {
         anyhow::ensure!(
             sample.revision == 0
+                && sample.net_transfers_nanos.is_none()
                 && cash == equity
                 && margins.is_empty()
                 && balances.iter().skip(1).all(|b| b.total.is_zero()),
@@ -291,6 +292,8 @@ impl Portfolio {
             "invalid mixed snapshot ownership or history"
         );
         let mut events = Vec::with_capacity(samples.len());
+        let mut previous = state.mixed_net_transfers.get(&id).copied();
+        let mut flows = Vec::new();
 
         for &(sample, marks) in samples {
             anyhow::ensure!(
@@ -324,11 +327,42 @@ impl Portfolio {
             if sample.at == now {
                 reconcile(&account, &event)?;
             }
+            anyhow::ensure!(
+                (previous.is_none() || sample.net_transfers_nanos.is_some())
+                    && (revision != Some(sample.revision)
+                        || previous == sample.net_transfers_nanos),
+                "inconsistent mixed transfer history"
+            );
+
+            if let Some(total) = sample.net_transfers_nanos {
+                let delta = total
+                    .checked_sub(previous.unwrap_or_default())
+                    .context("mixed transfer difference overflow")?;
+
+                if delta != 0 {
+                    let amount = native(ExactMoney {
+                        currency: sample.currency,
+                        amount_nanos: delta,
+                    })?;
+                    let key = (id, format!("mixed:{:020}", sample.at.as_u64()));
+                    anyhow::ensure!(
+                        !state.calculated_transfers.contains_key(&key),
+                        "duplicate mixed flow"
+                    );
+                    flows.push((key, (sample.at, amount)));
+                }
+            }
+            previous = sample.net_transfers_nanos;
             events.push(event);
             prior = Some(sample.at);
             revision = Some(sample.revision);
         }
         let last = samples.last().context("missing mixed samples")?.0;
+
+        state.calculated_transfers.extend(flows);
+        if let Some(total) = previous {
+            state.mixed_net_transfers.insert(id, total);
+        }
 
         if let Some(values) = last.bond_values {
             state.dated_bond_values.insert(id, (last.currency, values));
