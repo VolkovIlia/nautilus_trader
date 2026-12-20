@@ -8,7 +8,7 @@ use jiff::Timestamp;
 use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
 
-use crate::{BarMapping, calendar::HistoricalCalendar, tbank::TBankClient};
+use crate::{BarMapping, calendar::HistoricalCalendar, common::same_bar, tbank::TBankClient};
 
 // One exchange-only GetCandles window, including any overlap.
 const MAX_WINDOW_NS: u64 = 43_200_000_000_000;
@@ -233,16 +233,6 @@ impl Window {
         }
         Ok(rows)
     }
-}
-
-pub(super) fn same_bar(a: &Bar, b: &Bar) -> bool {
-    a.bar_type == b.bar_type
-        && a.ts_event == b.ts_event
-        && a.open == b.open
-        && a.high == b.high
-        && a.low == b.low
-        && a.close == b.close
-        && a.volume == b.volume
 }
 
 impl Recovery {

@@ -253,6 +253,25 @@ impl CandleHistory {
         Ok((digest, bytes))
     }
 
+    #[cfg(unix)]
+    fn check_cacheable(&self, mapping: BarMapping) -> anyhow::Result<()> {
+        let now = get_atomic_clock_realtime().get_time_ns();
+
+        for page in &self.evidence {
+            anyhow::ensure!(
+                page.received_at <= now
+                    && i128::from(page.received_at.as_u64()) >= page.to.as_nanosecond(),
+                "T-Bank cache requires completed windows and non-future receipts"
+            );
+            let decoded = decode_page(&page.bytes, mapping, page.from, page.to, page.received_at)?;
+            anyhow::ensure!(
+                decoded.pending.is_empty(),
+                "unconfirmed closed T-Bank candle in cache"
+            );
+        }
+        Ok(())
+    }
+
     /// Index a verified observation for offline historical bar requests.
     ///
     /// # Errors
@@ -269,12 +288,7 @@ impl CandleHistory {
         from: Timestamp,
         to: Timestamp,
     ) -> anyhow::Result<String> {
-        let now = get_atomic_clock_realtime().get_time_ns();
-        anyhow::ensure!(
-            self.evidence.iter().all(|page| page.received_at <= now
-                && i128::from(page.received_at.as_u64()) >= page.to.as_nanosecond()),
-            "T-Bank cache requires completed windows and non-future receipts"
-        );
+        self.check_cacheable(mapping)?;
         let key = history_key(environment, instrument, mapping, from, to)?;
         let hash = self.persist(
             cache.directory(),
@@ -586,6 +600,66 @@ fn decode(
     to: Timestamp,
     received: UnixNanos,
 ) -> anyhow::Result<Vec<Bar>> {
+    // Portable archives remain a record of what was known at receipt time.
+    Ok(decode_page(body, mapping, from, to, received)?.bars)
+}
+
+struct DecodedPage {
+    bars: Vec<Bar>,
+    pending: Vec<UnixNanos>,
+}
+
+impl DecodedPage {
+    // A just-closed minute may still be absent from REST even when it
+    // has already been published on the exchange stream. Empty trading
+    // intervals remain valid after the bounded publication grace period.
+    fn awaiting_close(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+        received: UnixNanos,
+        minutes: usize,
+    ) -> bool {
+        const MINUTE: i128 = 60_000_000_000;
+        let close = to.as_nanosecond().div_euclid(MINUTE) * MINUTE;
+        let age = i128::from(received.as_u64()) - close;
+        let previous = self.bars.last().map_or(from.as_nanosecond(), |bar| {
+            i128::from(bar.ts_event.as_u64())
+        });
+        (0..14_000_000_000).contains(&age) && close - previous >= minutes as i128 * MINUTE
+    }
+
+    fn verify_followup(&self, prior: &Self) -> anyhow::Result<()> {
+        let find = |close| {
+            self.bars
+                .binary_search_by_key(&close, |bar| bar.ts_event)
+                .ok()
+                .map(|index| &self.bars[index])
+        };
+        anyhow::ensure!(
+            prior.pending.iter().all(|close| {
+                find(*close).is_some() || self.pending.binary_search(close).is_ok()
+            }),
+            "pending T-Bank candle disappeared"
+        );
+        anyhow::ensure!(
+            prior.bars.iter().all(
+                |bar| find(bar.ts_event).is_some_and(|next| crate::common::same_bar(bar, next))
+            ),
+            "confirmed T-Bank candle changed during retry"
+        );
+        Ok(())
+    }
+}
+
+fn decode_page(
+    body: &[u8],
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    received: UnixNanos,
+) -> anyhow::Result<DecodedPage> {
+    let mut pending = Vec::new();
     let mut out = Vec::new();
     let minutes = mapping.minutes()?;
     let mut previous = None;
@@ -596,7 +670,7 @@ fn decode(
             "duplicate/out-of-order T-Bank rows"
         );
         previous = Some(candle.time);
-        if !candle.is_complete || candle.time < from {
+        if candle.time < from {
             continue;
         }
         let end = Timestamp::from_nanosecond(
@@ -604,6 +678,11 @@ fn decode(
         )?;
 
         if end > to || end.as_nanosecond() > i128::from(received.as_u64()) {
+            continue;
+        }
+
+        if !candle.is_complete {
+            pending.push(nautilus_core::datetime::try_datetime_to_unix_nanos(end)?);
             continue;
         }
         let lots = integer(&candle.volume)?;
@@ -621,7 +700,7 @@ fn decode(
         )?);
     }
     ordered(&out)?;
-    Ok(out)
+    Ok(DecodedPage { bars: out, pending })
 }
 
 // Window boundaries must align with the bar interval; otherwise a candle
@@ -1489,8 +1568,45 @@ impl TBankClient {
             mapping.volume_multiplier.fract().is_zero(),
             "lot size must be integral"
         );
-        let page = self.candle_evidence(instrument, period, from, to).await?;
-        decode(&page.bytes, mapping, from, to, page.received_at)
+        let (_, bars) = self
+            .candle_page(instrument, mapping, period, from, to)
+            .await?;
+        Ok(bars)
+    }
+
+    async fn candle_page(
+        &self,
+        instrument: &str,
+        mapping: BarMapping,
+        period: &str,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<(CandleEvidence, Vec<Bar>)> {
+        let minutes = mapping.minutes()?;
+        let mut previous: Option<(UnixNanos, DecodedPage)> = None;
+        let mut delays = [2, 4, 8].into_iter();
+
+        loop {
+            let page = Box::pin(self.candle_evidence(instrument, period, from, to)).await?;
+            let decoded = decode_page(&page.bytes, mapping, from, to, page.received_at)?;
+
+            if let Some((receipt, prior)) = previous.take() {
+                anyhow::ensure!(
+                    page.received_at >= receipt,
+                    "T-Bank receipt clock regressed"
+                );
+                decoded.verify_followup(&prior)?;
+            }
+
+            if decoded.pending.is_empty()
+                && !decoded.awaiting_close(from, to, page.received_at, minutes)
+            {
+                return Ok((page, decoded.bars));
+            }
+            let delay = delays.next().context("unconfirmed closed T-Bank candle")?;
+            previous = Some((page.received_at, decoded));
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+        }
     }
 
     async fn candle_evidence(
@@ -1691,7 +1807,7 @@ impl TBankClient {
             .resolve(
                 key,
                 move |cache, hash| {
-                    CandleHistory::load(
+                    let history = CandleHistory::load(
                         cache.directory(),
                         hash,
                         environment,
@@ -1699,7 +1815,9 @@ impl TBankClient {
                         mapping,
                         from,
                         to,
-                    )
+                    )?;
+                    history.check_cacheable(mapping)?;
+                    Ok(history)
                 },
                 async {
                     anyhow::ensure!(!offline, "offline T-Bank historical cache miss");
@@ -1809,7 +1927,9 @@ impl TBankClient {
         let mut bars = Vec::new();
         let mut evidence = Vec::with_capacity(windows.len());
         for (start, end) in windows {
-            let page = self.candle_evidence(instrument, period, start, end).await?;
+            let (page, rows) = self
+                .candle_page(instrument, mapping, period, start, end)
+                .await?;
             total = total
                 .checked_add(page.bytes.len())
                 .context("T-Bank evidence size overflow")?;
@@ -1817,7 +1937,7 @@ impl TBankClient {
                 total <= MAX_HISTORY_BYTES,
                 "T-Bank evidence budget exceeded"
             );
-            bars.extend(decode(&page.bytes, mapping, start, end, page.received_at)?);
+            bars.extend(rows);
             anyhow::ensure!(
                 bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
@@ -2047,6 +2167,79 @@ mod tests {
         let to: Timestamp = "2025-02-03T07:02:00Z".parse().unwrap();
         let received = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
         (from, to, received)
+    }
+
+    #[rstest::rstest]
+    fn provisional_candle_requires_a_complete_consistent_replacement() {
+        let (from, to, received) = window();
+        let row = |minute, complete, volume| {
+            json!({
+                "time": format!("2025-02-03T07:{minute:02}:00Z"),
+                "isComplete": complete, "volume": volume,
+                "open": {"units":"100"}, "high": {"units":"100"},
+                "low": {"units":"100"}, "close": {"units":"100"}
+            })
+        };
+        let decode_rows = |rows| {
+            let bytes = serde_json::to_vec(&json!({"candles": rows})).unwrap();
+            decode_page(&bytes, mapping(), from, to, received).unwrap()
+        };
+        let initial = decode_rows(vec![row(0, true, "3"), row(1, false, "4")]);
+        assert_eq!(initial.bars.len(), 1);
+        assert_eq!(initial.pending, [received]);
+        initial.verify_followup(&initial).unwrap();
+        assert!(
+            decode_rows(vec![row(0, true, "3")])
+                .verify_followup(&initial)
+                .is_err()
+        );
+        assert!(
+            decode_rows(vec![row(1, true, "5")])
+                .verify_followup(&initial)
+                .is_err()
+        );
+        assert!(
+            decode_rows(vec![row(0, true, "2"), row(1, true, "5")])
+                .verify_followup(&initial)
+                .is_err()
+        );
+        let final_page = decode_rows(vec![row(0, true, "3"), row(1, true, "5")]);
+        final_page.verify_followup(&initial).unwrap();
+        assert_eq!(final_page.bars[1].volume.as_decimal(), Decimal::from(50));
+    }
+
+    #[rstest::rstest]
+    fn provisional_candle_absent_at_close_has_bounded_grace() {
+        let (from, to, received) = window();
+        let body = br#"{"candles":[]}"#;
+        let empty = decode_page(body, mapping(), from, to, received).unwrap();
+        assert!(empty.awaiting_close(from, to, received, 1));
+        assert!(empty.awaiting_close(from, to, (received.as_u64() + 13_999_999_999).into(), 1));
+        assert!(!empty.awaiting_close(from, to, (received.as_u64() + 14_000_000_000).into(), 1));
+        assert!(!empty.awaiting_close(from, to, received, 3));
+        assert!(!empty.awaiting_close(from, to, (received.as_u64() - 1).into(), 1));
+        let body = br#"{"candles":[{"time":"2025-02-03T07:01:00Z","open":{"units":"100"},"high":{"units":"100"},"low":{"units":"100"},"close":{"units":"100"},"volume":"1","isComplete":true}]}"#;
+        let ready = decode_page(body, mapping(), from, to, received).unwrap();
+        assert!(!ready.awaiting_close(from, to, received, 1));
+    }
+
+    #[rstest::rstest]
+    fn provisional_candle_outside_a_completed_slot_does_not_trigger_retry() {
+        let (from, to, received) = window();
+        let body = br#"{"candles":[{"time":"2025-02-03T07:01:00Z","open":{},"high":{},"low":{},"close":{},"volume":"1","isComplete":false}]}"#;
+        let before = UnixNanos::from(received.as_u64() - 1);
+        let partial = before.to_datetime_utc();
+
+        for (start, end, at) in [
+            (from, to, before),
+            (from, partial, received),
+            (partial, to, received),
+        ] {
+            let page = decode_page(body, mapping(), start, end, at).unwrap();
+            assert!(page.pending.is_empty() && page.bars.is_empty());
+        }
+        let empty = decode_page(br#"{"candles":[]}"#, mapping(), from, to, received).unwrap();
+        assert!(empty.pending.is_empty());
     }
 
     #[rstest::rstest]

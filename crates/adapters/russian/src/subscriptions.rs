@@ -727,7 +727,7 @@ async fn run_feed(
                         };
 
                         if let Some(last) = &previous
-                            && candles::same_bar(last, &bar)
+                            && crate::common::same_bar(last, &bar)
                         {
                             continue;
                         }

@@ -247,6 +247,26 @@ intervals. Use external LAST bars of 1, 2, 3, 5, 10, 15 or 30 minutes or
 `GetCandles` request permits one retry of that page after two seconds.
 A malformed response fails validation without a transport retry.
 
+A closed candle can arrive on the exchange stream before `GetCandles`
+confirms it. For a fully elapsed provisional candle the client retries
+the same read after 2, 4 and 8 seconds, stopping on confirmation. The
+same retry budget covers a missing trailing interval during the first
+14 seconds after a possible close. This grace period is a client policy.
+The broker can still publish data later. The request budget counts
+logical pages, excluding retries.
+
+An explicitly provisional close must be confirmed. Any disappearance
+of that close or change to a confirmed candle fails the page. The client
+retains the final page and its actual receipt time. This check also applies
+to recovery and catalog requests. A partial candle outside the requested
+window does not trigger a retry.
+
+Portable archives preserve provisional observations for inspection.
+The history cache rejects pages containing unconfirmed elapsed candles
+on publication and lookup, including older index entries. A missing row
+has no provisional marker. Empty intervals remain valid after the grace
+period. Use the calendar to check for missing trading slots.
+
 `TBankHistoryClient.bars` reads a single window of up to 12 hours.
 `bars_range` and `history` plan the entire interval before the first
 request. The caller sets `max_requests` between 1 and 1,000. The client

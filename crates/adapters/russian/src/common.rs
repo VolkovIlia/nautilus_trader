@@ -240,6 +240,16 @@ impl ReplayAvailability {
     }
 }
 
+pub(crate) fn same_bar(a: &Bar, b: &Bar) -> bool {
+    a.bar_type == b.bar_type
+        && a.ts_event == b.ts_event
+        && a.open == b.open
+        && a.high == b.high
+        && a.low == b.low
+        && a.close == b.close
+        && a.volume == b.volume
+}
+
 pub(crate) fn ordered(bars: &[Bar]) -> anyhow::Result<()> {
     anyhow::ensure!(
         bars.windows(2)

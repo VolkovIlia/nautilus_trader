@@ -1515,6 +1515,49 @@ def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) ->
             TBankCandleHistory.from_archive(archive, digest, **(request | change))
 
 
+def _publish_legacy_provisional_candle(tmp_path: Path) -> TBankCandleHistory:
+    archive, digest, request, body, _ = _candle_archive()
+    original = TBankCandleHistory.from_archive(archive, digest, **request)
+    rows = json.loads(body)
+    rows["candles"][0]["isComplete"] = False
+    provisional = json.dumps(rows).encode()
+    payload = archive[: -len(body) - 4] + struct.pack("<I", len(provisional)) + provisional
+    fingerprint = hashlib.sha256(payload).hexdigest()
+    history = TBankCandleHistory.from_archive(payload, fingerprint, **request)
+    assert history.replay() == []
+    assert history.to_archive() == (fingerprint, payload)
+    with pytest.raises(ValueError, match="unconfirmed closed T-Bank candle"):
+        history.publish_to_cache(tmp_path)
+    assert not list(tmp_path.glob("*.history-index"))
+
+    # Reproduce an index published before provisional responses were rejected.
+    original.publish_to_cache(tmp_path)
+    (index,) = tmp_path.glob("*.history-index")
+    (tmp_path / f"{fingerprint}.tbhist").write_bytes(payload)
+    index.write_text(fingerprint)
+    return original
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_tbank_cache_rejects_provisional_candle_after_close(tmp_path: Path) -> None:
+    """
+    Keep a provisional observation replayable but reject it as completed coverage.
+    """
+    original = _publish_legacy_provisional_candle(tmp_path)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="unconfirmed closed T-Bank candle"):
+        await client.history(
+            original.instrument_id,
+            original.mapping,
+            original.start,
+            original.end,
+            max_requests=1,
+            cache_directory=tmp_path,
+            offline=True,
+        )
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
 def test_tbank_cache_rejects_conflicts_and_unfinished_pages(tmp_path: Path) -> None:
     """
