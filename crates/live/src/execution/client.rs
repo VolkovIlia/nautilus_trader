@@ -799,6 +799,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().deferred_cash_fill_instrument()
     }
 
+    fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
+        self.client.borrow().supports_deferred_cash_fill(instrument)
+    }
+
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
         self.client.borrow().deferred_futures_fill_instrument()
     }
@@ -950,6 +954,11 @@ mod tests {
 
         fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
             Some(InstrumentId::from("CNY.REPORT"))
+        }
+
+        fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
+            self.deferred_cash_fill_instrument() == Some(instrument)
+                || instrument == InstrumentId::from("GLD.REPORT")
         }
 
         fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
@@ -1180,6 +1189,9 @@ mod tests {
         let id = client.client_id();
         let instrument = InstrumentId::from("CNY.REPORT");
         assert_eq!(client.deferred_cash_fill_instrument(), Some(instrument));
+        assert!(client.supports_deferred_cash_fill(instrument));
+        assert!(client.supports_deferred_cash_fill(InstrumentId::from("GLD.REPORT")));
+        assert!(!client.supports_deferred_cash_fill(InstrumentId::from("OTHER.REPORT")));
         assert_eq!(
             client.deferred_futures_fill_instrument(),
             Some(InstrumentId::from("FUT.REPORT"))

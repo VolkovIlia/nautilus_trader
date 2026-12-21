@@ -6,6 +6,7 @@ use super::*;
 use crate::{order_journal::OrderJournal, orders::command_time_left};
 
 struct Snapshot {
+    other: HashMap<InstrumentId, Decimal>,
     delivery_entry: Option<OrderAny>,
     group: Vec<OrderAny>,
     native: AccountState,
@@ -79,16 +80,13 @@ impl Snapshot {
             .try_account(&account)?
             .last_event()
             .context("missing native class wallet")?;
-        let positions = cache.positions(None, None, None, Some(&account), None);
-        anyhow::ensure!(
-            positions
-                .iter()
-                .all(|p| p.trader_id == first.trader_id && p.instrument_id == first.instrument_id),
-            "unscoped native class position"
-        );
+        let other = other_inventory(cache, first.trader_id, account, first.instrument_id)?;
+        let positions =
+            cache.positions(None, Some(&first.instrument_id), None, Some(&account), None);
         let units = positions.iter().map(|p| p.signed_qty).sum();
         let delivery_entry = delivery_sale_entry(cache, client, account, &group[0], units)?;
         Ok(Self {
+            other,
             delivery_entry,
             group,
             native,
@@ -214,7 +212,7 @@ impl ClassExecutionClient {
                 && self.admission.state() == ClassAdmission::Ready
                 && !self.derivative_recovery
                 && cmd.trader_id == self.trader
-                && cmd.instrument_id == self.scope.instrument(),
+                && self.scope.listing(cmd.instrument_id).is_ok(),
             "class modification unavailable"
         );
         let permit = reserve_command(&self.commands)?;
@@ -258,7 +256,7 @@ impl ClassExecutionClient {
             .collect::<anyhow::Result<Vec<_>>>()?;
         let worker = Worker {
             client: self.client.clone(),
-            scope: self.scope.clone(),
+            scope: self.scope.select(cmd.instrument_id)?,
             account: self.account,
             id: self.id,
             bond_reference: Arc::clone(&self.bond_reference),
@@ -359,6 +357,7 @@ impl Worker {
             .reconcile(client, owner, account, ClassRefresh::Current)
             .await?;
         cut.verify_evidence(native)?;
+        verify_other_inventory(scope, &cut, &snapshot.other)?;
 
         if let Some(entry) = &snapshot.delivery_entry {
             verify_class_entry(entry, &cut.orders)?;
@@ -454,9 +453,8 @@ impl Worker {
         }
 
         if family == InstrumentFamily::Currency {
-            let [rub, delivery] = cut.balances.as_slice() else {
-                anyhow::bail!("expected settlement and delivery wallets");
-            };
+            let (rub, delivery) =
+                delivery_wallets(&cut.balances, crate::accounts::delivery_asset(&verified)?)?;
 
             if revised.side() == OrderSide::Sell {
                 anyhow::ensure!(

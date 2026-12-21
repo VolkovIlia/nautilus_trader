@@ -3084,14 +3084,14 @@ impl ExecutionEngine {
                         | InstrumentAny::Commodity(_)
                         | InstrumentAny::OptionContract(_),
                         AccountAny::Cash(_),
-                    ) => adapter.deferred_cash_fill_instrument(),
+                    ) => adapter.supports_deferred_cash_fill(fact.instrument_id),
                     (InstrumentAny::FuturesContract(_), AccountAny::Margin(_)) => {
-                        adapter.deferred_futures_fill_instrument()
+                        adapter.deferred_futures_fill_instrument() == Some(fact.instrument_id)
                     }
-                    _ => None,
+                    _ => false,
                 };
 
-                if scoped != Some(fact.instrument_id)
+                if !scoped
                     || adapter.account_id != fact.account_id
                     || !adapter.requires_durable_execution_facts()
                     || account.calculated_account_state()

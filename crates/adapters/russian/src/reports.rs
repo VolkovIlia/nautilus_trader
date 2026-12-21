@@ -469,6 +469,10 @@ impl SandboxSettlementEvidence {
         })
     }
 
+    pub(crate) fn is_delivery(&self) -> bool {
+        self.family == InstrumentFamily::Currency
+    }
+
     // Called only after settlement() has decoded and validated every trade.
     pub(crate) fn validated_trade_ids(&self) -> impl Iterator<Item = &str> {
         self.operation["tradesInfo"]["trades"]

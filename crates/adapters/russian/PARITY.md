@@ -2745,7 +2745,7 @@ orders are outside this direct mixed replay route.
 
 Use the standard `Strategy.submit_order_list` API to send independent DAY
 limits in the sandbox. Use the cash client for shares and funds and the
-single-instrument class client for futures, options, bonds, currencies
+class client for futures, options, bonds, currencies
 and metals. All orders must use the same strategy, instrument, side and
 execution client. Omit the position target and algorithm.
 
@@ -3584,7 +3584,7 @@ budget. Missing history, a changed posting or a cash discrepancy prevents
 publication of the updated wallet. Live broker confirmation of actual
 dividend and tax receipts remains open.
 
-For a single bond, currency pair, future or option in the sandbox, a terminal
+For sandbox bonds, currencies, metals, futures and options, a terminal
 order can report executed volume without listing the individual trades.
 With the node stopped and its journal unlocked, request native fill reports
 through `TBankSandboxExecutionClientConfig`. Rust exposes the same methods
@@ -3648,15 +3648,22 @@ archives can omit the operation or commission posting date. Explicit
 nulls and malformed dates fail verification. Individual trades still
 require an execution timestamp.
 
-For one sandbox currency or metal, the standard execution client can start
-with an existing delivery history. Configure the matching instrument and
-terms, an empty native account cache and a new journal for the initial
-import. The broker account must have no working orders or stops and the
+For sandbox currencies and metals, pass the verified instruments together
+to `TBankSandboxExecutionClientConfig` and include the corresponding dated
+terms in `terms_json`. In Rust, set `reconciliation.instruments` and
+`terms` on `TBankSandboxExecutionConfig`. Use one RUB-settled listing per
+asset. A single client reconciles the shared RUB balance, every delivery
+wallet and the positions before authorizing an order. Complete working
+orders on one instrument before trading another. The client accepts
+separate orders on different instruments while holding both positions.
+
+For an initial import of existing delivery history, use an empty native
+account cache and a new journal. The broker account must have no working orders or stops and the
 entire history must reconcile to its RUB and asset wallets. Retain the
 journal and cache together for subsequent runs.
 
-LiveNode imports the opening fills into the account-scoped `EXTERNAL`
-position. The native cache retains closed cycles. The strategy can sell
+LiveNode imports the opening fills into an account-scoped `EXTERNAL`
+position for each traded instrument. The native cache retains closed cycles. The strategy can sell
 only its own purchases, including when submitting lists or increasing
 working sales. Reconciliation checks the original operations and fee
 debits separately from local orders. To inspect both sets of fills with
@@ -3887,7 +3894,8 @@ The 2 MiB limit applies to the whole new record. An oversized batch fails
 before append, and an incomplete tail prevents reopening. Keep the journal
 private because it contains broker transaction data.
 
-Class sandbox accounts remain scoped to one instrument. DAY and IOC
+Sandbox bonds, options and futures require one instrument per class account.
+Currencies and metals can share one delivery account. DAY and IOC
 limits accept multiple whole lots. Except for explicitly enabled futures
 shorts, the account must own the full sale quantity. A purchase must fit
 both the broker lot limit and available

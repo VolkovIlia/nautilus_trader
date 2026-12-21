@@ -1330,10 +1330,13 @@ pub(crate) fn verify_delivery_prefix(
     baseline: &ReconciledSpotHistory,
     account: AccountId,
     operations: Vec<Value>,
-    instrument: &VerifiedInstrument,
+    instruments: &[VerifiedInstrument],
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        instrument.manifest.family == InstrumentFamily::Currency,
+        !instruments.is_empty()
+            && instruments
+                .iter()
+                .all(|item| item.manifest.family == InstrumentFamily::Currency),
         "expected delivery listing"
     );
     let replayed = spot_ledger(
@@ -1341,7 +1344,7 @@ pub(crate) fn verify_delivery_prefix(
         baseline.opened_at,
         baseline.as_of,
         operations,
-        std::slice::from_ref(instrument),
+        instruments,
         ReplayScope::Delivery(account, Environment::Sandbox),
     )?;
     baseline.verify_replay(&replayed)
@@ -2296,14 +2299,14 @@ mod tests {
             .retain(|id, _| *id == report.instrument_id);
         baseline.cash_nanos = 897_000_000_000;
         let prefix = vec![rows[0].clone(), rows[3].clone(), rows[4].clone()];
-        verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1]).unwrap();
-        assert!(verify_delivery_prefix(&baseline, id, rows.clone(), &instruments[1]).is_err());
+        verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1..]).unwrap();
+        assert!(verify_delivery_prefix(&baseline, id, rows.clone(), &instruments[1..]).is_err());
         let mut changed = prefix.clone();
         changed[1]["tradesInfo"]["trades"][0]["num"] = json!("other");
-        assert!(verify_delivery_prefix(&baseline, id, changed, &instruments[1]).is_err());
+        assert!(verify_delivery_prefix(&baseline, id, changed, &instruments[1..]).is_err());
         let mut missing = prefix.clone();
         missing.pop();
-        assert!(verify_delivery_prefix(&baseline, id, missing, &instruments[1]).is_err());
+        assert!(verify_delivery_prefix(&baseline, id, missing, &instruments[1..]).is_err());
         let facts = baseline
             .opening_execution_facts(id, &instruments[1..])
             .unwrap();
@@ -2339,7 +2342,7 @@ mod tests {
 
         let mut wrong_cash = baseline;
         wrong_cash.cash_nanos += 1;
-        assert!(verify_delivery_prefix(&wrong_cash, id, prefix, &instruments[1]).is_err());
+        assert!(verify_delivery_prefix(&wrong_cash, id, prefix, &instruments[1..]).is_err());
 
         let mut reopened = history.clone();
         let initial = history

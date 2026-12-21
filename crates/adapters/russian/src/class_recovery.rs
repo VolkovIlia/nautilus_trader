@@ -118,7 +118,7 @@ impl ClassOperations {
 
 struct SettlementQuery<'a> {
     journal: OrderJournal,
-    verified: &'a VerifiedInstrument,
+    instruments: &'a [VerifiedInstrument],
     book: TermsBook,
 }
 
@@ -126,9 +126,10 @@ impl<'a> SettlementQuery<'a> {
     fn open(
         path: &Path,
         account: &str,
-        verified: &'a VerifiedInstrument,
+        instruments: &'a [VerifiedInstrument],
         terms: Vec<DatedTerms>,
     ) -> anyhow::Result<Self> {
+        let verified = ClassScope::validate_instruments(instruments)?;
         anyhow::ensure!(
             matches!(
                 verified.manifest.family,
@@ -143,9 +144,12 @@ impl<'a> SettlementQuery<'a> {
 
         for request in journal.requests() {
             let order = journal.order(request).context("missing sandbox order")?;
+            let verified = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == order.instrument())
+                .context("sandbox journal outside instrument scope")?;
             anyhow::ensure!(
-                order.instrument() == verified.manifest.mapping.instrument
-                    && order.uid() == verified.manifest.mapping.uid
+                order.uid() == verified.manifest.mapping.uid
                     && order.price_precision() == verified.manifest.mapping.price_precision
                     && order.size_precision() == verified.manifest.mapping.size_precision
                     && order.terms_id() == verified.terms_id,
@@ -154,7 +158,7 @@ impl<'a> SettlementQuery<'a> {
         }
         Ok(Self {
             journal,
-            verified,
+            instruments,
             book: TermsBook::new(terms)?,
         })
     }
@@ -162,7 +166,7 @@ impl<'a> SettlementQuery<'a> {
     fn fills(self, rows: Vec<Value>, through: UnixNanos) -> anyhow::Result<Vec<FillReport>> {
         let Self {
             journal,
-            verified,
+            instruments,
             book,
         } = self;
         let operations = ClassOperations::new(journal.account(), rows)?;
@@ -174,6 +178,10 @@ impl<'a> SettlementQuery<'a> {
                 .context("missing terminal sandbox observation")?;
             if observation.lots_executed > 0 {
                 let order = journal.order(request).context("missing sandbox order")?;
+                let verified = instruments
+                    .iter()
+                    .find(|item| item.manifest.mapping.instrument == order.instrument())
+                    .context("sandbox journal outside instrument scope")?;
                 let proof = operations.proof(verified, &book, order, observation, through)?;
                 settlements.push((request, proof));
             }
@@ -197,13 +205,10 @@ impl<'a> SettlementQuery<'a> {
 impl TBankSandboxExecutionConfig {
     fn settlement_query(&self) -> anyhow::Result<SettlementQuery<'_>> {
         let config = &self.reconciliation;
-        let [verified] = config.instruments.as_slice() else {
-            anyhow::bail!("settled fill query requires one sandbox instrument");
-        };
         SettlementQuery::open(
             &config.journal_path,
             &config.broker_account,
-            verified,
+            &config.instruments,
             self.terms.clone(),
         )
     }
@@ -228,8 +233,13 @@ impl TBankSandboxExecutionConfig {
             "sandbox operation archive exceeds query budget"
         );
         let verified = manifest.retained_settlement_reference(&terms, instrument_bytes)?;
-        SettlementQuery::open(journal_path, broker_account, &verified, terms)?
-            .fills(operations, clock())
+        SettlementQuery::open(
+            journal_path,
+            broker_account,
+            std::slice::from_ref(&verified),
+            terms,
+        )?
+        .fills(operations, clock())
     }
 
     /// Replay terminal sandbox fills against trusted archived operation items.
@@ -397,6 +407,7 @@ impl ClassCut {
 pub(crate) struct ClassScope {
     pub max_short_lots: Option<i64>,
     pub verified: VerifiedInstrument,
+    pub delivery_scope: Arc<[VerifiedInstrument]>,
     pub book: Arc<TermsBook>,
     pub asset_wallet: Option<Currency>,
     pub max_age_ns: u64,
@@ -483,8 +494,57 @@ impl ClassReservation {
 }
 
 impl ClassScope {
+    pub(crate) fn validate_instruments(
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<&VerifiedInstrument> {
+        let first = instruments
+            .first()
+            .context("missing verified sandbox instrument")?;
+
+        if instruments.len() > 1 {
+            crate::execution_client::reconciliation_ids(
+                instruments.iter().map(|item| &item.manifest),
+            )?;
+            let mut assets = HashSet::new();
+
+            for item in instruments {
+                anyhow::ensure!(
+                    item.manifest.mapping.instrument.venue
+                        == first.manifest.mapping.instrument.venue
+                        && assets.insert(crate::accounts::delivery_asset(item)?),
+                    "ambiguous sandbox delivery scope"
+                );
+            }
+        }
+        Ok(first)
+    }
+
     pub(crate) fn instrument(&self) -> InstrumentId {
         self.verified.manifest.mapping.instrument
+    }
+
+    pub(crate) fn instruments(&self) -> &[VerifiedInstrument] {
+        if self.delivery_scope.is_empty() {
+            std::slice::from_ref(&self.verified)
+        } else {
+            &self.delivery_scope
+        }
+    }
+
+    pub(crate) fn listing(&self, id: InstrumentId) -> anyhow::Result<&VerifiedInstrument> {
+        self.instruments()
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == id)
+            .context("instrument outside sandbox execution scope")
+    }
+
+    pub(crate) fn select(&self, id: InstrumentId) -> anyhow::Result<Self> {
+        let mut selected = self.clone();
+        if self.instrument() != id {
+            selected.verified = self.listing(id)?.clone();
+            selected.asset_wallet = Some(crate::accounts::delivery_asset(&selected.verified)?);
+        }
+        Ok(selected)
     }
 
     pub(crate) fn account_type(&self) -> AccountType {
@@ -690,6 +750,10 @@ impl ClassScope {
                     _ => {}
                 }
             }
+
+            if !self.delivery_scope.is_empty() {
+                current = self.select(order.instrument())?;
+            }
             reservation = reservation.combine(current.reservation(
                 order,
                 initial.lots_executed,
@@ -708,7 +772,7 @@ impl ClassScope {
         refresh: ClassRefresh,
     ) -> anyhow::Result<ClassCut> {
         owner.journal().require_consistent_executions()?;
-        let verified = std::slice::from_ref(&self.verified);
+        let verified = self.instruments();
         owner.verify_no_stops().await?;
         // A crash can leave two pending identities for one logical order.
         // Resolve them before summing reservations.
@@ -729,6 +793,7 @@ impl ClassScope {
             delivery_opening || (baseline.positions.is_empty() && baseline.executions.is_empty()),
             "non-delivery class opening history must be flat"
         );
+        let opening_positions = baseline.positions.clone();
         let opened_at = baseline.opened_at;
         let initial_cash = baseline.cash_nanos;
         let baseline_at = baseline.as_of;
@@ -753,12 +818,7 @@ impl ClassScope {
         // both its operation and fee IDs before matching local orders.
         let (opening, opening_units) = if delivery_opening {
             let prefix = operations.delivery_prefix(baseline, &mut matched_ids)?;
-            crate::history_recovery::verify_delivery_prefix(
-                baseline,
-                account,
-                prefix,
-                &self.verified,
-            )?;
+            crate::history_recovery::verify_delivery_prefix(baseline, account, prefix, verified)?;
             let opening = baseline.opening_execution_facts(account, verified)?;
             for fact in &opening {
                 anyhow::ensure!(
@@ -801,8 +861,9 @@ impl ClassScope {
                 .journal()
                 .order(request)
                 .context("missing scoped order intent")?;
+            let listing = self.listing(order.instrument())?;
             anyhow::ensure!(
-                order.instrument() == self.instrument()
+                listing.manifest.mapping.uid == order.uid()
                     && (order.instruction() != OrderInstruction::LimitFok
                         || matches!(
                             self.verified.manifest.family,
@@ -826,13 +887,7 @@ impl ClassScope {
             if observation.lots_executed == 0 {
                 continue;
             }
-            let proof = operations.proof(
-                &self.verified,
-                &self.book,
-                order,
-                observation,
-                operations_at,
-            )?;
+            let proof = operations.proof(listing, &self.book, order, observation, operations_at)?;
 
             for id in proof.operation_ids() {
                 anyhow::ensure!(
@@ -846,13 +901,8 @@ impl ClassScope {
                     .journal()
                     .stages(request)
                     .context("missing class order")?;
-                let (flow, stages) = proof.working_execution(
-                    account,
-                    order,
-                    observation,
-                    &self.verified,
-                    &retained,
-                )?;
+                let (flow, stages) =
+                    proof.working_execution(account, order, observation, listing, &retained)?;
                 working_venues.insert(VenueOrderId::new_checked(&observation.venue_order_id)?);
                 working_stages.push((request, stages));
                 executions.push(flow);
@@ -958,19 +1008,57 @@ impl ClassScope {
         .then(|| bond_basis(&executions, &self.book, posted_cash))
         .transpose()?;
         let ledger = exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
-        if let Some(asset) = self.asset_wallet {
-            ledger.verify_delivery_sale(self.instrument(), asset, reservation)?;
-        }
-        let (mut cash, mut units, fills) = ledger.single(self.instrument())?;
-
+        let mut totals = HashMap::new();
+        let (mut cash, mut units, fills) = if self.delivery_scope.is_empty() {
+            if let Some(asset) = self.asset_wallet {
+                ledger.verify_delivery_sale(self.instrument(), asset, reservation)?;
+            }
+            ledger.single(self.instrument())?
+        } else {
+            for item in verified {
+                let id = item.manifest.mapping.instrument;
+                let asset = crate::accounts::delivery_asset(item)?;
+                if matches!(reservation, ClassReservation::Deliver {asset: reserved, ..} if asset == reserved)
+                {
+                    ledger.verify_delivery_sale(id, asset, reservation)?;
+                }
+                let local = ledger.quantities.get(&id).copied().unwrap_or_default();
+                let external = opening_positions.get(&id).copied().unwrap_or_default();
+                totals.insert(
+                    id,
+                    local
+                        .checked_add(external)
+                        .context("delivery inventory overflow")?,
+                );
+            }
+            anyhow::ensure!(
+                ledger
+                    .quantities
+                    .keys()
+                    .chain(opening_positions.keys())
+                    .all(|id| totals.contains_key(id)),
+                "unscoped delivery inventory"
+            );
+            (
+                ledger.cash,
+                ledger
+                    .quantities
+                    .get(&self.instrument())
+                    .copied()
+                    .unwrap_or_default(),
+                ledger.fills,
+            )
+        };
         let local_units = units;
 
         if delivery_opening {
-            let trades: HashSet<_> = opening.iter().map(|fact| fact.trade_id).collect();
+            let trades: HashSet<_> = opening
+                .iter()
+                .map(|fact| (fact.instrument_id, fact.trade_id))
+                .collect();
             anyhow::ensure!(
-                fills
-                    .iter()
-                    .all(|fill| fill.ts_event > baseline_at && !trades.contains(&fill.trade_id)),
+                fills.iter().all(|fill| fill.ts_event > baseline_at
+                    && !trades.contains(&(fill.instrument_id, fill.trade_id))),
                 "local delivery fill overlaps opening history"
             );
 
@@ -1029,7 +1117,21 @@ impl ClassScope {
         // List recovery verifies the complete report against that exact read.
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
+        let balances = if self.delivery_scope.is_empty() {
+            self.verify_inventory(&after, cash, units, guarantee, reservation)?
+        } else {
+            let (balances, positions) = after.delivery_snapshot(account, verified)?;
+            anyhow::ensure!(
+                balances[0].total.as_decimal() == Decimal::try_from_i128_with_scale(cash, 9)?
+                    && positions.len() == totals.len()
+                    && positions
+                        .iter()
+                        .all(|report| totals.get(&report.instrument_id).copied()
+                            == Some(report.quantity.as_decimal())),
+                "delivery ledger differs from broker wallets"
+            );
+            balances
+        };
 
         if let Some(withdrawal) = withdrawal {
             withdrawal.verify_delivery_reservations(
@@ -1411,11 +1513,11 @@ fn exact_ledger(
         }
         fills.extend(settlement.fills);
     }
-    fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.trade_id));
+    fills.sort_unstable_by_key(|fill| (fill.ts_event, fill.instrument_id, fill.trade_id));
 
     for fill in &fills {
         anyhow::ensure!(
-            seen.insert(fill.trade_id),
+            seen.insert((fill.instrument_id, fill.trade_id)),
             "duplicate settlement trade identity"
         );
         let amount = fill.last_qty.as_decimal();
@@ -1677,6 +1779,7 @@ mod tests {
 
         if side == OrderSide::Sell {
             let scope = ClassScope {
+                delivery_scope: Arc::default(),
                 verified: verified.clone(),
                 book: book.clone(),
                 asset_wallet: None,
@@ -1741,6 +1844,7 @@ mod tests {
         let (mut verified, terms) = crate::orders::tests::bond_fixture();
         verified.manifest.family = InstrumentFamily::Future;
         let scope = ClassScope {
+            delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -1986,6 +2090,10 @@ mod tests {
         let sale = order("C", gold, OrderSide::Sell, 1, 9000, 2);
         let replay = |flows| exact_ledger(30_000_000_000_000, flows, InstrumentFamily::Currency);
         assert!(replay(vec![yuan.clone(), xau.clone(), sale]).is_err());
+        let mut same_number = xau.clone();
+        same_number.fills[0].trade_id = yuan.fills[0].trade_id;
+        assert!(replay(vec![yuan.clone(), same_number]).is_ok());
+        assert!(replay(vec![yuan.clone(), yuan.clone()]).is_err());
         let ledger = replay(vec![xau, yuan]).unwrap();
         assert_eq!(ledger.cash, 8_998_000_000_000);
         assert_eq!(ledger.quantities[&cny], Decimal::from(1000));
@@ -2069,6 +2177,7 @@ mod tests {
         };
         let future = family == InstrumentFamily::Future;
         let scope = ClassScope {
+            delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
@@ -2284,6 +2393,7 @@ mod tests {
         };
         let asset = Currency::from("CNY");
         let scope = ClassScope {
+            delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -2417,6 +2527,7 @@ mod tests {
                 json!({"instrument":{"currency":"rub","nominal":{"currency":"cny","units":"1"}}});
         }
         let scope = ClassScope {
+            delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),

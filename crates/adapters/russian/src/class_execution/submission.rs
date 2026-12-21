@@ -9,6 +9,7 @@ use crate::{
 };
 
 struct Snapshot {
+    other: HashMap<InstrumentId, Decimal>,
     delivery_entry: Option<OrderAny>,
     peers: Vec<OrderAny>,
     state: AccountState,
@@ -41,13 +42,8 @@ impl Snapshot {
             );
             peers.push(cache.try_order_owned(&peer_id)?);
         }
-        let positions = cache.positions(None, None, None, Some(&account), None);
-        anyhow::ensure!(
-            positions
-                .iter()
-                .all(|p| p.trader_id == cmd.trader_id && p.instrument_id == cmd.instrument_id),
-            "unscoped native class position"
-        );
+        let other = other_inventory(cache, cmd.trader_id, account, cmd.instrument_id)?;
+        let positions = cache.positions(None, Some(&cmd.instrument_id), None, Some(&account), None);
         let units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
 
         if matches!(
@@ -79,6 +75,7 @@ impl Snapshot {
             None
         };
         Ok(Self {
+            other,
             delivery_entry,
             peers,
             state: native
@@ -217,7 +214,11 @@ impl ClassExecutionClient {
             self.client.environment(),
             self.id,
             self.trader,
-            self.scope.instrument(),
+            self.scope
+                .listing(cmd.instrument_id)?
+                .manifest
+                .mapping
+                .instrument,
             cmd,
         )
     }
@@ -239,13 +240,14 @@ impl ClassExecutionClient {
         let cmd = commands.first_mut().context("empty class submission")?;
         anyhow::ensure!(
             cmd.trader_id == self.trader
-                && cmd.instrument_id == self.scope.instrument()
+                && self.scope.listing(cmd.instrument_id).is_ok()
                 && cmd.client_id.is_none_or(|id| id == self.id),
             "class command scope mismatch"
         );
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
+        let selected = self.scope.select(cmd.instrument_id)?;
         let snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
         let (release_id, entry, command_at) = if list {
             (None, None, cmd.ts_init)
@@ -310,7 +312,7 @@ impl ClassExecutionClient {
             ),
             command_at,
             client: self.client.clone(),
-            scope: self.scope.clone(),
+            scope: selected,
             admission: Arc::clone(&self.admission),
             account: self.account,
             id: self.id,
@@ -495,6 +497,7 @@ impl Batch {
             .reconcile(&self.client, owner, self.account, ClassRefresh::Current)
             .await?;
         snapshot.verify(&cut)?;
+        verify_other_inventory(&self.scope, &cut, &snapshot.other)?;
 
         if let Some(entry) = entry {
             verify_class_entry(entry, &cut.orders)?;

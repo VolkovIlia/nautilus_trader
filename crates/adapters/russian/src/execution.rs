@@ -1361,27 +1361,45 @@ impl SandboxOrderClient {
 
     pub(crate) async fn retain_delivery_baseline(
         &mut self,
-        instrument: &crate::provider::VerifiedInstrument,
+        instruments: &[crate::provider::VerifiedInstrument],
         book: Arc<TermsBook>,
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.client.environment() == Environment::Sandbox
-                && instrument.manifest.family == crate::provider::InstrumentFamily::Currency
+                && !instruments.is_empty()
+                && instruments
+                    .iter()
+                    .all(|item| item.manifest.family == crate::provider::InstrumentFamily::Currency)
                 && self.journal.requests().is_empty(),
             "delivery opening requires a sandbox journal without local orders"
         );
-        let universe =
-            crate::provider::TBankInstrumentUniverse::new(vec![instrument.manifest.clone()], book)?;
+        let universe = crate::provider::TBankInstrumentUniverse::new(
+            instruments
+                .iter()
+                .map(|item| item.manifest.clone())
+                .collect(),
+            book,
+        )?;
         let (id, history, verified) = self
             .client
             .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
             .await?;
-        let [current] = verified.as_slice() else {
-            anyhow::bail!("missing delivery reference");
-        };
-        instrument.check_execution_refresh(current)?;
+        anyhow::ensure!(
+            verified.len() == instruments.len(),
+            "missing delivery reference"
+        );
+
+        for instrument in instruments {
+            let current = verified
+                .iter()
+                .find(|item| {
+                    item.manifest.mapping.instrument == instrument.manifest.mapping.instrument
+                })
+                .context("missing delivery listing")?;
+            instrument.check_execution_refresh(current)?;
+        }
         history.opening_execution_facts(id, &verified)?;
         self.journal.retain_rest_spot_baseline(history)
     }

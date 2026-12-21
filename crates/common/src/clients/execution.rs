@@ -235,6 +235,12 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Whether this instrument accepts quantity-only cash fills pending final fees.
+    /// Multi-instrument clients must check membership in their verified account scope.
+    fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
+        self.deferred_cash_fill_instrument() == Some(instrument)
+    }
+
     /// Optional futures contract for quantity-only fills on a broker-reported margin account.
     /// Requires durable execution facts and native netting. The broker supplies collateral
     /// and cash balances independently of the trade notional.

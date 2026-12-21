@@ -187,8 +187,11 @@ impl ClassExecutionClient {
         derivative_recovery: bool,
     ) -> anyhow::Result<Self> {
         let rc = &config.reconciliation;
-        let [verified] = rc.instruments.as_slice() else {
-            anyhow::bail!("one verified instrument per sandbox class account");
+        let verified = ClassScope::validate_instruments(&rc.instruments)?;
+        let delivery_scope = if rc.instruments.len() == 1 {
+            Arc::default()
+        } else {
+            Arc::from(rc.instruments.clone())
         };
         anyhow::ensure!(
             (1..=100).contains(&rc.max_operation_pages)
@@ -250,6 +253,7 @@ impl ClassExecutionClient {
             client,
             owner: Arc::new(tokio::sync::Mutex::new(owner)),
             scope: ClassScope {
+                delivery_scope,
                 max_short_lots: None,
                 verified: verified.clone(),
                 book,
@@ -398,20 +402,32 @@ impl ClassExecutionClient {
 
     fn check_report_scope(&self, instrument: Option<InstrumentId>) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.connected && instrument.is_none_or(|id| id == self.scope.instrument()),
+            self.connected && instrument.is_none_or(|id| self.scope.listing(id).is_ok()),
             "disconnected or mismatched class report scope"
         );
         Ok(())
     }
 
-    fn position_report(&self, cut: &ClassCut) -> anyhow::Result<PositionStatusReport> {
-        reports::position_report(
-            self.account,
-            self.scope.instrument(),
-            self.scope.verified.manifest.mapping.size_precision,
-            cut.units,
-            cut.at,
-        )
+    fn position_reports(
+        &self,
+        cut: &ClassCut,
+        requested: Option<InstrumentId>,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.scope
+            .instruments()
+            .iter()
+            .filter(|item| requested.is_none_or(|id| id == item.manifest.mapping.instrument))
+            .map(|item| {
+                let mapping = &item.manifest.mapping;
+                reports::position_report(
+                    self.account,
+                    mapping.instrument,
+                    mapping.size_precision,
+                    scoped_units(&self.scope, cut, item)?,
+                    cut.at,
+                )
+            })
+            .collect()
     }
 
     async fn verified_cut(&self) -> anyhow::Result<ClassCut> {
@@ -805,6 +821,68 @@ fn verify_delivery_opening(
     Ok(())
 }
 
+fn other_inventory(
+    cache: &Cache,
+    trader: TraderId,
+    account: AccountId,
+    selected: InstrumentId,
+) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
+    let mut other = HashMap::new();
+
+    for position in cache.positions(None, None, None, Some(&account), None) {
+        anyhow::ensure!(
+            position.trader_id == trader,
+            "unscoped native class position"
+        );
+
+        if position.instrument_id != selected {
+            let units = other.entry(position.instrument_id).or_insert(Decimal::ZERO);
+            *units = units
+                .checked_add(position.signed_qty)
+                .context("class inventory overflow")?;
+        }
+    }
+    Ok(other)
+}
+
+fn verify_other_inventory(
+    scope: &ClassScope,
+    cut: &ClassCut,
+    other: &HashMap<InstrumentId, Decimal>,
+) -> anyhow::Result<()> {
+    for id in other.keys() {
+        scope.listing(*id)?;
+    }
+
+    for item in scope.instruments() {
+        let id = item.manifest.mapping.instrument;
+        if id != scope.instrument() {
+            anyhow::ensure!(
+                scoped_units(scope, cut, item)? == other.get(&id).copied().unwrap_or_default(),
+                "other delivery position changed before command"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn scoped_units(
+    scope: &ClassScope,
+    cut: &ClassCut,
+    item: &VerifiedInstrument,
+) -> anyhow::Result<Decimal> {
+    if scope.delivery_scope.is_empty() {
+        return Ok(cut.units);
+    }
+    let asset = crate::accounts::delivery_asset(item)?;
+    let balance = cut
+        .balances
+        .iter()
+        .find(|row| row.currency == asset)
+        .context("missing native delivery wallet")?;
+    Ok(balance.total.as_decimal())
+}
+
 fn native_inventory(
     cache: &CacheView,
     scope: &ClassScope,
@@ -850,22 +928,46 @@ fn native_inventory(
     }
     let positions = cache.positions(None, None, None, Some(&account), None);
     anyhow::ensure!(
-        positions
-            .iter()
-            .all(|position| position.trader_id == trader
-                && position.instrument_id == scope.instrument()),
+        positions.iter().all(|position| position.trader_id == trader
+            && scope.listing(position.instrument_id).is_ok()),
         "unscoped native position"
     );
+    let mut units = Decimal::ZERO;
 
-    if !cut.opening.is_empty() {
-        let id = nautilus_common::cache::external_netting_position_id(scope.instrument(), account);
-        let external = cache
-            .position(&id)
-            .context("missing delivery opening position")?;
-        verify_delivery_opening(&external, trader, &cut.opening)?;
+    for item in scope.instruments() {
+        let instrument = item.manifest.mapping.instrument;
+        let facts: Vec<_> = cut
+            .opening
+            .iter()
+            .filter(|fact| fact.instrument_id == instrument)
+            .cloned()
+            .collect();
+
+        if !facts.is_empty() {
+            let id = nautilus_common::cache::external_netting_position_id(instrument, account);
+            let external = cache
+                .position(&id)
+                .context("missing delivery opening position")?;
+            verify_delivery_opening(&external, trader, &facts)?;
+        }
+        let held = positions
+            .iter()
+            .filter(|position| position.instrument_id == instrument)
+            .try_fold(Decimal::ZERO, |sum, position| {
+                sum.checked_add(position.signed_qty)
+            })
+            .context("delivery inventory overflow")?;
+
+        if instrument == scope.instrument() {
+            units = held;
+        } else {
+            anyhow::ensure!(
+                held == scoped_units(scope, cut, item)?,
+                "native delivery position differs from broker operations"
+            );
+        }
     }
 
-    let units: Decimal = positions.iter().map(|position| position.signed_qty).sum();
     if let Some(delivery) = &cut.delivery {
         let mut settled = positions.iter().filter(|position| position.is_settled());
         let closed = settled.next();
@@ -1306,12 +1408,19 @@ impl ExecutionClient for ClassExecutionClient {
         true
     }
     fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
-        (!self.derivative_recovery
+        (self.scope.delivery_scope.is_empty()
+            && !self.derivative_recovery
             && matches!(
                 self.scope.verified.manifest.family,
                 InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
             ))
         .then_some(self.scope.instrument())
+    }
+    fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
+        self.deferred_cash_fill_instrument() == Some(instrument)
+            || (!self.derivative_recovery
+                && !self.scope.delivery_scope.is_empty()
+                && self.scope.listing(instrument).is_ok())
     }
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
         (!self.derivative_recovery
@@ -1319,10 +1428,10 @@ impl ExecutionClient for ClassExecutionClient {
             .then_some(self.scope.instrument())
     }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
-        instrument == self.scope.instrument()
+        self.scope.listing(instrument).is_ok()
     }
     fn provides_bulk_position_coverage(&self, instrument: InstrumentId) -> bool {
-        instrument == self.scope.instrument()
+        self.scope.listing(instrument).is_ok()
     }
     fn settles_contract_expirations(&self) -> bool {
         true
@@ -1358,7 +1467,7 @@ impl ExecutionClient for ClassExecutionClient {
         let journal = owner.journal();
         Ok(order.trader_id() == self.trader
             && report.account_id == self.account
-            && report.instrument_id == self.scope.instrument()
+            && self.scope.listing(report.instrument_id).is_ok()
             && journal.modify_undispatched(
                 order.client_order_id(),
                 report.venue_order_id,
@@ -1376,7 +1485,7 @@ impl ExecutionClient for ClassExecutionClient {
         let journal = owner.journal();
         Ok(order.trader_id() == self.trader
             && report.account_id == self.account
-            && report.instrument_id == self.scope.instrument()
+            && self.scope.listing(report.instrument_id).is_ok()
             && journal.cancel_undispatched(
                 order.client_order_id(),
                 report.venue_order_id,
@@ -1497,13 +1606,37 @@ impl ExecutionClient for ClassExecutionClient {
             "sandbox settlement currency must be RUB"
         );
         self.scope.asset_wallet = definition.asset_wallet;
+        let mut native = vec![definition.instrument];
+        if !self.scope.delivery_scope.is_empty() {
+            let mut verified = vec![self.scope.verified.clone()];
+            for prior in self.scope.delivery_scope.iter().skip(1) {
+                let current = prior.refreshed(&self.client, &self.scope.book).await?;
+                let peer = live_instruments::current_definition(
+                    &self.client,
+                    &current,
+                    &self.scope.book,
+                    live_instruments::DefinitionPurpose::Execution {
+                        max_age_ns: self.scope.max_age_ns,
+                    },
+                )
+                .await?;
+                anyhow::ensure!(
+                    peer.instrument.quote_currency() == Currency::RUB()
+                        && peer.asset_wallet == Some(crate::accounts::delivery_asset(&current)?),
+                    "invalid sandbox delivery wallet"
+                );
+                native.push(peer.instrument);
+                verified.push(current);
+            }
+            self.scope.delivery_scope = verified.into();
+        }
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
             access.full_access,
             "sandbox class account lacks full access"
         );
-        let verified = std::slice::from_ref(&self.scope.verified);
+        let verified = self.scope.instruments();
         {
             let cache = self.cache.try_borrow()?;
             verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
@@ -1517,7 +1650,7 @@ impl ExecutionClient for ClassExecutionClient {
             );
             owner
                 .retain_delivery_baseline(
-                    &self.scope.verified,
+                    verified,
                     Arc::clone(&self.scope.book),
                     self.scope.max_age_ns,
                     self.scope.max_pages,
@@ -1537,7 +1670,7 @@ impl ExecutionClient for ClassExecutionClient {
                     let raw = self.client.order_state(query).await?;
                     let order = crate::history_recovery::verify_order(
                         execution,
-                        &self.scope.verified,
+                        self.scope.listing(execution.instrument_id)?,
                         raw,
                         false,
                         false,
@@ -1587,7 +1720,7 @@ impl ExecutionClient for ClassExecutionClient {
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases =
             crate::recovery::InterruptedReleases::capture(&cache, self.id, self.trader, |id| {
-                id == self.scope.instrument()
+                self.scope.listing(id).is_ok()
             });
 
         if cache.account(&self.account).is_none() {
@@ -1598,8 +1731,10 @@ impl ExecutionClient for ClassExecutionClient {
             let positions = if cut.opening.is_empty() {
                 Vec::new()
             } else {
-                let instruments =
-                    HashMap::from([(definition.instrument.id(), definition.instrument.clone())]);
+                let instruments = native
+                    .iter()
+                    .map(|item| (item.id(), item.clone()))
+                    .collect();
                 owner
                     .journal()
                     .rest_spot_baseline()
@@ -1609,12 +1744,14 @@ impl ExecutionClient for ClassExecutionClient {
             };
             self.startup = Some(ExecutionStartupAccount {
                 account,
-                instruments: vec![definition.instrument],
+                instruments: native,
                 positions,
             });
         } else {
             anyhow::ensure!(
-                cache.instrument(&self.scope.instrument()).is_some(),
+                native
+                    .iter()
+                    .all(|item| cache.instrument(&item.id()).is_some()),
                 "retained native instrument missing"
             );
         }
@@ -1726,10 +1863,11 @@ impl ExecutionClient for ClassExecutionClient {
         let mut owner = self.owner.lock().await;
         let request = owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
         anyhow::ensure!(
-            owner
-                .journal()
-                .order(request)
-                .is_some_and(|order| order.instrument() == self.scope.instrument()),
+            owner.journal().order(request).is_some_and(|order| self
+                .scope
+                .listing(order.instrument())
+                .is_ok()
+                && cmd.instrument_id.is_none_or(|id| id == order.instrument())),
             "retained order outside class scope"
         );
         Ok(Some(owner.recover_report(self.account, request).await?))
@@ -1749,7 +1887,7 @@ impl ExecutionClient for ClassExecutionClient {
         anyhow::ensure!(
             reports
                 .iter()
-                .all(|row| row.instrument_id == self.scope.instrument()),
+                .all(|row| self.scope.listing(row.instrument_id).is_ok()),
             "retained order outside class scope"
         );
         Ok(reports)
@@ -1760,7 +1898,7 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        reports::validate_fill_query(&cmd, std::slice::from_ref(&self.scope.verified))?;
+        reports::validate_fill_query(&cmd, self.scope.instruments())?;
         let mut cut = self.cut().await?;
         anyhow::ensure!(
             cmd.venue_order_id.is_none_or(|id| cut
@@ -1779,8 +1917,8 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        reports::validate_position_query(cmd, std::slice::from_ref(&self.scope.verified))?;
-        Ok(vec![self.position_report(&self.cut().await?)?])
+        reports::validate_position_query(cmd, self.scope.instruments())?;
+        self.position_reports(&self.cut().await?, cmd.instrument_id)
     }
 
     async fn generate_retained_execution_facts(
@@ -1841,7 +1979,7 @@ impl ExecutionClient for ClassExecutionClient {
         if !cut.opening.is_empty() {
             status.set_report_window(Some(cut.opening_at), true);
         }
-        status.add_position_reports(vec![self.position_report(&cut)?]);
+        status.add_position_reports(self.position_reports(&cut, None)?);
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
         status.set_option_deliveries(cut.delivery.into_iter().collect());
@@ -1879,7 +2017,7 @@ impl ExecutionClient for ClassExecutionClient {
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
         anyhow::ensure!(
-            cmd.instrument_id == self.scope.instrument()
+            self.scope.listing(cmd.instrument_id).is_ok()
                 && cmd.trader_id == self.trader
                 && cmd.client_id.is_none_or(|id| id == self.id)
                 && cmd.params.is_none(),
@@ -2082,12 +2220,17 @@ impl ClassExecutionClient {
             "derivative recovery is read-only"
         );
 
+        let instrument = commands
+            .first()
+            .context("missing cancel target")?
+            .instrument_id;
+        self.scope.listing(instrument)?;
         validate_cancel_targets(
             &self.cache,
             self.id,
             self.account,
             self.trader,
-            self.scope.instrument(),
+            instrument,
             &commands,
         )?;
         let list = {
@@ -2144,7 +2287,8 @@ impl ClassExecutionClient {
                             owner
                                 .journal()
                                 .order(request)
-                                .is_some_and(|item| item.instrument() == scope.instrument()),
+                                .is_some_and(|item| item.instrument() == cached.instrument_id()
+                                    && scope.listing(item.instrument()).is_ok()),
                             "retained order outside class scope"
                         );
                         vec![ClassPublication::Query(request, cached)]
@@ -2419,9 +2563,8 @@ async fn prepare(
     )?;
 
     if verified.manifest.family == InstrumentFamily::Currency {
-        let [rub, delivery] = cut.balances.as_slice() else {
-            anyhow::bail!("expected settlement and delivery wallets");
-        };
+        let (rub, delivery) =
+            delivery_wallets(&cut.balances, crate::accounts::delivery_asset(&verified)?)?;
         let preview = client.delivery_order_estimate(&order, terms).await?;
         verify_delivery_budget(&order, &verified, terms, &preview)?;
         preview.verify_delivery_coverage(&order, rub.free, delivery.free.as_decimal())?;
@@ -2711,6 +2854,23 @@ fn replacement_delivery_units(
         .context("delivery replacement units overflow")
 }
 
+fn delivery_wallets(
+    balances: &[AccountBalance],
+    asset: Currency,
+) -> anyhow::Result<(&AccountBalance, &AccountBalance)> {
+    let rub = balances
+        .first()
+        .filter(|row| row.currency == Currency::RUB())
+        .context("missing settlement wallet")?;
+    let mut matched = balances.iter().filter(|row| row.currency == asset);
+    let delivery = matched.next().context("missing delivery wallet")?;
+    anyhow::ensure!(
+        asset != rub.currency && matched.next().is_none(),
+        "ambiguous delivery wallet"
+    );
+    Ok((rub, delivery))
+}
+
 fn verify_deliverable_replacement(
     revised: &PreparedOrder,
     verified: &VerifiedInstrument,
@@ -2719,15 +2879,10 @@ fn verify_deliverable_replacement(
     balances: &[AccountBalance],
     units: Decimal,
 ) -> anyhow::Result<()> {
-    let [rub, delivery] = balances else {
-        anyhow::bail!("expected settlement and delivery wallets");
-    };
+    let (rub, delivery) = delivery_wallets(balances, asset)?;
     let nominal = live_instruments::money(&verified.source["instrument"]["nominal"], asset)?;
     anyhow::ensure!(
         verified.manifest.family == InstrumentFamily::Currency
-            && asset != Currency::RUB()
-            && rub.currency == Currency::RUB()
-            && delivery.currency == asset
             && delivery.total.as_decimal() == units
             && matches!(terms.money.quotation,
                 QuoteConvention::CurrencyPerQuoteNominal { quote_nominal }
@@ -2984,7 +3139,11 @@ impl ClassPublication {
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<()> {
         let request = self.request();
-        let facts = journal.class_execution_facts(request, &scope.verified, &scope.book)?;
+        let facts = journal.class_execution_facts(
+            request,
+            scope.listing(report.instrument_id)?,
+            &scope.book,
+        )?;
 
         if let Self::Query(_, order) = self {
             crate::recovery::verify_active_fact_prefix(order, order.trader_id(), &report, &facts)?;
@@ -5142,6 +5301,7 @@ mod tests {
         )
         .unwrap();
         let scope = ClassScope {
+            delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -5865,6 +6025,140 @@ mod tests {
         assert_eq!(settlement.fills.len(), 1);
         assert_eq!(settlement.fills[0].last_qty, Quantity::from(size));
         assert_eq!(settlement.fills[0].last_px.as_decimal(), Decimal::from(100));
+    }
+
+    #[tokio::test]
+    async fn delivery_basket_routes_each_wallet_and_replays_shared_trade_numbers() {
+        use nautilus_common::clock::VirtualClock;
+
+        use crate::{
+            execution_client::TBankReconciliationConfig, order_journal::OrderJournal,
+            orders::BrokerOrderObservation,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut instruments = Vec::new();
+        let mut terms = Vec::new();
+        let mut operations = Vec::new();
+        let mut settlements = Vec::new();
+
+        for (symbol, code, lots) in [
+            ("GLDRUB_TOM-CETS.MOEX", "xau", 1_u32),
+            ("CNYRUB_TOM-CETS.MOEX", "cny", 1000),
+        ] {
+            let (mut item, mut dated) = crate::orders::tests::fixture();
+            item.manifest.family = InstrumentFamily::Currency;
+            item.manifest.mapping.instrument = InstrumentId::from(symbol);
+            item.manifest.mapping.uid = code.into();
+            item.manifest.mapping.lot_size = lots;
+            item.manifest.position_uid = format!("position-{code}");
+            item.source =
+                json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":"1"}}});
+            item.terms_id = code.into();
+            dated.id = item.terms_id.clone();
+            dated.instrument = item.manifest.mapping.instrument;
+            dated.money.lot_size = Decimal::from(lots);
+            dated.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::ONE,
+            };
+            let request = UUID4::new();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(code),
+                &item,
+                &dated,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(lots),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let obs = BrokerOrderObservation::decode(&order, json!({
+                "orderId":code, "orderRequestId":request.to_string(),"instrumentUid":code,
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsRequested":"1",
+                "lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "executedCommission":{"currency":"rub","units":"0"}
+            }),20.into()).unwrap();
+            journal.admit_submit(order).unwrap();
+            journal.observe(obs).unwrap();
+            let row = json!({
+                "id":code,"brokerAccountId":"account","instrumentUid":code,"positionUid":item.manifest.position_uid,
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+                "quantity":lots.to_string(),"quantityDone":lots.to_string(),"quantityRest":"0",
+                "commission":{"currency":"rub","units":"0"},"payment":{"currency":"rub","units":(-100*i64::from(lots)).to_string()},
+                "tradesInfo":{"trades":[{"num":"42","quantity":lots.to_string(),
+                    "date":"1970-01-01T00:00:00.000000013Z","price":{"currency":"rub","units":"100"}}]}
+            });
+            settlements.push((
+                request,
+                reports::SandboxSettlementEvidence::new(&item, &dated, row.clone(), None).unwrap(),
+            ));
+            operations.push(row);
+            instruments.push(item);
+            terms.push(dated);
+        }
+        journal.retain_sandbox_settlements(settlements).unwrap();
+        drop(journal);
+        let mut config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments,
+            },
+            terms,
+            max_age_ns: 100,
+        };
+        let fills = config.replay_settled_fills(operations.clone()).unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_ne!(fills[0].instrument_id, fills[1].instrument_id);
+        assert_eq!(fills[0].trade_id, fills[1].trade_id);
+        let create = |config: &TBankSandboxExecutionConfig| {
+            ClassExecutionClient::new(
+                ClientId::from("TBANK"),
+                TraderId::from("TESTER-001"),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+                config,
+                false,
+            )
+        };
+        let client = create(&config).unwrap();
+        let second = config.reconciliation.instruments[1]
+            .manifest
+            .mapping
+            .instrument;
+        assert!(client.supports_deferred_cash_fill(second));
+        assert!(client.provides_bulk_position_coverage(second));
+        assert_eq!(
+            client.scope.select(second).unwrap().asset_wallet,
+            Some(Currency::from("CNY"))
+        );
+        let outside = InstrumentId::from("OTHER.MOEX");
+        assert!(!client.supports_deferred_cash_fill(outside));
+        assert!(client.scope.select(outside).is_err());
+        drop(client);
+        config.reconciliation.instruments.reverse();
+        assert_eq!(
+            config
+                .replay_settled_fills(operations.clone())
+                .unwrap()
+                .len(),
+            2
+        );
+        config.reconciliation.instruments[1].source["instrument"]["nominal"]["currency"] =
+            json!("cny");
+        assert!(create(&config).is_err());
+        assert!(config.replay_settled_fills(operations.clone()).is_err());
+        config.reconciliation.instruments.pop();
+        assert!(config.replay_settled_fills(operations).is_err());
     }
 
     #[tokio::test]

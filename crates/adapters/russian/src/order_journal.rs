@@ -284,7 +284,7 @@ pub struct OrderJournal {
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
     retained_dividends: Vec<DividendPosting>,
     retained_transfers: Option<Vec<CashTransferPosting>>,
-    settlement_trades: HashSet<String>,
+    settlement_trades: HashSet<(InstrumentId, String)>,
     settlement_operations: HashSet<String>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
@@ -1389,6 +1389,7 @@ impl OrderJournal {
         let mut trades = HashSet::new();
         let mut operations = HashSet::new();
         let mut instrument = None;
+        let delivery = rows.iter().all(|row| row.evidence.is_delivery());
 
         for row in rows {
             let entry = self
@@ -1399,8 +1400,9 @@ impl OrderJournal {
                 self.production_instrument.is_none()
                     && self.clients.get(&entry.order.client_order_id()) == Some(&row.request_id)
                     && requests.insert(row.request_id)
-                    && *instrument.get_or_insert(entry.order.instrument())
-                        == entry.order.instrument()
+                    && (delivery
+                        || *instrument.get_or_insert(entry.order.instrument())
+                            == entry.order.instrument())
                     && entry.settlement.is_none()
                     && entry.costs.is_none(),
                 "invalid sandbox settlement scope"
@@ -1412,8 +1414,9 @@ impl OrderJournal {
             )?;
 
             for trade in row.evidence.validated_trade_ids() {
+                let key = (entry.order.instrument(), trade.to_owned());
                 anyhow::ensure!(
-                    !self.settlement_trades.contains(trade) && trades.insert(trade),
+                    !self.settlement_trades.contains(&key) && trades.insert(key),
                     "duplicate settlement trade identity"
                 );
             }
@@ -1429,8 +1432,12 @@ impl OrderJournal {
     }
 
     fn install_settlement(&mut self, row: SettlementRow) {
-        self.settlement_trades
-            .extend(row.evidence.validated_trade_ids().map(str::to_owned));
+        let instrument = self.entries[&row.request_id].order.instrument();
+        self.settlement_trades.extend(
+            row.evidence
+                .validated_trade_ids()
+                .map(|trade| (instrument, trade.to_owned())),
+        );
         self.settlement_operations
             .extend(row.evidence.operation_ids().map(str::to_owned));
         self.entries
