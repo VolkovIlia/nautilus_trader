@@ -231,6 +231,33 @@ fn verify_derivative_margin(
     Ok(derivative)
 }
 
+// A cash history may include untraded contracts for market observation.
+// Contract-only observers retain their stricter flat account requirement.
+fn verify_flat_contracts(
+    inventory: &AccountObservation,
+    verified: &[VerifiedInstrument],
+) -> anyhow::Result<()> {
+    let securities = verified
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+            )
+        })
+        .map(|item| item.manifest.mapping.instrument)
+        .collect::<std::collections::HashSet<_>>();
+    anyhow::ensure!(
+        inventory
+            .holdings
+            .iter()
+            .all(|h| securities.contains(&h.instrument))
+            && (!securities.is_empty() || inventory.reported_cash_exposure_rub_nanos == Some(0)),
+        "cash observation requires flat derivative positions"
+    );
+    Ok(())
+}
+
 fn verify_no_variation_margin(portfolio: &Value) -> anyhow::Result<()> {
     for name in ["totalVarMargin", "totalVarMarginSettled"] {
         if let Some(value) = portfolio.get(name) {
@@ -462,9 +489,7 @@ impl TBankClient {
         history_recovery::ReconciledSpotHistory,
         Vec<VerifiedInstrument>,
     )> {
-        let verified = self
-            .verify_production_cash_instruments(manifests, book)
-            .await?;
+        let verified = self.verify_cash_inventory(manifests, book, true).await?;
         let before = self
             .production_cash_cut(account, &verified, max_age_ns)
             .await?;
@@ -686,6 +711,22 @@ impl TBankClient {
         manifests: &[InstrumentManifest],
         book: &TermsBook,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        self.verify_cash_inventory(manifests, book, false).await
+    }
+
+    async fn verify_cash_inventory(
+        &self,
+        manifests: &[InstrumentManifest],
+        book: &TermsBook,
+        history: bool,
+    ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        let with_contracts = history
+            && manifests.iter().any(|m| {
+                matches!(
+                    m.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                )
+            });
         anyhow::ensure!(
             self.environment() == Environment::Production,
             "production endpoint required"
@@ -696,7 +737,11 @@ impl TBankClient {
                 matches!(
                     manifest.family,
                     InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-                ),
+                ) || with_contracts
+                    && matches!(
+                        manifest.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    ),
                 "unsupported production cash instrument"
             );
             let instrument = self.verify_instrument(manifest, book).await?;
@@ -819,11 +864,7 @@ impl TBankClient {
         )?;
 
         if derivative {
-            anyhow::ensure!(
-                inventory.holdings.is_empty()
-                    && inventory.reported_cash_exposure_rub_nanos == Some(0),
-                "production derivative observation requires a flat RUB portfolio"
-            );
+            verify_flat_contracts(&inventory, verified)?;
         }
         let started_at = now();
         let limits = self
@@ -1243,6 +1284,47 @@ mod tests {
         );
         response["extraBond"]["aciValue"]["nano"] = json!(340_000_000);
         assert!(verify_estimate(&order, response, OrderFunding::OwnFunds, 9).is_err());
+    }
+
+    #[rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn cash_history_rejects_contract_holdings_in_a_mixed_provider(
+        #[case] family: InstrumentFamily,
+    ) {
+        let (mut share, _) = crate::orders::tests::fixture();
+        share.manifest.family = InstrumentFamily::Share;
+        let mut contract = share.clone();
+        contract.manifest.family = family;
+        contract.manifest.mapping.instrument = InstrumentId::from("OTHER.MOEX");
+        contract.manifest.mapping.uid = "other".into();
+        contract.manifest.position_uid = "other-position".into();
+        let listings = [share, contract];
+        let window = |a: u64, b: u64| ObservationWindow {
+            started_at: a.into(),
+            received_at: b.into(),
+        };
+        let mut inventory = accounts::decode(
+            "account",
+            json!({"accountId":"account"}),
+            json!({"accountId":"account","positions":[]}),
+            &listings,
+            (window(1, 2), window(3, 4)),
+        )
+        .unwrap();
+        inventory.holdings.push(accounts::Holding {
+            instrument: listings[0].manifest.mapping.instrument,
+            uid: "uid".into(),
+            position_uid: "pos".into(),
+            terms_id: "terms".into(),
+            quantity: 1,
+            unblocked: 1,
+            blocked: 0,
+        });
+        verify_flat_contracts(&inventory, &listings).unwrap();
+        assert!(verify_flat_contracts(&inventory, &listings[1..]).is_err());
+        inventory.holdings[0].instrument = listings[1].manifest.mapping.instrument;
+        assert!(verify_flat_contracts(&inventory, &listings).is_err());
     }
 
     #[rstest]

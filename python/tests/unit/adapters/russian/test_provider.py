@@ -1696,6 +1696,10 @@ async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
             await client.moex_account_instruments("account", max_age_ns=age)
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.derivative_snapshot("../other", provider)
+
+    for pages in (0, 101):
+        with pytest.raises(RuntimeError, match="invalid operation page budget"):
+            await client.moex_account_instruments("account", history_max_pages=pages)
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.moex_account_instruments("../other")
     with pytest.raises(RuntimeError, match="invalid or duplicate MOEX instrument"):

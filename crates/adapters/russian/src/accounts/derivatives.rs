@@ -7,7 +7,7 @@ use nautilus_model::{enums::AccountType, events::AccountState};
 
 use super::*;
 
-fn inventory_selection(
+pub(super) fn inventory_selection(
     account: &str,
     portfolio: &Portfolio,
     requested: &[(InstrumentFamily, InstrumentId)],
@@ -23,17 +23,7 @@ fn inventory_selection(
         if row.instrument_type == "currency" && row.ticker == "RUB000UTSTOM" {
             continue;
         }
-        let family = [
-            InstrumentFamily::Share,
-            InstrumentFamily::Fund,
-            InstrumentFamily::Currency,
-            InstrumentFamily::Bond,
-            InstrumentFamily::Future,
-            InstrumentFamily::Option,
-        ]
-        .into_iter()
-        .find(|&family| family_name(family) == row.instrument_type)
-        .context("unsupported portfolio instrument family")?;
+        let family = super::discovery::account_family(&row.instrument_type)?;
         segment(&row.ticker)?;
         segment(&row.class_code)?;
         let id = format!("{}-{}.MOEX", row.ticker, row.class_code).parse::<InstrumentId>()?;
@@ -73,52 +63,8 @@ impl TBankClient {
         requested: &[(InstrumentFamily, InstrumentId)],
         max_age_ns: u64,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
-        let id = self.scoped_account(account)?;
-        let mut ids = HashSet::new();
-        anyhow::ensure!(
-            requested
-                .iter()
-                .all(|(_, id)| id.venue.as_str() == "MOEX" && ids.insert(*id)),
-            "invalid or duplicate MOEX instrument"
-        );
-        anyhow::ensure!(
-            (1..=120_000_000_000).contains(&max_age_ns),
-            "invalid inventory observation budget"
-        );
-        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let raw = self.read_inventory(account).await?;
-            let portfolio = Portfolio::deserialize(&raw.portfolio)?;
-            let selection = inventory_selection(account, &portfolio, requested)?;
-            let universe = self.moex_instruments(&selection).await?;
-            universe.check_position_scope()?;
-            let verified = universe.verify_all(self).await?;
-
-            for row in &portfolio.positions {
-                if row.instrument_type == "currency" && row.ticker == "RUB000UTSTOM" {
-                    continue;
-                }
-                let instrument = universe.id_by_uid(&row.instrument_uid)?;
-                anyhow::ensure!(
-                    universe.position_uid(instrument)? == row.position_uid
-                        && instrument.symbol.as_str()
-                            == format!("{}-{}", row.ticker, row.class_code),
-                    "portfolio identity differs from broker listing"
-                );
-            }
-            let before = decode(
-                account,
-                raw.positions,
-                raw.portfolio,
-                &verified,
-                raw.windows,
-            )?;
-            let after = self.account_observation(account, &verified).await?;
-            before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
-            after.security_position_reports(id, &verified, None)?;
-            Ok(universe)
-        })
-        .await
-        .context("account discovery timed out")?
+        self.discover_account(account, requested, max_age_ns, None)
+            .await
     }
 
     /// Return the verified RUB wallet and signed positions of a quiet derivative account.

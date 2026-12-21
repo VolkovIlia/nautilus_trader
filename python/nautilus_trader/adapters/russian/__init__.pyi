@@ -343,6 +343,7 @@ class TBankHistoryClient:
         selections: typing.Sequence[tuple[str, model.InstrumentId]] | None = None,
         *,
         max_age_ns: int = ...,
+        history_max_pages: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_instruments(
         self,

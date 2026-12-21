@@ -3242,6 +3242,34 @@ balance, reports = await client.derivative_snapshot(
 )
 ```
 
+For a cash history audit, include closed positions by passing
+`history_max_pages` (1 to 100). Rust exposes
+`TBankClient::moex_account_history_instruments`. The client scans executed
+purchases and sales since account opening. Requested listings come first,
+then previously traded listings sorted by native ID, then remaining holdings.
+It checks each trade listing against the current UID, position UID, family,
+ticker, board and supplied FIGI. Incomplete pagination, delisted instruments
+without a current definition and changed identities prevent discovery.
+Keep the original provider snapshot for dated terms and expired contracts.
+Discovery alone grants no execution permissions and creates no fills.
+The production cash audit also accepts extra untraded futures and options
+in a securities provider. Open contracts, nonzero variation margin or
+derivative executions prevent a cash-only reconciliation.
+
+```python
+provider = await client.moex_account_instruments(
+    account,
+    history_max_pages=25,
+    max_age_ns=110_000_000_000,
+)
+audit = await client.audit_production_cash_history(
+    provider,
+    account,
+    max_pages=25,
+    max_age_ns=110_000_000_000,
+)
+```
+
 Rust's `TBankClient::derivative_snapshot` and the Python method above
 return one native RUB balance and a signed position report per listing.
 The account may hold shares, funds, bonds, futures and options. Include

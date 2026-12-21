@@ -1033,22 +1033,33 @@ impl PyTBankHistoryClient {
     }
 
     /// Discover current holdings and optional additional MOEX listings in one verified provider.
+    /// Set `history_max_pages` to include purchases and sales since account opening.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
-    #[pyo3(signature = (account, selections=None, *, max_age_ns=30_000_000_000))]
+    #[pyo3(signature = (account, selections=None, *, max_age_ns=30_000_000_000, history_max_pages=None))]
     fn moex_account_instruments<'py>(
         &self,
         py: Python<'py>,
         account: String,
         selections: Option<Vec<(String, InstrumentId)>>,
         max_age_ns: u64,
+        history_max_pages: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let selections = parse_selections(selections.unwrap_or_default())?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let universe = client
-                .moex_account_instruments(&account, &selections, max_age_ns)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let universe = match history_max_pages {
+                Some(pages) => {
+                    client
+                        .moex_account_history_instruments(&account, &selections, max_age_ns, pages)
+                        .await
+                }
+                None => {
+                    client
+                        .moex_account_instruments(&account, &selections, max_age_ns)
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
         })
     }
