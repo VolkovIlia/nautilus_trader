@@ -1283,6 +1283,21 @@ time. The schedule supplies accrued interest per security in settlement
 currency. Executable clean prices still come from historical L3 depth.
 The interval grants no trading permission and cannot extend a DAY order.
 
+### Ownership checks for reducing orders
+
+On the standard RiskEngine route, a reduce-only exit in the reducing
+state must identify an open position for the same trader, strategy,
+account and instrument. The submitted quantity uses instrument units
+and cannot exceed the position. The execution client must agree with
+the order's cached route when one exists. Omitting the client uses the
+venue route or its default.
+
+The same checks apply to the exit exception when a required cache writer
+is unavailable. A released stop is checked against the market or limit
+order produced by OrderEmulator. Unavailable execution streams still
+block submission. The broker adapter can impose additional reconciliation
+requirements.
+
 ### DAY limits across mixed replay and cash execution
 
 For standalone DAY orders, the same Rust or Python strategy can omit the

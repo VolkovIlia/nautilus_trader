@@ -111,6 +111,7 @@ from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
+from nautilus_trader.model import TradingState
 from nautilus_trader.model import TriggerType
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -4563,6 +4564,92 @@ def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: b
         account = engine.cache.account_for_venue(equity.id.venue)
         assert account.balance_total(rub).as_decimal() == Decimal(3020)
         assert account.balance_locked(rub).as_decimal() == 0
+    finally:
+        engine.dispose()
+
+
+class _ReducingExit(Strategy):
+    instrument_id: InstrumentId
+    owner: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        opening = quote.ts_event == 1000
+        # The second strategy tries to close the first strategy's position before its owner exits.
+        if self.owner != (quote.ts_event in (1000, 3000)):
+            return
+
+        position_id = None if opening else self.cache.positions_open()[0].id
+        order = self.order_factory.market(
+            instrument_id=self.instrument_id,
+            order_side=OrderSide.BUY if opening else OrderSide.SELL,
+            quantity=Quantity.from_int(20),
+            reduce_only=not opening,
+        )
+        self.submit_order(order, position_id=position_id, client_id=ClientId("MOEX"))
+
+
+@pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
+def test_reducing_exit_requires_position_owner(oms_type: OmsType) -> None:
+    """
+    Reject a foreign exit and let the owner close the same position in reducing mode.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=oms_type,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+
+        for tag in ("001", "002"):
+            strategy = _ReducingExit(
+                StrategyConfig(strategy_id=StrategyId(f"Exit-{tag}"), order_id_tag=tag),
+            )
+
+            strategy.owner = tag == "001"
+            strategy.instrument_id = equity.id
+            engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+
+        for ts in (1000, 2000, 3000):
+            engine.add_data(
+                [
+                    QuoteTick(
+                        equity.id,
+                        Price.from_str("99.99"),
+                        Price.from_str("100.00"),
+                        size,
+                        size,
+                        ts,
+                        ts,
+                    ),
+                ],
+            )
+            engine.run(streaming=ts != 3000)
+            engine.clear_data()
+            if ts == 1000:
+                engine.set_trading_state(TradingState.REDUCING)
+
+            if ts == 2000:
+                (position,) = engine.cache.positions_open()
+                assert position.strategy_id == StrategyId("Exit-001")
+                assert position.quantity == Quantity.from_int(20)
+                (denied,) = (o for o in engine.cache.orders() if o.status == OrderStatus.DENIED)
+                assert denied.strategy_id == StrategyId("Exit-002")
+        assert engine.trading_state == TradingState.REDUCING
+        assert not engine.cache.positions_open()
+        fills = [o for o in engine.cache.orders() if o.status == OrderStatus.FILLED]
+        assert len(fills) == 2
+        assert all(o.strategy_id == StrategyId("Exit-001") for o in fills)
     finally:
         engine.dispose()
 

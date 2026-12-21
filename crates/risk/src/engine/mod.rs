@@ -52,8 +52,8 @@ use nautilus_model::{
         PositionSide, PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
     },
     events::{
-        OrderDenied, OrderDeniedReason, OrderEventAny, OrderModifyDenied, OrderPriceField,
-        OrderUpdated, PositionEvent,
+        OrderDenied, OrderDeniedReason, OrderEventAny, OrderInitialized, OrderModifyDenied,
+        OrderPriceField, OrderUpdated, PositionEvent,
     },
     financial::{
         CashAuthority, ExactMoney, FinancialProjection, FuturesCollateral, FuturesOrderIntent,
@@ -1936,18 +1936,29 @@ impl RiskEngine {
     }
 
     fn is_persistence_exit(&self, command: &SubmitOrder) -> bool {
-        let cache = self.cache.borrow();
-        cache.order(&command.client_order_id).is_some_and(|order| {
-            order.init_event() == &command.order_init
-                && order.trader_id() == command.trader_id
-                && order.strategy_id() == command.strategy_id
-                && !order.is_quote_quantity()
-                && self.is_reducing_submission(command, &order)
-        })
+        self.cache
+            .borrow()
+            .order(&command.client_order_id)
+            .is_some_and(|order| self.is_reducing_submission(command, &order))
     }
 
     fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
-        order.is_reduce_only()
+        // Both restricted modes must authorize the actual outgoing command.
+        // A cached reduce-only flag alone cannot establish what will be sent.
+        // The emulator preserves the original stop as the first event but
+        // sends the market or limit order created on release.
+        let matches_init = if order.status() == OrderStatus::Released {
+            OrderInitialized::from(order) == command.order_init
+        } else {
+            order.init_event() == &command.order_init
+        };
+
+        matches_init
+            && order.trader_id() == command.trader_id
+            && order.strategy_id() == command.strategy_id
+            && order.exec_algorithm_id() == command.exec_algorithm_id
+            && !order.is_quote_quantity()
+            && order.is_reduce_only()
             && order.quantity().is_positive()
             && command.instrument_id == order.instrument_id()
             && self
@@ -1977,9 +1988,24 @@ impl RiskEngine {
                 return None;
             }
 
+            if let Some(retained) = cache.client_id(&order.client_order_id()) {
+                let routed = command
+                    .client_id
+                    .as_ref()
+                    .or_else(|| cache.client_id_for_venue(&command.instrument_id.venue));
+
+                if routed != Some(retained) {
+                    return None;
+                }
+            }
+
             cache
                 .position(&position_id)
-                .filter(|position| account_id == Some(position.account_id))
+                .filter(|position| {
+                    account_id == Some(position.account_id)
+                        && position.trader_id == order.trader_id()
+                        && position.strategy_id == order.strategy_id()
+                })
                 .map(|position| {
                     (
                         position.is_open(),

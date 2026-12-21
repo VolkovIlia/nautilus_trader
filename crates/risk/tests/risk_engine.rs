@@ -4188,7 +4188,6 @@ enum ClosePositionBound {
 #[case::max_notional_instrument(ClosePositionBound::MaxNotionalInstrument)]
 fn test_submit_close_position_exempts_placeholder_bound(
     #[case] bound: ClosePositionBound,
-    strategy_id_ema_cross: StrategyId,
     client_id_binance: ClientId,
     trader_id: TraderId,
     instrument_eth_usdt: InstrumentAny,
@@ -4293,7 +4292,7 @@ fn test_submit_close_position_exempts_placeholder_bound(
     let submit_order = SubmitOrder::new(
         trader_id,
         Some(client_id_binance),
-        strategy_id_ema_cross,
+        order.strategy_id(),
         instrument.id(),
         order.client_order_id(),
         order.init_event().clone(),
@@ -5113,7 +5112,6 @@ fn test_submit_reduce_only_respects_trading_state(
     #[case] state: TradingState,
     #[case] should_forward: bool,
     #[case] denied_prefix: Option<&str>,
-    strategy_id_ema_cross: StrategyId,
     client_id_binance: ClientId,
     trader_id: TraderId,
     instrument_eth_usdt: InstrumentAny,
@@ -5154,7 +5152,7 @@ fn test_submit_reduce_only_respects_trading_state(
     let command = reducing_command(
         trader_id,
         client_id_binance,
-        strategy_id_ema_cross,
+        order.strategy_id(),
         &order,
         Some(position_id),
         risk_engine.clock().borrow().timestamp_ns(),
@@ -5182,6 +5180,132 @@ fn test_submit_reduce_only_respects_trading_state(
 }
 
 #[derive(Clone, Copy, Debug)]
+enum ExitAuthority {
+    Owner,
+    VenueRoute,
+    ForeignRoute,
+    WrongAlgorithm,
+    ForeignStrategy,
+    ForeignTrader,
+    WrongClient,
+    WrongStrategy,
+    WrongTrader,
+    ChangedQuantity,
+    ChangedSide,
+    RemovedReduceOnly,
+}
+
+#[rstest]
+#[case::owner(ExitAuthority::Owner)]
+#[case::venue_route(ExitAuthority::VenueRoute)]
+#[case::foreign_route(ExitAuthority::ForeignRoute)]
+#[case::wrong_algorithm(ExitAuthority::WrongAlgorithm)]
+#[case::foreign_strategy(ExitAuthority::ForeignStrategy)]
+#[case::foreign_trader(ExitAuthority::ForeignTrader)]
+#[case::wrong_client(ExitAuthority::WrongClient)]
+#[case::wrong_strategy(ExitAuthority::WrongStrategy)]
+#[case::wrong_trader(ExitAuthority::WrongTrader)]
+#[case::changed_quantity(ExitAuthority::ChangedQuantity)]
+#[case::changed_side(ExitAuthority::ChangedSide)]
+#[case::removed_reduce_only(ExitAuthority::RemovedReduceOnly)]
+fn test_reducing_exit_authority(
+    #[case] authority: ExitAuthority,
+    #[values(false, true)] unavailable_writer: bool,
+    client_id_binance: ClientId,
+    instrument_eth_usdt: InstrumentAny,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+    mut simple_cache: Cache,
+) {
+    simple_cache
+        .add_instrument(instrument_eth_usdt.clone())
+        .unwrap();
+    simple_cache.add_quote(quote_ethusdt_binance()).unwrap();
+    add_margin_account_for_close_position(&mut simple_cache);
+    let id = PositionId::from("P-OWNER");
+    add_position_for_close_position(
+        &mut simple_cache,
+        &instrument_eth_usdt,
+        Quantity::from("2.000"),
+        id,
+        PositionSide::Long,
+    );
+    let position = simple_cache.position(&id).unwrap();
+    let other_strategy = StrategyId::from("OTHER-002");
+    let other_trader = TraderId::from("OTHER-002");
+    let order = OrderTestBuilder::new(OrderType::Market)
+        .trader_id(if matches!(authority, ExitAuthority::ForeignTrader) {
+            other_trader
+        } else {
+            position.trader_id
+        })
+        .strategy_id(if matches!(authority, ExitAuthority::ForeignStrategy) {
+            other_strategy
+        } else {
+            position.strategy_id
+        })
+        .instrument_id(instrument_eth_usdt.id())
+        .client_order_id(ClientOrderId::from("O-EXIT"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .reduce_only(true)
+        .build();
+    drop(position);
+    simple_cache
+        .add_order(order.clone(), Some(id), Some(client_id_binance), false)
+        .unwrap();
+    let route = if matches!(authority, ExitAuthority::ForeignRoute) {
+        ClientId::from("OTHER")
+    } else {
+        client_id_binance
+    };
+    simple_cache.add_client_route(route, instrument_eth_usdt.id().venue);
+    let config = RiskEngineConfig::builder()
+        .require_healthy_persistence(unavailable_writer)
+        .build()
+        .unwrap();
+    let mut engine = get_risk_engine(
+        Some(Rc::new(RefCell::new(simple_cache))),
+        Some(config),
+        None,
+        false,
+    );
+
+    if !unavailable_writer {
+        engine.set_trading_state(TradingState::Reducing);
+    }
+    let mut command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(client_id_binance),
+        Some(id),
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+
+    match authority {
+        ExitAuthority::VenueRoute | ExitAuthority::ForeignRoute => command.client_id = None,
+        ExitAuthority::WrongAlgorithm => command.exec_algorithm_id = Some("OTHER".into()),
+        ExitAuthority::WrongClient => command.client_id = Some(ClientId::from("OTHER")),
+        ExitAuthority::WrongStrategy => command.strategy_id = other_strategy,
+        ExitAuthority::WrongTrader => command.trader_id = other_trader,
+        ExitAuthority::ChangedQuantity => command.order_init.quantity = Quantity::from("3.000"),
+        ExitAuthority::ChangedSide => command.order_init.order_side = OrderSide::Buy,
+        ExitAuthority::RemovedReduceOnly => command.order_init.reduce_only = false,
+        _ => {}
+    }
+    engine.execute(TradingCommand::SubmitOrder(command));
+    let events = get_process_order_event_handler_messages(&process_order_event_handler);
+    let sent = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    let allowed = matches!(authority, ExitAuthority::Owner | ExitAuthority::VenueRoute);
+    assert_eq!(sent.len(), usize::from(allowed));
+    assert_eq!(events.len(), usize::from(!allowed));
+    if !allowed {
+        assert_eq!(events[0].event_type(), OrderEventType::Denied);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 enum InvalidReducingSubmission {
     WrongSide,
     QuantityExceedsPosition,
@@ -5198,7 +5322,6 @@ enum InvalidReducingSubmission {
 #[case::not_reduce_only(InvalidReducingSubmission::NotReduceOnly)]
 fn test_submit_invalid_order_when_trading_reducing_denies(
     #[case] invalid: InvalidReducingSubmission,
-    strategy_id_ema_cross: StrategyId,
     client_id_binance: ClientId,
     trader_id: TraderId,
     instrument_eth_usdt: InstrumentAny,
@@ -5253,7 +5376,7 @@ fn test_submit_invalid_order_when_trading_reducing_denies(
     let command = reducing_command(
         trader_id,
         client_id_binance,
-        strategy_id_ema_cross,
+        order.strategy_id(),
         &order,
         (!matches!(invalid, InvalidReducingSubmission::MissingPositionId)).then_some(position_id),
         risk_engine.clock().borrow().timestamp_ns(),
@@ -5277,7 +5400,6 @@ fn test_submit_reduce_only_uses_submitted_quantity_bound(
     #[case] filled_quantity: &str,
     #[case] position_quantity: &str,
     #[case] should_forward: bool,
-    strategy_id_ema_cross: StrategyId,
     client_id_binance: ClientId,
     trader_id: TraderId,
     instrument_eth_usdt: InstrumentAny,
@@ -5343,7 +5465,7 @@ fn test_submit_reduce_only_uses_submitted_quantity_bound(
     let command = reducing_command(
         trader_id,
         client_id_binance,
-        strategy_id_ema_cross,
+        order.strategy_id(),
         &order,
         Some(position_id),
         risk_engine.clock().borrow().timestamp_ns(),
@@ -14629,7 +14751,6 @@ fn test_submit_sell_when_reducing_and_net_short_then_denies(
 
 #[rstest]
 fn test_submit_sell_when_reducing_and_net_long_then_allows(
-    strategy_id_ema_cross: StrategyId,
     client_id_binance: ClientId,
     trader_id: TraderId,
     instrument_eth_usdt: InstrumentAny,
@@ -14712,7 +14833,7 @@ fn test_submit_sell_when_reducing_and_net_long_then_allows(
     let submit_order = SubmitOrder::new(
         trader_id,
         Some(client_id_binance),
-        strategy_id_ema_cross,
+        order.strategy_id(),
         instrument_eth_usdt.id(),
         order.client_order_id(),
         order.init_event().clone(),
