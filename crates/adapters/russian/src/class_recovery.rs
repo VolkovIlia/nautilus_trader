@@ -1,4 +1,6 @@
-//! Broker-reported, one-instrument sandbox account reconciliation.
+//! Broker-reported account reconciliation for scoped execution clients.
+
+mod derivative;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -907,6 +909,13 @@ impl ClassScope {
             client.environment() == owner.environment() && owner.account_id()? == account,
             "class account or environment mismatch"
         );
+
+        if owner.environment() == crate::tbank::Environment::Production && self.is_derivative() {
+            self.check_derivative_journal(owner.journal())?;
+            return self
+                .production_derivative_cut(client, owner.journal().account())
+                .await;
+        }
 
         if owner.environment() == crate::tbank::Environment::Production
             || (self.verified.manifest.family == InstrumentFamily::Currency

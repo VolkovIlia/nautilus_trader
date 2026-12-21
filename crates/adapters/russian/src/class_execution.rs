@@ -1,4 +1,4 @@
-//! Native class execution in the sandbox and production delivery limits.
+//! Native class execution and production account observation.
 
 use std::{
     cell::{Cell, RefCell},
@@ -67,6 +67,7 @@ use crate::{
 
 mod amendment;
 mod delivery;
+mod derivative;
 mod submission;
 
 // A failed submission may still have reached the broker. Keep the
@@ -185,6 +186,7 @@ pub(crate) enum ClassMode<'a> {
     Sandbox(&'a TBankSandboxExecutionConfig),
     DerivativeRecovery(&'a TBankSandboxExecutionConfig),
     ProductionDelivery(&'a crate::execution_client::TBankProductionExecutionConfig),
+    ProductionDerivative(&'a crate::execution_client::TBankProductionExecutionConfig),
 }
 
 impl ClassScope {
@@ -293,7 +295,9 @@ impl ClassScope {
     ) -> anyhow::Result<(ExecutionMassStatus, Vec<ExecutionFillFact>)> {
         let mut status =
             ExecutionMassStatus::new(client_id, account, self.instrument().venue, cut.at, None);
-        if !cut.opening.is_empty() {
+        if self.is_derivative() && cut.production_inventory.is_some() {
+            status.set_report_window(Some(cut.at), true);
+        } else if !cut.opening.is_empty() {
             status.set_report_window(Some(cut.opening_at), true);
         }
         status.add_position_reports(self.position_reports(account, &cut, None)?);
@@ -316,7 +320,7 @@ impl ClassExecutionClient {
             ClassMode::Sandbox(config) | ClassMode::DerivativeRecovery(config) => {
                 (&config.reconciliation, &config.terms, config.max_age_ns)
             }
-            ClassMode::ProductionDelivery(config) => {
+            ClassMode::ProductionDelivery(config) | ClassMode::ProductionDerivative(config) => {
                 (&config.reconciliation, &config.terms, config.max_age_ns)
             }
         };
@@ -325,6 +329,7 @@ impl ClassExecutionClient {
         let book = &scope.book;
         let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
         let owner = match mode {
+            ClassMode::ProductionDerivative(config) => config.derivative_observer()?,
             ClassMode::ProductionDelivery(config) => {
                 let anchor = config.instrument;
                 anyhow::ensure!(
@@ -1589,7 +1594,7 @@ impl ExecutionClient for ClassExecutionClient {
         self.scope.listing(instrument).is_ok()
     }
     fn settles_contract_expirations(&self) -> bool {
-        true
+        !self.observes_production_derivative()
     }
     fn retained_original_acceptance(
         &self,
@@ -1763,7 +1768,11 @@ impl ExecutionClient for ClassExecutionClient {
         }
 
         let baseline = owner.journal().rest_spot_baseline();
-        if self.scope.verified.manifest.family == InstrumentFamily::Currency && baseline.is_none() {
+        if self.observes_production_derivative() {
+            self.scope.check_derivative_journal(owner.journal())?;
+        } else if self.scope.verified.manifest.family == InstrumentFamily::Currency
+            && baseline.is_none()
+        {
             anyhow::ensure!(
                 self.cache.try_borrow()?.account(&self.account).is_none(),
                 "existing delivery account requires its original opening journal"
@@ -1962,6 +1971,10 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
+        anyhow::ensure!(
+            !self.observes_production_derivative(),
+            "derivative order history unavailable"
+        );
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
         let mut owner = self.owner.lock().await;
         if self.client.environment() == Environment::Production
@@ -1999,6 +2012,10 @@ impl ExecutionClient for ClassExecutionClient {
                 self.cut().await?;
                 return Ok(Vec::new());
             }
+            anyhow::ensure!(
+                !self.observes_production_derivative(),
+                "derivative order history unavailable"
+            );
             let mut owner = self.owner.lock().await;
             self.cut_with_owner(&mut owner).await?;
             let mut result = owner.journal().retained_order_status_reports(cmd)?;
@@ -2037,6 +2054,10 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
+        anyhow::ensure!(
+            !self.observes_production_derivative(),
+            "derivative fill history unavailable"
+        );
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
         let mut cut = self.cut().await?;
         anyhow::ensure!(

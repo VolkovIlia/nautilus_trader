@@ -3618,7 +3618,7 @@ impl PyTBankSandboxExecutionClientFactory {
     }
 }
 
-/// Production spot configuration verified against the production reference service.
+/// Production execution configuration verified against the production reference service.
 /// Without a profile the Rust factory only admits recovery and scoped cancellations.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -4083,6 +4083,23 @@ impl PyTBankProductionExecutionClientConfig {
             end_ns,
             include_opening,
         )
+    }
+
+    /// Reconcile a flat production derivative account with the node stopped.
+    /// Returns account state and a point-in-time mass status without trade history.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
+    fn refresh_derivative_state<'py>(
+        &self,
+        py: Python<'py>,
+        client_id: ClientId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .refresh_derivative_state(client_id)
+                .await
+                .map_err(to_pyruntime_err)
+        })
     }
 
     /// Create a new journal without opening an existing path or sending a broker command.

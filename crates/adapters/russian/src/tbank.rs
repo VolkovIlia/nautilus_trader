@@ -1235,6 +1235,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
             | "BondBy"
             | "EtfBy"
             | "FutureBy"
+            | "GetFuturesMargin"
             | "CurrencyBy"
             | "OptionBy"
             | "GetAccruedInterests",
@@ -2747,6 +2748,15 @@ mod tests {
         assert_eq!(
             request_policy("InstrumentsService", "TradingSchedules"),
             (RequestClass::Reference, true)
+        );
+
+        assert_eq!(
+            request_policy("InstrumentsService", "GetFuturesMargin"),
+            (RequestClass::Reference, true)
+        );
+        assert_eq!(
+            request_policy("OrdersService", "GetFuturesMargin"),
+            (RequestClass::Execution, false)
         );
 
         for method in [

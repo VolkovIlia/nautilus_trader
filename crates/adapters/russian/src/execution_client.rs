@@ -3287,6 +3287,8 @@ pub fn validate_production_scope(
     crate::common::segment(account)?;
     let ids = reconciliation_ids(inventory)?;
     let allowed = scope.iter().copied().collect::<HashSet<_>>();
+    let derivative = risk.is_none()
+        && matches!(inventory, [item] if matches!(item.family, InstrumentFamily::Future | InstrumentFamily::Option));
     let delivery = risk.is_none()
         && allowed == ids
         && inventory
@@ -3296,7 +3298,8 @@ pub fn validate_production_scope(
         !allowed.is_empty()
             && allowed.len() == scope.len()
             && allowed.is_subset(&ids)
-            && (delivery
+            && (derivative
+                || delivery
                 || inventory.iter().all(|m| matches!(
                     m.family,
                     InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
@@ -3363,7 +3366,7 @@ pub(crate) fn validate_production_equity_scope<'a>(
     Ok(())
 }
 
-/// Production spot execution with an explicit order scope.
+/// Production cash execution or observation of a single derivative.
 /// The reconciliation inventory must include every holding on the broker account.
 #[derive(Clone, Debug)]
 pub struct TBankProductionExecutionConfig {
@@ -3721,7 +3724,7 @@ impl ClientConfig for TBankProductionExecutionConfig {
     }
 }
 
-/// Native production spot execution factory.
+/// Native production execution factory.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TBankProductionExecutionFactory;
 
@@ -3763,6 +3766,27 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             .iter()
             .map(|v| v.manifest.clone())
             .collect::<Vec<_>>();
+
+        if matches!(inventory.as_slice(), [item] if matches!(item.family, InstrumentFamily::Future | InstrumentFamily::Option))
+        {
+            anyhow::ensure!(
+                risk.is_none()
+                    && list_age_ns.is_none()
+                    && reprice.is_none()
+                    && !delivery.fok
+                    && !delivery.ioc,
+                "production derivatives are observation only"
+            );
+            validate_production_scope(&inventory, &broker.broker_account, &scope, None)?;
+            let client = crate::class_execution::ClassExecutionClient::new(
+                ClientId::from(name),
+                trader,
+                cache,
+                clock,
+                crate::class_execution::ClassMode::ProductionDerivative(config),
+            )?;
+            return Ok(Box::new(client));
+        }
 
         if inventory
             .iter()

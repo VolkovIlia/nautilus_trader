@@ -3222,6 +3222,54 @@ def test_native_data_provider_factory(serialize: bool) -> None:
         node.dispose()
 
 
+def test_production_derivative_provider_refuses_cash_trading(tmp_path: Path) -> None:
+    """
+    Reject cash profiles and mixed derivative scope before broker I/O.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+    instrument = provider.mappings[0][0]
+    configure = TBankProductionExecutionClientConfig.from_provider
+    path = tmp_path / "observer.journal"
+    args = ("account", "test-token", path)
+    profile = json.dumps(
+        {
+            "broker_account": "account",
+            "strategy_id": "TEST-001",
+            "day_start_secs": 75600,
+            "opening_equity_rub_nanos": 1000,
+            "max_daily_loss_rub_nanos": 100,
+            "limits": {str(instrument): {"max_order_units": 1, "max_position_units": 1}},
+        },
+    )
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        configure(*args, provider, [instrument], max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, provider, [instrument], profile, max_age_ns=0)
+    with pytest.raises(ValueError, match="only currency or metal"):
+        configure(
+            *args,
+            provider,
+            [instrument],
+            profile,
+            allow_delivery_fok=True,
+            exposure_limits_json=json.dumps(
+                {"max_purchase_rub_nanos": 100, "max_gross_exposure_rub_nanos": 200},
+            ),
+            max_age_ns=0,
+        )
+    share = SHARE | {"uid": "other", "positionUid": "second"}
+    mixed = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", row], ["share", share]]),
+        100,
+    )
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, mixed, [instrument], max_age_ns=0)
+    assert not path.exists()
+
+
 def test_production_provider_separates_inventory_and_order_scope(tmp_path: Path) -> None:
     """
     Reject invalid scope and risk limits before production I/O.

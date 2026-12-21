@@ -732,6 +732,9 @@ class TBankProductionExecutionClientConfig:
         *,
         include_opening: bool = False,
     ) -> list[model.FillReport]: ...
+    def refresh_derivative_state(
+        self, client_id: model.ClientId
+    ) -> typing.Awaitable[tuple[model.AccountState, model.ExecutionMassStatus]]: ...
     def create_journal(self) -> None: ...
 
 @typing.final

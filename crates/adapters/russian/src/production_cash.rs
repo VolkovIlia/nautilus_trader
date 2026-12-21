@@ -214,6 +214,19 @@ fn verify_portfolio_cash(portfolio: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn verify_no_variation_margin(portfolio: &Value) -> anyhow::Result<()> {
+    for name in ["totalVarMargin", "totalVarMarginSettled"] {
+        if let Some(value) = portfolio.get(name) {
+            let amount = serde_json::from_value::<WireMoney>(value.clone())?.exact()?;
+            anyhow::ensure!(
+                amount.currency == Currency::RUB() && amount.amount_nanos == 0,
+                "unreconciled production variation margin"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl TBankClient {
     /// Reads the production account margin status without requesting a trade.
     /// A transport or authorization failure cannot establish that margin is disabled.
@@ -698,12 +711,16 @@ impl TBankClient {
         require_empty(&stops, "stopOrders")
     }
 
-    async fn production_cash_cut(
+    pub(crate) async fn production_cash_cut(
         &self,
         account: &str,
         verified: &[VerifiedInstrument],
         max_age_ns: u64,
     ) -> anyhow::Result<ProductionCashAudit> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production,
+            "production endpoint required"
+        );
         let started_at = now();
         let access = self.production_account_access(account).await?;
         self.production_no_orders(account).await?;
@@ -775,6 +792,11 @@ impl TBankClient {
             received_at: now(),
         };
         verify_portfolio_cash(&portfolio)?;
+        let derivative = matches!(verified, [item] if matches!(item.manifest.family, InstrumentFamily::Future | InstrumentFamily::Option));
+
+        if derivative {
+            verify_no_variation_margin(&portfolio)?;
+        }
         let inventory = accounts::decode(
             account,
             positions,
@@ -782,6 +804,14 @@ impl TBankClient {
             verified,
             (positions_window, portfolio_window),
         )?;
+
+        if derivative {
+            anyhow::ensure!(
+                inventory.holdings.is_empty()
+                    && inventory.reported_cash_exposure_rub_nanos == Some(0),
+                "production derivative observation requires a flat RUB portfolio"
+            );
+        }
         let started_at = now();
         let limits = self
             .post("OperationsService", "GetWithdrawLimits", request)
@@ -1200,6 +1230,26 @@ mod tests {
         );
         response["extraBond"]["aciValue"]["nano"] = json!(340_000_000);
         assert!(verify_estimate(&order, response, OrderFunding::OwnFunds, 9).is_err());
+    }
+
+    #[rstest]
+    #[case("totalVarMargin")]
+    #[case("totalVarMarginSettled")]
+    fn production_derivative_requires_no_unsettled_variation(#[case] field: &str) {
+        let mut portfolio = json!({});
+        verify_no_variation_margin(&portfolio).unwrap();
+        portfolio[field] = json!({"currency":"rub","units":"0"});
+        verify_no_variation_margin(&portfolio).unwrap();
+
+        for value in [
+            json!({"currency":"rub","nano":1}),
+            json!({"currency":"rub","nano":-1}),
+            json!({"currency":"usd","units":"0"}),
+            Value::Null,
+        ] {
+            portfolio[field] = value;
+            assert!(verify_no_variation_margin(&portfolio).is_err());
+        }
     }
 
     #[rstest::rstest]

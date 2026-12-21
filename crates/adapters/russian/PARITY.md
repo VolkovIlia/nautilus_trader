@@ -4203,6 +4203,34 @@ new orders. Python accepts the same risk and routing settings as `verify`.
 In Rust, apply the existing profile and route settings to the returned
 configuration before registering the factory.
 
+For production observation of one future or option, use a dedicated flat
+RUB account. Supply just that contract as both the inventory and the scope.
+Leave the trading profile unset. Register the same production factory with
+`LiveNode` or read the current state from an unlocked journal while the
+node is stopped.
+
+```python
+from nautilus_trader.model import ClientId
+
+state, mass = await execution.refresh_derivative_state(
+    ClientId("TBANK_PRODUCTION_EXECUTION"),
+)
+```
+
+Rust exposes `TBankProductionExecutionConfig::refresh_derivative_state`.
+Create the scoped journal once before the first read. The journal must
+have no orders or opening history. Both paths refresh the contract and
+require consistent cash, withdrawal limits and portfolio totals. They
+check active orders and stops twice and compare margin availability
+before and after the account reads. A nonzero margin requirement, debt,
+unsettled variation margin, open position or expired contract prevents a
+flat report. Futures require a fresh price for the margin calculation.
+
+The report covers the observation time only. The client cannot reconstruct
+prior derivative executions, adopt positions, submit orders, change orders,
+cancel broker orders or settle expirations in this mode. The sandbox
+derivative lifecycle remains separate from production observation.
+
 For an account holding only RUB and deliverable currencies or precious
 metals, configure every delivery listing in both the inventory and the
 scope. Omitting the risk profile keeps the route read-only, including cancellation.
