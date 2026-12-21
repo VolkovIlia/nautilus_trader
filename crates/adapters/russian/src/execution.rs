@@ -37,6 +37,30 @@ use crate::{
     tbank::{Environment, OrderRequest, TBankClient},
 };
 
+// A spot replay may share the opening account and order observations with
+// a withdrawal check. Its two operations reads must remain inside that window.
+struct SpotHistoryStart<'a> {
+    opened_at: UnixNanos,
+    active: &'a HashSet<String>,
+    before: &'a crate::accounts::AccountObservation,
+    max_age_ns: u64,
+}
+
+fn verify_spot_interval(
+    before: &crate::accounts::AccountObservation,
+    through: UnixNanos,
+    after: &crate::accounts::AccountObservation,
+    at: UnixNanos,
+    max_age_ns: u64,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        before.portfolio_window.received_at <= through
+            && through <= after.positions_window.started_at,
+        "spot operations cutoff outside account observations"
+    );
+    before.verify_convergence(after, at, max_age_ns, max_age_ns)
+}
+
 // Only the standalone command API starts with a bare manifest. The native
 // execution client has already verified the full reference at startup.
 pub(crate) enum CashReference<'a> {
@@ -1150,6 +1174,40 @@ impl SandboxOrderClient {
             .context("sandbox account opening time missing")?;
         let active = self.active_requests().await?;
         let before = self.account_observation(verified).await?;
+        let start = SpotHistoryStart {
+            opened_at,
+            active: &active,
+            before: &before,
+            max_age_ns,
+        };
+        let result = self
+            .read_spot_history(verified, max_pages, selected, start)
+            .await?;
+        anyhow::ensure!(
+            active == self.active_requests().await?,
+            "active sandbox requests changed during history reconciliation"
+        );
+        before.verify_convergence(&result.1, now(), max_age_ns, max_age_ns)?;
+        Ok(result)
+    }
+
+    async fn read_spot_history(
+        &self,
+        verified: &[crate::provider::VerifiedInstrument],
+        max_pages: usize,
+        selected: &HashSet<&str>,
+        start: SpotHistoryStart<'_>,
+    ) -> anyhow::Result<(
+        crate::history_recovery::ReconciledSpotHistory,
+        crate::accounts::AccountObservation,
+        Vec<OrderStatusReport>,
+    )> {
+        let SpotHistoryStart {
+            opened_at,
+            active,
+            before,
+            max_age_ns,
+        } = start;
         let cut = now();
         let operations = crate::reconciliation::account_operations(
             &self.client,
@@ -1162,7 +1220,7 @@ impl SandboxOrderClient {
         let requested = opening_quantities(&operations, selected)?;
         let mut reports = Vec::with_capacity(selected.len());
         let after = self.account_observation(verified).await?;
-        before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+        verify_spot_interval(before, cut, &after, now(), max_age_ns)?;
         let replay = match self.client.environment() {
             Environment::Sandbox => crate::history_recovery::replay,
             Environment::Production => crate::history_recovery::replay_production,
@@ -1263,11 +1321,7 @@ impl SandboxOrderClient {
             "opening order quantity changed during reconciliation"
         );
         let final_inventory = self.account_observation(verified).await?;
-        anyhow::ensure!(
-            active == self.active_requests().await?,
-            "active sandbox requests changed during history reconciliation"
-        );
-        before.verify_convergence(&final_inventory, now(), max_age_ns, max_age_ns)?;
+        verify_spot_interval(&after, next_cut, &final_inventory, now(), max_age_ns)?;
         let next = replay(
             self.journal.account(),
             opened_at,
@@ -1457,9 +1511,14 @@ impl SandboxOrderClient {
                 .context("missing verified instrument for active cash")?;
             facts.extend(self.retained_execution_facts(id, instrument)?);
         }
-        let history = self
-            .reconcile_spot_history(verified, max_pages, max_age_ns)
+        let (observation, history) = self
+            .active_inventory(verified, financial_source, max_age_ns, Some(max_pages))
             .await?;
+        let history = history.context("missing active cash history")?;
+        anyhow::ensure!(
+            self.journal.active_execution_venues()? == active,
+            "working venues changed during active cash refresh"
+        );
         self.journal
             .rest_spot_baseline()
             .context("missing opening cash history")?
@@ -1469,9 +1528,6 @@ impl SandboxOrderClient {
             "historical positions differ from native active cash scope"
         );
         let expected = history.cash_nanos;
-        let observation = self
-            .verify_active_recovery_inventory(verified, financial_source, max_age_ns)
-            .await?;
         observation.verify_positions(local_positions)?;
         let balance = observation.recovery_cash_balance(expected)?;
         let mut event = crate::recovery::reported_cash_event(
@@ -1555,11 +1611,24 @@ impl SandboxOrderClient {
         financial_source: FinancialSource,
         max_age_ns: u64,
     ) -> anyhow::Result<crate::accounts::AccountObservation> {
-        use nautilus_model::enums::OrderSide;
-        anyhow::ensure!(
-            self.account_access().await?.full_access,
-            "sandbox full access required"
-        );
+        let (inventory, _) = self
+            .active_inventory(verified, financial_source, max_age_ns, None)
+            .await?;
+        Ok(inventory)
+    }
+
+    async fn active_inventory(
+        &mut self,
+        verified: &[crate::provider::VerifiedInstrument],
+        financial_source: FinancialSource,
+        max_age_ns: u64,
+        history_pages: Option<usize>,
+    ) -> anyhow::Result<(
+        crate::accounts::AccountObservation,
+        Option<crate::history_recovery::ReconciledSpotHistory>,
+    )> {
+        let access = self.account_access().await?;
+        anyhow::ensure!(access.full_access, "sandbox full access required");
         let mut active = std::collections::HashSet::new();
         let mut reserved = std::collections::HashMap::<_, i64>::new();
         let mut buys = Vec::new();
@@ -1638,16 +1707,29 @@ impl SandboxOrderClient {
         self.verify_no_stops().await?;
         let before = self.account_observation(verified).await?;
         let left = self.withdrawal_observation().await?;
-        let after = self.account_observation(verified).await?;
+        // Reuse the opening inventory and the final replay inventory for
+        // the wallet comparison. The outer order and stop checks bracket both
+        // withdrawal reads, both operations reads and all execution proofs.
+        let (after, history) = if let Some(max_pages) = history_pages {
+            let start = SpotHistoryStart {
+                opened_at: access.opened_at.context("account opening time missing")?,
+                active: &active,
+                before: &before,
+                max_age_ns,
+            };
+            let (history, inventory, _) = self
+                .read_spot_history(verified, max_pages, &HashSet::new(), start)
+                .await?;
+            (inventory, Some(history))
+        } else {
+            (self.account_observation(verified).await?, None)
+        };
         let right = self.withdrawal_observation().await?;
 
         for (id, prior, prefix) in active_cuts {
             let current = self.recover(id).await?;
             anyhow::ensure!(
-                current.status == prior.status
-                    && current.lots_executed == prior.lots_executed
-                    && current.actual_commission == prior.actual_commission
-                    && current.order_date == prior.order_date
+                crate::class_recovery::same_working_order(&prior, &current)
                     && self.journal.complete_execution_prefix(id)? == prefix,
                 "active order execution or commission changed during financial recovery"
             );
@@ -1698,7 +1780,7 @@ impl SandboxOrderClient {
                 evidence.unexplained_nanos
             );
         }
-        Ok(after)
+        Ok((after, history))
     }
 
     /// Bounded cash-equity sandbox submission with explicit native command,
@@ -3627,6 +3709,50 @@ mod tests {
     use nautilus_model::enums::TimeInForce;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case::before_portfolio(11, 100, 25, false)]
+    #[case::at_portfolio(12, 100, 25, true)]
+    #[case::between(13, 100, 25, true)]
+    #[case::at_positions(14, 100, 25, true)]
+    #[case::after_positions(15, 100, 25, false)]
+    #[case::changed_split(13, 101, 24, false)]
+    #[case::released(13, 125, 0, false)]
+    fn spot_history_interval_requires_stable_inventory_around_operations(
+        #[case] through: u64,
+        #[case] free: i64,
+        #[case] locked: i64,
+        #[case] valid: bool,
+    ) {
+        use crate::accounts::{ObservationWindow, decode};
+
+        let window = |t: u64| ObservationWindow {
+            started_at: t.into(),
+            received_at: (t + 1).into(),
+        };
+        let read = |t, free, locked| {
+            decode(
+                "a",
+                serde_json::json!({"accountId":"a","money":[{"currency":"rub","units":free}],
+                    "blocked":[{"currency":"rub","units":locked}]}),
+                serde_json::json!({"accountId":"a","positions":[{
+                    "instrumentType":"currency","ticker":"RUB000UTSTOM",
+                    "instrumentUid":"rub","positionUid":"rub-pos",
+                    "quantity":{"units":125},"blockedLots":{"units":locked}
+                }]}),
+                &[],
+                (window(t), window(t + 1)),
+            )
+            .unwrap()
+        };
+        let before = read(10, 100, 25);
+        let after = read(14, free, locked);
+        assert_eq!(
+            verify_spot_interval(&before, through.into(), &after, 16.into(), 6).is_ok(),
+            valid
+        );
+        assert!(verify_spot_interval(&before, through.into(), &after, 17.into(), 6).is_err());
+    }
 
     #[rstest::rstest]
     fn released_limit_repricing_preserves_exclusive_route(
