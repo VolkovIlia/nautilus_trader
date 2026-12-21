@@ -62,7 +62,9 @@ default route.
 `TBankInstrumentUniverse::matching_ids` in Rust and
 `TBankInstrumentProvider.matching_ids` in Python search the configured
 listings locally. Combine exact, case-sensitive values for `family`,
-`class_code`, `ticker` and `exchange`. The family names are `share`, `fund`,
+`class_code`, `ticker`, `exchange`, `uid`, `position_uid`, `isin` and `figi`.
+Use `uid` for one listing. A position UID or ISIN can select several boards.
+A missing FIGI or ISIN never matches a supplied identifier. The family names are `share`, `fund`,
 `currency`, `bond`, `future` and `option`. A ticker may match multiple boards.
 
 ```python

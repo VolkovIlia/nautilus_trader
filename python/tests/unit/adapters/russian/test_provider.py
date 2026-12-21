@@ -528,6 +528,14 @@ async def test_provider_filters_preserve_listing_order_and_reject_mismatched_ids
     assert provider.matching_ids({"class_code": "TQBR", "exchange": "moex"}) == [last]
     assert provider.matching_ids({"family": "currency"}) == [pair]
     assert provider.matching_ids({"ticker": "sber"}) == []
+    assert provider.matching_ids({"isin": "RU0009029540"}) == [first, last]
+    assert provider.matching_ids({"position_uid": "position-uid", "class_code": "TQBR"}) == [last]
+    assert provider.matching_ids({"uid": "kzt", "position_uid": "position-kzt"}) == [pair]
+    assert provider.matching_ids({"figi": "share-uid"}) == []
+    assert provider.matching_ids({"isin": "RU0009029540", "uid": "kzt"}) == []
+
+    with pytest.raises(RuntimeError, match="outside filtered selection"):
+        await provider.load("sandbox", "test-token", [first, last], filters={"uid": "other"})
 
     for invalid, reason in (
         ({"board": "TQBR"}, "unsupported T-Bank instrument filter"),

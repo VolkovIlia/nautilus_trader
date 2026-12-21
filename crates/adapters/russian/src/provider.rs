@@ -1567,7 +1567,8 @@ impl TBankInstrumentUniverse {
     }
 
     /// Select configured IDs in listing order using exact `family`, `class_code`,
-    /// `exchange` and `ticker` filters. All supplied fields must match.
+    /// `exchange`, `ticker`, `uid`, `position_uid`, `isin`, and `figi` filters.
+    /// All supplied fields must match. A security may span multiple listings.
     ///
     /// # Errors
     /// Returns an error if a filter or family is unknown or an identifier is invalid.
@@ -1591,6 +1592,10 @@ impl TBankInstrumentUniverse {
         let mut board = None;
         let mut ticker = None;
         let mut exchange = None;
+        let mut uid = None;
+        let mut position_uid = None;
+        let mut isin = None;
+        let mut figi = None;
 
         for (key, value) in filters.into_iter().flatten() {
             validate_identity(value)?;
@@ -1605,6 +1610,10 @@ impl TBankInstrumentUniverse {
                 "class_code" => board = Some(value),
                 "ticker" => ticker = Some(value),
                 "exchange" => exchange = Some(value),
+                "uid" => uid = Some(value),
+                "position_uid" => position_uid = Some(value),
+                "isin" => isin = Some(value),
+                "figi" => figi = Some(value),
                 _ => anyhow::bail!("unsupported T-Bank instrument filter: {key}"),
             }
         }
@@ -1613,6 +1622,15 @@ impl TBankInstrumentUniverse {
                 && board.is_none_or(|v| v == &m.class_code)
                 && ticker.is_none_or(|v| v == &m.ticker)
                 && exchange.is_none_or(|v| v == &m.exchange)
+                && uid.is_none_or(|v| v == &m.mapping.uid)
+                && position_uid.is_none_or(|v| v == &m.position_uid)
+                && isin.is_none_or(|v| m.isin.as_ref() == Some(v))
+                && figi.is_none_or(|v| {
+                    self.listing_details
+                        .get(&m.mapping.instrument)
+                        .and_then(|(_, listing)| listing.figi.as_ref())
+                        == Some(v)
+                })
         };
         let Some(ids) = ids else {
             return Ok(self.manifests.iter().filter(|m| matches(m)).collect());
@@ -2461,6 +2479,32 @@ pub(crate) mod tests {
         let mut foreign = listing();
         foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
         assert!(TBankInstrumentUniverse::from_shares(vec![foreign], 20_u64.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn identity_filters_return_all_matching_listings_without_guessing_a_board() {
+        let mut first = listing();
+        first["figi"] = json!("first-figi");
+        let mut other = first.clone();
+        other["classCode"] = json!("TQTF");
+        other["uid"] = json!("other");
+        other["figi"] = json!("");
+        let (universe, equities) =
+            TBankInstrumentUniverse::from_shares(vec![other, first], 20_u64.into()).unwrap();
+        let ids = [equities[0].id, equities[1].id];
+        let mut filters = HashMap::from([
+            ("isin".to_owned(), "RU0009029540".to_owned()),
+            ("position_uid".to_owned(), "position".to_owned()),
+        ]);
+        assert_eq!(universe.matching_ids(&filters).unwrap(), ids);
+        filters.insert("figi".into(), "first-figi".into());
+        assert_eq!(universe.matching_ids(&filters).unwrap(), [ids[1]]);
+        filters.insert("uid".into(), "other".into());
+        assert!(universe.matching_ids(&filters).unwrap().is_empty());
+        filters.remove("figi");
+        assert_eq!(universe.matching_ids(&filters).unwrap(), [ids[0]]);
+        filters.insert("position_uid".into(), "other".into());
+        assert!(universe.matching_ids(&filters).unwrap().is_empty());
     }
 
     #[tokio::test]

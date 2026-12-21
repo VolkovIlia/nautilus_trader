@@ -1991,6 +1991,29 @@ mod tests {
         };
         assert_eq!(response.instrument_id, id);
         assert_eq!(response.params, filtered.params);
+
+        for (uid, expected) in [("uid", true), ("position", false)] {
+            let mut query = single.clone();
+            query.params = Some(Params::new(
+                [
+                    ("uid".to_owned(), json!(uid)),
+                    ("position_uid".to_owned(), json!("position")),
+                    ("isin".to_owned(), json!("RU0009029540")),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+            assert_eq!(client.request_instrument(query.clone()).is_ok(), expected);
+            if expected {
+                let DataResponse::Instrument(response) = completed(rx.try_recv().unwrap()) else {
+                    panic!("expected a matching identity");
+                };
+                assert_eq!(response.instrument_id, id);
+                assert_eq!(response.params, query.params);
+            } else {
+                assert!(rx.try_recv().is_err());
+            }
+        }
         single.client_id = Some(ClientId::from("OTHER"));
         assert!(client.request_instrument(single).is_err());
         let mut all = RequestInstruments::new(
