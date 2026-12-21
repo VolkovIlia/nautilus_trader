@@ -21,7 +21,7 @@ impl TBankSandboxExecutionConfig {
             config.timeout_secs,
             Arc::clone(&scope.book),
         )?;
-        scope.check_delivery_journal(owner.journal())?;
+        scope.check_class_journal(owner.journal())?;
         Ok((scope, owner))
     }
 
@@ -114,37 +114,6 @@ impl TBankSandboxExecutionConfig {
 }
 
 impl ClassScope {
-    // Recovery can append observations while reading working and terminal
-    // orders. Reject an incomplete configuration before the first refresh.
-    pub(super) fn check_delivery_journal(
-        &self,
-        journal: &crate::order_journal::OrderJournal,
-    ) -> anyhow::Result<()> {
-        if let Some(baseline) = journal.rest_spot_baseline() {
-            for execution in &baseline.executions {
-                self.listing(execution.instrument_id)?;
-            }
-        }
-
-        for request in journal.requests() {
-            let order = journal.order(request).context("missing delivery order")?;
-            let listing = self.listing(order.instrument())?;
-            let mapping = &listing.manifest.mapping;
-            let terms =
-                self.book
-                    .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
-            anyhow::ensure!(
-                mapping.uid == order.uid()
-                    && order.native_units(1)? == i64::from(mapping.lot_size)
-                    && mapping.price_precision == order.price_precision()
-                    && mapping.size_precision == order.size_precision()
-                    && terms.id == order.terms_id(),
-                "delivery journal outside configured instrument scope"
-            );
-        }
-        Ok(())
-    }
-
     pub(super) async fn verify_opening_orders(
         &self,
         client: &TBankClient,

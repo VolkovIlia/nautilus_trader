@@ -60,8 +60,37 @@ impl TBankSandboxDerivativeRecoveryConfig {
         &self,
         client_id: ClientId,
     ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
-        let config = &self.0.reconciliation;
-        let scope = ClassScope::configured(config, &self.0.terms, self.0.max_age_ns)?;
+        self.0.derivative_state(client_id, true).await
+    }
+}
+
+impl TBankSandboxExecutionConfig {
+    /// Reconcile one current sandbox future or option with the node stopped.
+    ///
+    /// An empty journal requires a flat, funded account without orders or stops.
+    /// Existing journals may include working orders. Recovery can append verified
+    /// observations and settlements but never sends a trading command.
+    ///
+    /// # Errors
+    /// Returns an error if the listing, account, journal or broker evidence conflicts.
+    pub async fn refresh_derivative_state(
+        &self,
+        client_id: ClientId,
+    ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
+        self.derivative_state(client_id, false).await
+    }
+
+    async fn derivative_state(
+        &self,
+        client_id: ClientId,
+        retained: bool,
+    ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
+        let config = &self.reconciliation;
+        let mut scope = ClassScope::configured(config, &self.terms, self.max_age_ns)?;
+        anyhow::ensure!(
+            scope.is_derivative() && scope.instruments().len() == 1,
+            "expected one sandbox derivative"
+        );
         let mut owner = SandboxOrderClient::reopen_class(
             &config.journal_path,
             &config.broker_account,
@@ -69,7 +98,17 @@ impl TBankSandboxDerivativeRecoveryConfig {
             config.timeout_secs,
             Arc::clone(&scope.book),
         )?;
-        scope.check_retained_derivative(owner.journal())?;
+        let journal = owner.journal();
+        if retained {
+            scope.check_retained_derivative(journal)?;
+        } else {
+            journal.require_consistent_executions()?;
+            scope.check_class_journal(journal)?;
+            anyhow::ensure!(
+                journal.rest_spot_baseline().is_some() || journal.requests().is_empty(),
+                "missing opening class baseline"
+            );
+        }
         let account = owner.account_id()?;
         let client = TBankClient::new(
             Environment::Sandbox,
@@ -79,14 +118,24 @@ impl TBankSandboxDerivativeRecoveryConfig {
         tokio::time::timeout(
             Duration::from_nanos(scope.max_age_ns),
             Box::pin(async {
+                if !retained {
+                    scope.refresh_listings(&client).await?;
+                }
                 let access = owner.account_access().await?;
                 anyhow::ensure!(
-                    access.full_access
-                        && owner
-                            .journal()
-                            .rest_spot_baseline()
-                            .is_some_and(|history| access.opened_at == Some(history.opened_at)),
-                    "sandbox derivative account changed or inaccessible"
+                    access.full_access && access.opened_at.is_some(),
+                    "sandbox derivative account inaccessible"
+                );
+
+                if owner.journal().rest_spot_baseline().is_none() {
+                    scope.establish_flat_baseline(&client, &mut owner).await?;
+                }
+                anyhow::ensure!(
+                    owner
+                        .journal()
+                        .rest_spot_baseline()
+                        .is_some_and(|history| access.opened_at == Some(history.opened_at)),
+                    "sandbox derivative account changed"
                 );
                 let cut = scope
                     .reconcile(&client, &mut owner, account, ClassRefresh::Full)
@@ -176,6 +225,104 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    #[tokio::test]
+    async fn derivative_disposal_retains_journal_only_for_outstanding_workers(
+        #[case] family: InstrumentFamily,
+    ) {
+        let (mut item, dated) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sandbox.jsonl");
+        crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            terms: vec![dated],
+            max_age_ns: 100,
+        };
+        let open = || {
+            ClassExecutionClient::new(
+                ClientId::from("TBANK"),
+                TraderId::from("TESTER-001"),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+                ClassMode::Sandbox(&config),
+            )
+        };
+        let mut client = open().unwrap();
+        client.stop().unwrap();
+        assert!(open().is_err());
+        let worker = Arc::clone(client.owner().unwrap());
+        client.dispose().unwrap();
+        assert!(open().is_err());
+        drop(worker);
+        let mut next = open().unwrap();
+        assert!(client.start().is_err());
+        assert!(client.connect().await.is_err());
+        client.dispose().unwrap();
+        assert!(open().is_err());
+        next.dispose().unwrap();
+        assert!(open().is_ok());
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    #[tokio::test]
+    async fn current_derivative_rejects_foreign_or_unanchored_journal_before_io(
+        #[case] family: InstrumentFamily,
+    ) {
+        let (mut item, dated) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sandbox.jsonl");
+        let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+        journal
+            .admit_submit(crate::orders::tests::prepared())
+            .unwrap();
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        let mut config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            terms: vec![dated],
+            max_age_ns: 100,
+        };
+        let client = ClientId::from("TBANK_SANDBOX_EXECUTION");
+        let error = config.refresh_derivative_state(client).await.unwrap_err();
+        assert!(error.to_string().contains("missing opening class baseline"));
+        config.reconciliation.instruments[0].manifest.mapping.uid = "other".into();
+        let error = config.refresh_derivative_state(client).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("class journal outside configured instrument scope")
+        );
+        config.reconciliation.instruments[0].manifest.family = InstrumentFamily::Share;
+        let error = config.refresh_derivative_state(client).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("expected one sandbox derivative")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
 
     #[rstest::rstest]
     #[case(InstrumentFamily::Future)]

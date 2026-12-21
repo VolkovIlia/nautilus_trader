@@ -116,7 +116,7 @@ pub(crate) struct ClassExecutionClient {
     cache: CacheView,
     node_clock: Rc<RefCell<dyn Clock>>,
     client: TBankClient,
-    owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
+    owner: Option<Arc<tokio::sync::Mutex<SandboxOrderClient>>>,
     scope: ClassScope,
     startup: Option<ExecutionStartupAccount>,
     tasks: TaskGroup,
@@ -216,6 +216,79 @@ impl ClassScope {
             max_age_ns,
             max_pages: rc.max_operation_pages,
         })
+    }
+
+    // Recovery can append observations while reading working and terminal
+    // orders. Reject an incomplete configuration before the first refresh.
+    fn check_class_journal(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+    ) -> anyhow::Result<()> {
+        if let Some(baseline) = journal.rest_spot_baseline() {
+            anyhow::ensure!(
+                !self.is_derivative()
+                    || (baseline.executions.is_empty() && baseline.positions.is_empty()),
+                "derivative opening history must be flat"
+            );
+
+            for execution in &baseline.executions {
+                self.listing(execution.instrument_id)?;
+            }
+        }
+
+        for request in journal.requests() {
+            let order = journal.order(request).context("missing class order")?;
+            let listing = self.listing(order.instrument())?;
+            let mapping = &listing.manifest.mapping;
+            let terms =
+                self.book
+                    .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
+            anyhow::ensure!(
+                mapping.uid == order.uid()
+                    && order.native_units(1)? == i64::from(mapping.lot_size)
+                    && mapping.price_precision == order.price_precision()
+                    && mapping.size_precision == order.size_precision()
+                    && terms.id == order.terms_id(),
+                "class journal outside configured instrument scope"
+            );
+        }
+        Ok(())
+    }
+
+    async fn establish_flat_baseline(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+    ) -> anyhow::Result<()> {
+        let verified = self.instruments();
+        anyhow::ensure!(
+            client.environment() == Environment::Sandbox
+                && owner.environment() == Environment::Sandbox,
+            "flat class opening requires sandbox"
+        );
+        anyhow::ensure!(
+            owner.journal().requests().is_empty(),
+            "missing opening class baseline"
+        );
+        owner.verify_no_stops().await?;
+        let inventory = client
+            .class_observation(
+                owner.journal().account(),
+                verified,
+                &WorkingReservations::default(),
+            )
+            .await?;
+        anyhow::ensure!(
+            inventory.holdings.is_empty()
+                && inventory.currency_rows.iter().all(|row| {
+                    row.uid != self.verified.manifest.mapping.uid || row.quantity.is_zero()
+                }),
+            "sandbox class account must start flat"
+        );
+        owner
+            .retain_rest_spot_baseline(verified, &inventory, self.max_pages, self.max_age_ns)
+            .await?;
+        Ok(())
     }
 
     async fn refresh_listings(
@@ -385,9 +458,9 @@ impl ClassExecutionClient {
         };
 
         if matches!(mode, ClassMode::Sandbox(_))
-            && verified.manifest.family == InstrumentFamily::Currency
+            && (verified.manifest.family == InstrumentFamily::Currency || scope.is_derivative())
         {
-            scope.check_delivery_journal(owner.journal())?;
+            scope.check_class_journal(owner.journal())?;
         }
         let account = owner.account_id()?;
         if derivative_recovery {
@@ -401,7 +474,7 @@ impl ClassExecutionClient {
             cache,
             node_clock,
             client,
-            owner: Arc::new(tokio::sync::Mutex::new(owner)),
+            owner: Some(Arc::new(tokio::sync::Mutex::new(owner))),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
             scope,
             startup: None,
@@ -425,6 +498,12 @@ impl ClassExecutionClient {
         })
     }
 
+    fn owner(&self) -> anyhow::Result<&Arc<tokio::sync::Mutex<SandboxOrderClient>>> {
+        self.owner
+            .as_ref()
+            .context("class execution client disposed")
+    }
+
     fn read_only(&self) -> bool {
         self.derivative_recovery
             || self.client.environment() == Environment::Production && !self.delivery_enabled
@@ -436,7 +515,9 @@ impl ClassExecutionClient {
         policy: crate::execution_client::DeliveryPolicy,
     ) -> anyhow::Result<Self> {
         if let Some(risk) = risk {
-            self.owner.try_lock()?.set_delivery_policy(risk, policy)?;
+            self.owner()?
+                .try_lock()?
+                .set_delivery_policy(risk, policy)?;
             self.delivery_enabled = true;
         }
         Ok(self)
@@ -450,7 +531,7 @@ impl ClassExecutionClient {
     ) -> anyhow::Result<Self> {
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
-        self.owner.try_lock()?.require_exchange_session = require_exchange_session;
+        self.owner()?.try_lock()?.require_exchange_session = require_exchange_session;
         Ok(self)
     }
 
@@ -528,7 +609,7 @@ impl ClassExecutionClient {
         self.requested_at.set(None);
         let poll = LifecyclePoll {
             cache: self.cache.clone(),
-            owner: Arc::clone(&self.owner),
+            owner: Arc::downgrade(self.owner()?),
             client: self.client.clone(),
             scope: self.scope.clone(),
             account: self.account,
@@ -576,7 +657,7 @@ impl ClassExecutionClient {
     }
 
     async fn cut(&self) -> anyhow::Result<ClassCut> {
-        let mut owner = self.owner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         self.cut_with_owner(&mut owner).await
     }
 
@@ -1182,7 +1263,7 @@ type PendingLifecycleCut = (
 
 struct LifecyclePoll {
     cache: CacheView,
-    owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
+    owner: std::sync::Weak<tokio::sync::Mutex<SandboxOrderClient>>,
     client: TBankClient,
     scope: ClassScope,
     trader: TraderId,
@@ -1284,7 +1365,10 @@ impl LifecyclePoll {
         let client = self.client.clone();
         let mut scope = self.scope.clone();
         let account = self.account;
-        let owner = Arc::clone(&self.owner);
+        let owner = self
+            .owner
+            .upgrade()
+            .context("class execution client disposed")?;
         let bond_reference = Arc::clone(&self.bond_reference);
         self.spawner
             .spawn_named("tbank-lifecycle-refresh", async move {
@@ -1311,7 +1395,11 @@ impl LifecyclePoll {
             cut.answers_query(self.requested_at.get(), clock(), self.scope.max_age_ns)?;
         // Never allow an older read to undo a later cancellation or a shutdown.
         let _command = reserve_command(&self.commands)?;
-        let owner = self.owner.try_lock().context("class order lane busy")?;
+        let lane = self
+            .owner
+            .upgrade()
+            .context("class execution client disposed")?;
+        let owner = lane.try_lock().context("class order lane busy")?;
         anyhow::ensure!(
             self.admission.state() == admission,
             "class admission changed"
@@ -1579,7 +1667,7 @@ impl ExecutionClient for ClassExecutionClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderAccepted>> {
-        crate::recovery::original_acceptance(self.owner.try_lock()?.journal(), order, report)
+        crate::recovery::original_acceptance(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn retained_order_updates(
@@ -1588,7 +1676,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Vec<OrderUpdated>> {
         crate::execution_client::confirmed_updates(
-            self.owner.try_lock()?.journal(),
+            self.owner()?.try_lock()?.journal(),
             order,
             report,
             self.trader,
@@ -1601,7 +1689,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
         command_id: nautilus_core::UUID4,
     ) -> anyhow::Result<bool> {
-        let owner = self.owner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         let journal = owner.journal();
         Ok(order.trader_id() == self.trader
             && report.account_id == self.account
@@ -1619,7 +1707,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
         command_id: nautilus_core::UUID4,
     ) -> anyhow::Result<bool> {
-        let owner = self.owner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         let journal = owner.journal();
         Ok(order.trader_id() == self.trader
             && report.account_id == self.account
@@ -1635,7 +1723,9 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
-        self.owner.try_lock()?.retained_release_submission(report)
+        self.owner()?
+            .try_lock()?
+            .retained_release_submission(report)
     }
 
     fn retained_direct_submission(
@@ -1644,7 +1734,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         anyhow::ensure!(order.order_list_id().is_none(), "expected standalone order");
-        crate::recovery::retained_submission(self.owner.try_lock()?.journal(), order, report)
+        crate::recovery::retained_submission(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn retained_list_submission(
@@ -1653,7 +1743,7 @@ impl ExecutionClient for ClassExecutionClient {
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         anyhow::ensure!(order.order_list_id().is_some(), "expected list member");
-        crate::recovery::retained_submission(self.owner.try_lock()?.journal(), order, report)
+        crate::recovery::retained_submission(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn retained_undispatched_list_members(
@@ -1661,7 +1751,7 @@ impl ExecutionClient for ClassExecutionClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
-        crate::order_list::undispatched_members(self.owner.try_lock()?.journal(), order, report)
+        crate::order_list::undispatched_members(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
@@ -1678,6 +1768,7 @@ impl ExecutionClient for ClassExecutionClient {
         anyhow::bail!("sandbox class account state must be verified by the broker")
     }
     fn start(&mut self) -> anyhow::Result<()> {
+        self.owner()?;
         Ok(())
     }
     fn stop(&mut self) -> anyhow::Result<()> {
@@ -1689,7 +1780,18 @@ impl ExecutionClient for ClassExecutionClient {
         self.tasks.abort();
         Ok(())
     }
+    fn dispose(&mut self) -> anyhow::Result<()> {
+        if self.owner.is_none() {
+            return Ok(());
+        }
+        self.stop()?;
+        // Never unlock a journal under an outstanding worker. Its last
+        // reference releases the file when the worker actually exits.
+        self.owner.take();
+        Ok(())
+    }
     async fn connect(&mut self) -> anyhow::Result<()> {
+        let lane = Arc::clone(self.owner()?);
         anyhow::ensure!(!self.connected, "sandbox class client is already connected");
 
         if !self.tasks.is_open() {
@@ -1732,14 +1834,13 @@ impl ExecutionClient for ClassExecutionClient {
                 self.scope.verified.clone();
             native
         };
-        let mut owner = self.owner.lock().await;
+        let mut owner = lane.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
             self.client.environment() == Environment::Production && self.read_only()
                 || access.full_access,
             "class account lacks full access"
         );
-        let verified = self.scope.instruments();
         {
             let cache = self.cache.try_borrow()?;
             verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
@@ -1756,7 +1857,7 @@ impl ExecutionClient for ClassExecutionClient {
                 "existing delivery account requires its original opening journal"
             );
         } else if let Some(history) = baseline {
-            if self.derivative_recovery {
+            if self.scope.is_derivative() {
                 anyhow::ensure!(
                     access.opened_at == Some(history.opened_at),
                     "sandbox derivative account changed"
@@ -1775,33 +1876,8 @@ impl ExecutionClient for ClassExecutionClient {
                     .await?;
             }
         } else {
-            anyhow::ensure!(
-                owner.journal().requests().is_empty(),
-                "missing opening class baseline"
-            );
-            let inventory = self
-                .client
-                .class_observation(
-                    owner.journal().account(),
-                    verified,
-                    &WorkingReservations::default(),
-                )
-                .await?;
-            anyhow::ensure!(
-                inventory.holdings.is_empty()
-                    && inventory.currency_rows.iter().all(|row| {
-                        row.uid != self.scope.verified.manifest.mapping.uid
-                            || row.quantity.is_zero()
-                    }),
-                "sandbox class account must start flat"
-            );
-            owner
-                .retain_rest_spot_baseline(
-                    verified,
-                    &inventory,
-                    self.scope.max_pages,
-                    self.scope.max_age_ns,
-                )
+            self.scope
+                .establish_flat_baseline(&self.client, &mut owner)
                 .await?;
         }
         let cut = self
@@ -1837,7 +1913,12 @@ impl ExecutionClient for ClassExecutionClient {
                     .rest_spot_baseline()
                     .context("missing delivery opening history")?
                     .clone()
-                    .delivery_net_positions(self.account, self.trader, verified, &instruments)?
+                    .delivery_net_positions(
+                        self.account,
+                        self.trader,
+                        self.scope.instruments(),
+                        &instruments,
+                    )?
             };
             self.startup = Some(ExecutionStartupAccount {
                 account,
@@ -1961,7 +2042,7 @@ impl ExecutionClient for ClassExecutionClient {
             "derivative order history unavailable"
         );
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
-        let mut owner = self.owner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         if self.client.environment() == Environment::Production
             && owner.journal().opening_order(cmd)?.is_some()
         {
@@ -2001,7 +2082,7 @@ impl ExecutionClient for ClassExecutionClient {
                 !self.observes_production_derivative(),
                 "derivative order history unavailable"
             );
-            let mut owner = self.owner.lock().await;
+            let mut owner = self.owner()?.lock().await;
             self.cut_with_owner(&mut owner).await?;
             let mut result = owner.journal().retained_order_status_reports(cmd)?;
             result.extend(
@@ -2020,7 +2101,7 @@ impl ExecutionClient for ClassExecutionClient {
             return Ok(result);
         }
         let reports = self
-            .owner
+            .owner()?
             .lock()
             .await
             .query_order_status_reports(self.account, cmd)
@@ -2080,7 +2161,7 @@ impl ExecutionClient for ClassExecutionClient {
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         // Keep the journal stable from broker reconciliation through cache verification.
-        let mut owner = self.owner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         let cut = self.cut_with_owner(&mut owner).await?;
         verify_class_working_orders(
             &*self.cache.try_borrow()?,
@@ -2197,13 +2278,14 @@ impl ExecutionClient for ClassExecutionClient {
         self.schedule_order(ClassOrderAction::Query(pending, Box::new(cached)))
     }
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        self.command_scope().run([Request::from(&cmd)], |dispatch| {
-            self.schedule_modifications(vec![cmd], dispatch)
-        })
+        self.command_scope()?
+            .run([Request::from(&cmd)], |dispatch| {
+                self.schedule_modifications(vec![cmd], dispatch)
+            })
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
-        self.command_scope()
+        self.command_scope()?
             .run(cmd.modifies.iter().map(Request::from), |dispatch| {
                 crate::execution_client::validate_modify_batch(&cmd)?;
                 self.schedule_modifications(cmd.modifies.clone(), dispatch)
@@ -2234,7 +2316,7 @@ impl ExecutionClient for ClassExecutionClient {
         self.cancel_commands(&commands)
     }
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        self.command_scope()
+        self.command_scope()?
             .run(cmd.cancels.iter().map(Request::from), |dispatch| {
                 validate_cancel_batch(&cmd, self.id)?;
                 self.schedule_cancels(cmd.cancels.clone(), dispatch)
@@ -2324,20 +2406,20 @@ enum ClassOrderAction {
 }
 
 impl ClassExecutionClient {
-    fn command_scope(&self) -> CommandScope<'_> {
-        CommandScope {
+    fn command_scope(&self) -> anyhow::Result<CommandScope<'_>> {
+        Ok(CommandScope {
             client: self.id,
             account: self.account,
             trader: self.trader,
             cache: &self.cache,
-            owner: &self.owner,
+            owner: self.owner()?,
             tasks: &self.tasks,
             dispatches: &self.dispatches,
-        }
+        })
     }
 
     fn cancel_commands(&self, commands: &[CancelOrder]) -> anyhow::Result<()> {
-        let scope = self.command_scope();
+        let scope = self.command_scope()?;
         scope.run(commands.iter().map(Request::from), |dispatch| {
             if let [cmd] = commands {
                 let cache = scope.cache.try_borrow()?;
@@ -2406,7 +2488,7 @@ impl ClassExecutionClient {
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
         let client = self.client.clone();
         let scope = self.scope.clone();
-        let owner = Arc::clone(&self.owner);
+        let owner = Arc::clone(self.owner()?);
         let account = self.account;
         let id = self.id;
 
@@ -6847,7 +6929,8 @@ mod tests {
         assert_eq!(error.to_string(), expected.to_string());
         assert!(
             client
-                .owner
+                .owner()
+                .unwrap()
                 .lock()
                 .await
                 .journal()

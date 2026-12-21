@@ -3463,25 +3463,30 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
-    /// Reconcile terminal sandbox orders and lifecycle postings with the node stopped.
-    /// Requires `for_derivative_recovery` and the original journal and publication.
+    /// Reconcile one current sandbox derivative with the node stopped.
+    /// After delisting, use `for_derivative_recovery` with the original terminal journal.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
     fn refresh_derivative_state<'py>(
         &self,
         py: Python<'py>,
         client_id: ClientId,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if !self.derivative_recovery {
+        if self.reconciliation.instruments.is_empty() {
             return Err(to_pyvalue_err(
-                "expected for_derivative_recovery configuration",
+                "expected a current derivative or for_derivative_recovery configuration",
             ));
         }
-        let config = TBankSandboxDerivativeRecoveryConfig(self.settlement_config());
+        let retained = self.derivative_recovery;
+        let config = self.settlement_config();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            config
-                .refresh_derivative_state(client_id)
-                .await
-                .map_err(to_pyruntime_err)
+            if retained {
+                TBankSandboxDerivativeRecoveryConfig(config)
+                    .refresh_derivative_state(client_id)
+                    .await
+            } else {
+                config.refresh_derivative_state(client_id).await
+            }
+            .map_err(to_pyruntime_err)
         })
     }
 

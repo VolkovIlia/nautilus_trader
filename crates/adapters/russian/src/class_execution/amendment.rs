@@ -264,7 +264,7 @@ impl ClassExecutionClient {
             sender: try_get_exec_event_sender().context("missing execution sender")?,
             reduction,
         };
-        let owner = Arc::clone(&self.owner);
+        let owner = Arc::clone(self.owner()?);
         let admission = Arc::clone(&self.admission);
         let sync = self.amendment_sync.clone();
 

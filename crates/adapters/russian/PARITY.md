@@ -3745,6 +3745,36 @@ duplicate trade or conflicting settlement fails the query. The archive is
 caller-supplied evidence. No query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
+For a listed sandbox future or option, use the execution configuration
+from the provider with a single contract. Stop and dispose the node before
+querying. Stopping alone keeps the journal for a possible reconnect.
+Disposal releases the client's ownership. A worker still shutting down
+keeps the file locked until it exits.
+With a new journal, the account must be flat with verified RUB funding and
+no active orders or stops. For an existing account, keep the original
+journal. Working orders must belong to that journal.
+
+```python
+config = await TBankSandboxExecutionClientConfig.from_provider(
+    broker_account,
+    token,
+    journal_path,
+    provider,
+    [contract_id],
+)
+# Only for a new journal on a dedicated account
+config.create_journal()
+state, status = await config.refresh_derivative_state(
+    ClientId("TBANK_SANDBOX_EXECUTION"),
+)
+```
+
+Rust exposes `TBankSandboxExecutionConfig::refresh_derivative_state`.
+The query refreshes the current contract and uses the same opening
+checks and reconciliation as LiveNode. It can record a verified opening
+balance, broker observations and settlements. It sends no trading commands.
+Keep the original native cache for resuming a strategy with local orders.
+
 For a current account reconciliation after delisting, stop the node and
 open its original sandbox derivative journal. Use the same publication
 as the original contract. The journal must already contain a verified

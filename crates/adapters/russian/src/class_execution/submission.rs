@@ -489,7 +489,7 @@ impl ClassExecutionClient {
             sender: try_get_exec_event_sender().context("missing execution sender")?,
             sync: self.list_sync.clone(),
         };
-        let owner = Arc::clone(&self.owner);
+        let owner = Arc::clone(self.owner()?);
         *self.submissions.borrow_mut() = commands.iter().map(Arc::downgrade).collect();
 
         self.tasks.spawn(async move {
@@ -1241,7 +1241,8 @@ mod tests {
         assert!(adapter.list_commands(&foreign).is_err());
         assert!(
             adapter
-                .owner
+                .owner()
+                .unwrap()
                 .try_lock()
                 .unwrap()
                 .journal()
@@ -1760,7 +1761,7 @@ mod tests {
                 account,
                 &reports,
                 &[],
-                Some(adapter.owner.try_lock().unwrap().journal()),
+                Some(adapter.owner().unwrap().try_lock().unwrap().journal()),
             )
             .is_ok(),
             matching

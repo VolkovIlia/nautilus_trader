@@ -7123,6 +7123,17 @@ async def test_sandbox_derivative_recovery_binds_reference_and_requires_original
     ordinary = TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]")
     with pytest.raises(ValueError, match="for_derivative_recovery"):
         await ordinary.refresh_derivative_state(client_id)
+
+    current = TBankSandboxExecutionClientConfig(
+        "different-account",
+        "test-token",
+        path,
+        config.instruments,
+        config.terms_json,
+    )
+
+    with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+        await current.refresh_derivative_state(client_id)
     assert path.read_bytes() == original
 
     builder = LiveNode.builder("RECOVERY", TraderId("TESTER-042"), Environment.SANDBOX)
