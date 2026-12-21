@@ -553,14 +553,7 @@ impl Batch {
                 &order,
                 &verified,
                 terms,
-                &class_funding(
-                    &self.client,
-                    &order,
-                    &verified,
-                    &cut,
-                    self.scope.max_short_lots,
-                )
-                .await?,
+                &class_funding(&self.client, &order, &verified, &cut, &self.scope).await?,
                 &tail,
             )?;
         }
@@ -813,6 +806,7 @@ mod tests {
             })
             .collect();
         let funding = ClassFunding {
+            delivery_scope: None,
             max_short_lots: None,
             balances: &[
                 AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap(),

@@ -2370,8 +2370,31 @@ fn verify_amendment_members(
     Ok(())
 }
 
+// Different delivery assets share the RUB budget, but never lot counts or title.
+fn delivery_buy_peer<'a>(
+    scope: Option<&'a ClassScope>,
+    order: &PreparedOrder,
+    peer: &PreparedOrder,
+) -> anyhow::Result<&'a VerifiedInstrument> {
+    let scope = scope.context("unscoped working purchase")?;
+    let item = scope.listing(peer.instrument())?;
+    anyhow::ensure!(
+        !scope.delivery_scope.is_empty()
+            && scope.instrument() == order.instrument()
+            && order.side() == OrderSide::Buy
+            && order.short_strategy.is_none()
+            && peer.side() == OrderSide::Buy
+            && peer.short_strategy.is_none()
+            && peer.terms_id() == item.terms_id
+            && peer.uid() == item.manifest.mapping.uid,
+        "incompatible working delivery purchase"
+    );
+    Ok(item)
+}
+
 // A covered sale reserves native units independently of the cash wallet. Count
 // only the remaining units of each confirmed peer, including partial fills.
+#[expect(clippy::too_many_arguments)]
 fn verify_class_peers(
     journal: &crate::order_journal::OrderJournal,
     trader: TraderId,
@@ -2380,6 +2403,7 @@ fn verify_class_peers(
     queued: &[ModifyOrder],
     (reports, facts): (&[OrderStatusReport], &[ExecutionFillFact]),
     holdings: Decimal,
+    delivery_scope: Option<&ClassScope>,
 ) -> anyhow::Result<()> {
     let mut pending = journal
         .pending()
@@ -2407,13 +2431,19 @@ fn verify_class_peers(
             .iter()
             .find(|row| row.order_status.is_open() && row.client_order_id == Some(id))
             .context("missing active class peer report")?;
+        let prior = journal
+            .order(request)
+            .context("missing working class peer")?;
+
+        if prior.instrument() != order.instrument() {
+            delivery_buy_peer(delivery_scope, order, prior)?;
+        }
         anyhow::ensure!(
             pending.remove(&request)
-                && peer.instrument_id() == order.instrument()
+                && prior.instrument() == peer.instrument_id()
+                && peer.instrument_id() == report.instrument_id
                 && peer.order_side() == order.side()
-                && journal
-                    .order(request)
-                    .is_some_and(|prior| prior.short_strategy == order.short_strategy)
+                && prior.short_strategy == order.short_strategy
                 && !peer.is_reduce_only()
                 && !report.reduce_only
                 && peer.venue_order_id() == Some(report.venue_order_id),
@@ -2560,6 +2590,7 @@ async fn prepare(
         &[],
         (&cut.orders, &cut.facts),
         cut.local_units,
+        Some(scope),
     )?;
 
     if verified.manifest.family == InstrumentFamily::Currency {
@@ -2585,7 +2616,7 @@ async fn prepare(
             &order,
             &verified,
             terms,
-            &class_funding(client, &order, &verified, cut, scope.max_short_lots).await?,
+            &class_funding(client, &order, &verified, cut, scope).await?,
         )?;
     }
 
@@ -2619,6 +2650,7 @@ async fn prepare(
 }
 
 struct ClassFunding<'a> {
+    delivery_scope: Option<&'a ClassScope>,
     max_short_lots: Option<i64>,
     balances: &'a [AccountBalance],
     holdings: Decimal,
@@ -2630,7 +2662,7 @@ async fn class_funding<'a>(
     order: &PreparedOrder,
     verified: &VerifiedInstrument,
     cut: &'a ClassCut,
-    max_short_lots: Option<i64>,
+    scope: &'a ClassScope,
 ) -> anyhow::Result<ClassFunding<'a>> {
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)
@@ -2643,7 +2675,8 @@ async fn class_funding<'a>(
         None
     };
     Ok(ClassFunding {
-        max_short_lots,
+        max_short_lots: scope.max_short_lots,
+        delivery_scope: Some(scope),
         balances: &cut.balances,
         holdings: cut.local_units,
         margin_per_lot,
@@ -2754,6 +2787,25 @@ fn verify_pending_cash(
                 peer.side() == order.side() && peer.short_strategy == order.short_strategy,
                 "incompatible working class exposure"
             );
+
+            if peer.instrument() != order.instrument() {
+                let scope = funding
+                    .delivery_scope
+                    .context("unscoped working purchase")?;
+                let item = delivery_buy_peer(Some(scope), order, peer)?;
+                let dated = scope.book.resolve(
+                    peer.instrument(),
+                    peer.prepared_at(),
+                    peer.prepared_at(),
+                )?;
+                anyhow::ensure!(item.terms_id == dated.id, "working delivery terms changed");
+                required = required
+                    .checked_add(remaining_cash_requirement(
+                        peer, item, dated, executed, None,
+                    )?)
+                    .context("working delivery cash overflow")?;
+                continue;
+            }
             let leaves = peer
                 .lots()
                 .checked_sub(executed)
@@ -3613,6 +3665,7 @@ mod tests {
                 verified,
                 terms,
                 &ClassFunding {
+                    delivery_scope: None,
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
@@ -3767,6 +3820,7 @@ mod tests {
                     &verified,
                     &terms,
                     &ClassFunding {
+                        delivery_scope: None,
                         balances: &balances,
                         holdings,
                         max_short_lots: None,
@@ -3846,6 +3900,7 @@ mod tests {
                 &verified,
                 &terms,
                 &ClassFunding {
+                    delivery_scope: None,
                     balances: &balances,
                     holdings: Decimal::from(held),
                     max_short_lots: cap,
@@ -3899,6 +3954,7 @@ mod tests {
                 &verified,
                 &terms,
                 &ClassFunding {
+                    delivery_scope: None,
                     balances: &balances,
                     holdings: -Decimal::ONE,
                     max_short_lots: cap,
@@ -3957,6 +4013,7 @@ mod tests {
                 &verified,
                 &terms,
                 &ClassFunding {
+                    delivery_scope: None,
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
@@ -4685,6 +4742,7 @@ mod tests {
                     &[],
                     (&reports, &[]),
                     Decimal::from(held),
+                    None,
                 )
             };
         let revised = prepare("first", side, OrderInstruction::LimitDay);
@@ -5439,6 +5497,7 @@ mod tests {
                         &[],
                         (std::slice::from_ref(&report), prefix),
                         Decimal::ONE,
+                        None,
                     )
                 };
                 check(&facts).unwrap();
@@ -6025,6 +6084,152 @@ mod tests {
         assert_eq!(settlement.fills.len(), 1);
         assert_eq!(settlement.fills[0].last_qty, Quantity::from(size));
         assert_eq!(settlement.fills[0].last_px.as_decimal(), Decimal::from(100));
+    }
+
+    #[rstest::rstest]
+    fn concurrent_delivery_buys_use_each_contract_quote_nominal() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::Money,
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus},
+        };
+        let mut items = Vec::new();
+        let mut terms = Vec::new();
+        let mut buys = Vec::new();
+
+        for (symbol, code, lots, nominal, price) in [
+            ("GLDRUB_TOM-CETS.MOEX", "xau", 1_u32, 1_i64, 9000_i64),
+            ("KZTRUB_TOM-CETS.MOEX", "kzt", 10000, 100, 20),
+        ] {
+            let (mut item, mut dated) = crate::orders::tests::fixture();
+            item.manifest.family = InstrumentFamily::Currency;
+            item.manifest.mapping.instrument = InstrumentId::from(symbol);
+            item.manifest.mapping.uid = code.into();
+            item.manifest.mapping.lot_size = lots;
+            item.manifest.position_uid = format!("pos-{code}");
+            item.source = json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":nominal.to_string()}}});
+            item.terms_id = code.into();
+            dated.id = item.terms_id.clone();
+            dated.instrument = item.manifest.mapping.instrument;
+            dated.money.lot_size = Decimal::from(lots);
+            dated.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(nominal),
+            };
+            buys.push(
+                PreparedOrder::prepare(
+                    "account",
+                    UUID4::new(),
+                    ClientOrderId::from(code),
+                    &item,
+                    &dated,
+                    OrderSide::Buy,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(lots),
+                    Some(Decimal::from(price)),
+                    11.into(),
+                    5,
+                )
+                .unwrap(),
+            );
+            terms.push(dated);
+            items.push(item);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = OrderJournal::create(&dir.path().join("buys.jsonl"), "account").unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        journal.admit_submit(buys[1].clone()).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: buys[1].request_id(),
+                venue_order_id: "venue".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 1,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 13.into(),
+                order_date: Some(12.into()),
+            })
+            .unwrap();
+        let scope = ClassScope {
+            verified: items[0].clone(),
+            delivery_scope: items.clone().into(),
+            max_short_lots: None,
+            asset_wallet: Some(Currency::from("XAU")),
+            book: Arc::new(TermsBook::new(terms.clone()).unwrap()),
+            max_age_ns: 20,
+            max_pages: 1,
+        };
+        drop(journal);
+        let journal = OrderJournal::reopen(&dir.path().join("buys.jsonl"), "account").unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let report = reports::order_report(
+            account,
+            &buys[1],
+            journal.latest(buys[1].request_id()).unwrap(),
+        )
+        .unwrap();
+        let mut peer = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(buys[1].instrument())
+            .client_order_id(buys[1].client_order_id())
+            .side(OrderSide::Buy)
+            .quantity(report.quantity)
+            .price(report.price.unwrap())
+            .time_in_force(TimeInForce::Day)
+            .build();
+        peer.apply(TestOrderEventStubs::submitted(&peer, account))
+            .unwrap();
+        peer.apply(TestOrderEventStubs::accepted(
+            &peer,
+            account,
+            report.venue_order_id,
+        ))
+        .unwrap();
+        let verify = |selected: Option<&ClassScope>, row: OrderStatusReport| {
+            verify_class_peers(
+                &journal,
+                peer.trader_id(),
+                &buys[0],
+                std::slice::from_ref(&peer),
+                &[],
+                (&[row], &[]),
+                Decimal::ZERO,
+                selected,
+            )
+        };
+        verify(Some(&scope), report.clone()).unwrap();
+        assert!(verify(None, report.clone()).is_err());
+        let mut wrong = scope.clone();
+        Arc::make_mut(&mut wrong.delivery_scope)[1]
+            .manifest
+            .mapping
+            .uid = "other".into();
+        assert!(verify(Some(&wrong), report.clone()).is_err());
+        let mut mismatch = report;
+        mismatch.instrument_id = buys[0].instrument();
+        assert!(verify(Some(&scope), mismatch).is_err());
+        let check = |free: Decimal, delivery_scope| {
+            let rub = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
+            let held = Decimal::from(2000);
+            let balances = [AccountBalance::new(rub(free + held), rub(held), rub(free))];
+            let funding = ClassFunding {
+                delivery_scope,
+                max_short_lots: None,
+                balances: &balances,
+                holdings: Decimal::ZERO,
+                margin_per_lot: None,
+            };
+            verify_group_cash(&journal, None, &buys[0], &items[0], &terms[0], &funding)
+        };
+        let free = Decimal::new(90055, 1);
+        check(free, Some(&scope)).unwrap();
+        assert!(check(free - Decimal::new(1, 9), Some(&scope)).is_err());
+        assert!(check(free, None).is_err());
     }
 
     #[tokio::test]

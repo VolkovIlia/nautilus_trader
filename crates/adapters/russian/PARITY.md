@@ -3653,9 +3653,12 @@ to `TBankSandboxExecutionClientConfig` and include the corresponding dated
 terms in `terms_json`. In Rust, set `reconciliation.instruments` and
 `terms` on `TBankSandboxExecutionConfig`. Use one RUB-settled listing per
 asset. A single client reconciles the shared RUB balance, every delivery
-wallet and the positions before authorizing an order. Complete working
-orders on one instrument before trading another. The client accepts
-separate orders on different instruments while holding both positions.
+wallet and the positions before authorizing an order. The same strategy
+can submit separate DAY limit buys on different delivery instruments.
+Wait for acceptance and the updated wallet before submitting the next
+order. Each remaining purchase uses its own lot size, quote nominal and
+commission against the shared RUB balance. Cancel working
+orders on other instruments before replacing an order or submitting a sale.
 
 For an initial import of existing delivery history, use an empty native
 account cache and a new journal. The broker account must have no working orders or stops and the

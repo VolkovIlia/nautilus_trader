@@ -424,6 +424,7 @@ impl Worker {
                     &commands[1..],
                     (&cut.orders, &cut.facts),
                     cut.local_units,
+                    Some(scope),
                 )?;
             }
         }
@@ -435,7 +436,7 @@ impl Worker {
                 &revised,
                 &verified,
                 terms,
-                &class_funding(client, &revised, &verified, &cut, scope.max_short_lots).await?,
+                &class_funding(client, &revised, &verified, &cut, scope).await?,
             )?;
         }
 
@@ -794,6 +795,7 @@ mod tests {
                 queued,
                 (&reports, &[]),
                 Decimal::from(held),
+                None,
             )
         };
         assert!(check(&[], 4).is_err());
