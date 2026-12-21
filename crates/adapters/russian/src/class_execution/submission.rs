@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, fmt::Debug};
 
-use nautilus_model::identifiers::StrategyId;
+use nautilus_model::{enums::TimeInForce, identifiers::StrategyId};
 
 use super::*;
 use crate::{
@@ -218,6 +218,7 @@ type WaitingOrders = Mutex<Option<VecDeque<WaitingOrder>>>;
 
 #[derive(Debug)]
 struct DeliveryRegistration {
+    tif: TimeInForce,
     side: OrderSide,
     strategy: StrategyId,
     client_order: ClientOrderId,
@@ -228,6 +229,7 @@ struct DeliveryRegistration {
 impl DeliveryRegistration {
     fn new(cmd: &SubmitOrder) -> Self {
         Self {
+            tif: cmd.order_init.time_in_force,
             side: cmd.order_init.order_side,
             strategy: cmd.strategy_id,
             client_order: cmd.client_order_id,
@@ -260,7 +262,7 @@ impl DeliveryQueue {
         Ok((waiting, active))
     }
 
-    fn enqueue(&self, cmd: Arc<SubmitOrder>) -> anyhow::Result<()> {
+    fn enqueue(&self, environment: Environment, cmd: Arc<SubmitOrder>) -> anyhow::Result<()> {
         let waiting = self
             .waiting
             .borrow()
@@ -276,7 +278,10 @@ impl DeliveryQueue {
                 && cancellations
                     .values()
                     .all(|prior| prior.strategy == cmd.strategy_id
-                        && prior.side == cmd.order_init.order_side
+                        && (prior.side == cmd.order_init.order_side
+                            || environment == Environment::Sandbox
+                                && prior.tif == TimeInForce::Day
+                                && cmd.order_init.time_in_force == TimeInForce::Day)
                         && prior.client_order != cmd.client_order_id
                         && prior.command != cmd.command_id),
             "duplicate delivery listing or incompatible submission"
@@ -398,7 +403,8 @@ impl ClassExecutionClient {
             command_time_left(cmd.ts_init, clock(), self.scope.max_age_ns)?;
             let cmd = Arc::new(cmd.clone());
             let mut submissions = self.submissions.borrow_mut();
-            self.delivery_queue.enqueue(Arc::clone(&cmd))?;
+            self.delivery_queue
+                .enqueue(self.client.environment(), Arc::clone(&cmd))?;
             submissions.push(Arc::downgrade(&cmd));
             return Ok(());
         }
@@ -861,22 +867,43 @@ mod tests {
         let third = delivery_order(&mut cache, "KZT.MOEX", TimeInForce::Day, side);
         let queue = DeliveryQueue::default();
         let (waiting, _active) = queue.start(&first).unwrap();
-        assert!(queue.enqueue(Arc::clone(&first)).is_err());
+        assert!(
+            queue
+                .enqueue(Environment::Production, Arc::clone(&first))
+                .is_err()
+        );
         let mut wrong = second.as_ref().clone();
         wrong.order_init.order_side = if side == OrderSide::Buy {
             OrderSide::Sell
         } else {
             OrderSide::Buy
         };
-        assert!(queue.enqueue(Arc::new(wrong)).is_err());
+        assert!(
+            queue
+                .enqueue(Environment::Production, Arc::new(wrong))
+                .is_err()
+        );
         let mut wrong = second.as_ref().clone();
         wrong.strategy_id = StrategyId::from("OTHER-001");
-        assert!(queue.enqueue(Arc::new(wrong)).is_err());
+        assert!(
+            queue
+                .enqueue(Environment::Production, Arc::new(wrong))
+                .is_err()
+        );
         let mut wrong = second.as_ref().clone();
         wrong.command_id = first.command_id;
-        assert!(queue.enqueue(Arc::new(wrong)).is_err());
-        queue.enqueue(Arc::clone(&second)).unwrap();
-        queue.enqueue(Arc::clone(&third)).unwrap();
+        assert!(
+            queue
+                .enqueue(Environment::Production, Arc::new(wrong))
+                .is_err()
+        );
+        queue
+            .enqueue(Environment::Production, Arc::clone(&second))
+            .unwrap();
+        queue
+            .enqueue(Environment::Production, Arc::clone(&third))
+            .unwrap();
+
         if success {
             for cmd in [&second, &third] {
                 let (next, _) = next_order(&waiting, true).unwrap().unwrap();
@@ -890,7 +917,32 @@ mod tests {
             assert!(Arc::ptr_eq(&denied[1], &third));
         }
         let late = delivery_order(&mut cache, "SLV.MOEX", TimeInForce::Day, side);
-        assert!(queue.enqueue(late).is_err());
+        assert!(queue.enqueue(Environment::Production, late).is_err());
+    }
+
+    #[rstest::rstest]
+    fn delivery_queue_allows_opposite_sides_only_for_distinct_sandbox_day_orders(
+        #[values(TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok)] first_tif: TimeInForce,
+        #[values(TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok)] next_tif: TimeInForce,
+    ) {
+        let mut cache = Cache::default();
+        let first = delivery_order(&mut cache, "GLD.MOEX", first_tif, OrderSide::Sell);
+        let second = delivery_order(&mut cache, "CNY.MOEX", next_tif, OrderSide::Buy);
+        let queue = DeliveryQueue::default();
+        let (waiting, _active) = queue.start(&first).unwrap();
+        assert!(
+            queue
+                .enqueue(Environment::Sandbox, Arc::clone(&first))
+                .is_err()
+        );
+        assert!(
+            queue
+                .enqueue(Environment::Production, Arc::clone(&second))
+                .is_err()
+        );
+        let allowed = first_tif == TimeInForce::Day && next_tif == TimeInForce::Day;
+        assert_eq!(queue.enqueue(Environment::Sandbox, second).is_ok(), allowed);
+        assert_eq!(next_order(&waiting, true).unwrap().is_some(), allowed);
     }
 
     #[rstest::rstest]
@@ -905,7 +957,9 @@ mod tests {
         let client = ClientId::from("TBANK");
         let queue = DeliveryQueue::default();
         let (waiting, _active) = queue.start(&first).unwrap();
-        queue.enqueue(Arc::clone(&second)).unwrap();
+        queue
+            .enqueue(Environment::Production, Arc::clone(&second))
+            .unwrap();
         let (cmd, permit) = next_order(&waiting, true).unwrap().unwrap();
         let cancel = CancelOrder::new(
             cmd.trader_id,

@@ -638,9 +638,7 @@ pub(crate) fn decode_scoped(
             .iter()
             .any(|item| item.manifest.family == InstrumentFamily::Currency);
     let reservation = class.map_or_else(ClassReservation::default, |group| group.single);
-    let sales = class
-        .map(|group| &group.sales)
-        .filter(|sales| !sales.is_empty());
+    let mixed = class.filter(|group| !group.sales.is_empty());
     let mut holdings = Vec::new();
     let mut seen_uid = HashSet::new();
     let mut seen_position = HashSet::new();
@@ -751,7 +749,7 @@ pub(crate) fn decode_scoped(
             // A read-only position query can prove a blocked quantity from
             // both inventories, but cannot attribute it to a working order.
             // Class execution still requires the journal reservation below.
-            if (class.is_none() || sales.is_some())
+            if (class.is_none() || mixed.is_some())
                 && let Some(item) = by_uid.get(row.instrument_uid.as_str())
                 && item.manifest.family == InstrumentFamily::Currency
             {
@@ -807,7 +805,7 @@ pub(crate) fn decode_scoped(
                                             | ClassReservation::Deliver { .. }
                                     ) || money.len() == 1 && blocked_money.len() == 1
                                         || read_delivery
-                                        || sales.is_some()),
+                                        || mixed.is_some()),
                                 "blocked portfolio currency lacks one scoped RUB wallet"
                             );
                             (Currency::RUB(), &mut rub_reservation_matched, 1)
@@ -959,15 +957,14 @@ pub(crate) fn decode_scoped(
         bond_marks: HashMap::new(),
     };
 
-    if let Some(sales) = sales {
+    if let Some(group) = mixed {
+        let sales = &group.sales;
         anyhow::ensure!(
-            verified.len() > 1
-                && observation.holdings.is_empty()
-                && matches!(reservation, ClassReservation::None),
+            verified.len() > 1 && observation.holdings.is_empty(),
             "invalid delivery sale scope"
         );
         observation.delivery_positions(verified)?;
-        let mut fees = 0_i128;
+        let mut expected_rub = group.purchase_block()?;
 
         for (&currency, sale) in sales {
             let ClassReservation::Deliver {
@@ -989,7 +986,7 @@ pub(crate) fn decode_scoped(
                         .any(|row| row.currency == asset && row.amount_nanos == amount_nanos),
                 "delivery asset reservation mismatch"
             );
-            fees = fees
+            expected_rub = expected_rub
                 .checked_add(commission_nanos)
                 .context("delivery fee overflow")?;
         }
@@ -997,7 +994,7 @@ pub(crate) fn decode_scoped(
             rub_reservation_matched
                 && observation.blocked_money.iter().all(|row| {
                     if row.currency == Currency::RUB() {
-                        row.amount_nanos == fees
+                        row.amount_nanos == expected_rub
                     } else {
                         row.amount_nanos == 0 || sales.contains_key(&row.currency)
                     }

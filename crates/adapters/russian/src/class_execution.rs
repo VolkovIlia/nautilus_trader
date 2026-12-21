@@ -2487,9 +2487,10 @@ fn delivery_peer<'a>(
     anyhow::ensure!(
         !scope.delivery_scope.is_empty()
             && scope.instrument() == order.instrument()
-            && matches!(order.side(), OrderSide::Buy | OrderSide::Sell)
+            && scope.verified.manifest.family == InstrumentFamily::Currency
             && order.short_strategy.is_none()
-            && peer.side() == order.side()
+            && peer.instrument() != order.instrument()
+            && item.manifest.family == InstrumentFamily::Currency
             && peer.short_strategy.is_none()
             && peer.terms_id() == item.terms_id
             && peer.uid() == item.manifest.mapping.uid,
@@ -2548,7 +2549,8 @@ fn verify_class_peers(
             pending.remove(&request)
                 && prior.instrument() == peer.instrument_id()
                 && peer.instrument_id() == report.instrument_id
-                && peer.order_side() == order.side()
+                && peer.order_side() == prior.side()
+                && (prior.instrument() != order.instrument() || prior.side() == order.side())
                 && prior.short_strategy == order.short_strategy
                 && !peer.is_reduce_only()
                 && !report.reduce_only
@@ -2870,6 +2872,7 @@ fn verify_pending_cash(
             .context("pending class cash overflow")?;
     }
     let mut required = proposed;
+    let mut includes_purchase = false;
 
     // The guarantee covers both held contracts and working lots. Never
     // release the portion attributable to an existing position.
@@ -2913,16 +2916,12 @@ fn verify_pending_cash(
                 .context("missing class peer status")?
                 .lots_executed;
 
-            anyhow::ensure!(
-                peer.side() == order.side() && peer.short_strategy == order.short_strategy,
-                "incompatible working class exposure"
-            );
-
             if peer.instrument() != order.instrument() {
                 let scope = funding
                     .delivery_scope
                     .context("unscoped working delivery order")?;
                 let item = delivery_peer(Some(scope), order, peer)?;
+                includes_purchase |= peer.side() == OrderSide::Buy;
                 let dated = scope.book.resolve(
                     peer.instrument(),
                     peer.prepared_at(),
@@ -2936,6 +2935,11 @@ fn verify_pending_cash(
                     .context("working delivery cash overflow")?;
                 continue;
             }
+            anyhow::ensure!(
+                peer.side() == order.side() && peer.short_strategy == order.short_strategy,
+                "incompatible working class exposure"
+            );
+
             let leaves = peer
                 .lots()
                 .checked_sub(executed)
@@ -2985,12 +2989,14 @@ fn verify_pending_cash(
             "insufficient unreserved class holdings"
         );
     }
-    let aggregate =
-        if order.opens_short() || (order.side() == OrderSide::Buy && !order.covers_short()) {
-            rub.total
-        } else {
-            rub.free
-        };
+    let aggregate = if includes_purchase
+        || order.opens_short()
+        || (order.side() == OrderSide::Buy && !order.covers_short())
+    {
+        rub.total
+    } else {
+        rub.free
+    };
     anyhow::ensure!(
         available >= proposed && aggregate.as_decimal() >= required,
         "insufficient funds for working class orders"
@@ -6222,6 +6228,7 @@ mod tests {
     #[rstest::rstest]
     fn concurrent_delivery_orders_use_each_contract_quote_nominal(
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(OrderSide::Buy, OrderSide::Sell)] peer_side: OrderSide,
     ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
@@ -6262,7 +6269,7 @@ mod tests {
                     ClientOrderId::from(code),
                     &item,
                     &dated,
-                    side,
+                    if code == "xau" { side } else { peer_side },
                     OrderInstruction::LimitDay,
                     Decimal::from(lots),
                     Some(Decimal::from(price)),
@@ -6313,7 +6320,7 @@ mod tests {
         let mut peer = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(orders[1].instrument())
             .client_order_id(orders[1].client_order_id())
-            .side(side)
+            .side(peer_side)
             .quantity(report.quantity)
             .price(report.price.unwrap())
             .time_in_force(TimeInForce::Day)
@@ -6354,12 +6361,13 @@ mod tests {
         mismatch.instrument_id = orders[0].instrument();
         assert!(verify(Some(&scope), mismatch, Decimal::ONE).is_err());
 
-        if side == OrderSide::Sell {
-            return;
-        }
         let check = |free: Decimal, delivery_scope| {
             let rub = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
-            let held = Decimal::from(2000);
+            let held = if peer_side == OrderSide::Sell {
+                Decimal::ONE
+            } else {
+                Decimal::from(2000)
+            };
             let balances = [AccountBalance::new(rub(free + held), rub(held), rub(free))];
             let funding = ClassFunding {
                 delivery_scope,
@@ -6370,10 +6378,18 @@ mod tests {
             };
             verify_group_cash(&journal, None, &orders[0], &items[0], &terms[0], &funding)
         };
-        let free = Decimal::new(90055, 1);
+        let free = match (side, peer_side) {
+            (OrderSide::Buy, OrderSide::Buy) => Decimal::new(90055, 1),
+            (OrderSide::Buy, _) => Decimal::new(90045, 1),
+            (OrderSide::Sell, _) => Decimal::new(55, 1),
+        };
         check(free, Some(&scope)).unwrap();
         assert!(check(free - Decimal::new(1, 9), Some(&scope)).is_err());
         assert!(check(free, None).is_err());
+
+        if side == OrderSide::Sell {
+            return;
+        }
         let mut journal = journal;
         let target = orders[0].request_id();
         journal.admit_submit(orders[0].clone()).unwrap();

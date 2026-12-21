@@ -3324,8 +3324,9 @@ sales do not reduce exposure. A missing mark for a held asset prevents a
 limited purchase preview. These estimates do not enable production trading.
 
 On a multi-instrument delivery account a strategy can call `submit_order`
-for several independent limit buys or several covered limit sales in the
-same callback. Use one side throughout the queue. Omit the position target
+for several independent limits in the same callback. Sandbox DAY orders
+may combine purchases and covered sales on different assets. Use one
+side throughout the queue for immediate orders. Omit the position target
 and use a different listing for each order. The client queues at most one
 order per configured listing from the same strategy. Sandbox DAY
 orders may remain open together. Production requires explicit permission
@@ -3706,12 +3707,13 @@ client waits for acceptance and the updated wallet before sending the
 next order. Each remaining purchase uses its own lot size, quote nominal and
 commission against the shared RUB balance. Use the standard strategy
 modification API to reprice or resize an independent buy while other
-delivery buys remain open. All orders must be unfilled. The new amount
+delivery limits remain open. All orders must be unfilled. The new amount
 must fit the free RUB balance without releasing another order's reserve.
 For sales the client checks the remaining units of each asset against the
 strategy's own inventory. It reconciles each asset block separately and
-the sum of outstanding commissions against the RUB block. Cancel all
-working orders before switching sides.
+the sum of outstanding commissions plus purchase principal against the
+RUB block. Expected sale proceeds never fund a purchase. Cancel working
+orders on an asset before switching sides on that asset.
 
 For an initial import of existing delivery history, use an empty native
 account cache and a new journal. The broker account must have no working orders or stops and the

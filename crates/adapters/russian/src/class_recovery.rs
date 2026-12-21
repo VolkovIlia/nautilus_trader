@@ -500,6 +500,7 @@ impl ClassReservation {
 pub(crate) struct WorkingReservations {
     pub single: ClassReservation,
     pub sales: HashMap<Currency, ClassReservation>,
+    purchases: Vec<(Currency, i128)>,
 }
 
 impl From<ClassReservation> for WorkingReservations {
@@ -511,18 +512,54 @@ impl From<ClassReservation> for WorkingReservations {
     }
 }
 
+// T-Bank sandbox blocks 0.05% of each outstanding delivery limit.
+fn delivery_commission(principal: i128) -> anyhow::Result<i128> {
+    anyhow::ensure!(
+        principal > 0 && principal % 2000 == 0,
+        "inexact delivery commission"
+    );
+    Ok(principal / 2000)
+}
+
 impl WorkingReservations {
-    fn add(&mut self, next: ClassReservation, portfolio: bool) -> anyhow::Result<()> {
-        if portfolio && let ClassReservation::Deliver { asset, .. } = next {
-            anyhow::ensure!(
-                matches!(self.single, ClassReservation::None),
-                "mixed delivery sides"
-            );
-            let prior = self.sales.entry(asset).or_default();
-            *prior = prior.combine(next)?;
-        } else {
-            anyhow::ensure!(self.sales.is_empty(), "mixed delivery sides");
+    // When sales share a RUB block with purchases, prove the exact cost of
+    // every buy before attributing the remainder to sale commissions.
+    pub(crate) fn purchase_block(&self) -> anyhow::Result<i128> {
+        self.purchases
+            .iter()
+            .try_fold(0_i128, |total, &(_, principal)| {
+                let fee = delivery_commission(principal)?;
+                total
+                    .checked_add(principal)
+                    .and_then(|sum| sum.checked_add(fee))
+                    .context("delivery purchase overflow")
+            })
+    }
+
+    fn add(&mut self, next: ClassReservation, wallet: Option<Currency>) -> anyhow::Result<()> {
+        let Some(currency) = wallet else {
             self.single = self.single.combine(next)?;
+            return Ok(());
+        };
+
+        match next {
+            ClassReservation::Deliver { asset, .. } => {
+                anyhow::ensure!(
+                    asset == currency && self.purchases.iter().all(|(wallet, _)| *wallet != asset),
+                    "conflicting delivery sale"
+                );
+                let prior = self.sales.entry(asset).or_default();
+                *prior = prior.combine(next)?;
+            }
+            ClassReservation::Buy { minimum_nanos } => {
+                anyhow::ensure!(
+                    !self.sales.contains_key(&currency),
+                    "conflicting delivery purchase"
+                );
+                self.single = self.single.combine(next)?;
+                self.purchases.push((currency, minimum_nanos));
+            }
+            _ => anyhow::bail!("unexpected delivery reservation"),
         }
         Ok(())
     }
@@ -653,15 +690,10 @@ impl ClassScope {
                         .money
                         .consideration(price, size, QuantityUnit::Native)?
                         .amount_nanos;
-                    // The sandbox locks 0.05% of outstanding sales separately in RUB.
-                    anyhow::ensure!(
-                        principal > 0 && principal % 2000 == 0,
-                        "inexact delivery commission"
-                    );
                     Ok(ClassReservation::Deliver {
                         asset,
                         amount_nanos: i128::from(units) * 1_000_000_000,
-                        commission_nanos: principal / 2000,
+                        commission_nanos: delivery_commission(principal)?,
                     })
                 }
                 None => Ok(ClassReservation::Sell { units }),
@@ -786,12 +818,15 @@ impl ClassScope {
                 }
             }
 
-            if !self.delivery_scope.is_empty() {
+            let wallet = if self.delivery_scope.is_empty() {
+                None
+            } else {
                 current = self.select(order.instrument())?;
-            }
+                Some(current.asset_wallet.context("missing delivery wallet")?)
+            };
             reservation.add(
                 current.reservation(order, initial.lots_executed, margin)?,
-                !self.delivery_scope.is_empty(),
+                wallet,
             )?;
             observed.insert(request, initial);
         }
@@ -2678,8 +2713,14 @@ mod tests {
         };
         let concurrent = |first, second, gold_locked: &str| {
             let mut group = WorkingReservations::default();
-            group.add(first, true)?;
-            group.add(second, true)?;
+
+            for leg in [first, second] {
+                let wallet = match leg {
+                    ClassReservation::Deliver { asset, .. } => asset,
+                    _ => Currency::from("XAU"),
+                };
+                group.add(leg, Some(wallet))?;
+            }
             decode_scoped(
                 "account",
                 json!({"accountId":"account","money":[{"currency":"cny","units":"1000"},
@@ -2705,6 +2746,60 @@ mod tests {
         let buy = ClassReservation::Buy { minimum_nanos: 1 };
         assert!(concurrent(gold_sale, buy, "1").is_err());
         assert!(concurrent(buy, gold_sale, "1").is_err());
+
+        let rotation = |principal, reverse: bool| {
+            let mut group = WorkingReservations::default();
+            let mut legs = [
+                (reserve(fee), asset),
+                (
+                    ClassReservation::Buy {
+                        minimum_nanos: principal,
+                    },
+                    Currency::from("XAU"),
+                ),
+            ];
+
+            if reverse {
+                legs.reverse();
+            }
+
+            for (leg, wallet) in legs {
+                group.add(leg, Some(wallet))?;
+            }
+            let mut wallets = positions.clone();
+            wallets["money"][1] = json!({"currency":"rub","units":"83","nano":595_000_000});
+            wallets["blocked"][1] = json!({"currency":"rub","units":"16","nano":405_000_000});
+            decode_scoped(
+                "account",
+                wallets,
+                json!({"accountId":"account","positions":[
+                    {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                    "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"16","nano":405_000_000}},
+                    {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency","ticker":"CNYRUB_TOM","quantity":{"units":"2000"},"blockedLots":{"units":reported}}
+                ]}),
+                &basket,
+                (window(1, 2), window(2, 3)),
+                Some(&group),
+            )
+        };
+
+        for reverse in [true, false] {
+            rotation(10_000_000_000, reverse).unwrap();
+            assert!(rotation(10_000_002_000, reverse).is_err());
+            assert!(rotation(9_999_998_000, reverse).is_err());
+            assert!(rotation(9_999_999_999, reverse).is_err());
+        }
+
+        let mut fractional = WorkingReservations::default();
+        for minimum_nanos in [9_999_999_999, 10_000_000_001] {
+            fractional
+                .add(
+                    ClassReservation::Buy { minimum_nanos },
+                    Some(Currency::from("XAU")),
+                )
+                .unwrap();
+        }
+        assert!(fractional.purchase_block().is_err());
 
         mixed("3", reserve(fee)).unwrap();
         assert!(mixed("4", reserve(fee)).is_err());
