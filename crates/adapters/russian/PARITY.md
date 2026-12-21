@@ -396,6 +396,40 @@ increment. All 23,824 MOEX options in this capture lacked a FIGI.
 These counts describe selection and reference checks. They do not measure
 order acceptance or permission to trade on a particular account.
 
+### Digital financial asset data
+
+Use Rust `TBankClient::dfa_instruments` or Python
+`await client.dfa_instruments()` for the RUB debt and credit portfolio
+issues in the Dfas catalog. Replay captured JSON with
+`catalog::dfa::DfaListing::from_catalog` or `TBankDfa.from_catalog_json`.
+The broker order includes matured issues. Zero nominal or price increment
+appears as `None`. Python exposes known amounts as exact decimal strings.
+
+```python
+issues = await client.dfa_instruments()
+issue = next(row for row in issues if row.uid == selected_uid)
+bars = BarType.from_str(f"{issue.instrument_id}-1-MINUTE-LAST-EXTERNAL")
+mapping, uid = issue.bar_mapping(bars)
+status = await client.trading_status(uid, mapping)
+config = TBankDataClientConfig([(mapping, uid)], "sandbox", token)
+routing = RoutingConfig(venues=["TBANK_DFA"])
+```
+
+Register the config and routing with `TBankDataClientFactory` on a data
+node. Subscribe to instrument status using `issue.instrument_id`.
+`TBANK_DFA` is a local data route for issues without a published exchange.
+It grants no execution privileges. Each online connection verifies the
+ID, UID, lot and decimal precision against a fresh catalog. An unknown
+price step prevents mapping. Offline replay uses the supplied mapping.
+For any T-Bank mapping, Rust `TBankClient::trading_status` and Python
+`client.trading_status` check the returned UID. The result includes the
+broker status, API, limit and market order flags and local receipt time.
+Catalog flags alone cannot establish current trading status or liquidity.
+DFA history accepts only candles explicitly marked `CANDLE_SOURCE_EXCHANGE`.
+An empty response can coexist with a last price. Unfiltered broker prices
+with unspecified origin cannot fill gaps in exchange history.
+This path supplies no tradable instrument definition or settlement model.
+
 ### Data subscriptions
 
 The empty bar mapping list above is sufficient for instrument, depth and

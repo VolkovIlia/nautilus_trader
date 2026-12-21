@@ -38,6 +38,7 @@ from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankCashTransferPosting
 from nautilus_trader.adapters.russian import TBankDataClientConfig
 from nautilus_trader.adapters.russian import TBankDataClientFactory
+from nautilus_trader.adapters.russian import TBankDfa
 from nautilus_trader.adapters.russian import TBankDividendPosting
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
@@ -1644,8 +1645,11 @@ def _candle_archive(
     minute: int = 0,
     lot: str = "10",
     precision: int = 2,
+    instrument: str = "SBER-TQBR.MOEX",
+    uid: str = "share-uid",
+    source: str | None = None,
 ):
-    bar_type = BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL")
+    bar_type = BarType.from_str(f"{instrument}-1-MINUTE-LAST-EXTERNAL")
     start = datetime(2026, 3, 16, 7, minute, tzinfo=UTC)
     end = datetime(2026, 3, 16, 7, minute + 2, tzinfo=UTC)
     received = int(end.timestamp()) * 1_000_000_000 + receipt_offset
@@ -1653,7 +1657,7 @@ def _candle_archive(
     metadata = json.dumps(
         [
             "Sandbox",
-            "share-uid",
+            uid,
             str(bar_type),
             precision,
             0,
@@ -1671,6 +1675,9 @@ def _candle_archive(
         **{field: {"units": "100"} for field in ("open", "high", "low", "close")},
     }
 
+    if source is not None:
+        row["candleSource"] = source
+
     body = json.dumps({"candles": [row]}).encode()
     archive = (
         b"TBHIST01"
@@ -1683,7 +1690,7 @@ def _candle_archive(
 
     request = {
         "environment": "sandbox",
-        "instrument_id": "share-uid",
+        "instrument_id": uid,
         "mapping": mapping,
         "start": start,
         "end": end,
@@ -2642,14 +2649,14 @@ async def test_tbank_live_node_reads_only_matching_candle_archive(tmp_path: Path
     assert received == (history.replay() if matched else [])
 
 
-async def _request_cached_bars(config, start, end, limit):
+async def _request_cached_bars(config, start, end, limit, instrument="SBER-TQBR.MOEX"):
     received = []
     completed = []
 
     class Reader(Strategy):
         def on_start(self):
             self.request_id = self.request_bars(
-                BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"),
+                BarType.from_str(f"{instrument}-1-MINUTE-LAST-EXTERNAL"),
                 start=start,
                 end=end,
                 limit=limit,
@@ -7163,3 +7170,94 @@ async def test_opening_order_batch_requires_valid_bounds_and_baseline(tmp_path: 
         await config.opening_order_status_reports()
     assert config.retained_order_status_reports() == []
     assert path.read_bytes() == original
+
+
+def test_dfa_catalog_replay_and_data_config() -> None:
+    """
+    Preserve exact DFA terms and reject missing ticks or mismatched identifiers.
+    """
+    issue = {
+        "ticker": "NDM_TEST-07.28",
+        "uid": "issue-1",
+        "positionUid": "position-1",
+        "name": "Issue",
+        "type": "credit_portfolio_dfa",
+        "classCode": "DFA",
+        "maturityDate": "2028-07-01T00:00:00Z",
+        "currency": "RUB",
+        "lot": 1,
+        "minPriceIncrement": {"units": "0", "nano": 10_000_000},
+        "nominal": {"currency": "rub", "units": "1000", "nano": 1},
+        "apiTradeAvailableFlag": False,
+    }
+
+    (row,) = TBankDfa.from_catalog_json(json.dumps({"instruments": [issue]}))
+    assert str(row.instrument_id) == "NDM_TEST-07.28-DFA.TBANK_DFA"
+    assert row.name == "Issue"
+    assert row.position_uid == "position-1"
+    assert row.kind == "credit_portfolio_dfa"
+    assert row.maturity_ns == 1_846_022_400_000_000_000
+    assert row.nominal_rub == "1000.000000001"
+    assert row.price_increment == "0.01"
+    assert row.lot_size == 1
+    assert not row.api_trade_available
+    bars = BarType.from_str(f"{row.instrument_id}-1-MINUTE-LAST-EXTERNAL")
+    mapping, uid = row.bar_mapping(bars)
+    assert uid == row.uid == "issue-1"
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="invalid instrument"):
+        client.trading_status("invalid/uid", mapping)
+    assert TBankDataClientConfig([(mapping, uid)], "sandbox", "test-token")
+    with pytest.raises(ValueError, match="instrument mismatch"):
+        row.bar_mapping(BarType.from_str("NDM_TEST-07.28-DFA.MOEX-1-MINUTE-LAST-EXTERNAL"))
+
+    issue["nominal"] = {"currency": "", "units": "0", "nano": 0}
+    issue["minPriceIncrement"] = {"units": "0", "nano": 0}
+    (unknown,) = TBankDfa.from_catalog_json(json.dumps({"instruments": [issue]}))
+    assert unknown.nominal_rub is None
+    assert unknown.price_increment is None
+    with pytest.raises(ValueError, match="unknown DFA price increment"):
+        unknown.bar_mapping(bars)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", [None, "CANDLE_SOURCE_UNSPECIFIED", "CANDLE_SOURCE_EXCHANGE"])
+async def test_dfa_offline_candle_source(tmp_path: Path, source: str | None) -> None:
+    """
+    Reject unverified DFA observations before publishing to the native history cache.
+    """
+    instrument = "NDM_TEST-07.28-DFA.TBANK_DFA"
+    archive, digest, request, _, _ = _candle_archive(
+        instrument=instrument,
+        uid="dfa-uid",
+        lot="1",
+        source=source,
+    )
+
+    if source != "CANDLE_SOURCE_EXCHANGE":
+        with pytest.raises(ValueError, match="exchange candle source"):
+            TBankCandleHistory.from_archive(archive, digest, **request)
+        return
+
+    history = TBankCandleHistory.from_archive(archive, digest, **request)
+    assert history.publish_to_cache(tmp_path) == digest
+
+    config = TBankDataClientConfig(
+        [(history.mapping, history.instrument_id)],
+        "sandbox",
+        "test-token",
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    received, failure = await _request_cached_bars(
+        config,
+        history.start,
+        history.end,
+        1,
+        instrument,
+    )
+    assert failure is None
+    assert received == history.replay()
+    assert len(received) == 1

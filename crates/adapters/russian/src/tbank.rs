@@ -557,6 +557,7 @@ impl Quotation {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Candle {
+    candle_source: Option<String>,
     open: Quotation,
     high: Quotation,
     low: Quotation,
@@ -665,7 +666,14 @@ fn decode_page(
     let minutes = mapping.minutes()?;
     let mut previous = None;
 
+    let dfa = mapping.bar_type.instrument_id().venue.as_str() == crate::catalog::dfa::DFA_ROUTE;
+
     for candle in serde_json::from_slice::<Response>(body)?.candles {
+        // The unfiltered DFA endpoint also returns unspecified, zero-volume prices.
+        anyhow::ensure!(
+            !dfa || candle.candle_source.as_deref() == Some("CANDLE_SOURCE_EXCHANGE"),
+            "DFA history requires an explicit exchange candle source"
+        );
         anyhow::ensure!(
             previous.is_none_or(|p| candle.time > p),
             "duplicate/out-of-order T-Bank rows"
@@ -2183,6 +2191,36 @@ mod tests {
         let to: Timestamp = "2025-02-03T07:02:00Z".parse().unwrap();
         let received = nautilus_core::datetime::try_datetime_to_unix_nanos(to).unwrap();
         (from, to, received)
+    }
+
+    #[rstest::rstest]
+    #[case(None, false)]
+    #[case(Some("CANDLE_SOURCE_UNSPECIFIED"), false)]
+    #[case(Some("CANDLE_SOURCE_DEALER_WEEKEND"), false)]
+    #[case(Some("CANDLE_SOURCE_EXCHANGE"), true)]
+    fn dfa_candle_source(#[case] source: Option<&str>, #[case] allowed: bool) {
+        let (from, to, received) = window();
+        let mapping = BarMapping {
+            bar_type: "NDM_TEST-07.28-DFA.TBANK_DFA-1-MINUTE-LAST-EXTERNAL"
+                .parse()
+                .unwrap(),
+            ..mapping()
+        };
+        let row = json!({"time":from.to_string(),"isComplete":true,"volume":"0",
+            "open":{"units":"100"},"high":{"units":"100"},"low":{"units":"100"},
+            "close":{"units":"100"},"candleSource":source});
+        let body = serde_json::to_vec(&json!({"candles":[row]})).unwrap();
+        let result = decode(&body, mapping, from, to, received);
+        if allowed {
+            assert_eq!(result.unwrap().len(), 1);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exchange candle source")
+            );
+        }
     }
 
     #[rstest::rstest]

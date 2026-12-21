@@ -38,6 +38,7 @@ __all__ = [
     "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
+    "TBankDfa",
     "TBankDividendPosting",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
@@ -48,6 +49,7 @@ __all__ = [
     "TBankSandboxExecutionClientConfig",
     "TBankSandboxExecutionClientFactory",
     "TBankTradeHistory",
+    "TBankTradingStatus",
     "TBankVerifiedInstrument",
     "verify_tbank_sandbox_instrument",
 ]

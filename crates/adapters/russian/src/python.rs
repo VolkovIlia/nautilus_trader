@@ -37,6 +37,7 @@ pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping
 use crate::{
     BarMapping,
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
+    catalog::dfa::DfaListing,
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
@@ -49,7 +50,7 @@ use crate::{
         TBankSandboxExecutionFactory, validate_production_scope,
     },
     history_cache::HistoryCache,
-    market::{MarketMapping, TradeHistory},
+    market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::OrderJournal,
     production_cash::ProductionCashHistoryAudit,
@@ -767,6 +768,137 @@ fn schedule_result(evidence: TradingScheduleEvidence) -> anyhow::Result<Schedule
     Ok((evidence.sha256, evidence.received_at.as_u64(), days))
 }
 
+/// Digital financial asset reference for data subscriptions only.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankDfa",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+pub struct PyTBankDfa {
+    inner: DfaListing,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankDfa {
+    /// Decode a captured Dfas response without connecting to the broker.
+    #[staticmethod]
+    fn from_catalog_json(response: &str) -> PyResult<Vec<Self>> {
+        let response = serde_json::from_str(response).map_err(to_pyvalue_err)?;
+        Ok(DfaListing::from_catalog(response)
+            .map_err(to_pyvalue_err)?
+            .into_iter()
+            .map(|inner| Self { inner })
+            .collect())
+    }
+
+    /// Build an explicit mapping and UID pair for `TBankDataClientConfig`.
+    fn bar_mapping(&self, bar_type: BarType) -> PyResult<(PyRussianBarMapping, String)> {
+        let (inner, uid) = self.inner.bar_mapping(bar_type).map_err(to_pyvalue_err)?;
+        Ok((PyRussianBarMapping { inner }, uid))
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn uid(&self) -> &str {
+        self.inner.uid.as_str()
+    }
+
+    #[getter]
+    fn position_uid(&self) -> &str {
+        self.inner.position_uid.as_str()
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        self.inner.name.as_str()
+    }
+
+    #[getter]
+    fn kind(&self) -> &str {
+        self.inner.kind.as_str()
+    }
+
+    #[getter]
+    fn maturity_ns(&self) -> u64 {
+        self.inner.maturity_ns.as_u64()
+    }
+
+    #[getter]
+    fn nominal_rub(&self) -> Option<String> {
+        self.inner.nominal_rub.map(|amount| amount.to_string())
+    }
+
+    #[getter]
+    fn price_increment(&self) -> Option<String> {
+        self.inner.price_increment.map(|tick| tick.to_string())
+    }
+
+    #[getter]
+    fn lot_size(&self) -> u32 {
+        self.inner.lot_size
+    }
+
+    #[getter]
+    fn api_trade_available(&self) -> bool {
+        self.inner.api_trade_available
+    }
+}
+
+/// Broker status and order flags observed for one instrument.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankTradingStatus",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+pub struct PyTBankTradingStatus {
+    inner: TradingStatus,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankTradingStatus {
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument
+    }
+
+    #[getter]
+    fn source_status(&self) -> &str {
+        &self.inner.source_status
+    }
+
+    #[getter]
+    fn api_trading(&self) -> bool {
+        self.inner.api_trading
+    }
+
+    #[getter]
+    fn limit_orders(&self) -> bool {
+        self.inner.limit_orders
+    }
+
+    #[getter]
+    fn market_orders(&self) -> bool {
+        self.inner.market_orders
+    }
+
+    #[getter]
+    fn observed_at_ns(&self) -> u64 {
+        self.inner.observed_at.as_u64()
+    }
+}
+
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -794,6 +926,19 @@ impl PyTBankHistoryClient {
 
     fn __repr__(&self) -> &'static str {
         "TBankHistoryClient"
+    }
+
+    /// Return current and matured RUB DFAs in catalog order.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDfa]]", imports = ("typing",)))]
+    fn dfa_instruments<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let rows = client.dfa_instruments().await.map_err(to_pyruntime_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|inner| PyTBankDfa { inner })
+                .collect::<Vec<_>>())
+        })
     }
 
     /// Return the full broker reference response as JSON, including non-MOEX listings.
@@ -1033,6 +1178,26 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok((PyTBankInstrumentProvider { universe }, equities))
+        })
+    }
+
+    /// Query the current broker status, checking the response UID.
+    /// These flags do not determine account or strategy permissions.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankTradingStatus]", imports = ("typing",)))]
+    fn trading_status<'py>(
+        &self,
+        py: Python<'py>,
+        uid: &str,
+        mapping: PyRussianBarMapping,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mapping = MarketMapping::from_bar(mapping.inner, uid).map_err(to_pyvalue_err)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .trading_status(&mapping)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankTradingStatus { inner })
         })
     }
 
@@ -3517,6 +3682,8 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyTBankCandleHistory>()?;
     m.add_class::<PyTBankTradeHistory>()?;
+    m.add_class::<PyTBankDfa>()?;
+    m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;

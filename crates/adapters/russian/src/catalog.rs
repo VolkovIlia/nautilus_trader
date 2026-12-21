@@ -9,6 +9,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::tbank::Quotation;
 
+pub mod dfa;
+
 /// Current broker specifications. These are not dated execution terms.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all(deserialize = "camelCase"))]

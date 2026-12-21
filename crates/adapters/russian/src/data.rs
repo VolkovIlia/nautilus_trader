@@ -806,6 +806,31 @@ impl DataClient for RussianHistoryDataClient {
             return Ok(());
         }
 
+        if let Provider::TBank(client) = &self.provider
+            && !self
+                .history_cache
+                .as_ref()
+                .is_some_and(|policy| policy.offline)
+        {
+            let dfas: Vec<_> = self
+                .selections
+                .values()
+                .filter_map(|selection| match selection {
+                    Selection::TBank(mapping, uid)
+                        if mapping.bar_type.instrument_id().venue.as_str()
+                            == crate::catalog::dfa::DFA_ROUTE =>
+                    {
+                        Some((*mapping, uid.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            if !dfas.is_empty() {
+                crate::catalog::dfa::verify(&client.dfa_instruments().await?, &dfas)?;
+            }
+        }
+
         if let Some(source) = &mut self.instruments {
             source.load_all(None).await?;
 
