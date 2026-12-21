@@ -408,6 +408,12 @@ class BacktestResult:
 @typing.final
 class BacktestRunConfig:
     @property
+    def historical_mixed(self) -> str | None: ...
+    @property
+    def historical_futures(self) -> str | None: ...
+    @property
+    def futures_strategy(self) -> tuple[str, typing.Any] | None: ...
+    @property
     def mixed_strategy(self) -> tuple[str, list[typing.Any]] | None: ...
     @property
     def mixed_checkpoint_at(self) -> int | None: ...
@@ -445,6 +451,9 @@ class BacktestRunConfig:
         mixed_strategy: tuple[str, typing.Sequence[typing.Any]] | None = None,
         mixed_checkpoint_at: int | None = None,
         mixed_resume: tuple[bytes, str, int] | None = None,
+        futures_strategy: tuple[str, typing.Any] | None = None,
+        historical_futures: str | None = None,
+        historical_mixed: str | None = None,
     ) -> BacktestRunConfig: ...
 
 @typing.final

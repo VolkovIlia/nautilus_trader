@@ -2430,6 +2430,10 @@ impl DatedFuturesClearingModule {
         Ok(())
     }
 
+    pub(crate) const fn has_equity_sampling(&self) -> bool {
+        self.equity_sampling.is_some()
+    }
+
     /// Enable native economic equity sampling using independently sourced marks.
     /// Opening and final samples are mandatory; UTC day boundaries are sampled
     /// between them, including when there are no market events at the boundary.
@@ -3459,8 +3463,9 @@ impl SimulationModule for DatedFuturesClearingModule {
             return Ok(());
         };
         anyhow::ensure!(
-            !streaming && self.state.borrow().committed.projection.revision() == 0,
-            "futures sampling requires fresh non-streaming run"
+            (!streaming || self.runtime_contract.borrow().is_some())
+                && self.state.borrow().committed.projection.revision() == 0,
+            "futures sampling requires a fresh run and a routed strategy for streaming"
         );
         sampling.prepare(start, end)?;
         portfolio.register_futures_snapshot_account(self.account)

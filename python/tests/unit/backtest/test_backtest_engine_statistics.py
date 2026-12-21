@@ -20,8 +20,12 @@ import json
 import math
 from decimal import Decimal
 
+import pytest
+
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
+from nautilus_trader.backtest import BacktestNode
+from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import Currency
@@ -168,6 +172,35 @@ def test_mixed_cash_flows_change_equity_without_creating_drawdown() -> None:
     finally:
         engine.dispose()
 
+    run = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=day,
+        end=3 * day,
+        raise_exception=True,
+        historical_mixed=json.dumps(config),
+    )
+
+    assert run.historical_mixed is not None
+    assert json.loads(run.historical_mixed)["dataset"] == config["dataset"]
+    node = BacktestNode([run])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["mixed_run_reports_json"])["accounts"][0] == report
+        assert result.stats_pnls["RUB"]["PnL (total)"] == 0.0
+    finally:
+        node.dispose()
+
+    with pytest.raises(ValueError, match="historical replay"):
+        BacktestRunConfig(
+            venues=[],
+            data=[],
+            start=day,
+            end=3 * day,
+            chunk_size=1,
+            historical_mixed=json.dumps(config),
+        )
+
 
 def test_futures_cash_adjustments_preserve_margin_wallet_and_adjust_drawdown() -> None:
     """
@@ -212,3 +245,32 @@ def test_futures_cash_adjustments_preserve_margin_wallet_and_adjust_drawdown() -
         assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == -3.0
     finally:
         engine.dispose()
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=day,
+        end=3 * day,
+        raise_exception=True,
+        historical_futures=json.dumps(config),
+    )
+
+    assert run.historical_futures is not None
+    assert json.loads(run.historical_futures)["dataset"] == config["dataset"]
+    node = BacktestNode([run])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["futures_run_reports_json"])["accounts"][0] == report
+        assert result.stats_pnls["RUB"]["PnL (total)"] == -3.0
+    finally:
+        node.dispose()
+
+    with pytest.raises(ValueError, match="historical replay"):
+        BacktestRunConfig(
+            venues=[],
+            data=[],
+            start=day,
+            end=3 * day,
+            chunk_size=1,
+            historical_futures=json.dumps(config),
+        )

@@ -42,7 +42,7 @@ use nautilus_model::{
     data::{BarSpecification, BarType, NautilusDataType},
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId, Venue},
-    instruments::{Instrument, InstrumentAny},
+    instruments::{FuturesContract, Instrument, InstrumentAny},
     types::{Currency, Money},
 };
 #[cfg(feature = "streaming")]
@@ -57,7 +57,9 @@ use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use crate::modules::{
-    SimulationModuleAny, SimulationModuleHandle, dated_mixed::MixedStrategyReplayConfig,
+    SimulationModuleAny, SimulationModuleHandle,
+    dated_futures_clearing::{FuturesStrategyReplayConfig, HistoricalFuturesReplayConfig},
+    dated_mixed::{HistoricalMixedReplayConfig, MixedStrategyReplayConfig},
 };
 
 pub(crate) const MAX_BACKTEST_CHUNK_SIZE: usize = 1_000_000;
@@ -1234,6 +1236,12 @@ pub struct BacktestRunConfig {
     id: String,
     /// Scheduled financial venue with its complete native instrument inventory.
     mixed_strategy: Option<(MixedStrategyReplayConfig, Vec<InstrumentAny>)>,
+    /// Strategy replay with a native L3 futures contract.
+    futures_strategy: Option<(FuturesStrategyReplayConfig, FuturesContract)>,
+    /// Historical executions without a strategy or external market data.
+    historical_futures: Option<HistoricalFuturesReplayConfig>,
+    /// Historical mixed portfolio without a strategy or external market data.
+    historical_mixed: Option<HistoricalMixedReplayConfig>,
     /// Capture after settlement at this scheduled timestamp.
     mixed_checkpoint_at: Option<UnixNanos>,
     /// Resume at the run start instead of initializing the opening wallet.
@@ -1287,6 +1295,53 @@ impl BacktestRunConfig {
     /// into one error.
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
+
+        let owners = [
+            self.mixed_strategy.is_some(),
+            self.futures_strategy.is_some(),
+            self.historical_mixed.is_some(),
+            self.historical_futures.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count();
+        errors.check(
+            owners <= 1,
+            ConfigError::invalid_value("replay", "only one scheduled replay may own a run"),
+        );
+
+        if self.historical_mixed.is_some() || self.historical_futures.is_some() {
+            errors.check(
+                self.data.is_empty() && self.chunk_size.is_none(),
+                ConfigError::invalid_value(
+                    "data",
+                    "historical replay does not accept catalog data or chunking",
+                ),
+            );
+        }
+
+        if let Some((_, contract)) = &self.futures_strategy {
+            errors.check(
+                self.chunk_size.is_none() || !self.data.is_empty(),
+                ConfigError::invalid_value(
+                    "chunk_size",
+                    "streaming futures replay requires catalog data",
+                ),
+            );
+
+            for feed in &self.data {
+                errors.check(
+                    feed.data_type == NautilusDataType::OrderBookDelta
+                        && feed.query_identifiers().is_some_and(|ids| {
+                            ids.len() == 1 && ids[0] == contract.id().to_string()
+                        }),
+                    ConfigError::invalid_value(
+                        "futures_strategy",
+                        "expected order book deltas scoped to the configured contract",
+                    ),
+                );
+            }
+        }
 
         if let Some((_, definitions)) = &self.mixed_strategy {
             errors.check(
@@ -1356,7 +1411,14 @@ impl BacktestRunConfig {
                 );
             }
         } else {
-            if self.venues.is_empty() {
+            if owners > 0 {
+                errors.check(
+                    self.venues.is_empty(),
+                    ConfigError::invalid_value("venues", "scheduled replay owns its venue"),
+                );
+                errors.check(matches!((self.start,self.end), (Some(start),Some(end)) if !start.is_zero() && start < end),
+                    ConfigError::invalid_value("replay", "explicit positive start and later end required"));
+            } else if self.venues.is_empty() {
                 errors.push(ConfigError::empty_field("venues"));
             }
             errors.check(
@@ -1396,6 +1458,18 @@ impl BacktestRunConfig {
     #[must_use]
     pub fn mixed_strategy(&self) -> Option<&(MixedStrategyReplayConfig, Vec<InstrumentAny>)> {
         self.mixed_strategy.as_ref()
+    }
+    #[must_use]
+    pub fn futures_strategy(&self) -> Option<&(FuturesStrategyReplayConfig, FuturesContract)> {
+        self.futures_strategy.as_ref()
+    }
+    #[must_use]
+    pub fn historical_futures(&self) -> Option<&HistoricalFuturesReplayConfig> {
+        self.historical_futures.as_ref()
+    }
+    #[must_use]
+    pub fn historical_mixed(&self) -> Option<&HistoricalMixedReplayConfig> {
+        self.historical_mixed.as_ref()
     }
 
     #[must_use]

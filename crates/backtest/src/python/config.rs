@@ -40,6 +40,7 @@ use nautilus_model::{
     data::BarSpecification,
     enums::{AccountType, BookType, OmsType, OtoTriggerMode},
     identifiers::{ClientId, InstrumentId, TraderId},
+    instruments::InstrumentAny,
     python::{
         account::margin_model::{margin_model_any_to_pyobject, pyobject_to_margin_model_any},
         data::PyNautilusDataType,
@@ -832,6 +833,15 @@ impl BacktestDataConfig {
     }
 }
 
+fn parse_replay_json<T: serde::de::DeserializeOwned>(json: &str) -> PyResult<T> {
+    if json.len() > 128 * 1024 * 1024 {
+        return Err(to_pyvalue_err(
+            "scheduled replay configuration size limit exceeded",
+        ));
+    }
+    serde_json::from_str(json).map_err(to_pyvalue_err)
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pyo3::pymethods]
 impl BacktestRunConfig {
@@ -851,6 +861,9 @@ impl BacktestRunConfig {
         mixed_strategy = None,
         mixed_checkpoint_at = None,
         mixed_resume = None,
+        futures_strategy = None,
+        historical_futures = None,
+        historical_mixed = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -875,9 +888,24 @@ impl BacktestRunConfig {
         mixed_strategy: Option<(String, Vec<Py<PyAny>>)>,
         mixed_checkpoint_at: Option<u64>,
         mixed_resume: Option<(Bound<'_, PyBytes>, String, u64)>,
+        futures_strategy: Option<(String, Py<PyAny>)>,
+        historical_futures: Option<&str>,
+        historical_mixed: Option<&str>,
     ) -> pyo3::PyResult<Self> {
         let start = timestamp_from_python(start)?;
         let end = timestamp_from_python(end)?;
+        let futures_strategy = if let Some((json, contract)) = futures_strategy {
+            let InstrumentAny::FuturesContract(contract) =
+                pyobject_to_instrument_any(py, contract)?
+            else {
+                return Err(to_pyvalue_err("expected a native FuturesContract"));
+            };
+            Some((parse_replay_json(&json)?, contract))
+        } else {
+            None
+        };
+        let historical_futures = historical_futures.map(parse_replay_json).transpose()?;
+        let historical_mixed = historical_mixed.map(parse_replay_json).transpose()?;
         let mixed_strategy = if let Some((json, instruments)) = mixed_strategy {
             if json.len() > 128 * 1024 * 1024 || instruments.len() > 4096 {
                 return Err(to_pyvalue_err("mixed strategy input size limit exceeded"));
@@ -905,6 +933,9 @@ impl BacktestRunConfig {
         };
         Self::builder()
             .maybe_mixed_strategy(mixed_strategy)
+            .maybe_futures_strategy(futures_strategy)
+            .maybe_historical_futures(historical_futures)
+            .maybe_historical_mixed(historical_mixed)
             .maybe_mixed_checkpoint_at(mixed_checkpoint_at.map(UnixNanos::from))
             .maybe_mixed_resume(mixed_resume)
             .venues(venues)
@@ -918,6 +949,35 @@ impl BacktestRunConfig {
             .maybe_end(end)
             .build()
             .map_err(config_error_to_pyvalue_err)
+    }
+
+    #[getter]
+    #[pyo3(name = "historical_mixed")]
+    fn py_historical_mixed(&self) -> PyResult<Option<String>> {
+        self.historical_mixed()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_pyvalue_err)
+    }
+    #[getter]
+    #[pyo3(name = "historical_futures")]
+    fn py_historical_futures(&self) -> PyResult<Option<String>> {
+        self.historical_futures()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_pyvalue_err)
+    }
+    #[getter]
+    #[pyo3(name = "futures_strategy")]
+    fn py_futures_strategy(&self, py: Python<'_>) -> PyResult<Option<(String, Py<PyAny>)>> {
+        let Some((replay, contract)) = self.futures_strategy() else {
+            return Ok(None);
+        };
+        let json = serde_json::to_string(replay).map_err(to_pyvalue_err)?;
+        Ok(Some((
+            json,
+            instrument_any_to_pyobject(py, InstrumentAny::FuturesContract(contract.clone()))?,
+        )))
     }
 
     #[getter]

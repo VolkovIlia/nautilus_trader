@@ -329,6 +329,21 @@ fn build_engine(
     let engine_config = config.engine().clone();
     let mut engine = BacktestEngine::new(engine_config)?;
 
+    if let Some((replay, contract)) = config.futures_strategy() {
+        engine.add_futures_strategy_replay(replay.clone(), contract.clone())?;
+        return Ok(engine);
+    }
+
+    if let Some(replay) = config.historical_futures() {
+        engine.add_historical_futures_replay(replay.clone())?;
+        return Ok(engine);
+    }
+
+    if let Some(replay) = config.historical_mixed() {
+        engine.add_historical_mixed_replay(replay.clone().into_config()?)?;
+        return Ok(engine);
+    }
+
     if let Some((replay, definitions)) = config.mixed_strategy() {
         engine.add_mixed_strategy_replay(replay.clone(), definitions.clone())?;
 
@@ -491,6 +506,9 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
             anyhow::ensure!(
                 venue_names.contains(&venue)
                     || config
+                        .futures_strategy()
+                        .is_some_and(|(_, contract)| contract.id() == instrument_id)
+                    || config
                         .mixed_strategy()
                         .is_some_and(|(replay, _)| replay.historical.venue == instrument_id.venue),
                 "No venue config found for venue '{venue}' (required by instrument {instrument_id})"
@@ -542,6 +560,20 @@ fn validate_scheduled_strategy(
     engine: &BacktestEngine,
     config: &BacktestRunConfig,
 ) -> anyhow::Result<()> {
+    if let Some((replay, _)) = config.futures_strategy() {
+        anyhow::ensure!(
+            engine.kernel().trader.borrow().strategy_ids() == [replay.strategy_id],
+            "scheduled futures replay requires its configured strategy"
+        );
+    }
+
+    if config.historical_futures().is_some() || config.historical_mixed().is_some() {
+        anyhow::ensure!(
+            engine.kernel().trader.borrow().strategy_ids().is_empty(),
+            "historical replay does not accept strategies"
+        );
+    }
+
     if let Some((replay, _)) = config.mixed_strategy() {
         anyhow::ensure!(
             engine.kernel().trader.borrow().strategy_ids() == [replay.strategy_id],
@@ -695,7 +727,7 @@ fn stream_chunks<I: Iterator<Item = anyhow::Result<Data>>>(
     mut iter: Peekable<I>,
     chunk_size: usize,
 ) -> anyhow::Result<()> {
-    let scheduled = config.mixed_strategy().is_some();
+    let scheduled = config.mixed_strategy().is_some() || config.futures_strategy().is_some();
     if iter.peek().is_none() {
         if scheduled {
             return engine.run(

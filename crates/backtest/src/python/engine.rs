@@ -3972,10 +3972,12 @@ for boundary in (3, 4):
     fn moex_cash_schedule_python_strategy_round_trip(
         #[values(false, true)] implicit: bool,
         #[values(false, true)] funded: bool,
+        #[values(false, true)] batched: bool,
+        #[values(false, true)] sampled: bool,
     ) {
         use nautilus_model::{
-            data::{OrderBookDelta, order::BookOrder},
-            enums::{AssetClass, BookAction, OrderSide, TimeInForce},
+            data::{NautilusDataType, OrderBookDelta, order::BookOrder},
+            enums::{AssetClass, BookAction, OrderSide, RecordFlag, TimeInForce},
             financial::{
                 CashReason, DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
                 MarginRates, MoneyTerms, QuoteConvention, VariationFormula,
@@ -3983,11 +3985,15 @@ for boundary in (3, 4):
             identifiers::{InstrumentId, PositionId, StrategyId, Symbol},
             instruments::FuturesContract,
         };
+        use nautilus_persistence::{
+            backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
+        };
         use nautilus_trading::python::strategy::PyStrategy;
         use rust_decimal::Decimal;
 
         use crate::modules::dated_futures_clearing::{
             FuturesStrategyFeePolicy, FuturesStrategyReplayConfig, HistoricalFuturesReplayConfig,
+            HistoricalFuturesSamplingConfig,
         };
 
         Python::initialize();
@@ -4041,6 +4047,7 @@ for boundary in (3, 4):
         } else {
             vec![]
         };
+        let end = if sampled { 86_400_000_000_010_u64 } else { 10 };
         let config = FuturesStrategyReplayConfig {
             schema: "nautilus-futures-strategy-replay/v1".into(),
             historical: HistoricalFuturesReplayConfig {
@@ -4058,7 +4065,11 @@ for boundary in (3, 4):
                 fill_orders: std::collections::BTreeMap::new(),
                 liquidation_fills: std::collections::BTreeSet::new(),
                 cancel_on_margin_call: true,
-                equity_sampling: None,
+                equity_sampling: sampled.then(|| HistoricalFuturesSamplingConfig {
+                    marks: vec![],
+                    fx_marks: vec![],
+                    max_age_ns: 0,
+                }),
                 sessions: vec![FuturesClearingSession {
                     id: "day".into(),
                     at: 5_u64.into(),
@@ -4079,7 +4090,7 @@ for boundary in (3, 4):
                 source_sha256: "b".repeat(64),
                 available_at: 1_u64.into(),
                 effective_from: 1_u64.into(),
-                effective_to: 100_u64.into(),
+                effective_to: (end + 90).into(),
                 commission_per_contract: money(5),
                 formula,
             },
@@ -4092,7 +4103,7 @@ for boundary in (3, 4):
             .asset_class(AssetClass::Index)
             .underlying(ustr::Ustr::from("INDEX"))
             .activation_ns(1_u64.into())
-            .expiration_ns(100_u64.into())
+            .expiration_ns((end + 90).into())
             .currency(currency)
             .price_precision(0)
             .price_increment(Price::from("1"))
@@ -4109,7 +4120,7 @@ for boundary in (3, 4):
                 .py_add_futures_strategy_replay_json(
                     py,
                     &config_json,
-                    contract.into_py_any(py).unwrap(),
+                    contract.clone().into_py_any(py).unwrap(),
                 )
                 .unwrap();
             let globals = PyDict::new(py);
@@ -4166,12 +4177,13 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
 
             let ask = BookOrder::new(OrderSide::Sell, Price::from("100"), Quantity::from(1), 1);
             let bid = BookOrder::new(OrderSide::Buy, Price::from("120"), Quantity::from(1), 2);
-            let data = vec![
+            let flags = if batched { RecordFlag::F_LAST as u8 } else { 0 };
+            let mut deltas = vec![
                 OrderBookDelta::new(
                     instrument,
                     BookAction::Add,
                     ask,
-                    0,
+                    flags,
                     1,
                     4_u64.into(),
                     4_u64.into(),
@@ -4180,7 +4192,7 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
                     instrument,
                     BookAction::Delete,
                     ask,
-                    0,
+                    flags,
                     2,
                     7_u64.into(),
                     7_u64.into(),
@@ -4189,18 +4201,71 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
                     instrument,
                     BookAction::Add,
                     bid,
-                    0,
+                    flags,
                     3,
                     8_u64.into(),
                     8_u64.into(),
                 ),
-            ]
-            .into_iter()
-            .map(|delta| delta.into_py_any(py).unwrap())
-            .collect();
+            ];
+
+            if sampled {
+                // Leave no data at midnight and no market event at the final valuation.
+                deltas.push(OrderBookDelta::new(
+                    instrument,
+                    BookAction::Delete,
+                    bid,
+                    flags,
+                    4,
+                    (end - 2).into(),
+                    (end - 2).into(),
+                ));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let catalog = ParquetDataCatalog::builder()
+                .uri(dir.path())
+                .build()
+                .unwrap();
+            catalog.write_to_parquet(&deltas, None, None, None).unwrap();
+            let feed = crate::config::BacktestDataConfig::builder()
+                .catalog(DataCatalogConfig::new(
+                    dir.path().to_str().unwrap().to_owned(),
+                    None,
+                    None,
+                ))
+                .data_type(NautilusDataType::OrderBookDelta)
+                .instrument_id(instrument)
+                .batch_deltas(batched)
+                .build()
+                .unwrap();
+            let last = (sampled && batched).then(|| deltas.pop().unwrap());
+            let data = deltas
+                .into_iter()
+                .map(|delta| delta.into_py_any(py).unwrap())
+                .collect();
             engine.py_add_data(py, data, None, true, true).unwrap();
 
-            engine.py_run(Some(1), Some(10), None, false).unwrap();
+            if sampled {
+                let err = engine.py_run(Some(1), None, None, true).unwrap_err();
+                assert!(err.to_string().contains("same explicit run end"));
+            }
+
+            if let Some(last) = last {
+                engine.py_run(Some(1), Some(end), None, true).unwrap();
+                engine.py_clear_data();
+                engine
+                    .py_add_data(py, vec![last.into_py_any(py).unwrap()], None, true, true)
+                    .unwrap();
+
+                for changed in [end - 1, end + 1] {
+                    let err = engine
+                        .py_run(Some(8), Some(changed), None, false)
+                        .unwrap_err();
+                    assert!(err.to_string().contains("same explicit run end"));
+                }
+                engine.py_run(Some(8), Some(end), None, false).unwrap();
+            } else {
+                engine.py_run(Some(1), Some(end), None, false).unwrap();
+            }
             let fills: Vec<String> = strategy.getattr("fills").unwrap().extract().unwrap();
             assert_eq!(fills.len(), 2);
             assert!(
@@ -4234,7 +4299,73 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
             .unwrap();
             assert_eq!(report["residual"].as_array().unwrap().len(), 0);
             assert_eq!(report["cash_default"], false);
+            if sampled {
+                assert_eq!(report["sampled_drawdown"]["samples"], 3);
+                assert_eq!(report["sampled_drawdown"]["last_at_ns"], end.to_string());
+                assert_eq!(
+                    report["sampled_drawdown"]["peak_equity_nanos"],
+                    "1190000000000"
+                );
+            }
+            globals.set_item("end_ns", end).unwrap();
+            globals
+                .set_item("expected", engine.py_futures_run_reports_json().unwrap())
+                .unwrap();
             engine.py_dispose();
+            globals
+                .set_item("BacktestNode", py.get_type::<crate::node::BacktestNode>())
+                .unwrap();
+            globals
+                .set_item(
+                    "BacktestRunConfig",
+                    py.get_type::<crate::config::BacktestRunConfig>(),
+                )
+                .unwrap();
+            globals.set_item("contract", contract).unwrap();
+            globals.set_item("feed", feed).unwrap();
+            globals.set_item("config_json", config_json).unwrap();
+            py.run(c_str!(r#"
+import json
+
+for invalid, message in (
+    (dict(historical_futures=json.dumps(json.loads(config_json)["historical"])), "only one scheduled replay"),
+    (dict(mixed_checkpoint_at=3), "checkpointing requires"),
+    (dict(chunk_size=1), "requires catalog data"),
+):
+    try:
+        BacktestRunConfig(
+            venues=[], data=[], start=1, end=10,
+            futures_strategy=(config_json, contract), **invalid,
+        )
+    except ValueError as exc:
+        assert message in str(exc), exc
+    else:
+        raise AssertionError(message)
+
+for chunk_size in (None, 1):
+    run = BacktestRunConfig(
+        id="scheduled", venues=[], data=[feed], start=1, end=end_ns,
+        futures_strategy=(config_json, contract), chunk_size=chunk_size, raise_exception=True,
+    )
+    replay, definition = run.futures_strategy
+    assert definition.id == instrument
+    assert json.loads(replay) == json.loads(config_json)
+    node = BacktestNode([run])
+    node.build()
+    try:
+        node.run()
+    except RuntimeError as exc:
+        assert "requires its configured strategy" in str(exc), exc
+    else:
+        raise AssertionError("ran without configured strategy")
+    routed = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
+    node.add_strategy("scheduled", routed)
+    result, = node.run()
+    assert len(routed.fills) == 2
+    assert result.stats_pnls["RUB"]["PnL (total)"] == 190.0
+    assert json.loads(result.summary["futures_run_reports_json"]) == json.loads(expected)
+    node.dispose()
+"#),Some(&globals),None).unwrap();
         });
     }
 

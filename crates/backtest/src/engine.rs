@@ -2432,6 +2432,17 @@ impl BacktestEngine {
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
         let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
         anyhow::ensure!(start_ns <= end_ns, "start was > end");
+        // A sampled derivatives venue registers all valuation deadlines at
+        // opening. A chunk must never move or truncate that schedule.
+        if (streaming && end.is_none()) || (self.run_id.is_some() && end != Some(self.end_ns)) {
+            anyhow::ensure!(
+                !self.venues.values().any(|exchange| exchange
+                    .borrow()
+                    .futures_replay_module()
+                    .is_some_and(|module| module.has_equity_sampling())),
+                "sampled futures chunks require the same explicit run end"
+            );
+        }
         self.end_ns = end_ns;
         self.last_ns = start_ns;
         self.last_module_ns = None;
@@ -3362,8 +3373,8 @@ impl BacktestEngine {
         let stats = self.kernel.portfolio.borrow().statistics();
         let mut result = self.build_result(stats);
 
-        if let Err(e) = self.attach_mixed_reports(&mut result) {
-            log::error!("Cannot include mixed financial reports: {e:#}");
+        if let Err(e) = self.attach_financial_reports(&mut result) {
+            log::error!("Cannot include financial reports: {e:#}");
         }
         result
     }
@@ -3376,11 +3387,18 @@ impl BacktestEngine {
     pub fn try_get_result(&self) -> anyhow::Result<BacktestResult> {
         let analyzer = self.kernel.portfolio.borrow().try_analyzer()?;
         let mut result = self.build_result(analyzer.statistics());
-        self.attach_mixed_reports(&mut result)?;
+        self.attach_financial_reports(&mut result)?;
         Ok(result)
     }
 
-    fn attach_mixed_reports(&self, result: &mut BacktestResult) -> anyhow::Result<()> {
+    fn attach_financial_reports(&self, result: &mut BacktestResult) -> anyhow::Result<()> {
+        let futures = self.futures_run_reports()?;
+        if !futures.is_empty() {
+            result.summary.insert(
+                "futures_run_reports_json".to_owned(),
+                serde_json::to_string(&crate::result::futures_reports_json(&futures))?,
+            );
+        }
         let reports = self.mixed_run_reports();
 
         if !reports.is_empty() {

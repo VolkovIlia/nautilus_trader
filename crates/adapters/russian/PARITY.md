@@ -16,7 +16,7 @@ Venue-specific products and order semantics require their own broker evidence.
 | DataClient         | [TBankDataClientFactory](src/data.rs) publishes and refreshes verified definitions. Bars, L2 snapshots, trades, indices, status and quotes use the native data channel.                   | Extend candle recovery beyond bounded windows and verify additional indices. Extend trade history beyond the recent exchange window. The public trade feed lacks stable venue trade IDs.                 |
 | ExecutionClient    | [Cash](src/execution_client.rs) and [class sandbox](src/class_execution.rs) clients support native order, fill and position queries and scoped cancellation. Cash replacement is limited. | Exercise partial fills and command timeouts with multiple open instruments. Complete standard lists, amendments and independent historical reports. Prove simultaneous account recovery across families. |
 | BacktestEngine     | [Engine](../../backtest/src/engine.rs) hosts settlement, clearing and mixed strategy routes. Equity replay uses the ordinary simulated exchange.                                          | Make dated instruments selectable through the normal venue setup. Verify partials, matching, clearing, expiry and corrections without caller-managed cash writers.                                       |
-| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py) uses native catalog, configurations and strategy runs.                                                               | Validate scheduled strategies across research folds and stream settlement evidence from catalogs.                                                                                                        |
+| BacktestNode       | [Weekly research](../../../examples/live/russian/weekly_backtest.py), historical portfolios and streamed L3 futures strategies use native runs.                                           | Validate scheduled strategies across research folds and stream settlement evidence from catalogs.                                                                                                        |
 | RiskEngine         | [Risk engine](../../risk/src/engine/mod.rs) admits native orders. Production cash additionally checks account, strategy, day, size and broker equity.                                     | Unify pre-trade exposure, fees, open-order reserves, margin and portfolio limits. Prove denial after stale terms, disconnect and restart.                                                                |
 | Portfolio          | [Portfolio](../../portfolio/src/portfolio.rs) reports equity, PnL and clean and accrued bond values for scheduled and broker accounts.                                                    | Confirm multi-issue broker valuations and coupon attribution. Reconcile cross-currency balances, tax, corporate actions, variation margin and options in one portfolio.                                  |
 | Strategy           | [WeeklyCash](../../../examples/live/russian/weekly_strategy.py) uses the same class and frozen signal settings for replay, paper and broker nodes.                                        | Verify broker execution with open orders and positions across restart in each environment.                                                                                                               |
@@ -893,6 +893,46 @@ equity reflect the actual wallet. The analyzer subtracts funding from
 performance. With equity sampling enabled, the peak and absolute
 drawdown are also measured net of transfers. Marks are still required
 to value open positions.
+
+### Scheduled runs through BacktestNode
+
+To run the same futures strategy through the node, pass
+`(FuturesStrategyReplayConfig, FuturesContract)` to the Rust
+`BacktestRunConfig` builder's `futures_strategy` method. In Python the
+first element is the same JSON accepted by the engine. Supply a catalog
+feed of order book deltas scoped to that contract. For individual L3
+updates without batch boundaries, set `batch_deltas=False` on the feed.
+
+```python
+run = BacktestRunConfig(
+    venues=[],
+    data=[feed],
+    start=start_ns,
+    end=end_ns,
+    futures_strategy=(json.dumps(futures_config), contract),
+    raise_exception=True,
+)
+node = BacktestNode([run])
+node.build()
+node.add_strategy(run.id, strategy)
+(result,) = node.run()
+reports = json.loads(result.summary["futures_run_reports_json"])
+node.dispose()
+```
+
+The strategy ID must match the configuration. Chunked runs require a
+catalog feed. The node retains the same final time across chunks so
+the opening, UTC midnight and closing valuations remain independent
+of feed boundaries. When streaming a sampled futures strategy directly
+through the engine, pass the same explicit end time on every call.
+
+For a fixed execution history, use `historical_futures` or
+`historical_mixed` with the corresponding historical configuration
+(struct in Rust, JSON in Python). Leave `venues` and `data` empty,
+set explicit start and end times and omit the strategy and chunk size.
+Each run accepts one schedule. The node retains the exact report in
+`result.summary` under `futures_run_reports_json` or
+`mixed_run_reports_json` after the engine is disposed.
 
 ### Mixed financial schedules
 
