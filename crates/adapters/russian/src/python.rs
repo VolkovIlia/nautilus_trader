@@ -3360,15 +3360,32 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
-    /// Reconcile sandbox shares and funds before any local orders.
+    /// Refresh an established sandbox currency or metal journal with the node stopped.
+    /// Returns account state, mass status and pre-journal execution facts. Records
+    /// verified broker observations without submitting, replacing or canceling orders.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus, list[nautilus_trader.model.ExecutionFillFact]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn refresh_delivery_state<'py>(
+        &self,
+        py: Python<'py>,
+        client_id: ClientId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.settlement_config();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .refresh_delivery_state(client_id)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Reconcile sandbox shares and funds or a delivery account before local orders.
     /// Requires an existing, unlocked journal. Persists verified opening history.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
     fn reconcile_opening_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let config = self.reconciliation.clone();
-        let max_age_ns = self.max_age_ns;
+        let config = self.settlement_config();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             config
-                .reconcile_opening_fills(max_age_ns)
+                .reconcile_opening_fills()
                 .await
                 .map_err(to_pyruntime_err)
         })

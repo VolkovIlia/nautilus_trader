@@ -66,6 +66,7 @@ use crate::{
 };
 
 mod amendment;
+mod delivery;
 mod submission;
 
 // A failed submission may still have reached the broker. Keep the
@@ -186,6 +187,123 @@ pub(crate) enum ClassMode<'a> {
     ProductionDelivery(&'a crate::execution_client::TBankProductionExecutionConfig),
 }
 
+impl ClassScope {
+    fn configured(
+        rc: &crate::execution_client::TBankReconciliationConfig,
+        terms: &[DatedTerms],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        let verified = Self::validate_instruments(&rc.instruments)?;
+        let delivery_scope = if rc.instruments.len() == 1 {
+            Arc::default()
+        } else {
+            Arc::from(rc.instruments.clone())
+        };
+        anyhow::ensure!(
+            (1..=100).contains(&rc.max_operation_pages)
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid class recovery budget"
+        );
+        let book = Arc::new(TermsBook::new(terms.to_vec())?);
+        Ok(Self {
+            delivery_scope,
+            max_short_lots: None,
+            verified: verified.clone(),
+            book,
+            asset_wallet: None,
+            max_age_ns,
+            max_pages: rc.max_operation_pages,
+        })
+    }
+
+    async fn refresh_listings(
+        &mut self,
+        client: &TBankClient,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        self.verified = self.verified.refreshed(client, &self.book).await?;
+        let definition = live_instruments::current_definition(
+            client,
+            &self.verified,
+            &self.book,
+            live_instruments::DefinitionPurpose::Execution {
+                max_age_ns: self.max_age_ns,
+            },
+        )
+        .await?;
+        anyhow::ensure!(
+            definition.instrument.quote_currency() == Currency::RUB(),
+            "sandbox settlement currency must be RUB"
+        );
+        self.asset_wallet = definition.asset_wallet;
+        let mut native = vec![definition.instrument];
+        if !self.delivery_scope.is_empty() {
+            let mut verified = vec![self.verified.clone()];
+
+            for prior in self.delivery_scope.iter().skip(1) {
+                let current = prior.refreshed(client, &self.book).await?;
+                let peer = live_instruments::current_definition(
+                    client,
+                    &current,
+                    &self.book,
+                    live_instruments::DefinitionPurpose::Execution {
+                        max_age_ns: self.max_age_ns,
+                    },
+                )
+                .await?;
+                anyhow::ensure!(
+                    peer.instrument.quote_currency() == Currency::RUB()
+                        && peer.asset_wallet == Some(crate::accounts::delivery_asset(&current)?),
+                    "invalid sandbox delivery wallet"
+                );
+                native.push(peer.instrument);
+                verified.push(current);
+            }
+            self.delivery_scope = verified.into();
+        }
+        Ok(native)
+    }
+
+    fn position_reports(
+        &self,
+        account: AccountId,
+        cut: &ClassCut,
+        requested: Option<InstrumentId>,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        self.instruments()
+            .iter()
+            .filter(|item| requested.is_none_or(|id| id == item.manifest.mapping.instrument))
+            .map(|item| {
+                let mapping = &item.manifest.mapping;
+                reports::position_report(
+                    account,
+                    mapping.instrument,
+                    mapping.size_precision,
+                    scoped_units(self, cut, item)?,
+                    cut.at,
+                )
+            })
+            .collect()
+    }
+
+    fn mass_status(
+        &self,
+        client_id: ClientId,
+        account: AccountId,
+        cut: ClassCut,
+    ) -> anyhow::Result<(ExecutionMassStatus, Vec<ExecutionFillFact>)> {
+        let mut status =
+            ExecutionMassStatus::new(client_id, account, self.instrument().venue, cut.at, None);
+        if !cut.opening.is_empty() {
+            status.set_report_window(Some(cut.opening_at), true);
+        }
+        status.add_position_reports(self.position_reports(account, &cut, None)?);
+        status.add_order_reports(cut.orders);
+        status.set_execution_facts(cut.facts);
+        status.set_option_deliveries(cut.delivery.into_iter().collect());
+        Ok((status, cut.opening))
+    }
+}
+
 impl ClassExecutionClient {
     pub(crate) fn new(
         id: ClientId,
@@ -202,18 +320,9 @@ impl ClassExecutionClient {
                 (&config.reconciliation, &config.terms, config.max_age_ns)
             }
         };
-        let verified = ClassScope::validate_instruments(&rc.instruments)?;
-        let delivery_scope = if rc.instruments.len() == 1 {
-            Arc::default()
-        } else {
-            Arc::from(rc.instruments.clone())
-        };
-        anyhow::ensure!(
-            (1..=100).contains(&rc.max_operation_pages)
-                && (1..=120_000_000_000).contains(&max_age_ns),
-            "invalid class recovery budget"
-        );
-        let book = Arc::new(TermsBook::new(terms.clone())?);
+        let scope = ClassScope::configured(rc, terms, max_age_ns)?;
+        let verified = &scope.verified;
+        let book = &scope.book;
         let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
         let owner = match mode {
             ClassMode::ProductionDelivery(config) => {
@@ -255,10 +364,16 @@ impl ClassExecutionClient {
                     &rc.broker_account,
                     rc.token.clone(),
                     rc.timeout_secs,
-                    Arc::clone(&book),
+                    Arc::clone(book),
                 )?
             }
         };
+
+        if matches!(mode, ClassMode::Sandbox(_))
+            && verified.manifest.family == InstrumentFamily::Currency
+        {
+            scope.check_delivery_journal(owner.journal())?;
+        }
         let account = owner.account_id()?;
         if derivative_recovery {
             let journal = owner.journal();
@@ -304,15 +419,8 @@ impl ClassExecutionClient {
             node_clock,
             client,
             owner: Arc::new(tokio::sync::Mutex::new(owner)),
-            scope: ClassScope {
-                delivery_scope,
-                max_short_lots: None,
-                verified: verified.clone(),
-                book,
-                asset_wallet: None,
-                max_age_ns,
-                max_pages: rc.max_operation_pages,
-            },
+            bond_reference: Arc::new(RwLock::new(verified.clone())),
+            scope,
             startup: None,
             tasks: TaskGroup::new(),
             dispatches: Dispatches::default(),
@@ -331,7 +439,6 @@ impl ClassExecutionClient {
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             admission: Arc::default(),
             requested_at: Rc::default(),
-            bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
     }
 
@@ -477,28 +584,6 @@ impl ClassExecutionClient {
             "disconnected or mismatched class report scope"
         );
         Ok(())
-    }
-
-    fn position_reports(
-        &self,
-        cut: &ClassCut,
-        requested: Option<InstrumentId>,
-    ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        self.scope
-            .instruments()
-            .iter()
-            .filter(|item| requested.is_none_or(|id| id == item.manifest.mapping.instrument))
-            .map(|item| {
-                let mapping = &item.manifest.mapping;
-                reports::position_report(
-                    self.account,
-                    mapping.instrument,
-                    mapping.size_precision,
-                    scoped_units(&self.scope, cut, item)?,
-                    cut.at,
-                )
-            })
-            .collect()
     }
 
     async fn verified_cut(&self) -> anyhow::Result<ClassCut> {
@@ -1631,7 +1716,7 @@ impl ExecutionClient for ClassExecutionClient {
             self.tasks.start_generation()?;
         }
 
-        let definition = if self.derivative_recovery {
+        let native = if self.derivative_recovery {
             let cache = self.cache.try_borrow()?;
             anyhow::ensure!(
                 cache.account(&self.account).is_some(),
@@ -1649,57 +1734,21 @@ impl ExecutionClient for ClassExecutionClient {
             let archived =
                 live_instruments::definition(&self.scope.verified, &self.scope.book, margin)?;
             check_retained_derivative(cached, &archived.instrument)?;
-            archived
+            anyhow::ensure!(
+                archived.instrument.quote_currency() == Currency::RUB(),
+                "sandbox settlement currency must be RUB"
+            );
+            self.scope.asset_wallet = archived.asset_wallet;
+            vec![archived.instrument]
         } else {
-            self.scope.verified = self
-                .scope
-                .verified
-                .refreshed(&self.client, &self.scope.book)
-                .await?;
+            let native = self.scope.refresh_listings(&self.client).await?;
             *self
                 .bond_reference
                 .write()
                 .map_err(|_| anyhow::anyhow!("bond reference lock poisoned"))? =
                 self.scope.verified.clone();
-            live_instruments::current_definition(
-                &self.client,
-                &self.scope.verified,
-                &self.scope.book,
-                live_instruments::DefinitionPurpose::Execution {
-                    max_age_ns: self.scope.max_age_ns,
-                },
-            )
-            .await?
+            native
         };
-        anyhow::ensure!(
-            definition.instrument.quote_currency() == Currency::RUB(),
-            "sandbox settlement currency must be RUB"
-        );
-        self.scope.asset_wallet = definition.asset_wallet;
-        let mut native = vec![definition.instrument];
-        if !self.scope.delivery_scope.is_empty() {
-            let mut verified = vec![self.scope.verified.clone()];
-            for prior in self.scope.delivery_scope.iter().skip(1) {
-                let current = prior.refreshed(&self.client, &self.scope.book).await?;
-                let peer = live_instruments::current_definition(
-                    &self.client,
-                    &current,
-                    &self.scope.book,
-                    live_instruments::DefinitionPurpose::Execution {
-                        max_age_ns: self.scope.max_age_ns,
-                    },
-                )
-                .await?;
-                anyhow::ensure!(
-                    peer.instrument.quote_currency() == Currency::RUB()
-                        && peer.asset_wallet == Some(crate::accounts::delivery_asset(&current)?),
-                    "invalid sandbox delivery wallet"
-                );
-                native.push(peer.instrument);
-                verified.push(current);
-            }
-            self.scope.delivery_scope = verified.into();
-        }
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
@@ -1727,22 +1776,9 @@ impl ExecutionClient for ClassExecutionClient {
                     "delivery opening account changed"
                 );
 
-                for execution in &history.executions {
-                    let query =
-                        execution.order_query(owner.journal().account(), Environment::Sandbox)?;
-                    let raw = self.client.order_state(query).await?;
-                    let order = crate::history_recovery::verify_order(
-                        execution,
-                        self.scope.listing(execution.instrument_id)?,
-                        raw,
-                        false,
-                        false,
-                    )?;
-                    anyhow::ensure!(
-                        history.orders.get(&execution.operation_id) == Some(&order),
-                        "delivery opening order changed"
-                    );
-                }
+                self.scope
+                    .verify_opening_orders(&self.client, owner.journal())
+                    .await?;
             }
         } else {
             anyhow::ensure!(
@@ -2021,7 +2057,8 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_position_query(cmd, self.scope.instruments())?;
-        self.position_reports(&self.cut().await?, cmd.instrument_id)
+        self.scope
+            .position_reports(self.account, &self.cut().await?, cmd.instrument_id)
     }
 
     async fn generate_retained_execution_facts(
@@ -2077,15 +2114,7 @@ impl ExecutionClient for ClassExecutionClient {
         _: Option<u64>,
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         let cut = self.verified_cut().await?;
-        let mut status =
-            ExecutionMassStatus::new(self.id, self.account, self.venue(), cut.at, None);
-        if !cut.opening.is_empty() {
-            status.set_report_window(Some(cut.opening_at), true);
-        }
-        status.add_position_reports(self.position_reports(&cut, None)?);
-        status.add_order_reports(cut.orders);
-        status.set_execution_facts(cut.facts);
-        status.set_option_deliveries(cut.delivery.into_iter().collect());
+        let (status, _) = self.scope.mass_status(self.id, self.account, cut)?;
         // Periodic mass reports must not reopen an unresolved command.
         self.admission
             .transition(ClassAdmission::Offline, ClassAdmission::Ready);
@@ -6649,6 +6678,28 @@ mod tests {
             terms,
             max_age_ns: 100,
         };
+        let client_id = ClientId::from("TBANK");
+        let before = std::fs::read(&config.reconciliation.journal_path).unwrap();
+        assert!(
+            config
+                .refresh_delivery_state(client_id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("missing sandbox delivery opening history")
+        );
+        assert!(
+            config
+                .reconcile_opening_fills()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("without local orders")
+        );
+        assert_eq!(
+            std::fs::read(&config.reconciliation.journal_path).unwrap(),
+            before
+        );
         let fills = config.replay_settled_fills(operations.clone()).unwrap();
         assert_eq!(fills.len(), 2);
         assert_ne!(fills[0].instrument_id, fills[1].instrument_id);
@@ -6663,6 +6714,8 @@ mod tests {
             )
         };
         let client = create(&config).unwrap();
+        assert!(config.refresh_delivery_state(client_id).await.is_err());
+        assert!(config.reconcile_opening_fills().await.is_err());
         let second = config.reconciliation.instruments[1]
             .manifest
             .mapping
@@ -6690,6 +6743,19 @@ mod tests {
         assert!(create(&config).is_err());
         assert!(config.replay_settled_fills(operations.clone()).is_err());
         config.reconciliation.instruments.pop();
+        assert!(create(&config).is_err());
+        assert!(
+            config
+                .refresh_delivery_state(client_id)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("outside sandbox execution scope")
+        );
+        assert_eq!(
+            std::fs::read(&config.reconciliation.journal_path).unwrap(),
+            before
+        );
         assert!(config.replay_settled_fills(operations).is_err());
     }
 

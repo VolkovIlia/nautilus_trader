@@ -3728,6 +3728,31 @@ debits separately from local orders. To inspect both sets of fills with
 the node stopped, call `retained_fill_reports(include_opening=True)`
 on the execution configuration. The default query covers local fills.
 
+With the node stopped, the sandbox execution config can also refresh
+delivery balances, local orders, execution facts and positions together.
+Use the same client ID as the node. In Rust, call
+`TBankSandboxExecutionConfig::refresh_delivery_state`. In Python use
+`TBankSandboxExecutionClientConfig` as follows.
+
+```python
+from nautilus_trader.model import ClientId
+
+state, status, opening = await execution_config.refresh_delivery_state(
+    ClientId("TBANK_SANDBOX_EXECUTION"),
+)
+```
+
+The journal must be unlocked and have an established opening snapshot.
+For an initial import before local orders, the sandbox configuration's
+`reconcile_opening_fills()` method can establish that snapshot. Keep the
+original journal when restarting. Refresh can append broker observations
+and settlements. It never submits, cancels or replaces orders. All working
+orders must reconcile to that journal. Read local executions from
+`status.execution_facts` and pre-journal executions from `opening`. Both
+contribute to total positions and balances. Only the local orders appear
+in `status.order_reports`. These reports preserve the original order
+instructions without inferring missing parameters of external orders.
+
 Sandbox bond and derivative reconciliation starts flat. Coupons,
 variation margin and option expiration must have a verified fill at
 or before the posting time, even if the operation names the instrument.

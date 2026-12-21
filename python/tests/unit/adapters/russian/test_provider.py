@@ -7492,7 +7492,9 @@ async def test_opening_fills_require_verified_instruments_before_io(tmp_path: Pa
     """
     path = tmp_path / "opening.jsonl"
     config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
-    with pytest.raises(RuntimeError, match="one sandbox instrument"):
+    with pytest.raises(RuntimeError, match="missing verified sandbox instrument"):
+        await config.refresh_delivery_state(ClientId("TBANK_SANDBOX_EXECUTION"))
+    with pytest.raises(RuntimeError, match="missing verified sandbox instrument"):
         await config.refresh_settled_fills()
     with pytest.raises(RuntimeError, match="verified sandbox shares or funds"):
         await config.reconcile_opening_fills()
