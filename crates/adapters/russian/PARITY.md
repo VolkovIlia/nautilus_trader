@@ -1309,8 +1309,10 @@ position leaves the position's strategy and venue unchanged in the cache,
 including when execution denies the request.
 
 The Rust and Python Strategy APIs check both trader and strategy IDs
-before modifying or canceling an order. For batch commands, every order
-must pass this check before the first pending event is applied.
+on submission, modification and cancellation. An order cannot replace
+a local order belonging to a different owner. Lists are checked before
+cache insertion and before market exit can publish denials. Batch changes
+and cancellations validate every owner before the first pending event.
 
 ### DAY limits across mixed replay and cash execution
 

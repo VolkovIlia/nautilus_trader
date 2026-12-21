@@ -188,6 +188,7 @@ pub trait Strategy: DataActor {
     ///
     /// Returns an error if:
     /// - The strategy is not registered.
+    /// - The order or its cached predecessor belongs to another trader or strategy.
     /// - The supplied order is not `INITIALIZED`.
     /// - A cached order with the same client order ID is not `INITIALIZED`, `EMULATED`,
     ///   or `RELEASED`.
@@ -211,7 +212,7 @@ pub trait Strategy: DataActor {
     /// # Errors
     ///
     /// Returns an error if the strategy is not registered, the order list is invalid,
-    /// or order list submission fails.
+    /// any order belongs to another trader or strategy, or order list submission fails.
     fn submit_order_list(
         &mut self,
         mut orders: Vec<OrderAny>,
@@ -247,25 +248,43 @@ pub trait Strategy: DataActor {
             }
         }
 
-        let should_deny = {
-            let core = StrategyNative::strategy_core_mut(self);
-            let tag = core.market_exit_tag;
-            core.is_exiting
-                && orders.iter().any(|o| {
-                    !o.is_reduce_only() && !o.tags().is_some_and(|tags| tags.contains(&tag))
-                })
-        };
+        let core = StrategyNative::strategy_core_mut(self);
+        let trader_id = registered_trader_id(core)?;
+        let strategy_id = registered_strategy_id(core)?;
 
-        if should_deny {
+        // Market exit can publish denials and cache orders, so validate the
+        // entire list before taking that path.
+        for order in &orders {
+            check_order_owner(order, trader_id, strategy_id)?;
+        }
+
+        let tag = core.market_exit_tag;
+        if core.is_exiting
+            && orders
+                .iter()
+                .any(|o| !o.is_reduce_only() && !o.tags().is_some_and(|tags| tags.contains(&tag)))
+        {
+            // Deny the original orders without assigning a new list ID.
+            // A denial updates an existing cached order by client order ID.
+            let cache_rc = core.cache_rc();
+            let cache = cache_rc.try_borrow_mut().map_err(|_| {
+                anyhow::anyhow!("Cannot deny order list: cache is currently borrowed")
+            })?;
+            let mut ids = AHashSet::new();
+
+            for order in &orders {
+                let id = order.client_order_id();
+                anyhow::ensure!(
+                    !cache.order_exists(&id) && ids.insert(id),
+                    "Order in list denied: duplicate {id}"
+                );
+            }
+            drop(cache);
             let code = OrderDeniedCode::from(&OrderDeniedReason::MarketExitInProgress);
             self.deny_order_list(&orders, Ustr::from(code.as_ref()));
             return Ok(());
         }
 
-        let core = StrategyNative::strategy_core_mut(self);
-
-        let trader_id = registered_trader_id(core)?;
-        let strategy_id = registered_strategy_id(core)?;
         let ts_init = core.clock_mut().timestamp_ns();
 
         // TODO: Replace with fluent builder API for order list construction
@@ -2532,6 +2551,7 @@ where
         );
     }
 
+    check_order_owner(order, trader_id, strategy_id)?;
     let is_bond = core
         .cache_ref()
         .instrument(&order.instrument_id())
@@ -2559,11 +2579,11 @@ where
             )
         })?;
 
-        if cache
-            .order(&order.client_order_id())
-            .is_some_and(|cached_order| !cached_order.is_active_local())
-        {
-            anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
+        if let Some(cached) = cache.order(&order.client_order_id()) {
+            if !cached.is_active_local() {
+                anyhow::bail!("Order denied: duplicate {}", order.client_order_id());
+            }
+            check_order_owner(&cached, trader_id, strategy_id)?;
         }
 
         let (client_id, position_id) = if position_id.is_none()
@@ -4842,6 +4862,7 @@ mod tests {
             risk_handler,
         );
         let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .strategy_id(strategy.core.strategy_id().unwrap())
             .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
             .client_order_id(ClientOrderId::from("O-20250208-EMULATED-001"))
             .side(OrderSide::Buy)
@@ -4874,6 +4895,88 @@ mod tests {
             .to_string();
 
         assert_eq!(err, "Strategy not registered: trader_id is not set");
+    }
+
+    fn foreign_market_order(id: ClientOrderId, other_trader: bool) -> OrderAny {
+        OrderTestBuilder::new(OrderType::Market)
+            .trader_id(if other_trader {
+                TraderId::from("OTHER-002")
+            } else {
+                TraderId::from("TRADER-001")
+            })
+            .strategy_id(if other_trader {
+                StrategyId::from("TEST-001")
+            } else {
+                StrategyId::from("OTHER-002")
+            })
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .build()
+    }
+
+    #[rstest]
+    fn test_reject_foreign_submission_before_cache_and_exit(
+        #[values(false, true)] batch: bool,
+        #[values(false, true)] other_trader: bool,
+        #[values(false, true)] exiting: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        strategy.core.is_exiting = exiting;
+        let mut own = make_initialized_market_order("O-OWN");
+        let mut foreign = foreign_market_order(ClientOrderId::from("O-FOREIGN"), other_trader);
+        let list_id = OrderListId::from("OL-FOREIGN");
+        let own_id = own.client_order_id();
+        let foreign_id = foreign.client_order_id();
+        let result = if batch {
+            own.set_order_list_id(list_id);
+            foreign.set_order_list_id(list_id);
+            strategy.submit_order_list(vec![own, foreign], None, None, None)
+        } else {
+            strategy.submit_order(foreign, None, None, None)
+        };
+        assert!(result.unwrap_err().to_string().contains("does not belong"));
+        let cache_rc = strategy.core.cache_rc();
+        let cache = cache_rc.borrow();
+        assert!(!cache.order_exists(&own_id));
+        assert!(!cache.order_exists(&foreign_id));
+        assert!(!cache.order_list_exists(&list_id));
+    }
+
+    #[rstest]
+    fn test_reject_foreign_submission_id_collision(
+        #[values(false, true)] other_trader: bool,
+        #[values(false, true)] exiting: bool,
+        #[values(false, true)] batch: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        strategy.core.is_exiting = exiting;
+        let order = make_initialized_market_order("O-LOCAL");
+        let local = foreign_market_order(order.client_order_id(), other_trader);
+        add_order_to_cache(&strategy, &local);
+        let first = make_initialized_market_order("O-FIRST");
+        let first_id = first.client_order_id();
+        let result = if batch {
+            strategy.submit_order_list(vec![first, order], None, None, None)
+        } else {
+            strategy.submit_order(order, None, None, None)
+        };
+        let reason = if batch {
+            "duplicate"
+        } else {
+            "does not belong"
+        };
+        assert!(result.unwrap_err().to_string().contains(reason));
+        let cache_rc = strategy.core.cache_rc();
+        let cache = cache_rc.borrow();
+        assert!(!cache.order_exists(&first_id));
+        let cached = cache.order(&local.client_order_id()).unwrap();
+        assert_eq!(cached.strategy_id(), local.strategy_id());
+        assert_eq!(cached.trader_id(), local.trader_id());
+        assert_eq!(cached.events_ref(), local.events_ref());
     }
 
     #[rstest]

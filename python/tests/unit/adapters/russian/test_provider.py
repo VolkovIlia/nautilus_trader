@@ -22,6 +22,8 @@ import json
 import runpy
 import struct
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -4590,13 +4592,10 @@ class _WorkingLimit(Strategy):
         self.submit_order(order, client_id=ClientId("MOEX"))
 
 
-@pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
-@pytest.mark.parametrize("modify", [False, True])
-@pytest.mark.parametrize("batch", [False, True])
-def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batch: bool) -> None:
-    """
-    Reject the whole request before any local pending event or broker dispatch.
-    """
+@contextmanager
+def _working_limits(
+    oms_type: OmsType,
+) -> Iterator[tuple[BacktestEngine, _WorkingLimit, _WorkingLimit]]:
     _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     rub = Currency.from_str("RUB")
     engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
@@ -4636,6 +4635,72 @@ def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batc
         )
         engine.run(streaming=True)
         owner, other = strategies
+        yield engine, owner, other
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
+@pytest.mark.parametrize("mode", ["single", "foreign_list", "mixed_list"])
+def test_cash_submit_requires_owner(oms_type: OmsType, mode: str) -> None:
+    """
+    Reject an unsubmitted order from another strategy, even as the last list member.
+    """
+    with _working_limits(oms_type) as (engine, owner, other):
+
+        def limit(strategy: _WorkingLimit) -> LimitOrder:
+            return strategy.order_factory.limit(
+                instrument_id=strategy.instrument_id,
+                order_side=OrderSide.BUY,
+                quantity=Quantity.from_int(10),
+                price=Price.from_str("98.00"),
+                time_in_force=TimeInForce.DAY,
+            )
+
+        foreign = limit(owner)
+        client = ClientId("MOEX")
+        before = {o.client_order_id: o.events() for o in engine.cache.orders()}
+        assert len(before) == 2
+
+        if mode == "single":
+            with pytest.raises(RuntimeError, match="does not belong"):
+                other.submit_order(foreign, client_id=client)
+        else:
+            first = limit(other if mode == "mixed_list" else owner)
+            with pytest.raises(RuntimeError, match="does not belong"):
+                other.submit_order_list([first, foreign], client_id=client)
+
+        assert {o.client_order_id: o.events() for o in engine.cache.orders()} == before
+        owner.submit_order(foreign, client_id=client)
+        engine.clear_data()
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                QuoteTick(
+                    owner.instrument_id,
+                    Price.from_str("99.99"),
+                    Price.from_str("100.00"),
+                    size,
+                    size,
+                    2000,
+                    2000,
+                ),
+            ],
+        )
+        engine.run(streaming=True)
+        accepted = engine.cache.order(foreign.client_order_id)
+        assert accepted.strategy_id == foreign.strategy_id
+        assert accepted.status == OrderStatus.ACCEPTED
+
+
+@pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
+@pytest.mark.parametrize("modify", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batch: bool) -> None:
+    """
+    Reject the whole request before any local pending event or broker dispatch.
+    """
+    with _working_limits(oms_type) as (engine, owner, other):
         before = {o.client_order_id: o.events() for o in engine.cache.orders()}
         assert len(before) == 2
         price = Price.from_str("99.50")
@@ -4657,8 +4722,6 @@ def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batc
         for order in engine.cache.orders():
             assert order.status == OrderStatus.ACCEPTED
             assert order.events() == before[order.client_order_id]
-    finally:
-        engine.dispose()
 
 
 class _ReducingExit(Strategy):
