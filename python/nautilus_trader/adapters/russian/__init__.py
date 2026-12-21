@@ -40,6 +40,7 @@ __all__ = [
     "TBankDataClientFactory",
     "TBankDfa",
     "TBankDividendPosting",
+    "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOrderJournal",

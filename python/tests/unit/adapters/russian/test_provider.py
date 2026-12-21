@@ -1679,6 +1679,51 @@ async def test_delivery_orders_check_entire_selection_before_broker_io() -> None
 
 
 @pytest.mark.asyncio
+async def test_futures_order_margin_validates_contract_and_budget_before_io() -> None:
+    """
+    Reject invalid futures margin requests before network access.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", future]]), 100)
+    instrument_id = provider.mappings[0][0]
+    price = Price.from_str("100.00")
+    request = (provider, "account", instrument_id, OrderSide.BUY, 2, price)
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="observation budget"):
+            await client.futures_order_margin(*request, max_age_ns=age)
+    with pytest.raises(RuntimeError, match="invalid futures lot count"):
+        await client.futures_order_margin(
+            provider,
+            "account",
+            instrument_id,
+            OrderSide.SELL,
+            0,
+            price,
+        )
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.futures_order_margin(
+            provider,
+            "../other",
+            instrument_id,
+            OrderSide.BUY,
+            1,
+            price,
+        )
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    with pytest.raises(RuntimeError, match="expected a futures margin request"):
+        await client.futures_order_margin(
+            shares,
+            "account",
+            shares.mappings[0][0],
+            OrderSide.BUY,
+            1,
+            price,
+        )
+
+
+@pytest.mark.asyncio
 async def test_derivative_fill_reports_require_sandbox_and_bounded_history() -> None:
     """
     Reject unsupported environments and unbounded derivative history before I/O.

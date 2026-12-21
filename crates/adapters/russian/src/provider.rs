@@ -7,6 +7,7 @@ mod accrual;
 mod bond_fx;
 mod capabilities;
 mod execution;
+mod futures;
 mod sandbox;
 mod snapshot;
 
@@ -19,6 +20,7 @@ pub use accrual::BondAccrualSnapshot;
 use anyhow::Context;
 use async_trait::async_trait;
 pub use capabilities::{InstrumentCapabilities, ReadVerification};
+pub use futures::FuturesOrderMargin;
 use jiff::Timestamp;
 use nautilus_common::providers::{InstrumentProvider, InstrumentStore};
 use nautilus_core::{

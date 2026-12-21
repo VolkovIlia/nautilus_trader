@@ -29,6 +29,7 @@ __all__ = [
     "TBankDataClientFactory",
     "TBankDfa",
     "TBankDividendPosting",
+    "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOrderJournal",
@@ -328,6 +329,21 @@ class TBankDividendPosting:
     def amount_nanos(self) -> int: ...
 
 @typing.final
+class TBankFuturesOrderMargin:
+    @property
+    def notional(self) -> model.Money: ...
+    @property
+    def broker_notional(self) -> model.Money: ...
+    @property
+    def reference_margin(self) -> model.Money: ...
+    @property
+    def order_margin(self) -> model.Money: ...
+    @property
+    def commission(self) -> model.Money: ...
+    @property
+    def required_cash(self) -> model.Money: ...
+
+@typing.final
 class TBankHistoryClient:
     def __new__(
         cls, environment: str, token: str, timeout_secs: int = 30
@@ -361,6 +377,17 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[TBankCashHistoryAudit]: ...
+    def futures_order_margin(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankFuturesOrderMargin]: ...
     def preview_delivery_order(
         self,
         provider: TBankInstrumentProvider,

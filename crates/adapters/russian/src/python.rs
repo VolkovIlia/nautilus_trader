@@ -60,7 +60,8 @@ use crate::{
     },
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
-        InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
+        FuturesOrderMargin, InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse,
+        VerifiedInstrument,
     },
     tbank::{
         CandleHistory, Environment, InstrumentKind, ReplayAvailability, TBankClient,
@@ -915,6 +916,51 @@ fn snapshot_mappings(
     Ok(mappings)
 }
 
+/// Futures collateral and commission in RUB for the full order quantity.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankFuturesOrderMargin",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankFuturesOrderMargin {
+    inner: FuturesOrderMargin,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankFuturesOrderMargin {
+    #[getter]
+    fn notional(&self) -> Money {
+        self.inner.notional
+    }
+
+    #[getter]
+    fn broker_notional(&self) -> Money {
+        self.inner.broker_notional
+    }
+
+    #[getter]
+    fn reference_margin(&self) -> Money {
+        self.inner.reference_margin
+    }
+
+    #[getter]
+    fn order_margin(&self) -> Money {
+        self.inner.order_margin
+    }
+
+    #[getter]
+    fn commission(&self) -> Money {
+        self.inner.commission
+    }
+
+    #[getter]
+    fn required_cash(&self) -> Money {
+        self.inner.required_cash
+    }
+}
+
 /// Broker-checked own-funds limit estimate. Cash movement is an unsigned amount.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -1124,6 +1170,42 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankCashHistoryAudit::from(inner))
+        })
+    }
+
+    /// Estimate opening margin for a futures limit in exchange points and whole lots.
+    /// Does not check wallet coverage, reserve funds or grant permission to trade.
+    #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit account, order and observation budget"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankFuturesOrderMargin]", imports = ("typing",)))]
+    fn futures_order_margin<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: OrderFunding::Margin,
+        };
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .futures_order_margin(&account, &provider.get().universe, &request, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankFuturesOrderMargin { inner })
         })
     }
 
@@ -4382,6 +4464,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
     m.add_class::<PyTBankTradingStatus>()?;
+    m.add_class::<PyTBankFuturesOrderMargin>()?;
     m.add_class::<PyTBankOrderPreview>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;

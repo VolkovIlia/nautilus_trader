@@ -737,61 +737,16 @@ impl Batch {
         if let Some(entry) = entry {
             verify_class_entry(entry, &cut.orders)?;
         }
-        let mut cmd = remaining[0].as_ref().clone();
-        // Keep list membership in the native cache. The sandbox endpoint
-        // receives one independent order per request.
-        cmd.order_init.order_list_id = None;
         let (mut order, verified, purchase) = prepare(
             &self.client,
             owner,
             &self.scope,
-            &cmd,
+            remaining,
             &cut,
             &snapshot.peers,
             release_id.is_some(),
         )
         .await?;
-
-        if remaining.len() > 1 {
-            let at = clock();
-            let terms = self.scope.book.resolve(cmd.instrument_id, at, at)?;
-
-            let mut tail = Vec::new();
-
-            for next in &remaining[1..] {
-                anyhow::ensure!(
-                    owner
-                        .journal()
-                        .request_for_client(next.client_order_id)
-                        .is_none(),
-                    "retained list leg requires recovery"
-                );
-                let mut child = next.as_ref().clone();
-                child.order_init.order_list_id = None;
-                let mut pending = PreparedOrder::from_command(
-                    owner.journal().account(),
-                    &child,
-                    &verified,
-                    terms,
-                    at,
-                    self.scope.max_age_ns,
-                )?;
-
-                pending.short_strategy = order.short_strategy;
-                pending.validate()?;
-                tail.push(pending);
-            }
-
-            verify_pending_cash(
-                owner.journal(),
-                None,
-                &order,
-                &verified,
-                terms,
-                &class_funding(&self.client, &order, &verified, &cut, &self.scope).await?,
-                &tail,
-            )?;
-        }
 
         command_time_left(self.command_at, clock(), self.command_age)?;
         anyhow::ensure!(
@@ -1201,6 +1156,7 @@ mod tests {
                 AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap(),
             ],
             holdings: Decimal::from(units),
+            futures_surcharge: Decimal::ZERO,
             margin_per_lot: None,
         };
         verify_group_cash(&journal, None, &pending[0], verified, terms, &funding).unwrap();

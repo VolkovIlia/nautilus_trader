@@ -2,6 +2,7 @@
 
 use anyhow::Context;
 use nautilus_model::{enums::OrderSide, financial::DatedTerms, types::Currency};
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -46,6 +47,13 @@ pub struct LotLimits {
     pub buy: Option<i64>,
     pub market_buy: Option<i64>,
     pub sell: Option<i64>,
+}
+
+pub(crate) fn sandbox_commission_allowance(notional: Decimal) -> anyhow::Result<Decimal> {
+    notional
+        .abs()
+        .checked_mul(Decimal::new(5, 4))
+        .context("sandbox commission allowance overflow")
 }
 
 fn parse_limits(value: Value, currency: Currency) -> anyhow::Result<Limits> {

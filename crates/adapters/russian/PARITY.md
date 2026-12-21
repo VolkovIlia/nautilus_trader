@@ -4241,6 +4241,38 @@ shorts, the account must own the full sale quantity. A purchase must fit
 both the broker lot limit and available
 cash, including collateral per futures lot or accrued interest for bonds.
 
+For a futures opening limit, `TBankClient::futures_order_margin` takes a
+`ProductionOrderPreviewRequest` with `OrderFunding::Margin`. Python exposes
+the same read on `TBankHistoryClient`.
+
+```python
+estimate = await client.futures_order_margin(
+    provider,
+    account,
+    instrument_id,
+    OrderSide.BUY,
+    lots,
+    price_in_points,
+)
+```
+
+All amounts cover the full order in RUB. `notional` uses the contract tick
+value without rounding. `broker_notional` records the price service total
+before fees. Production rounds the entire notional to kopecks, with ties
+away from zero. Sandbox checks the exact amount in RUB nanounits.
+`reference_margin` uses the side-specific per-lot guarantee from
+`GetFuturesMargin`. `order_margin` is the account-specific initial margin
+from the broker price estimate. `required_cash` adds `commission` to the
+larger guarantee. This estimate does not reserve funds, check the wallet
+or establish permission to open a long or short position.
+
+For sandbox openings and replacements, the execution client checks each
+proposed leg at its own price and size. It reserves at least the existing
+commission allowance for each leg, even when the quoted fee is smaller.
+A higher quote cannot increase the credit for replacing an earlier order.
+Missing or inconsistent estimates block new exposure. A reduction keeps
+the existing commission and position checks without requiring opening margin.
+
 The sandbox requests `GetSandboxMaxLots` at the limit price on submission
 and when a replacement increases lots or absolute price. The broker must
 admit the full requested quantity. The price is per security in RUB,

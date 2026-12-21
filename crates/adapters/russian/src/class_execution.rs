@@ -2848,7 +2848,7 @@ async fn prepare(
     client: &TBankClient,
     owner: &mut SandboxOrderClient,
     scope: &ClassScope,
-    command: &SubmitOrder,
+    remaining: &[Arc<SubmitOrder>],
     cut: &ClassCut,
     peers: &[OrderAny],
     released: bool,
@@ -2857,6 +2857,13 @@ async fn prepare(
     VerifiedInstrument,
     Option<crate::production_risk::PurchaseBudget>,
 )> {
+    let mut command = remaining
+        .first()
+        .context("missing submission leg")?
+        .as_ref()
+        .clone();
+    // List membership stays in the native cache. Each leg goes to the broker separately.
+    command.order_init.order_list_id = None;
     anyhow::ensure!(
         owner
             .journal()
@@ -2871,7 +2878,7 @@ async fn prepare(
     let terms = scope.book.resolve(mapping.instrument, at, at)?;
     let mut order = PreparedOrder::from_command(
         owner.journal().account(),
-        command,
+        &command,
         &verified,
         terms,
         at,
@@ -2941,20 +2948,49 @@ async fn prepare(
         crate::risk::check_class_capacity(client, &order, None, terms).await?;
     }
 
-    if order.side() == OrderSide::Buy
+    if remaining.len() > 1
+        || order.side() == OrderSide::Buy
         || !peers.is_empty()
         || matches!(
             verified.manifest.family,
             InstrumentFamily::Future | InstrumentFamily::Option | InstrumentFamily::Bond
         )
     {
-        verify_group_cash(
+        let mut tail = Vec::new();
+
+        for next in &remaining[1..] {
+            anyhow::ensure!(
+                owner
+                    .journal()
+                    .request_for_client(next.client_order_id)
+                    .is_none(),
+                "retained list leg requires recovery"
+            );
+            let mut child = next.as_ref().clone();
+            child.order_init.order_list_id = None;
+            let mut pending = PreparedOrder::from_command(
+                owner.journal().account(),
+                &child,
+                &verified,
+                terms,
+                at,
+                scope.max_age_ns,
+            )?;
+
+            pending.short_strategy = order.short_strategy;
+            pending.validate()?;
+            tail.push(pending);
+        }
+
+        let funding = class_funding(client, &order, &verified, cut, scope, terms, &tail).await?;
+        verify_pending_cash(
             owner.journal(),
             None,
             &order,
             &verified,
             terms,
-            &class_funding(client, &order, &verified, cut, scope).await?,
+            &funding,
+            &tail,
         )?;
     }
 
@@ -2993,6 +3029,7 @@ struct ClassFunding<'a> {
     balances: &'a [AccountBalance],
     holdings: Decimal,
     margin_per_lot: Option<Decimal>,
+    futures_surcharge: Decimal,
 }
 
 async fn class_funding<'a>(
@@ -3001,6 +3038,8 @@ async fn class_funding<'a>(
     verified: &VerifiedInstrument,
     cut: &'a ClassCut,
     scope: &'a ClassScope,
+    terms: &DatedTerms,
+    tail: &[PreparedOrder],
 ) -> anyhow::Result<ClassFunding<'a>> {
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)
@@ -3012,7 +3051,20 @@ async fn class_funding<'a>(
     } else {
         None
     };
+    let mut futures_surcharge = Decimal::ZERO;
+
+    if let Some(reference) = margin_per_lot {
+        for leg in std::iter::once(order).chain(tail) {
+            let estimate = client
+                .estimate_futures_margin(leg, terms, reference)
+                .await?;
+            futures_surcharge = futures_surcharge
+                .checked_add(estimate.sandbox_surcharge()?)
+                .context("futures list margin overflow")?;
+        }
+    }
     Ok(ClassFunding {
+        futures_surcharge,
         max_short_lots: scope.max_short_lots,
         delivery_scope: Some(scope),
         balances: &cut.balances,
@@ -3077,6 +3129,11 @@ fn verify_pending_cash(
             .checked_add(class_cash_requirement(child, verified, terms, margin)?)
             .context("pending class cash overflow")?;
     }
+    // Only the proposed legs carry fresh order-specific estimates. Never
+    // use their margin to release collateral on an earlier order.
+    proposed = proposed
+        .checked_add(funding.futures_surcharge)
+        .context("futures order reserve overflow")?;
     let mut required = proposed;
     let mut includes_purchase = false;
 
@@ -3385,9 +3442,8 @@ fn remaining_cash_requirement(
         } else {
             notional
         };
-    notional
-        .checked_mul(Decimal::new(5, 4))
-        .and_then(|fee| principal.checked_add(fee))
+    principal
+        .checked_add(crate::risk::sandbox_commission_allowance(notional)?)
         .context("sandbox purchase cost overflow")
 }
 
@@ -4015,6 +4071,7 @@ mod tests {
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
+                    futures_surcharge: Decimal::ZERO,
                     margin_per_lot: margin,
                 },
             )
@@ -4170,6 +4227,7 @@ mod tests {
                         balances: &balances,
                         holdings,
                         max_short_lots: None,
+                        futures_surcharge: Decimal::ZERO,
                         margin_per_lot: None,
                     },
                     &tail,
@@ -4250,6 +4308,7 @@ mod tests {
                     balances: &balances,
                     holdings: Decimal::from(held),
                     max_short_lots: cap,
+                    futures_surcharge: Decimal::ZERO,
                     margin_per_lot: order.opens_short().then_some(Decimal::from(150)),
                 },
                 tail,
@@ -4304,6 +4363,7 @@ mod tests {
                     balances: &balances,
                     holdings: -Decimal::ONE,
                     max_short_lots: cap,
+                    futures_surcharge: Decimal::ZERO,
                     margin_per_lot: Some(Decimal::from(150)),
                 },
                 &[],
@@ -4312,6 +4372,91 @@ mod tests {
         replace(Some(2)).unwrap();
         assert!(replace(Some(1)).is_err());
         assert!(replace(None).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy)]
+    #[case(OrderSide::Sell)]
+    fn futures_order_surcharge_covers_list_and_cannot_inflate_replacement_credit(
+        #[case] side: OrderSide,
+    ) {
+        use nautilus_model::{identifiers::StrategyId, types::Money};
+
+        use crate::order_journal::OrderJournal;
+
+        let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = InstrumentFamily::Future;
+        verified.source["instrument"]["shortEnabledFlag"] = true.into();
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        let prepare = |id: &str| {
+            let mut order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(id),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::ONE,
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+
+            if side == OrderSide::Sell {
+                order.short_strategy = Some(StrategyId::from("SHORT-001"));
+            }
+            order
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal =
+            OrderJournal::create(&dir.path().join("margin.jsonl"), "account").unwrap();
+        let head = prepare("first");
+        let tail = [prepare("second")];
+        let money = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
+        let check = |journal: &OrderJournal,
+                     replacing: Option<UUID4>,
+                     free: Decimal,
+                     pending: &[PreparedOrder]| {
+            let locked = if replacing.is_some() {
+                Decimal::from(300)
+            } else {
+                Decimal::ZERO
+            };
+            let balances = [AccountBalance::new(
+                money(locked + free),
+                money(locked),
+                money(free),
+            )];
+            verify_pending_cash(
+                journal,
+                replacing,
+                &head,
+                &verified,
+                &terms,
+                &ClassFunding {
+                    delivery_scope: None,
+                    balances: &balances,
+                    holdings: Decimal::ZERO,
+                    max_short_lots: Some(2),
+                    margin_per_lot: Some(Decimal::from(150)),
+                    futures_surcharge: Decimal::from(100),
+                },
+                pending,
+            )
+        };
+        let total = Decimal::new(4025, 1);
+        let nano = Decimal::new(1, 9);
+        check(&journal, None, total, &tail).unwrap();
+        assert!(check(&journal, None, total - nano, &tail).is_err());
+        let original = prepare("first");
+        let target = original.request_id();
+        journal.admit_submit(original).unwrap();
+        check(&journal, Some(target), Decimal::from(100), &[]).unwrap();
+        assert!(check(&journal, Some(target), Decimal::from(100) - nano, &[]).is_err());
     }
 
     #[rstest::rstest]
@@ -4363,6 +4508,7 @@ mod tests {
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
+                    futures_surcharge: Decimal::ZERO,
                     margin_per_lot: Some(Decimal::from(150)),
                 },
             )
@@ -6577,6 +6723,7 @@ mod tests {
                 max_short_lots: None,
                 balances: &balances,
                 holdings: Decimal::ZERO,
+                futures_surcharge: Decimal::ZERO,
                 margin_per_lot: None,
             };
             verify_group_cash(&journal, None, &orders[0], &items[0], &terms[0], &funding)

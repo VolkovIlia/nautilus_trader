@@ -437,7 +437,7 @@ impl Worker {
                 &revised,
                 &verified,
                 terms,
-                &class_funding(client, &revised, &verified, &cut, scope).await?,
+                &class_funding(client, &revised, &verified, &cut, scope, terms, &[]).await?,
             )?;
         }
 
