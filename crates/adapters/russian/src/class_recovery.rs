@@ -727,6 +727,11 @@ impl ClassScope {
                 .context("missing scoped order intent")?;
             anyhow::ensure!(
                 order.instrument() == self.instrument()
+                    && (order.instruction() != OrderInstruction::LimitFok
+                        || matches!(
+                            self.verified.manifest.family,
+                            InstrumentFamily::Bond | InstrumentFamily::Currency
+                        ))
                     && if working {
                         reserved_orders
                             .get(&request)

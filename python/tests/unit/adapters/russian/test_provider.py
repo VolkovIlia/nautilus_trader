@@ -7261,3 +7261,70 @@ async def test_dfa_offline_candle_source(tmp_path: Path, source: str | None) -> 
     assert failure is None
     assert received == history.replay()
     assert len(received) == 1
+
+
+@pytest.mark.parametrize("kind", ["bond", "currency", "metal", "future", "option"])
+def test_sandbox_class_cycle_instructions(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Preserve IOC by default and bind the chosen instruction to the recorded cycle.
+    """
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    assert cycle["_time_in_force"](kind, "IOC") == TimeInForce.IOC
+    with pytest.raises(ValueError, match="time in force"):
+        cycle["_time_in_force"](kind, "GTC")
+
+    if kind in {"future", "option"}:
+        api = Mock()
+        with pytest.raises(ValueError, match="time in force"):
+            cycle["initialize"](api, tmp_path, kind, None, 1, "FOK")
+        api.read.assert_not_called()
+        return
+
+    assert cycle["_time_in_force"](kind, "FOK") == TimeInForce.FOK
+    begin = cycle["_begin_cycle"]
+    monkeypatch.setitem(begin.__globals__, "audit", Mock())
+    cycle["save"](tmp_path, "scenario", {"kind": kind})
+    cycle["save"](tmp_path, "restart-native", {})
+    begin(tmp_path, 2, 1, "FOK")
+    assert cycle["load"](tmp_path, "cycle-2-scenario") == {"lots": 1, "tif": "FOK"}
+    begin(tmp_path, 2, None)
+    with pytest.raises(ValueError, match="cannot change time in force"):
+        begin(tmp_path, 2, 1, "IOC")
+
+
+def test_sandbox_class_observe_missing_immediate_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Recover only the last matching immediate order through a read-only phase.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    retained = cycle["_retained_orders"]
+    journal = tmp_path / "orders.journal"
+    order = {"request_id": "one", "side": "BUY", "lots": 1, "instruction": "LimitFok"}
+    journal.write_text(json.dumps({"Submit": order}), encoding="utf-8")
+    assert retained(journal, "buy", True, 1, allow_missing_reply=True) == [order]
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "buy", True, 1)
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "buy", False, 1, allow_missing_reply=True)
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "sell", True, 1, allow_missing_reply=True)
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "buy", True, 2, allow_missing_reply=True)
+    with pytest.raises(RuntimeError, match="no native checkpoint"):
+        cycle["_capture_phase"](None, tmp_path, "buy", None, False)
+    assert not (tmp_path / "buy-native.json").exists()
+    order["instruction"] = "LimitDay"
+    journal.write_text(json.dumps({"Submit": order}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "buy", True, 1, allow_missing_reply=True)

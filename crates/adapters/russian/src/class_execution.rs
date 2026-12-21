@@ -575,7 +575,9 @@ fn verify_class_reductions(
             anyhow::ensure!(
                 matches!(
                     intent.instruction(),
-                    OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                    OrderInstruction::LimitDay
+                        | OrderInstruction::LimitIoc
+                        | OrderInstruction::LimitFok
                 ) && event.trader_id == trader
                     && event.account_id == account
                     && cache.client_id(&id) == Some(&client),
@@ -2211,8 +2213,13 @@ async fn prepare(
         matches!(
             order.instruction(),
             OrderInstruction::LimitDay | OrderInstruction::LimitIoc
-        ),
-        "scoped sandbox requires a limit order"
+        ) || (order.instruction() == OrderInstruction::LimitFok
+            && matches!(
+                verified.manifest.family,
+                InstrumentFamily::Bond | InstrumentFamily::Currency
+            )
+            && !released),
+        "unsupported scoped sandbox limit instruction"
     );
 
     if verified.manifest.family == InstrumentFamily::Future
@@ -2258,7 +2265,10 @@ async fn prepare(
         refresh_class_peers(owner, None).await?;
     }
     let status = client.trading_status(mapping).await?;
-    if released || owner.require_exchange_session {
+    if released
+        || owner.require_exchange_session
+        || order.instruction() == OrderInstruction::LimitFok
+    {
         status.require_exchange_order(order.instruction())?;
     } else {
         anyhow::ensure!(

@@ -72,12 +72,22 @@ DATA = ClientId("TBANK")
 EXEC = ClientId("TBANK_SANDBOX_EXECUTION")
 
 
-def initialize(api, out, kind, ticker, lots: int = 1) -> None:
+def _time_in_force(kind: str, instruction: str) -> TimeInForce:
+    if instruction == "IOC":
+        return TimeInForce.IOC
+
+    if instruction == "FOK" and kind in {"bond", "currency", "metal"}:
+        return TimeInForce.FOK
+    raise ValueError("unsupported sandbox class time in force")
+
+
+def initialize(api, out, kind, ticker, lots: int = 1, instruction: str = "IOC") -> None:
     """
     Create the scoped sandbox account and persist its instrument reference data.
     """
     if lots <= 0:
         raise ValueError("expected a positive lot count")
+    _time_in_force(kind, instruction)
     method, board, default, _ = SAMPLES[kind]
     ticker = ticker or default
     instrument = api.read(
@@ -100,7 +110,7 @@ def initialize(api, out, kind, ticker, lots: int = 1) -> None:
     out.mkdir(mode=0o700)
     save(out, "manifest", manifest)
     save(out, "terms", [terms])
-    save(out, "scenario", {"kind": kind, "ticker": ticker, "lots": lots})
+    save(out, "scenario", {"kind": kind, "ticker": ticker, "lots": lots, "tif": instruction})
     (out / "instrument.json").write_bytes(source)
     name = f"nautilus-live-{kind}-{uuid.uuid4().hex[:8]}"
     save(out, "account-intent", {"name": name})
@@ -145,13 +155,24 @@ class ClassCycle(Strategy):
     Run one native sandbox phase for an instrument class.
     """
 
-    def configure(self, account, instrument, lot, phase, handle, observed_order, wait_secs) -> None:
+    def configure(
+        self,
+        account,
+        instrument,
+        lot,
+        phase,
+        handle,
+        observed_order,
+        wait_secs,
+        time_in_force: TimeInForce = TimeInForce.IOC,
+    ) -> None:
         """
         Set the scoped account, order size and requested execution phase.
         """
         self.account = account
         self.instrument = instrument
         self.lot = lot
+        self.time_in_force = time_in_force
         self.phase = phase
         self.handle = handle
         self.observed_order = observed_order
@@ -259,7 +280,7 @@ class ClassCycle(Strategy):
             OrderSide.BUY if buy else OrderSide.SELL,
             self.lot,
             price,
-            time_in_force=TimeInForce.IOC,
+            time_in_force=self.time_in_force,
             reduce_only=not buy,
         )
         self.intent = order.client_order_id
@@ -449,22 +470,43 @@ def _retained_orders(
     observe: bool,
     lots: int,
     cycle: int = 1,
+    *,
+    allow_missing_reply: bool = False,
 ) -> list[dict[str, Any]]:
     records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
     states = {row["Observe"]["request_id"]: row["Observe"] for row in records if "Observe" in row}
     intents = [row["Submit"] for row in records if "Submit" in row]
 
-    if any(
-        states.get(order["request_id"], {}).get("status")
+    unresolved = [
+        order
+        for order in intents
+        if states.get(order["request_id"], {}).get("status")
         not in {
             "EXECUTION_REPORT_STATUS_FILL",
             "EXECUTION_REPORT_STATUS_CANCELLED",
             "EXECUTION_REPORT_STATUS_REJECTED",
         }
-        for order in intents
+    ]
+
+    # Only a read-only observation may start with a missing broker reply.
+    # The node must reconcile the original request before we capture a fill.
+    if unresolved and not (
+        allow_missing_reply
+        and observe
+        and phase in {"buy", "sell"}
+        and len(unresolved) == 1
+        and unresolved[0] is intents[-1]
+        and intents[-1]["request_id"] not in states
+        and intents[-1]["instruction"] in {"LimitIoc", "LimitFok"}
+        and intents[-1]["lots"] == lots
+        and intents[-1]["side"] == phase.upper()
     ):
         raise RuntimeError("an unresolved submission requires recovery before this phase")
-    retained = [order for order in intents if states[order["request_id"]]["lots_executed"] > 0]
+    retained = [
+        order
+        for order in intents
+        if states.get(order["request_id"], {}).get("lots_executed", 0) > 0
+    ]
 
     prior = 2 * (cycle - 1)
     if prior < 0 or len(retained) < prior:
@@ -486,6 +528,7 @@ def _retained_orders(
             if order["side"] != side.upper() or venues != {state["venue_order_id"]}:
                 raise RuntimeError("previous cycle differs from the execution journal")
 
+    retained.extend(unresolved)
     actual = [order["side"] for order in retained[prior:]]
 
     if phase == "reconcile":
@@ -523,6 +566,8 @@ def run_live(
     account = load(out, "account")["accountId"]
     kind = _cycle_kind(out, manifest, phase, observe)
     lots = _scenario_lots(out, kind, cycle)
+    scenario = {} if kind == "fund" else load(out, _checkpoint(cycle, "scenario"))
+    time_in_force = _time_in_force(kind, scenario.get("tif", "IOC"))
 
     async def verify() -> TBankVerifiedInstrument:
         """
@@ -560,7 +605,14 @@ def run_live(
         if phase != "buy":
             raise RuntimeError("cannot recover a missing execution journal")
         execution.create_journal()
-    retained = _retained_orders(journal, phase, observe, lots, cycle)
+    retained = _retained_orders(
+        journal,
+        phase,
+        observe,
+        lots,
+        cycle,
+        allow_missing_reply=observe,
+    )
 
     builder = (
         LiveNode.builder(
@@ -590,6 +642,7 @@ def run_live(
         node.handle(),
         ClientOrderId(retained[-1]["client_order_id"]) if observe else None,
         wait_secs,
+        time_in_force,
     )
     node.add_strategy(strategy)
     timer = threading.Timer(wait_secs + 150, node.handle().stop)
@@ -600,6 +653,11 @@ def run_live(
     finally:
         timer.cancel()
         node.dispose()
+
+    if observe:
+        confirmed = _retained_orders(journal, phase, True, lots, cycle)
+        if confirmed[-1]["request_id"] != retained[-1]["request_id"]:
+            raise RuntimeError("recovered a different class submission")
     return strategy.result
 
 
@@ -922,6 +980,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--kind", choices=("bond", "currency", "metal", "future", "option"))
     parser.add_argument("--ticker")
     parser.add_argument("--lots", type=int)
+    parser.add_argument("--time-in-force", choices=("IOC", "FOK"))
     parser.add_argument("--cycle", type=int, default=1)
     parser.add_argument("--token-file", type=Path)
     parser.add_argument("--postgres", type=Path)
@@ -935,6 +994,9 @@ def _parse_args() -> argparse.Namespace:
     new_buy = args.cycle > 1 and args.phase == "buy" and not args.observe
     if args.lots is not None and (args.lots <= 0 or not (args.phase == "init" or new_buy)):
         parser.error("--lots requires init or a subsequent cycle buy and a positive lot count")
+
+    if args.time_in_force and not (args.phase == "init" or new_buy):
+        parser.error("--time-in-force requires init or a subsequent cycle buy")
 
     if args.label is not None and (
         args.phase not in {"reconcile", "replay"}
@@ -954,7 +1016,12 @@ def _parse_args() -> argparse.Namespace:
     return args
 
 
-def _begin_cycle(out: Path, cycle: int, lots: int | None) -> None:
+def _begin_cycle(
+    out: Path,
+    cycle: int,
+    lots: int | None,
+    instruction: str | None = None,
+) -> None:
     previous = cycle - 1
     label = _checkpoint(previous, "restart")
     audit(out, "restart", load(out, f"{label}-native"), label, cycle=previous)
@@ -962,11 +1029,15 @@ def _begin_cycle(out: Path, cycle: int, lots: int | None) -> None:
     if (out / f"{scenario}.json").exists():
         if lots is not None and lots != _recorded_lots(out, cycle):
             raise ValueError("cannot resize a recorded cycle")
+
+        if instruction is not None and instruction != load(out, scenario).get("tif", "IOC"):
+            raise ValueError("cannot change time in force for a recorded cycle")
         return
 
     if lots is None or lots <= 0:
         raise ValueError("a new cycle requires an explicit positive --lots")
-    save(out, scenario, {"lots": lots})
+    _time_in_force(load(out, "scenario")["kind"], instruction or "IOC")
+    save(out, scenario, {"lots": lots, "tif": instruction or "IOC"})
 
 
 def _replay(args: argparse.Namespace) -> None:
@@ -977,10 +1048,12 @@ def _replay(args: argparse.Namespace) -> None:
 
 
 def _capture_phase(api, out, label, observed, observe: bool) -> None:
+    if observed is None:
+        raise RuntimeError("no native checkpoint available for this phase")
     account = load(out, "account")["accountId"]
     resume = observe and (out / f"{label}-native.json").exists()
     if resume:
-        if observed is None or load(out, f"{label}-native") != observed:
+        if load(out, f"{label}-native") != observed:
             raise RuntimeError("recovered execution differs from the original native checkpoint")
     else:
         save(out, f"{label}-native", observed)
@@ -997,10 +1070,17 @@ def main() -> None:
         return
 
     if args.cycle > 1 and args.phase == "buy" and not args.observe:
-        _begin_cycle(args.output, args.cycle, args.lots)
+        _begin_cycle(args.output, args.cycle, args.lots, args.time_in_force)
     api = Sandbox(args.token_file)
     if args.phase == "init":
-        initialize(api, args.output, args.kind, args.ticker, args.lots or 1)
+        initialize(
+            api,
+            args.output,
+            args.kind,
+            args.ticker,
+            args.lots or 1,
+            args.time_in_force or "IOC",
+        )
         return
     label = _checkpoint(args.cycle, args.label or args.phase)
     if not args.observe and (args.output / f"{label}-native.json").exists():

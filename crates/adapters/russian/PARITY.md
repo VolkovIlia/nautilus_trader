@@ -3524,10 +3524,25 @@ instruction. An explicit conflicting value or a partially executed FOK
 cancellation blocks reconciliation. Live production execution of these
 instructions remains unverified.
 
-Sandbox accounts also support market orders
-and IOC and FOK limits on shares and funds. The other sandbox classes
-support DAY and IOC limits. Bracket entries and emulator releases retain
-their own lifecycle.
+Sandbox accounts support market orders and IOC and FOK limits on shares
+and funds. Scoped classes support DAY and IOC limits. For a standalone
+bond, currency or metal limit, a strategy can also set
+`time_in_force=TimeInForce.FOK`. This requires an exchange session and no
+working peers. The client queries the original request after submission
+and verifies the price against the dated quotation terms before recording
+the result. For filled sandbox FOK orders the broker can report a better
+execution price in `initialSecurityPrice`. The client preserves the original
+limit and verifies every underlying trade during settlement.
+Explicit conflicting instructions and partly filled FOK
+cancellations stop recovery. Brackets, order lists and emulator releases
+retain their existing limits.
+
+The [broker instruction table](https://developer.tbank.ru/invest/services/orders/methods)
+excludes derivatives and weekend trading from FOK. The adapter checks the
+Moscow weekday at preparation and again before journal admission.
+To exercise FOK with the class sandbox example, pass `--time-in-force FOK`
+on initialization or on a new cycle's buy command. The sale uses the
+same recorded instruction. Existing cycles without this field use IOC.
 
 Keep the original native cache and journal together. On startup, if the
 cache still shows `Initialized`, the execution engine can replay the

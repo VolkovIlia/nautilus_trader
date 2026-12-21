@@ -331,6 +331,21 @@ impl OrderInstruction {
         matches!(self, Self::LimitIoc | Self::LimitFok)
     }
 
+    pub(crate) fn check_submission_day(self, at: UnixNanos) -> anyhow::Result<()> {
+        if self == Self::LimitFok {
+            use jiff::{civil::Weekday, tz::TimeZone};
+
+            let day = Timestamp::from_nanosecond(i128::from(at.as_u64()))?
+                .to_zoned(TimeZone::get("Europe/Moscow")?)
+                .weekday();
+            anyhow::ensure!(
+                !matches!(day, Weekday::Saturday | Weekday::Sunday),
+                "FOK unavailable during weekend trading"
+            );
+        }
+        Ok(())
+    }
+
     fn wire_time_in_force(self) -> &'static str {
         match self {
             Self::LimitDay => "TIME_IN_FORCE_DAY",
@@ -673,9 +688,11 @@ impl PreparedOrder {
             }
             (kind, Some(price)) => {
                 anyhow::ensure!(
-                    kind != OrderInstruction::LimitFok || family != InstrumentFamily::Future,
-                    "FOK not admitted for futures"
+                    kind != OrderInstruction::LimitFok
+                        || !matches!(family, InstrumentFamily::Future | InstrumentFamily::Option),
+                    "FOK not admitted for derivatives"
                 );
+                kind.check_submission_day(at)?;
                 anyhow::ensure!(
                     price > Decimal::ZERO || family == InstrumentFamily::Future,
                     "nonpositive security price"
@@ -884,10 +901,9 @@ impl PreparedOrder {
         if let Some(event) = self.direct_submission() {
             anyhow::ensure!(
                 self.list_submission.is_none()
-                    && (matches!(
-                        self.instruction,
-                        OrderInstruction::LimitDay | OrderInstruction::LimitIoc
-                    ) || self.price_unit == PriceUnit::Currency)
+                    && (self.instruction != OrderInstruction::Market
+                        || self.price_unit == PriceUnit::Currency)
+                    && (self.instruction != OrderInstruction::LimitFok || !self.has_futures_tick())
                     && self
                         .short_strategy
                         .is_none_or(|owner| owner == event.strategy_id)
@@ -1790,11 +1806,26 @@ impl PreparedOrder {
         )?;
         let amount = wire.value.decimal()?;
         let expected = self.native_price.context("missing retained class limit")?;
+        // A filled sandbox FOK can report the execution price in initialSecurityPrice.
+        // Settlement still checks each independent operation trade against the limit.
+        let filled_fok = self.instruction == OrderInstruction::LimitFok
+            && raw["executionReportStatus"] == "EXECUTION_REPORT_STATUS_FILL";
+        let accepts = |reported: Decimal, limit: Decimal| {
+            if filled_fok {
+                reported > Decimal::ZERO
+                    && match self.side {
+                        OrderSide::Buy => reported <= limit,
+                        OrderSide::Sell => reported >= limit,
+                    }
+            } else {
+                reported == limit
+            }
+        };
         let matched = match (self.price_unit, terms.money.quotation) {
             (
                 PriceUnit::Points,
                 QuoteConvention::Points { .. } | QuoteConvention::CleanPercent { .. },
-            ) if wire.currency.eq_ignore_ascii_case("pt.") => expected == amount,
+            ) if wire.currency.eq_ignore_ascii_case("pt.") => accepts(amount, expected),
             (
                 PriceUnit::Points,
                 QuoteConvention::CleanPercent {
@@ -1807,7 +1838,8 @@ impl PreparedOrder {
             {
                 expected
                     .checked_mul(nominal)
-                    .is_some_and(|value| amount.checked_mul(Decimal::from(100)) == Some(value))
+                    .zip(amount.checked_mul(Decimal::from(100)))
+                    .is_some_and(|(limit, reported)| accepts(reported, limit))
             }
             (PriceUnit::Currency, QuoteConvention::CurrencyPerUnit)
                 if wire.currency.eq_ignore_ascii_case("rub")
@@ -1819,8 +1851,10 @@ impl PreparedOrder {
                 if wire.currency.eq_ignore_ascii_case("rub")
                     && terms.money.currency == Currency::RUB() =>
             {
-                self.price_nanos == Some(ratio(amount, Decimal::ONE, 9)?)
-                    && self.price_nanos == Some(ratio(expected, quote_nominal, 9)?)
+                self.price_nanos == Some(ratio(expected, quote_nominal, 9)?)
+                    && amount
+                        .checked_mul(quote_nominal)
+                        .is_some_and(|native| accepts(native, expected))
             }
             _ => false,
         };
@@ -1985,6 +2019,14 @@ impl BrokerOrderObservation {
         value: Value,
         observed_at: UnixNanos,
     ) -> anyhow::Result<Self> {
+        if order.instruction.is_immediate_limit() {
+            anyhow::ensure!(
+                value
+                    .get("timeInForce")
+                    .is_none_or(|value| value == order.instruction.wire_time_in_force()),
+                "broker immediate limit instruction mismatch"
+            );
+        }
         let wire: WireObservation = serde_json::from_value(value)?;
         anyhow::ensure!(
             wire.order_request_id == order.request_id.to_string()
@@ -2294,6 +2336,53 @@ pub(crate) mod tests {
         assert_eq!(
             command_time_left(10.into(), now.into(), age).ok(),
             expected.map(Duration::from_nanos)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("2026-12-18T20:59:59.999999999Z", true)]
+    #[case("2026-12-18T21:00:00Z", false)]
+    #[case("2026-12-20T20:59:59Z", false)]
+    #[case("2026-12-20T21:00:00Z", true)]
+    fn fok_respects_moscow_weekend(#[case] time: &str, #[case] allowed: bool) {
+        let at = try_datetime_to_unix_nanos(time.parse().unwrap()).unwrap();
+        assert_eq!(
+            OrderInstruction::LimitFok.check_submission_day(at).is_ok(),
+            allowed
+        );
+        OrderInstruction::LimitIoc.check_submission_day(at).unwrap();
+        OrderInstruction::LimitDay.check_submission_day(at).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn fok_excludes_derivatives(#[case] family: InstrumentFamily) {
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+        }
+        let error = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("derivative"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitFok,
+            Decimal::from(10),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("FOK not admitted for derivatives")
         );
     }
 

@@ -493,10 +493,7 @@ impl TBankClient {
             }
         };
         let status = self.trading_status(&instrument.manifest.mapping).await?;
-        anyhow::ensure!(
-            status.api_trading && status.limit_orders,
-            "production limit orders unavailable"
-        );
+        status.require_exchange_order(OrderInstruction::LimitDay)?;
         let at = now();
         let terms = book.resolve(request.instrument_id, at, at)?;
         let mut order = PreparedOrder::prepare(

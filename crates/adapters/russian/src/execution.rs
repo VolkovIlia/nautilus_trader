@@ -2724,6 +2724,8 @@ impl SandboxOrderClient {
             }
             .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
+        // An order prepared on Friday can cross midnight during admission.
+        order.instruction().check_submission_day(at)?;
         let mut body = order.request_body()?;
         self.apply_short_consent(&order, &mut body)?;
         if self.environment() == Environment::Production
@@ -2746,7 +2748,10 @@ impl SandboxOrderClient {
         // IOC/FOK may already be cancelled when PostOrder returns, even
         // after an ambiguous response. Query once under the same journal
         // owner before consuming queued stream messages. Never resubmit.
-        if self.class_terms.is_none() && order.is_cash_immediate_limit() {
+        if (self.class_terms.is_none() && order.is_cash_immediate_limit())
+            || (self.class_terms.is_some()
+                && order.instruction() == crate::orders::OrderInstruction::LimitFok)
+        {
             return self.recover(order.request_id()).await;
         }
         let raw = raw.context("T-Bank submission outcome unknown; recover original request")?;
@@ -3409,6 +3414,7 @@ impl SandboxOrderClient {
                 serde_json::from_value(raw["executionReportStatus"].clone())?;
 
             if replacement
+                || order.instruction() == OrderInstruction::LimitFok
                 || (!status.is_terminal() && order.instruction() == OrderInstruction::LimitDay)
             {
                 let prepared = order.prepared_at();
@@ -4915,6 +4921,136 @@ mod tests {
         assert_eq!(report.ts_last, UnixNanos::from(16_u64));
         drop(owner);
         assert_eq!(reopen().journal.latest(request), Some(&terminal));
+    }
+
+    #[rstest::rstest]
+    #[case::bond(true)]
+    #[case::currency(false)]
+    fn class_fok_recovery_checks_intent_before_journaling(
+        #[case] bond: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_model::{
+            enums::OrderType,
+            financial::QuoteConvention,
+            identifiers::ClientId,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::{orders::tests::bond_fixture, provider::InstrumentFamily};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("class.jsonl");
+        let (mut verified, mut terms) = bond_fixture();
+        if !bond {
+            verified.manifest.family = InstrumentFamily::Currency;
+            terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(100),
+            };
+        }
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(2))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Fok)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(ClientId::from("TBANK")),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 5).unwrap();
+        let request = order.request_id();
+        order.initial_submission_event(
+            &cmd,
+            AccountId::from("TBANK_SANDBOX-account"),
+            None,
+            12.into(),
+        );
+        let body = order.request_body().unwrap();
+        assert_eq!(body["timeInForce"], "TIME_IN_FORCE_FILL_OR_KILL");
+        assert_eq!(body["price"]["units"], if bond { "100" } else { "1" });
+        OrderJournal::create(&path, "account")
+            .unwrap()
+            .admit_submit(order)
+            .unwrap();
+        let book = Arc::new(TermsBook::new(vec![terms]).unwrap());
+        let reopen = || {
+            SandboxOrderClient::reopen_class(
+                &path,
+                "account",
+                "test-token".to_owned().into(),
+                1,
+                Arc::clone(&book),
+            )
+            .unwrap()
+        };
+        let mut owner = reopen();
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":request.to_string(),"instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_CANCELLED",
+            "lotsRequested":"2","lotsExecuted":"0","direction":body["direction"],
+            "orderType":"ORDER_TYPE_LIMIT","timeInForce":body["timeInForce"],
+            "initialSecurityPrice":{"currency":"rub","units":if bond {"1000"} else {"1"}}
+        });
+        let mut fill = raw.clone();
+        fill["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_FILL");
+        fill["lotsExecuted"] = json!("2");
+        let (better, worse) = match (bond, side) {
+            (true, OrderSide::Buy) => ("999", "1001"),
+            (true, OrderSide::Sell) => ("1001", "999"),
+            (false, OrderSide::Buy) => ("0", "1"),
+            (false, OrderSide::Sell) => ("1", "0"),
+        };
+
+        if !bond {
+            fill["initialSecurityPrice"]["nano"] = json!(500_000_000);
+        }
+        fill["initialSecurityPrice"]["units"] = json!(better);
+        owner
+            .decode_order_state(request, fill.clone(), 13.into())
+            .unwrap();
+        fill["initialSecurityPrice"]["units"] = json!(worse);
+        assert!(owner.decode_order_state(request, fill, 13.into()).is_err());
+        let retained = std::fs::read(&path).unwrap();
+
+        for (field, wrong) in [
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+            ("lotsExecuted", json!("1")),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"rub","units":"101"}),
+            ),
+            ("initialSecurityPrice", json!(null)),
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = wrong;
+            assert!(
+                owner
+                    .record_order_state(request, changed, 13.into())
+                    .is_err()
+            );
+            assert!(owner.journal.latest(request).is_none());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), retained);
+        if side == OrderSide::Sell {
+            raw.as_object_mut().unwrap().remove("timeInForce");
+        }
+        owner.record_order_state(request, raw, 14.into()).unwrap();
+        drop(owner);
+        let owner = reopen();
+        let original = owner.journal.order(request).unwrap();
+        assert!(original.retained_event(&native).unwrap().is_some());
+        assert_eq!(owner.journal.latest(request).unwrap().lots_executed, 0);
+        assert!(owner.journal.pending().is_empty());
     }
 
     #[rstest::rstest]
