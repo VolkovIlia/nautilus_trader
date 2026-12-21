@@ -1334,6 +1334,36 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Verify trades and fees for one sandbox contract after its final session.
+    /// Supply the original instrument object bytes covered by the terms digest.
+    /// This query does not reconcile custody, settlement or expiration.
+    #[pyo3(signature = (account, provider, instrument_bytes, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn archived_derivative_fill_reports<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        #[gen_stub(override_type(type_repr = "bytes"))] instrument_bytes: &[u8],
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let source = instrument_bytes.to_vec();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .archived_derivative_fill_reports(
+                    &account,
+                    &provider.universe,
+                    &source,
+                    max_age_ns,
+                    max_pages,
+                )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Recover sandbox futures and option fills without a journal on a derivatives-only account.
     /// Include original dated listings for all trades and use a quiet account with no orders or stops.
     #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000, max_pages=10))]

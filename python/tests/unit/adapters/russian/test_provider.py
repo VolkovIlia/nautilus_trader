@@ -7183,6 +7183,22 @@ async def test_sandbox_derivative_recovery_binds_reference_and_requires_original
             raw,
         )
 
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    production = TBankHistoryClient("production", "test-token")
+    provider = TBankInstrumentProvider([json.dumps(manifest)], json.dumps([terms]))
+    archive = ("demo-42", provider, source)
+    with pytest.raises(RuntimeError, match="requires sandbox"):
+        await production.archived_derivative_fill_reports(*archive)
+    with pytest.raises(RuntimeError, match="history budget"):
+        await sandbox.archived_derivative_fill_reports(*archive, max_pages=0)
+    with pytest.raises(RuntimeError, match="digest"):
+        await sandbox.archived_derivative_fill_reports(
+            "demo-42",
+            provider,
+            source.replace(b"270", b"275"),
+        )
+    assert not path.exists()
+
     config = recover(source)
     assert str(config.instruments[0].instrument_id) == "SR270CX6-SPBOPT.MOEX"
     with pytest.raises(ValueError, match="original journal"):

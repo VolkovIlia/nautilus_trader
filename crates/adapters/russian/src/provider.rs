@@ -1397,6 +1397,36 @@ impl TBankInstrumentUniverse {
         Ok(verified)
     }
 
+    pub(crate) fn archived_contract(
+        &self,
+        source: &[u8],
+    ) -> anyhow::Result<(VerifiedInstrument, TermsBook)> {
+        let row: Value = serde_json::from_slice(source)?;
+        let uid = row["uid"]
+            .as_str()
+            .context("missing archived contract UID")?;
+        let id = self.id_by_uid(uid)?;
+        let manifest = self.manifest(&id)?;
+        let terms: Vec<_> = self
+            .book
+            .ordered_versions()
+            .into_iter()
+            .filter(|term| term.instrument == id)
+            .collect();
+        // Catalog publications hash the serialized listing, while explicit
+        // publications bind the exact instrument object bytes.
+        let encoded;
+        let bytes = if self.listing_details.contains_key(&id) {
+            encoded = serde_json::to_vec(&row)?;
+            &encoded[..]
+        } else {
+            source
+        };
+        let item = manifest.retained_derivative(&terms, bytes)?;
+        self.check_listing(&item)?;
+        Ok((item, TermsBook::new(terms)?))
+    }
+
     pub(crate) fn check_derivative_inventory(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.manifests.iter().any(|m| matches!(
@@ -2986,6 +3016,45 @@ pub(crate) mod tests {
         assert!(entry.retained_derivative(&publication, &altered).is_err());
         term.source_sha256 = evidence_digest(&altered);
         assert!(entry.retained_derivative(&[term], &altered).is_err());
+    }
+
+    #[rstest::rstest]
+    fn archived_contract_uses_original_catalog_digest_after_snapshot_restore() {
+        let mut row = share()["instrument"].clone();
+        row["classCode"] = json!("SPBFUT");
+        row["realExchange"] = json!("REAL_EXCHANGE_MOEX");
+        row["futuresType"] = json!("DELIVERY_TYPE_PHYSICAL_DELIVERY");
+        row["minPriceIncrementAmount"] = json!({"units":"1"});
+        row["basicAssetSize"] = json!({"units":"100"});
+        row["basicAsset"] = json!("SBER");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let catalog = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Future, row.clone())],
+            5.into(),
+        )
+        .unwrap();
+        let restored =
+            TBankInstrumentUniverse::from_snapshot_json(&catalog.snapshot_json().unwrap()).unwrap();
+        let (item, book) = restored
+            .archived_contract(&serde_json::to_vec_pretty(&row).unwrap())
+            .unwrap();
+        assert_eq!(item.observed_at, UnixNanos::from(5));
+        assert!(!item.api_trade_available);
+        let id = item.manifest.mapping.instrument;
+        assert!(book.resolve(id, 4.into(), 4.into()).is_err());
+        assert_eq!(
+            book.resolve(id, 5.into(), 5.into()).unwrap().id,
+            item.terms_id
+        );
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000016Z");
+        assert!(
+            restored
+                .archived_contract(&serde_json::to_vec(&row).unwrap())
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

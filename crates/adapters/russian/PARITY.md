@@ -3292,6 +3292,26 @@ Closed contracts remain eligible if the broker still confirms their original
 identity and terms. The query leaves order ownership and the local journal
 unchanged.
 
+After the final trading session, the current catalog may omit the ticker
+or board. Use `TBankClient::archived_derivative_fill_reports` in Rust or
+the equivalent `TBankHistoryClient` method in Python to recover trades
+for one sandbox contract without a journal.
+
+```python
+provider = TBankInstrumentProvider.from_snapshot_json(snapshot)
+fills = await client.archived_derivative_fill_reports(account, provider, instrument_bytes)
+```
+
+Supply the trusted original provider with one dated publication for the
+contract and the original broker instrument object bytes. Catalog providers
+verify the serialized listing. Explicit manifests require the exact bytes
+covered by the publication digest.
+The query checks the instrument and position UIDs, execution timestamps,
+order states and commissions against two reads of the trade and fee rows.
+Other contracts may share the account. The result contains fills only.
+Use account reconciliation separately to verify balances and positions.
+A securities transfer cannot establish option expiration.
+
 Use `TBankClient::derivative_account_state` or the corresponding Python
 method when you need the native account event alongside the positions.
 

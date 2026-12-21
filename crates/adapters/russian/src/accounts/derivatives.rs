@@ -70,6 +70,76 @@ fn contract_operations(rows: Vec<Value>) -> anyhow::Result<BTreeMap<String, Valu
     Ok(result)
 }
 
+// Delisted contracts can lose their ticker and board. Never infer identity
+// from a reused symbol or treat a custody transfer as an executed order.
+fn archived_executions(
+    item: &VerifiedInstrument,
+    rows: BTreeMap<String, Value>,
+) -> anyhow::Result<BTreeMap<String, Value>> {
+    let manifest = &item.manifest;
+    let mut selected = BTreeMap::new();
+    let mut fees = Vec::new();
+
+    for (id, row) in rows {
+        let kind = row["type"]
+            .as_str()
+            .context("missing archived operation type")?;
+        let same_uid = row["instrumentUid"] == manifest.mapping.uid;
+        let same_position = row["positionUid"] == manifest.position_uid;
+
+        match kind {
+            "OPERATION_TYPE_BUY" | "OPERATION_TYPE_SELL" => {
+                anyhow::ensure!(
+                    row["instrumentUid"].as_str().is_some_and(|s| !s.is_empty())
+                        && same_uid == same_position,
+                    "ambiguous archived execution identity"
+                );
+
+                if same_uid {
+                    anyhow::ensure!(
+                        row["instrumentType"] == family_name(manifest.family)
+                            && row.get("ticker").is_none_or(
+                                |ticker| ticker == "" || ticker == manifest.ticker.as_str()
+                            )
+                            && row.get("classCode").is_none_or(
+                                |board| board == "" || board == manifest.class_code.as_str()
+                            ),
+                        "conflicting archived contract identity"
+                    );
+                    selected.insert(id, row);
+                }
+            }
+            "OPERATION_TYPE_BROKER_FEE" => fees.push((id, row)),
+            "OPERATION_TYPE_INPUT_SECURITIES"
+            | "OPERATION_TYPE_OUTPUT_SECURITIES"
+            | "OPERATION_TYPE_ACCRUING_VARMARGIN"
+            | "OPERATION_TYPE_WRITING_OFF_VARMARGIN"
+            | "OPERATION_TYPE_OPTION_EXPIRATION" => {}
+            _ if same_uid || same_position => {
+                anyhow::bail!("unsupported archived contract operation")
+            }
+            _ => {}
+        }
+    }
+
+    for (id, fee) in fees {
+        let parent = fee["parentOperationId"]
+            .as_str()
+            .context("missing archived fee parent")?;
+
+        if selected.contains_key(parent) {
+            selected.insert(id, fee);
+        } else {
+            anyhow::ensure!(
+                fee["instrumentUid"] != manifest.mapping.uid
+                    && fee["positionUid"] != manifest.position_uid,
+                "unmatched archived contract fee"
+            );
+        }
+    }
+    Ok(selected)
+}
+
 impl TBankClient {
     /// Discover MOEX holdings and verify them against a second account observation.
     ///
@@ -140,6 +210,115 @@ impl TBankClient {
         .context("derivative account observation timed out")?
     }
 
+    /// Read executed sandbox trades for one contract after its final trading session.
+    /// Supply the original trusted instrument object and matching publication.
+    /// This query verifies orders and fees only. It makes no claim about current
+    /// holdings, variation margin, settlement or expiration.
+    ///
+    /// # Errors
+    /// Returns an error if the reference, trading window, order evidence or fees conflict.
+    pub async fn archived_derivative_fill_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        instrument_bytes: &[u8],
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let id = self.derivative_history_account(account, max_age_ns, max_pages)?;
+        let (item, book) = universe.archived_contract(instrument_bytes)?;
+        let last = crate::lifecycle::timestamp(&item.source["instrument"]["lastTradeDate"])?;
+        anyhow::ensure!(last < now(), "contract trading window is still open");
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let access = self.account_access(account).await?;
+            let opened = access
+                .opened_at
+                .context("missing derivative account opening time")?;
+            let scope = history_recovery::ContractHistory {
+                account: id,
+                opened,
+                instruments: std::slice::from_ref(&item),
+                book: &book,
+            };
+            let (mut history, _) = self
+                .read_contract_history(&scope, max_pages, Some(&item))
+                .await?;
+            let after = self.account_access(account).await?;
+            let at = now();
+            access.window.validate(at, max_age_ns, max_age_ns)?;
+            after.window.validate(at, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                access.opened_at == after.opened_at && access.full_access == after.full_access,
+                "archived derivative account access changed"
+            );
+            history.as_of = at;
+            let fills = scope.reports(&history)?;
+            anyhow::ensure!(
+                fills.iter().all(|fill| fill.ts_event <= last),
+                "execution after final trading session"
+            );
+            Ok(fills)
+        })
+        .await
+        .context("archived derivative fill history timed out")?
+    }
+
+    fn derivative_history_account(
+        &self,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<AccountId> {
+        let id = self.scoped_account(account)?;
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "derivative fill history requires sandbox"
+        );
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
+            "invalid derivative history budget"
+        );
+        Ok(id)
+    }
+
+    async fn read_contract_history(
+        &self,
+        scope: &history_recovery::ContractHistory<'_>,
+        max_pages: usize,
+        archived: Option<&VerifiedInstrument>,
+    ) -> anyhow::Result<(history_recovery::ReconciledSpotHistory, UnixNanos)> {
+        let account = scope.account.get_issuers_id();
+        let read = |through| async move {
+            let rows =
+                reconciliation::account_operations(self, account, scope.opened, through, max_pages)
+                    .await?;
+            let operations = contract_operations(rows)?;
+            match archived {
+                Some(item) => archived_executions(item, operations),
+                None => Ok(operations),
+            }
+        };
+        let at = now();
+        let operations = read(at).await?;
+        let mut history = scope.replay(at, operations.values().cloned().collect())?;
+
+        for execution in &history.executions {
+            let query = execution.order_query(account, self.environment())?;
+            let raw = self.order_state(query).await?;
+            let row = operations
+                .get(&execution.operation_id)
+                .context("missing derivative operation")?;
+            let order = scope.verify(execution, row, raw)?;
+            history.orders.insert(execution.operation_id.clone(), order);
+        }
+        let end = now();
+        anyhow::ensure!(
+            at <= end && operations == read(end).await?,
+            "derivative operations changed during recovery"
+        );
+        Ok((history, end))
+    }
+
     /// Recover sandbox futures and option fills from account opening without a local journal.
     /// Requires a quiet derivatives-only account and original listings covering all trades.
     /// Futures principal never enters the wallet. Expirations and transfers are unsupported.
@@ -153,15 +332,7 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let id = self.scoped_account(account)?;
-        anyhow::ensure!(
-            self.environment() == Environment::Sandbox,
-            "derivative fill history requires sandbox"
-        );
-        anyhow::ensure!(
-            (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
-            "invalid derivative history budget"
-        );
+        let id = self.derivative_history_account(account, max_age_ns, max_pages)?;
         universe.check_position_scope()?;
         universe.check_derivative_inventory()?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
@@ -180,28 +351,7 @@ impl TBankClient {
             self.require_quiet_derivative_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
             let left = self.account_withdrawal(account).await?;
-            let at = now();
-            let rows =
-                reconciliation::account_operations(self, account, opened, at, max_pages).await?;
-            let operations = contract_operations(rows)?;
-            let mut history = scope.replay(at, operations.values().cloned().collect())?;
-
-            for execution in &history.executions {
-                let query = execution.order_query(account, self.environment())?;
-                let raw = self.order_state(query).await?;
-                let row = operations
-                    .get(&execution.operation_id)
-                    .context("missing derivative operation")?;
-                let order = scope.verify(execution, row, raw)?;
-                history.orders.insert(execution.operation_id.clone(), order);
-            }
-            let end = now();
-            let rows =
-                reconciliation::account_operations(self, account, opened, end, max_pages).await?;
-            anyhow::ensure!(
-                operations == contract_operations(rows)?,
-                "derivative operations changed during recovery"
-            );
+            let (mut history, end) = self.read_contract_history(&scope, max_pages, None).await?;
             let after = self.account_observation(account, &verified).await?;
             let right = self.account_withdrawal(account).await?;
             self.require_quiet_derivative_account(account).await?;
@@ -212,8 +362,7 @@ impl TBankClient {
             anyhow::ensure!(
                 access.opened_at == last.opened_at
                     && access.full_access == last.full_access
-                    && left.window.received_at <= at
-                    && at <= end
+                    && left.window.received_at <= history.as_of
                     && end <= after.positions_window.started_at,
                 "derivative access or chronology changed"
             );
@@ -360,6 +509,52 @@ impl AccountObservation {
 mod tests {
     use super::*;
     use crate::accounts::tests::window;
+
+    #[rstest::rstest]
+    fn archived_derivative_fills_require_both_ids_and_preserve_related_debits() {
+        let (mut item, _) = crate::orders::tests::bond_fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let trade = json!({
+            "id": "order", "instrumentUid": "uid", "positionUid": "pos",
+            "instrumentType": "option", "ticker": "", "classCode": "",
+            "type": "OPERATION_TYPE_BUY"
+        });
+        let fee = json!({
+            "id": "debit", "parentOperationId": "order", "type": "OPERATION_TYPE_BROKER_FEE"
+        });
+        let transfer = json!({
+            "id": "transfer", "instrumentUid": "uid", "positionUid": "pos",
+            "type": "OPERATION_TYPE_INPUT_SECURITIES"
+        });
+        let other = json!({
+            "id": "other", "instrumentUid": "other-uid", "positionUid": "other-position",
+            "type": "OPERATION_TYPE_SELL", "ticker": "TEST", "classCode": "TQBR"
+        });
+        let select = |rows| archived_executions(&item, contract_operations(rows).unwrap());
+        let selected = select(vec![fee.clone(), transfer, other, trade.clone()]).unwrap();
+        assert_eq!(
+            selected,
+            contract_operations(vec![trade.clone(), fee.clone()]).unwrap()
+        );
+
+        for (field, wrong) in [
+            ("instrumentUid", "other"),
+            ("positionUid", "other"),
+            ("ticker", "OTHER"),
+            ("classCode", "OTHER"),
+            ("instrumentType", "futures"),
+        ] {
+            let mut changed = trade.clone();
+            changed[field] = json!(wrong);
+            assert!(select(vec![changed]).is_err());
+        }
+        let mut orphan = fee;
+        orphan["instrumentUid"] = json!("uid");
+        assert!(select(vec![orphan]).is_err());
+        let mut unknown = trade;
+        unknown["type"] = json!("OPERATION_TYPE_UNKNOWN");
+        assert!(select(vec![unknown]).is_err());
+    }
 
     #[rstest::rstest]
     fn contract_operations_preserve_fee_identity_across_pages() {
