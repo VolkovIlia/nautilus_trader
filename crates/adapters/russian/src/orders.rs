@@ -1076,7 +1076,11 @@ impl PreparedOrder {
     }
 
     pub(crate) fn is_cash_immediate_limit(&self) -> bool {
-        self.instruction.is_immediate_limit()
+        self.instruction.is_immediate_limit() && self.is_cash_limit_submission()
+    }
+
+    pub(crate) fn is_cash_limit_submission(&self) -> bool {
+        (self.instruction == OrderInstruction::LimitDay || self.instruction.is_immediate_limit())
             && (self.direct_submission.is_some() != self.release_submission.is_some())
             && self.price_unit == PriceUnit::Currency
             && self.production_bond_nominal.is_none()
@@ -5000,15 +5004,26 @@ pub(crate) mod tests {
         report
     }
 
+    #[derive(Clone, Copy)]
+    enum Delivery {
+        PrivateFirst,
+        RestFirst,
+        LateFee,
+    }
+
     #[rstest::rstest]
-    #[case::private_first(true, false)]
-    #[case::rest_first(false, false)]
-    #[case::late_fee(false, true)]
-    fn cancelled_ioc_recovers_only_executed_lots(
+    #[case::cancelled_ioc(TimeInForce::Ioc, false)]
+    #[case::cancelled_day(TimeInForce::Day, false)]
+    #[case::filled_day(TimeInForce::Day, true)]
+    #[case::filled_ioc(TimeInForce::Ioc, true)]
+    #[case::filled_fok(TimeInForce::Fok, true)]
+    fn terminal_limit_recovers_only_executed_lots(
+        #[case] tif: TimeInForce,
+        #[case] filled: bool,
         #[values(false, true)] production: bool,
         #[values(false, true)] conditional: bool,
-        #[case] private_first: bool,
-        #[case] late_fee: bool,
+        #[values(Delivery::PrivateFirst, Delivery::RestFirst, Delivery::LateFee)]
+        delivery: Delivery,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         use nautilus_execution::engine::ExecutionEngine;
@@ -5021,6 +5036,8 @@ pub(crate) mod tests {
             reports::{AllocatedTradeCost, MatchedCosts, fill_reports, order_report},
         };
 
+        let private_first = matches!(delivery, Delivery::PrivateFirst);
+        let late_fee = matches!(delivery, Delivery::LateFee);
         let (verified, terms) = fixture();
         let client = ClientId::from("TBANK");
         let account = working_account(production);
@@ -5029,7 +5046,7 @@ pub(crate) mod tests {
             .side(side)
             .quantity(Quantity::from(30))
             .price(Price::from("100.25"))
-            .time_in_force(TimeInForce::Ioc)
+            .time_in_force(tif)
             .build();
         let cmd = SubmitOrder::from_order(
             &native,
@@ -5050,7 +5067,7 @@ pub(crate) mod tests {
                 .price(Price::from("100.25"))
                 .trigger_price(Price::from("100.25"))
                 .emulation_trigger(TriggerType::BidAsk)
-                .time_in_force(TimeInForce::Ioc)
+                .time_in_force(tif)
                 .build();
             let mut leg = native.init_event().clone();
             leg.trigger_instrument_id = Some(terms.instrument);
@@ -5079,15 +5096,28 @@ pub(crate) mod tests {
         let submitted = order.initial_submission_event(&cmd, account, release_id, 12.into());
         let request = order.request_id();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ioc.jsonl");
+        let path = dir.path().join("limit.jsonl");
         let mut journal = working_journal(&path, production);
         journal.admit_submit(order.clone()).unwrap();
         let cash = |amount_nanos| ExactMoney {
             currency: Currency::RUB(),
             amount_nanos,
         };
-        let stages: Vec<_> = [14_u64, 15]
+        let trade_count = if filled { 3 } else { 2 };
+        let status = if filled {
+            BrokerOrderStatus::Filled
+        } else {
+            BrokerOrderStatus::Cancelled
+        };
+        let expected = if filled {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::Canceled
+        };
+        let quantity = if filled { 30 } else { 20 };
+        let stages: Vec<_> = [14_u64, 15, 16]
             .into_iter()
+            .take(trade_count)
             .map(|at| BrokerFillStage {
                 trade_id: format!("trade-{at}"),
                 lots: 1,
@@ -5098,10 +5128,10 @@ pub(crate) mod tests {
         let obs = BrokerOrderObservation {
             request_id: request,
             venue_order_id: "venue".into(),
-            status: BrokerOrderStatus::Cancelled,
+            status,
             lots_requested: 3,
-            lots_executed: 2,
-            actual_commission: Some(cash(500_000_000)),
+            lots_executed: trade_count as i64,
+            actual_commission: Some(cash(250_000_000 * trade_count as i128)),
             stages: stages.clone(),
             observed_at: 17.into(),
             order_date: Some(13.into()),
@@ -5128,7 +5158,12 @@ pub(crate) mod tests {
             side,
             status: BrokerOrderStatus::New,
             order_type: 1,
-            time_in_force: 2,
+            time_in_force: match tif {
+                TimeInForce::Day => 1,
+                TimeInForce::Ioc => 2,
+                TimeInForce::Fok => 3,
+                _ => unreachable!(),
+            },
             lot_size: 10,
             requested: 3,
             executed: 0,
@@ -5140,21 +5175,22 @@ pub(crate) mod tests {
             trades: vec![],
             provisional: false,
         };
+        let trades: Vec<_> = stages
+            .iter()
+            .map(|stage| PrivateTrade {
+                trade_id: stage.trade_id.clone(),
+                quantity: 10,
+                quote_nanos: stage.price.amount_nanos,
+                execution_at: stage.execution_at,
+            })
+            .collect();
         let partial = PrivateOrderState {
             ordinal: 3,
             status: BrokerOrderStatus::Partial,
             executed: 2,
             left: 1,
             received_at: if private_first { 16 } else { 18 }.into(),
-            trades: stages
-                .iter()
-                .map(|stage| PrivateTrade {
-                    trade_id: stage.trade_id.clone(),
-                    quantity: 10,
-                    quote_nanos: stage.price.amount_nanos,
-                    execution_at: stage.execution_at,
-                })
-                .collect(),
+            trades: trades[..2].to_vec(),
             ..ack.clone()
         };
 
@@ -5163,7 +5199,8 @@ pub(crate) mod tests {
             journal.observe_private_state(partial.clone()).unwrap();
             let mut lost = obs.clone();
             lost.lots_executed = 1;
-            lost.stages.pop();
+            lost.stages.truncate(1);
+            lost.status = BrokerOrderStatus::Cancelled;
             assert!(journal.observe(lost).is_err());
             assert!(journal.latest(request).is_none());
         }
@@ -5172,7 +5209,8 @@ pub(crate) mod tests {
             let mut pending = obs.clone();
             pending.actual_commission = if production { Some(cash(0)) } else { None };
             journal.observe(pending).unwrap();
-            let late = if side == OrderSide::Buy {
+            // Production can already recognize NEW from the complete fill alone.
+            let late = if side == OrderSide::Buy && !(production && filled) {
                 PrivateOrderState {
                     received_at: 18.into(),
                     ..ack.clone()
@@ -5189,7 +5227,7 @@ pub(crate) mod tests {
                 production.then_some(terms.instrument),
             )
             .unwrap();
-            let review = journal.pending_ioc_cost_review().unwrap().unwrap();
+            let review = journal.pending_limit_cost_review().unwrap().unwrap();
             assert!(review.retained_costs.is_none());
             assert_eq!(review.retained_stages, stages);
             let mut first = obs;
@@ -5211,7 +5249,7 @@ pub(crate) mod tests {
             ] {
                 assert!(
                     journal
-                        .retain_rechecked_ioc_costs(pair, costs.clone())
+                        .retain_rechecked_limit_costs(pair, costs.clone())
                         .is_err()
                 );
                 assert!(journal.require_consistent_executions().is_err());
@@ -5222,7 +5260,7 @@ pub(crate) mod tests {
             other.operation_id = "another-order".into();
             assert!(
                 journal
-                    .retain_rechecked_ioc_costs([first.clone(), second.clone()], other)
+                    .retain_rechecked_limit_costs([first.clone(), second.clone()], other)
                     .is_err()
             );
 
@@ -5231,7 +5269,7 @@ pub(crate) mod tests {
                 missing.stages.clear();
                 assert!(
                     journal
-                        .retain_rechecked_ioc_costs([missing, second.clone()], costs.clone())
+                        .retain_rechecked_limit_costs([missing, second.clone()], costs.clone())
                         .is_err()
                 );
             } else {
@@ -5240,25 +5278,29 @@ pub(crate) mod tests {
             }
             let progress = journal.order_progress();
             journal
-                .retain_rechecked_ioc_costs([first, second], costs)
+                .retain_rechecked_limit_costs([first, second], costs)
                 .unwrap();
             assert!(journal.order_progress() > progress);
             assert!(journal.require_consistent_executions().is_ok());
             assert!(journal.observe_private_state(late).is_err());
         } else {
             journal.observe(obs).unwrap();
-            if !private_first {
+            if !(private_first || production && filled) {
                 assert!(journal.observe_private_state(ack.clone()).is_err());
             }
             journal.retain_costs(request, costs).unwrap();
         }
 
-        if !private_first && !late_fee {
+        if matches!(delivery, Delivery::RestFirst) {
             journal.observe_private_state(ack).unwrap();
             let mut bad = partial.clone();
             bad.received_at = 16.into();
             bad.trades[0].quote_nanos += 1;
             assert!(journal.observe_private_state(bad).is_err());
+            let mut foreign = partial.clone();
+            foreign.received_at = 16.into();
+            foreign.trades[0].trade_id = "foreign".into();
+            assert!(journal.observe_private_state(foreign).is_err());
             let mut sparse = partial.clone();
             sparse.received_at = 16.into();
             sparse.trades.pop();
@@ -5278,11 +5320,11 @@ pub(crate) mod tests {
         }
         let terminal = PrivateOrderState {
             ordinal: 4,
-            status: BrokerOrderStatus::Cancelled,
+            status,
             left: 0,
-            cancelled: 1,
-            completion_at: Some(16.into()),
-            received_at: 21.into(),
+            executed: trade_count as i64,
+            cancelled: i64::from(!filled),
+            trades,
             ..partial
         };
         journal.observe_private_state(terminal).unwrap();
@@ -5294,8 +5336,8 @@ pub(crate) mod tests {
         journal.verify_private_inventory().unwrap();
         let latest = journal.latest(request).unwrap();
         let report = order_report(account, &order, latest).unwrap();
-        assert_eq!(report.order_status, OrderStatus::Canceled);
-        assert_eq!(report.filled_qty, Quantity::from(20));
+        assert_eq!(report.order_status, expected);
+        assert_eq!(report.filled_qty, Quantity::from(quantity));
         let facts = journal
             .spot_execution_facts(account, request, &verified)
             .unwrap();
@@ -5306,7 +5348,7 @@ pub(crate) mod tests {
             journal.matched_costs(request).unwrap(),
         )
         .unwrap();
-        assert_eq!(fills.len(), 2);
+        assert_eq!(fills.len(), trade_count);
         assert!(
             fills.iter().all(
                 |f| f.last_qty == Quantity::from(10) && f.commission == Money::from("0.25 RUB")
@@ -5390,10 +5432,13 @@ pub(crate) mod tests {
                     .unwrap();
                 let mut portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
                 portfolio.initialize_positions();
-                assert_eq!(portfolio.net_position(&terms.instrument), Decimal::from(20));
+                assert_eq!(
+                    portfolio.net_position(&terms.instrument),
+                    Decimal::from(quantity)
+                );
                 let cache = cache.borrow();
                 let recovered = cache.order(&id).unwrap();
-                assert_eq!(recovered.status(), OrderStatus::Canceled);
+                assert_eq!(recovered.status(), expected);
                 assert_eq!(
                     recovered
                         .events_ref()
@@ -5416,10 +5461,13 @@ pub(crate) mod tests {
                     account,
                 )
                 .unwrap();
-                assert_eq!(recovered.filled_qty(), Quantity::from(20));
+                assert_eq!(recovered.filled_qty(), Quantity::from(quantity));
                 let position = cache.position_for_order(&id).unwrap();
-                assert_eq!(position.trade_ids().len(), 2);
-                assert_eq!(position.commissions(), vec![Money::from("0.50 RUB")]);
+                assert_eq!(position.trade_ids().len(), trade_count);
+                assert_eq!(
+                    position.commissions(),
+                    vec![Money::from(if filled { "0.75 RUB" } else { "0.50 RUB" })]
+                );
             }
         }
     }

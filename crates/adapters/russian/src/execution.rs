@@ -500,11 +500,13 @@ impl SandboxOrderClient {
             return Ok(());
         }
 
-        if let Some(review) = self.journal.pending_ioc_cost_review()? {
+        if let Some(review) = self.journal.pending_limit_cost_review()? {
             let (observations, costs) = self
                 .recheck_order_costs(&review, instruments, max_pages)
                 .await?;
-            return self.journal.retain_rechecked_ioc_costs(observations, costs);
+            return self
+                .journal
+                .retain_rechecked_limit_costs(observations, costs);
         }
 
         if self.client.environment() == Environment::Production {

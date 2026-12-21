@@ -121,7 +121,9 @@ enum Record {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
     },
-    RecheckedIocCosts {
+    // Preserve the v2 wire name for previously verified IOC recoveries.
+    #[serde(rename = "RecheckedIocCosts")]
+    RecheckedLimitCosts {
         observations: Box<[BrokerOrderObservation; 2]>,
         matched: MatchedCosts,
     },
@@ -1770,7 +1772,7 @@ impl OrderJournal {
             self.execution_conflict.as_ref()
             && self.production_instrument.is_none()
             && (self.is_confirmed_operation_stream_observation(state)
-                || self.is_confirmed_ioc_prefix(state))
+                || self.is_confirmed_limit_prefix(state))
         {
             return self.execution_conflict_review();
         }
@@ -1879,18 +1881,18 @@ impl OrderJournal {
         )))
     }
 
-    // A direct IOC may have traded before the remainder was cancelled.
+    // A limit may fill or lose its remaining quantity before stream delivery.
     // Accept only an earlier lifecycle step proved by the exact terminal
     // stages and their posted costs. Never infer trades from cumulative lots.
-    fn is_confirmed_ioc_prefix(&self, state: &PrivateOrderState) -> bool {
+    fn is_confirmed_limit_prefix(&self, state: &PrivateOrderState) -> bool {
         self.request_for_venue(&state.venue_order_id)
             .is_some_and(|request| self.matched_costs(request).is_some())
-            && self.matches_ioc_prefix(state)
+            && self.matches_limit_prefix(state)
     }
 
     // Without final costs this match only identifies a candidate for
     // independent broker verification. It must not bypass quarantine.
-    pub(crate) fn pending_ioc_cost_review(
+    pub(crate) fn pending_limit_cost_review(
         &self,
     ) -> anyhow::Result<Option<ExecutionConflictReview>> {
         let Some(ExecutionConflictEvidence::PrivateState(state)) = self.execution_conflict.as_ref()
@@ -1898,12 +1900,12 @@ impl OrderJournal {
             return Ok(None);
         };
 
-        if !self.matches_ioc_prefix(state) {
+        if !self.matches_limit_prefix(state) {
             return Ok(None);
         }
         let review = self
             .execution_conflict_review()?
-            .context("missing IOC conflict")?;
+            .context("missing limit conflict")?;
 
         if review.retained_costs.is_some() {
             return Ok(None);
@@ -1916,37 +1918,37 @@ impl OrderJournal {
         let entry = self
             .entries
             .get(&review.request_id)
-            .context("missing pending IOC")?;
+            .context("missing pending limit")?;
 
         for trade in &review.retained_private_trades {
             let stage = entry
                 .stages
                 .get(&trade.trade_id)
-                .context("unmatched private IOC trade")?;
+                .context("unmatched private limit trade")?;
             anyhow::ensure!(
                 trade.quantity == entry.order.native_units(stage.lots)?
                     && entry
                         .order
                         .private_stage_price_matches(trade.quote_nanos, stage)
                     && execution_time_matches(trade.execution_at, stage.execution_at),
-                "private IOC trade differs from retained execution"
+                "private limit trade differs from retained execution"
             );
         }
         Ok(Some(review))
     }
 
-    pub(crate) fn retain_rechecked_ioc_costs(
+    pub(crate) fn retain_rechecked_limit_costs(
         &mut self,
         observations: [BrokerOrderObservation; 2],
         matched: MatchedCosts,
     ) -> anyhow::Result<()> {
-        self.commit(Record::RecheckedIocCosts {
+        self.commit(Record::RecheckedLimitCosts {
             observations: Box::new(observations),
             matched,
         })
     }
 
-    fn matches_ioc_prefix(&self, state: &PrivateOrderState) -> bool {
+    fn matches_limit_prefix(&self, state: &PrivateOrderState) -> bool {
         use crate::orders::{BrokerOrderStatus, OrderInstruction};
 
         if !matches!(
@@ -1968,10 +1970,18 @@ impl OrderJournal {
             return false;
         };
 
-        if obs.status != BrokerOrderStatus::Cancelled
-            || obs.lots_executed == 0
-            || entry.order.instruction() != OrderInstruction::LimitIoc
-            || !entry.order.is_cash_immediate_limit()
+        // Single sandbox fills can use an Operations alias and a different
+        // order date. Keep those on the separate allocation verification path.
+        let eligible = match obs.status {
+            BrokerOrderStatus::Cancelled => {
+                obs.lots_executed > 0 && entry.order.instruction() != OrderInstruction::LimitFok
+            }
+            BrokerOrderStatus::Filled => entry.stages.len() > 1,
+            _ => false,
+        };
+
+        if !eligible
+            || !entry.order.is_cash_limit_submission()
             || state.request_id.as_deref() != Some(request.as_str())
             || state.created_at.is_none()
             || state.created_at != obs.order_date
@@ -2036,7 +2046,7 @@ impl OrderJournal {
                 .request_for_venue(&state.venue_order_id)
                 .and_then(|id| self.latest(id))
                 .is_some_and(|observation| state.received_at <= observation.observed_at))
-            || self.is_confirmed_ioc_prefix(state)
+            || self.is_confirmed_limit_prefix(state)
             || self.is_confirmed_operation_stream_observation(state)
             || self.is_delayed_production_acknowledgement(state)
     }
@@ -2048,7 +2058,7 @@ impl OrderJournal {
             self.execution_conflict.as_ref()
             && self.production_instrument.is_some()
             && (self.is_delayed_production_acknowledgement(state)
-                || self.is_confirmed_ioc_prefix(state))
+                || self.is_confirmed_limit_prefix(state))
         {
             return self.execution_conflict_review();
         }
@@ -3426,7 +3436,7 @@ impl OrderJournal {
                     "independent sandbox cost evidence differs from retained execution"
                 );
             }
-            Record::RecheckedIocCosts {
+            Record::RecheckedLimitCosts {
                 observations,
                 matched,
             }
@@ -3434,17 +3444,17 @@ impl OrderJournal {
                 observations,
                 matched,
             } => {
-                let review = if matches!(record, Record::RecheckedIocCosts { .. }) {
+                let review = if matches!(record, Record::RecheckedLimitCosts { .. }) {
                     let review = self
-                        .pending_ioc_cost_review()?
-                        .context("missing pending IOC cost evidence")?;
+                        .pending_limit_cost_review()?
+                        .context("missing pending limit cost evidence")?;
                     let ExecutionConflictEvidence::PrivateState(state) = &review.contradiction
                     else {
-                        anyhow::bail!("missing delayed IOC update");
+                        anyhow::bail!("missing delayed limit update");
                     };
                     anyhow::ensure!(
                         observations[0].observed_at > state.received_at,
-                        "IOC verification predates private update"
+                        "limit verification predates private update"
                     );
                     review
                 } else {
@@ -3796,7 +3806,7 @@ impl OrderJournal {
     }
 
     fn install(&mut self, record: Record) {
-        let rechecked_ioc = matches!(&record, Record::RecheckedIocCosts { .. });
+        let rechecked_limit = matches!(&record, Record::RecheckedLimitCosts { .. });
         match record {
             Record::Header { .. } => {}
             Record::ExtendProductionScope { instruments } => {
@@ -3935,7 +3945,7 @@ impl OrderJournal {
             Record::RecheckedMarketAcknowledgement { .. } => {
                 self.execution_conflict = None;
             }
-            Record::RecheckedIocCosts {
+            Record::RecheckedLimitCosts {
                 observations,
                 matched,
             }
@@ -3956,7 +3966,7 @@ impl OrderJournal {
                 entry.costs = Some(matched);
                 if let Some(ExecutionConflictEvidence::PrivateState(state)) =
                     self.execution_conflict.take()
-                    && rechecked_ioc
+                    && rechecked_limit
                 {
                     self.private_sessions.insert(
                         state.session,
@@ -4107,7 +4117,7 @@ impl OrderJournal {
             }),
             Record::ConfirmReplace { .. }
             | Record::Costs { .. }
-            | Record::RecheckedIocCosts { .. } => true,
+            | Record::RecheckedLimitCosts { .. } => true,
             Record::PrivateState(state) => {
                 !state.provisional
                     && !self.is_obsolete_private_state(state)

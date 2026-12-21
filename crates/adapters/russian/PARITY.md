@@ -2766,16 +2766,20 @@ between order preparation and execution. If a previous version recorded
 this acknowledgement as a conflict, reconnect with the same journal and
 cache. Recovery checks order state and costs twice before appending the
 verification record. Different fees, stages or order dates keep the
-account blocked. This recovery does not cover partial or multi-stage fills.
+account blocked. This allocation check covers a single complete fill.
 
-An IOC can execute in several trades before the venue cancels
-the remainder. The canceled order report retains the executed quantity.
+For direct and emulated share and fund limits, the journal also checks
+individual trades in sandbox and production. DAY, IOC and FOK orders
+can fill in several trades. DAY and IOC orders can also execute partially
+before cancellation. The canceled report retains the executed quantity.
 After the journal confirms all trades and costs, a queued NEW or partial
 update cannot reopen the order. The order and request IDs, creation time,
 side, instrument and time in force must match. A partial update must account
 for every reported lot using the original trade IDs, quantities, prices
 and execution times. It cannot omit an earlier trade. This check does not
-map alternative trade IDs. A terminal response reporting fewer executed
+map alternative trade IDs. If costs are missing, the account stays blocked
+until two broker reads confirm the execution and commission. A terminal
+response reporting fewer executed
 lots than the private stream blocks reconciliation.
 
 For share and fund backtests, use `MakerTakerFeeModel` with
