@@ -6,6 +6,77 @@ use crate::{
     tbank::Environment,
 };
 
+impl ClassCut {
+    // Use the same linear netting rule as the platform. Clearing changes
+    // account cash separately and must not reprice historical contracts.
+    pub(crate) fn derivative_entry(
+        facts: &[ExecutionFillFact],
+        account: AccountId,
+        instrument: InstrumentId,
+        units: Decimal,
+    ) -> anyhow::Result<Option<Decimal>> {
+        let mut legs = Vec::with_capacity(facts.len());
+        let mut gross = Decimal::ZERO;
+        let mut max_price = Decimal::ZERO;
+        let mut previous = None;
+        let mut ambiguous = false;
+        let mut net = Decimal::ZERO;
+
+        for fact in facts {
+            let qty = fact.last_qty.as_decimal();
+            let price = fact.last_px.as_decimal();
+            anyhow::ensure!(
+                fact.account_id == account
+                    && fact.instrument_id == instrument
+                    && qty > Decimal::ZERO
+                    && qty.fract().is_zero()
+                    && matches!(fact.order_side, OrderSide::Buy | OrderSide::Sell),
+                "invalid derivative execution for entry price"
+            );
+
+            if let Some((at, side)) = previous {
+                anyhow::ensure!(at <= fact.ts_event, "unordered derivative executions");
+                // Trade IDs do not establish chronological order within a timestamp.
+                ambiguous |= at == fact.ts_event && side != fact.order_side;
+                if at < fact.ts_event && net.is_zero() {
+                    legs.clear();
+                    ambiguous = false;
+                    gross = Decimal::ZERO;
+                    max_price = Decimal::ZERO;
+                }
+            }
+            previous = Some((fact.ts_event, fact.order_side));
+            let signed = if fact.order_side == OrderSide::Buy {
+                qty
+            } else {
+                -qty
+            };
+            net = net
+                .checked_add(signed)
+                .context("derivative quantity overflow")?;
+            gross = gross
+                .checked_add(qty)
+                .context("derivative volume overflow")?;
+            max_price = max_price.max(price.abs());
+            legs.push((signed, price, fact.ts_event.as_u64()));
+        }
+        anyhow::ensure!(
+            net == units,
+            "derivative entry differs from broker inventory"
+        );
+
+        if ambiguous || units.is_zero() {
+            return Ok(None);
+        }
+        // Bound all intermediate weighted sums before calling the native fold.
+        gross
+            .checked_mul(max_price)
+            .context("derivative entry cost overflow")?;
+        let (_, average) = nautilus_model::position::fold_net_position(&legs);
+        Ok(Some(average))
+    }
+}
+
 impl ClassScope {
     pub(crate) fn is_derivative(&self) -> bool {
         matches!(
@@ -136,6 +207,66 @@ mod tests {
 
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy, OrderSide::Sell, 1)]
+    #[case(OrderSide::Sell, OrderSide::Buy, -1)]
+    fn derivative_entry_replays_native_netting_without_repricing_reductions(
+        #[case] open: OrderSide,
+        #[case] close: OrderSide,
+        #[case] sign: i32,
+    ) {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            identifiers::TradeId,
+            types::{Price, Quantity},
+        };
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let id = InstrumentId::from("MXZ6-SPBFUT.MOEX");
+        let fill = |side, units: u64, price: &str, at: u64| {
+            let key = at.to_string();
+            fact(&FillReport::new(
+                account,
+                id,
+                VenueOrderId::from(key.as_str()),
+                TradeId::from(key.as_str()),
+                side,
+                Quantity::from(units),
+                Price::from(price),
+                Money::from("1 RUB"),
+                LiquiditySide::NoLiquiditySide,
+                None,
+                None,
+                at.into(),
+                at.into(),
+                None,
+            ))
+        };
+        let entry = |fills: &[ExecutionFillFact], qty: i32| {
+            ClassCut::derivative_entry(fills, account, id, Decimal::from(qty * sign))
+        };
+        let mut fills = vec![
+            fill(open, 2, "101.25", 1),
+            fill(open, 1, "102.00", 2),
+            fill(close, 2, "99.25", 3),
+        ];
+        assert_eq!(entry(&fills, 1).unwrap(), Some(Decimal::new(10150, 2)));
+        assert!(entry(&fills, 2).is_err());
+        fills.push(fill(close, 2, "97.25", 4));
+        assert_eq!(entry(&fills, -1).unwrap(), Some(Decimal::new(9725, 2)));
+        fills.push(fill(open, 1, "103.00", 5));
+        assert_eq!(entry(&fills, 0).unwrap(), None);
+        fills[3].ts_event = 5.into();
+        fills.push(fill(open, 2, "104.50", 6));
+        assert_eq!(entry(&fills, 2).unwrap(), Some(Decimal::new(10450, 2)));
+        fills[5].ts_event = 5.into();
+        assert_eq!(entry(&fills, 2).unwrap(), None);
+        fills[5].ts_event = 4.into();
+        assert!(entry(&fills, 2).is_err());
+        fills[5].ts_event = 6.into();
+        fills[0].instrument_id = InstrumentId::from("MXH7-SPBFUT.MOEX");
+        assert!(entry(&fills, 2).is_err());
+    }
 
     #[rstest::rstest]
     fn production_derivative_rejects_margin_changes_and_any_residual_reserve() {

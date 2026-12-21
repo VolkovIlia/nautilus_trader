@@ -1,7 +1,106 @@
-//! Production derivative observation uses the same broker cut as the live client.
+//! Derivative observation uses the same broker cut as the live client.
 
 use super::*;
-use crate::execution_client::TBankProductionExecutionConfig;
+use crate::execution_client::{
+    TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig,
+};
+
+impl ClassScope {
+    pub(super) fn check_retained_derivative(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+    ) -> anyhow::Result<()> {
+        let verified = &self.verified;
+        let book = &self.book;
+        journal.require_consistent_executions()?;
+        anyhow::ensure!(
+            matches!(
+                verified.manifest.family,
+                InstrumentFamily::Option | InstrumentFamily::Future
+            ) && journal.rest_spot_baseline().is_some()
+                && journal.pending().is_empty(),
+            "derivative recovery requires an established account without working orders"
+        );
+        let mut filled = false;
+
+        for request in journal.requests() {
+            let order = journal
+                .order(request)
+                .context("missing derivative intent")?;
+            let state = journal
+                .latest(request)
+                .context("missing derivative order state")?;
+            anyhow::ensure!(
+                order.instrument() == verified.manifest.mapping.instrument
+                    && order.uid() == verified.manifest.mapping.uid
+                    && order.terms_id() == verified.terms_id
+                    && book
+                        .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?
+                        .id
+                        == verified.terms_id
+                    && state.status.is_terminal(),
+                "derivative recovery requires matching terminal orders"
+            );
+            filled |= state.lots_executed > 0;
+        }
+        anyhow::ensure!(filled, "derivative recovery requires a retained fill");
+
+        Ok(())
+    }
+}
+
+impl TBankSandboxDerivativeRecoveryConfig {
+    /// Reconcile a retained derivative with the node stopped, even after delisting.
+    /// Uses the original reference and terminal journal. Confirmed settlements may
+    /// be appended. No trading commands or current margin rates are requested.
+    ///
+    /// # Errors
+    /// Returns an error if the baseline is missing, orders are active or evidence conflicts.
+    pub async fn refresh_derivative_state(
+        &self,
+        client_id: ClientId,
+    ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
+        let config = &self.0.reconciliation;
+        let scope = ClassScope::configured(config, &self.0.terms, self.0.max_age_ns)?;
+        let mut owner = SandboxOrderClient::reopen_class(
+            &config.journal_path,
+            &config.broker_account,
+            config.token.clone(),
+            config.timeout_secs,
+            Arc::clone(&scope.book),
+        )?;
+        scope.check_retained_derivative(owner.journal())?;
+        let account = owner.account_id()?;
+        let client = TBankClient::new(
+            Environment::Sandbox,
+            config.token.clone(),
+            config.timeout_secs,
+        )?;
+        tokio::time::timeout(
+            Duration::from_nanos(scope.max_age_ns),
+            Box::pin(async {
+                let access = owner.account_access().await?;
+                anyhow::ensure!(
+                    access.full_access
+                        && owner
+                            .journal()
+                            .rest_spot_baseline()
+                            .is_some_and(|history| access.opened_at == Some(history.opened_at)),
+                    "sandbox derivative account changed or inaccessible"
+                );
+                let cut = scope
+                    .reconcile(&client, &mut owner, account, ClassRefresh::Full)
+                    .await?;
+                cut.require_fresh(clock(), scope.max_age_ns)?;
+                let state = cut.account_state(account, &scope);
+                let (status, _) = scope.mass_status(client_id, account, cut)?;
+                Ok((state, status))
+            }),
+        )
+        .await
+        .context("sandbox derivative reconciliation timed out")?
+    }
+}
 
 impl ClassExecutionClient {
     pub(super) fn observes_production_derivative(&self) -> bool {

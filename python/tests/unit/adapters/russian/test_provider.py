@@ -7051,7 +7051,8 @@ def test_sandbox_archived_fills_without_credentials(
     assert path.read_bytes() == original
 
 
-def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journal(
+@pytest.mark.asyncio
+async def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -7114,6 +7115,14 @@ def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journ
         config.replay_settled_fills("{}")
     with pytest.raises(RuntimeError, match="operation account mismatch"):
         config.replay_settled_fills('[{"id": "one", "brokerAccountId": "foreign"}]')
+    assert path.read_bytes() == original
+
+    client_id = ClientId("TBANK_SANDBOX_EXECUTION")
+    with pytest.raises(RuntimeError, match="established account"):
+        await config.refresh_derivative_state(client_id)
+    ordinary = TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]")
+    with pytest.raises(ValueError, match="for_derivative_recovery"):
+        await ordinary.refresh_derivative_state(client_id)
     assert path.read_bytes() == original
 
     builder = LiveNode.builder("RECOVERY", TraderId("TESTER-042"), Environment.SANDBOX)

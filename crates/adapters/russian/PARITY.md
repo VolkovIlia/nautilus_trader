@@ -3745,6 +3745,38 @@ duplicate trade or conflicting settlement fails the query. The archive is
 caller-supplied evidence. No query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
+For a current account reconciliation after delisting, stop the node and
+open its original sandbox derivative journal. Use the same publication
+as the original contract. The journal must already contain a verified
+flat baseline and at least one executed order. All orders must be terminal.
+
+```python
+config = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+    broker_account,
+    token,
+    journal_path,
+    manifest_json,
+    terms_json,
+    instrument_bytes,
+)
+state, status = await config.refresh_derivative_state(
+    ClientId("TBANK_SANDBOX_EXECUTION"),
+)
+```
+
+Rust exposes `TBankSandboxDerivativeRecoveryConfig::refresh_derivative_state`.
+This query checks the account opening time and uses the same reconciliation
+as LiveNode. It can append verified settlements. It never submits orders.
+The returned account state retains lifecycle postings, including variation
+margin, separately from the execution facts in the mass status.
+
+For an open sandbox contract, LiveNode and this query report the net
+entry price from confirmed executions in the current position cycle.
+Partial reductions preserve the entry average. A reversal starts a new
+average at the reversing trade price. Opposite sides at the same timestamp
+leave the average unset until a later cycle starts from flat. A flat
+report or a custody snapshot without execution history has no entry price.
+
 For sandbox class settlement and terminal operation matching, execution,
 trade and commission timestamps must fall within the order's allowed
 clock lag and the operations query cutoff. A fee can be posted after the

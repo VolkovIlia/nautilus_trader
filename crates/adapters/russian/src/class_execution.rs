@@ -276,13 +276,23 @@ impl ClassScope {
             .filter(|item| requested.is_none_or(|id| id == item.manifest.mapping.instrument))
             .map(|item| {
                 let mapping = &item.manifest.mapping;
-                reports::position_report(
+                let mut report = reports::position_report(
                     account,
                     mapping.instrument,
                     mapping.size_precision,
                     scoped_units(self, cut, item)?,
                     cut.at,
-                )
+                )?;
+
+                if self.is_derivative() && !cut.units.is_zero() {
+                    report.avg_px_open = ClassCut::derivative_entry(
+                        &cut.facts,
+                        account,
+                        mapping.instrument,
+                        cut.units,
+                    )?;
+                }
+                Ok(report)
             })
             .collect()
     }
@@ -381,39 +391,7 @@ impl ClassExecutionClient {
         }
         let account = owner.account_id()?;
         if derivative_recovery {
-            let journal = owner.journal();
-            journal.require_consistent_executions()?;
-            anyhow::ensure!(
-                matches!(
-                    verified.manifest.family,
-                    InstrumentFamily::Option | InstrumentFamily::Future
-                ) && journal.rest_spot_baseline().is_some()
-                    && journal.pending().is_empty(),
-                "derivative recovery requires an established account without working orders"
-            );
-            let mut filled = false;
-
-            for request in journal.requests() {
-                let order = journal
-                    .order(request)
-                    .context("missing derivative intent")?;
-                let state = journal
-                    .latest(request)
-                    .context("missing derivative order state")?;
-                anyhow::ensure!(
-                    order.instrument() == verified.manifest.mapping.instrument
-                        && order.uid() == verified.manifest.mapping.uid
-                        && order.terms_id() == verified.terms_id
-                        && book
-                            .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?
-                            .id
-                            == verified.terms_id
-                        && state.status.is_terminal(),
-                    "derivative recovery requires matching terminal orders"
-                );
-                filled |= state.lots_executed > 0;
-            }
-            anyhow::ensure!(filled, "derivative recovery requires a retained fill");
+            scope.check_retained_derivative(owner.journal())?;
         }
         let client = TBankClient::new(owner.environment(), rc.token.clone(), rc.timeout_secs)?;
         Ok(Self {
@@ -1778,6 +1756,13 @@ impl ExecutionClient for ClassExecutionClient {
                 "existing delivery account requires its original opening journal"
             );
         } else if let Some(history) = baseline {
+            if self.derivative_recovery {
+                anyhow::ensure!(
+                    access.opened_at == Some(history.opened_at),
+                    "sandbox derivative account changed"
+                );
+            }
+
             if self.client.environment() == Environment::Sandbox && !history.executions.is_empty() {
                 anyhow::ensure!(
                     self.scope.verified.manifest.family == InstrumentFamily::Currency

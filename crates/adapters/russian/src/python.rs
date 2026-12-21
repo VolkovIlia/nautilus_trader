@@ -3463,6 +3463,28 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
+    /// Reconcile terminal sandbox orders and lifecycle postings with the node stopped.
+    /// Requires `for_derivative_recovery` and the original journal and publication.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
+    fn refresh_derivative_state<'py>(
+        &self,
+        py: Python<'py>,
+        client_id: ClientId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.derivative_recovery {
+            return Err(to_pyvalue_err(
+                "expected for_derivative_recovery configuration",
+            ));
+        }
+        let config = TBankSandboxDerivativeRecoveryConfig(self.settlement_config());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .refresh_derivative_state(client_id)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Refresh an established sandbox currency or metal journal with the node stopped.
     /// Returns account state, mass status and pre-journal execution facts. Records
     /// verified broker observations without submitting, replacing or canceling orders.
