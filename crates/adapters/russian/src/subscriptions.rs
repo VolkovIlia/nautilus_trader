@@ -218,13 +218,16 @@ struct Session {
 
 impl Session {
     fn open(publication: &Arc<Mutex<Publication>>) -> Option<Self> {
+        Self::join(publication, CancellationToken::new())
+    }
+
+    fn join(publication: &Arc<Mutex<Publication>>, reconnect: CancellationToken) -> Option<Self> {
         let mut state = publication.lock().ok()?;
         if matches!(state.state, Readiness::Released | Readiness::Failed)
             || state.transport.is_some()
         {
             return None;
         }
-        let reconnect = CancellationToken::new();
         state.transport = Some(reconnect.clone());
         state.sink.publish(SocketState::Connected);
         Some(Self {
@@ -353,10 +356,14 @@ impl Subscriptions {
     }
 
     fn ensure_capacity(&self) -> anyhow::Result<()> {
-        let feed_tasks: HashSet<_> = self.feeds.values().map(|feed| feed.task.id()).collect();
+        let feed_tasks: HashSet<_> = self
+            .feeds
+            .values()
+            .chain(self.snapshots.values())
+            .map(|feed| feed.task.id())
+            .collect();
         anyhow::ensure!(
-            self.streams.len() + feed_tasks.len() + self.snapshots.len() < MAX_STREAMS
-                && self.tasks.len() < MAX_STREAMS,
+            self.streams.len() + feed_tasks.len() < MAX_STREAMS && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
         Ok(())
@@ -380,6 +387,32 @@ impl Subscriptions {
             return Ok(());
         }
         self.unsubscribe_snapshot(mapping.instrument, kind);
+        self.subscribe_snapshot_group(client, vec![mapping], kind, sender)
+    }
+
+    pub(crate) fn can_group_status(&self, mappings: &[MarketMapping]) -> bool {
+        let mut ids = HashSet::new();
+        let mut uids = HashSet::new();
+        mappings.len() > 1
+            && mappings.iter().all(|m| {
+                m.validate().is_ok()
+                    && ids.insert(m.instrument)
+                    && uids.insert(&m.uid)
+                    && !self.snapshots.contains_key(&(m.instrument, Kind::Status))
+            })
+    }
+
+    pub(crate) fn subscribe_snapshot_group(
+        &mut self,
+        client: TBankClient,
+        mappings: Vec<MarketMapping>,
+        kind: Kind,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            mappings.len() == 1 || (kind == Kind::Status && self.can_group_status(&mappings)),
+            "invalid snapshot subscription group"
+        );
         self.ensure_capacity()?;
         let cancel = self.tasks.cancellation_token();
         let label = match kind {
@@ -387,39 +420,46 @@ impl Subscriptions {
             Kind::Index => "index",
             Kind::Status => "status",
         };
-        let (control, publication) =
-            self.publication(endpoint(label, mapping.instrument), kind != Kind::Close);
+        let mut members = Vec::new();
+        let mut publications = Vec::new();
+
+        for mapping in &mappings {
+            let (control, publication) =
+                self.publication(endpoint(label, mapping.instrument), kind != Kind::Close);
+            publications.push(Arc::clone(&publication));
+            members.push((mapping.instrument, control, publication));
+        }
         let task = self.tasks.spawn_named(
             match kind {
                 Kind::Close => "tbank-session-close",
                 Kind::Status => "tbank-instrument-status",
                 Kind::Index => "tbank-index-price",
             },
-            run_snapshot(
-                client,
-                mapping,
-                kind,
-                sender,
-                cancel.clone(),
-                Arc::clone(&publication),
-            ),
+            run_snapshot(client, mappings, kind, sender, cancel.clone(), publications),
         )?;
-        self.snapshots.insert(
-            id,
-            OwnedStream {
-                depth: 0,
-                cancel,
-                publication,
-                task,
-                control,
-            },
-        );
+
+        for (instrument, control, publication) in members {
+            self.snapshots.insert(
+                (instrument, kind),
+                OwnedStream {
+                    depth: 0,
+                    cancel: cancel.clone(),
+                    publication,
+                    task: task.clone(),
+                    control,
+                },
+            );
+        }
         Ok(())
     }
 
     pub(crate) fn unsubscribe_snapshot(&mut self, instrument: InstrumentId, kind: Kind) {
         if let Some(stream) = self.snapshots.remove(&(instrument, kind)) {
-            stream.release();
+            let last = !self
+                .snapshots
+                .values()
+                .any(|other| other.task.id() == stream.task.id());
+            stream.release_member(last);
         }
     }
 
@@ -1028,30 +1068,95 @@ fn status_event(
     )
 }
 
+struct SnapshotMember {
+    publication: Arc<Mutex<Publication>>,
+    observer: Mutex<snapshot::Observer>,
+}
+
+impl SnapshotMember {
+    fn active(&self) -> bool {
+        self.publication
+            .lock()
+            .is_ok_and(|s| s.state != Readiness::Released)
+    }
+
+    fn publish(
+        &self,
+        id: InstrumentId,
+        event: Option<Observation>,
+        cancel: &CancellationToken,
+        sender: &EventSender<DataEvent>,
+    ) -> bool {
+        publish_snapshot(
+            || {
+                event.and_then(|value| {
+                    self.observer
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .apply(id, value)
+                })
+            },
+            &self.publication,
+            cancel,
+            sender,
+        ) || !self.active()
+    }
+}
+
+async fn refresh_snapshots(
+    client: &TBankClient,
+    mappings: &[MarketMapping],
+    members: &[SnapshotMember],
+    kind: Kind,
+    cancel: &CancellationToken,
+    sender: &EventSender<DataEvent>,
+) -> bool {
+    for (mapping, member) in mappings.iter().zip(members) {
+        if member.active() {
+            let event = Observation::snapshot(client, mapping, kind).await;
+            if !member.publish(mapping.instrument, event, cancel, sender) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 async fn run_snapshot(
     client: TBankClient,
-    mapping: MarketMapping,
+    mut mappings: Vec<MarketMapping>,
     kind: Kind,
     sender: EventSender<DataEvent>,
     cancel: CancellationToken,
-    publication: Arc<Mutex<Publication>>,
+    publications: Vec<Arc<Mutex<Publication>>>,
 ) {
-    let mut observer = snapshot::Observer::default();
-    let mut publish = |event: Option<Observation>| {
-        publish_snapshot(
-            || event.and_then(|value| observer.apply(mapping.instrument, value)),
-            &publication,
-            &cancel,
-            &sender,
-        )
-    };
+    let mut members: Vec<_> = publications
+        .into_iter()
+        .map(|publication| SnapshotMember {
+            publication,
+            observer: Mutex::default(),
+        })
+        .collect();
     let observe = async {
         let retry = Duration::from_secs(30);
 
         loop {
-            let event = Observation::snapshot(&client, &mapping, kind).await;
+            // Remove released routes only between streams so in-flight frames
+            // still resolve against the exact set acknowledged by the broker.
+            for index in (0..members.len()).rev() {
+                if !members[index].active() {
+                    members.remove(index);
+                    mappings.remove(index);
+                }
+            }
 
-            if !publish(event) {
+            if members.is_empty() {
+                return;
+            }
+            let published =
+                refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender).await;
+
+            if !published {
                 return;
             }
             // The broker exposes session closes only through GetClosePrices.
@@ -1059,84 +1164,84 @@ async fn run_snapshot(
                 tokio::time::sleep(retry).await;
                 continue;
             }
-            let mut stream = match client.snapshot_stream(&mapping, kind).await {
+            let mut stream = match client.snapshot_stream(&mappings, kind).await {
                 Ok(stream) => stream,
                 Err(e) => {
                     log::warn!(
-                        "T-Bank {kind:?} subscription failed for {}: {e:#}",
-                        mapping.instrument
+                        "T-Bank {kind:?} subscription failed for {} instruments: {e:#}",
+                        mappings.len()
                     );
                     tokio::time::sleep(retry).await;
                     continue;
                 }
             };
-            let Some(session) = Session::open(&publication) else {
-                return;
-            };
-            // Reconcile changes between the initial read and acknowledgement.
-            let event = tokio::select! {
-                biased;
-                () = session.reconnect.cancelled() => continue,
-                result = Observation::snapshot(&client, &mapping, kind) => result,
-            };
+            let reconnect = CancellationToken::new();
+            let sessions: Vec<_> = members
+                .iter()
+                .filter_map(|m| Session::join(&m.publication, reconnect.clone()))
+                .collect();
 
-            if !publish(event) {
+            if sessions.is_empty() {
                 return;
             }
-            let mut refresh = tokio::time::interval_at(tokio::time::Instant::now() + retry, retry);
-            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Keep reading the acknowledged stream during REST reconciliation.
+            // Neither a slow member nor a refresh tick may drop a pending frame.
+            let interrupted = {
+                let reconcile = async {
+                    let mut refresh = tokio::time::interval(retry);
+                    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        refresh.tick().await;
 
-            loop {
-                // A frame may already have been read while waiting for the
-                // exchange clock. Keep it alive across periodic reconciliation.
-                let next = stream.next(&mapping);
-                tokio::pin!(next);
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        () = session.reconnect.cancelled() => break None,
-                        result = &mut next => break Some(result),
-                        _ = refresh.tick() => {
-                            let event = tokio::select! {
-                                biased;
-                                () = session.reconnect.cancelled() => break None,
-                                result = Observation::snapshot(&client, &mapping, kind) => result,
-                            };
-
-                            if !publish(event) {
-                                return;
-                            }
-                        },
+                        if !refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender)
+                            .await
+                        {
+                            break;
+                        }
                     }
                 };
-                let Some(result) = result else {
-                    break;
-                };
-                let event = match result {
-                    Ok(observation) => Some(observation),
-                    Err(e) => {
-                        log::warn!(
-                            "T-Bank {kind:?} stream interrupted for {}: {e:#}",
-                            mapping.instrument
-                        );
-                        break;
+                let receive = async {
+                    loop {
+                        let (index, observation) = match stream.next(&mappings).await {
+                            Ok(update) => update,
+                            Err(e) => break Some(e),
+                        };
+
+                        if !members[index].publish(
+                            mappings[index].instrument,
+                            Some(observation),
+                            &cancel,
+                            &sender,
+                        ) {
+                            break None;
+                        }
                     }
                 };
-
-                if !publish(event) {
-                    return;
+                tokio::select! {
+                    biased;
+                    () = reconnect.cancelled() => continue,
+                    () = reconcile => return,
+                    result = receive => result,
                 }
-            }
+            };
+            let Some(error) = interrupted else {
+                return;
+            };
+            log::warn!(
+                "T-Bank {kind:?} stream interrupted for {} instruments: {error:#}",
+                mappings.len()
+            );
             drop(stream);
-            let requested = session.reconnect.is_cancelled();
-            drop(session);
+            let requested = reconnect.is_cancelled();
+            drop(sessions);
 
             if requested {
                 continue;
             }
-            let event = Observation::snapshot(&client, &mapping, kind).await;
+            let published =
+                refresh_snapshots(&client, &mappings, &members, kind, &cancel, &sender).await;
 
-            if !publish(event) {
+            if !published {
                 return;
             }
             tokio::time::sleep(retry).await;
@@ -1506,6 +1611,80 @@ mod tests {
 
         for &id in &ids[1..] {
             streams.unsubscribe_trades(id);
+        }
+        assert!(cancel.is_cancelled());
+        streams.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_batch_shares_reconnect_and_fences_only_released_members() {
+        let mut streams = Subscriptions::new(ClientId::from("TBANK"));
+        let cancel = streams.tasks.cancellation_token();
+        let task = streams
+            .tasks
+            .spawn_named("status", cancel.clone().cancelled_owned())
+            .unwrap();
+        let reconnect = CancellationToken::new();
+        let mut sessions = Vec::new();
+        let mut members = Vec::new();
+
+        for index in 0..MAX_STREAMS {
+            let id = InstrumentId::from(format!("S{index}.MOEX").as_str());
+            let (control, publication) = streams.publication(endpoint("status", id), true);
+            sessions.push(Session::join(&publication, reconnect.clone()).unwrap());
+            members.push((
+                id,
+                SnapshotMember {
+                    publication: Arc::clone(&publication),
+                    observer: Mutex::default(),
+                },
+            ));
+            streams.snapshots.insert(
+                (id, Kind::Status),
+                OwnedStream {
+                    depth: 0,
+                    cancel: cancel.clone(),
+                    publication,
+                    task: task.clone(),
+                    control,
+                },
+            );
+        }
+        streams.ensure_capacity().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sender = EventSender::new(tx);
+        let publish = |i: usize, at: u64| {
+            let (id, member) = &members[i];
+            assert!(member.publish(
+                *id,
+                Some(Observation::Status(
+                    "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+                    at.into(),
+                    20.into()
+                )),
+                &cancel,
+                &sender
+            ));
+        };
+        streams.unsubscribe_snapshot(members[0].0, Kind::Status);
+        assert!(!cancel.is_cancelled());
+        publish(0, 12);
+        assert!(rx.try_recv().is_err());
+        publish(1, 11);
+        assert!(rx.try_recv().is_ok());
+        assert_eq!(
+            members[1].1.publication.lock().unwrap().request_reconnect(),
+            SocketReconnectRequestOutcome::Accepted
+        );
+        publish(2, 10);
+        assert!(rx.try_recv().is_err());
+        drop(sessions);
+        let _replacement = Session::open(&members[2].1.publication).unwrap();
+        publish(2, 10);
+        assert!(rx.try_recv().is_ok());
+
+        for (id, _) in &members[1..] {
+            streams.unsubscribe_snapshot(*id, Kind::Status);
         }
         assert!(cancel.is_cancelled());
         streams.disconnect().await.unwrap();

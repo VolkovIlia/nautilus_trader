@@ -1,7 +1,7 @@
 //! T-Bank session close polling and streaming trading status and index snapshots.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
@@ -146,7 +146,11 @@ fn source(code: i32) -> anyhow::Result<&'static str> {
     }
 }
 
-fn acknowledge(response: Response, mapping: &MarketMapping, kind: Kind) -> anyhow::Result<String> {
+fn acknowledge(
+    response: Response,
+    mappings: &[MarketMapping],
+    kind: Kind,
+) -> anyhow::Result<String> {
     let ack = match (kind, response.ack, response.index_ack) {
         (Kind::Status, Some(ack), None) | (Kind::Index, None, Some(ack))
             if response.ping.is_none() && response.index.is_none() && response.status.is_none() =>
@@ -155,19 +159,47 @@ fn acknowledge(response: Response, mapping: &MarketMapping, kind: Kind) -> anyho
         }
         _ => anyhow::bail!("expected a matching snapshot acknowledgement"),
     };
-    let [subscription] = ack.subscriptions.as_slice() else {
-        anyhow::bail!("expected exactly one snapshot subscription");
-    };
-    mapping.identity(&subscription.uid)?;
+    let mut pending: HashSet<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
+    let mut ids = HashSet::new();
+    let stream = &ack
+        .subscriptions
+        .first()
+        .context("missing snapshot acknowledgement")?
+        .stream_id;
     anyhow::ensure!(
-        subscription.status == 1
-            && subscription.action == 1
-            && !subscription.subscription_id.trim().is_empty()
-            && !subscription.stream_id.trim().is_empty(),
-        "invalid snapshot subscription acknowledgement ({})",
-        subscription.status
+        !stream.trim().is_empty() && pending.len() == mappings.len(),
+        "invalid snapshot stream or duplicate request"
     );
-    Ok(subscription.stream_id.clone())
+
+    for sub in &ack.subscriptions {
+        anyhow::ensure!(
+            sub.status == 1
+                && sub.action == 1
+                && &sub.stream_id == stream
+                && !sub.subscription_id.trim().is_empty()
+                && ids.insert(&sub.subscription_id)
+                && pending.remove(sub.uid.as_str()),
+            "invalid snapshot subscription acknowledgement ({})",
+            sub.status
+        );
+    }
+    anyhow::ensure!(pending.is_empty(), "incomplete snapshot acknowledgement");
+    Ok(stream.clone())
+}
+
+fn route(frame: &Response, mappings: &[MarketMapping]) -> anyhow::Result<usize> {
+    let uid = frame
+        .status
+        .as_ref()
+        .map(|s| &s.uid)
+        .or_else(|| frame.index.as_ref().map(|i| &i.uid));
+    match uid {
+        Some(uid) => mappings
+            .iter()
+            .position(|m| &m.uid == uid)
+            .context("unknown snapshot instrument"),
+        None => Ok(0), // Heartbeats belong to the stream.
+    }
 }
 
 fn decode(
@@ -229,17 +261,25 @@ impl SnapshotStream {
     pub(crate) async fn connect(
         environment: Environment,
         token: SecretString,
-        mapping: &MarketMapping,
+        mappings: &[MarketMapping],
         timeout_secs: u64,
         kind: Kind,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(kind != Kind::Close, "session closes require REST polling");
-        mapping.validate()?;
+        anyhow::ensure!(
+            !mappings.is_empty() && (kind == Kind::Status || mappings.len() == 1),
+            "invalid snapshot selection"
+        );
+
+        for mapping in mappings {
+            mapping.validate()?;
+        }
         let subscribe = || Subscribe {
             action: 1,
-            instruments: vec![Instrument {
-                uid: mapping.uid.clone(),
-            }],
+            instruments: mappings
+                .iter()
+                .map(|m| Instrument { uid: m.uid.clone() })
+                .collect(),
         };
         let body = Request {
             info: (kind == Kind::Status).then(subscribe),
@@ -254,10 +294,10 @@ impl SnapshotStream {
                 anyhow::anyhow!("T-Bank snapshot stream failure: {:?}", status.code())
             })?
             .context("snapshot stream closed before acknowledgement")?;
-        let id = acknowledge(frame, mapping, kind)?;
+        let id = acknowledge(frame, mappings, kind)?;
         log::info!(
-            "T-Bank {kind:?} stream acknowledged for {}",
-            mapping.instrument
+            "T-Bank {kind:?} stream acknowledged for {} instruments",
+            mappings.len()
         );
         Ok(Self {
             kind,
@@ -267,7 +307,10 @@ impl SnapshotStream {
         })
     }
 
-    pub(super) async fn next(&mut self, mapping: &MarketMapping) -> anyhow::Result<Observation> {
+    pub(super) async fn next(
+        &mut self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<(usize, Observation)> {
         loop {
             let frame = tokio::time::timeout_at(self.deadline, self.stream.message())
                 .await?
@@ -286,8 +329,9 @@ impl SnapshotStream {
             )
             .await?;
 
-            if let Some(update) = decode(self.kind, frame, mapping, &self.id, init)? {
-                return Ok(update);
+            let index = route(&frame, mappings)?;
+            if let Some(update) = decode(self.kind, frame, &mappings[index], &self.id, init)? {
+                return Ok((index, update));
             }
         }
     }
@@ -480,14 +524,69 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("ok")]
+    #[case("missing")]
+    #[case("duplicate")]
+    #[case("foreign")]
+    #[case("stream")]
+    #[case("id")]
+    #[case("rejected")]
+    fn status_batch_requires_exact_membership(#[case] fault: &str) {
+        let second = MarketMapping {
+            uid: "v".into(),
+            instrument: InstrumentId::from("GLDRUB_TOM-CETS.MOEX"),
+            ..mapping()
+        };
+        let mappings = [mapping(), second];
+        let mut frame = ack();
+        let subs = &mut frame.ack.as_mut().unwrap().subscriptions;
+        let mut other = subs[0].clone();
+        other.uid = "v".into();
+        other.subscription_id = "j".into();
+        match fault {
+            "duplicate" => other.uid = "u".into(),
+            "foreign" => other.uid = "w".into(),
+            "stream" => other.stream_id = "other".into(),
+            "id" => other.subscription_id = "i".into(),
+            "rejected" => other.status = 2,
+            _ => {}
+        }
+
+        if fault != "missing" {
+            subs.insert(0, other);
+        }
+        assert_eq!(
+            acknowledge(frame, &mappings, Kind::Status).is_ok(),
+            fault == "ok"
+        );
+    }
+
+    #[rstest::rstest]
+    fn status_batch_routes_by_uid() {
+        let mappings = [
+            MarketMapping {
+                uid: "v".into(),
+                instrument: InstrumentId::from("GLDRUB_TOM-CETS.MOEX"),
+                ..mapping()
+            },
+            mapping(),
+        ];
+        assert_eq!(route(&update(), &mappings).unwrap(), 1);
+        assert!(route(&update(), &mappings[..1]).is_err());
+    }
+
+    #[rstest::rstest]
     fn only_a_single_matching_acknowledgement_opens_a_session() {
         let map = mapping();
-        assert_eq!(acknowledge(ack(), &map, Kind::Status).unwrap(), "s");
-        assert!(acknowledge(update(), &map, Kind::Status).is_err());
+        assert_eq!(
+            acknowledge(ack(), std::slice::from_ref(&map), Kind::Status).unwrap(),
+            "s"
+        );
+        assert!(acknowledge(update(), std::slice::from_ref(&map), Kind::Status).is_err());
         let mut frame = ack();
         let subs = &mut frame.ack.as_mut().unwrap().subscriptions;
         subs.push(subs[0].clone());
-        assert!(acknowledge(frame, &map, Kind::Status).is_err());
+        assert!(acknowledge(frame, std::slice::from_ref(&map), Kind::Status).is_err());
 
         for field in 0..5 {
             let mut frame = ack();
@@ -499,7 +598,7 @@ mod tests {
                 3 => sub.stream_id.clear(),
                 _ => sub.subscription_id.clear(),
             }
-            assert!(acknowledge(frame, &map, Kind::Status).is_err());
+            assert!(acknowledge(frame, std::slice::from_ref(&map), Kind::Status).is_err());
         }
     }
 
@@ -572,9 +671,12 @@ mod tests {
         let frame =
             Response::decode(&b"\x52\x0f\x12\x0d\x10\x01\x1a\x01u\x22\x01s\x2a\x01i\x30\x01"[..])
                 .unwrap();
-        assert_eq!(acknowledge(frame.clone(), &map, Kind::Index).unwrap(), "s");
-        assert!(acknowledge(frame, &map, Kind::Status).is_err());
-        assert!(acknowledge(ack(), &map, Kind::Index).is_err());
+        assert_eq!(
+            acknowledge(frame.clone(), std::slice::from_ref(&map), Kind::Index).unwrap(),
+            "s"
+        );
+        assert!(acknowledge(frame, std::slice::from_ref(&map), Kind::Status).is_err());
+        assert!(acknowledge(ack(), std::slice::from_ref(&map), Kind::Index).is_err());
         assert!(decode(Kind::Index, update(), &map, "s", now).is_err());
 
         let valid =

@@ -615,6 +615,32 @@ impl RussianHistoryDataClient {
             "snapshot resume offsets and provider-specific params are unsupported"
         );
         anyhow::ensure!(self.connected, "market client is disconnected");
+
+        if kind == Kind::Status
+            && ids.len() > 1
+            && let Provider::TBank(client) = &self.provider
+            && let Ok(mappings) = ids
+                .iter()
+                .map(|&id| self.market_mapping(id))
+                .collect::<anyhow::Result<Vec<_>>>()
+            && self.streams.can_group_status(&mappings)
+        {
+            const MAX_STATUS_BATCH: usize = 16;
+            let mut accepted = Vec::new();
+
+            for group in mappings.chunks(MAX_STATUS_BATCH) {
+                if let Err(e) = self.streams.subscribe_snapshot_group(
+                    client.clone(),
+                    group.to_vec(),
+                    kind,
+                    self.sender.clone(),
+                ) {
+                    return Err(SubscriptionError::instruments(accepted, e).into());
+                }
+                accepted.extend(group.iter().map(|m| m.instrument));
+            }
+            return Ok(());
+        }
         execute_instrument_subscriptions(ids, |id| {
             let Provider::TBank(client) = &self.provider else {
                 anyhow::bail!("MOEX ISS streaming is unsupported");

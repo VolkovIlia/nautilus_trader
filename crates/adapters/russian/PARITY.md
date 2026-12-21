@@ -2320,7 +2320,13 @@ sessions. A failed session stops and requires explicit release and repair.
 
 Use the standard strategy subscription `subscribe_instrument_status` with
 the T-Bank data client. It obtains an initial [GetTradingStatus](https://developer.tbank.ru/invest/services/quotes/marketdata/)
-snapshot and opens a [status stream](src/subscriptions/snapshot.rs) for that UID.
+snapshot per UID. One call with distinct new instruments shares an acknowledged
+[status stream](src/subscriptions/snapshot.rs) per group of up to 16. The client
+requires the complete set of requested UIDs before accepting stream events.
+Each instrument has its own clock and change detection. Unsubscribing one
+member fences its callbacks immediately. Reconnecting any remaining member
+reopens the group and excludes released instruments. Live frames continue
+during periodic REST reconciliation.
 It reconciles after acknowledgement, every 30 seconds and after interruption.
 The client retries failed stream subscriptions after 30 seconds. A gap can
 hide intermediate transitions. Snapshots carry local observation time.

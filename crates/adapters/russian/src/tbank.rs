@@ -1393,13 +1393,13 @@ impl TBankClient {
 
     pub(crate) async fn snapshot_stream(
         &self,
-        mapping: &crate::market::MarketMapping,
+        mappings: &[crate::market::MarketMapping],
         kind: crate::subscriptions::snapshot::Kind,
     ) -> anyhow::Result<crate::subscriptions::snapshot::SnapshotStream> {
         crate::subscriptions::snapshot::SnapshotStream::connect(
             self.environment,
             self.token.clone(),
-            mapping,
+            mappings,
             self.timeout_secs,
             kind,
         )
