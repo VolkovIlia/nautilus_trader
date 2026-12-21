@@ -437,7 +437,16 @@ impl Worker {
                 &revised,
                 &verified,
                 terms,
-                &class_funding(client, &revised, &verified, &cut, scope, terms, &[]).await?,
+                &class_funding(
+                    client,
+                    (&revised, &[]),
+                    &verified,
+                    &cut,
+                    scope,
+                    terms,
+                    (owner.journal(), Some(target)),
+                )
+                .await?,
             )?;
         }
 

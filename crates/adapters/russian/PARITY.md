@@ -4270,6 +4270,10 @@ For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
 commission allowance for each leg, even when the quoted fee is smaller.
 A higher quote cannot increase the credit for replacing an earlier order.
+The client reprices the remaining lots of other working limits. Their
+extra collateral and fees count against total funds, so a broker block
+already reflected in free cash is not deducted twice. Recovery and
+cancellation do not require these new price estimates.
 Missing or inconsistent estimates block new exposure. A reduction keeps
 the existing commission and position checks without requiring opening margin.
 

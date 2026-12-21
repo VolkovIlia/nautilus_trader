@@ -111,7 +111,7 @@ impl TBankClient {
                 sell
             };
             let estimate = self
-                .estimate_futures_margin(&order, terms, reference)
+                .estimate_futures_margin(&order, order.lots(), terms, reference)
                 .await?;
             let last = self.account_access(account).await?;
             let end = last.window.received_at;
@@ -140,9 +140,14 @@ impl TBankClient {
     pub(crate) async fn estimate_futures_margin(
         &self,
         order: &PreparedOrder,
+        lots: i64,
         terms: &DatedTerms,
         reference_per_lot: Decimal,
     ) -> anyhow::Result<FuturesOrderMargin> {
+        anyhow::ensure!(
+            (1..=order.lots()).contains(&lots),
+            "invalid futures estimate size"
+        );
         order.verify_futures_tick(terms)?;
         let (service, method) = match self.environment() {
             Environment::Sandbox => ("SandboxService", "GetSandboxOrderPrice"),
@@ -151,11 +156,12 @@ impl TBankClient {
         let request = order.request_body()?;
         let response = self.post(service, method, json!({
             "accountId":order.account(), "instrumentId":order.uid(), "price":request["price"],
-            "direction":request["direction"], "quantity":order.lots().to_string(),
+            "direction":request["direction"], "quantity":lots.to_string(),
         })).await?;
         checked_margin(
             self.environment(),
             order,
+            lots,
             terms,
             reference_per_lot,
             &response,
@@ -166,15 +172,17 @@ impl TBankClient {
 fn checked_margin(
     environment: Environment,
     order: &PreparedOrder,
+    lots: i64,
     terms: &DatedTerms,
     reference_per_lot: Decimal,
     response: &Value,
 ) -> anyhow::Result<FuturesOrderMargin> {
     order.verify_futures_tick(terms)?;
-    let lots = order.lots();
+
     let rub = Currency::RUB();
     anyhow::ensure!(
-        order.instrument() == terms.instrument
+        (1..=order.lots()).contains(&lots)
+            && order.instrument() == terms.instrument
             && order.terms_id() == terms.id
             && Decimal::from(order.native_units(1)?) == terms.money.lot_size
             && terms.money.currency == rub
@@ -282,8 +290,16 @@ mod tests {
                 "extraFuture":{"initialMargin":{"currency":"rub","units":"2500"}}
             })
         };
-        let check =
-            |env, nano| checked_margin(env, &order, &terms, Decimal::from(800), &response(nano));
+        let check = |env, nano| {
+            checked_margin(
+                env,
+                &order,
+                order.lots(),
+                &terms,
+                Decimal::from(800),
+                &response(nano),
+            )
+        };
         let result = check(Environment::Production, rounded).unwrap();
         let value = |nano: i32| Decimal::from(units) + Decimal::new(i64::from(nano), 9);
         assert_eq!(result.notional.as_decimal(), value(exact));
@@ -333,10 +349,36 @@ mod tests {
             "extraFuture":{"initialMargin":rub(deposit,deposit_nanos)}
         });
         let check = |value: &Value, reference| {
-            checked_margin(Environment::Sandbox, &order, &terms, reference, value)
+            checked_margin(
+                Environment::Sandbox,
+                &order,
+                order.lots(),
+                &terms,
+                reference,
+                value,
+            )
         };
         let reference = Decimal::from(1000);
         let result = check(&response, reference).unwrap();
+        let remaining = |lots, value: &Value| {
+            checked_margin(Environment::Sandbox, &order, lots, &terms, reference, value)
+        };
+        assert!(remaining(1, &response).is_err());
+        let mut single = response.clone();
+        single["lotsRequested"] = json!("1");
+        single["initialOrderAmount"] = rub(5347, 970_970_000);
+        single["totalOrderAmount"] = if side == OrderSide::Buy {
+            rub(5353, 318_940_970)
+        } else {
+            rub(5342, 622_999_030)
+        };
+        let single = remaining(1, &single).unwrap();
+        assert_eq!(
+            single.notional.as_decimal() * Decimal::TWO,
+            result.notional.as_decimal()
+        );
+        assert_eq!(single.reference_margin.as_decimal(), reference);
+        assert_eq!(single.commission, result.commission);
         let expected = Decimal::from(deposit) + Decimal::new(i64::from(deposit_nanos), 9);
         let fee = Decimal::new(5_347_970_970, 9);
         assert_eq!(result.order_margin.as_decimal(), expected);

@@ -1157,6 +1157,7 @@ mod tests {
             ],
             holdings: Decimal::from(units),
             futures_surcharge: Decimal::ZERO,
+            working_surcharge: Decimal::ZERO,
             margin_per_lot: None,
         };
         verify_group_cash(&journal, None, &pending[0], verified, terms, &funding).unwrap();

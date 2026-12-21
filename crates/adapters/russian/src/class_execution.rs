@@ -2982,7 +2982,16 @@ async fn prepare(
             tail.push(pending);
         }
 
-        let funding = class_funding(client, &order, &verified, cut, scope, terms, &tail).await?;
+        let funding = class_funding(
+            client,
+            (&order, &tail),
+            &verified,
+            cut,
+            scope,
+            terms,
+            (owner.journal(), None),
+        )
+        .await?;
         verify_pending_cash(
             owner.journal(),
             None,
@@ -3030,16 +3039,47 @@ struct ClassFunding<'a> {
     holdings: Decimal,
     margin_per_lot: Option<Decimal>,
     futures_surcharge: Decimal,
+    working_surcharge: Decimal,
+}
+
+fn working_futures<'a>(
+    journal: &'a crate::order_journal::OrderJournal,
+    replacing: Option<UUID4>,
+    order: &PreparedOrder,
+    terms: &DatedTerms,
+) -> anyhow::Result<Vec<(&'a PreparedOrder, i64)>> {
+    let mut remaining = Vec::new();
+
+    for id in journal.pending() {
+        if Some(id) == replacing {
+            continue;
+        }
+        let peer = journal.order(id).context("missing working futures order")?;
+        let filled = journal
+            .latest(id)
+            .context("missing working futures status")?
+            .lots_executed;
+        anyhow::ensure!(
+            peer.instrument() == order.instrument()
+                && peer.side() == order.side()
+                && peer.short_strategy == order.short_strategy
+                && peer.terms_id() == terms.id
+                && (0..peer.lots()).contains(&filled),
+            "incompatible working futures order"
+        );
+        remaining.push((peer, peer.lots() - filled));
+    }
+    Ok(remaining)
 }
 
 async fn class_funding<'a>(
     client: &TBankClient,
-    order: &PreparedOrder,
+    (order, tail): (&PreparedOrder, &[PreparedOrder]),
     verified: &VerifiedInstrument,
     cut: &'a ClassCut,
     scope: &'a ClassScope,
     terms: &DatedTerms,
-    tail: &[PreparedOrder],
+    (journal, replacing): (&crate::order_journal::OrderJournal, Option<UUID4>),
 ) -> anyhow::Result<ClassFunding<'a>> {
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)
@@ -3052,18 +3092,31 @@ async fn class_funding<'a>(
         None
     };
     let mut futures_surcharge = Decimal::ZERO;
+    let mut working_surcharge = Decimal::ZERO;
 
     if let Some(reference) = margin_per_lot {
         for leg in std::iter::once(order).chain(tail) {
             let estimate = client
-                .estimate_futures_margin(leg, terms, reference)
+                .estimate_futures_margin(leg, leg.lots(), terms, reference)
                 .await?;
             futures_surcharge = futures_surcharge
                 .checked_add(estimate.sandbox_surcharge()?)
                 .context("futures list margin overflow")?;
         }
+
+        // Reprice only the outstanding lots. An amended order replaces
+        // its original reservation, while queued siblings retain theirs.
+        for (peer, lots) in working_futures(journal, replacing, order, terms)? {
+            let estimate = client
+                .estimate_futures_margin(peer, lots, terms, reference)
+                .await?;
+            working_surcharge = working_surcharge
+                .checked_add(estimate.sandbox_surcharge()?)
+                .context("working futures margin overflow")?;
+        }
     }
     Ok(ClassFunding {
+        working_surcharge,
         futures_surcharge,
         max_short_lots: scope.max_short_lots,
         delivery_scope: Some(scope),
@@ -3134,7 +3187,11 @@ fn verify_pending_cash(
     proposed = proposed
         .checked_add(funding.futures_surcharge)
         .context("futures order reserve overflow")?;
-    let mut required = proposed;
+    // A peer may already be covered by the broker block. Count it
+    // against total funds without debiting the free wallet twice.
+    let mut required = proposed
+        .checked_add(funding.working_surcharge)
+        .context("working futures reserve overflow")?;
     let mut includes_purchase = false;
 
     // The guarantee covers both held contracts and working lots. Never
@@ -4058,7 +4115,7 @@ mod tests {
         let proposed = requirement(revised);
         let other = requirement(journal.order(target).unwrap());
         let money = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
-        let check = |target, total, locked| {
+        let check_budget = |target, total, locked, working_surcharge| {
             let wallet = AccountBalance::new(money(total), money(locked), money(total - locked));
             verify_group_cash(
                 &journal,
@@ -4071,12 +4128,32 @@ mod tests {
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
+                    working_surcharge,
                     futures_surcharge: Decimal::ZERO,
                     margin_per_lot: margin,
                 },
             )
         };
+        let check = |target, total, locked| check_budget(target, total, locked, Decimal::ZERO);
         let total = proposed + other + margin.unwrap_or_default() * holdings;
+
+        if margin.is_some() {
+            let remaining = working_futures(&journal, Some(target), revised, terms).unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0].0.request_id(), peer);
+            assert_eq!(remaining[0].1, 1);
+            assert_eq!(
+                working_futures(&journal, None, revised, terms)
+                    .unwrap()
+                    .len(),
+                2
+            );
+            let extra = Decimal::from(47);
+            let block = total + extra - proposed;
+            check_budget(Some(target), total + extra, block, extra).unwrap();
+            let short = total + extra - Decimal::new(1, 9);
+            assert!(check_budget(Some(target), short, short - proposed, extra).is_err());
+        }
         check(Some(target), total, Decimal::ZERO).unwrap();
 
         if partial && margin.is_some() {
@@ -4227,6 +4304,7 @@ mod tests {
                         balances: &balances,
                         holdings,
                         max_short_lots: None,
+                        working_surcharge: Decimal::ZERO,
                         futures_surcharge: Decimal::ZERO,
                         margin_per_lot: None,
                     },
@@ -4308,6 +4386,7 @@ mod tests {
                     balances: &balances,
                     holdings: Decimal::from(held),
                     max_short_lots: cap,
+                    working_surcharge: Decimal::ZERO,
                     futures_surcharge: Decimal::ZERO,
                     margin_per_lot: order.opens_short().then_some(Decimal::from(150)),
                 },
@@ -4363,6 +4442,7 @@ mod tests {
                     balances: &balances,
                     holdings: -Decimal::ONE,
                     max_short_lots: cap,
+                    working_surcharge: Decimal::ZERO,
                     futures_surcharge: Decimal::ZERO,
                     margin_per_lot: Some(Decimal::from(150)),
                 },
@@ -4443,6 +4523,7 @@ mod tests {
                     holdings: Decimal::ZERO,
                     max_short_lots: Some(2),
                     margin_per_lot: Some(Decimal::from(150)),
+                    working_surcharge: Decimal::ZERO,
                     futures_surcharge: Decimal::from(100),
                 },
                 pending,
@@ -4508,6 +4589,7 @@ mod tests {
                     max_short_lots: None,
                     balances: &[wallet],
                     holdings,
+                    working_surcharge: Decimal::ZERO,
                     futures_surcharge: Decimal::ZERO,
                     margin_per_lot: Some(Decimal::from(150)),
                 },
@@ -6723,6 +6805,7 @@ mod tests {
                 max_short_lots: None,
                 balances: &balances,
                 holdings: Decimal::ZERO,
+                working_surcharge: Decimal::ZERO,
                 futures_surcharge: Decimal::ZERO,
                 margin_per_lot: None,
             };
