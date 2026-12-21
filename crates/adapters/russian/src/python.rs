@@ -1274,6 +1274,27 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Read native fills since account opening from independently reconciled orders and operations.
+    /// Include every traded listing and use a quiet account with no orders or stops.
+    #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn delivery_fill_reports<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .delivery_fill_reports(&account, &provider.universe, max_age_ns, max_pages)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Return RUB and delivery balances plus native positions from the same inventory.
     /// The provider must cover all nonzero holdings and delivery wallets.
     #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]

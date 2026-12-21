@@ -393,6 +393,14 @@ class TBankHistoryClient:
     def bond_accrual_snapshot(
         self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
     ) -> typing.Awaitable[str]: ...
+    def delivery_fill_reports(
+        self,
+        account: str,
+        provider: TBankInstrumentProvider,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[list[model.FillReport]]: ...
     def delivery_snapshot(
         self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...
     ) -> typing.Awaitable[tuple[list[model.AccountBalance], list[model.PositionStatusReport]]]: ...

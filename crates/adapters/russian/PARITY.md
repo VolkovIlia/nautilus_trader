@@ -3213,6 +3213,33 @@ opening order that matches the broker report. The execution client rechecks
 ownership when modifying the order. The original reduce-only flag remains
 unchanged. A reduce-only sale cannot be enlarged.
 
+For a quiet account, use `TBankClient::delivery_fill_reports` in Rust or
+`TBankHistoryClient.delivery_fill_reports` in Python to read native
+`FillReport` objects from account opening. Include the listings for all
+executions, even if the positions have since closed.
+
+```python
+fills = await client.delivery_fill_reports(
+    account, provider, max_age_ns=60_000_000_000, max_pages=10
+)
+for fill in fills:
+    print(fill.instrument_id, fill.last_qty, fill.last_px, fill.commission)
+```
+
+This read requires at least one configured currency or metal. The client
+compares two reads of executed operations with the broker's order states,
+settlement cash and current holdings. It uses broker request IDs for the
+client order IDs. Prices in the resulting fills use exchange quote nominals,
+and quantities are native units. The broker commission for an operation is
+allocated across its trades by quantity. Output is ordered by execution
+time, instrument and trade ID. Reading these reports does not assign
+strategy ownership or write orders into a running node.
+
+Missing order history, unsupported cash flows, inconsistent commissions,
+working orders, stops or blocked balances prevent a complete result.
+The time budget applies to the whole request and each operation scan is
+limited to the supplied number of pages.
+
 For a read-only estimate of a currency or metal limit, use
 `TBankClient::preview_delivery_order` in Rust with `OrderFunding::OwnFunds`
 or the Python method below. Supply whole lots and the exchange price per

@@ -338,7 +338,7 @@ impl TBankClient {
         .context("delivery preview timed out")?
     }
 
-    async fn require_quiet_delivery_account(&self, account: &str) -> anyhow::Result<()> {
+    pub(crate) async fn require_quiet_delivery_account(&self, account: &str) -> anyhow::Result<()> {
         self.account_no_stops(account).await?;
         anyhow::ensure!(
             reconciliation::active_requests(self, account)

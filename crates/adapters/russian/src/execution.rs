@@ -1276,30 +1276,17 @@ impl SandboxOrderClient {
         let mut requests = std::collections::HashSet::new();
 
         for execution in &history.executions {
-            let mut query = serde_json::json!({
-                "accountId": self.journal.account(),
-                "orderId": execution.operation_id,
-                "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
-            });
+            let query = execution.order_query(self.journal.account(), self.client.environment())?;
 
-            if self.client.environment() == Environment::Production {
-                let trade = execution
-                    .trades
-                    .first()
-                    .context("missing historical trade timestamp")?;
-                query["orderDate"] = serde_json::json!(trade.at.to_datetime_utc().to_string());
-                if execution.bond_cash.is_some() {
-                    query["priceType"] = serde_json::json!("PRICE_TYPE_CURRENCY");
-
-                    if let Some(request) = self.journal.request_for_venue(&execution.operation_id)
-                        && let Some(matched) = self.journal.matched_costs(request)
-                    {
-                        anyhow::ensure!(
-                            matched.bond_cash == execution.bond_cash,
-                            "bond cash and accrued interest changed after execution"
-                        );
-                    }
-                }
+            if self.client.environment() == Environment::Production
+                && execution.bond_cash.is_some()
+                && let Some(request) = self.journal.request_for_venue(&execution.operation_id)
+                && let Some(matched) = self.journal.matched_costs(request)
+            {
+                anyhow::ensure!(
+                    matched.bond_cash == execution.bond_cash,
+                    "bond cash and accrued interest changed after execution"
+                );
             }
             let raw = self.client.order_state(query).await?;
             let instrument = by_id

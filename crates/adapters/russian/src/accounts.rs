@@ -9,7 +9,7 @@ use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     financial::ExactMoney,
     identifiers::{AccountId, InstrumentId},
-    reports::PositionStatusReport,
+    reports::{FillReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 use crate::{
     class_recovery::ClassReservation,
     common::segment,
+    history_recovery,
     provider::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument},
-    tbank::{Quotation, TBankClient, integer},
+    reconciliation,
+    tbank::{Environment, Quotation, TBankClient, integer},
 };
 
 /// Explicit receipt window, not a venue-effective account timestamp.
@@ -491,7 +493,7 @@ fn verify_class_wallets(
 
 // A broker wallet is fungible across boards. Never attribute it to a
 // listing from its symbol, or use the settlement currency as delivery.
-fn delivery_asset(item: &VerifiedInstrument) -> anyhow::Result<Currency> {
+pub(crate) fn delivery_asset(item: &VerifiedInstrument) -> anyhow::Result<Currency> {
     let source = &item.source["instrument"];
     anyhow::ensure!(
         item.manifest.family == InstrumentFamily::Currency
@@ -999,7 +1001,7 @@ impl AccountObservation {
         Ok(units)
     }
 
-    fn delivery_snapshot(
+    pub(crate) fn delivery_snapshot(
         &self,
         account: AccountId,
         instruments: &[VerifiedInstrument],
@@ -1581,6 +1583,98 @@ impl TBankClient {
         let verified = universe.verify_all(self).await?;
         self.position_snapshot(account, &verified, None, max_age_ns)
             .await
+    }
+
+    /// Reconstruct native fills from account opening for a quiet delivery account.
+    /// Include listings for closed positions. Each execution requires a matching
+    /// broker order, including the original request identity and final commission.
+    ///
+    /// # Errors
+    /// Returns an error if history is incomplete, orders are active, balances
+    /// change, a broker read fails or the observation budget expires.
+    pub async fn delivery_fill_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let id = self.scoped_account(account)?;
+        universe.check_position_scope()?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
+            "invalid delivery history budget"
+        );
+        tokio::time::timeout(std::time::Duration::from_nanos(max_age_ns), async {
+            let access = self.account_access(account).await?;
+            let opened = access
+                .opened_at
+                .context("missing delivery account opening time")?;
+            let verified = universe.verify_all(self).await?;
+            anyhow::ensure!(
+                verified
+                    .iter()
+                    .any(|item| item.manifest.family == InstrumentFamily::Currency),
+                "missing delivery listing"
+            );
+            self.require_quiet_delivery_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let replay = |at, rows| {
+                history_recovery::replay_delivery(
+                    id,
+                    self.environment(),
+                    opened,
+                    at,
+                    rows,
+                    &before,
+                    &verified,
+                )
+            };
+            let at = now();
+            let rows =
+                reconciliation::account_operations(self, account, opened, at, max_pages).await?;
+            let mut history = replay(at, rows)?;
+            let by_id: HashMap<_, _> = verified
+                .iter()
+                .map(|item| (item.manifest.mapping.instrument, item))
+                .collect();
+
+            for execution in &history.executions {
+                let item = by_id
+                    .get(&execution.instrument_id)
+                    .context("missing delivery history instrument")?;
+                let query = execution.order_query(account, self.environment())?;
+                let production = self.environment() == Environment::Production;
+                let raw = self.order_state(query).await?;
+                let order =
+                    history_recovery::verify_order(execution, item, raw, production, false)?;
+                history.orders.insert(execution.operation_id.clone(), order);
+            }
+            let end = now();
+            let rows =
+                reconciliation::account_operations(self, account, opened, end, max_pages).await?;
+            history.verify_replay(&replay(end, rows)?)?;
+            let withdrawal = self.account_withdrawal(account).await?;
+            let after = self.account_observation(account, &verified).await?;
+            self.require_quiet_delivery_account(account).await?;
+            let last = self.account_access(account).await?;
+            let as_of = now();
+            access.window.validate(as_of, max_age_ns, max_age_ns)?;
+            last.window.validate(as_of, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                access.opened_at == last.opened_at
+                    && access.full_access == last.full_access
+                    && access.window.received_at <= before.positions_window.started_at
+                    && before.portfolio_window.received_at <= at
+                    && end <= after.positions_window.started_at
+                    && after.portfolio_window.received_at <= last.window.started_at,
+                "delivery account access or chronology changed"
+            );
+            withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
+            history.delivery_fill_reports(id, &verified)
+        })
+        .await
+        .context("delivery fill history timed out")?
     }
 
     /// Return RUB and delivery balances alongside the positions from the same

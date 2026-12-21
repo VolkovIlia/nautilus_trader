@@ -15,7 +15,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     position::Position,
-    reports::{ExecutionFillFact, FillCommission, OrderStatusReport},
+    reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
     types::{Currency, Money as NativeMoney, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -27,7 +27,7 @@ use crate::{
     accounts::AccountObservation,
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::BondTradeCash,
-    tbank::{Quotation, integer},
+    tbank::{Environment, Quotation, integer},
 };
 
 /// A broker-reported spot execution. Costs are retained at operation scope.
@@ -51,6 +51,33 @@ pub struct HistoricalSpotExecution {
     pub trades: Vec<HistoricalSpotTrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bond_cash: Option<BondTradeCash>,
+}
+
+impl HistoricalSpotExecution {
+    pub(crate) fn order_query(
+        &self,
+        account: &str,
+        environment: Environment,
+    ) -> anyhow::Result<Value> {
+        let mut query = serde_json::json!({
+            "accountId": account,
+            "orderId": self.operation_id,
+            "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
+        });
+
+        if environment == Environment::Production {
+            let trade = self
+                .trades
+                .first()
+                .context("missing historical trade timestamp")?;
+            query["orderDate"] = serde_json::json!(trade.at.to_datetime_utc().to_string());
+
+            if self.bond_cash.is_some() {
+                query["priceType"] = serde_json::json!("PRICE_TYPE_CURRENCY");
+            }
+        }
+        Ok(query)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -625,6 +652,62 @@ impl ReconciledSpotHistory {
         Ok(facts)
     }
 
+    // Operation and order amounts are per native unit. Convert delivery
+    // prices to exchange quotes only after verifying the original cash ledger.
+    pub(crate) fn delivery_fill_reports(
+        mut self,
+        account: AccountId,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let mut precision = HashMap::new();
+
+        for item in instruments {
+            let mapping = &item.manifest.mapping;
+            precision.insert(
+                mapping.instrument,
+                (mapping.size_precision, mapping.price_precision),
+            );
+
+            if item.manifest.family != InstrumentFamily::Currency {
+                continue;
+            }
+            let asset = crate::accounts::delivery_asset(item)?;
+            let nominal =
+                crate::live_instruments::money(&item.source["instrument"]["nominal"], asset)?;
+            let nominal = i128::try_from(nominal).context("invalid delivery quote nominal")?;
+
+            for execution in self
+                .executions
+                .iter_mut()
+                .filter(|row| row.instrument_id == mapping.instrument)
+            {
+                for trade in &mut execution.trades {
+                    trade.price_nanos = trade
+                        .price_nanos
+                        .checked_mul(nominal)
+                        .context("delivery quote overflow")?;
+                    let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
+                    anyhow::ensure!(
+                        mapping.lot_size > 0
+                            && trade.units % i64::from(mapping.lot_size) == 0
+                            && item.min_price_increment > Decimal::ZERO
+                            && price.checked_rem(item.min_price_increment) == Some(Decimal::ZERO),
+                        "historical delivery trade outside quote or lot grid"
+                    );
+                }
+            }
+        }
+        self.opening_facts(account, |execution| {
+            precision
+                .get(&execution.instrument_id)
+                .copied()
+                .context("missing historical instrument precision")
+        })?
+        .into_iter()
+        .map(|(fact, _)| fact.into_final_report())
+        .collect()
+    }
+
     pub(crate) fn opening_execution_facts(
         &self,
         account: AccountId,
@@ -1085,7 +1168,7 @@ pub(crate) fn replay(
         operations,
         inventory,
         instruments,
-        false,
+        ReplayScope::Spot,
     )
 }
 
@@ -1104,7 +1187,34 @@ pub(crate) fn replay_production(
         operations,
         inventory,
         instruments,
-        true,
+        ReplayScope::Production,
+    )
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReplayScope {
+    Spot,
+    Production,
+    Delivery(AccountId, Environment),
+}
+
+pub(crate) fn replay_delivery(
+    id: AccountId,
+    environment: Environment,
+    opened_at: UnixNanos,
+    as_of: UnixNanos,
+    operations: Vec<Value>,
+    inventory: &AccountObservation,
+    instruments: &[VerifiedInstrument],
+) -> anyhow::Result<ReconciledSpotHistory> {
+    replay_spot_history(
+        id.get_issuers_id(),
+        opened_at,
+        as_of,
+        operations,
+        inventory,
+        instruments,
+        ReplayScope::Delivery(id, environment),
     )
 }
 
@@ -1129,8 +1239,13 @@ fn replay_spot_history(
     operations: Vec<Value>,
     inventory: &AccountObservation,
     instruments: &[VerifiedInstrument],
-    production: bool,
+    scope: ReplayScope,
 ) -> anyhow::Result<ReconciledSpotHistory> {
+    let production = matches!(
+        scope,
+        ReplayScope::Production | ReplayScope::Delivery(_, Environment::Production)
+    );
+    let delivery = matches!(scope, ReplayScope::Delivery(..));
     anyhow::ensure!(
         inventory.account == account,
         "history inventory account mismatch"
@@ -1146,6 +1261,7 @@ fn replay_spot_history(
         by_id.len() == instruments.len(),
         "duplicate history instrument ID"
     );
+    let verified_scope = instruments;
     let instrument_count = instruments.len();
     let instruments: HashMap<_, _> = instruments
         .iter()
@@ -1294,7 +1410,8 @@ fn replay_spot_history(
             matches!(
                 verified.manifest.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund
-            ) || bond_nominal.is_some(),
+            ) || bond_nominal.is_some()
+                || delivery && verified.manifest.family == InstrumentFamily::Currency,
             "unsupported historical cash instrument"
         );
         anyhow::ensure!(
@@ -1426,8 +1543,24 @@ fn replay_spot_history(
     }
     anyhow::ensure!(fees.is_empty(), "historical fee has no matching execution");
     positions.retain(|_, units| !units.is_zero());
-    inventory.verify_positions(&positions)?;
-    inventory.recovery_cash_balance(cash_nanos)?;
+
+    if let ReplayScope::Delivery(id, _) = scope {
+        let (balances, reports) = inventory.delivery_snapshot(id, verified_scope)?;
+        let observed: HashMap<_, _> = reports
+            .into_iter()
+            .filter(|row| !row.signed_decimal_qty.is_zero())
+            .map(|row| (row.instrument_id, row.signed_decimal_qty))
+            .collect();
+        anyhow::ensure!(
+            positions == observed
+                && balances[0].total.as_decimal()
+                    == Decimal::try_from_i128_with_scale(cash_nanos, 9)?,
+            "delivery history differs from custody or settlement cash"
+        );
+    } else {
+        inventory.verify_positions(&positions)?;
+        inventory.recovery_cash_balance(cash_nanos)?;
+    }
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     dividends.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
@@ -1886,6 +2019,141 @@ mod tests {
             }),
         ];
         (start, end, verified, inventory, operations)
+    }
+
+    #[rstest::rstest]
+    #[case("cny", 1000, 1, 100_000_000, 10)]
+    #[case("kzt", 10000, 100, 10_000_000, 100)]
+    #[case("xau", 1, 1, 0, 10000)]
+    fn delivery_history_verifies_mixed_custody_and_native_quotes(
+        #[case] code: &str,
+        #[case] lot: u32,
+        #[case] nominal: u32,
+        #[case] nano: i64,
+        #[case] quote_kopecks: i64,
+    ) {
+        use crate::accounts::ReportedCurrency;
+
+        let (start, end, stock, mut inventory, mut rows) = spot_fixture();
+        let id = AccountId::from("TBANK_SANDBOX-account");
+        let mut asset = stock.clone();
+        asset.manifest.mapping.instrument = "ASSET-CETS.MOEX".parse().unwrap();
+        asset.manifest.mapping.uid = "asset".into();
+        asset.manifest.mapping.lot_size = lot;
+        asset.manifest.position_uid = "asset-position".into();
+        asset.manifest.family = InstrumentFamily::Currency;
+        asset.source = json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":nominal.to_string()}}});
+        let instruments = [stock, asset];
+        inventory.money[0].amount_nanos = 794_000_000_000;
+        inventory.money.push(ExactMoney {
+            currency: code.to_ascii_uppercase().parse().unwrap(),
+            amount_nanos: i128::from(lot) * 1_000_000_000,
+        });
+        inventory.portfolio_rub = Some(("rub".into(), 0));
+        inventory.currency_rows = vec![
+            ReportedCurrency {
+                uid: "rub".into(),
+                position_uid: "rub-position".into(),
+                quantity: Decimal::from(794),
+            },
+            ReportedCurrency {
+                uid: "asset".into(),
+                position_uid: "asset-position".into(),
+                quantity: Decimal::from(lot),
+            },
+        ];
+        let mut buy = rows[1].clone();
+        buy["id"] = json!("delivery");
+        buy["instrumentUid"] = json!("asset");
+        buy["positionUid"] = json!("asset-position");
+        buy["quantity"] = json!(lot.to_string());
+        buy["quantityDone"] = json!(lot.to_string());
+        let trade = &mut buy["tradesInfo"]["trades"][0];
+        trade["quantity"] = json!(lot.to_string());
+        trade["price"] =
+            json!({"currency":"rub","units":if nano == 0 {"100"} else {"0"},"nano":nano});
+        let mut fee = rows[2].clone();
+        fee["id"] = json!("asset-fee");
+        fee["parentOperationId"] = json!("delivery");
+        rows.extend([buy, fee]);
+        let read = |rows, inventory| {
+            replay_delivery(
+                id,
+                Environment::Sandbox,
+                start,
+                end,
+                rows,
+                inventory,
+                &instruments,
+            )
+        };
+        let mut history = read(rows.clone(), &inventory).unwrap();
+        assert_eq!(history.positions.len(), 2);
+        assert!(
+            history
+                .clone()
+                .delivery_fill_reports(id, &instruments)
+                .is_err()
+        );
+        assert!(
+            replay(
+                "account",
+                start,
+                end,
+                rows.clone(),
+                &inventory,
+                &instruments
+            )
+            .is_err()
+        );
+
+        for execution in &history.executions {
+            let item = instruments
+                .iter()
+                .find(|i| i.manifest.mapping.instrument == execution.instrument_id)
+                .unwrap();
+            let state = json!({
+                "orderId":execution.operation_id,"orderRequestId":format!("request-{}",execution.operation_id),
+                "orderType":"ORDER_TYPE_LIMIT","orderDate":"2026-01-02T10:00:00Z",
+                "instrumentUid":item.manifest.mapping.uid,"direction":"ORDER_DIRECTION_BUY",
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsExecuted":"1","lotsRequested":"1",
+                "executedOrderPrice":{"currency":"rub","units":"100"},"executedCommission":{"currency":"rub","units":"3"}
+            });
+            let order = verify_order(execution, item, state.clone(), false, false).unwrap();
+            let mut changed = state;
+            changed["executedCommission"]["nano"] = json!(1);
+            assert!(verify_order(execution, item, changed, false, false).is_err());
+            history.orders.insert(execution.operation_id.clone(), order);
+        }
+        let fills = history
+            .clone()
+            .delivery_fill_reports(id, &instruments)
+            .unwrap();
+        assert_eq!(fills.len(), 2);
+        let report = fills
+            .iter()
+            .find(|f| f.instrument_id == instruments[1].manifest.mapping.instrument)
+            .unwrap();
+        assert_eq!(report.last_qty.as_decimal(), Decimal::from(lot));
+        assert_eq!(report.last_px.as_decimal(), Decimal::new(quote_kopecks, 2));
+        assert_eq!(report.commission.as_decimal(), Decimal::from(3));
+        assert_eq!(
+            report.client_order_id,
+            Some(ClientOrderId::from("request-delivery"))
+        );
+        let mut invalid = instruments.clone();
+        invalid[1].min_price_increment = Decimal::from(3);
+        assert!(history.delivery_fill_reports(id, &invalid).is_err());
+        let mut changed = inventory.clone();
+        changed.money[0].amount_nanos += 1;
+        changed.currency_rows[0].quantity += Decimal::new(1, 9);
+        assert!(read(rows.clone(), &changed).is_err());
+        let mut changed = inventory.clone();
+        changed.money[1].amount_nanos += 1_000_000_000;
+        changed.currency_rows[1].quantity += Decimal::ONE;
+        assert!(read(rows.clone(), &changed).is_err());
+        rows[4]["parentOperationId"] = json!("buy");
+        assert!(read(rows, &inventory).is_err());
     }
 
     #[cfg(feature = "python")]
