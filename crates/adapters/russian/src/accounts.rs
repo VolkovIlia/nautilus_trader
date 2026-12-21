@@ -1259,39 +1259,48 @@ impl WithdrawalObservation {
         Ok(after.delivery_rub_balance()?.free)
     }
 
+    // WithdrawLimits reports totals including reservations. Match the exact
+    // native balances that will be published, without crediting blocked funds.
     pub(crate) fn verify_delivery_reservations(
         &self,
-        inventory: &AccountObservation,
-        asset: Currency,
-        at: UnixNanos,
+        balances: &[AccountBalance],
+        earliest: UnixNanos,
+        latest: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<()> {
-        self.window.validate(at, max_age_ns, max_age_ns)?;
+        self.window.validate(latest, max_age_ns, max_age_ns)?;
         let rub = Currency::RUB();
+        let currencies: HashSet<_> = balances.iter().map(|b| b.currency).collect();
         anyhow::ensure!(
-            inventory.portfolio_window.received_at <= self.window.started_at
+            earliest <= self.window.started_at
+                && balances.len() >= 2
+                && currencies.len() == balances.len()
+                && currencies.contains(&rub)
+                && self.money.iter().any(|row| row.currency == rub)
                 && self.guarantee.iter().all(|row| row.amount_nanos == 0)
                 && self
                     .money
                     .iter()
                     .chain(&self.blocked)
-                    .all(|row| row.currency == rub || row.currency == asset),
+                    .all(|row| currencies.contains(&row.currency)),
             "unexpected delivery withdrawal scope or chronology"
         );
         let amount = |rows: &[ExactMoney], currency| {
-            rows.iter()
+            let nanos = rows
+                .iter()
                 .find(|row| row.currency == currency)
-                .map_or(0, |row| row.amount_nanos)
+                .map_or(0, |row| row.amount_nanos);
+            Decimal::try_from_i128_with_scale(nanos, 9)
         };
 
-        for currency in [rub, asset] {
-            let free = amount(&inventory.money, currency);
-            let locked = amount(&inventory.blocked_money, currency);
+        for balance in balances {
+            let total = amount(&self.money, balance.currency)?;
+            let locked = amount(&self.blocked, balance.currency)?;
             anyhow::ensure!(
-                free >= 0
-                    && locked >= 0
-                    && locked == amount(&self.blocked, currency)
-                    && free.checked_add(locked) == Some(amount(&self.money, currency)),
+                total >= locked
+                    && balance.total.as_decimal() == total
+                    && balance.locked.as_decimal() == locked
+                    && total.checked_sub(locked) == Some(balance.free.as_decimal()),
                 "delivery Positions and WithdrawLimits mismatch"
             );
         }
@@ -1575,7 +1584,8 @@ impl TBankClient {
     }
 
     /// Return RUB and delivery balances alongside the positions from the same
-    /// verified inventory. Balances follow provider order after RUB. This is
+    /// verified inventory and independent withdrawal limits. Balances follow
+    /// provider order after RUB. This is
     /// a custody observation and does not authorize spending or order entry.
     ///
     /// # Errors
@@ -1601,9 +1611,18 @@ impl TBankClient {
                     .any(|item| item.manifest.family == InstrumentFamily::Currency),
                 "missing delivery listing"
             );
-            self.converged_inventory(account, &verified, max_age_ns)
-                .await?
-                .delivery_snapshot(id, &verified)
+            let before = self.account_observation(account, &verified).await?;
+            let withdrawal = self.account_withdrawal(account).await?;
+            let after = self.account_observation(account, &verified).await?;
+            before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+            let snapshot = after.delivery_snapshot(id, &verified)?;
+            withdrawal.verify_delivery_reservations(
+                &snapshot.0,
+                before.portfolio_window.received_at,
+                after.positions_window.started_at,
+                max_age_ns,
+            )?;
+            Ok(snapshot)
         })
         .await
         .context("delivery snapshot timed out")?
@@ -2223,6 +2242,90 @@ mod tests {
         assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
         assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
+    #[rstest::rstest]
+    #[case("money", 0)]
+    #[case("money", 1)]
+    #[case("money", 2)]
+    #[case("blocked", 0)]
+    #[case("blocked", 1)]
+    fn mixed_delivery_recovery_checks_every_withdrawal_component(
+        #[case] field: &str,
+        #[case] index: usize,
+    ) {
+        let listing = |code: &str, ticker: &str, lot| {
+            let (mut asset, _) = crate::orders::tests::fixture();
+            asset.manifest.family = InstrumentFamily::Currency;
+            asset.manifest.mapping.instrument = format!("{ticker}-CETS.MOEX").parse().unwrap();
+            asset.manifest.mapping.lot_size = lot;
+            asset.manifest.mapping.uid = code.into();
+            asset.manifest.position_uid = format!("pos-{code}");
+            asset.manifest.ticker = ticker.into();
+            asset.source =
+                json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":"1"}}});
+            asset
+        };
+        let instruments = [
+            listing("xau", "GLDRUB_TOM", 1),
+            listing("cny", "CNYRUB_TOM", 1000),
+            listing("xag", "SLVRUB_TOM", 100),
+        ];
+        let blocked = json!([{"currency":"cny","units":"1000"},{"currency":"rub","units":"6","nano":450_000_000}]);
+        let inventory = decode(
+            "a",
+            json!({"accountId":"a","money":[
+                {"currency":"xau","units":"2"},{"currency":"rub","units":"93","nano":550_000_001}
+            ],"blocked":blocked}),
+            json!({"accountId":"a","positions":[
+                {"instrumentUid":"cny","positionUid":"pos-cny","instrumentType":"currency","ticker":"CNYRUB_TOM",
+                 "quantity":{"units":"1000"},"blockedLots":{"units":"1"}},
+                {"instrumentUid":"rub","positionUid":"pos-rub","instrumentType":"currency","ticker":"RUB000UTSTOM",
+                 "quantity":{"units":"100","nano":1},"blockedLots":{"units":"6","nano":450_000_000}},
+                {"instrumentUid":"xau","positionUid":"pos-xau","instrumentType":"currency","ticker":"GLDRUB_TOM",
+                 "quantity":{"units":"2"}}
+            ]}),
+            &instruments, (window(5,6),window(6,7)),
+        ).unwrap();
+        let (balances, reports) = inventory
+            .delivery_snapshot(AccountId::from("TBANK_SANDBOX-a"), &instruments)
+            .unwrap();
+        assert_eq!(reports[0].signed_decimal_qty, Decimal::TWO);
+        assert_eq!(reports[1].signed_decimal_qty, Decimal::from(1000));
+        assert_eq!(balances[2].free.as_decimal(), Decimal::ZERO);
+        assert_eq!(balances[3].total.as_decimal(), Decimal::ZERO);
+        let value = json!({"money":[
+            {"currency":"rub","units":"100","nano":1},
+            {"currency":"cny","units":"1000"},
+            {"currency":"xau","units":"2"}
+        ],"blocked":blocked});
+        let check = |value, receipt| {
+            WithdrawalObservation::decode(value, receipt)?.verify_delivery_reservations(
+                &balances,
+                3.into(),
+                inventory.positions_window.started_at,
+                5,
+            )
+        };
+        check(value.clone(), window(3, 5)).unwrap();
+        assert!(check(value.clone(), window(2, 4)).is_err());
+        assert!(check(value.clone(), window(4, 6)).is_err());
+        let mut changed = value.clone();
+        let nanos = changed[field][index]["nano"].as_i64().unwrap_or_default();
+        changed[field][index]["nano"] = json!(nanos + 1);
+        assert!(check(changed, window(3, 5)).is_err());
+        let mut missing = value.clone();
+        missing[field].as_array_mut().unwrap().remove(index);
+        assert!(check(missing, window(3, 5)).is_err());
+        let mut extra = value.clone();
+        extra[field]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"currency":"usd","units":"1"}));
+        assert!(check(extra, window(3, 5)).is_err());
+        let mut guaranteed = value;
+        guaranteed["blockedGuarantee"] = json!([{"currency":"rub","nano":1}]);
+        assert!(check(guaranteed, window(3, 5)).is_err());
+    }
+
     #[rstest::rstest]
     #[case("cny", "CNYRUB_TOM", 1000)]
     #[case("kzt", "KZTRUB_TOM", 10000)]

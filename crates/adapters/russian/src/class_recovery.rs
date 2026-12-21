@@ -889,6 +889,11 @@ impl ClassScope {
                 );
             }
         }
+        let withdrawal = if self.asset_wallet.is_some() {
+            Some(owner.withdrawal_observation().await?)
+        } else {
+            None
+        };
         let after = client
             .class_observation(owner.journal().account(), verified, reservation)
             .await?;
@@ -914,12 +919,6 @@ impl ClassScope {
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
 
-        if let ClassReservation::Deliver { asset, .. } = reservation {
-            owner
-                .withdrawal_observation()
-                .await?
-                .verify_delivery_reservations(&after, asset, clock(), self.max_age_ns)?;
-        }
         let guarantee = if self.verified.manifest.family == InstrumentFamily::Future {
             Some(
                 owner
@@ -955,6 +954,15 @@ impl ClassScope {
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = self.verify_inventory(&after, cash, units, guarantee, reservation)?;
+
+        if let Some(withdrawal) = withdrawal {
+            withdrawal.verify_delivery_reservations(
+                &balances,
+                before.portfolio_window.received_at,
+                after.positions_window.started_at,
+                self.max_age_ns,
+            )?;
+        }
         let bond = if let Some(basis) = basis {
             let (remaining_dirty_basis, realized_net) = basis.totals;
             let last = fills.last().context("missing bond execution")?;
@@ -2116,7 +2124,12 @@ mod tests {
                 window(3, 4),
             )
             .unwrap()
-            .verify_delivery_reservations(&inventory, asset, 5.into(), 5)
+            .verify_delivery_reservations(
+                &balances,
+                inventory.portfolio_window.received_at,
+                5.into(),
+                5,
+            )
         };
         check("2000").unwrap();
         assert!(check("1000").is_err());

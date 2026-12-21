@@ -3180,7 +3180,11 @@ Live execution still reconciles reservations and operations separately.
 
 For delivery accounts, Rust and Python also expose `delivery_snapshot`.
 It returns native balances and position reports from the same two verified
-inventory reads. RUB comes first, followed by delivery wallets in provider
+inventory reads. Between those reads, WithdrawLimits must independently
+confirm the total and locked amount of every configured wallet. Missing
+zero asset rows are allowed. The RUB total must be explicit, and an unknown
+withdrawal currency or a nonzero guarantee prevents publication.
+RUB comes first, followed by delivery wallets in provider
 order. A flat currency or metal has a zero balance. Non-delivery instruments
 appear only in the position reports. A blocked quantity contributes to the
 total position once, and remains separate from free units in the balance.
@@ -3188,7 +3192,9 @@ For currencies and metals the broker may express portfolio blocks in lots.
 The client accepts the reported value or its whole-lot conversion only when
 it agrees with the independent native quantity in Positions. Sandbox sales
 also reconcile the RUB commission block against the remaining limit quantity
-and verify both wallet totals and blocks against WithdrawLimits.
+and verify both wallet totals and blocks against WithdrawLimits. The
+sandbox class execution client also performs this independent check for
+purchases and when recovering delivery balances without working orders.
 
 ```python
 balances, reports = await client.delivery_snapshot(account, provider)
