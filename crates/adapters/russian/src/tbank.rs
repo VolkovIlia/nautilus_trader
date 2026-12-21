@@ -1436,6 +1436,19 @@ impl TBankClient {
         .await
     }
 
+    pub(crate) async fn batch_trade_stream(
+        &self,
+        mappings: Vec<crate::market::MarketMapping>,
+    ) -> anyhow::Result<crate::market_stream::BatchTradeStream> {
+        crate::market_stream::BatchTradeStream::connect(
+            self.environment,
+            self.token.clone(),
+            mappings,
+            self.timeout_secs,
+        )
+        .await
+    }
+
     pub(crate) async fn private_trades(
         &self,
         account: String,

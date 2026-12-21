@@ -278,6 +278,17 @@ struct Gate {
     last: Option<UnixNanos>,
     failed: bool,
 }
+fn ensure_single_payload(r: &wire::Response) -> anyhow::Result<()> {
+    let count = usize::from(r.candle_ack.is_some())
+        + usize::from(r.trade_ack.is_some())
+        + usize::from(r.candle.is_some())
+        + usize::from(r.trade.is_some())
+        + usize::from(r.ping.is_some());
+    anyhow::ensure!(count == 1, "unexpected or ambiguous stream response");
+
+    Ok(())
+}
+
 impl Gate {
     fn new(selection: Selection) -> Self {
         Self {
@@ -316,12 +327,7 @@ impl Gate {
         r: wire::Response,
         received: UnixNanos,
     ) -> anyhow::Result<Option<MarketObservation>> {
-        let count = usize::from(r.candle_ack.is_some())
-            + usize::from(r.trade_ack.is_some())
-            + usize::from(r.candle.is_some())
-            + usize::from(r.trade.is_some())
-            + usize::from(r.ping.is_some());
-        anyhow::ensure!(count == 1, "unexpected or ambiguous stream response");
+        ensure_single_payload(&r)?;
 
         if let Some(ping) = r.ping {
             if let Some(identity) = &self.identity {
@@ -456,6 +462,178 @@ impl Gate {
         }
     }
 }
+struct TradeRoutes {
+    gates: HashMap<String, Gate>,
+    stream_id: Option<String>,
+    sequence: u64,
+}
+
+impl TradeRoutes {
+    fn new(mappings: Vec<MarketMapping>) -> anyhow::Result<(Self, wire::Request)> {
+        let mut gates = HashMap::new();
+        let mut instruments = Vec::new();
+        anyhow::ensure!(!mappings.is_empty(), "empty trade subscription");
+
+        for mapping in mappings {
+            mapping.validate()?;
+            instruments.push(wire::TradeInstrument {
+                uid: mapping.uid.clone(),
+            });
+            anyhow::ensure!(
+                gates
+                    .insert(mapping.uid.clone(), Gate::new(Selection::Trades(mapping)))
+                    .is_none(),
+                "duplicate trade subscription UID"
+            );
+        }
+        let request = wire::Request {
+            candles: None,
+            trades: Some(wire::TradeRequest {
+                action: 1,
+                instruments,
+                source: EXCHANGE,
+                with_open_interest: false,
+            }),
+        };
+        Ok((
+            Self {
+                gates,
+                stream_id: None,
+                sequence: 0,
+            },
+            request,
+        ))
+    }
+
+    fn acknowledge(&mut self, ack: wire::TradeAck) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.stream_id.is_none() && ack.subscriptions.len() == self.gates.len(),
+            "unexpected trade batch acknowledgement"
+        );
+        let mut stream_id = None;
+
+        for member in ack.subscriptions {
+            anyhow::ensure!(
+                stream_id.get_or_insert_with(|| member.stream_id.clone()) == &member.stream_id,
+                "inconsistent trade stream identity"
+            );
+            let gate = self
+                .gates
+                .get_mut(&member.uid)
+                .context("unrequested trade subscription")?;
+            gate.accept(
+                wire::Response {
+                    trade_ack: Some(wire::TradeAck {
+                        source: ack.source,
+                        subscriptions: vec![member],
+                    }),
+                    ..Default::default()
+                },
+                UnixNanos::default(),
+            )?;
+        }
+        self.stream_id = stream_id;
+        Ok(())
+    }
+
+    fn accept(
+        &mut self,
+        mut response: wire::Response,
+        received: UnixNanos,
+    ) -> anyhow::Result<Option<TradeTick>> {
+        ensure_single_payload(&response)?;
+        if let Some(ack) = response.trade_ack.take() {
+            self.acknowledge(ack)?;
+            return Ok(None);
+        }
+
+        if let Some(ping) = response.ping {
+            anyhow::ensure!(
+                self.stream_id
+                    .as_ref()
+                    .is_none_or(|id| id == &ping.stream_id),
+                "market stream heartbeat mismatch"
+            );
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            self.stream_id.is_some(),
+            "trade arrived before batch acknowledgement"
+        );
+        let uid = &response
+            .trade
+            .as_ref()
+            .context("unexpected trade batch payload")?
+            .uid;
+        let gate = self.gates.get_mut(uid).context("unrequested trade UID")?;
+        let Some(MarketObservation::Trade(trade)) = gate.accept(response, received)? else {
+            anyhow::bail!("missing trade observation");
+        };
+        // One sequence per physical stream also distinguishes observations
+        // when a broker uses a common subscription ID for multiple UIDs.
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .context("trade sequence exhausted")?;
+        let identity = gate
+            .identity
+            .as_ref()
+            .context("missing trade subscription")?;
+        trade.to_tick(identity, self.sequence).map(Some)
+    }
+}
+
+pub(crate) struct BatchTradeStream {
+    stream: Streaming<wire::Response>,
+    routes: TradeRoutes,
+}
+
+impl BatchTradeStream {
+    pub(crate) async fn connect(
+        environment: Environment,
+        token: SecretString,
+        mappings: Vec<MarketMapping>,
+        timeout_secs: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!((1..=120).contains(&timeout_secs), "invalid stream timeout");
+        let timeout = Duration::from_secs(timeout_secs);
+        let (routes, request) = TradeRoutes::new(mappings)?;
+        let stream = open_stream(environment, token, request, timeout).await?;
+        let mut batch = Self { stream, routes };
+        tokio::time::timeout(timeout, async {
+            while batch.routes.stream_id.is_none() {
+                batch.receive().await?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("T-Bank trade batch acknowledgement timeout")??;
+        Ok(batch)
+    }
+
+    async fn receive(&mut self) -> anyhow::Result<Option<TradeTick>> {
+        let response = self
+            .stream
+            .message()
+            .await
+            .map_err(|status| stream_error(&status))?
+            .context(Interrupted)?;
+        let init = stream_init_time(response.trade.as_ref().and_then(|trade| trade.time)).await?;
+        self.routes.accept(response, init)
+    }
+
+    pub(crate) async fn next(&mut self) -> anyhow::Result<TradeTick> {
+        loop {
+            if let Some(tick) = tokio::time::timeout(Duration::from_secs(150), self.receive())
+                .await
+                .context(Interrupted)??
+            {
+                return Ok(tick);
+            }
+        }
+    }
+}
+
 impl AnonymousTrade {
     // This ID identifies a public feed observation, never a private execution.
     // Equal price, time and quantity can describe distinct exchange trades.
@@ -696,6 +874,7 @@ impl MarketStream {
 }
 #[cfg(test)]
 mod tests {
+    use nautilus_model::identifiers::InstrumentId;
     use prost::Message;
 
     use super::*;
@@ -795,6 +974,90 @@ mod tests {
             ..Default::default()
         }
     }
+    fn batch_routes() -> (TradeRoutes, wire::Response) {
+        let mut second = mapping();
+        second.uid = "second".into();
+        second.instrument = "GAZP.MOEX".parse().unwrap();
+        second.lot_size = 2;
+        let (routes, request) = TradeRoutes::new(vec![mapping(), second]).unwrap();
+        assert_eq!(request.trades.unwrap().instruments.len(), 2);
+        let mut ack = trade_ack();
+        let subs = &mut ack.trade_ack.as_mut().unwrap().subscriptions;
+        let mut other = subs[0].clone();
+        other.uid = "second".into();
+        subs.insert(0, other);
+        (routes, ack)
+    }
+
+    #[rstest::rstest]
+    fn trade_batch_keeps_separate_clocks_and_lots_with_shared_sequence() {
+        let (mut routes, ack) = batch_routes();
+        let received = 11_000_000_000_u64.into();
+        assert!(routes.accept(ack, received).unwrap().is_none());
+        let first = routes.accept(trade(), received).unwrap().unwrap();
+        assert_eq!(first.instrument_id, mapping().instrument);
+        assert_eq!(first.size.as_decimal(), Decimal::from(30));
+        let mut frame = trade();
+        let t = frame.trade.as_mut().unwrap();
+        t.uid = "second".into();
+        t.time.as_mut().unwrap().seconds = 9;
+        let second = routes.accept(frame.clone(), received).unwrap().unwrap();
+        assert_eq!(second.instrument_id, InstrumentId::from("GAZP.MOEX"));
+        assert_eq!(second.size.as_decimal(), Decimal::from(6));
+        assert_ne!(first.trade_id, second.trade_id);
+        let repeat = routes.accept(frame.clone(), received).unwrap().unwrap();
+        assert_ne!(second.trade_id, repeat.trade_id);
+        frame.trade.as_mut().unwrap().time.as_mut().unwrap().seconds = 8;
+        assert!(routes.accept(frame, received).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("missing")]
+    #[case("duplicate")]
+    #[case("unknown")]
+    #[case("stream")]
+    #[case("subscription")]
+    #[case("status")]
+    #[case("action")]
+    #[case("interest")]
+    #[case("source")]
+    #[case("ambiguous")]
+    fn trade_batch_requires_exact_acknowledgement(#[case] fault: &str) {
+        let (mut routes, mut frame) = batch_routes();
+        let ack = frame.trade_ack.as_mut().unwrap();
+        let subs = &mut ack.subscriptions;
+        match fault {
+            "missing" => subs.truncate(1),
+            "duplicate" => subs[1] = subs[0].clone(),
+            "unknown" => subs[1].uid = "unknown".into(),
+            "stream" => subs[1].stream_id = "other".into(),
+            "subscription" => subs[1].subscription_id.clear(),
+            "status" => subs[1].status = 0,
+            "action" => subs[1].action = 2,
+            "interest" => subs[1].with_open_interest = true,
+            "source" => ack.source = 0,
+            "ambiguous" => frame.trade = trade().trade,
+            _ => unreachable!(),
+        }
+        let received = 11_000_000_000_u64.into();
+        assert!(routes.accept(frame, received).is_err());
+        assert!(routes.accept(trade(), received).is_err());
+    }
+
+    #[rstest::rstest]
+    fn trade_batch_rejects_duplicate_requests_repeated_ack_and_foreign_data() {
+        assert!(TradeRoutes::new(vec![mapping(), mapping()]).is_err());
+        let received = 11_000_000_000_u64.into();
+        let (mut routes, ack) = batch_routes();
+        routes.accept(ack.clone(), received).unwrap();
+        assert!(routes.accept(ack, received).is_err());
+        let (mut routes, ack) = batch_routes();
+        routes.accept(ack, received).unwrap();
+        let mut frame = trade();
+        frame.trade.as_mut().unwrap().uid = "unknown".into();
+        assert!(routes.accept(frame, received).is_err());
+    }
+
     #[rstest::rstest]
     fn trades_preserve_equal_observations_and_refuse_before_ack() {
         let received = 11_000_000_000_u64.into();

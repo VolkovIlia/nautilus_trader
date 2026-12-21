@@ -2281,6 +2281,15 @@ a missing identical trade from a repeated one, or identify private fills.
 
 Use `subscribe_trades` and `unsubscribe_trades` with the T-Bank data client.
 The client publishes exchange trades as `TradeTick` after acknowledgement.
+A single Rust or Python strategy call with multiple distinct new instruments
+shares one stream per group of up to 16 instruments. The client still limits
+physical streams and polling tasks to 16 in total. Existing or unmapped
+subscriptions use individual acceptance. Each group requires an exact set
+of UID acknowledgements from one stream. Each UID retains its own timestamp
+and lot conversion. Observation numbers span the entire group.
+Unsubscribing one member stops local publication for that instrument.
+The server stream remains open until the last member leaves. A protocol
+failure stops the group and requires repair for each remaining member.
 Each `TBM-` identifier encodes a hash of the stream, subscription and
 observation number. It distinguishes equal observations within a session.
 It cannot identify a broker fill or deduplicate overlapping history across

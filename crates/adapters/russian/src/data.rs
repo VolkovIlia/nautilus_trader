@@ -1266,6 +1266,37 @@ impl DataClient for RussianHistoryDataClient {
             anyhow::bail!("MOEX ISS streaming is unsupported");
         };
         let client = client.clone();
+        // A new homogeneous batch can share one server stream. Preserve
+        // member-by-member acceptance for unmapped or existing subscriptions.
+        if cmd.instrument_ids.len() > 1
+            && let Ok(mappings) = cmd
+                .instrument_ids
+                .iter()
+                .map(|&id| self.market_mapping(id))
+                .collect::<anyhow::Result<Vec<_>>>()
+            && self.streams.can_group_trades(&mappings)
+        {
+            // Bound the number of instruments affected by a single failed stream.
+            const MAX_TRADE_BATCH: usize = 16;
+            let mut accepted = Vec::new();
+            let mut failure = None;
+
+            for group in mappings.chunks(MAX_TRADE_BATCH) {
+                match self.streams.subscribe_trade_batch(
+                    client.clone(),
+                    group.to_vec(),
+                    self.sender.clone(),
+                ) {
+                    Ok(()) => accepted.extend(group.iter().map(|mapping| mapping.instrument)),
+                    Err(e) => failure = Some(e),
+                }
+            }
+
+            if let Some(e) = failure {
+                return Err(SubscriptionError::instruments(accepted, e).into());
+            }
+            return Ok(());
+        }
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
             let mapping = self.market_mapping(id)?;
             self.streams

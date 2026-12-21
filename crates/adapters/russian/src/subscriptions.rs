@@ -10,7 +10,7 @@ pub(crate) mod snapshot;
 mod definitions;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Display,
     sync::{Arc, Mutex},
     time::Duration,
@@ -267,6 +267,10 @@ struct OwnedStream {
 
 impl OwnedStream {
     fn release(&self) {
+        self.release_member(true);
+    }
+
+    fn release_member(&self, last: bool) {
         // The worker holds the same lock while sending. Once release returns,
         // it cannot enqueue another message from this stream.
         let mut state = self
@@ -274,7 +278,10 @@ impl OwnedStream {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.state = Readiness::Released;
-        self.cancel.cancel();
+
+        if last {
+            self.cancel.cancel();
+        }
         drop(state);
         self.control.deregister();
     }
@@ -346,8 +353,9 @@ impl Subscriptions {
     }
 
     fn ensure_capacity(&self) -> anyhow::Result<()> {
+        let feed_tasks: HashSet<_> = self.feeds.values().map(|feed| feed.task.id()).collect();
         anyhow::ensure!(
-            self.streams.len() + self.feeds.len() + self.snapshots.len() < MAX_STREAMS
+            self.streams.len() + feed_tasks.len() + self.snapshots.len() < MAX_STREAMS
                 && self.tasks.len() < MAX_STREAMS,
             "stream capacity exhausted"
         );
@@ -501,6 +509,56 @@ impl Subscriptions {
         self.subscribe_feed(client, Selection::Candles(mapping, uid), recovery, sender)
     }
 
+    pub(crate) fn subscribe_trade_batch(
+        &mut self,
+        client: TBankClient,
+        mappings: Vec<MarketMapping>,
+        sender: EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        self.ensure_capacity()?;
+        let cancel = self.tasks.cancellation_token();
+        let mut members = Vec::new();
+        let mut publications = HashMap::new();
+
+        for mapping in &mappings {
+            let id = mapping.instrument;
+            let (control, publication) = self.publication(endpoint("trades", id), false);
+            publications.insert(id, Arc::clone(&publication));
+            members.push((id, control, publication));
+        }
+
+        let task = self.tasks.spawn_named(
+            "tbank-trade-batch",
+            run_trade_batch(client, mappings, sender, cancel.clone(), publications),
+        )?;
+
+        for (id, control, publication) in members {
+            self.feeds.insert(
+                Feed::Trades(id),
+                OwnedStream {
+                    depth: 0,
+                    cancel: cancel.clone(),
+                    publication,
+                    task: task.clone(),
+                    control,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_group_trades(&self, mappings: &[MarketMapping]) -> bool {
+        let mut ids = HashSet::new();
+        let mut uids = HashSet::new();
+        mappings.len() > 1
+            && mappings.iter().all(|mapping| {
+                mapping.validate().is_ok()
+                    && ids.insert(mapping.instrument)
+                    && uids.insert(&mapping.uid)
+                    && !self.feeds.contains_key(&Feed::Trades(mapping.instrument))
+            })
+    }
+
     pub(crate) fn subscribe_trades(
         &mut self,
         client: TBankClient,
@@ -576,7 +634,11 @@ impl Subscriptions {
 
     pub(crate) fn unsubscribe_trades(&mut self, instrument: InstrumentId) {
         if let Some(stream) = self.feeds.remove(&Feed::Trades(instrument)) {
-            stream.release();
+            let last = !self
+                .feeds
+                .values()
+                .any(|other| other.task.id() == stream.task.id());
+            stream.release_member(last);
         }
     }
 
@@ -665,6 +727,49 @@ async fn candle_pause(
     }
     let market = MarketMapping::from_bar(*mapping, uid)?;
     wait_for_exchange(client, &market).await
+}
+
+async fn run_trade_batch(
+    client: TBankClient,
+    mappings: Vec<MarketMapping>,
+    sender: EventSender<DataEvent>,
+    cancel: CancellationToken,
+    publications: HashMap<InstrumentId, Arc<Mutex<Publication>>>,
+) {
+    let run = async {
+        let mut stream = client.batch_trade_stream(mappings).await?;
+        let _sessions: Vec<_> = publications.values().filter_map(Session::open).collect();
+
+        loop {
+            let tick = stream.next().await?;
+            let publication = publications
+                .get(&tick.instrument_id)
+                .context("unmapped trade tick")?;
+            let mut state = publication
+                .lock()
+                .map_err(|_| anyhow::anyhow!("publication lock poisoned"))?;
+
+            if state.state != Readiness::Released {
+                state.publish_feed(Vec::new(), Data::Trade(tick), &sender)?;
+            }
+        }
+    };
+    let result: anyhow::Result<()> = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return,
+        result = run => result,
+    };
+
+    if let Err(e) = result {
+        for publication in publications.values() {
+            if let Ok(mut state) = publication.lock()
+                && state.state != Readiness::Released
+            {
+                state.state = Readiness::Failed;
+            }
+        }
+        log::error!("T-Bank trade batch stopped; history repair required: {e:#}");
+    }
 }
 
 // Anonymous trades have no reliable overlap identity. Only candles can be repaired.
@@ -1367,6 +1472,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[tokio::test]
+    async fn trade_batch_counts_one_task_and_stops_only_after_last_release() {
+        let mut streams = Subscriptions::new(ClientId::from("TBANK"));
+        let cancel = streams.tasks.cancellation_token();
+        let task = streams
+            .tasks
+            .spawn_named("trade", cancel.clone().cancelled_owned())
+            .unwrap();
+        let ids: Vec<_> = (0..MAX_STREAMS)
+            .map(|i| InstrumentId::from(format!("S{i}.MOEX").as_str()))
+            .collect();
+
+        for &id in &ids {
+            let (control, publication) = streams.publication(endpoint("trades", id), false);
+            streams.feeds.insert(
+                Feed::Trades(id),
+                OwnedStream {
+                    depth: 0,
+                    cancel: cancel.clone(),
+                    publication,
+                    task: task.clone(),
+                    control,
+                },
+            );
+        }
+        streams.ensure_capacity().unwrap();
+        let held = Arc::clone(&streams.feeds[&Feed::Trades(ids[0])].publication);
+        streams.unsubscribe_trades(ids[0]);
+        assert!(!cancel.is_cancelled());
+        assert!(Session::open(&held).is_none());
+        assert!(streams.healthy());
+
+        for &id in &ids[1..] {
+            streams.unsubscribe_trades(id);
+        }
+        assert!(cancel.is_cancelled());
+        streams.disconnect().await.unwrap();
+    }
+
     #[tokio::test]
     async fn terminal_book_failure_invalidates_health_until_release() {
         let mut streams = Subscriptions::new(ClientId::from("TBANK"));
