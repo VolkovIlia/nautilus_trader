@@ -3297,6 +3297,39 @@ def test_production_repricing_requires_window_and_exposure(
     assert not path.exists()
 
 
+def test_production_delivery_requires_complete_scope_before_broker_io(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Check both wallets before validating the time budget or contacting production.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    manifests = []
+    terms = []
+    scope = []
+
+    for code, kind in [("cny", "currency"), ("xau", "metal")]:
+        row = currency_listing(code, 1)
+        if kind == "metal":
+            row["lot"] = 1
+        manifest, term = cycle["native_metadata"](json.dumps(row).encode(), kind)
+        manifests.append(json.dumps(manifest))
+        terms.append(term)
+        scope.append(InstrumentId.from_str(manifest["mapping"]["instrument"]))
+
+    path = tmp_path / "production.journal"
+    args = ("account", "test-token", path, manifests, json.dumps(terms))
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        TBankProductionExecutionClientConfig.verify(*args, scope[:1], max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        TBankProductionExecutionClientConfig.verify(*args, scope, max_age_ns=0)
+    assert not path.exists()
+
+
 def test_production_immediate_limits_require_explicit_exposure(tmp_path: Path) -> None:
     """
     Reject IOC/FOK permission without a budget before contacting the broker.

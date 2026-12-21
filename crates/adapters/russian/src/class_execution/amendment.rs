@@ -210,7 +210,7 @@ impl ClassExecutionClient {
         anyhow::ensure!(
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
-                && !self.derivative_recovery
+                && !self.read_only()
                 && cmd.trader_id == self.trader
                 && self.scope.listing(cmd.instrument_id).is_ok(),
             "class modification unavailable"

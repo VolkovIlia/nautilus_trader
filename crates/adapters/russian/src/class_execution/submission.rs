@@ -228,10 +228,7 @@ impl ClassExecutionClient {
         mut commands: Vec<SubmitOrder>,
         list: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.derivative_recovery,
-            "derivative recovery is read-only"
-        );
+        anyhow::ensure!(!self.read_only(), "class recovery is read-only");
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -707,8 +704,7 @@ mod tests {
             cmd.trader_id,
             CacheView::new(cache.clone()),
             Rc::new(RefCell::new(VirtualClock::new())),
-            &config,
-            false,
+            ClassMode::Sandbox(&config),
         )
         .unwrap();
         (dir, adapter, cache, cmd, config)
@@ -1359,8 +1355,7 @@ mod tests {
             cmd.trader_id,
             CacheView::new(cache.clone()),
             clock.clone(),
-            &config,
-            false,
+            ClassMode::Sandbox(&config),
         )
         .unwrap();
         let reports = [report];

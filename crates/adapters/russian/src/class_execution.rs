@@ -1,4 +1,4 @@
-//! `LiveNode` execution for one explicitly verified non-equity sandbox instrument.
+//! Native class execution in the sandbox and read-only production delivery recovery.
 
 use std::{
     cell::{Cell, RefCell},
@@ -177,16 +177,29 @@ pub(crate) fn check_retained_derivative(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ClassMode<'a> {
+    Sandbox(&'a TBankSandboxExecutionConfig),
+    DerivativeRecovery(&'a TBankSandboxExecutionConfig),
+    ProductionDelivery(&'a crate::execution_client::TBankProductionExecutionConfig),
+}
+
 impl ClassExecutionClient {
     pub(crate) fn new(
         id: ClientId,
         trader: TraderId,
         cache: CacheView,
         node_clock: Rc<RefCell<dyn Clock>>,
-        config: &TBankSandboxExecutionConfig,
-        derivative_recovery: bool,
+        mode: ClassMode<'_>,
     ) -> anyhow::Result<Self> {
-        let rc = &config.reconciliation;
+        let (rc, terms, max_age_ns) = match mode {
+            ClassMode::Sandbox(config) | ClassMode::DerivativeRecovery(config) => {
+                (&config.reconciliation, &config.terms, config.max_age_ns)
+            }
+            ClassMode::ProductionDelivery(config) => {
+                (&config.reconciliation, &config.terms, config.max_age_ns)
+            }
+        };
         let verified = ClassScope::validate_instruments(&rc.instruments)?;
         let delivery_scope = if rc.instruments.len() == 1 {
             Arc::default()
@@ -195,19 +208,53 @@ impl ClassExecutionClient {
         };
         anyhow::ensure!(
             (1..=100).contains(&rc.max_operation_pages)
-                && (1..=120_000_000_000).contains(&config.max_age_ns),
+                && (1..=120_000_000_000).contains(&max_age_ns),
             "invalid class recovery budget"
         );
-        let book = Arc::new(TermsBook::new(config.terms.clone())?);
-        let account = Environment::Sandbox.account_id(&rc.broker_account)?;
-        let owner = SandboxOrderClient::reopen_class(
-            &rc.journal_path,
-            &rc.broker_account,
-            rc.token.clone(),
-            rc.timeout_secs,
-            Arc::clone(&book),
-        )?;
-
+        let book = Arc::new(TermsBook::new(terms.clone())?);
+        let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
+        let owner = match mode {
+            ClassMode::ProductionDelivery(config) => {
+                let anchor = config.instrument;
+                anyhow::ensure!(
+                    rc.instruments
+                        .iter()
+                        .all(|item| item.manifest.family == InstrumentFamily::Currency)
+                        && rc
+                            .instruments
+                            .iter()
+                            .any(|item| item.manifest.mapping.instrument == anchor),
+                    "production delivery requires verified currency or metal listings"
+                );
+                let owner = SandboxOrderClient::reopen_production(
+                    &rc.journal_path,
+                    &rc.broker_account,
+                    rc.token.clone(),
+                    rc.timeout_secs,
+                    anchor,
+                    None,
+                )?;
+                anyhow::ensure!(
+                    owner.journal().requests().is_empty()
+                        && owner.journal().production_scope().iter().all(|id| rc
+                            .instruments
+                            .iter()
+                            .any(|item| item.manifest.mapping.instrument == *id)),
+                    "production delivery requires an opening journal without local orders"
+                );
+                owner
+            }
+            ClassMode::Sandbox(_) | ClassMode::DerivativeRecovery(_) => {
+                SandboxOrderClient::reopen_class(
+                    &rc.journal_path,
+                    &rc.broker_account,
+                    rc.token.clone(),
+                    rc.timeout_secs,
+                    Arc::clone(&book),
+                )?
+            }
+        };
+        let account = owner.account_id()?;
         if derivative_recovery {
             let journal = owner.journal();
             journal.require_consistent_executions()?;
@@ -243,7 +290,7 @@ impl ClassExecutionClient {
             }
             anyhow::ensure!(filled, "derivative recovery requires a retained fill");
         }
-        let client = TBankClient::new(Environment::Sandbox, rc.token.clone(), rc.timeout_secs)?;
+        let client = TBankClient::new(owner.environment(), rc.token.clone(), rc.timeout_secs)?;
         Ok(Self {
             id,
             account,
@@ -258,7 +305,7 @@ impl ClassExecutionClient {
                 verified: verified.clone(),
                 book,
                 asset_wallet: None,
-                max_age_ns: config.max_age_ns,
+                max_age_ns,
                 max_pages: rc.max_operation_pages,
             },
             startup: None,
@@ -279,6 +326,10 @@ impl ClassExecutionClient {
             requested_at: Rc::default(),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
         })
+    }
+
+    fn read_only(&self) -> bool {
+        self.derivative_recovery || self.client.environment() == Environment::Production
     }
 
     pub(crate) fn with_order_policy(
@@ -1409,7 +1460,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
         (self.scope.delivery_scope.is_empty()
-            && !self.derivative_recovery
+            && !self.read_only()
             && matches!(
                 self.scope.verified.manifest.family,
                 InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
@@ -1418,13 +1469,12 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
         self.deferred_cash_fill_instrument() == Some(instrument)
-            || (!self.derivative_recovery
+            || (!self.read_only()
                 && !self.scope.delivery_scope.is_empty()
                 && self.scope.listing(instrument).is_ok())
     }
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
-        (!self.derivative_recovery
-            && self.scope.verified.manifest.family == InstrumentFamily::Future)
+        (!self.read_only() && self.scope.verified.manifest.family == InstrumentFamily::Future)
             .then_some(self.scope.instrument())
     }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
@@ -1633,7 +1683,7 @@ impl ExecutionClient for ClassExecutionClient {
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
-            access.full_access,
+            self.client.environment() == Environment::Production || access.full_access,
             "sandbox class account lacks full access"
         );
         let verified = self.scope.instruments();
@@ -1648,16 +1698,8 @@ impl ExecutionClient for ClassExecutionClient {
                 self.cache.try_borrow()?.account(&self.account).is_none(),
                 "existing delivery account requires its original opening journal"
             );
-            owner
-                .retain_delivery_baseline(
-                    verified,
-                    Arc::clone(&self.scope.book),
-                    self.scope.max_age_ns,
-                    self.scope.max_pages,
-                )
-                .await?;
         } else if let Some(history) = baseline {
-            if !history.executions.is_empty() {
+            if self.client.environment() == Environment::Sandbox && !history.executions.is_empty() {
                 anyhow::ensure!(
                     self.scope.verified.manifest.family == InstrumentFamily::Currency
                         && access.opened_at == Some(history.opened_at),
@@ -1861,6 +1903,16 @@ impl ExecutionClient for ClassExecutionClient {
         self.check_report_scope(cmd.instrument_id)?;
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
         let mut owner = self.owner.lock().await;
+        if self.client.environment() == Environment::Production {
+            return owner
+                .opening_order_report(
+                    cmd,
+                    self.scope.instruments(),
+                    self.scope.max_pages,
+                    self.scope.max_age_ns,
+                )
+                .await;
+        }
         let request = owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
         anyhow::ensure!(
             owner.journal().order(request).is_some_and(|order| self
@@ -1878,6 +1930,24 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
+        if self.client.environment() == Environment::Production {
+            if cmd.open_only {
+                reports::validate_order_query(cmd)?;
+                self.cut().await?;
+                return Ok(Vec::new());
+            }
+            return self
+                .owner
+                .lock()
+                .await
+                .opening_order_reports(
+                    cmd,
+                    self.scope.instruments(),
+                    self.scope.max_pages,
+                    self.scope.max_age_ns,
+                )
+                .await;
+        }
         let reports = self
             .owner
             .lock()
@@ -2215,10 +2285,7 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.derivative_recovery,
-            "derivative recovery is read-only"
-        );
+        anyhow::ensure!(!self.read_only(), "class recovery is read-only");
 
         let instrument = commands
             .first()
@@ -5675,8 +5742,7 @@ mod tests {
             order.trader_id(),
             CacheView::new(cache.clone()),
             clock.clone(),
-            &config,
-            false,
+            ClassMode::Sandbox(&config),
         )
         .unwrap();
         let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
@@ -6276,6 +6342,102 @@ mod tests {
         assert!(reopened.order(revised.request_id()).is_some());
     }
 
+    fn delivery_listing(
+        symbol: &str,
+        code: &str,
+        lots: u32,
+    ) -> (crate::provider::VerifiedInstrument, DatedTerms) {
+        let (mut item, mut dated) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Currency;
+        item.manifest.mapping.instrument = InstrumentId::from(symbol);
+        item.manifest.mapping.uid = code.into();
+        item.manifest.mapping.lot_size = lots;
+        item.manifest.position_uid = format!("position-{code}");
+        item.source =
+            json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":"1"}}});
+        item.terms_id = code.into();
+        dated.id = item.terms_id.clone();
+        dated.instrument = item.manifest.mapping.instrument;
+        dated.money.lot_size = Decimal::from(lots);
+        dated.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::ONE,
+        };
+        (item, dated)
+    }
+
+    #[tokio::test]
+    async fn production_delivery_factory_requires_complete_scope_and_disables_orders() {
+        use nautilus_common::{clock::VirtualClock, factories::ExecutionClientFactory};
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (gold, gold_terms) = delivery_listing("GLDRUB_TOM-CETS.MOEX", "xau", 1);
+        let (yuan, yuan_terms) = delivery_listing("CNYRUB_TOM-CETS.MOEX", "cny", 1000);
+        let first = gold.manifest.mapping.instrument;
+        let second = yuan.manifest.mapping.instrument;
+        let mut config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: dir.path().join("production.jsonl"),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![gold, yuan],
+            },
+            terms: vec![gold_terms, yuan_terms],
+            max_age_ns: 100,
+            instrument: first,
+            additional_instruments: vec![second],
+        };
+        config.create_journal().unwrap();
+        let trader = TraderId::from("TESTER-001");
+        let cache = || CacheView::new(Rc::new(RefCell::new(Cache::default())));
+        let clock = || Rc::new(RefCell::new(VirtualClock::new()));
+        let create = |config: &TBankProductionExecutionConfig| {
+            TBankProductionExecutionFactory.create(trader, "TBANK", config, cache(), clock())
+        };
+        let client = create(&config).unwrap();
+        assert_eq!(
+            client.account_id(),
+            Environment::Production.account_id("account").unwrap()
+        );
+
+        for id in [first, second] {
+            assert!(client.provides_bulk_position_coverage(id));
+            assert!(!client.supports_deferred_cash_fill(id));
+        }
+        drop(client);
+        let client = ClassExecutionClient::new(
+            ClientId::from("TBANK"),
+            trader,
+            cache(),
+            clock(),
+            ClassMode::ProductionDelivery(&config),
+        )
+        .unwrap();
+        assert!(
+            client
+                .submit_commands(Vec::new(), false)
+                .unwrap_err()
+                .to_string()
+                .contains("read-only")
+        );
+        drop(client);
+        config.additional_instruments.clear();
+        assert!(create(&config).is_err());
+        config.additional_instruments.push(second);
+        config.reconciliation.instruments[1].manifest.family = InstrumentFamily::Share;
+        assert!(create(&config).is_err());
+        config.reconciliation.instruments[1].manifest.family = InstrumentFamily::Currency;
+        config.reconciliation.journal_path = dir.path().join("sandbox.jsonl");
+        crate::order_journal::OrderJournal::create(&config.reconciliation.journal_path, "account")
+            .unwrap();
+        assert!(create(&config).is_err());
+    }
+
     #[tokio::test]
     async fn delivery_basket_routes_each_wallet_and_replays_shared_trade_numbers() {
         use nautilus_common::clock::VirtualClock;
@@ -6297,21 +6459,7 @@ mod tests {
             ("GLDRUB_TOM-CETS.MOEX", "xau", 1_u32),
             ("CNYRUB_TOM-CETS.MOEX", "cny", 1000),
         ] {
-            let (mut item, mut dated) = crate::orders::tests::fixture();
-            item.manifest.family = InstrumentFamily::Currency;
-            item.manifest.mapping.instrument = InstrumentId::from(symbol);
-            item.manifest.mapping.uid = code.into();
-            item.manifest.mapping.lot_size = lots;
-            item.manifest.position_uid = format!("position-{code}");
-            item.source =
-                json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":"1"}}});
-            item.terms_id = code.into();
-            dated.id = item.terms_id.clone();
-            dated.instrument = item.manifest.mapping.instrument;
-            dated.money.lot_size = Decimal::from(lots);
-            dated.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
-                quote_nominal: Decimal::ONE,
-            };
+            let (item, dated) = delivery_listing(symbol, code, lots);
             let request = UUID4::new();
             let order = PreparedOrder::prepare(
                 "account",
@@ -6375,8 +6523,7 @@ mod tests {
                 TraderId::from("TESTER-001"),
                 CacheView::new(Rc::new(RefCell::new(Cache::default()))),
                 Rc::new(RefCell::new(VirtualClock::new())),
-                config,
-                false,
+                ClassMode::Sandbox(config),
             )
         };
         let client = create(&config).unwrap();
@@ -6477,8 +6624,7 @@ mod tests {
             TraderId::from("TESTER-001"),
             CacheView::new(cache.clone()),
             Rc::new(RefCell::new(VirtualClock::new())),
-            &config,
-            false,
+            ClassMode::Sandbox(&config),
         )
         .unwrap();
         let expected = client

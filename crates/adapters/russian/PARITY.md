@@ -4090,7 +4090,20 @@ the native cache. Register `TBankProductionExecutionClientFactory` through
 `LiveNode` with that configuration. These map to Rust's
 `TBankProductionExecutionConfig` and `TBankProductionExecutionFactory`.
 
-Without an operator profile the factory still permits recovery and scoped
+For an account holding only RUB and deliverable currencies or precious
+metals, configure every delivery listing in both the inventory and the
+scope. Omit the risk profile. This route is read-only, including cancellation.
+The first connection requires an empty native account cache and a production
+journal without local orders. Keep the journal and cache together on restart.
+The client verifies custody, RUB cash, withdrawal limits and broker history
+before importing pre-existing executions as external fills. Previously
+verified listings must remain in scope. Active orders, stops, unsupported
+operations and subsequent changes to the opening ledger prevent recovery.
+A status query for a historical limit order requires broker evidence of
+its time in force and initial price. Production execution for these
+instruments and mixed securities and delivery accounts remains unsupported.
+
+For shares, funds and bonds, a configuration without a profile permits recovery and scoped
 cancellation. A production token can therefore affect real orders. Keep it
 outside tests. A profile enables evaluation by the native cash admission
 checks and does not guarantee acceptance. The production integration remains

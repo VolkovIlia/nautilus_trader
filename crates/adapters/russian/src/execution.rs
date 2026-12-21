@@ -1257,18 +1257,45 @@ impl SandboxOrderClient {
         let mut reports = Vec::with_capacity(selected.len());
         let after = self.account_observation(verified).await?;
         verify_spot_interval(before, cut, &after, now(), max_age_ns)?;
-        let replay = match self.client.environment() {
-            Environment::Sandbox => crate::history_recovery::replay,
-            Environment::Production => crate::history_recovery::replay_production,
+        let delivery = self.environment() == Environment::Production
+            && !verified.is_empty()
+            && verified
+                .iter()
+                .all(|v| v.manifest.family == crate::provider::InstrumentFamily::Currency);
+
+        if delivery {
+            anyhow::ensure!(
+                active.is_empty() && self.journal.requests().is_empty(),
+                "delivery opening requires a quiet account"
+            );
+            self.verify_no_stops().await?;
+        }
+        let replay = |at, rows, inventory: &crate::accounts::AccountObservation| {
+            if delivery {
+                return crate::history_recovery::replay_delivery(
+                    self.account_id()?,
+                    self.environment(),
+                    opened_at,
+                    at,
+                    rows,
+                    inventory,
+                    verified,
+                );
+            }
+            let replay = match self.environment() {
+                Environment::Sandbox => crate::history_recovery::replay,
+                Environment::Production => crate::history_recovery::replay_production,
+            };
+            replay(
+                self.journal.account(),
+                opened_at,
+                at,
+                rows,
+                inventory,
+                verified,
+            )
         };
-        let mut history = replay(
-            self.journal.account(),
-            opened_at,
-            cut,
-            operations,
-            &after,
-            verified,
-        )?;
+        let mut history = replay(cut, operations, &after)?;
         let by_id: std::collections::HashMap<_, _> = verified
             .iter()
             .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
@@ -1345,16 +1372,22 @@ impl SandboxOrderClient {
         );
         let final_inventory = self.account_observation(verified).await?;
         verify_spot_interval(&after, next_cut, &final_inventory, now(), max_age_ns)?;
-        let next = replay(
-            self.journal.account(),
-            opened_at,
-            next_cut,
-            next_operations,
-            &final_inventory,
-            verified,
-        )?;
+        let next = replay(next_cut, next_operations, &final_inventory)?;
         history.verify_replay(&next)?;
         history.as_of = next_cut;
+
+        if delivery {
+            self.verify_no_stops().await?;
+            let prior = self
+                .journal
+                .rest_spot_baseline()
+                .context("missing delivery opening history")?;
+            prior.verify_replay(&history)?;
+            anyhow::ensure!(
+                prior.orders == history.orders,
+                "delivery opening order changed"
+            );
+        }
         self.journal.verify_spot_income(&history)?;
         Ok((history, final_inventory, reports))
     }
@@ -1365,15 +1398,14 @@ impl SandboxOrderClient {
         book: Arc<TermsBook>,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(UnixNanos, crate::accounts::AccountObservation)> {
         anyhow::ensure!(
-            self.client.environment() == Environment::Sandbox
-                && !instruments.is_empty()
+            !instruments.is_empty()
                 && instruments
                     .iter()
                     .all(|item| item.manifest.family == crate::provider::InstrumentFamily::Currency)
                 && self.journal.requests().is_empty(),
-            "delivery opening requires a sandbox journal without local orders"
+            "delivery opening requires a journal without local orders"
         );
         let universe = crate::provider::TBankInstrumentUniverse::new(
             instruments
@@ -1382,17 +1414,18 @@ impl SandboxOrderClient {
                 .collect(),
             book,
         )?;
-        let (id, history, verified) = self
+        let cut = self
             .client
             .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
             .await?;
         anyhow::ensure!(
-            verified.len() == instruments.len(),
+            cut.account == self.account_id()? && cut.instruments.len() == instruments.len(),
             "missing delivery reference"
         );
 
         for instrument in instruments {
-            let current = verified
+            let current = cut
+                .instruments
                 .iter()
                 .find(|item| {
                     item.manifest.mapping.instrument == instrument.manifest.mapping.instrument
@@ -1400,8 +1433,29 @@ impl SandboxOrderClient {
                 .context("missing delivery listing")?;
             instrument.check_execution_refresh(current)?;
         }
-        history.opening_execution_facts(id, &verified)?;
-        self.journal.retain_rest_spot_baseline(history)
+        cut.history
+            .opening_execution_facts(cut.account, &cut.instruments)?;
+
+        if let Some(prior) = self.journal.rest_spot_baseline() {
+            // A read-only recovery must never adopt an external trade or funding change.
+            prior.verify_replay(&cut.history)?;
+            anyhow::ensure!(
+                prior.orders == cut.history.orders,
+                "delivery opening order changed"
+            );
+        } else {
+            self.journal.retain_rest_spot_baseline(cut.history)?;
+        }
+
+        if self.environment() == Environment::Production {
+            self.extend_production_scope(
+                &instruments
+                    .iter()
+                    .map(|item| item.manifest.mapping.instrument)
+                    .collect(),
+            )?;
+        }
+        Ok((cut.started_at, cut.inventory))
     }
 
     pub(crate) async fn retain_rest_spot_baseline(

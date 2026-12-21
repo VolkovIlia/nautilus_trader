@@ -1194,7 +1194,17 @@ pub(crate) fn opening_order_report(
         } else {
             wire.rub_nanos(false)?
         };
-        let exact = Decimal::try_from_i128_with_scale(nanos, 9)?;
+        let quote_nanos = if verified.manifest.family == InstrumentFamily::Currency {
+            let asset = crate::accounts::delivery_asset(verified)?;
+            let nominal =
+                crate::live_instruments::money(&verified.source["instrument"]["nominal"], asset)?;
+            nanos
+                .checked_mul(i128::try_from(nominal).context("invalid delivery quote nominal")?)
+                .context("delivery quote overflow")?
+        } else {
+            nanos
+        };
+        let exact = Decimal::try_from_i128_with_scale(quote_nanos, 9)?;
         let price = Price::from_decimal_dp(exact, mapping.price_precision)?;
         anyhow::ensure!(
             nanos > 0
@@ -2299,6 +2309,53 @@ mod tests {
             .retain(|id, _| *id == report.instrument_id);
         baseline.cash_nanos = 897_000_000_000;
         let prefix = vec![rows[0].clone(), rows[3].clone(), rows[4].clone()];
+        let production = Environment::Production.account_id("account").unwrap();
+        let mut wallets = inventory.clone();
+        wallets.holdings.clear();
+        wallets.money[0].amount_nanos = baseline.cash_nanos;
+        wallets.currency_rows[0].quantity = Decimal::from(897);
+        let mut live = replay_delivery(
+            production,
+            Environment::Production,
+            start,
+            end,
+            prefix.clone(),
+            &wallets,
+            &instruments[1..],
+        )
+        .unwrap();
+        let price = &prefix[1]["tradesInfo"]["trades"][0]["price"];
+        let mut state = json!({
+            "orderId":"delivery","orderRequestId":"request-delivery",
+            "orderType":"ORDER_TYPE_LIMIT","orderDate":"2026-01-02T10:00:00Z",
+            "instrumentUid":"asset","direction":"ORDER_DIRECTION_BUY",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsExecuted":"1","lotsRequested":"1",
+            "executedOrderPrice":{"currency":"rub","units":"100"},"executedCommission":{"currency":"rub","units":"3"},
+            "timeInForce":"TIME_IN_FORCE_DAY","initialSecurityPrice":price,
+            "stages":[{"tradeId":"trade","quantity":"1","executionTime":"2026-01-02T10:00:00Z","price":price}]
+        });
+        let execution = &live.executions[0];
+        let order = verify_order(execution, &instruments[1], state.clone(), true, false).unwrap();
+        let status = opening_order_report(
+            production,
+            execution,
+            &order,
+            &instruments[1],
+            &state,
+            i64::from(lot),
+            end,
+        )
+        .unwrap();
+        assert_eq!(status.price, Some(report.last_px));
+        assert_eq!(status.account_id, production);
+        state["stages"][0]["quantity"] = json!("2");
+        assert!(verify_order(execution, &instruments[1], state, true, false).is_err());
+        live.orders.insert("delivery".into(), order);
+        let live_facts = live
+            .opening_execution_facts(production, &instruments[1..])
+            .unwrap();
+        assert_eq!(live_facts[0].last_px, report.last_px);
+        assert_eq!(live_facts[0].account_id, production);
         verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1..]).unwrap();
         assert!(verify_delivery_prefix(&baseline, id, rows.clone(), &instruments[1..]).is_err());
         let mut changed = prefix.clone();

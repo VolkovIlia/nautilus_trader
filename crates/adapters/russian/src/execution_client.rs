@@ -3220,8 +3220,11 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
                 trader,
                 cache,
                 clock,
-                config,
-                recovery.is_some(),
+                if recovery.is_some() {
+                    crate::class_execution::ClassMode::DerivativeRecovery(config)
+                } else {
+                    crate::class_execution::ClassMode::Sandbox(config)
+                },
             )?;
             return Ok(Box::new(client.with_order_policy(
                 policy.and_then(|p| p.max_short_lots),
@@ -3284,14 +3287,20 @@ pub fn validate_production_scope(
     crate::common::segment(account)?;
     let ids = reconciliation_ids(inventory)?;
     let allowed = scope.iter().copied().collect::<HashSet<_>>();
+    let delivery = risk.is_none()
+        && allowed == ids
+        && inventory
+            .iter()
+            .all(|m| m.family == InstrumentFamily::Currency);
     anyhow::ensure!(
         !allowed.is_empty()
             && allowed.len() == scope.len()
             && allowed.is_subset(&ids)
-            && inventory.iter().all(|m| matches!(
-                m.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-            )),
+            && (delivery
+                || inventory.iter().all(|m| matches!(
+                    m.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                ))),
         "invalid production cash inventory or order scope"
     );
 
@@ -3660,6 +3669,23 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             &scope,
             risk.as_ref().map(|r| &r.profile),
         )?;
+
+        if inventory
+            .iter()
+            .all(|item| item.family == InstrumentFamily::Currency)
+        {
+            anyhow::ensure!(
+                risk.is_none() && list_age_ns.is_none() && reprice.is_none(),
+                "production delivery is read-only"
+            );
+            return Ok(Box::new(crate::class_execution::ClassExecutionClient::new(
+                ClientId::from(name),
+                trader,
+                cache,
+                clock,
+                crate::class_execution::ClassMode::ProductionDelivery(config),
+            )?));
+        }
 
         if let Some(risk) = &risk {
             crate::production_risk::ProductionAdmissionRisk::validate_capacity(
@@ -4523,6 +4549,10 @@ mod tests {
             .into(),
         };
         validate_production_scope(&inventory, "account", &[id], Some(&profile)).unwrap();
+        let mut delivery = inventory.clone();
+        delivery[0].family = InstrumentFamily::Currency;
+        validate_production_scope(&delivery, "account", &[id], None).unwrap();
+        assert!(validate_production_scope(&delivery, "account", &[id], Some(&profile)).is_err());
         assert!(validate_production_scope(&inventory, "other", &[id], Some(&profile)).is_err());
         profile.limits.get_mut(&id).unwrap().max_order_units = 0;
         assert!(validate_production_scope(&inventory, "account", &[id], Some(&profile)).is_err());

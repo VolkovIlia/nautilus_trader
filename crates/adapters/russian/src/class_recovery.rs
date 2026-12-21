@@ -764,6 +764,67 @@ impl ClassScope {
         Ok((reservation, observed))
     }
 
+    // The opening ledger and wallets must come from the same broker sweep.
+    // In production the delivery route currently has no local order history.
+    fn delivery_opening_cut(
+        &self,
+        account: AccountId,
+        baseline: &crate::history_recovery::ReconciledSpotHistory,
+        started_at: UnixNanos,
+        inventory: &AccountObservation,
+    ) -> anyhow::Result<ClassCut> {
+        let instruments = self.instruments();
+        let environment = if baseline.transfers.is_some() {
+            crate::tbank::Environment::Production
+        } else {
+            crate::tbank::Environment::Sandbox
+        };
+        let (balances, positions) = inventory.delivery_snapshot(account, instruments)?;
+        anyhow::ensure!(
+            environment.account_id(&baseline.account)? == account
+                && inventory.account == baseline.account
+                && balances.iter().all(|row| row.locked.as_decimal().is_zero())
+                && balances[0].total.as_decimal()
+                    == Decimal::try_from_i128_with_scale(baseline.cash_nanos, 9)?
+                && positions.len() == instruments.len()
+                && positions.iter().all(|row| baseline
+                    .positions
+                    .get(&row.instrument_id)
+                    .copied()
+                    .unwrap_or_default()
+                    == row.signed_decimal_qty)
+                && baseline
+                    .positions
+                    .keys()
+                    .all(|id| self.listing(*id).is_ok()),
+            "delivery opening history differs from broker wallets"
+        );
+        let at = inventory.portfolio_window.received_at;
+        anyhow::ensure!(
+            started_at <= at && baseline.as_of <= at,
+            "invalid delivery opening observation"
+        );
+        Ok(ClassCut {
+            opening: baseline.opening_execution_facts(account, instruments)?,
+            opening_at: baseline.as_of,
+            local_units: Decimal::ZERO,
+            orders: Vec::new(),
+            facts: Vec::new(),
+            units: baseline
+                .positions
+                .get(&self.instrument())
+                .copied()
+                .unwrap_or_default(),
+            balances,
+            started_at,
+            at,
+            delivery: None,
+            evidence: BTreeMap::new(),
+            bond: None,
+            futures_margin: None,
+        })
+    }
+
     pub(crate) async fn reconcile(
         &self,
         client: &TBankClient,
@@ -772,6 +833,29 @@ impl ClassScope {
         refresh: ClassRefresh,
     ) -> anyhow::Result<ClassCut> {
         owner.journal().require_consistent_executions()?;
+        anyhow::ensure!(
+            client.environment() == owner.environment() && owner.account_id()? == account,
+            "class account or environment mismatch"
+        );
+
+        if owner.environment() == crate::tbank::Environment::Production
+            || (self.verified.manifest.family == InstrumentFamily::Currency
+                && owner.journal().rest_spot_baseline().is_none())
+        {
+            let (started_at, inventory) = owner
+                .retain_delivery_baseline(
+                    self.instruments(),
+                    Arc::clone(&self.book),
+                    self.max_age_ns,
+                    self.max_pages,
+                )
+                .await?;
+            let history = owner
+                .journal()
+                .rest_spot_baseline()
+                .context("missing delivery opening history")?;
+            return self.delivery_opening_cut(account, history, started_at, &inventory);
+        }
         let verified = self.instruments();
         owner.verify_no_stops().await?;
         // A crash can leave two pending identities for one logical order.
@@ -2373,14 +2457,8 @@ mod tests {
         );
     }
 
-    #[rstest]
-    #[case("1")]
-    #[case("1000")]
-    fn delivery_sale_reconciles_lots_units_and_separate_rub_commission(#[case] reported: &str) {
+    fn yuan_scope() -> ClassScope {
         use nautilus_model::financial::QuoteConvention;
-
-        use crate::accounts::{ObservationWindow, WithdrawalObservation, decode_scoped};
-
         let (mut verified, mut terms) = crate::orders::tests::fixture();
         verified.manifest.family = InstrumentFamily::Currency;
         verified.manifest.mapping.lot_size = 1000;
@@ -2392,7 +2470,7 @@ mod tests {
             quote_nominal: Decimal::ONE,
         };
         let asset = Currency::from("CNY");
-        let scope = ClassScope {
+        ClassScope {
             delivery_scope: Arc::default(),
             max_short_lots: None,
             verified,
@@ -2400,7 +2478,78 @@ mod tests {
             asset_wallet: Some(asset),
             max_age_ns: 10,
             max_pages: 2,
+        }
+    }
+
+    #[rstest]
+    fn production_delivery_opening_checks_environment_cash_and_wallets() {
+        use crate::{
+            accounts::{ObservationWindow, decode_scoped},
+            history_recovery::replay_delivery,
+            tbank::Environment,
         };
+
+        let scope = yuan_scope();
+        let account = Environment::Production.account_id("account").unwrap();
+        let window = |a: u64, b: u64| ObservationWindow {
+            started_at: a.into(),
+            received_at: b.into(),
+        };
+        let inventory = decode_scoped(
+            "account",
+            json!({"accountId":"account","money":[{"currency":"rub","units":"100"}]}),
+            json!({"accountId":"account","positions":[
+                {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                "ticker":"RUB000UTSTOM","quantity":{"units":"100"}}
+            ]}),
+            scope.instruments(),
+            (window(11, 12), window(13, 14)),
+            None,
+        )
+        .unwrap();
+        let rows = vec![json!({
+            "id":"deposit","brokerAccountId":"account","date":"1970-01-01T00:00:00.000000005Z",
+            "type":"OPERATION_TYPE_INPUT","state":"OPERATION_STATE_EXECUTED",
+            "payment":{"currency":"rub","units":"100"}
+        })];
+        let mut history = replay_delivery(
+            account,
+            Environment::Production,
+            1.into(),
+            10.into(),
+            rows,
+            &inventory,
+            scope.instruments(),
+        )
+        .unwrap();
+        let read = |history: &crate::history_recovery::ReconciledSpotHistory| {
+            scope.delivery_opening_cut(account, history, 2.into(), &inventory)
+        };
+        let cut = read(&history).unwrap();
+        let state = cut.account_state(account, &scope);
+        assert_eq!(state.base_currency, None);
+        assert_eq!(state.balances.len(), 2);
+        assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(100));
+        assert_eq!(state.balances[1].currency, Currency::from("CNY"));
+        assert!(state.balances[1].total.as_decimal().is_zero());
+        history.cash_nanos += 1;
+        assert!(read(&history).is_err());
+        history.cash_nanos -= 1;
+        history.positions.insert(scope.instrument(), Decimal::ONE);
+        assert!(read(&history).is_err());
+        history.positions.clear();
+        history.transfers = None;
+        assert!(read(&history).is_err());
+    }
+
+    #[rstest]
+    #[case("1")]
+    #[case("1000")]
+    fn delivery_sale_reconciles_lots_units_and_separate_rub_commission(#[case] reported: &str) {
+        use crate::accounts::{ObservationWindow, WithdrawalObservation, decode_scoped};
+
+        let scope = yuan_scope();
+        let asset = Currency::from("CNY");
         let reserve = |commission_nanos| ClassReservation::Deliver {
             asset,
             amount_nanos: 1_000_000_000_000,

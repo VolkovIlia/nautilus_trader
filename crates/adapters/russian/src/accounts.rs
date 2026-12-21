@@ -1541,6 +1541,14 @@ pub(crate) fn unencumbered_cash_balance(
     )?)
 }
 
+pub(crate) struct DeliveryHistory {
+    pub account: AccountId,
+    pub history: history_recovery::ReconciledSpotHistory,
+    pub instruments: Vec<VerifiedInstrument>,
+    pub started_at: UnixNanos,
+    pub inventory: AccountObservation,
+}
+
 impl TBankClient {
     pub(crate) async fn account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
         segment(account)?;
@@ -1648,10 +1656,11 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let (id, history, verified) = self
+        let cut = self
             .delivery_history(account, universe, max_age_ns, max_pages)
             .await?;
-        history.delivery_fill_reports(id, &verified)
+        cut.history
+            .delivery_fill_reports(cut.account, &cut.instruments)
     }
 
     /// Reconstruct every external netting cycle on a quiet delivery account.
@@ -1669,11 +1678,12 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<Vec<Position>> {
-        let (id, history, verified) = self
+        let cut = self
             .delivery_history(account, universe, max_age_ns, max_pages)
             .await?;
-        let instruments = universe.delivery_instruments(&verified)?;
-        history.delivery_positions(id, trader_id, &verified, &instruments)
+        let instruments = universe.delivery_instruments(&cut.instruments)?;
+        cut.history
+            .delivery_positions(cut.account, trader_id, &cut.instruments, &instruments)
     }
 
     pub(crate) async fn delivery_history(
@@ -1682,11 +1692,7 @@ impl TBankClient {
         universe: &TBankInstrumentUniverse,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<(
-        AccountId,
-        history_recovery::ReconciledSpotHistory,
-        Vec<VerifiedInstrument>,
-    )> {
+    ) -> anyhow::Result<DeliveryHistory> {
         let id = self.scoped_account(account)?;
         universe.check_position_scope()?;
         anyhow::ensure!(
@@ -1759,7 +1765,13 @@ impl TBankClient {
                 "delivery account access or chronology changed"
             );
             withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
-            Ok((id, history, verified))
+            Ok(DeliveryHistory {
+                account: id,
+                history,
+                instruments: verified,
+                started_at: access.window.started_at,
+                inventory: after,
+            })
         })
         .await
         .context("delivery fill history timed out")?
