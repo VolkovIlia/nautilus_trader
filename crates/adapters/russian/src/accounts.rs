@@ -429,11 +429,18 @@ pub(crate) fn decode(
 // which distinguish futures collateral from a separate order reserve.
 fn verify_class_wallets(
     portfolio: &Portfolio,
-    verified: &VerifiedInstrument,
+    verified: &[VerifiedInstrument],
     money: &[ExactMoney],
     blocked: &[ExactMoney],
 ) -> anyhow::Result<()> {
-    let manifest = &verified.manifest;
+    anyhow::ensure!(
+        verified.len() == 1
+            || (!verified.is_empty()
+                && verified
+                    .iter()
+                    .all(|item| item.manifest.family == InstrumentFamily::Currency)),
+        "expected a single class instrument or a delivery portfolio"
+    );
     let rub = Currency::RUB();
     let wallet = money
         .iter()
@@ -460,8 +467,10 @@ fn verify_class_wallets(
         if row.ticker == "RUB000UTSTOM" {
             anyhow::ensure!(
                 !found
-                    && row.instrument_uid != manifest.mapping.uid
-                    && row.position_uid != manifest.position_uid,
+                    && verified
+                        .iter()
+                        .all(|item| row.instrument_uid != item.manifest.mapping.uid
+                            && row.position_uid != item.manifest.position_uid),
                 "duplicate or conflicting class RUB identity"
             );
             let reserved = row
@@ -480,10 +489,13 @@ fn verify_class_wallets(
             found = true;
         } else {
             anyhow::ensure!(
-                manifest.family == InstrumentFamily::Currency
-                    && row.instrument_uid == manifest.mapping.uid
-                    && row.position_uid == manifest.position_uid
-                    && row.ticker == manifest.ticker,
+                verified.iter().any(|item| {
+                    let manifest = &item.manifest;
+                    manifest.family == InstrumentFamily::Currency
+                        && row.instrument_uid == manifest.mapping.uid
+                        && row.position_uid == manifest.position_uid
+                        && row.ticker == manifest.ticker
+                }),
                 "unscoped class portfolio currency"
             );
         }
@@ -579,10 +591,7 @@ pub(crate) fn decode_scoped(
     let blocked_money = cash(p.blocked, true)?;
 
     if class.is_some() {
-        let [item] = verified else {
-            anyhow::bail!("class recovery requires one verified instrument");
-        };
-        verify_class_wallets(&f, item, &money, &blocked_money)?;
+        verify_class_wallets(&f, verified, &money, &blocked_money)?;
     }
     let read_delivery = class.is_none()
         && verified
@@ -717,29 +726,42 @@ pub(crate) fn decode_scoped(
             } else if blocked.is_zero() {
                 verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
             } else {
-                let (currency, matched) = match reservation {
-                    ClassReservation::Deliver { asset, .. }
-                        if matches!(verified, [item] if item.manifest.family == InstrumentFamily::Currency
-                            && item.manifest.mapping.uid == row.instrument_uid
-                            && item.manifest.position_uid == row.position_uid) =>
-                    {
-                        (asset, &mut delivery_matched)
-                    }
-                    _ => {
-                        anyhow::ensure!(
-                            row.ticker == "RUB000UTSTOM"
-                                && (matches!(
-                                    reservation,
-                                    ClassReservation::Buy { .. }
-                                        | ClassReservation::Short { .. }
-                                        | ClassReservation::Deliver { .. }
-                                ) || money.len() == 1 && blocked_money.len() == 1
-                                    || read_delivery),
-                            "blocked portfolio currency lacks one scoped RUB wallet"
-                        );
-                        (Currency::RUB(), &mut rub_reservation_matched)
-                    }
-                };
+                let (currency, matched, lot_size) =
+                    match (reservation, by_uid.get(row.instrument_uid.as_str())) {
+                        (
+                            ClassReservation::Deliver {
+                                asset,
+                                amount_nanos,
+                                ..
+                            },
+                            Some(item),
+                        ) => {
+                            anyhow::ensure!(
+                                delivery_asset(item)? == asset
+                                    && row.position_uid == item.manifest.position_uid
+                                    && blocked_money
+                                        .iter()
+                                        .any(|balance| balance.currency == asset
+                                            && balance.amount_nanos == amount_nanos),
+                                "delivery reservation differs from retained asset"
+                            );
+                            (asset, &mut delivery_matched, item.manifest.mapping.lot_size)
+                        }
+                        _ => {
+                            anyhow::ensure!(
+                                row.ticker == "RUB000UTSTOM"
+                                    && (matches!(
+                                        reservation,
+                                        ClassReservation::Buy { .. }
+                                            | ClassReservation::Short { .. }
+                                            | ClassReservation::Deliver { .. }
+                                    ) || money.len() == 1 && blocked_money.len() == 1
+                                        || read_delivery),
+                                "blocked portfolio currency lacks one scoped RUB wallet"
+                            );
+                            (Currency::RUB(), &mut rub_reservation_matched, 1)
+                        }
+                    };
                 let reserve = blocked_money
                     .iter()
                     .find(|row| row.currency == currency)
@@ -789,7 +811,7 @@ pub(crate) fn decode_scoped(
                             delivery_block_matches(
                                 blocked,
                                 Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?,
-                                verified[0].manifest.mapping.lot_size,
+                                lot_size,
                             )
                         }
                         && (order_only || quantity == Decimal::try_from_i128_with_scale(total, 9)?),
@@ -885,6 +907,32 @@ pub(crate) fn decode_scoped(
         futures_margin,
         bond_marks: HashMap::new(),
     };
+
+    if class.is_some() && verified.len() > 1 {
+        observation.delivery_positions(verified)?;
+        let locked = observation
+            .blocked_money
+            .iter()
+            .find(|row| row.currency == Currency::RUB())
+            .map_or(0, |row| row.amount_nanos);
+        anyhow::ensure!(
+            match reservation {
+                ClassReservation::None => locked == 0,
+                ClassReservation::Buy { minimum_nanos } => locked >= minimum_nanos,
+                ClassReservation::Deliver {
+                    commission_nanos, ..
+                } => locked == commission_nanos,
+                _ => false,
+            },
+            "unexplained delivery cash block"
+        );
+        anyhow::ensure!(
+            observation.holdings.is_empty() && observation.blocked_money.iter().all(|row|
+                row.amount_nanos == 0 || row.currency == Currency::RUB()
+                || matches!(reservation, ClassReservation::Deliver {asset, ..} if asset == row.currency)),
+            "unexplained delivery holding or reservation"
+        );
+    }
 
     if read_delivery && rub_reservation_matched {
         // A mixed wallet can include both an order's RUB block and delivery
@@ -1802,8 +1850,8 @@ impl TBankClient {
         reservation: ClassReservation,
     ) -> anyhow::Result<AccountObservation> {
         anyhow::ensure!(
-            self.environment() == crate::tbank::Environment::Sandbox && verified.len() == 1,
-            "class recovery requires one sandbox instrument"
+            self.environment() == crate::tbank::Environment::Sandbox && !verified.is_empty(),
+            "class recovery requires sandbox instruments"
         );
         self.read_observation(account, verified, Some(reservation))
             .await

@@ -54,6 +54,20 @@ pub struct HistoricalSpotExecution {
 }
 
 impl HistoricalSpotExecution {
+    fn opening_precision(&self, item: &VerifiedInstrument) -> anyhow::Result<(u8, u8)> {
+        anyhow::ensure!(
+            match item.manifest.family {
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Currency =>
+                    self.bond_cash.is_none(),
+                InstrumentFamily::Bond => self.bond_cash.is_some(),
+                _ => false,
+            },
+            "invalid opening instrument family"
+        );
+        let mapping = &item.manifest.mapping;
+        Ok((mapping.size_precision, mapping.price_precision))
+    }
+
     pub(crate) fn order_query(
         &self,
         account: &str,
@@ -697,19 +711,18 @@ impl ReconciledSpotHistory {
         account: AccountId,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
-        let mut precision = HashMap::new();
+        crate::execution_client::reconciliation_ids(instruments.iter().map(|item| &item.manifest))?;
+        let mut assets = HashSet::new();
+        let mut definitions = HashMap::new();
 
         for item in instruments {
             let mapping = &item.manifest.mapping;
-            precision.insert(
-                mapping.instrument,
-                (mapping.size_precision, mapping.price_precision),
-            );
-
+            definitions.insert(mapping.instrument, item);
             if item.manifest.family != InstrumentFamily::Currency {
                 continue;
             }
             let asset = crate::accounts::delivery_asset(item)?;
+            anyhow::ensure!(assets.insert(asset), "ambiguous delivery wallet");
             let nominal =
                 crate::live_instruments::money(&item.source["instrument"]["nominal"], asset)?;
             let nominal = i128::try_from(nominal).context("invalid delivery quote nominal")?;
@@ -736,10 +749,10 @@ impl ReconciledSpotHistory {
             }
         }
         self.opening_facts(account, |execution| {
-            precision
+            let item = definitions
                 .get(&execution.instrument_id)
-                .copied()
-                .context("missing historical instrument precision")
+                .context("missing historical instrument precision")?;
+            execution.opening_precision(item)
         })
     }
 
@@ -748,7 +761,10 @@ impl ReconciledSpotHistory {
         account: AccountId,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        if matches!(instruments, [item] if item.manifest.family == InstrumentFamily::Currency) {
+        if instruments
+            .iter()
+            .any(|item| item.manifest.family == InstrumentFamily::Currency)
+        {
             return Ok(self
                 .clone()
                 .delivery_facts(account, instruments)?
@@ -761,19 +777,7 @@ impl ReconciledSpotHistory {
                 .iter()
                 .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
                 .context("missing verified historical instrument")?;
-            anyhow::ensure!(
-                matches!(
-                    item.manifest.family,
-                    InstrumentFamily::Share | InstrumentFamily::Fund
-                ) && execution.bond_cash.is_none()
-                    || item.manifest.family == InstrumentFamily::Bond
-                        && execution.bond_cash.is_some(),
-                "invalid opening instrument family"
-            );
-            Ok((
-                item.manifest.mapping.size_precision,
-                item.manifest.mapping.price_precision,
-            ))
+            execution.opening_precision(item)
         })?;
         Ok(facts.into_iter().map(|(fact, _)| fact).collect())
     }
@@ -2306,6 +2310,33 @@ mod tests {
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].last_px, report.last_px);
         assert_eq!(facts[0].last_qty, report.last_qty);
+        let grouped = history.opening_execution_facts(id, &instruments).unwrap();
+        assert_eq!(grouped.len(), 2);
+        let selected = grouped
+            .iter()
+            .find(|fact| fact.instrument_id == report.instrument_id)
+            .unwrap();
+        assert_eq!(selected.last_px, report.last_px);
+        assert_eq!(selected.last_qty, report.last_qty);
+        let mut peer = instruments[1].clone();
+        peer.manifest.mapping.instrument = "OTHER-CETS.MOEX".parse().unwrap();
+        peer.manifest.mapping.uid = "other".into();
+        peer.manifest.position_uid = "other-position".into();
+        let mut basket = [peer, instruments[1].clone()];
+        assert!(baseline.opening_execution_facts(id, &basket).is_err());
+        basket[0].source["instrument"]["nominal"] =
+            json!({"currency":if code == "xau" {"cny"} else {"xau"}, "units":"1"});
+        let restored = baseline.opening_execution_facts(id, &basket).unwrap();
+        assert_eq!(restored, facts);
+        basket.reverse();
+        assert_eq!(
+            baseline.opening_execution_facts(id, &basket).unwrap(),
+            facts
+        );
+        let mut unsupported = instruments.clone();
+        unsupported[0].manifest.family = InstrumentFamily::Future;
+        assert!(history.opening_execution_facts(id, &unsupported).is_err());
+
         let mut wrong_cash = baseline;
         wrong_cash.cash_nanos += 1;
         assert!(verify_delivery_prefix(&wrong_cash, id, prefix, &instruments[1]).is_err());

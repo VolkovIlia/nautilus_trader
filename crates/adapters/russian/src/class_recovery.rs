@@ -957,8 +957,11 @@ impl ClassScope {
             && !executions.is_empty())
         .then(|| bond_basis(&executions, &self.book, posted_cash))
         .transpose()?;
-        let (mut cash, mut units, fills) =
-            exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
+        let ledger = exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
+        if let Some(asset) = self.asset_wallet {
+            ledger.verify_delivery_sale(self.instrument(), asset, reservation)?;
+        }
+        let (mut cash, mut units, fills) = ledger.single(self.instrument())?;
 
         let local_units = units;
 
@@ -971,12 +974,6 @@ impl ClassScope {
                 "local delivery fill overlaps opening history"
             );
 
-            if let ClassReservation::Sell { units: reserved } = reservation {
-                anyhow::ensure!(
-                    local_units >= Decimal::from(reserved),
-                    "working sale uses external delivery inventory"
-                );
-            }
             // Local sales must be covered by local purchases in exact_ledger.
             units = units
                 .checked_add(opening_units)
@@ -1339,21 +1336,74 @@ fn bond_basis(
     )
 }
 
+#[derive(Debug)]
+struct ClassLedger {
+    cash: i128,
+    quantities: HashMap<InstrumentId, Decimal>,
+    fills: Vec<FillReport>,
+}
+
+impl ClassLedger {
+    fn single(mut self, id: InstrumentId) -> anyhow::Result<(i128, Decimal, Vec<FillReport>)> {
+        let units = self.quantities.remove(&id).unwrap_or_default();
+        anyhow::ensure!(self.quantities.is_empty(), "unscoped settlement instrument");
+        Ok((self.cash, units, self.fills))
+    }
+
+    fn verify_delivery_sale(
+        &self,
+        id: InstrumentId,
+        asset: Currency,
+        reservation: ClassReservation,
+    ) -> anyhow::Result<()> {
+        if let ClassReservation::Deliver {
+            asset: reserved,
+            amount_nanos,
+            ..
+        } = reservation
+        {
+            let local = self.quantities.get(&id).copied().unwrap_or_default();
+            anyhow::ensure!(
+                asset == reserved
+                    && amount_nanos > 0
+                    && local >= Decimal::try_from_i128_with_scale(amount_nanos, 9)?,
+                "working sale uses external delivery inventory"
+            );
+        }
+        Ok(())
+    }
+}
+
 fn exact_ledger(
     initial: i128,
     executions: Vec<SandboxSettlement>,
     family: InstrumentFamily,
-) -> anyhow::Result<(i128, Decimal, Vec<FillReport>)> {
+) -> anyhow::Result<ClassLedger> {
     let mut cash = initial;
-    let mut quantity = Decimal::ZERO;
+    let mut quantities = HashMap::new();
     let mut seen = HashSet::new();
     let mut fills = Vec::new();
 
     for settlement in executions {
+        let first = settlement
+            .fills
+            .first()
+            .context("missing settlement fills")?;
+        anyhow::ensure!(
+            settlement
+                .fills
+                .iter()
+                .all(|fill| fill.instrument_id == first.instrument_id
+                    && fill.account_id == first.account_id
+                    && fill.venue_order_id == first.venue_order_id)
+                && settlement.cash_principal.is_some() == (family != InstrumentFamily::Future),
+            "inconsistent settlement order or principal"
+        );
+
         if let Some(principal) = settlement.cash_principal {
             anyhow::ensure!(
-                family != InstrumentFamily::Future,
-                "unexpected futures principal"
+                principal.currency == Currency::RUB(),
+                "non-RUB class principal"
             );
             cash = cash
                 .checked_add(principal.amount_nanos)
@@ -1369,7 +1419,16 @@ fn exact_ledger(
             "duplicate settlement trade identity"
         );
         let amount = fill.last_qty.as_decimal();
-        quantity = quantity
+        anyhow::ensure!(
+            fill.commission.currency == Currency::RUB()
+                && matches!(fill.order_side, OrderSide::Buy | OrderSide::Sell)
+                && amount > Decimal::ZERO,
+            "invalid settlement fee currency, side or quantity"
+        );
+        let quantity = quantities
+            .entry(fill.instrument_id)
+            .or_insert(Decimal::ZERO);
+        *quantity = quantity
             .checked_add(if fill.order_side == OrderSide::Buy {
                 amount
             } else {
@@ -1377,7 +1436,7 @@ fn exact_ledger(
             })
             .context("class position overflow")?;
         anyhow::ensure!(
-            family == InstrumentFamily::Future || quantity >= Decimal::ZERO,
+            family == InstrumentFamily::Future || *quantity >= Decimal::ZERO,
             "class inventory became short"
         );
         let mut fee = fill.commission.as_decimal();
@@ -1390,7 +1449,11 @@ fn exact_ledger(
             .checked_sub(fee.mantissa())
             .context("class settlement cash overflow")?;
     }
-    Ok((cash, quantity, fills))
+    Ok(ClassLedger {
+        cash,
+        quantities,
+        fills,
+    })
 }
 
 // A cumulative debit can be reconciled against cash while the final
@@ -1565,7 +1628,10 @@ mod tests {
             );
         }
         let (cash, units, _) =
-            exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family).unwrap();
+            exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family)
+                .unwrap()
+                .single(verified.manifest.mapping.instrument)
+                .unwrap();
         assert_eq!(cash, 3_999_000_000_000);
         assert_eq!(units, Decimal::from(sign));
         let mut wrong_payment = operation;
@@ -1876,6 +1942,77 @@ mod tests {
     }
 
     #[rstest]
+    fn delivery_ledger_separates_local_inventory_and_combines_rub_cash() {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            identifiers::TradeId,
+            types::{Price, Quantity},
+        };
+        let cny = InstrumentId::from("CNYRUB_TOM-CETS.MOEX");
+        let gold = InstrumentId::from("GLDRUB_TOM-CETS.MOEX");
+        let order = |id: &str, instrument, side, units: u64, payment: i128, at: u64| {
+            let principal = ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: payment * 1_000_000_000,
+            };
+            SandboxSettlement {
+                fills: vec![FillReport::new(
+                    AccountId::from("TBANK_SANDBOX-account"),
+                    instrument,
+                    VenueOrderId::from(id),
+                    TradeId::from(id),
+                    side,
+                    Quantity::from(units),
+                    Price::from(if instrument == cny {
+                        "12.00"
+                    } else {
+                        "9000.00"
+                    }),
+                    Money::from("1 RUB"),
+                    LiquiditySide::NoLiquiditySide,
+                    None,
+                    None,
+                    at.into(),
+                    at.into(),
+                    None,
+                )],
+                reported_payment: principal,
+                cash_principal: Some(principal),
+                accrued_interest: None,
+            }
+        };
+        let yuan = order("A", cny, OrderSide::Buy, 1000, -12000, 1);
+        let xau = order("B", gold, OrderSide::Buy, 1, -9000, 3);
+        let sale = order("C", gold, OrderSide::Sell, 1, 9000, 2);
+        let replay = |flows| exact_ledger(30_000_000_000_000, flows, InstrumentFamily::Currency);
+        assert!(replay(vec![yuan.clone(), xau.clone(), sale]).is_err());
+        let ledger = replay(vec![xau, yuan]).unwrap();
+        assert_eq!(ledger.cash, 8_998_000_000_000);
+        assert_eq!(ledger.quantities[&cny], Decimal::from(1000));
+        assert_eq!(ledger.quantities[&gold], Decimal::ONE);
+        let asset = Currency::from("XAU");
+        let sale = |amount_nanos| ClassReservation::Deliver {
+            asset,
+            amount_nanos,
+            commission_nanos: 4_500_000_000,
+        };
+        ledger
+            .verify_delivery_sale(gold, asset, sale(1_000_000_000))
+            .unwrap();
+        assert!(
+            ledger
+                .verify_delivery_sale(gold, asset, sale(2_000_000_000))
+                .is_err()
+        );
+        assert!(
+            ledger
+                .verify_delivery_sale(cny, Currency::from("CNY"), sale(1_000_000_000))
+                .is_err()
+        );
+        assert!(ledger.single(gold).is_err());
+    }
+
+    #[rstest]
     fn class_reservations_cannot_cross_sides_wallets_or_overflow() {
         let buy = ClassReservation::Buy { minimum_nanos: 1 };
         let sell = ClassReservation::Sell { units: 1 };
@@ -2182,6 +2319,50 @@ mod tests {
                 Some(reserve(fee)),
             )
         };
+        // A second wallet must not change the lot size used for the CNY lock.
+        let mut gold = scope.verified.clone();
+        gold.manifest.mapping.instrument = InstrumentId::from("GLDRUB_TOM-CETS.MOEX");
+        gold.manifest.mapping.uid = "gold".into();
+        gold.manifest.mapping.lot_size = 1;
+        gold.manifest.position_uid = "gold-pos".into();
+        gold.manifest.ticker = "GLDRUB_TOM".into();
+        gold.source["instrument"]["nominal"]["currency"] = json!("xau");
+        let basket = [gold, scope.verified.clone()];
+        let mixed = |gold_units: &str, reservation| {
+            let mut wallets = positions.clone();
+            wallets["money"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"currency":"xau","units":"3"}));
+            decode_scoped(
+                "account",
+                wallets,
+                json!({"accountId":"account","positions":[
+                    {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                    "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"6","nano":400_000_000}},
+                    {"instrumentUid":"gold","positionUid":"gold-pos","instrumentType":"currency","ticker":"GLDRUB_TOM","quantity":{"units":gold_units}},
+                    {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency","ticker":"CNYRUB_TOM","quantity":{"units":"2000"},"blockedLots":{"units":reported}}
+                ]}),
+                &basket,
+                (window(1, 2), window(2, 3)),
+                Some(reservation),
+            )
+        };
+        mixed("3", reserve(fee)).unwrap();
+        assert!(mixed("4", reserve(fee)).is_err());
+        assert!(mixed("3", ClassReservation::None).is_err());
+        assert!(
+            mixed(
+                "3",
+                ClassReservation::Deliver {
+                    asset: Currency::from("XAU"),
+                    amount_nanos: 1_000_000_000_000,
+                    commission_nanos: fee
+                }
+            )
+            .is_err()
+        );
+
         assert!(read("2").is_err());
         let inventory = read(reported).unwrap();
         let verify = |amount| {
@@ -2231,6 +2412,10 @@ mod tests {
         let (mut verified, terms) = crate::orders::tests::bond_fixture();
         verified.manifest.family = family;
         let asset = (family == InstrumentFamily::Currency).then(|| "CNY".parse().unwrap());
+        if asset.is_some() {
+            verified.source =
+                json!({"instrument":{"currency":"rub","nominal":{"currency":"cny","units":"1"}}});
+        }
         let scope = ClassScope {
             max_short_lots: None,
             verified,
@@ -2669,7 +2854,10 @@ mod tests {
             assert_eq!(cut_fact(fill, Some(fill.venue_order_id)), pending[0]);
             assert_eq!(cut_fact(fill, None), fact(fill));
             let (cash, units, _) =
-                exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family).unwrap();
+                exact_ledger(4_000_000_000_000, vec![flow], verified.manifest.family)
+                    .unwrap()
+                    .single(verified.manifest.mapping.instrument)
+                    .unwrap();
             assert_eq!(cash, 3_007_000_000_000);
             assert_eq!(units, Decimal::ONE);
             assert_eq!(pending[0].commission, FillCommission::Unknown);
@@ -2764,6 +2952,8 @@ mod tests {
                 vec![settlement],
                 verified.manifest.family,
             )
+            .unwrap()
+            .single(verified.manifest.mapping.instrument)
             .unwrap();
             assert_eq!(cash, 1_003_000_000_000);
             assert_eq!(units, Decimal::from(3));
