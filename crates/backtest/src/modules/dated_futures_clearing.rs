@@ -36,7 +36,7 @@ use nautilus_execution::matching_engine::bond::{
 };
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, OrderBookDelta, OrderBookDeltas},
+    data::{Data, InstrumentStatus, OrderBookDelta, OrderBookDeltas},
     enums::OrderStatus,
     financial::{
         CashAuthority, CashReason, DatedTerms, DeferredOptionFill, DeliveryConvention,
@@ -414,6 +414,7 @@ pub struct FuturesCashDefault {
 
 #[derive(Clone, Debug)]
 struct ReplayState {
+    sessions: super::replay_sessions::ReplaySessions,
     projection: FinancialProjection,
     clearing: FuturesClearingSchedule,
     next_cash: usize,
@@ -1014,6 +1015,7 @@ impl DatedFuturesClearingModule {
         let reservations = FuturesOrderReservations::new(scope.clone(), opening.currency)?;
         let projection = FinancialProjection::new(scope, CashAuthority::Calculated, vec![opening])?;
         let initial = ReplayState {
+            sessions: super::replay_sessions::ReplaySessions::default(),
             projection,
             clearing,
             next_cash: 0,
@@ -1930,6 +1932,10 @@ impl DatedFuturesClearingModule {
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
+        state
+            .committed
+            .sessions
+            .check_submission(command.instrument_id)?;
         self.check_runtime_clock(&state.committed, at)?;
         let contract = self.runtime_contract.borrow();
         let contract = contract
@@ -1999,7 +2005,6 @@ impl DatedFuturesClearingModule {
             !state.failed && state.pending.is_none(),
             "futures acknowledgement unresolved"
         );
-        self.check_runtime_clock(&state.committed, at)?;
         let contract = self.runtime_contract.borrow();
         let contract = contract
             .as_ref()
@@ -2024,6 +2029,10 @@ impl DatedFuturesClearingModule {
             );
         }
         let mut next = state.committed.clone();
+        // A cancellation can acknowledge same-time cash with the wallet release.
+        // Validate withdrawals against the reserve before releasing it.
+        self.apply_cash_adjustments(&mut next, at)?;
+        self.check_runtime_clock(&next, at)?;
         let order = next
             .reservations
             .order(&id)
@@ -2086,6 +2095,20 @@ impl DatedFuturesClearingModule {
             .map(|depth| depth.book().clone())
     }
 
+    pub(crate) fn observe_status(&self, status: &InstrumentStatus) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        anyhow::ensure!(
+            !state.failed
+                && state.pending.is_none()
+                && self
+                    .matching
+                    .as_ref()
+                    .is_some_and(|config| config.instrument == status.instrument_id),
+            "invalid futures status update"
+        );
+        state.committed.sessions.observe(status)
+    }
+
     fn market_due(state: &ReplayState, at: UnixNanos) -> bool {
         state
             .depth
@@ -2139,7 +2162,11 @@ impl DatedFuturesClearingModule {
             FuturesLiquidationStop::MaintenanceRestored
         } else if residual.is_empty() {
             FuturesLiquidationStop::NoOpenPositions
-        } else if waiting {
+        } else if waiting
+            || blocked
+                .values()
+                .any(|reason| *reason == FuturesLiquidationStop::AwaitingMarketUpdate)
+        {
             FuturesLiquidationStop::AwaitingMarketUpdate
         } else if blocked
             .values()
@@ -2209,6 +2236,15 @@ impl DatedFuturesClearingModule {
                     .depth
                     .as_mut()
                     .context("missing futures executable depth")?;
+
+                if !state.sessions.can_match(
+                    config.instrument,
+                    depth.book().ts_last,
+                    depth.last_available(),
+                ) {
+                    blocked.insert(id.clone(), FuturesLiquidationStop::AwaitingMarketUpdate);
+                    break;
+                }
                 let Some(preview) = preview_cash_futures_liquidation(
                     depth.book(),
                     &state.projection,
@@ -2297,6 +2333,19 @@ impl DatedFuturesClearingModule {
 
         if config.liquidate && self.cash_maintenance_breach(state, at)? {
             self.liquidate_market(state, config, at)?;
+            state.last_market_match = Some(at);
+            return Ok(());
+        }
+        let depth = state
+            .depth
+            .as_ref()
+            .context("missing futures executable depth")?;
+
+        if !state.sessions.can_match(
+            config.instrument,
+            depth.book().ts_last,
+            depth.last_available(),
+        ) {
             state.last_market_match = Some(at);
             return Ok(());
         }
@@ -3332,6 +3381,7 @@ impl DatedFuturesClearingModule {
             {
                 match action {
                     ScheduledFuturesOrderAction::Reserve(order) => {
+                        next.sessions.check_submission(order.instrument)?;
                         next.reservations.reserve(
                             &next.projection,
                             &self.book,

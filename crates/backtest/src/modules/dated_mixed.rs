@@ -39,7 +39,7 @@ use nautilus_execution::matching_engine::bond::{
 };
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, OrderBookDelta},
+    data::{Data, InstrumentStatus, OrderBookDelta},
     enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus, TimeInForce},
     events::OrderEventAny,
     financial::{
@@ -1108,6 +1108,7 @@ impl MixedRunReport {
 
 #[derive(Clone, Debug)]
 struct Ledger {
+    sessions: super::replay_sessions::ReplaySessions,
     projection: FinancialProjection,
     orders: FuturesOrderReservations,
     clearing: FuturesClearingSchedule,
@@ -2239,6 +2240,7 @@ impl DatedMixedModule {
             amount_nanos: 0,
         }));
         let initial = Ledger {
+            sessions: super::replay_sessions::ReplaySessions::default(),
             projection: FinancialProjection::new(
                 scope.clone(),
                 CashAuthority::Calculated,
@@ -2413,6 +2415,7 @@ impl DatedMixedModule {
         let ledger = &state.committed;
         anyhow::ensure!(
             self.catalog_instruments.is_empty()
+                && ledger.sessions.is_empty()
                 && state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2775,6 +2778,7 @@ impl DatedMixedModule {
             .map(native)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let ledger = Ledger {
+            sessions: super::replay_sessions::ReplaySessions::default(),
             projection,
             orders,
             clearing,
@@ -3794,6 +3798,18 @@ impl DatedMixedModule {
         self.account
     }
 
+    pub(crate) fn observe_status(&self, status: &InstrumentStatus) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        anyhow::ensure!(
+            state.opened
+                && !state.failed
+                && state.pending.is_none()
+                && self.market_instruments.contains(&status.instrument_id),
+            "invalid mixed status update"
+        );
+        state.committed.sessions.observe(status)
+    }
+
     pub(crate) const fn catalog_depth(&self) -> &BTreeSet<InstrumentId> {
         &self.catalog_instruments
     }
@@ -4264,6 +4280,10 @@ impl DatedMixedModule {
 
         for item in instructions {
             self.check_runtime(&state, item.command.instrument_id, at)?;
+            state
+                .committed
+                .sessions
+                .check_submission(item.command.instrument_id)?;
         }
         let prior =
             state
@@ -4826,7 +4846,10 @@ impl DatedMixedModule {
             .get(&instrument)
             .context("missing automatic matching book")?;
 
-        if depth.book().update_count == 0
+        if !ledger
+            .sessions
+            .can_match(instrument, depth.book().ts_last, depth.last_available())
+            || depth.book().update_count == 0
             || depth.book().ts_last.is_zero()
             || at.as_u64().saturating_sub(depth.book().ts_last.as_u64()) > policy.max_age_ns
         {
@@ -5362,7 +5385,11 @@ impl DatedMixedModule {
                         break;
                     };
 
-                    if depth.book().update_count == 0
+                    if !ledger.sessions.can_match(
+                        instrument,
+                        depth.book().ts_last,
+                        depth.last_available(),
+                    ) || depth.book().update_count == 0
                         || depth.book().ts_last.is_zero()
                         || at.as_u64().saturating_sub(depth.book().ts_last.as_u64())
                             > fee.max_age_ns
@@ -5828,7 +5855,10 @@ impl DatedMixedModule {
                 continue;
             };
 
-            if depth.book().update_count == 0
+            if !ledger
+                .sessions
+                .can_match(instrument, depth.book().ts_last, depth.last_available())
+                || depth.book().update_count == 0
                 || depth.book().ts_last.is_zero()
                 || at.as_u64().saturating_sub(depth.book().ts_last.as_u64()) > policy.max_age_ns
             {

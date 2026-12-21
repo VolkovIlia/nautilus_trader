@@ -953,6 +953,25 @@ Clearing, settlement and expiry remain part of the financial schedule.
 Snapshots and other observations reach the strategy at their receipt
 time without adding executable liquidity.
 
+### Trading status in scheduled strategies
+
+Add an `InstrumentStatus` catalog feed to the futures or mixed run and
+use `subscribe_instrument_status` and `on_instrument_status` as in the
+live strategy. The engine applies each change to that instrument before
+the callback. Until the first status, existing calendar rules apply.
+Include a status at the beginning of the data window to represent an
+initially closed instrument.
+
+Only `MarketStatusAction.TRADING` without an explicit negative trading
+flag opens continuous matching. Auctions and unknown states suspend it.
+New submissions and modifications are denied while the instrument is
+paused. Cancellation, expiry, clearing and unrelated instruments remain
+active. On reopening, an update must be at least as recent as the opening
+event and must arrive no earlier than the opening notice before the book
+can supply executions or forced reductions. Regressing times, conflicting
+states at one event time and unsupported short-sale restrictions stop
+replay. A status message does not simulate an auction uncrossing.
+
 ### Mixed financial schedules
 
 Pass a `MixedStrategyReplayConfig` and native instruments to the Rust

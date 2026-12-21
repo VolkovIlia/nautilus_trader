@@ -1965,9 +1965,12 @@ mod model_tests {
     ) -> tempfile::TempDir {
         use nautilus_model::{
             data::{
-                BookOrder, InstrumentClose, NautilusDataType, OrderBookDepth, QuoteTick, TradeTick,
+                BookOrder, InstrumentClose, InstrumentStatus, NautilusDataType, OrderBookDepth,
+                QuoteTick, TradeTick,
             },
-            enums::{AggressorSide, InstrumentCloseType, OrderSide, RecordFlag},
+            enums::{
+                AggressorSide, InstrumentCloseType, MarketStatusAction, OrderSide, RecordFlag,
+            },
             identifiers::TradeId,
         };
         use nautilus_persistence::{
@@ -2123,6 +2126,36 @@ mod model_tests {
                 )
                 .unwrap();
         }
+        let status = |action, at: u64| {
+            InstrumentStatus::new(
+                stock,
+                action,
+                at.into(),
+                at.into(),
+                None,
+                None,
+                Some(action == MarketStatusAction::Trading),
+                None,
+                None,
+            )
+        };
+        catalog
+            .write_to_parquet(
+                &[
+                    status(MarketStatusAction::Pause, 3),
+                    status(MarketStatusAction::Trading, 5),
+                ],
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        globals
+            .set_item(
+                "status_feed",
+                feed(NautilusDataType::InstrumentStatus, Some(stock), None),
+            )
+            .unwrap();
         globals.set_item("signal_bar", bar_type).unwrap();
         globals
             .set_item(
@@ -3376,6 +3409,39 @@ for chunk in (None, 1):
     finally:
         node.dispose()
 
+class StatusStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.clock.cancel_timer("submit")
+        self.statuses = []
+        self.denied = []
+        self.expired = []
+        self.subscribe_instrument_status(instruments[0])
+
+    def on_instrument_status(self, event):
+        self.statuses.append((event.is_trading, self.clock.timestamp_ns()))
+        if not event.is_trading:
+            self.place_orders()
+        else:
+            order = self.order_factory.limit(instruments[0], buy, quantity, prices[0], **duration(7))
+            self.submit_order(order, position_id=positions[0])
+
+    def on_order_denied(self, event):
+        self.denied.append((event.instrument_id, str(event.reason)))
+
+    def on_order_expired(self, event):
+        self.expired.append((event.instrument_id, event.ts_event))
+
+for chunk in (None, 1):
+    node, observed = scheduled_node("status", 1, StatusStrategy, [status_feed], chunk_size=chunk)
+    node.run()
+    assert observed.statuses == [(False, 3), (True, 5)], observed.statuses
+    assert len(observed.denied) == 1 and observed.denied[0][0] == instruments[0], observed.denied
+    assert "not trading" in observed.denied[0][1], observed.denied
+    assert len(observed.fills) == 3 and len(observed.accepted) == 4, observed.accepted
+    assert observed.expired == [(instruments[0], 7)], observed.expired
+    node.dispose()
+
 class SnapshotStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
@@ -4554,6 +4620,58 @@ class ObservedRoundTrip(RoundTrip):
     def on_order_filled(self, event):
         super().on_order_filled(event)
         self.fill_times.append(self.clock.timestamp_ns())
+
+class PausedRoundTrip(RoundTrip):
+    def on_start(self):
+        super().on_start()
+        self.clock.cancel_timer("exit")
+        self.statuses = []
+        self.rejections = []
+        self.canceled = []
+        self.expired = []
+        self.subscribe_instrument_status(instrument)
+
+    def on_order_accepted(self, event):
+        self.resting = event.client_order_id
+
+    def on_instrument_status(self, event):
+        self.statuses.append((event.is_trading, self.clock.timestamp_ns()))
+        if not event.is_trading:
+            if cancel:
+                self.cancel_order(self.resting)
+            order = self.order_factory.limit(instrument, buy, quantity, entry_price, time_in_force=gtd, expire_time=9)
+            self.submit_order(order, position_id=position)
+
+    def on_order_denied(self, event):
+        self.rejections.append(str(event.reason))
+
+    def on_order_expired(self, event):
+        self.expired.append(event.ts_event)
+
+    def on_order_canceled(self, event):
+        self.canceled.append(event.ts_event)
+
+for chunk, cancel in [(None, False), (1, True)]:
+    halted = BacktestRunConfig(
+        id="paused", venues=[], data=[feed, status_feed], start=1, end=end_ns,
+        futures_strategy=(config_json, contract), chunk_size=chunk, raise_exception=True,
+    )
+    node = BacktestNode([halted])
+    node.build()
+    paused = PausedRoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
+    node.add_strategy("paused", paused)
+    result, = node.run()
+    assert paused.statuses == [(False, 3), (True, 5)], paused.statuses
+    assert len(paused.rejections) == 1 and "not trading" in paused.rejections[0], paused.rejections
+    assert paused.fills == [], paused.fills
+    assert paused.canceled == ([3] if cancel else []), paused.canceled
+    assert paused.expired == ([] if cancel else [9]), paused.expired
+    account = json.loads(result.summary["futures_run_reports_json"])["accounts"][0]
+    funded = bool(json.loads(config_json)["historical"].get("cash_adjustments"))
+    assert account["residual"] == []
+    assert account["collateral"]["cash_nanos"] == ("1150000000000" if funded else "1000000000000"), account
+    assert account["net_transfers_nanos"] == ("150000000000" if funded else "0"), account
+    node.dispose()
 
 for bad in ([feed, feed], [snapshot_feed], [feed, outside], [feed, internal_bar]):
     try:

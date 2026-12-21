@@ -2761,6 +2761,9 @@ impl BacktestEngine {
                     .has_mixed_submit_route(data.instrument_id())
             {
                 match data {
+                    DataRef::InstrumentStatus(status) => {
+                        runtime.module.observe_status(status)?;
+                    }
                     DataRef::BookDelta(delta) => runtime.module.apply_catalog_depth(
                         delta.instrument_id,
                         std::slice::from_ref(delta),
@@ -3744,6 +3747,12 @@ impl BacktestEngine {
                     && let Some(event) = observation_time(data)
                 {
                     validate_scheduled_observation(data, event)?;
+                    if let DataRef::InstrumentStatus(status) = data {
+                        exchange_ref
+                            .futures_replay_module()
+                            .ok_or_else(|| anyhow::anyhow!("missing futures status route"))?
+                            .observe_status(status)?;
+                    }
                     // The data engine still dispatches the observation to the strategy.
                     // Only incremental L3 orders can supply executable liquidity.
                     return Ok(());
@@ -4833,6 +4842,7 @@ fn log_portfolio_performance(analyzer: &PortfolioAnalyzer) {
 fn observation_time(data: DataRef<'_>) -> Option<UnixNanos> {
     match data {
         DataRef::BookDepth(depth) => Some(depth.ts_event),
+        DataRef::InstrumentStatus(status) => Some(status.ts_event),
         DataRef::Quote(quote) => Some(quote.ts_event),
         DataRef::Trade(trade) => Some(trade.ts_event),
         DataRef::Bar(bar) => Some(bar.ts_event),
@@ -4851,6 +4861,9 @@ fn validate_scheduled_observation(item: DataRef<'_>, event: UnixNanos) -> anyhow
                 "scheduled replay requires settlement and expiry in the financial schedule"
             );
             anyhow::ensure!(!event.is_zero(), "missing session close event time");
+        }
+        DataRef::InstrumentStatus(_) => {
+            anyhow::ensure!(!event.is_zero(), "missing status event time");
         }
         DataRef::BookDepth(_) => {
             anyhow::ensure!(!event.is_zero(), "missing depth event time");
@@ -9708,16 +9721,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case(false, true, true, false)]
-    #[case(true, true, true, false)]
-    #[case(true, false, true, false)]
-    #[case(true, true, false, false)]
-    #[case::same_time_priority(false, true, true, true)]
+    #[case(false, true, true, false, false)]
+    #[case(true, true, true, false, false)]
+    #[case(true, false, true, false, false)]
+    #[case(true, true, false, false, false)]
+    #[case::same_time_priority(false, true, true, true, false)]
+    #[case::paused_liquidation(true, true, true, false, true)]
     fn moex_cash_schedule_futures_l3_matching_updates_wallet_and_depth(
         #[case] liquidate: bool,
         #[case] has_bid: bool,
         #[case] has_evidence: bool,
         #[case] same_time_priority: bool,
+        #[case] paused: bool,
     ) {
         #[derive(Debug)]
         struct Evidence {
@@ -10032,8 +10047,22 @@ mod tests {
                 )),
             ]);
         }
+
+        if paused {
+            data.push(Data::InstrumentStatus(InstrumentStatus::new(
+                instrument,
+                MarketStatusAction::Pause,
+                7_u64.into(),
+                7_u64.into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )));
+        }
         engine.add_data(data, None, true, true).unwrap();
-        let incomplete = liquidate && !(has_bid && has_evidence);
+        let incomplete = liquidate && (paused || !has_bid || !has_evidence);
         for _ in 0..2 {
             for (at, total, locked) in if liquidate {
                 [(3_u64, "500 RUB", "340 RUB"), (7_u64, "50 RUB", "50 RUB")]
@@ -10083,7 +10112,7 @@ mod tests {
             assert!(depth.best_ask_size().is_none());
             assert_eq!(
                 depth.best_bid_size(),
-                if liquidate && has_bid && !has_evidence {
+                if incomplete && has_bid {
                     Some(Quantity::from(1))
                 } else {
                     None
@@ -10112,7 +10141,9 @@ mod tests {
 
             if liquidate {
                 let report = module.liquidation_report().unwrap();
-                let expected = if !has_bid {
+                let expected = if paused {
+                    FuturesLiquidationStop::AwaitingMarketUpdate
+                } else if !has_bid {
                     FuturesLiquidationStop::InsufficientExecutableDepth
                 } else if !has_evidence {
                     FuturesLiquidationStop::MissingExecutionEvidence

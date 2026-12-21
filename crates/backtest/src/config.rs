@@ -1125,7 +1125,8 @@ impl BacktestDataConfig {
     fn is_scheduled_observation_for(&self, accepts: impl Fn(InstrumentId) -> bool) -> bool {
         let supported = matches!(
             self.data_type,
-            NautilusDataType::OrderBookDepth
+            NautilusDataType::InstrumentStatus
+                | NautilusDataType::OrderBookDepth
                 | NautilusDataType::QuoteTick
                 | NautilusDataType::TradeTick
                 | NautilusDataType::Bar
@@ -1415,7 +1416,7 @@ impl BacktestRunConfig {
                     feed.is_scheduled_observation_for(|id| definitions.iter().any(|instrument| instrument.id()==id)),
                     ConfigError::invalid_value(
                         "mixed_strategy",
-                        "expected L2 snapshots, quotes, trades, explicit bars or session closes for scheduled instruments",
+                        "expected trading status, L2 snapshots, quotes, trades, explicit bars or session closes for scheduled instruments",
                     ),
                 );
             }
