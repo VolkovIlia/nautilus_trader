@@ -1,4 +1,4 @@
-//! Native class execution in the sandbox and production delivery FOK orders.
+//! Native class execution in the sandbox and production delivery limits.
 
 use std::{
     cell::{Cell, RefCell},
@@ -129,7 +129,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
-    delivery_fok: bool,
+    delivery_enabled: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
     admission: Arc<ClassGate>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
@@ -325,7 +325,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
-            delivery_fok: false,
+            delivery_enabled: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             admission: Arc::default(),
             requested_at: Rc::default(),
@@ -335,16 +335,17 @@ impl ClassExecutionClient {
 
     fn read_only(&self) -> bool {
         self.derivative_recovery
-            || self.client.environment() == Environment::Production && !self.delivery_fok
+            || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
 
     pub(crate) fn with_delivery_policy(
         mut self,
         risk: Option<crate::production_risk::ProductionAdmissionRisk>,
+        policy: crate::execution_client::DeliveryPolicy,
     ) -> anyhow::Result<Self> {
-        if let Some(policy) = risk {
-            self.owner.try_lock()?.set_delivery_policy(policy)?;
-            self.delivery_fok = true;
+        if let Some(risk) = risk {
+            self.owner.try_lock()?.set_delivery_policy(risk, policy)?;
+            self.delivery_enabled = true;
         }
         Ok(self)
     }
@@ -2312,7 +2313,7 @@ impl ClassExecutionClient {
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.read_only() && !self.delivery_fok,
+            !self.read_only() && !self.delivery_enabled,
             "class cancellation unavailable"
         );
 
@@ -2698,11 +2699,11 @@ async fn prepare(
     if client.environment() == Environment::Production {
         anyhow::ensure!(
             !released
-                && order.instruction() == OrderInstruction::LimitFok
+                && owner.permits_delivery(order.instruction())
                 && cut.production_inventory.is_some()
                 && peers.is_empty()
                 && owner.journal().pending().is_empty(),
-            "production delivery requires a standalone FOK limit"
+            "production delivery requires an authorized standalone immediate limit"
         );
         order.bind_production_delivery(&verified, terms)?;
     }
@@ -3363,22 +3364,26 @@ async fn publish_order(
         return publish_confirmed_order(id, report, Vec::new(), sender);
     }
 
-    if report.order_status == OrderStatus::PartiallyFilled {
-        let complete = owner.journal().has_complete_execution_prefix(request)?;
-        publication.publish_partial(owner.journal(), scope, id, report.clone(), sender)?;
+    // A delivery IOC can still be settling. Keep the command lane closed
+    // until the canceled remainder, fees and both wallets reconcile.
+    if !order.is_production_delivery() {
+        if report.order_status == OrderStatus::PartiallyFilled {
+            let complete = owner.journal().has_complete_execution_prefix(request)?;
+            publication.publish_partial(owner.journal(), scope, id, report.clone(), sender)?;
 
-        if complete || !resting {
-            return Ok(());
+            if complete || !resting {
+                return Ok(());
+            }
+            // The submission is acknowledged. A sparse DAY status may still
+            // gain independently confirmed trades from the account operation.
         }
-        // The submission is acknowledged. A sparse DAY status may still
-        // gain independently confirmed trades from the account operation.
-    }
 
-    if !observation.status.is_terminal() && order.instruction() != OrderInstruction::LimitDay {
-        return send(
-            sender,
-            ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
-        );
+        if !observation.status.is_terminal() && order.instruction() != OrderInstruction::LimitDay {
+            return send(
+                sender,
+                ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
+            );
+        }
     }
     let mut last = None;
 
@@ -6495,6 +6500,23 @@ mod tests {
                 .create(trader, "TBANK", implicit.as_ref(), cache(), clock())
                 .is_err()
         );
+        assert!(
+            config
+                .clone()
+                .with_delivery_limits(profile.clone(), exposure, false, false)
+                .is_err()
+        );
+
+        for fok in [false, true] {
+            let policy = config
+                .clone()
+                .with_delivery_limits(profile.clone(), exposure, fok, true)
+                .unwrap();
+            let client = TBankProductionExecutionFactory
+                .create(trader, "TBANK", policy.as_ref(), cache(), clock())
+                .unwrap();
+            assert!(client.supports_deferred_cash_fill(second));
+        }
         let policy = config.clone().with_delivery_fok(profile, exposure).unwrap();
         let enabled = TBankProductionExecutionFactory
             .create(trader, "TBANK", policy.as_ref(), cache(), clock())

@@ -851,6 +851,34 @@ pub struct MatchedCosts {
     pub(crate) bond_cash: Option<BondTradeCash>,
 }
 
+impl MatchedCosts {
+    pub(crate) fn verify_delivery_costs(&self, obs: &BrokerOrderObservation) -> anyhow::Result<()> {
+        let fee = obs
+            .actual_commission
+            .context("missing delivery commission")?;
+        anyhow::ensure!(
+            self.operation_id == obs.venue_order_id
+                && self.bond_cash.is_none()
+                && fee.currency == Currency::RUB()
+                && fee.amount_nanos >= 0,
+            "delivery commission scope mismatch"
+        );
+        let weights: Vec<_> = self
+            .costs
+            .iter()
+            .map(|cost| (cost.stage.trade_id.as_str(), cost.stage.lots))
+            .collect();
+        let expected = allocate_execution_commission(fee.amount_nanos, &weights)?;
+        anyhow::ensure!(
+            self.costs.iter().zip(expected).all(|(cost, nanos)| {
+                cost.commission.currency == fee.currency && cost.commission.amount_nanos == nanos
+            }),
+            "delivery commission allocation differs from confirmed trades"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BondTradeCash {
     pub clean_nanos: i128,
@@ -1144,7 +1172,9 @@ fn verify_spot_operation(
         anyhow::ensure!(
             production
                 && order.direct_submission().is_some()
-                && obs.lots_executed == order.lots()
+                && (obs.lots_executed == order.lots()
+                    || order.instruction() == OrderInstruction::LimitIoc
+                        && obs.status == BrokerOrderStatus::Cancelled)
                 && op.id == obs.venue_order_id,
             "unverified production delivery execution"
         );
@@ -1182,6 +1212,9 @@ fn verify_spot_operation(
         .unwrap_or(0);
     anyhow::ensure!(
         rest >= 0
+            && (!delivery
+                || rest == 0
+                || done.checked_add(rest) == Some(order.native_units(order.lots())?))
             && done == order.native_units(obs.lots_executed)?
             && done.checked_add(rest) == Some(integer(&op.quantity)?),
         "operation cumulative quantity mismatch"
@@ -1622,6 +1655,10 @@ pub fn fill_reports(
         obs.status.is_terminal() && !matched.operation_id.is_empty(),
         "terminal cost proof required"
     );
+
+    if order.is_production_delivery() {
+        matched.verify_delivery_costs(obs)?;
+    }
     let actual = obs.actual_commission.context("actual fee unavailable")?;
     let mut seen = HashSet::new();
     let mut lots = 0_i64;

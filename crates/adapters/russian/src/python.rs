@@ -3552,6 +3552,7 @@ struct PyTBankProductionExecutionClientConfig {
     allow_order_lists: bool,
     allow_immediate_limits: bool,
     allow_delivery_fok: bool,
+    allow_delivery_ioc: bool,
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -3567,6 +3568,12 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn max_reprice_book_age_ns(&self) -> Option<u64> {
         self.max_reprice_book_age_ns
+    }
+
+    /// Whether this profile allows individual currency and metal IOC orders.
+    #[getter]
+    fn allow_delivery_ioc(&self) -> bool {
+        self.allow_delivery_ioc
     }
 
     /// Whether this profile allows individual currency and metal FOK orders.
@@ -3628,7 +3635,7 @@ impl PyTBankProductionExecutionClientConfig {
     /// The first scope ID is the permanent production journal anchor.
     #[staticmethod]
     #[expect(clippy::too_many_arguments)]
-    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false, max_reprice_book_age_ns=None, allow_immediate_limits=false, allow_delivery_fok=false, max_list_age_ns=None))]
+    #[pyo3(signature = (broker_account, token, journal_path, manifests, terms_json, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false, max_reprice_book_age_ns=None, allow_immediate_limits=false, allow_delivery_fok=false, allow_delivery_ioc=false, max_list_age_ns=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
     fn verify<'py>(
         py: Python<'py>,
@@ -3649,6 +3656,7 @@ impl PyTBankProductionExecutionClientConfig {
         max_reprice_book_age_ns: Option<u64>,
         allow_immediate_limits: bool,
         allow_delivery_fok: bool,
+        allow_delivery_ioc: bool,
         max_list_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         if let Some(age) = max_list_age_ns {
@@ -3702,7 +3710,7 @@ impl PyTBankProductionExecutionClientConfig {
         let book = TermsBook::new(terms.clone()).map_err(to_pyvalue_err)?;
         let inventory = parse_manifests(manifests)?;
 
-        if allow_delivery_fok {
+        if allow_delivery_fok || allow_delivery_ioc {
             if allow_immediate_limits
                 || allow_order_lists
                 || max_reprice_book_age_ns.is_some()
@@ -3710,15 +3718,20 @@ impl PyTBankProductionExecutionClientConfig {
                 || max_working_orders_per_instrument != 1
             {
                 return Err(to_pyvalue_err(
-                    "delivery FOK requires exclusive single-order routing",
+                    "delivery limits require exclusive single-order routing",
                 ));
             }
-            crate::execution_client::validate_delivery_fok_scope(
+            crate::execution_client::validate_delivery_limit_scope(
                 &inventory,
                 &broker_account,
                 &order_scope,
-                risk.as_ref()
-                    .ok_or_else(|| to_pyvalue_err("missing delivery FOK profile"))?,
+                risk.as_ref().ok_or_else(|| {
+                    to_pyvalue_err(if allow_delivery_ioc {
+                        "missing delivery IOC profile"
+                    } else {
+                        "missing delivery FOK profile"
+                    })
+                })?,
                 exposure_limits
                     .ok_or_else(|| to_pyvalue_err("missing delivery exposure limits"))?,
             )
@@ -3779,6 +3792,7 @@ impl PyTBankProductionExecutionClientConfig {
                 allow_order_lists,
                 allow_immediate_limits,
                 allow_delivery_fok,
+                allow_delivery_ioc,
             })
         })
     }
@@ -4051,15 +4065,21 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
                 let execution: Box<dyn ClientConfig> =
                     match (config.risk, config.max_reprice_book_age_ns) {
-                        (Some(risk), None) if config.allow_delivery_fok => config
-                            .execution
-                            .with_delivery_fok(
-                                risk,
-                                config.exposure_limits.ok_or_else(|| {
-                                    to_pyvalue_err("missing delivery exposure limits")
-                                })?,
-                            )
-                            .map_err(to_pyvalue_err)?,
+                        (Some(risk), None)
+                            if config.allow_delivery_fok || config.allow_delivery_ioc =>
+                        {
+                            config
+                                .execution
+                                .with_delivery_limits(
+                                    risk,
+                                    config.exposure_limits.ok_or_else(|| {
+                                        to_pyvalue_err("missing delivery exposure limits")
+                                    })?,
+                                    config.allow_delivery_fok,
+                                    config.allow_delivery_ioc,
+                                )
+                                .map_err(to_pyvalue_err)?
+                        }
                         (Some(risk), window)
                             if config.allow_immediate_limits || window.is_some() =>
                         {

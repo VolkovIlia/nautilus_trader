@@ -211,7 +211,7 @@ impl ClassExecutionClient {
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
                 && !self.read_only()
-                && !self.delivery_fok
+                && !self.delivery_enabled
                 && cmd.trader_id == self.trader
                 && self.scope.listing(cmd.instrument_id).is_ok(),
             "class modification unavailable"

@@ -4113,9 +4113,11 @@ operations and subsequent changes to the opening ledger prevent recovery.
 A status query for a historical limit order requires broker evidence of
 its time in force and initial price.
 
-Standalone delivery limits with fill-or-kill instructions require explicit
-consent. Use Rust `with_delivery_fok(profile, exposure)` or Python
-`allow_delivery_fok=True` with `risk_profile_json` and `exposure_limits_json`.
+Enable standalone delivery limits separately for each time in force.
+Rust accepts `with_delivery_limits(profile, exposure, allow_fok, allow_ioc)`.
+The existing `with_delivery_fok(profile, exposure)` enables FOK only.
+Python accepts `allow_delivery_fok=True` and `allow_delivery_ioc=True`
+independently with `risk_profile_json` and `exposure_limits_json`.
 This setting permits real orders. Keep both working order limits at one.
 The daily profile binds the account, strategy and instrument limits in
 native units. Purchases require available RUB including fees and must fit
@@ -4123,7 +4125,11 @@ the purchase and gross exposure limits. Sales require available units.
 The client records intent before submission and queries the original
 request after a missing response. Recovery checks the wallet history
 against the opening ledger and final local executions, including fees.
-A partial FOK execution prevents reconciliation. Mixed securities and
+A partial FOK execution prevents reconciliation. For an IOC with a
+canceled remainder, only executed lots affect positions and balances.
+While the IOC is settling, the client withholds fills and further submissions
+until it confirms the final order status, commissions and wallet balances.
+Mixed securities and
 delivery accounts, margin, order lists, replacements and resting delivery
 orders remain unsupported on this route. Live execution with real funds
 has not been verified.

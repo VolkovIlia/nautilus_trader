@@ -830,7 +830,7 @@ impl PreparedOrder {
                 nominal > Decimal::ZERO
                     && nominal.is_integer()
                     && self.price_unit == PriceUnit::Currency
-                    && self.instruction == OrderInstruction::LimitFok
+                    && self.instruction.is_immediate_limit()
                     && self.price_nanos
                         == Some(ratio(
                             self.native_price.context("missing delivery price")?,
@@ -2188,7 +2188,10 @@ impl BrokerOrderObservation {
             match wire.execution_report_status {
                 BrokerOrderStatus::New | BrokerOrderStatus::Rejected => executed == 0,
                 BrokerOrderStatus::Partial =>
-                    !order.is_production_delivery() && executed > 0 && executed < requested,
+                    (!order.is_production_delivery()
+                        || order.instruction == OrderInstruction::LimitIoc)
+                        && executed > 0
+                        && executed < requested,
                 BrokerOrderStatus::Filled => executed == requested,
                 BrokerOrderStatus::Cancelled =>
                     executed < requested
@@ -2296,7 +2299,8 @@ impl BrokerOrderObservation {
             match self.status {
                 BrokerOrderStatus::New | BrokerOrderStatus::Rejected => self.lots_executed == 0,
                 BrokerOrderStatus::Partial =>
-                    !order.is_production_delivery()
+                    (!order.is_production_delivery()
+                        || order.instruction == OrderInstruction::LimitIoc)
                         && self.lots_executed > 0
                         && self.lots_executed < self.lots_requested,
                 BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,

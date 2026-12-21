@@ -3328,7 +3328,7 @@ fn validate_cash_profile(
     Ok(())
 }
 
-pub(crate) fn validate_delivery_fok_scope(
+pub(crate) fn validate_delivery_limit_scope(
     inventory: &[InstrumentManifest],
     account: &str,
     scope: &[InstrumentId],
@@ -3341,7 +3341,7 @@ pub(crate) fn validate_delivery_fok_scope(
             .iter()
             .all(|m| m.family == InstrumentFamily::Currency)
             && !profile.strategy_id.is_external(),
-        "delivery FOK requires a strategy and only currency or metal listings"
+        "delivery limits require a strategy and only currency or metal listings"
     );
     exposure.validate()?;
     validate_cash_profile(account, &scope.iter().copied().collect(), profile)
@@ -3376,8 +3376,26 @@ pub struct TBankProductionExecutionConfig {
     pub max_age_ns: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DeliveryPolicy {
+    pub fok: bool,
+    pub ioc: bool,
+}
+
+impl DeliveryPolicy {
+    pub(crate) fn permits(self, instruction: crate::orders::OrderInstruction) -> bool {
+        use crate::orders::OrderInstruction;
+        match instruction {
+            OrderInstruction::LimitFok => self.fok,
+            OrderInstruction::LimitIoc => self.ioc,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ProfiledProductionConfig {
+    delivery: DeliveryPolicy,
     max_reprice_book_age_ns: Option<u64>,
     execution: TBankProductionExecutionConfig,
     risk: crate::production_risk::ProductionAdmissionRisk,
@@ -3470,6 +3488,22 @@ impl TBankProductionExecutionConfig {
         profile: ProductionCashRisk,
         exposure: crate::production_risk::CashExposureLimits,
     ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        self.with_delivery_limits(profile, exposure, true, false)
+    }
+
+    /// Authorize standalone currency and metal limits by time in force.
+    /// IOC can execute partially. Only final executions with confirmed fees are published.
+    ///
+    /// # Errors
+    /// Returns an error if no instruction is enabled or the inventory or risk limits are invalid.
+    pub fn with_delivery_limits(
+        self,
+        profile: ProductionCashRisk,
+        exposure: crate::production_risk::CashExposureLimits,
+        allow_fok: bool,
+        allow_ioc: bool,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        anyhow::ensure!(allow_fok || allow_ioc, "empty delivery limit policy");
         let scope = std::iter::once(self.instrument)
             .chain(self.additional_instruments.iter().copied())
             .collect::<Vec<_>>();
@@ -3479,7 +3513,7 @@ impl TBankProductionExecutionConfig {
             .iter()
             .map(|item| item.manifest.clone())
             .collect::<Vec<_>>();
-        validate_delivery_fok_scope(
+        validate_delivery_limit_scope(
             &inventory,
             &self.reconciliation.broker_account,
             &scope,
@@ -3487,6 +3521,10 @@ impl TBankProductionExecutionConfig {
             exposure,
         )?;
         let mut config = self.profiled_orders(profile, Some(exposure), 1, 1, false);
+        config.delivery = DeliveryPolicy {
+            fok: allow_fok,
+            ioc: allow_ioc,
+        };
         config.risk.allow_immediate_limits = true;
         Ok(Box::new(config))
     }
@@ -3649,6 +3687,7 @@ impl TBankProductionExecutionConfig {
         allow_order_lists: bool,
     ) -> ProfiledProductionConfig {
         ProfiledProductionConfig {
+            delivery: DeliveryPolicy::default(),
             max_reprice_book_age_ns: None,
             execution: self,
             risk: crate::production_risk::ProductionAdmissionRisk {
@@ -3696,12 +3735,13 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         let (config, list_age_ns) = list_age_config(config);
-        let (config, risk, reprice) =
+        let (config, risk, reprice, delivery) =
             if let Some(profiled) = config.as_any().downcast_ref::<ProfiledProductionConfig>() {
                 (
                     &profiled.execution,
                     Some(profiled.risk.clone()),
                     profiled.max_reprice_book_age_ns,
+                    profiled.delivery,
                 )
             } else {
                 (
@@ -3711,6 +3751,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                         .context("expected TBankProductionExecutionConfig")?,
                     None,
                     None,
+                    DeliveryPolicy::default(),
                 )
             };
         let broker = &config.reconciliation;
@@ -3734,13 +3775,14 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
 
             if let Some(policy) = risk.as_ref() {
                 anyhow::ensure!(
-                    policy.allow_immediate_limits
+                    (delivery.fok || delivery.ioc)
+                        && policy.allow_immediate_limits
                         && !policy.allow_order_lists
                         && policy.max_working_orders == 1
                         && policy.max_working_orders_per_instrument == 1,
-                    "explicit delivery FOK policy required"
+                    "explicit delivery limit policy required"
                 );
-                validate_delivery_fok_scope(
+                validate_delivery_limit_scope(
                     &inventory,
                     &broker.broker_account,
                     &scope,
@@ -3759,7 +3801,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 clock,
                 crate::class_execution::ClassMode::ProductionDelivery(config),
             )?;
-            return Ok(Box::new(client.with_delivery_policy(risk)?));
+            return Ok(Box::new(client.with_delivery_policy(risk, delivery)?));
         }
         validate_production_scope(
             &inventory,

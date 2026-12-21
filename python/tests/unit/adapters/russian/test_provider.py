@@ -3386,6 +3386,35 @@ def test_production_delivery_requires_complete_scope_before_broker_io(
             exposure_limits_json=limits,
             max_age_ns=0,
         )
+    with pytest.raises(ValueError, match="missing delivery IOC profile"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            allow_delivery_ioc=True,
+            max_age_ns=0,
+        )
+    with pytest.raises(ValueError, match="exclusive single-order routing"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            profile,
+            allow_delivery_ioc=True,
+            exposure_limits_json=limits,
+            max_working_orders=2,
+            max_age_ns=0,
+        )
+
+    for enable_fok in (False, True):
+        with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+            TBankProductionExecutionClientConfig.verify(
+                *args,
+                scope,
+                profile,
+                allow_delivery_fok=enable_fok,
+                allow_delivery_ioc=True,
+                exposure_limits_json=limits,
+                max_age_ns=0,
+            )
     assert not path.exists()
 
 

@@ -2930,6 +2930,10 @@ impl OrderJournal {
             "retained cost evidence has an invalid bond cash scope"
         );
 
+        if entry.order.is_production_delivery() {
+            matched.verify_delivery_costs(observation)?;
+        }
+
         if let Some(bond) = matched.bond_cash {
             bond.dirty()?;
             let clean = matched.costs.iter().try_fold(0_i128, |sum, cost| {

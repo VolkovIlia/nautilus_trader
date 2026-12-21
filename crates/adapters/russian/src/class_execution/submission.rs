@@ -230,7 +230,7 @@ impl ClassExecutionClient {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.read_only(), "class recovery is read-only");
         anyhow::ensure!(
-            !self.delivery_fok || !list && commands.len() == 1,
+            !self.delivery_enabled || !list && commands.len() == 1,
             "production delivery lists disabled"
         );
         let command = reserve_command(&self.commands)?;

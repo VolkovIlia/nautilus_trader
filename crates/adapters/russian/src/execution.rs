@@ -29,6 +29,7 @@ use nautilus_model::{
 use serde::Deserialize;
 
 use crate::{
+    execution_client::DeliveryPolicy,
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     production_bonds::BondReferences,
@@ -132,6 +133,7 @@ fn opening_quantities(
 /// A local durable owner and sandbox transport. Never falls back to production.
 #[derive(Debug)]
 pub struct SandboxOrderClient {
+    delivery_policy: DeliveryPolicy,
     pub(crate) require_exchange_session: bool,
     pub(crate) max_reprice_book_age_ns: Option<u64>,
     journal: OrderJournal,
@@ -368,6 +370,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
@@ -390,6 +393,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
@@ -423,6 +427,7 @@ impl SandboxOrderClient {
             client,
             risk,
             bonds: None,
+            delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
@@ -1384,19 +1389,26 @@ impl SandboxOrderClient {
         Ok((history, final_inventory, reports))
     }
 
+    pub(crate) fn permits_delivery(&self, instruction: crate::orders::OrderInstruction) -> bool {
+        self.delivery_policy.permits(instruction)
+    }
+
     pub(crate) fn set_delivery_policy(
         &mut self,
         risk: crate::production_risk::ProductionAdmissionRisk,
+        policy: DeliveryPolicy,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.environment() == Environment::Production
                 && self.risk.is_none()
+                && (policy.fok || policy.ioc)
                 && risk.allow_immediate_limits
                 && risk.exposure.is_some()
                 && risk.max_working_orders == 1,
             "invalid production delivery policy"
         );
         self.risk = Some(risk);
+        self.delivery_policy = policy;
         self.require_exchange_session = true;
         Ok(())
     }
@@ -2541,6 +2553,7 @@ impl SandboxOrderClient {
             if order.is_production_delivery() {
                 anyhow::ensure!(
                     self.require_exchange_session
+                        && self.permits_delivery(order.instruction())
                         && order.direct_submission().is_some()
                         && self
                             .journal
@@ -4403,6 +4416,183 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn production_delivery_ioc_restores_only_executed_lots_and_final_fees(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        use nautilus_model::{
+            enums::OrderStatus,
+            financial::QuoteConvention,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::{
+            orders::tests::fixture,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_account, working_journal},
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.source =
+            json!({"instrument":{"currency":"rub","nominal":{"currency":"kzt","units":"100"}}});
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::from(100),
+        };
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(30))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Ioc)
+            .build();
+        let strategy = native.strategy_id();
+        let account = working_account(true);
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
+        order.bind_production_delivery(&verified, &terms).unwrap();
+        order.initial_submission_event(&cmd, account, None, 12.into());
+        let id = order.request_id();
+        let body = order.request_body().unwrap();
+        assert_eq!(body["timeInForce"], "TIME_IN_FORCE_FILL_AND_KILL");
+        assert_eq!(body["confirmMarginTrade"], false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioc.jsonl");
+        drop(working_journal(&path, true));
+        let reopen = || reopen_working(&path, true, strategy, 1);
+        let mut owner = reopen();
+        let mut risk = owner.risk.take().unwrap();
+        risk.allow_immediate_limits = true;
+        owner
+            .set_delivery_policy(
+                risk,
+                DeliveryPolicy {
+                    fok: false,
+                    ioc: true,
+                },
+            )
+            .unwrap();
+        assert!(owner.permits_delivery(order.instruction()));
+        assert!(!owner.permits_delivery(crate::orders::OrderInstruction::LimitFok));
+        owner.journal.admit_submit(order.clone()).unwrap();
+        drop(owner);
+
+        let mut owner = reopen();
+        assert!(!owner.permits_delivery(order.instruction()));
+        assert!(owner.journal.admit_submit(order.clone()).is_err());
+        let time = "1970-01-01T00:00:00.000000014Z";
+        let price = json!({"currency":"rub","units":"1","nano":2_500_000});
+        let mut raw = json!({
+            "orderId":"venue","orderRequestId":id.to_string(),"instrumentUid":order.uid(),
+            "direction":body["direction"],"orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"3","lotsExecuted":"2","timeInForce":"TIME_IN_FORCE_FILL_AND_KILL",
+            "orderDate":"1970-01-01T00:00:00.000000013Z","initialSecurityPrice":price,
+            "executedOrderPrice":{"currency":"rub","units":"20","nano":50_000_000},
+            "stages":[
+                {"tradeId":"a","quantity":"1","executionTime":time,"price":price},
+                {"tradeId":"b","quantity":"1","executionTime":time,"price":price}
+            ]
+        });
+        owner
+            .record_order_state(id, raw.clone(), 15.into())
+            .unwrap();
+        assert!(
+            owner
+                .journal
+                .spot_execution_facts(account, id, &verified)
+                .is_err()
+        );
+        drop(owner);
+
+        let mut owner = reopen();
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        raw["executedCommission"] = json!({"currency":"rub","units":"1","nano":10_000_000});
+        let obs = owner.record_order_state(id, raw, 16.into()).unwrap();
+        assert!(
+            owner
+                .journal
+                .spot_execution_facts(account, id, &verified)
+                .is_err()
+        );
+        let (kind, units, nano) = if side == OrderSide::Buy {
+            ("OPERATION_TYPE_BUY", "-20", -50_000_000)
+        } else {
+            ("OPERATION_TYPE_SELL", "20", 50_000_000)
+        };
+        let operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":order.uid(),"positionUid":"pos",
+            "type":kind,"state":"OPERATION_STATE_EXECUTED","quantity":"30","quantityDone":"20","quantityRest":"10",
+            "payment":{"currency":"rub","units":units,"nano":nano},
+            "commission":{"currency":"rub","units":"-1","nano":-10_000_000},
+            "tradesInfo":{"trades":[
+                {"num":"b","quantity":"10","date":time,"price":price},
+                {"num":"a","quantity":"10","date":time,"price":price}
+            ]}
+        });
+        let costs = |op| {
+            crate::reports::match_terminal_costs_at_precision(
+                &order,
+                &obs,
+                &obs.stages,
+                &verified,
+                op,
+                true,
+                false,
+            )
+        };
+        let mut wrong = operation.clone();
+        wrong["quantity"] = json!("40");
+        wrong["quantityRest"] = json!("20");
+        assert!(costs(wrong).is_err());
+        let mut wrong = operation.clone();
+        wrong["commission"]["nano"] = json!(-10_000_001);
+        assert!(costs(wrong).is_err());
+        let mut wrong = operation.clone();
+        wrong["tradesInfo"]["trades"][1]["num"] = json!("b");
+        assert!(costs(wrong).is_err());
+        let matched = costs(operation).unwrap();
+        let mut shifted = matched.clone();
+        shifted.costs[0].commission.amount_nanos += 1;
+        shifted.costs[1].commission.amount_nanos -= 1;
+        assert!(crate::reports::fill_reports(account, &order, &obs, &shifted).is_err());
+        assert!(owner.journal.retain_costs(id, shifted).is_err());
+        owner.journal.retain_costs(id, matched).unwrap();
+        drop(owner);
+
+        let owner = reopen();
+        let report =
+            crate::reports::order_report(account, &order, owner.journal.latest(id).unwrap())
+                .unwrap();
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.time_in_force, TimeInForce::Ioc);
+        assert_eq!(report.quantity, Quantity::from(30));
+        assert_eq!(report.filled_qty, Quantity::from(20));
+        let facts = owner
+            .journal
+            .spot_execution_facts(account, id, &verified)
+            .unwrap();
+        assert_eq!(facts.len(), 2);
+        for fact in facts {
+            let fill = fact.into_final_report().unwrap();
+            assert_eq!(fill.last_qty, Quantity::from(10));
+            assert_eq!(fill.last_px, Price::from("100.25"));
+            assert_eq!(fill.commission.currency, Currency::RUB());
+            assert_eq!(fill.commission.as_decimal(), Decimal::new(505, 3));
+        }
+    }
+
+    #[rstest::rstest]
     fn production_delivery_checks_wallet_before_durable_fok_recovery(
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
         #[values(false, true)] filled: bool,
@@ -4496,7 +4686,16 @@ mod tests {
         assert!(check(&owner, &snapshot).is_err());
         let mut risk = owner.risk.take().unwrap();
         risk.allow_immediate_limits = true;
-        owner.set_delivery_policy(risk).unwrap();
+        owner
+            .set_delivery_policy(
+                risk,
+                DeliveryPolicy {
+                    fok: true,
+                    ioc: false,
+                },
+            )
+            .unwrap();
+        assert!(!owner.permits_delivery(crate::orders::OrderInstruction::LimitIoc));
         snapshot.currency_rows.push(ReportedCurrency {
             uid: order.uid().into(),
             position_uid: "pos".into(),
