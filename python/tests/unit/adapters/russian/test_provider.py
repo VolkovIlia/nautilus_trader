@@ -3337,6 +3337,55 @@ def test_production_delivery_requires_complete_scope_before_broker_io(
         TBankProductionExecutionClientConfig.verify(*args, scope[:1], max_age_ns=0)
     with pytest.raises(ValueError, match="invalid production reconciliation budget"):
         TBankProductionExecutionClientConfig.verify(*args, scope, max_age_ns=0)
+    with pytest.raises(ValueError, match="missing delivery FOK profile"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            allow_delivery_fok=True,
+            max_age_ns=0,
+        )
+
+    profile = json.dumps(
+        {
+            "broker_account": "account",
+            "strategy_id": "TEST-001",
+            "day_start_secs": 75600,
+            "opening_equity_rub_nanos": 1000,
+            "max_daily_loss_rub_nanos": 100,
+            "limits": {
+                str(symbol): {"max_order_units": 1000, "max_position_units": 1000}
+                for symbol in scope
+            },
+        },
+    )
+    limits = json.dumps({"max_purchase_rub_nanos": 100, "max_gross_exposure_rub_nanos": 200})
+    with pytest.raises(ValueError, match="missing delivery exposure limits"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            profile,
+            allow_delivery_fok=True,
+            max_age_ns=0,
+        )
+    with pytest.raises(ValueError, match="exclusive single-order routing"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            profile,
+            allow_delivery_fok=True,
+            exposure_limits_json=limits,
+            allow_immediate_limits=True,
+            max_age_ns=0,
+        )
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        TBankProductionExecutionClientConfig.verify(
+            *args,
+            scope,
+            profile,
+            allow_delivery_fok=True,
+            exposure_limits_json=limits,
+            max_age_ns=0,
+        )
     assert not path.exists()
 
 

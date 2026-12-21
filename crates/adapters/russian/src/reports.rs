@@ -1138,11 +1138,23 @@ fn verify_spot_operation(
     let bond = production
         && order.production_bond_nominal().is_some()
         && verified.manifest.family == InstrumentFamily::Bond;
+    let delivery = order.is_production_delivery();
+    if delivery {
+        order.verify_production_delivery(verified)?;
+        anyhow::ensure!(
+            production
+                && order.direct_submission().is_some()
+                && obs.lots_executed == order.lots()
+                && op.id == obs.venue_order_id,
+            "unverified production delivery execution"
+        );
+    }
     anyhow::ensure!(
         (matches!(
             verified.manifest.family,
             InstrumentFamily::Share | InstrumentFamily::Fund
-        ) || bond)
+        ) || bond
+            || delivery)
             && verified.manifest.mapping.instrument == order.instrument()
             && verified.manifest.mapping.uid == order.uid(),
         "spot instrument authority required"
@@ -1436,12 +1448,24 @@ pub fn execution_fill_facts(
     matched: Option<&MatchedCosts>,
 ) -> anyhow::Result<Vec<ExecutionFillFact>> {
     verify_execution_prefix(order, obs, stages)?;
+    let delivery = order.is_production_delivery();
+    if delivery {
+        order.verify_production_delivery(verified)?;
+        anyhow::ensure!(
+            matched.is_some()
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.account_id == account),
+            "missing production delivery execution evidence"
+        );
+    }
     anyhow::ensure!(
         (matches!(
             verified.manifest.family,
             InstrumentFamily::Share | InstrumentFamily::Fund
-        ) || verified.manifest.family == InstrumentFamily::Bond
-            && order.production_bond_nominal().is_some())
+        ) || delivery
+            || verified.manifest.family == InstrumentFamily::Bond
+                && order.production_bond_nominal().is_some())
             && verified.manifest.mapping.instrument == order.instrument()
             && verified.manifest.mapping.uid == order.uid(),
         "spot execution identity mismatch"

@@ -4103,7 +4103,7 @@ the native cache. Register `TBankProductionExecutionClientFactory` through
 
 For an account holding only RUB and deliverable currencies or precious
 metals, configure every delivery listing in both the inventory and the
-scope. Omit the risk profile. This route is read-only, including cancellation.
+scope. Omitting the risk profile keeps the route read-only, including cancellation.
 The first connection requires an empty native account cache and a production
 journal without local orders. Keep the journal and cache together on restart.
 The client verifies custody, RUB cash, withdrawal limits and broker history
@@ -4111,8 +4111,22 @@ before importing pre-existing executions as external fills. Previously
 verified listings must remain in scope. Active orders, stops, unsupported
 operations and subsequent changes to the opening ledger prevent recovery.
 A status query for a historical limit order requires broker evidence of
-its time in force and initial price. Production execution for these
-instruments and mixed securities and delivery accounts remains unsupported.
+its time in force and initial price.
+
+Standalone delivery limits with fill-or-kill instructions require explicit
+consent. Use Rust `with_delivery_fok(profile, exposure)` or Python
+`allow_delivery_fok=True` with `risk_profile_json` and `exposure_limits_json`.
+This setting permits real orders. Keep both working order limits at one.
+The daily profile binds the account, strategy and instrument limits in
+native units. Purchases require available RUB including fees and must fit
+the purchase and gross exposure limits. Sales require available units.
+The client records intent before submission and queries the original
+request after a missing response. Recovery checks the wallet history
+against the opening ledger and final local executions, including fees.
+A partial FOK execution prevents reconciliation. Mixed securities and
+delivery accounts, margin, order lists, replacements and resting delivery
+orders remain unsupported on this route. Live execution with real funds
+has not been verified.
 
 For shares, funds and bonds, a configuration without a profile permits recovery and scoped
 cancellation. A production token can therefore affect real orders. Keep it

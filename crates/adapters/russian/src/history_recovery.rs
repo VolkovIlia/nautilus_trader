@@ -419,6 +419,36 @@ impl ReconciledSpotHistory {
         facts: &[ExecutionFillFact],
         active_orders: &HashSet<VenueOrderId>,
     ) -> anyhow::Result<()> {
+        self.verify_extension_prices(next, facts, active_orders, &[])
+    }
+
+    pub(crate) fn verify_delivery_extension(
+        &self,
+        next: &Self,
+        facts: &[ExecutionFillFact],
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.transfers.is_some()
+                && self.transfers == next.transfers
+                && self.dividends == next.dividends
+                && self.bond_coupons == next.bond_coupons
+                && !instruments.is_empty()
+                && instruments
+                    .iter()
+                    .all(|item| item.manifest.family == InstrumentFamily::Currency),
+            "production delivery funding or scope changed"
+        );
+        self.verify_extension_prices(next, facts, &HashSet::new(), instruments)
+    }
+
+    fn verify_extension_prices(
+        &self,
+        next: &Self,
+        facts: &[ExecutionFillFact],
+        active_orders: &HashSet<VenueOrderId>,
+        delivery: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.account == next.account
                 && self.opened_at == next.opened_at
@@ -458,6 +488,16 @@ impl ReconciledSpotHistory {
                 .orders
                 .get(&execution.operation_id)
                 .context("missing retained historical order")?;
+            let nominal = if delivery.is_empty() {
+                Decimal::ONE
+            } else {
+                let item = delivery
+                    .iter()
+                    .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+                    .context("unknown delivery execution")?;
+                let asset = crate::accounts::delivery_asset(item)?;
+                crate::live_instruments::money(&item.source["instrument"]["nominal"], asset)?
+            };
             let mut fees = Decimal::ZERO;
             let mut has_unallocated_fee = false;
 
@@ -477,7 +517,9 @@ impl ReconciledSpotHistory {
                     }
                     .context("retained cash overflow")?;
                 }
-                let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
+                let price = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?
+                    .checked_mul(nominal)
+                    .context("delivery trade quote overflow")?;
                 anyhow::ensure!(
                     trade.at >= self.as_of
                         && fact.account_id.as_str().split_once('-').is_some_and(
@@ -2356,6 +2398,35 @@ mod tests {
             .unwrap();
         assert_eq!(live_facts[0].last_px, report.last_px);
         assert_eq!(live_facts[0].account_id, production);
+        let mut opening = live.clone();
+        opening.orders.clear();
+        opening.positions.clear();
+        opening.executions.clear();
+        opening.as_of = start;
+        opening.cash_nanos = 1_000_000_000_000;
+        let scope = &instruments[1..];
+        opening
+            .verify_delivery_extension(&live, &live_facts, scope)
+            .unwrap();
+        assert!(
+            opening
+                .verify_delivery_extension(&live, &[], scope)
+                .is_err()
+        );
+        let mut revised = live.clone();
+        revised.transfers = None;
+        assert!(
+            opening
+                .verify_delivery_extension(&revised, &live_facts, scope)
+                .is_err()
+        );
+        let mut wrong = live_facts;
+        wrong[0].last_px = "999.99".parse().unwrap();
+        assert!(
+            opening
+                .verify_delivery_extension(&live, &wrong, scope)
+                .is_err()
+        );
         verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1..]).unwrap();
         assert!(verify_delivery_prefix(&baseline, id, rows.clone(), &instruments[1..]).is_err());
         let mut changed = prefix.clone();

@@ -373,15 +373,38 @@ impl ProductionCashRisk {
         let units = units
             .checked_add(working_units)
             .context("working position overflow")?;
-        let mut positions = snapshot
-            .holdings
-            .iter()
-            .filter(|row| row.instrument == order.instrument());
-        let held = positions.next().map_or(0, |row| row.quantity);
-        anyhow::ensure!(
-            held >= 0 && positions.next().is_none(),
-            "invalid production cash holding"
-        );
+        let held = if order.is_production_delivery() {
+            anyhow::ensure!(
+                snapshot.holdings.is_empty(),
+                "securities in delivery account"
+            );
+            let mut rows = snapshot
+                .currency_rows
+                .iter()
+                .filter(|row| row.uid == order.uid());
+            let quantity = rows
+                .next()
+                .map_or(rust_decimal::Decimal::ZERO, |row| row.quantity);
+            anyhow::ensure!(
+                quantity.is_integer()
+                    && quantity >= rust_decimal::Decimal::ZERO
+                    && rows.next().is_none(),
+                "invalid production delivery quantity"
+            );
+            i64::try_from(quantity).context("delivery quantity overflow")?
+        } else {
+            let mut positions = snapshot
+                .holdings
+                .iter()
+                .filter(|row| row.instrument == order.instrument());
+            let held = positions.next().map_or(0, |row| row.quantity);
+            anyhow::ensure!(
+                held >= 0 && positions.next().is_none(),
+                "invalid production cash holding"
+            );
+
+            held
+        };
 
         match order.side() {
             OrderSide::Sell => anyhow::ensure!(units <= held, "short sale outside cash profile"),

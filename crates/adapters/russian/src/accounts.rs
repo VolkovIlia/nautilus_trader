@@ -1590,6 +1590,7 @@ pub(crate) fn unencumbered_cash_balance(
 }
 
 pub(crate) struct DeliveryHistory {
+    pub full_access: bool,
     pub account: AccountId,
     pub history: history_recovery::ReconciledSpotHistory,
     pub instruments: Vec<VerifiedInstrument>,
@@ -1814,6 +1815,7 @@ impl TBankClient {
             );
             withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
             Ok(DeliveryHistory {
+                full_access: access.full_access,
                 account: id,
                 history,
                 instruments: verified,

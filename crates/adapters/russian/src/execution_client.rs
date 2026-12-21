@@ -3305,18 +3305,46 @@ pub fn validate_production_scope(
     );
 
     if let Some(risk) = risk {
-        anyhow::ensure!(
-            account == risk.broker_account
-                && risk.max_daily_loss_rub_nanos > 0
-                && risk.opening_equity_rub_nanos > risk.max_daily_loss_rub_nanos
-                && !risk.limits.is_empty()
-                && risk.limits.iter().all(|(id, limit)| allowed.contains(id)
-                    && limit.max_order_units > 0
-                    && limit.max_position_units > 0),
-            "invalid production cash risk scope"
-        );
+        validate_cash_profile(account, &allowed, risk)?;
     }
     Ok(())
+}
+
+fn validate_cash_profile(
+    account: &str,
+    allowed: &HashSet<InstrumentId>,
+    risk: &ProductionCashRisk,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        account == risk.broker_account
+            && risk.max_daily_loss_rub_nanos > 0
+            && risk.opening_equity_rub_nanos > risk.max_daily_loss_rub_nanos
+            && !risk.limits.is_empty()
+            && risk.limits.iter().all(|(id, limit)| allowed.contains(id)
+                && limit.max_order_units > 0
+                && limit.max_position_units > 0),
+        "invalid production cash risk scope"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_delivery_fok_scope(
+    inventory: &[InstrumentManifest],
+    account: &str,
+    scope: &[InstrumentId],
+    profile: &ProductionCashRisk,
+    exposure: crate::production_risk::CashExposureLimits,
+) -> anyhow::Result<()> {
+    validate_production_scope(inventory, account, scope, None)?;
+    anyhow::ensure!(
+        inventory
+            .iter()
+            .all(|m| m.family == InstrumentFamily::Currency)
+            && !profile.strategy_id.is_external(),
+        "delivery FOK requires a strategy and only currency or metal listings"
+    );
+    exposure.validate()?;
+    validate_cash_profile(account, &scope.iter().copied().collect(), profile)
 }
 
 pub(crate) fn validate_production_equity_scope<'a>(
@@ -3430,6 +3458,37 @@ impl TBankProductionExecutionConfig {
                 self.max_age_ns,
             )
             .await
+    }
+
+    /// Authorize standalone, fully funded FOK limits on a delivery-only account.
+    /// Requires a quiet account and the original cache and journal after the first order.
+    ///
+    /// # Errors
+    /// Returns an error if the inventory, account, profile or exposure limits are invalid.
+    pub fn with_delivery_fok(
+        self,
+        profile: ProductionCashRisk,
+        exposure: crate::production_risk::CashExposureLimits,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        let scope = std::iter::once(self.instrument)
+            .chain(self.additional_instruments.iter().copied())
+            .collect::<Vec<_>>();
+        let inventory = self
+            .reconciliation
+            .instruments
+            .iter()
+            .map(|item| item.manifest.clone())
+            .collect::<Vec<_>>();
+        validate_delivery_fok_scope(
+            &inventory,
+            &self.reconciliation.broker_account,
+            &scope,
+            &profile,
+            exposure,
+        )?;
+        let mut config = self.profiled_orders(profile, Some(exposure), 1, 1, false);
+        config.risk.allow_immediate_limits = true;
+        Ok(Box::new(config))
     }
 
     /// Binds immutable operator limits. Plain configurations permit recovery and cancellation only.
@@ -3663,29 +3722,51 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             .iter()
             .map(|v| v.manifest.clone())
             .collect::<Vec<_>>();
-        validate_production_scope(
-            &inventory,
-            &broker.broker_account,
-            &scope,
-            risk.as_ref().map(|r| &r.profile),
-        )?;
 
         if inventory
             .iter()
             .all(|item| item.family == InstrumentFamily::Currency)
         {
             anyhow::ensure!(
-                risk.is_none() && list_age_ns.is_none() && reprice.is_none(),
-                "production delivery is read-only"
+                list_age_ns.is_none() && reprice.is_none(),
+                "unsupported production delivery policy"
             );
-            return Ok(Box::new(crate::class_execution::ClassExecutionClient::new(
+
+            if let Some(policy) = risk.as_ref() {
+                anyhow::ensure!(
+                    policy.allow_immediate_limits
+                        && !policy.allow_order_lists
+                        && policy.max_working_orders == 1
+                        && policy.max_working_orders_per_instrument == 1,
+                    "explicit delivery FOK policy required"
+                );
+                validate_delivery_fok_scope(
+                    &inventory,
+                    &broker.broker_account,
+                    &scope,
+                    &policy.profile,
+                    policy
+                        .exposure
+                        .context("missing delivery exposure limits")?,
+                )?;
+            } else {
+                validate_production_scope(&inventory, &broker.broker_account, &scope, None)?;
+            }
+            let client = crate::class_execution::ClassExecutionClient::new(
                 ClientId::from(name),
                 trader,
                 cache,
                 clock,
                 crate::class_execution::ClassMode::ProductionDelivery(config),
-            )?));
+            )?;
+            return Ok(Box::new(client.with_delivery_policy(risk)?));
         }
+        validate_production_scope(
+            &inventory,
+            &broker.broker_account,
+            &scope,
+            risk.as_ref().map(|r| &r.profile),
+        )?;
 
         if let Some(risk) = &risk {
             crate::production_risk::ProductionAdmissionRisk::validate_capacity(

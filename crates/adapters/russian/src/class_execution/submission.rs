@@ -229,6 +229,10 @@ impl ClassExecutionClient {
         list: bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(!self.read_only(), "class recovery is read-only");
+        anyhow::ensure!(
+            !self.delivery_fok || !list && commands.len() == 1,
+            "production delivery lists disabled"
+        );
         let command = reserve_command(&self.commands)?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -413,7 +417,7 @@ impl Batch {
                 )),
             );
             let prepared = crate::order_list::admit(self.active.as_deref(), cmd, prepared).await;
-            let mut order = match prepared {
+            let (mut order, inventory, purchase) = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
@@ -431,8 +435,18 @@ impl Batch {
                 crate::order_list::retain_tail(&mut order, &commands[1..]);
             }
 
+            let evidence =
+                inventory
+                    .as_deref()
+                    .map(|snapshot| crate::execution::CashSubmissionRisk {
+                        strategy: cmd.strategy_id,
+                        snapshot,
+                        purchase: purchase.as_ref(),
+                        list: None,
+                    });
+
             if let Err(e) = owner
-                .submit_after_admission(order, self.scope.max_age_ns, None, || {
+                .submit_after_admission(order, self.scope.max_age_ns, evidence, || {
                     send(
                         &self.sender,
                         ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
@@ -483,7 +497,11 @@ impl Batch {
         snapshot: &Snapshot,
         release_id: Option<UUID4>,
         entry: Option<&OrderAny>,
-    ) -> anyhow::Result<PreparedOrder> {
+    ) -> anyhow::Result<(
+        PreparedOrder,
+        Option<Box<crate::accounts::AccountObservation>>,
+        Option<crate::production_risk::PurchaseBudget>,
+    )> {
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
             "class command lane closed"
@@ -503,7 +521,7 @@ impl Batch {
         // Keep list membership in the native cache. The sandbox endpoint
         // receives one independent order per request.
         cmd.order_init.order_list_id = None;
-        let (mut order, verified) = prepare(
+        let (mut order, verified, purchase) = prepare(
             &self.client,
             owner,
             &self.scope,
@@ -570,7 +588,7 @@ impl Batch {
                     .context("missing class reduction target")?,
             ));
         }
-        Ok(order)
+        Ok((order, cut.production_inventory, purchase))
     }
 }
 

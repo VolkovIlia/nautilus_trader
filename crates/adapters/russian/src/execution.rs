@@ -18,7 +18,7 @@ use nautilus_core::{
 use nautilus_live::task::TaskGroup;
 use nautilus_model::{
     accounts::AccountAny,
-    enums::OrderSide,
+    enums::{OrderSide, OrderType},
     events::{AccountState, OrderSubmitted},
     financial::{DatedTerms, FinancialProjection, FinancialReceipt, TermsBook},
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, VenueOrderId},
@@ -1265,7 +1265,7 @@ impl SandboxOrderClient {
 
         if delivery {
             anyhow::ensure!(
-                active.is_empty() && self.journal.requests().is_empty(),
+                active.is_empty(),
                 "delivery opening requires a quiet account"
             );
             self.verify_no_stops().await?;
@@ -1378,35 +1378,143 @@ impl SandboxOrderClient {
 
         if delivery {
             self.verify_no_stops().await?;
-            let prior = self
-                .journal
-                .rest_spot_baseline()
-                .context("missing delivery opening history")?;
-            prior.verify_replay(&history)?;
-            anyhow::ensure!(
-                prior.orders == history.orders,
-                "delivery opening order changed"
-            );
+            self.verify_delivery_ledger(&history, verified)?;
         }
         self.journal.verify_spot_income(&history)?;
         Ok((history, final_inventory, reports))
     }
 
-    pub(crate) async fn retain_delivery_baseline(
+    pub(crate) fn set_delivery_policy(
+        &mut self,
+        risk: crate::production_risk::ProductionAdmissionRisk,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && self.risk.is_none()
+                && risk.allow_immediate_limits
+                && risk.exposure.is_some()
+                && risk.max_working_orders == 1,
+            "invalid production delivery policy"
+        );
+        self.risk = Some(risk);
+        self.require_exchange_session = true;
+        Ok(())
+    }
+
+    fn verify_delivery_ledger(
+        &self,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let prior = self
+            .journal
+            .rest_spot_baseline()
+            .context("missing delivery opening history")?;
+        let mut facts = Vec::new();
+        let account = self.account_id()?;
+
+        for request in self.journal.requests() {
+            let order = self
+                .journal
+                .order(request)
+                .context("missing delivery intent")?;
+            let listing = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == order.instrument())
+                .context("delivery intent outside scope")?;
+            order.verify_production_delivery(listing)?;
+            let observation = self
+                .journal
+                .latest(request)
+                .context("unresolved delivery order")?;
+            anyhow::ensure!(
+                observation.status.is_terminal()
+                    && order
+                        .direct_submission()
+                        .is_some_and(|event| event.account_id == account)
+                    && prior
+                        .orders
+                        .values()
+                        .all(|opening| opening.venue_order_id.as_str()
+                            != observation.venue_order_id
+                            && opening.request_id != request.to_string()),
+                "production delivery order is working or conflicts with opening history"
+            );
+
+            if observation.lots_executed == 0 {
+                anyhow::ensure!(
+                    observation
+                        .actual_commission
+                        .is_none_or(|fee| fee.amount_nanos == 0),
+                    "unexpected fee on empty delivery order"
+                );
+                continue;
+            }
+            let matched = self
+                .journal
+                .matched_costs(request)
+                .context("delivery fees unavailable")?;
+            anyhow::ensure!(
+                matched.operation_id == observation.venue_order_id
+                    && history
+                        .orders
+                        .get(&matched.operation_id)
+                        .is_some_and(|row| row.request_id == request.to_string()
+                            && row.venue_order_id.as_str() == observation.venue_order_id
+                            && row.order_type == OrderType::Limit
+                            && Some(row.placed_at) == observation.order_date),
+                "delivery order does not match broker operation"
+            );
+            facts.extend(
+                self.journal
+                    .spot_execution_facts(account, request, listing)?,
+            );
+        }
+
+        if facts.is_empty() {
+            prior.verify_replay(history)?;
+            anyhow::ensure!(
+                prior.orders == history.orders,
+                "delivery opening order changed"
+            );
+        } else {
+            prior.verify_delivery_extension(history, &facts, instruments)?;
+        }
+        Ok(facts)
+    }
+
+    pub(crate) async fn reconcile_delivery(
         &mut self,
         instruments: &[crate::provider::VerifiedInstrument],
         book: Arc<TermsBook>,
         max_age_ns: u64,
         max_pages: usize,
-    ) -> anyhow::Result<(UnixNanos, crate::accounts::AccountObservation)> {
+    ) -> anyhow::Result<(crate::accounts::DeliveryHistory, Vec<ExecutionFillFact>)> {
+        let local = !self.journal.requests().is_empty();
         anyhow::ensure!(
             !instruments.is_empty()
                 && instruments
                     .iter()
                     .all(|item| item.manifest.family == crate::provider::InstrumentFamily::Currency)
-                && self.journal.requests().is_empty(),
-            "delivery opening requires a journal without local orders"
+                && (!local
+                    || self.environment() == Environment::Production
+                        && self.journal.rest_spot_baseline().is_some()),
+            "invalid delivery recovery scope"
         );
+        let started_at = now();
+
+        if local {
+            for id in self.journal.requests() {
+                let order = self.journal.order(id).context("missing delivery intent")?;
+                let listing = instruments
+                    .iter()
+                    .find(|item| item.manifest.mapping.instrument == order.instrument())
+                    .context("delivery order outside scope")?;
+                order.verify_production_delivery(listing)?;
+                self.recover_fills(self.account_id()?, id, listing, max_pages)
+                    .await?;
+            }
+        }
         let universe = crate::provider::TBankInstrumentUniverse::new(
             instruments
                 .iter()
@@ -1414,7 +1522,7 @@ impl SandboxOrderClient {
                 .collect(),
             book,
         )?;
-        let cut = self
+        let mut cut = self
             .client
             .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
             .await?;
@@ -1436,16 +1544,17 @@ impl SandboxOrderClient {
         cut.history
             .opening_execution_facts(cut.account, &cut.instruments)?;
 
-        if let Some(prior) = self.journal.rest_spot_baseline() {
-            // A read-only recovery must never adopt an external trade or funding change.
-            prior.verify_replay(&cut.history)?;
-            anyhow::ensure!(
-                prior.orders == cut.history.orders,
-                "delivery opening order changed"
-            );
+        anyhow::ensure!(
+            cut.full_access || self.environment() == Environment::Production && self.risk.is_none(),
+            "delivery account lacks trading access"
+        );
+        let facts = if self.journal.rest_spot_baseline().is_some() {
+            self.verify_delivery_ledger(&cut.history, instruments)?
         } else {
-            self.journal.retain_rest_spot_baseline(cut.history)?;
-        }
+            self.journal
+                .retain_rest_spot_baseline(cut.history.clone())?;
+            Vec::new()
+        };
 
         if self.environment() == Environment::Production {
             self.extend_production_scope(
@@ -1455,7 +1564,8 @@ impl SandboxOrderClient {
                     .collect(),
             )?;
         }
-        Ok((cut.started_at, cut.inventory))
+        cut.started_at = started_at;
+        Ok((cut, facts))
     }
 
     pub(crate) async fn retain_rest_spot_baseline(
@@ -2428,6 +2538,20 @@ impl SandboxOrderClient {
                 .as_ref()
                 .context("missing production cash risk profile")?;
 
+            if order.is_production_delivery() {
+                anyhow::ensure!(
+                    self.require_exchange_session
+                        && order.direct_submission().is_some()
+                        && self
+                            .journal
+                            .production_scope()
+                            .contains(&order.instrument())
+                        && self.journal.confirmed_transfers().is_some()
+                        && risk.max_working_orders == 1
+                        && snapshot.holdings.is_empty(),
+                    "delivery requires exclusive reconciled production scope"
+                );
+            }
             let adjusted = if order.side() == OrderSide::Buy {
                 Some(
                     risk.profile
@@ -3734,8 +3858,8 @@ impl SandboxOrderClient {
 
             if !self.journal.has_complete_execution_prefix(request_id)? {
                 anyhow::ensure!(
-                    order.production_bond_nominal().is_none(),
-                    "production bond awaiting complete authenticated order stages"
+                    order.production_bond_nominal().is_none() && !order.is_production_delivery(),
+                    "production order awaiting complete authenticated order stages"
                 );
                 let recovered = crate::reconciliation::terminal_operation_stages(
                     &self.client,
@@ -4276,6 +4400,190 @@ mod tests {
         assert_eq!(report.time_in_force, tif);
         assert_eq!(report.price, Some(Price::from("100.25")));
         assert_eq!(report.filled_qty, Quantity::from(20));
+    }
+
+    #[rstest::rstest]
+    fn production_delivery_checks_wallet_before_durable_fok_recovery(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] filled: bool,
+    ) {
+        use nautilus_model::{
+            enums::OrderType,
+            financial::QuoteConvention,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::{
+            accounts::ReportedCurrency,
+            orders::tests::fixture,
+            production_risk,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_account, working_journal},
+            risk::OrderFunding,
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.source =
+            json!({"instrument":{"currency":"rub","nominal":{"currency":"kzt","units":"100"}}});
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::from(100),
+        };
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(TimeInForce::Fok)
+            .build();
+        let strategy = native.strategy_id();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
+        order.bind_production_delivery(&verified, &terms).unwrap();
+        order.initial_submission_event(&cmd, working_account(true), None, 12.into());
+        let body = order.request_body().unwrap();
+        assert_eq!(body["price"]["nano"], 2_500_000);
+        assert_eq!(body["confirmMarginTrade"], false);
+        let id = order.request_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.jsonl");
+        drop(working_journal(&path, true));
+        let mut owner = reopen_working(&path, true, strategy, 1);
+        let (_, mut snapshot, at) = production_risk::tests::setup();
+        snapshot
+            .reported_portfolio_value
+            .as_mut()
+            .unwrap()
+            .amount_nanos = 5_000_000_000_000;
+        snapshot.reported_cash_exposure_rub_nanos = Some(0);
+        let budget = PurchaseBudget {
+            proposed: PurchaseCost::new(
+                &order,
+                &ProductionOrderPreview {
+                    lots: 2,
+                    max_lots: 2,
+                    funding: OrderFunding::OwnFunds,
+                    principal: Money::from("20.05 RUB"),
+                    accrued_interest: None,
+                    commission: Money::from("1 RUB"),
+                    estimated_cash_movement: Money::from("21.05 RUB"),
+                },
+            )
+            .unwrap(),
+            peers: vec![],
+        };
+        let check = |owner: &SandboxOrderClient, snapshot: &crate::accounts::AccountObservation| {
+            owner.check_production_risk(
+                strategy,
+                &order,
+                snapshot,
+                at,
+                2,
+                (side == OrderSide::Buy).then_some(&budget),
+            )
+        };
+        assert!(check(&owner, &snapshot).is_err());
+        let mut risk = owner.risk.take().unwrap();
+        risk.allow_immediate_limits = true;
+        owner.set_delivery_policy(risk).unwrap();
+        snapshot.currency_rows.push(ReportedCurrency {
+            uid: order.uid().into(),
+            position_uid: "pos".into(),
+            quantity: Decimal::ONE,
+        });
+        assert!(check(&owner, &snapshot).is_err());
+        snapshot.currency_rows[0].quantity = if side == OrderSide::Buy {
+            Decimal::ZERO
+        } else {
+            Decimal::from(20)
+        };
+        check(&owner, &snapshot).unwrap();
+        owner.journal.admit_submit(order.clone()).unwrap();
+        assert!(check(&owner, &snapshot).is_err());
+        drop(owner);
+
+        let mut owner = reopen_working(&path, true, strategy, 1);
+        assert!(owner.journal.admit_submit(order.clone()).is_err());
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":body["direction"], "orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"2", "lotsExecuted":"1", "timeInForce":"TIME_IN_FORCE_FILL_OR_KILL",
+            "orderDate":"1970-01-01T00:00:00.000000013Z",
+            "initialSecurityPrice":{"currency":"rub","units":"1","nano":2_500_000}
+        });
+        assert!(
+            owner
+                .record_order_state(id, raw.clone(), 15.into())
+                .is_err()
+        );
+
+        if filled {
+            let time = "1970-01-01T00:00:00.000000014Z";
+            let price = raw["initialSecurityPrice"].clone();
+            raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_FILL");
+            raw["lotsExecuted"] = json!("2");
+            raw["executedOrderPrice"] = json!({"currency":"rub","units":"20","nano":50_000_000});
+            raw["executedCommission"] = json!({"currency":"rub","units":"1"});
+            raw["stages"] =
+                json!([{"tradeId":"trade","quantity":"2","executionTime":time,"price":price}]);
+            owner.record_order_state(id, raw, 15.into()).unwrap();
+            let obs = owner.journal.latest(id).unwrap();
+            let (kind, units, nano) = if side == OrderSide::Buy {
+                ("OPERATION_TYPE_BUY", "-20", -50_000_000)
+            } else {
+                ("OPERATION_TYPE_SELL", "20", 50_000_000)
+            };
+            let operation = json!({
+                "id":"venue","brokerAccountId":"account","instrumentUid":order.uid(),"positionUid":"pos",
+                "type":kind,"state":"OPERATION_STATE_EXECUTED","quantity":"20","quantityDone":"20",
+                "payment":{"currency":"rub","units":units,"nano":nano},
+                "commission":{"currency":"rub","units":"-1"},
+                "tradesInfo":{"trades":[{"num":"trade","quantity":"20","date":time,"price":price}]}
+            });
+            let costs = crate::reports::match_terminal_costs_at_precision(
+                &order,
+                obs,
+                &obs.stages,
+                &verified,
+                operation,
+                true,
+                false,
+            )
+            .unwrap();
+            owner.journal.retain_costs(id, costs).unwrap();
+            drop(owner);
+            let owner = reopen_working(&path, true, strategy, 1);
+            let facts = owner
+                .journal
+                .spot_execution_facts(working_account(true), id, &verified)
+                .unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].last_px, Price::from("100.25"));
+            assert_eq!(facts[0].last_qty, Quantity::from(20));
+            return;
+        }
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        raw["lotsExecuted"] = json!("0");
+        owner.record_order_state(id, raw, 15.into()).unwrap();
+        let opening = owner.journal.rest_spot_baseline().unwrap();
+        assert!(
+            owner
+                .verify_delivery_ledger(opening, &[verified])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[rstest::rstest]

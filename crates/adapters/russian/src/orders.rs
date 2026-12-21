@@ -524,6 +524,8 @@ pub struct PreparedOrder {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    production_delivery_nominal: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     futures_tick: Option<Box<FuturesTick>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     release_submission: Option<Box<OrderSubmitted>>,
@@ -721,6 +723,7 @@ impl PreparedOrder {
             price_nanos: nanos,
             prepared_at: at,
             production_bond_nominal: None,
+            production_delivery_nominal: None,
             futures_tick: (family == InstrumentFamily::Future)
                 .then(|| FuturesTick::from_terms(terms).map(Box::new))
                 .transpose()?,
@@ -820,6 +823,32 @@ impl PreparedOrder {
 
         if let Some(nanos) = self.price_nanos {
             wire_price(nanos)?;
+        }
+
+        if let Some(nominal) = self.production_delivery_nominal {
+            anyhow::ensure!(
+                nominal > Decimal::ZERO
+                    && nominal.is_integer()
+                    && self.price_unit == PriceUnit::Currency
+                    && self.instruction == OrderInstruction::LimitFok
+                    && self.price_nanos
+                        == Some(ratio(
+                            self.native_price.context("missing delivery price")?,
+                            nominal,
+                            9
+                        )?)
+                    && self.production_bond_nominal.is_none()
+                    && self.futures_tick.is_none()
+                    && self.short_strategy.is_none()
+                    && self.release_submission.is_none()
+                    && self.list_submission.is_none()
+                    && self.bracket_submission.is_none()
+                    && self.direct_submission().is_none_or(|event| event
+                        .account_id
+                        .as_str()
+                        .starts_with("TBANK_PRODUCTION-")),
+                "invalid retained production delivery order"
+            );
         }
 
         if let Some(strategy) = self.short_strategy {
@@ -1246,11 +1275,60 @@ impl PreparedOrder {
         Ok(())
     }
 
+    pub(crate) fn bind_production_delivery(
+        &mut self,
+        verified: &VerifiedInstrument,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<()> {
+        let QuoteConvention::CurrencyPerQuoteNominal { quote_nominal } = terms.money.quotation
+        else {
+            anyhow::bail!("missing delivery quotation");
+        };
+        self.class_unit_limit(terms)?;
+        self.production_delivery_nominal = Some(quote_nominal);
+        self.verify_production_delivery(verified)
+    }
+
+    pub(crate) fn is_production_delivery(&self) -> bool {
+        self.production_delivery_nominal.is_some()
+    }
+
+    pub(crate) fn verify_production_delivery(
+        &self,
+        verified: &VerifiedInstrument,
+    ) -> anyhow::Result<()> {
+        self.validate()?;
+        let mapping = &verified.manifest.mapping;
+        let asset = crate::accounts::delivery_asset(verified)?;
+        let nominal =
+            crate::live_instruments::money(&verified.source["instrument"]["nominal"], asset)?;
+        anyhow::ensure!(
+            self.production_delivery_nominal == Some(nominal)
+                && mapping.instrument == self.instrument
+                && mapping.uid == self.uid
+                && mapping.lot_size == self.lot_size
+                && mapping.size_precision == self.size_precision
+                && mapping.price_precision == self.price_precision,
+            "production delivery listing or nominal changed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn native_stage_quote(&self, price: ExactMoney) -> anyhow::Result<Decimal> {
         if let Some(tick) = &self.futures_tick {
             return tick.points(price);
         }
         let clean = Decimal::try_from_i128_with_scale(price.amount_nanos, 9)?;
+
+        if let Some(nominal) = self.production_delivery_nominal {
+            anyhow::ensure!(
+                price.currency == Currency::RUB(),
+                "delivery fill requires RUB"
+            );
+            return clean
+                .checked_mul(nominal)
+                .context("delivery fill quote overflow");
+        }
         let Some(nominal) = self.production_bond_nominal else {
             return Ok(clean);
         };
@@ -2109,7 +2187,8 @@ impl BrokerOrderObservation {
         anyhow::ensure!(
             match wire.execution_report_status {
                 BrokerOrderStatus::New | BrokerOrderStatus::Rejected => executed == 0,
-                BrokerOrderStatus::Partial => executed > 0 && executed < requested,
+                BrokerOrderStatus::Partial =>
+                    !order.is_production_delivery() && executed > 0 && executed < requested,
                 BrokerOrderStatus::Filled => executed == requested,
                 BrokerOrderStatus::Cancelled =>
                     executed < requested
@@ -2217,7 +2296,9 @@ impl BrokerOrderObservation {
             match self.status {
                 BrokerOrderStatus::New | BrokerOrderStatus::Rejected => self.lots_executed == 0,
                 BrokerOrderStatus::Partial =>
-                    self.lots_executed > 0 && self.lots_executed < self.lots_requested,
+                    !order.is_production_delivery()
+                        && self.lots_executed > 0
+                        && self.lots_executed < self.lots_requested,
                 BrokerOrderStatus::Filled => self.lots_executed == self.lots_requested,
                 BrokerOrderStatus::Cancelled =>
                     self.lots_executed < self.lots_requested

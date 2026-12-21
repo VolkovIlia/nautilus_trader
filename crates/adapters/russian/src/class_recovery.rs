@@ -311,6 +311,7 @@ impl ClassRefresh {
 }
 
 pub(crate) struct ClassCut {
+    pub production_inventory: Option<Box<AccountObservation>>,
     pub opening: Vec<ExecutionFillFact>,
     pub opening_at: UnixNanos,
     pub local_units: Decimal,
@@ -805,6 +806,7 @@ impl ClassScope {
             "invalid delivery opening observation"
         );
         Ok(ClassCut {
+            production_inventory: None,
             opening: baseline.opening_execution_facts(account, instruments)?,
             opening_at: baseline.as_of,
             local_units: Decimal::ZERO,
@@ -842,19 +844,48 @@ impl ClassScope {
             || (self.verified.manifest.family == InstrumentFamily::Currency
                 && owner.journal().rest_spot_baseline().is_none())
         {
-            let (started_at, inventory) = owner
-                .retain_delivery_baseline(
+            let (current, facts) = owner
+                .reconcile_delivery(
                     self.instruments(),
                     Arc::clone(&self.book),
                     self.max_age_ns,
                     self.max_pages,
                 )
                 .await?;
-            let history = owner
-                .journal()
-                .rest_spot_baseline()
-                .context("missing delivery opening history")?;
-            return self.delivery_opening_cut(account, history, started_at, &inventory);
+            let mut cut = self.delivery_opening_cut(
+                account,
+                &current.history,
+                current.started_at,
+                &current.inventory,
+            )?;
+
+            if owner.environment() == crate::tbank::Environment::Production {
+                let journal = owner.journal();
+                let baseline = journal
+                    .rest_spot_baseline()
+                    .context("missing delivery opening history")?;
+                cut.opening = baseline.opening_execution_facts(account, self.instruments())?;
+                cut.opening_at = baseline.as_of;
+                cut.orders = Self::order_reports(journal, account, &journal.requests())?;
+                cut.facts = facts;
+                cut.local_units = cut
+                    .units
+                    .checked_sub(
+                        baseline
+                            .positions
+                            .get(&self.instrument())
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                    .context("local delivery position overflow")?;
+                anyhow::ensure!(
+                    cut.local_units >= Decimal::ZERO,
+                    "production delivery sale used opening inventory"
+                );
+                cut.production_inventory = Some(Box::new(current.inventory));
+            }
+            cut.require_fresh(clock(), self.max_age_ns)?;
+            return Ok(cut);
         }
         let verified = self.instruments();
         owner.verify_no_stops().await?;
@@ -1278,6 +1309,7 @@ impl ClassScope {
         }
         owner.retain_class_settlements(settlements)?;
         Ok(ClassCut {
+            production_inventory: None,
             opening,
             opening_at: baseline_at,
             local_units,
@@ -3357,6 +3389,7 @@ mod tests {
         let credit =
             json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
         let mut cut = ClassCut {
+            production_inventory: None,
             opening: Vec::new(),
             opening_at: UnixNanos::default(),
             local_units: Decimal::ONE,

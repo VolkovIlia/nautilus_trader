@@ -1,4 +1,4 @@
-//! Native class execution in the sandbox and read-only production delivery recovery.
+//! Native class execution in the sandbox and production delivery FOK orders.
 
 use std::{
     cell::{Cell, RefCell},
@@ -129,6 +129,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_recovery: bool,
+    delivery_fok: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
     admission: Arc<ClassGate>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
@@ -235,12 +236,15 @@ impl ClassExecutionClient {
                     None,
                 )?;
                 anyhow::ensure!(
-                    owner.journal().requests().is_empty()
+                    owner.journal().requests().iter().all(|id| owner
+                        .journal()
+                        .order(*id)
+                        .is_some_and(PreparedOrder::is_production_delivery))
                         && owner.journal().production_scope().iter().all(|id| rc
                             .instruments
                             .iter()
                             .any(|item| item.manifest.mapping.instrument == *id)),
-                    "production delivery requires an opening journal without local orders"
+                    "production delivery journal contains an incompatible order or listing"
                 );
                 owner
             }
@@ -321,6 +325,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_recovery,
+            delivery_fok: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             admission: Arc::default(),
             requested_at: Rc::default(),
@@ -329,7 +334,19 @@ impl ClassExecutionClient {
     }
 
     fn read_only(&self) -> bool {
-        self.derivative_recovery || self.client.environment() == Environment::Production
+        self.derivative_recovery
+            || self.client.environment() == Environment::Production && !self.delivery_fok
+    }
+
+    pub(crate) fn with_delivery_policy(
+        mut self,
+        risk: Option<crate::production_risk::ProductionAdmissionRisk>,
+    ) -> anyhow::Result<Self> {
+        if let Some(policy) = risk {
+            self.owner.try_lock()?.set_delivery_policy(policy)?;
+            self.delivery_fok = true;
+        }
+        Ok(self)
     }
 
     pub(crate) fn with_order_policy(
@@ -1683,8 +1700,9 @@ impl ExecutionClient for ClassExecutionClient {
         let mut owner = self.owner.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
-            self.client.environment() == Environment::Production || access.full_access,
-            "sandbox class account lacks full access"
+            self.client.environment() == Environment::Production && self.read_only()
+                || access.full_access,
+            "class account lacks full access"
         );
         let verified = self.scope.instruments();
         {
@@ -1903,7 +1921,9 @@ impl ExecutionClient for ClassExecutionClient {
         self.check_report_scope(cmd.instrument_id)?;
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
         let mut owner = self.owner.lock().await;
-        if self.client.environment() == Environment::Production {
+        if self.client.environment() == Environment::Production
+            && owner.journal().opening_order(cmd)?.is_some()
+        {
             return owner
                 .opening_order_report(
                     cmd,
@@ -1936,17 +1956,23 @@ impl ExecutionClient for ClassExecutionClient {
                 self.cut().await?;
                 return Ok(Vec::new());
             }
-            return self
-                .owner
-                .lock()
-                .await
-                .opening_order_reports(
-                    cmd,
-                    self.scope.instruments(),
-                    self.scope.max_pages,
-                    self.scope.max_age_ns,
-                )
-                .await;
+            let mut owner = self.owner.lock().await;
+            self.cut_with_owner(&mut owner).await?;
+            let mut result = owner.journal().retained_order_status_reports(cmd)?;
+            result.extend(
+                owner
+                    .opening_order_reports(
+                        cmd,
+                        self.scope.instruments(),
+                        self.scope.max_pages,
+                        self.scope.max_age_ns,
+                    )
+                    .await?,
+            );
+            result.sort_unstable_by_key(|row| {
+                (row.ts_accepted, row.instrument_id, row.venue_order_id)
+            });
+            return Ok(result);
         }
         let reports = self
             .owner
@@ -2285,7 +2311,10 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.read_only(), "class recovery is read-only");
+        anyhow::ensure!(
+            !self.read_only() && !self.delivery_fok,
+            "class cancellation unavailable"
+        );
 
         let instrument = commands
             .first()
@@ -2605,7 +2634,11 @@ async fn prepare(
     cut: &ClassCut,
     peers: &[OrderAny],
     released: bool,
-) -> anyhow::Result<(PreparedOrder, VerifiedInstrument)> {
+) -> anyhow::Result<(
+    PreparedOrder,
+    VerifiedInstrument,
+    Option<crate::production_risk::PurchaseBudget>,
+)> {
     anyhow::ensure!(
         owner
             .journal()
@@ -2660,12 +2693,32 @@ async fn prepare(
         Some(scope),
     )?;
 
+    let mut purchase = None;
+
+    if client.environment() == Environment::Production {
+        anyhow::ensure!(
+            !released
+                && order.instruction() == OrderInstruction::LimitFok
+                && cut.production_inventory.is_some()
+                && peers.is_empty()
+                && owner.journal().pending().is_empty(),
+            "production delivery requires a standalone FOK limit"
+        );
+        order.bind_production_delivery(&verified, terms)?;
+    }
+
     if verified.manifest.family == InstrumentFamily::Currency {
         let (rub, delivery) =
             delivery_wallets(&cut.balances, crate::accounts::delivery_asset(&verified)?)?;
         let preview = client.delivery_order_estimate(&order, terms).await?;
         verify_delivery_budget(&order, &verified, terms, &preview)?;
         preview.verify_delivery_coverage(&order, rub.free, delivery.free.as_decimal())?;
+        if order.is_production_delivery() && order.side() == OrderSide::Buy {
+            purchase = Some(crate::production_risk::PurchaseBudget {
+                proposed: crate::production_risk::PurchaseCost::new(&order, &preview)?,
+                peers: Vec::new(),
+            });
+        }
     } else {
         crate::risk::check_class_capacity(client, &order, None, terms).await?;
     }
@@ -2713,7 +2766,7 @@ async fn prepare(
         "broker inventory changed before class submission"
     );
     cut.require_fresh(clock(), scope.max_age_ns)?;
-    Ok((order, verified))
+    Ok((order, verified, purchase))
 }
 
 struct ClassFunding<'a> {
@@ -6426,6 +6479,31 @@ mod tests {
                 .contains("read-only")
         );
         drop(client);
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        profile.broker_account = "account".into();
+        let limit = profile.limits.into_values().next().unwrap();
+        profile.limits = [(first, limit.clone()), (second, limit)].into();
+        let exposure = crate::production_risk::CashExposureLimits {
+            max_purchase_rub_nanos: 100,
+            max_gross_exposure_rub_nanos: 200,
+        };
+        let implicit = config
+            .clone()
+            .with_risk_and_exposure(profile.clone(), Some(exposure));
+        assert!(
+            TBankProductionExecutionFactory
+                .create(trader, "TBANK", implicit.as_ref(), cache(), clock())
+                .is_err()
+        );
+        let policy = config.clone().with_delivery_fok(profile, exposure).unwrap();
+        let enabled = TBankProductionExecutionFactory
+            .create(trader, "TBANK", policy.as_ref(), cache(), clock())
+            .unwrap();
+
+        for id in [first, second] {
+            assert!(enabled.supports_deferred_cash_fill(id));
+        }
+        drop(enabled);
         config.additional_instruments.clear();
         assert!(create(&config).is_err());
         config.additional_instruments.push(second);
