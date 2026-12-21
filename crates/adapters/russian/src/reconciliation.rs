@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
+use nautilus_core::UnixNanos;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -75,6 +76,35 @@ pub(crate) async fn sandbox_operation_and_fee(
     select_operation_and_fee(order, observation, &[], rows)
 }
 
+// A fee may be posted after the last order observation. Bound all
+// supplied timestamps by the actual operations query, not by the time
+// the response happened to arrive.
+pub(crate) fn verify_operation_window(
+    prepared_at: UnixNanos,
+    through: UnixNanos,
+    operation: &Value,
+    debit: Option<&Value>,
+) -> anyhow::Result<()> {
+    let trades = operation
+        .pointer("/tradesInfo/trades")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+
+    for row in std::iter::once(operation).chain(debit).chain(trades) {
+        // Older archives can omit posting dates. Trade dates are also
+        // required by the typed execution decoder.
+        if let Some(date) = row.get("date") {
+            let at = crate::lifecycle::timestamp(date)?;
+            anyhow::ensure!(
+                crate::orders::broker_timestamp_in_window(at, prepared_at, through),
+                "execution or commission outside broker operation window"
+            );
+        }
+    }
+    Ok(())
+}
+
 // A fee can precede its parent or appear on another page without an
 // instrument UID. Join only after collecting the entire account interval.
 // With no retained stages only the original venue identity is authoritative.
@@ -123,6 +153,12 @@ fn select_operation_and_fee(
     });
     let debit = fees.next();
     anyhow::ensure!(fees.next().is_none(), "multiple fee debits for order");
+    verify_operation_window(
+        order.prepared_at(),
+        observation.observed_at,
+        &operation,
+        debit.as_ref(),
+    )?;
     Ok((operation, debit))
 }
 
@@ -333,6 +369,33 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    #[case("1970-01-01T00:00:00.000000001Z", false)]
+    #[case("1970-01-01T00:00:00.000000002Z", true)]
+    #[case("1970-01-01T00:00:11Z", true)]
+    #[case("1970-01-01T00:00:11.000000001Z", false)]
+    fn execution_window_includes_clock_lag_and_query_end(
+        #[case] date: &str,
+        #[case] accepted: bool,
+        #[values("operation", "trade", "fee")] kind: &str,
+    ) {
+        let mut operation = json!({"tradesInfo":{"trades":[{}]}});
+        let mut debit = json!({});
+        let row = match kind {
+            "operation" => &mut operation,
+            "trade" => &mut operation["tradesInfo"]["trades"][0],
+            "fee" => &mut debit,
+            _ => unreachable!(),
+        };
+        row["date"] = json!(date);
+        let prepared = UnixNanos::from(crate::orders::MAX_BROKER_CLOCK_LAG_NS + 2);
+        let through = UnixNanos::from(11_000_000_000_u64);
+        assert_eq!(
+            verify_operation_window(prepared, through, &operation, Some(&debit)).is_ok(),
+            accepted
+        );
+    }
+
+    #[rstest::rstest]
     #[case("venue", false)]
     #[case("operation", true)]
     fn terminal_costs_join_independent_debit_by_operation(
@@ -388,6 +451,23 @@ mod tests {
         let matched = check(rows).unwrap();
         assert_eq!(matched.operation_id, id);
         assert_eq!(matched.costs[0].commission.amount_nanos, 1_000_000_000);
+
+        for index in 0..2 {
+            let mut dated = vec![operation.clone(), debit.clone()];
+            dated[index]["date"] = json!("1970-01-01T00:00:00.000000020Z");
+            assert!(check(dated.clone()).is_ok());
+
+            for invalid in [
+                json!("1970-01-01T00:00:00.000000021Z"),
+                json!("1970-01-01T00:00:00Z"),
+                json!("malformed"),
+                Value::Null,
+            ] {
+                dated[index]["date"] = invalid;
+                assert!(check(dated.clone()).is_err());
+            }
+        }
+
         assert!(check(vec![operation.clone()]).is_err());
         assert!(check(vec![operation.clone(), debit.clone(), debit.clone()]).is_err());
         let mut second = debit.clone();

@@ -81,6 +81,7 @@ impl ClassOperations {
         book: &TermsBook,
         order: &PreparedOrder,
         observation: &BrokerOrderObservation,
+        through: UnixNanos,
     ) -> anyhow::Result<reports::SandboxSettlementEvidence> {
         let id = &observation.venue_order_id;
         let operation = self
@@ -88,6 +89,12 @@ impl ClassOperations {
             .get(id)
             .context(ClientConnectionIssue::MissingExecutionOperation)?;
         let debit = self.fees.get(id).and_then(|fee| self.rows.get(fee));
+        crate::reconciliation::verify_operation_window(
+            order.prepared_at(),
+            through,
+            operation,
+            debit,
+        )?;
         let terms = book.resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
         reports::SandboxSettlementEvidence::new(verified, terms, operation.clone(), debit)
     }
@@ -130,6 +137,7 @@ impl TBankSandboxExecutionConfig {
         &self,
         journal: OrderJournal,
         rows: Vec<Value>,
+        through: UnixNanos,
     ) -> anyhow::Result<Vec<FillReport>> {
         let operations = ClassOperations::new(journal.account(), rows)?;
         let book = TermsBook::new(self.terms.clone())?;
@@ -146,6 +154,7 @@ impl TBankSandboxExecutionConfig {
                     &book,
                     order,
                     observation,
+                    through,
                 )?;
                 settlements.push((request, proof));
             }
@@ -175,7 +184,7 @@ impl TBankSandboxExecutionConfig {
             operations.len() <= 10_000,
             "sandbox operation archive exceeds query budget"
         );
-        self.settled_fills(self.terminal_journal()?, operations)
+        self.settled_fills(self.terminal_journal()?, operations, clock())
     }
 
     /// Refresh terminal sandbox fills from broker operations without changing the journal.
@@ -195,15 +204,16 @@ impl TBankSandboxExecutionConfig {
             config.token.clone(),
             config.timeout_secs,
         )?;
+        let through = clock();
         let rows = crate::reconciliation::account_operations(
             &client,
             journal.account(),
             opened_at,
-            clock(),
+            through,
             config.max_operation_pages,
         )
         .await?;
-        self.settled_fills(journal, rows)
+        self.settled_fills(journal, rows, through)
     }
 }
 
@@ -691,7 +701,14 @@ impl ClassScope {
             if observation.lots_executed == 0 {
                 continue;
             }
-            let proof = operations.proof(&self.verified, &self.book, order, observation)?;
+            let proof = operations.proof(
+                &self.verified,
+                &self.book,
+                order,
+                observation,
+                operations_at,
+            )?;
+
             for id in proof.operation_ids() {
                 anyhow::ensure!(
                     matched_ids.insert(id.to_owned()),
@@ -2174,6 +2191,25 @@ mod tests {
         let mut foreign = rows.clone();
         foreign[0]["brokerAccountId"] = json!("foreign");
         assert!(config.replay_settled_fills(foreign).is_err());
+        // A posting can arrive later than the order status, but never
+        // after the operation query cutoff. Check old and new settlements.
+        let replay_at_cutoff =
+            |rows| config.settled_fills(config.terminal_journal().unwrap(), rows, 21.into());
+        for index in [0, 2] {
+            let mut dated = rows.clone();
+            dated[index]["date"] = json!("1970-01-01T00:00:00.000000021Z");
+            assert_eq!(replay_at_cutoff(dated.clone()).unwrap().len(), 3);
+
+            for invalid in [
+                json!("1970-01-01T00:00:00.000000022Z"),
+                json!("1970-01-01T00:00:00Z"),
+                json!("malformed"),
+                Value::Null,
+            ] {
+                dated[index]["date"] = invalid;
+                assert!(replay_at_cutoff(dated.clone()).is_err());
+            }
+        }
         let mut wrong_fee = rows.clone();
         wrong_fee[0]["commission"]["units"] = json!("-1");
         assert!(config.replay_settled_fills(wrong_fee).is_err());

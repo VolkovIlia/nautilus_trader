@@ -89,10 +89,9 @@ pub(crate) fn timestamp(value: &Value) -> anyhow::Result<UnixNanos> {
 // The sandbox can post variation margin to the account without naming
 // a contract. Require the explicit cash-only wire shape. Partial identities
 // and malformed instrument rows must never take this path.
-fn account_margin(row: &Value, at: UnixNanos, first_fill: Option<UnixNanos>) -> anyhow::Result<()> {
+fn account_margin(row: &Value) -> anyhow::Result<()> {
     anyhow::ensure!(
-        first_fill.is_some_and(|fill| fill <= at)
-            && row["instrumentKind"] == "INSTRUMENT_TYPE_UNSPECIFIED"
+        row["instrumentKind"] == "INSTRUMENT_TYPE_UNSPECIFIED"
             && [
                 "instrumentUid",
                 "positionUid",
@@ -140,12 +139,18 @@ pub(crate) fn posting(
         .as_str()
         .context("missing account operation type")?;
     let kind = Kind::from_wire(manifest.family, wire_kind)?;
+    // Class recovery starts from a verified flat account. An instrument
+    // identifier cannot establish exposure before the first execution.
+    anyhow::ensure!(
+        first_fill.is_some_and(|fill| fill <= at),
+        "class lifecycle posting without a preceding execution"
+    );
     let instrument = if row["instrumentUid"] == ""
         && matches!(
             kind,
             Kind::VariationMarginCredit | Kind::VariationMarginDebit
         ) {
-        account_margin(row, at, first_fill)?;
+        account_margin(row)?;
         None
     } else {
         anyhow::ensure!(
@@ -304,7 +309,7 @@ mod tests {
             "account",
             time("2026-12-15T00:00:00Z"),
             verified.observed_at,
-            None,
+            Some(time("2026-12-16T12:00:00Z")),
         )
     }
 
@@ -334,6 +339,39 @@ mod tests {
         let result = parse(family, &operation(kind, units, nano)).unwrap();
         assert_eq!(result.amount_nanos, expected);
         assert!(result.delivery.is_none());
+    }
+
+    #[rstest]
+    #[case(InstrumentFamily::Bond, "OPERATION_TYPE_COUPON", "35")]
+    #[case(InstrumentFamily::Future, "OPERATION_TYPE_ACCRUING_VARMARGIN", "12")]
+    #[case(
+        InstrumentFamily::Future,
+        "OPERATION_TYPE_WRITING_OFF_VARMARGIN",
+        "-12"
+    )]
+    #[case(InstrumentFamily::Option, "OPERATION_TYPE_OPTION_EXPIRATION", "21")]
+    fn flat_opening_requires_a_fill_before_instrument_postings(
+        #[case] family: InstrumentFamily,
+        #[case] kind: &str,
+        #[case] amount: &str,
+        #[values(
+            None,
+            Some("2026-12-16T16:02:00.000000001Z"),
+            Some("2026-12-16T16:02:00Z")
+        )]
+        first: Option<&str>,
+    ) {
+        let row = operation(kind, amount, 0);
+        let verified = instrument(family);
+        let result = posting(
+            &verified,
+            &row,
+            "account",
+            time("2026-12-15T00:00:00Z"),
+            verified.observed_at,
+            first.map(time),
+        );
+        assert_eq!(result.is_ok(), first == Some("2026-12-16T16:02:00Z"));
     }
 
     #[rstest]

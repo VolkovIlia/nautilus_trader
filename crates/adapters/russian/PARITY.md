@@ -3339,6 +3339,21 @@ duplicate trade or conflicting settlement fails the query. The archive is
 caller-supplied evidence. Neither query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
+For sandbox class settlement and terminal operation matching, execution,
+trade and commission timestamps must fall within the order's allowed
+clock lag and the operations query cutoff. A fee can be posted after the
+order status was observed. Refresh and startup use the exact end time
+sent to the broker. Offline replay uses the local query time. Older
+archives can omit the operation or commission posting date. Explicit
+nulls and malformed dates fail verification. Individual trades still
+require an execution timestamp.
+
+Class reconciliation starts with a verified flat account. Coupons,
+variation margin and option expiration must have a verified fill at
+or before the posting time, even if the operation names the instrument.
+The broker can post cash after the position has closed. An option
+expiration still requires matching open units and delivery evidence.
+
 Within one cash account, trade numbers are scoped to the instrument.
 The same number on a share and a fund or on two bond issues identifies
 two separate trades. An unresolved fee on one bond does not suppress the
