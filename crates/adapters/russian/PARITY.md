@@ -2462,6 +2462,16 @@ Use the standard strategy order factory. For example, submit
 a trigger price and a limit price. Keep the node and quote feed running.
 The broker has no resting stop while the emulator holds the order.
 
+Subscribe to instrument status for the execution instrument and any
+separate trigger instrument. The emulator checks the native status cache
+even when the optional trigger age limit is disabled. A pause, halt,
+auction or explicit trading prohibition holds the local order. After
+explicit reopening, both the event and receipt times of the trigger price
+must reach the corresponding status times. Neutral observations leave
+the previous decision in effect while it remains in the bounded cache.
+A trigger on another instrument cannot release an order on a halted
+instrument. Without status history the emulator cannot infer a pause.
+
 To bound the age of trigger prices, pass the same emulator policy to
 the backtest and the live node. The following example permits five seconds.
 

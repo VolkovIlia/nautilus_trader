@@ -4766,7 +4766,8 @@ class _PairedEntry(Strategy):
 
 
 @pytest.mark.parametrize("first_ask", ["100.00", "101.00"])
-def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str) -> None:
+@pytest.mark.parametrize("paused", [False, True])
+def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str, paused: bool) -> None:
     """
     Cross the two triggers on successive ticks or in one price gap.
     """
@@ -4801,6 +4802,27 @@ def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str) -> None:
             QuoteTick(equity.id, Price.from_str("99.90"), Price.from_str(ask), size, size, ts, ts)
             for ts, ask in [(1000, "99.99"), (2000, first_ask), (3000, "101.00")]
         ]
+
+        if paused:
+            engine.add_data(
+                [
+                    InstrumentStatus(
+                        equity.id,
+                        MarketStatusAction.PAUSE,
+                        1500,
+                        1500,
+                        is_trading=False,
+                    ),
+                    InstrumentStatus(
+                        equity.id,
+                        MarketStatusAction.TRADING,
+                        2500,
+                        2500,
+                        is_trading=True,
+                    ),
+                ],
+            )
+
         engine.add_data(ticks)
         engine.run()
         orders = engine.cache.orders()
@@ -4810,7 +4832,10 @@ def test_provider_equity_emulated_oco_cancels_other_leg(first_ask: str) -> None:
         assert filled.linked_order_ids == [canceled.client_order_id]
         assert canceled.linked_order_ids == [filled.client_order_id]
         assert filled.filled_qty.as_decimal() == 20
-        assert canceled.ts_closed == 2000
+        expected = 3000 if paused else 2000
+        assert canceled.ts_closed == expected
+        assert filled.ts_closed == expected
+        assert [e.ts_event for e in filled.events() if isinstance(e, OrderReleased)] == [expected]
         assert not any(isinstance(event, OrderReleased) for event in canceled.events())
     finally:
         engine.dispose()
@@ -4861,6 +4886,70 @@ class _ConditionalEntry(Strategy):
         self.lifecycle.append(("filled", event.ts_event))
         assert event.last_qty.as_decimal() == 20
         assert event.last_px.as_decimal() <= Decimal("100.25")
+
+
+@pytest.mark.parametrize("at_start", [False, True])
+@pytest.mark.parametrize("max_age", [None, 1000])
+def test_provider_equity_emulated_stop_respects_session(
+    at_start: bool,
+    max_age: int | None,
+) -> None:
+    """
+    Keep a stop emulated during the pause and ignore late quotes after reopening.
+    """
+    equity = _cash_equity("share")
+    policy = OrderEmulatorConfig(max_trigger_age_ns=max_age)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, emulator=policy))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategy = _ConditionalEntry(StrategyConfig())
+        strategy.configure(equity, at_start)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 1500, 1500, is_trading=False),
+                InstrumentStatus(
+                    equity.id,
+                    MarketStatusAction.TRADING,
+                    3000,
+                    3000,
+                    is_trading=True,
+                ),
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.90"),
+                    Price.from_str(ask),
+                    size,
+                    size,
+                    ts,
+                    at,
+                )
+                for ts, at, ask in [
+                    (1000, 1000, "99.99"),
+                    (2000, 2000, "100.00"),
+                    (2500, 3500, "100.00"),
+                    (4000, 4000, "100.00"),
+                ]
+            ],
+        )
+        engine.run()
+        expected = [] if at_start else [("held", 1000)]
+        assert strategy.lifecycle == [*expected, ("released", 4000), ("filled", 4000)]
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("at_start", [False, True])

@@ -184,6 +184,20 @@ impl Debug for OrderMatchingEngine {
     }
 }
 
+pub(crate) fn continuous_action(status: &InstrumentStatus) -> MarketStatusAction {
+    match status.action {
+        MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
+            status.action
+        }
+        MarketStatusAction::NotAvailableForTrading => MarketStatusAction::Close,
+        MarketStatusAction::Cross | MarketStatusAction::Quoting | MarketStatusAction::PreCross => {
+            MarketStatusAction::Pause
+        }
+        _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
+        _ => status.action,
+    }
+}
+
 impl OrderMatchingEngine {
     /// Creates a new [`OrderMatchingEngine`] instance.
     #[expect(clippy::too_many_arguments)]
@@ -2946,17 +2960,7 @@ impl OrderMatchingEngine {
             );
             return;
         }
-        let action = match status.action {
-            MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
-                status.action
-            }
-            MarketStatusAction::NotAvailableForTrading => MarketStatusAction::Close,
-            MarketStatusAction::Cross
-            | MarketStatusAction::Quoting
-            | MarketStatusAction::PreCross => MarketStatusAction::Pause,
-            _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
-            _ => status.action,
-        };
+        let action = continuous_action(status);
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
 
