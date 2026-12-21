@@ -1103,7 +1103,11 @@ impl PreparedOrder {
             && self.short_strategy.is_none()
     }
 
-    pub(crate) fn verify_immediate_limit(&self, raw: &Value) -> anyhow::Result<()> {
+    pub(crate) fn verify_immediate_limit(
+        &self,
+        raw: &Value,
+        environment: Environment,
+    ) -> anyhow::Result<()> {
         // GetOrderState can omit timeInForce. The request ID binds
         // the retained instruction, but an explicit mismatch is fatal.
         anyhow::ensure!(
@@ -1113,7 +1117,43 @@ impl PreparedOrder {
                     .is_none_or(|value| value == self.instruction.wire_time_in_force()),
             "broker immediate limit instruction mismatch"
         );
-        self.verify_replacement_price(raw)
+        let price = Self::reported_cash_price(raw)?;
+        let limit = self.price_nanos.context("missing immediate cash limit")?;
+        if price == limit {
+            return Ok(());
+        }
+
+        // The sandbox can echo the execution price instead of the submitted
+        // limit. Preserve the journal limit and require an independent total
+        // for the executed units. Operations still verifies each trade.
+        let executed = integer(&raw["lotsExecuted"])?;
+        let terminal = match raw["executionReportStatus"].as_str() {
+            Some("EXECUTION_REPORT_STATUS_FILL") => executed == self.lots,
+            Some("EXECUTION_REPORT_STATUS_CANCELLED") => {
+                self.instruction == OrderInstruction::LimitIoc && executed < self.lots
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            environment == Environment::Sandbox
+                && terminal
+                && executed > 0
+                && price > 0
+                && match self.side {
+                    OrderSide::Buy => price < limit,
+                    OrderSide::Sell => price > limit,
+                },
+            "broker immediate price differs from durable intent"
+        );
+        let total: WireMoney = serde_json::from_value(raw["executedOrderPrice"].clone())?;
+        let total = total.exact()?;
+        anyhow::ensure!(
+            total.currency == Currency::RUB()
+                && price.checked_mul(i128::from(self.native_units(executed)?))
+                    == Some(total.amount_nanos),
+            "sandbox immediate price disagrees with executed amount"
+        );
+        Ok(())
     }
 
     pub(crate) fn direct_submission(&self) -> Option<OrderSubmitted> {
@@ -1862,16 +1902,23 @@ impl PreparedOrder {
         Ok(())
     }
 
-    pub(crate) fn verify_replacement_price(&self, raw: &Value) -> anyhow::Result<()> {
+    fn reported_cash_price(raw: &Value) -> anyhow::Result<i128> {
         let price: WireMoney = serde_json::from_value(
             raw.get("initialSecurityPrice")
-                .context("broker replacement price missing")?
+                .context("broker cash price missing")?
                 .clone(),
         )?;
         let price = price.exact()?;
         anyhow::ensure!(
-            price.currency.code.as_str() == "RUB"
-                && Some(price.amount_nanos) == self.cash_price_nanos()?,
+            price.currency == Currency::RUB(),
+            "broker cash price must be RUB"
+        );
+        Ok(price.amount_nanos)
+    }
+
+    pub(crate) fn verify_replacement_price(&self, raw: &Value) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Some(Self::reported_cash_price(raw)?) == self.cash_price_nanos()?,
             "broker replacement price differs from durable intent"
         );
         Ok(())

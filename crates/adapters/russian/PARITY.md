@@ -2884,6 +2884,13 @@ becomes ready. For a subsequent direct order, wait for the reported
 balance and position to reflect the fill and fees. A fill callback
 can precede the broker balance update.
 
+For sandbox share and fund IOC and FOK orders, the broker can report a
+better execution price in `initialSecurityPrice`. Recovery keeps the
+submitted limit in the order report. It accepts a different price only
+for a full fill or a partially filled, cancelled IOC when the RUB price
+times the executed units matches `executedOrderPrice` exactly. Production
+and replacement orders still require the submitted price.
+
 Sandbox DAY limits and share or fund IOC and FOK limits can execute
 before the private NEW acknowledgement arrives. The journal keeps the fill
 when the request, account and venue order match a single complete

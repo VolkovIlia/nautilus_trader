@@ -234,7 +234,7 @@ pub(crate) async fn terminal_costs(
             query["orderDate"] = json!(date.to_datetime_utc().to_string());
             let raw = client.order_state(query).await?;
             if order.is_cash_immediate_limit() {
-                order.verify_immediate_limit(&raw)?;
+                order.verify_immediate_limit(&raw, client.environment())?;
             }
             let confirmed = BrokerOrderObservation::decode(
                 order,

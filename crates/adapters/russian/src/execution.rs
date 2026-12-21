@@ -593,7 +593,7 @@ impl SandboxOrderClient {
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
             if order.is_cash_immediate_limit() {
-                order.verify_immediate_limit(&raw)?;
+                order.verify_immediate_limit(&raw, self.client.environment())?;
             }
             let observation = BrokerOrderObservation::decode(order, raw, now())?;
             let costs = crate::reconciliation::terminal_costs(
@@ -643,7 +643,7 @@ impl SandboxOrderClient {
         let read = || async {
             let raw = self.client.order_state(query.clone()).await?;
             if order.is_cash_immediate_limit() {
-                order.verify_immediate_limit(&raw)?;
+                order.verify_immediate_limit(&raw, self.client.environment())?;
             }
             let observation = BrokerOrderObservation::decode(order, raw.clone(), now())?;
             let (operation, debit) = crate::reconciliation::sandbox_operation_and_fee(
@@ -954,7 +954,7 @@ impl SandboxOrderClient {
         let order = &review.original_order;
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
-            order.verify_immediate_limit(&raw)?;
+            order.verify_immediate_limit(&raw, self.client.environment())?;
             BrokerOrderObservation::decode(order, raw, now())
         };
         let observations = [read().await?, read().await?];
@@ -3422,7 +3422,7 @@ impl SandboxOrderClient {
                 order.verify_class_limit(&raw, terms)?;
             }
         } else if order.is_cash_immediate_limit() {
-            order.verify_immediate_limit(&raw)?;
+            order.verify_immediate_limit(&raw, self.client.environment())?;
         } else if replacement {
             order.verify_replacement_price(&raw)?;
         }
@@ -4068,6 +4068,128 @@ mod tests {
                 obs.venue_order_id
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case(TimeInForce::Ioc, "TIME_IN_FORCE_FILL_AND_KILL")]
+    #[case(TimeInForce::Fok, "TIME_IN_FORCE_FILL_OR_KILL")]
+    fn sandbox_immediate_price_improvement_requires_exact_executed_amount(
+        #[case] tif: TimeInForce,
+        #[case] wire: &str,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] fund: bool,
+        #[values(false, true)] released: bool,
+    ) {
+        use nautilus_model::{
+            enums::OrderType,
+            identifiers::ClientId,
+            orders::{Order, builder::OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use serde_json::json;
+
+        use crate::{
+            orders::tests::fixture,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_account, working_journal},
+        };
+
+        let (mut verified, terms) = fixture();
+        if fund {
+            verified.manifest.family = InstrumentFamily::Fund;
+        }
+        let account = working_account(false);
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .time_in_force(tif)
+            .build();
+        let strategy = native.strategy_id();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(ClientId::from("TBANK")),
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 10).unwrap();
+        let id = order.request_id();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ioc.jsonl");
+        drop(working_journal(&path, false));
+        let mut owner = reopen_working(&path, false, strategy, 1);
+
+        order.initial_submission_event(&cmd, account, released.then(UUID4::new), 12.into());
+        owner.journal.admit_submit(order.clone()).unwrap();
+        let body = order.request_body().unwrap();
+        let (price, worse) = if side == OrderSide::Buy {
+            (100, 101)
+        } else {
+            (101, 100)
+        };
+        let raw = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":body["direction"], "orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested":"2", "lotsExecuted":"2", "timeInForce":wire,
+            "orderDate":"1970-01-01T00:00:00.000000013Z",
+            "initialSecurityPrice":{"currency":"rub","units":price.to_string()},
+            "executedOrderPrice":{"currency":"rub","units":(price*20).to_string(),"nano":0}
+        });
+        assert!(
+            order
+                .verify_immediate_limit(&raw, Environment::Production)
+                .is_err()
+        );
+        assert!(order.verify_replacement_price(&raw).is_err());
+        let before = std::fs::read(&path).unwrap();
+
+        for (pointer, value) in [
+            ("/executedOrderPrice/nano", json!(1)),
+            ("/executedOrderPrice/currency", json!("usd")),
+            ("/executedOrderPrice", json!(null)),
+            ("/initialSecurityPrice/currency", json!("usd")),
+            ("/lotsExecuted", json!("0")),
+            ("/timeInForce", json!("TIME_IN_FORCE_DAY")),
+            (
+                "/executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_NEW"),
+            ),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(pointer)
+                .unwrap_or_else(|| panic!("missing {pointer}")) = value;
+            assert!(owner.record_order_state(id, bad, 15.into()).is_err());
+        }
+        let mut bad = raw.clone();
+        bad["initialSecurityPrice"]["units"] = json!(worse.to_string());
+        bad["executedOrderPrice"]["units"] = json!((worse * 20).to_string());
+        assert!(owner.record_order_state(id, bad, 15.into()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut partial = raw.clone();
+        partial["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        partial["lotsExecuted"] = json!("1");
+        partial["executedOrderPrice"]["units"] = json!((price * 10).to_string());
+        assert_eq!(
+            owner.decode_order_state(id, partial, 15.into()).is_ok(),
+            tif == TimeInForce::Ioc
+        );
+        owner.record_order_state(id, raw, 15.into()).unwrap();
+        drop(owner);
+        let owner = reopen_working(&path, false, strategy, 1);
+        let report = crate::reports::order_report(
+            account,
+            owner.journal.order(id).unwrap(),
+            owner.journal.latest(id).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report.time_in_force, tif);
+        assert_eq!(report.price, Some(Price::from("100.25")));
+        assert_eq!(report.filled_qty, Quantity::from(20));
     }
 
     #[rstest::rstest]
