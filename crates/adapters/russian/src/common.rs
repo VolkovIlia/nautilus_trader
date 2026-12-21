@@ -140,6 +140,19 @@ impl RequestPacer {
         }
     }
 
+    /// Reserve a slot only if it is available now, without joining the queue.
+    pub(crate) fn try_acquire(&self) -> bool {
+        let Ok(mut next) = self.next.try_lock() else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        if *next > now {
+            return false;
+        }
+        *next = now + self.spacing;
+        true
+    }
+
     pub(crate) async fn wait(&self) {
         let mut next = self.next.lock().await;
         tokio::time::sleep_until(*next).await;

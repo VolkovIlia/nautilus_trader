@@ -1900,6 +1900,13 @@ never publishes the REST image, refreshes the cached event time or resets
 the reconnect budget. An unexpected change or regression still signals
 a gap. The next stream image must pass the age check before publication.
 
+A timestamp regression invalidates the stream and discards the frame.
+For an otherwise valid image up to one second behind a usable book, the
+client can skip the first one-second wait and request a new acknowledged
+stream immediately. All book consumers sharing the client have one such
+retry per five seconds. The retry still counts against the same three attempts.
+Stale or malformed images and larger regressions retain normal delays.
+
 Across reconnects, idle checks compare against the last stream image.
 A repeated two-sided quote with the same exchange time, prices and sizes
 does not trigger another strategy callback. Changed levels at the same

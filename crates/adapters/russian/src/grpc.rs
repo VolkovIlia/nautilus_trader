@@ -339,14 +339,18 @@ impl Gate {
                 "inconsistent or mismatched exchange book"
             );
             let event = timestamp(book.time.context("missing snapshot time")?)?;
-            anyhow::ensure!(
-                self.last_event.is_none_or(|last| event >= last),
-                "regressed snapshot time"
-            );
             let bids = orders(&self.mapping, book.bids, OrderSide::Buy)?;
             let asks = orders(&self.mapping, book.asks, OrderSide::Sell)?;
             let snapshot = native_snapshot(&self.mapping, bids, asks, self.depth, event, received)?;
             snapshot.check_age(self.max_book_age_ns)?;
+            // Only a valid, age-checked image can identify an isolated clock regression.
+            if let Some(last) = self.last_event
+                && event < last
+            {
+                anyhow::bail!(RegressedBook(Duration::from_nanos(
+                    last.as_u64() - event.as_u64()
+                )));
+            }
             self.last_event = Some(event);
             return Ok(Some(snapshot));
         }
@@ -473,6 +477,15 @@ where
     .context(Interrupted)
     .context("T-Bank gRPC open timeout")??;
     Ok(response.into_inner())
+}
+
+#[derive(Debug)]
+pub(crate) struct RegressedBook(pub(crate) Duration);
+
+impl Display for RegressedBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "regressed snapshot time by {}ns", self.0.as_nanos())
+    }
 }
 
 /// Distinguishes a silent acknowledged book from transport and protocol failures.
@@ -742,6 +755,33 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case("age")]
+    #[case("quantity")]
+    #[case("identity")]
+    #[case("crossed")]
+    fn invalid_older_image_is_not_an_isolated_regression(#[case] fault: &str) {
+        let now = UnixNanos::from(11_000_000_000_u64);
+        let mut gate = Gate::new(mapping(), 1);
+        gate.accept(ack(), now).unwrap();
+        let mut recent = book();
+        recent.book.as_mut().unwrap().time.as_mut().unwrap().seconds = 11;
+        gate.accept(recent, now).unwrap().unwrap();
+        let mut old = book();
+        let image = old.book.as_mut().unwrap();
+
+        match fault {
+            "age" => gate.max_book_age_ns = NonZeroU64::new(1),
+            "quantity" => image.bids[0].quantity = 0,
+            "identity" => image.uid = "foreign".into(),
+            "crossed" => image.bids[0].price.as_mut().unwrap().units = 102,
+            _ => unreachable!(),
+        }
+        let error = gate.accept(old, now).unwrap_err();
+        assert!(!error.is::<RegressedBook>());
+        assert!(gate.failed && gate.identity.is_none());
+    }
+
+    #[rstest::rstest]
     fn regressed_exchange_book_invalidates_acknowledgement() {
         let now = UnixNanos::from(12_000_000_000_u64);
         let mut gate = Gate::new(mapping(), 1);
@@ -751,6 +791,10 @@ mod tests {
         gate.accept(recent.clone(), now).unwrap().unwrap();
         let err = gate.accept(book(), now).unwrap_err();
         assert!(err.to_string().contains("regressed snapshot time"));
+        assert_eq!(
+            err.downcast_ref::<RegressedBook>().unwrap().0,
+            Duration::from_secs(1)
+        );
         assert!(gate.identity.is_none());
         assert!(gate.accept(recent.clone(), now).is_err());
         let mut next = Gate::new(mapping(), 1);

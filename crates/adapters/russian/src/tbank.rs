@@ -515,6 +515,7 @@ pub struct TBankClient {
     token: SecretString,
     timeout_secs: u64,
     market_pacer: crate::common::RequestPacer,
+    pub(crate) book_retry_pacer: crate::common::RequestPacer,
     reference_pacer: crate::common::RequestPacer,
     execution_pacer: crate::common::RequestPacer,
 }
@@ -1351,6 +1352,7 @@ impl TBankClient {
             environment,
             token,
             timeout_secs,
+            book_retry_pacer: crate::common::RequestPacer::new(std::time::Duration::from_secs(5)),
             market_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(250)),
             reference_pacer: crate::common::RequestPacer::new(std::time::Duration::from_millis(
                 500,

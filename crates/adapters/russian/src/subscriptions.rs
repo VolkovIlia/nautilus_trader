@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use self::snapshot::{Kind, Observation};
 use crate::{
     BarMapping,
-    grpc::{Interrupted, SnapshotTimeout},
+    grpc::{Interrupted, RegressedBook, SnapshotTimeout},
     market::{MarketMapping, MarketSnapshot},
     market_stream::{MarketObservation, ObservationTimeout, Selection, interval},
     tbank::TBankClient,
@@ -177,6 +177,26 @@ impl Publication {
         }
         let delay = Duration::from_secs(1_u64 << self.reconnects);
         self.reconnects += 1;
+        Some(delay)
+    }
+
+    // A small regression still invalidates the RPC. Only shorten the first
+    // delay for a usable book and charge the normal retry budget either way.
+    fn book_gap(
+        &mut self,
+        regression: Option<Duration>,
+        pacer: &crate::common::RequestPacer,
+    ) -> Option<Duration> {
+        let ready = self.state == Readiness::Ready;
+        let delay = self.gap()?;
+
+        if ready
+            && self.reconnects == 1
+            && regression.is_some_and(|lag| lag <= delay)
+            && pacer.try_acquire()
+        {
+            return Some(Duration::ZERO);
+        }
         Some(delay)
     }
 
@@ -1351,6 +1371,7 @@ async fn run(
     let mut last = None;
 
     'session: loop {
+        let mut regression = None;
         let session = tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -1445,6 +1466,7 @@ async fn run(
                         }
                         Err(e) if e.is::<SnapshotTimeout>() => e,
                         Err(e) => {
+                            regression = e.downcast_ref::<RegressedBook>().map(|gap| gap.0);
                             log::warn!(
                                 "T-Bank {consumer:?} subscription gap for {}: {e:#}",
                                 mapping.instrument
@@ -1492,12 +1514,20 @@ async fn run(
             if state.state == Readiness::Released {
                 return;
             }
-            let Some(delay) = state.gap() else {
+            let Some(delay) = state.book_gap(regression, &client.book_retry_pacer) else {
                 log::error!("T-Bank subscription exhausted bounded reconnect attempts");
                 return;
             };
             delay
         };
+
+        if delay.is_zero() {
+            log::info!(
+                "T-Bank {consumer:?} immediate resubscription for {}",
+                mapping.instrument
+            );
+            continue;
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => return,
@@ -2331,6 +2361,51 @@ mod tests {
             assert!(!state.await_snapshot());
             assert_eq!(state.state, terminal);
         }
+    }
+
+    #[rstest::rstest]
+    fn immediate_book_retry_is_shared_and_preserves_exhaustion() {
+        let pacer = crate::common::RequestPacer::new(Duration::from_secs(5));
+        let peer = pacer.clone();
+        let mut first = Publication::new(SocketStateSink::new(|_| {}));
+        let mut second = Publication::new(SocketStateSink::new(|_| {}));
+        let lag = Some(Duration::from_millis(1));
+        first.admit(&snapshot(10), Consumer::Depth).unwrap();
+        second.admit(&snapshot(10), Consumer::Depth).unwrap();
+        assert_eq!(first.book_gap(lag, &pacer), Some(Duration::ZERO));
+        assert_eq!(first.state, Readiness::AwaitingSnapshot);
+        assert!(first.admit(&snapshot(9), Consumer::Depth).is_err());
+        assert_eq!(second.book_gap(lag, &peer), Some(Duration::from_secs(1)));
+
+        for delay in [2, 4] {
+            first.admit(&snapshot(10), Consumer::Depth).unwrap();
+            let available = crate::common::RequestPacer::new(Duration::from_secs(5));
+            assert_eq!(
+                first.book_gap(lag, &available),
+                Some(Duration::from_secs(delay))
+            );
+            assert!(available.try_acquire());
+        }
+        assert!(first.book_gap(lag, &pacer).is_none());
+        assert_eq!(first.state, Readiness::Failed);
+    }
+
+    #[rstest::rstest]
+    #[case(Consumer::Quote, Some(10))]
+    #[case(Consumer::Depth, None)]
+    #[case(Consumer::Depth, Some(1001))]
+    fn ordinary_book_gaps_do_not_consume_immediate_retry(
+        #[case] consumer: Consumer,
+        #[case] millis: Option<u64>,
+    ) {
+        let pacer = crate::common::RequestPacer::new(Duration::from_secs(5));
+        let mut state = Publication::new(SocketStateSink::new(|_| {}));
+        state.admit(&snapshot(10), consumer).unwrap();
+        assert_eq!(
+            state.book_gap(millis.map(Duration::from_millis), &pacer),
+            Some(Duration::from_secs(1))
+        );
+        assert!(pacer.try_acquire());
     }
 
     #[rstest::rstest]
