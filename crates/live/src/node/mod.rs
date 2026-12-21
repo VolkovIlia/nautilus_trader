@@ -988,6 +988,7 @@ impl LiveNode {
                 .find(|client| client.client_id() == client_id)
                 .ok_or_else(|| anyhow::anyhow!("Execution client {client_id} has no live handle"))?
                 .clone();
+            let authoritative = client.requires_authoritative_fills();
             let bond_client = client.clone();
             let client = Box::new(client);
             let client = ExecutionClientAdapter::new(client);
@@ -1008,11 +1009,15 @@ impl LiveNode {
                     "opening state requires an uninitialized native account"
                 );
 
+                let mut opening_ids = HashSet::new();
+
                 for position in &opening.positions {
                     anyhow::ensure!(
                         position.account_id == account_id
                             && position.instrument_id.venue == client.venue()
-                            && cache.position(&position.id).is_none(),
+                            && opening_ids.insert(position.id)
+                            && cache.position(&position.id).is_none()
+                            && cache.position_snapshot_count(&position.id) == 0,
                         "opening position scope or identity conflict"
                     );
                 }
@@ -1216,6 +1221,15 @@ impl LiveNode {
                         validation?;
                     }
                     self.reconcile_startup_mass_status(client_id, &mass_status)?;
+                    if complete_sources.contains(&client_id) && authoritative {
+                        self.kernel
+                            .cache()
+                            .try_borrow_mut()?
+                            .restore_external_position_snapshots(
+                                client.account_id(),
+                                client.venue(),
+                            )?;
+                    }
                 }
                 Ok(None) => {
                     log::warn!(
@@ -4095,6 +4109,66 @@ mod tests {
         },
         socket::SocketControl,
     };
+
+    #[rstest]
+    fn opening_position_snapshots_preserve_only_prior_cycles() {
+        use nautilus_model::position::Position;
+
+        let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let account = AccountId::from("BINANCE-001");
+        let venue = instrument.id().venue;
+        let id = nautilus_common::cache::external_netting_position_id(instrument.id(), account);
+        let fill = |trade: &str, side, price: &str| {
+            OrderFilledSpec::builder()
+                .instrument_id(instrument.id())
+                .position_id(id)
+                .account_id(account)
+                .strategy_id(StrategyId::from("EXTERNAL"))
+                .reconciliation(true)
+                .trade_id(TradeId::from(trade))
+                .event_id(UUID4::new())
+                .client_order_id(ClientOrderId::from(trade))
+                .order_side(side)
+                .last_qty(Quantity::from(1))
+                .last_px(Price::from(price))
+                .currency(instrument.quote_currency())
+                .build()
+        };
+        let mut cache = Cache::default();
+        let mut position =
+            Position::new_checked(&instrument, fill("BUY", OrderSide::Buy, "100.00")).unwrap();
+        position
+            .try_apply(&fill("SELL", OrderSide::Sell, "103.00"))
+            .unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        cache
+            .restore_external_position_snapshots(account, venue)
+            .unwrap();
+        assert_eq!(cache.position_snapshot_count(&id), 0);
+        position
+            .try_apply(&fill("REOPEN", OrderSide::Buy, "102.00"))
+            .unwrap();
+        cache
+            .add_position_without_order(&position, OmsType::Netting)
+            .unwrap();
+        cache
+            .restore_external_position_snapshots(AccountId::from("BINANCE-002"), venue)
+            .unwrap();
+        assert_eq!(cache.position_snapshot_count(&id), 0);
+
+        for _ in 0..2 {
+            cache
+                .restore_external_position_snapshots(account, venue)
+                .unwrap();
+            let prior = cache.position_snapshots(Some(&id), Some(&account));
+            assert_eq!(prior.len(), 1);
+            assert_eq!(prior[0].realized_pnl, Some(Money::from("3 USDT")));
+            assert_eq!(prior[0].events.len(), 2);
+            assert!(cache.position(&id).unwrap().is_open());
+        }
+    }
 
     #[tokio::test]
     async fn test_stop_signal_preempts_ready_startup_work() {

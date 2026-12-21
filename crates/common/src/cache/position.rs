@@ -31,7 +31,7 @@ use ahash::AHashSet;
 use bytes::Bytes;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    identifiers::{AccountId, InstrumentId, PositionId},
+    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, Venue},
     position::Position,
     types::{Currency, Money},
 };
@@ -140,6 +140,55 @@ impl Cache {
         }
 
         Ok(false)
+    }
+
+    /// Rebuild absent archives for account-scoped external opening positions
+    /// after broker reconciliation. These fills predate the native order journal.
+    /// The position replay log is durable, so restoring its derived frames must
+    /// neither overwrite stored snapshot blobs nor append to an existing archive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if replay fails or a closed cycle crosses account scope.
+    pub fn restore_external_position_snapshots(
+        &mut self,
+        account_id: AccountId,
+        venue: Venue,
+    ) -> anyhow::Result<()> {
+        let mut archived = Vec::new();
+        let external = StrategyId::from("EXTERNAL");
+
+        for position in
+            self.positions_refs(Some(&venue), None, Some(&external), Some(&account_id), None)
+        {
+            if position.id
+                != super::external_netting_position_id(position.instrument_id, account_id)
+                || self.position_snapshot_count(&position.id) != 0
+                || position.events.is_empty()
+                || !position.events.iter().all(|fill| fill.reconciliation)
+            {
+                continue;
+            }
+
+            for cycle in position.replay_closed_cycles()? {
+                anyhow::ensure!(
+                    cycle.account_id == account_id
+                        && cycle.instrument_id == position.instrument_id
+                        && cycle.id == position.id
+                        && cycle.strategy_id == external
+                        && cycle.is_closed()
+                        && cycle.events.iter().all(|fill| fill.reconciliation),
+                    "invalid external opening position archive"
+                );
+                archived.push(cycle);
+            }
+        }
+
+        for cycle in archived {
+            let (_, snapshot) = self.build_position_snapshot(&cycle);
+            self.store_position_snapshot(cycle.id, snapshot, None);
+        }
+        Ok(())
     }
 
     /// Creates a snapshot of the `position` by cloning it, assigning a new ID, and storing it

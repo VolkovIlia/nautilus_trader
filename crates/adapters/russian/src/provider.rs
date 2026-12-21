@@ -1326,6 +1326,19 @@ impl TBankInstrumentUniverse {
         Ok(())
     }
 
+    pub(crate) fn delivery_instruments(
+        &self,
+        verified: &[VerifiedInstrument],
+    ) -> anyhow::Result<HashMap<InstrumentId, InstrumentAny>> {
+        verified
+            .iter()
+            .map(|item| {
+                let instrument = live_instruments::definition(item, &self.book, None)?.instrument;
+                Ok((instrument.id(), instrument))
+            })
+            .collect()
+    }
+
     /// Reconstructs one instrument from a retained broker response at its observation time.
     /// No current broker information is introduced into historical replay.
     ///

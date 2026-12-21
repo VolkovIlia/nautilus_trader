@@ -3235,6 +3235,25 @@ allocated across its trades by quantity. Output is ordered by execution
 time, instrument and trade ID. Reading these reports does not assign
 strategy ownership or write orders into a running node.
 
+Use `TBankClient::delivery_positions` or the corresponding Python method
+to reconstruct native `Position` objects from the same broker checks.
+
+```python
+from nautilus_trader.model import TraderId
+
+cycles = await client.delivery_positions(
+    account, provider, TraderId("REVIEW-001"), max_age_ns=60_000_000_000
+)
+for cycle in cycles:
+    print(cycle.instrument_id, cycle.ts_opened, cycle.signed_qty, cycle.realized_pnl)
+```
+
+The result contains one entry per netting cycle, ordered by instrument
+and opening time. Reopening after a full close reuses the account-scoped
+position ID. Each cycle retains only its own fills and fees. The strategy
+ID is `EXTERNAL`. Account-level transfers and income remain separate from
+position PnL. The call leaves the LiveNode cache unchanged.
+
 Missing order history, unsupported cash flows, inconsistent commissions,
 working orders, stops or blocked balances prevent a complete result.
 The time budget applies to the whole request and each operation scan is
@@ -3395,6 +3414,14 @@ for order_id in {fill.venue_order_id for fill in opening}:
     )
     print(order_id, [(trade.trade_id, trade.commission) for trade in trades])
 ```
+
+After complete broker reconciliation, LiveNode rebuilds missing closed
+cycles for account-scoped external netting positions from the retained
+replay log. This also applies on a PostgreSQL restart. Earlier closes
+appear in `cache.position_snapshots(position_id=position.id)`. The last
+cycle stays in `cache.position(position.id)`, even when closed. Portfolio
+includes both in realized PnL. Recovery leaves existing archives and
+strategy-owned positions unchanged.
 
 For a single executed order from that opening history, the cash client's
 `generate_order_status_report` refreshes broker state. With the node stopped,

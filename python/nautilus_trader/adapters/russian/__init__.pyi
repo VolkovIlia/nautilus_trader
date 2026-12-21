@@ -401,6 +401,15 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.FillReport]]: ...
+    def delivery_positions(
+        self,
+        account: str,
+        provider: TBankInstrumentProvider,
+        trader_id: model.TraderId,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[list[model.Position]]: ...
     def delivery_snapshot(
         self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...
     ) -> typing.Awaitable[tuple[list[model.AccountBalance], list[model.PositionStatusReport]]]: ...

@@ -8,7 +8,8 @@ use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     financial::ExactMoney,
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, TraderId},
+    position::Position,
     reports::{FillReport, PositionStatusReport},
     types::{AccountBalance, Currency, Money},
 };
@@ -1599,6 +1600,45 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<Vec<FillReport>> {
+        let (id, history, verified) = self
+            .delivery_history(account, universe, max_age_ns, max_pages)
+            .await?;
+        history.delivery_fill_reports(id, &verified)
+    }
+
+    /// Reconstruct every external netting cycle on a quiet delivery account.
+    /// Closed cycles precede later openings of the same instrument. Positions
+    /// contain fill economics only, excluding account-level cash postings.
+    ///
+    /// # Errors
+    /// Returns an error if delivery history is incomplete or inconsistent,
+    /// a position cannot be represented or the observation budget expires.
+    pub async fn delivery_positions(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<Position>> {
+        let (id, history, verified) = self
+            .delivery_history(account, universe, max_age_ns, max_pages)
+            .await?;
+        let instruments = universe.delivery_instruments(&verified)?;
+        history.delivery_positions(id, trader_id, &verified, &instruments)
+    }
+
+    async fn delivery_history(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(
+        AccountId,
+        history_recovery::ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+    )> {
         let id = self.scoped_account(account)?;
         universe.check_position_scope()?;
         anyhow::ensure!(
@@ -1671,7 +1711,7 @@ impl TBankClient {
                 "delivery account access or chronology changed"
             );
             withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
-            history.delivery_fill_reports(id, &verified)
+            Ok((id, history, verified))
         })
         .await
         .context("delivery fill history timed out")?

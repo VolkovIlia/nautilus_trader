@@ -1653,6 +1653,27 @@ async def test_delivery_fill_reports_require_bounded_complete_scope() -> None:
 
 
 @pytest.mark.asyncio
+async def test_delivery_positions_validate_account_scope_and_history_budget() -> None:
+    """
+    Reject malformed reconstruction requests before opening any broker connection.
+    """
+    row = currency_listing("cny", 1)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    trader = TraderId("RECOVERY-001")
+    with pytest.raises(RuntimeError, match="history budget"):
+        await client.delivery_positions("account", provider, trader, max_pages=101)
+    with pytest.raises(RuntimeError, match="history budget"):
+        await client.delivery_positions("account", provider, trader, max_age_ns=0)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.delivery_positions("../other", provider, trader)
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.delivery_positions("account", ambiguous, trader)
+
+
+@pytest.mark.asyncio
 async def test_delivery_snapshot_rejects_unscoped_reads_before_broker_io() -> None:
     """
     Refuse invalid receipt windows and duplicate custody identities.

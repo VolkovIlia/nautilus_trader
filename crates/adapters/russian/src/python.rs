@@ -23,7 +23,7 @@ use nautilus_model::{
     enums::OrderSide,
     financial::{DatedTerms, TermsBook},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
@@ -1290,6 +1290,34 @@ impl PyTBankHistoryClient {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             client
                 .delivery_fill_reports(&account, &provider.universe, max_age_ns, max_pages)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read each closed and open external netting cycle since account opening from independently reconciled orders and operations.
+    /// Include every traded listing and use a quiet account with no orders or stops.
+    #[pyo3(signature = (account, provider, trader_id, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Position]]", imports = ("typing", "nautilus_trader.model")))]
+    fn delivery_positions<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        trader_id: TraderId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .delivery_positions(
+                    &account,
+                    &provider.universe,
+                    trader_id,
+                    max_age_ns,
+                    max_pages,
+                )
                 .await
                 .map_err(to_pyruntime_err)
         })

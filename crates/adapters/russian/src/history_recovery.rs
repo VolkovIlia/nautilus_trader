@@ -652,13 +652,41 @@ impl ReconciledSpotHistory {
         Ok(facts)
     }
 
-    // Operation and order amounts are per native unit. Convert delivery
-    // prices to exchange quotes only after verifying the original cash ledger.
     pub(crate) fn delivery_fill_reports(
         mut self,
         account: AccountId,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
+        self.delivery_facts(account, instruments)?
+            .into_iter()
+            .map(|(fact, _)| fact.into_final_report())
+            .collect()
+    }
+
+    pub(crate) fn delivery_positions(
+        mut self,
+        account: AccountId,
+        trader: TraderId,
+        verified: &[VerifiedInstrument],
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<Vec<Position>> {
+        let facts = self.delivery_facts(account, verified)?;
+        let positions = self.materialize_positions(account, trader, instruments, facts)?;
+        let mut cycles = Vec::new();
+        for position in positions {
+            cycles.extend(position.replay_closed_cycles()?);
+            cycles.push(position.clone_for_snapshot());
+        }
+        Ok(cycles)
+    }
+
+    // Operation and order amounts are per native unit. Convert delivery
+    // prices to exchange quotes only after verifying the original cash ledger.
+    fn delivery_facts(
+        &mut self,
+        account: AccountId,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         let mut precision = HashMap::new();
 
         for item in instruments {
@@ -702,10 +730,7 @@ impl ReconciledSpotHistory {
                 .get(&execution.instrument_id)
                 .copied()
                 .context("missing historical instrument precision")
-        })?
-        .into_iter()
-        .map(|(fact, _)| fact.into_final_report())
-        .collect()
+        })
     }
 
     pub(crate) fn opening_execution_facts(
@@ -759,7 +784,6 @@ impl ReconciledSpotHistory {
         trader_id: TraderId,
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
-        let strategy_id = StrategyId::from("EXTERNAL");
         let facts = self.opening_facts(account_id, |execution| {
             let id = execution.instrument_id;
             let instrument = instruments
@@ -777,6 +801,17 @@ impl ReconciledSpotHistory {
             );
             Ok((instrument.size_precision(), instrument.price_precision()))
         })?;
+        self.materialize_positions(account_id, trader_id, instruments, facts)
+    }
+
+    fn materialize_positions(
+        &self,
+        account_id: AccountId,
+        trader_id: TraderId,
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+        facts: Vec<(ExecutionFillFact, OrderType)>,
+    ) -> anyhow::Result<Vec<Position>> {
+        let strategy_id = StrategyId::from("EXTERNAL");
         let mut positions = HashMap::<InstrumentId, Position>::new();
 
         for (fact, order_type) in facts {
@@ -2141,6 +2176,108 @@ mod tests {
             report.client_order_id,
             Some(ClientOrderId::from("request-delivery"))
         );
+        let row = json!({
+            "uid":"asset", "positionUid":"asset-position", "ticker":"ASSET",
+            "classCode":"CETS", "realExchange":"REAL_EXCHANGE_MOEX", "exchange":"FX",
+            "currency":"rub", "lot":lot, "isoCurrencyName":code,
+            "nominal":{"currency":code,"units":nominal.to_string()},
+            "minPriceIncrement":{"nano":10_000_000}
+        });
+        let universe = crate::provider::TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Currency, row.clone())],
+            end,
+        )
+        .unwrap();
+        let asset = universe
+            .load_reference(report.instrument_id, json!({"instrument":row}), end)
+            .unwrap();
+        let equity = Equity::builder()
+            .instrument_id(instruments[0].manifest.mapping.instrument)
+            .raw_symbol(Symbol::from("SBER"))
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .ts_event(end)
+            .ts_init(end)
+            .build()
+            .unwrap();
+        let native = HashMap::from([
+            (equity.id(), InstrumentAny::Equity(equity)),
+            (asset.id(), asset),
+        ]);
+        let trader = TraderId::from("TEST-001");
+        let positions = history
+            .clone()
+            .delivery_positions(id, trader, &instruments, &native)
+            .unwrap();
+        assert_eq!(positions.len(), 2);
+        let position = positions
+            .iter()
+            .find(|p| p.instrument_id == report.instrument_id)
+            .unwrap();
+        assert_eq!(position.trader_id, trader);
+        assert_eq!(position.strategy_id, StrategyId::from("EXTERNAL"));
+        assert_eq!(position.account_id, id);
+        assert_eq!(position.signed_qty, Decimal::from(lot));
+        assert_eq!(
+            position.notional_value(report.last_px).as_decimal(),
+            Decimal::from(100)
+        );
+        assert_eq!(position.commissions(), vec![report.commission]);
+        assert!(
+            history
+                .native_positions_for_account(id, trader, &native)
+                .is_err()
+        );
+        let mut reopened = history.clone();
+        let initial = history
+            .executions
+            .iter()
+            .find(|row| row.instrument_id == report.instrument_id)
+            .unwrap();
+
+        for (name, side, offset) in [
+            ("exit", OrderSide::Sell, 1_u64),
+            ("reopen", OrderSide::Buy, 2),
+        ] {
+            let mut execution = initial.clone();
+            execution.operation_id = name.into();
+            execution.side = side;
+            execution.trades[0].id = TradeId::from(name);
+            execution.trades[0].at = UnixNanos::from(report.ts_event.as_u64() + offset);
+            let mut order = history.orders["delivery"].clone();
+            order.request_id = format!("request-{name}");
+            order.venue_order_id = VenueOrderId::from(name);
+            reopened.orders.insert(name.into(), order);
+            reopened.executions.push(execution);
+        }
+        let cycles: Vec<_> = reopened
+            .delivery_positions(id, trader, &instruments, &native)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.instrument_id == report.instrument_id)
+            .collect();
+        assert_eq!(cycles.len(), 2);
+        assert_eq!(cycles[0].id, cycles[1].id);
+        assert!(cycles[0].is_closed());
+        assert_eq!(
+            cycles[0].realized_pnl.unwrap().as_decimal(),
+            Decimal::from(-6)
+        );
+        assert_eq!(cycles[1].signed_qty, Decimal::from(lot));
+        assert_eq!(cycles[1].commissions(), vec![report.commission]);
+        assert_eq!(
+            cycles[1].opening_order_id,
+            ClientOrderId::from("request-reopen")
+        );
+        let mut wrong = history.clone();
+        wrong.positions.clear();
+        assert!(
+            wrong
+                .delivery_positions(id, trader, &instruments, &native)
+                .is_err()
+        );
+
         let mut invalid = instruments.clone();
         invalid[1].min_price_increment = Decimal::from(3);
         assert!(history.delivery_fill_reports(id, &invalid).is_err());
