@@ -796,15 +796,31 @@ impl PyTBankHistoryClient {
         "TBankHistoryClient"
     }
 
+    /// Return the full broker reference response as JSON, including non-MOEX listings.
+    /// No native instrument or trading permissions are inferred from these rows.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn instrument_catalog_json<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = parse_catalog_method(method)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let response = client
+                .instrument_catalog(kind)
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&response).map_err(to_pyruntime_err)
+        })
+    }
+
     /// List native ID, UID, optional FIGI, ticker and board by broker catalog method.
     /// Indicatives without a board have None for the native ID.
     /// Inactive rows are included. Discovery grants no trading authority.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.InstrumentId | None, str, str | None, str, str]]]", imports = ("typing","nautilus_trader.model")))]
     fn moex_catalog<'py>(&self, py: Python<'py>, method: &str) -> PyResult<Bound<'py, PyAny>> {
-        let kind = InstrumentKind::ALL
-            .into_iter()
-            .find(|kind| kind.method() == method)
-            .ok_or_else(|| to_pyvalue_err("unknown T-Bank catalog method"))?;
+        let kind = parse_catalog_method(method)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let entries = client.moex_catalog(kind).await.map_err(to_pyruntime_err)?;
@@ -3451,6 +3467,13 @@ fn parse_manifests(rows: Vec<String>) -> PyResult<Vec<InstrumentManifest>> {
 
 fn parse_terms(terms_json: &str) -> PyResult<Vec<DatedTerms>> {
     serde_json::from_str(terms_json).map_err(to_pyvalue_err)
+}
+
+fn parse_catalog_method(method: &str) -> PyResult<InstrumentKind> {
+    InstrumentKind::ALL
+        .into_iter()
+        .find(|kind| kind.method() == method)
+        .ok_or_else(|| to_pyvalue_err("unknown T-Bank catalog method"))
 }
 
 fn parse_tbank_environment(environment: &str) -> PyResult<Environment> {

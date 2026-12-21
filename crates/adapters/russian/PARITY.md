@@ -339,14 +339,23 @@ The other accepted catalog methods are `Etfs`, `Currencies`, `Bonds`,
 `TBankClient::moex_catalog` takes an `InstrumentKind` and returns the
 optional native ID paired with the original `CatalogIdentity`.
 
+For full broker reference data use Rust `TBankClient::instrument_catalog` or
+Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
+These return the broker response including rows outside MOEX. The same
+methods accept the digital financial asset catalog (`Dfas`) and indicative
+catalog (`Indicatives`). Preserve the original venue and broker identity.
+An OTC instrument or a row without an exchange is not a MOEX listing.
+
 Rows retain broker order, including inactive instruments. A MOEX indicative
 without a board retains its UID and has no native ID. Catalog discovery
 does not establish eligibility for streaming, valuation or execution.
 The provider verifies the selected definitions independently. For a single
 qualified symbol in a family, mixed discovery uses the corresponding
 ticker and board lookup. It checks the returned family, ticker, board and
-venue before loading the definition. Multiple symbols in one family share
-a catalog request. Bond FX discovery always uses direct bond lookups.
+venue before loading the definition. For bonds and options, this also
+applies to groups of up to eight qualified symbols in each family. Larger
+groups share a catalog request. Bond FX discovery always uses direct
+bond lookups.
 
 ```python
 sber = provider.id_by_ticker("SBER", board="TQBR")

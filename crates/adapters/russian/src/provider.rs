@@ -646,6 +646,16 @@ fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
 }
 
 impl InstrumentFamily {
+    fn direct_lookup(self, ids: &[InstrumentId]) -> bool {
+        // Small bond and option selections avoid downloading tens of thousands
+        // of unrelated listings. Never split a family across lookup methods.
+        let limit = match self {
+            Self::Bond | Self::Option => 8,
+            _ => 1,
+        };
+        !ids.is_empty() && ids.len() <= limit && ids.iter().all(|id| ticker_and_board(id).is_ok())
+    }
+
     fn checked_listing(self, id: &InstrumentId, mut source: Value) -> anyhow::Result<Value> {
         let (ticker, board) = ticker_and_board(id)?;
         let row = source
@@ -751,21 +761,19 @@ impl TBankClient {
                 continue;
             }
 
-            // Avoid downloading an entire family for a single qualified symbol.
-            // Bulk requests still share one catalog per family.
-            if (direct_bonds && *family == InstrumentFamily::Bond)
-                || (ticker_and_board(id).is_ok()
-                    && selections
-                        .iter()
-                        .all(|(kind, other)| kind != family || other == id))
-            {
-                rows.insert(*id, self.direct_listing(*family, id).await?);
-                continue;
-            }
             let requested = selections
                 .iter()
                 .filter_map(|(kind, id)| (kind == family).then_some(*id))
                 .collect::<Vec<_>>();
+
+            if (direct_bonds && *family == InstrumentFamily::Bond)
+                || family.direct_lookup(&requested)
+            {
+                for instrument in requested {
+                    rows.insert(instrument, self.direct_listing(*family, &instrument).await?);
+                }
+                continue;
+            }
             let catalog = self.instrument_catalog(family.catalog()).await?;
             let listings = catalog["instruments"]
                 .as_array()
@@ -2479,6 +2487,27 @@ pub(crate) mod tests {
         let mut foreign = listing();
         foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
         assert!(TBankInstrumentUniverse::from_shares(vec![foreign], 20_u64.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Bond, 8)]
+    #[case(InstrumentFamily::Option, 8)]
+    #[case(InstrumentFamily::Share, 1)]
+    #[case(InstrumentFamily::Currency, 1)]
+    #[case(InstrumentFamily::Fund, 1)]
+    #[case(InstrumentFamily::Future, 1)]
+    fn direct_lookup_is_bounded_and_requires_qualified_symbols(
+        #[case] family: InstrumentFamily,
+        #[case] limit: usize,
+    ) {
+        let mut ids: Vec<_> = (0..=limit)
+            .map(|i| InstrumentId::from(format!("S{i}-TQBR.MOEX").as_str()))
+            .collect();
+        assert!(!family.direct_lookup(&[]));
+        assert!(family.direct_lookup(&ids[..limit]));
+        assert!(!family.direct_lookup(&ids));
+        ids[limit - 1] = InstrumentId::from("UNQUALIFIED.MOEX");
+        assert!(!family.direct_lookup(&ids[..limit]));
     }
 
     #[rstest::rstest]

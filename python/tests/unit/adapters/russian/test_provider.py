@@ -2860,6 +2860,8 @@ def test_catalog_rejects_non_catalog_method_before_io() -> None:
     history = TBankHistoryClient("sandbox", "test-token")
     with pytest.raises(ValueError, match="unknown T-Bank catalog method"):
         history.moex_catalog("ShareBy")
+    with pytest.raises(ValueError, match="unknown T-Bank catalog method"):
+        history.instrument_catalog_json("ShareBy")
 
 
 def test_provider_resolves_selected_broker_identities() -> None:
