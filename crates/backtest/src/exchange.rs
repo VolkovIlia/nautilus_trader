@@ -1393,6 +1393,12 @@ impl SimulatedExchange {
         self.futures_replay.is_some()
     }
 
+    pub(crate) fn is_futures_replay_instrument(&self, id: InstrumentId) -> bool {
+        self.futures_replay
+            .as_ref()
+            .is_some_and(|(instrument, _)| *instrument == id)
+    }
+
     pub(crate) fn futures_replay_module(
         &self,
     ) -> Option<Rc<super::modules::dated_futures_clearing::DatedFuturesClearingModule>> {

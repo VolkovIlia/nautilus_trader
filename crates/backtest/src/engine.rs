@@ -2119,7 +2119,13 @@ impl BacktestEngine {
             "DeFi data requires the nautilus-backtest `defi` feature"
         );
 
-        if let Some(runtime) = &self.mixed_strategy_runtime {
+        let mixed = self.mixed_strategy_runtime.as_ref();
+        if mixed.is_some()
+            || self
+                .venues
+                .values()
+                .any(|venue| venue.borrow().has_futures_replay())
+        {
             anyhow::ensure!(
                 self.mixed_checkpoint_at.is_none(),
                 "scheduled checkpoints require no catalog data"
@@ -2127,38 +2133,30 @@ impl BacktestEngine {
             let risk = self.kernel.risk_engine.borrow();
 
             for item in items.clone() {
-                let event = match item {
-                    DataRef::BookDelta(_) | DataRef::BookDeltas(_)
-                        if risk.has_mixed_submit_route(item.instrument_id()) =>
-                    {
-                        anyhow::ensure!(
-                            runtime
-                                .module
-                                .catalog_depth()
-                                .contains(&item.instrument_id()),
-                            "unexpected catalog depth for scheduled instrument"
-                        );
-                        continue;
-                    }
-                    DataRef::Quote(quote) => quote.ts_event,
-                    DataRef::Trade(trade) => trade.ts_event,
-                    DataRef::Bar(bar) => bar.ts_event,
-                    DataRef::InstrumentClose(close) => close.ts_event,
-                    _ => continue,
-                };
-
-                if risk.has_mixed_submit_route(item.instrument_id()) {
-                    if let DataRef::InstrumentClose(close) = item {
-                        anyhow::ensure!(
-                            close.close_type == InstrumentCloseType::EndOfSession,
-                            "scheduled replay requires settlement and expiry in the financial schedule"
-                        );
-                        anyhow::ensure!(!event.is_zero(), "missing session close event time");
-                    }
+                if let Some(runtime) = mixed
+                    && matches!(item, DataRef::BookDelta(_) | DataRef::BookDeltas(_))
+                    && risk.has_mixed_submit_route(item.instrument_id())
+                {
                     anyhow::ensure!(
-                        event <= item.ts_init(),
-                        "scheduled observation precedes its event time"
+                        runtime
+                            .module
+                            .catalog_depth()
+                            .contains(&item.instrument_id()),
+                        "unexpected catalog depth for scheduled instrument"
                     );
+                    continue;
+                }
+                let Some(event) = observation_time(item) else {
+                    continue;
+                };
+                let id = item.instrument_id();
+                if (mixed.is_some() && risk.has_mixed_submit_route(id))
+                    || self
+                        .venues
+                        .get(&id.venue)
+                        .is_some_and(|venue| venue.borrow().is_futures_replay_instrument(id))
+                {
+                    validate_scheduled_observation(item, event)?;
                 }
             }
         }
@@ -2754,17 +2752,8 @@ impl BacktestEngine {
             // The module owns executable depth. The unchanged feed also reaches
             // the standard data engine and native strategy subscriptions.
             if let Some(runtime) = &self.mixed_strategy_runtime
-                && match data {
-                    DataRef::Quote(_)
-                    | DataRef::Trade(_)
-                    | DataRef::Bar(_)
-                    | DataRef::BookDelta(_)
-                    | DataRef::BookDeltas(_) => true,
-                    DataRef::InstrumentClose(close) => {
-                        close.close_type == InstrumentCloseType::EndOfSession
-                    }
-                    _ => false,
-                }
+                && (observation_time(data).is_some()
+                    || matches!(data, DataRef::BookDelta(_) | DataRef::BookDeltas(_)))
                 && self
                     .kernel
                     .risk_engine
@@ -2782,7 +2771,11 @@ impl BacktestEngine {
                         &batch.deltas,
                         ts_init,
                     )?,
-                    _ => {}
+                    _ => {
+                        if let Some(event) = observation_time(data) {
+                            validate_scheduled_observation(data, event)?;
+                        }
+                    }
                 }
             } else {
                 Self::route_data_to_exchange(
@@ -3747,6 +3740,14 @@ impl BacktestEngine {
                 let now = clock.borrow().timestamp_ns();
                 anyhow::ensure!(data.ts_init() <= now, "future-dated futures replay row");
                 exchange_ref.set_clock_time(now);
+                if exchange_ref.is_futures_replay_instrument(data.instrument_id())
+                    && let Some(event) = observation_time(data)
+                {
+                    validate_scheduled_observation(data, event)?;
+                    // The data engine still dispatches the observation to the strategy.
+                    // Only incremental L3 orders can supply executable liquidity.
+                    return Ok(());
+                }
             }
             let mut processed_book_data = false;
 
@@ -4827,6 +4828,44 @@ fn log_portfolio_performance(analyzer: &PortfolioAnalyzer) {
         log::info!("{line}");
     }
     log_info!("-----------------------------------------------------------------", color = LogColor::Cyan);
+}
+
+fn observation_time(data: DataRef<'_>) -> Option<UnixNanos> {
+    match data {
+        DataRef::BookDepth(depth) => Some(depth.ts_event),
+        DataRef::Quote(quote) => Some(quote.ts_event),
+        DataRef::Trade(trade) => Some(trade.ts_event),
+        DataRef::Bar(bar) => Some(bar.ts_event),
+        DataRef::InstrumentClose(close) => Some(close.ts_event),
+        _ => None,
+    }
+}
+
+// Validate before registering a batch and again before dispatch. Direct engine
+// callers can preload data before installing a scheduled strategy route.
+fn validate_scheduled_observation(item: DataRef<'_>, event: UnixNanos) -> anyhow::Result<()> {
+    match item {
+        DataRef::InstrumentClose(close) => {
+            anyhow::ensure!(
+                close.close_type == InstrumentCloseType::EndOfSession,
+                "scheduled replay requires settlement and expiry in the financial schedule"
+            );
+            anyhow::ensure!(!event.is_zero(), "missing session close event time");
+        }
+        DataRef::BookDepth(_) => {
+            anyhow::ensure!(!event.is_zero(), "missing depth event time");
+        }
+        DataRef::Bar(bar) => anyhow::ensure!(
+            bar.bar_type.is_externally_aggregated(),
+            "scheduled replay requires external bars"
+        ),
+        _ => {}
+    }
+    anyhow::ensure!(
+        event <= item.ts_init(),
+        "scheduled observation precedes its event time"
+    );
+    Ok(())
 }
 
 fn is_defi(data: DataRef<'_>) -> bool {

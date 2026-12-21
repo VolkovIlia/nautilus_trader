@@ -1960,12 +1960,14 @@ mod model_tests {
         py: Python<'_>,
         globals: &Bound<'_, PyDict>,
         stock: InstrumentId,
-        replay: &crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        replay: Option<&crate::modules::dated_mixed::MixedStrategyReplayConfig>,
         batched: bool,
     ) -> tempfile::TempDir {
         use nautilus_model::{
-            data::{InstrumentClose, NautilusDataType, QuoteTick, TradeTick},
-            enums::{AggressorSide, InstrumentCloseType, RecordFlag},
+            data::{
+                BookOrder, InstrumentClose, NautilusDataType, OrderBookDepth, QuoteTick, TradeTick,
+            },
+            enums::{AggressorSide, InstrumentCloseType, OrderSide, RecordFlag},
             identifiers::TradeId,
         };
         use nautilus_persistence::{
@@ -2001,7 +2003,7 @@ mod model_tests {
             3_u64.into(),
             3_u64.into(),
         );
-        let bar_type = BarType::from("STOCK.MOEX-1-TICK-LAST-EXTERNAL");
+        let bar_type = BarType::from(format!("{stock}-1-TICK-LAST-EXTERNAL").as_str());
         let bar = Bar::new(bar_type, px, px, px, px, size, 4_u64.into(), 5_u64.into());
         catalog.write_to_parquet(&quotes, None, None, None).unwrap();
         catalog
@@ -2010,35 +2012,37 @@ mod model_tests {
         catalog.write_to_parquet(&[bar], None, None, None).unwrap();
         let mut depth_feeds = Vec::new();
 
-        for rule in &replay.instruments {
-            let id = rule.instrument;
-            let mut rows = Vec::new();
+        if let Some(replay) = replay {
+            for rule in &replay.instruments {
+                let id = rule.instrument;
+                let mut rows = Vec::new();
 
-            for action in &replay.historical.actions {
-                if let MixedReplayAction::MarketDelta(delta) = action
-                    && delta.instrument_id == id
-                {
-                    let mut row = *delta;
-                    if batched {
-                        row.flags |= RecordFlag::F_LAST as u8;
+                for action in &replay.historical.actions {
+                    if let MixedReplayAction::MarketDelta(delta) = action
+                        && delta.instrument_id == id
+                    {
+                        let mut row = *delta;
+                        if batched {
+                            row.flags |= RecordFlag::F_LAST as u8;
+                        }
+                        rows.push(row);
                     }
-                    rows.push(row);
                 }
+                catalog.write_to_parquet(&rows, None, None, None).unwrap();
+                depth_feeds.push(
+                    BacktestDataConfig::builder()
+                        .catalog(DataCatalogConfig::new(
+                            dir.path().to_str().unwrap().to_owned(),
+                            None,
+                            None,
+                        ))
+                        .data_type(NautilusDataType::OrderBookDelta)
+                        .instrument_id(id)
+                        .batch_deltas(batched)
+                        .build()
+                        .unwrap(),
+                );
             }
-            catalog.write_to_parquet(&rows, None, None, None).unwrap();
-            depth_feeds.push(
-                BacktestDataConfig::builder()
-                    .catalog(DataCatalogConfig::new(
-                        dir.path().to_str().unwrap().to_owned(),
-                        None,
-                        None,
-                    ))
-                    .data_type(NautilusDataType::OrderBookDelta)
-                    .instrument_id(id)
-                    .batch_deltas(batched)
-                    .build()
-                    .unwrap(),
-            );
         }
         globals.set_item("depth_feeds", depth_feeds).unwrap();
         globals.set_item("l3", BookType::L3_MBO).unwrap();
@@ -2056,6 +2060,69 @@ mod model_tests {
                 .build()
                 .unwrap()
         };
+        // A better ask than the executable L3 offer must reach the strategy
+        // without changing fills, commissions or the financial ledger.
+        let snapshot = |event: u64| {
+            OrderBookDepth::new(
+                stock,
+                [BookOrder::new(
+                    OrderSide::Buy,
+                    Price::from("97.00"),
+                    size,
+                    0,
+                )],
+                [BookOrder::new(
+                    OrderSide::Sell,
+                    Price::from("98.00"),
+                    size,
+                    0,
+                )],
+                [0],
+                [0],
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                0,
+                event.into(),
+                3_u64.into(),
+            )
+        };
+        let visible = snapshot(2);
+        catalog
+            .write_to_parquet(std::slice::from_ref(&visible), None, None, None)
+            .unwrap();
+        globals.set_item("visible", visible).unwrap();
+        globals.set_item("l2", BookType::L2_MBP).unwrap();
+        globals
+            .set_item(
+                "snapshot_feed",
+                feed(NautilusDataType::OrderBookDepth, Some(stock), None),
+            )
+            .unwrap();
+
+        for (name, event) in [("early_snapshot", 4), ("undated_snapshot", 0)] {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            ParquetDataCatalog::builder()
+                .uri(path.as_path())
+                .build()
+                .unwrap()
+                .write_to_parquet(&[snapshot(event)], None, None, None)
+                .unwrap();
+            globals
+                .set_item(
+                    name,
+                    BacktestDataConfig::builder()
+                        .catalog(DataCatalogConfig::new(
+                            path.to_str().unwrap().to_owned(),
+                            None,
+                            None,
+                        ))
+                        .data_type(NautilusDataType::OrderBookDepth)
+                        .instrument_id(stock)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+        }
         globals.set_item("signal_bar", bar_type).unwrap();
         globals
             .set_item(
@@ -2099,7 +2166,11 @@ mod model_tests {
                 ),
             )
             .unwrap();
-        let other = InstrumentId::from("BOND.MOEX");
+        let other = if replay.is_some() {
+            InstrumentId::from("BOND.MOEX")
+        } else {
+            stock
+        };
         let close = InstrumentClose::new(
             other,
             px,
@@ -2144,6 +2215,10 @@ mod model_tests {
                 .build()
                 .unwrap();
             globals.set_item(name, config).unwrap();
+        }
+
+        if replay.is_none() {
+            return dir;
         }
         let premature = QuoteTick::new(other, px, px, size, size, 4_u64.into(), 2_u64.into());
         catalog
@@ -2951,7 +3026,7 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                     py.get_type::<crate::config::BacktestRunConfig>(),
                 )
                 .unwrap();
-            let _signal_dir = scheduled_signals(py, &globals, stock, &config, day);
+            let _signal_dir = scheduled_signals(py, &globals, stock, Some(&config), day);
             let mut short = config.clone();
 
             for action in &mut short.historical.actions {
@@ -3301,6 +3376,23 @@ for chunk in (None, 1):
     finally:
         node.dispose()
 
+class SnapshotStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.clock.cancel_timer("submit")
+        self.snapshots = []
+        self.subscribe_book_depth(instruments[0], l2, depth=10)
+
+    def on_book_depth(self, book):
+        self.snapshots.append((book, self.clock.timestamp_ns()))
+        self.place_orders()
+
+for chunk in (None, 1):
+    node, observed = scheduled_node("snapshot", 1, SnapshotStrategy, [snapshot_feed], chunk_size=chunk)
+    check_scheduled(node, observed, "snapshot")
+    assert observed.snapshots == [(visible, 3)], observed.snapshots
+    node.dispose()
+
 class SessionStrategy(CatalogStrategy):
     def on_start(self):
         super().on_start()
@@ -3316,6 +3408,8 @@ for chunk in (None, 1):
     assert observed.closes == [(session_close, 6, session_close)], observed.closes
     node.dispose()
     for bad_feed, reason in [
+        (early_snapshot, "precedes its event"),
+        (undated_snapshot, "missing depth event time"),
         (early_close, "precedes its event"),
         (undated_close, "missing session close event time"),
         (expiry_feed, "financial schedule"),
@@ -4064,7 +4158,7 @@ for boundary in (3, 4):
         #[values(false, true)] sampled: bool,
     ) {
         use nautilus_model::{
-            data::{NautilusDataType, OrderBookDelta, order::BookOrder},
+            data::{NautilusDataType, OrderBookDelta, OrderBookDepth, order::BookOrder},
             enums::{AssetClass, BookAction, OrderSide, RecordFlag, TimeInForce},
             financial::{
                 CashReason, DatedTerms, ExactMoney, FuturesClearingMark, FuturesClearingSession,
@@ -4410,6 +4504,7 @@ strategy = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
                 )
                 .unwrap();
             globals.set_item("contract", contract).unwrap();
+            let _signals = scheduled_signals(py, &globals, instrument, None, batched);
             globals.set_item("feed", feed).unwrap();
             globals.set_item("config_json", config_json).unwrap();
             py.run(c_str!(r#"
@@ -4430,9 +4525,66 @@ for invalid, message in (
     else:
         raise AssertionError(message)
 
-for chunk_size in (None, 1):
+class ObservedRoundTrip(RoundTrip):
+    def on_start(self):
+        super().on_start()
+        self.events = []
+        self.fill_times = []
+        self.subscribe_book_depth(instrument, l2, depth=10)
+        self.subscribe_quotes(instrument)
+        self.subscribe_trades(instrument)
+        self.subscribe_bars(signal_bar)
+        self.subscribe_instrument_close(instrument)
+
+    def on_book_depth(self, book):
+        self.events.append(("depth", book, self.clock.timestamp_ns()))
+
+    def on_quote(self, quote):
+        self.events.append(("quote", quote.ts_init))
+
+    def on_trade(self, trade):
+        self.events.append(("trade", trade.ts_init))
+
+    def on_bar(self, bar):
+        self.events.append(("bar", bar.ts_init))
+
+    def on_instrument_close(self, close):
+        self.events.append(("close", close, self.clock.timestamp_ns()))
+
+    def on_order_filled(self, event):
+        super().on_order_filled(event)
+        self.fill_times.append(self.clock.timestamp_ns())
+
+for bad in ([feed, feed], [snapshot_feed], [feed, outside], [feed, internal_bar]):
+    try:
+        BacktestRunConfig(venues=[], data=bad, start=1, end=end_ns, futures_strategy=(config_json, contract))
+    except ValueError as exc:
+        assert "L3" in str(exc), exc
+    else:
+        raise AssertionError("invalid futures feed accepted")
+
+for invalid, reason in [(early_snapshot, "precedes its event"), (undated_snapshot, "missing depth event time"),
+                        (settlement_feed, "financial schedule"), (expiry_feed, "financial schedule")]:
+    bad = BacktestRunConfig(
+        id="unsafe", venues=[], data=[feed, invalid], start=1, end=end_ns,
+        futures_strategy=(config_json, contract), chunk_size=1, raise_exception=True,
+    )
+    node = BacktestNode([bad])
+    node.build()
+    node.add_strategy("unsafe", RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})()))
+    try:
+        node.run()
+    except RuntimeError as exc:
+        assert reason in str(exc), exc
+    else:
+        raise AssertionError("invalid futures observation entered the strategy")
+    finally:
+        node.dispose()
+
+for chunk_size, observe in ((None, False), (1, False), (None, True), (1, True)):
+    data = [feed, *signals, snapshot_feed, close_feed] if observe else [feed]
     run = BacktestRunConfig(
-        id="scheduled", venues=[], data=[feed], start=1, end=end_ns,
+        id="scheduled", venues=[], data=data, start=1, end=end_ns,
         futures_strategy=(config_json, contract), chunk_size=chunk_size, raise_exception=True,
     )
     replay, definition = run.futures_strategy
@@ -4446,14 +4598,53 @@ for chunk_size in (None, 1):
         assert "requires its configured strategy" in str(exc), exc
     else:
         raise AssertionError("ran without configured strategy")
-    routed = RoundTrip(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
+    routed = (ObservedRoundTrip if observe else RoundTrip)(type("Cfg", (), {"strategy_id": "PY-FUT-001"})())
     node.add_strategy("scheduled", routed)
     result, = node.run()
     assert len(routed.fills) == 2
+    if observe:
+        assert routed.fill_times == [4, 8], routed.fill_times
+        assert ("depth", visible, 3) in routed.events, routed.events
+        assert ("quote", 2) in routed.events, routed.events
+        assert ("trade", 3) in routed.events, routed.events
+        assert ("bar", 5) in routed.events, routed.events
+        assert ("close", session_close, 6) in routed.events, routed.events
     assert result.stats_pnls["RUB"]["PnL (total)"] == 190.0
     assert json.loads(result.summary["futures_run_reports_json"]) == json.loads(expected)
     node.dispose()
 "#),Some(&globals),None).unwrap();
+
+            let mut premature: OrderBookDepth = globals
+                .get_item("visible")
+                .unwrap()
+                .unwrap()
+                .extract()
+                .unwrap();
+            premature.ts_event = 4_u64.into();
+            let mut preloaded = super::PyBacktestEngine(
+                BacktestEngine::new(BacktestEngineConfig::default()).unwrap(),
+            );
+            preloaded
+                .py_add_data(
+                    py,
+                    vec![premature.into_py_any(py).unwrap()],
+                    None,
+                    false,
+                    true,
+                )
+                .unwrap();
+            preloaded
+                .py_add_futures_strategy_replay_json(
+                    py,
+                    &serde_json::to_string(&config).unwrap(),
+                    globals.get_item("contract").unwrap().unwrap().unbind(),
+                )
+                .unwrap();
+            let err = preloaded
+                .py_run(Some(1), Some(end), None, false)
+                .unwrap_err();
+            assert!(err.to_string().contains("precedes its event time"), "{err}");
+            preloaded.py_dispose();
         });
     }
 

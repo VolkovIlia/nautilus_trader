@@ -1122,6 +1122,33 @@ impl BacktestDataConfig {
         self.batch_deltas
     }
 
+    fn is_scheduled_observation_for(&self, accepts: impl Fn(InstrumentId) -> bool) -> bool {
+        let supported = matches!(
+            self.data_type,
+            NautilusDataType::OrderBookDepth
+                | NautilusDataType::QuoteTick
+                | NautilusDataType::TradeTick
+                | NautilusDataType::Bar
+                | NautilusDataType::InstrumentClose
+        );
+        let scoped = self.query_identifiers().is_some_and(|ids| {
+            !ids.is_empty()
+                && ids.iter().all(|identifier| {
+                    let id = if self.data_type == NautilusDataType::Bar {
+                        identifier
+                            .parse::<BarType>()
+                            .ok()
+                            .filter(BarType::is_externally_aggregated)
+                            .map(|bar| bar.instrument_id())
+                    } else {
+                        identifier.parse::<InstrumentId>().ok()
+                    };
+                    id.is_some_and(&accepts)
+                })
+        });
+        supported && scoped
+    }
+
     /// Constructs identifier strings for catalog queries.
     ///
     /// Follows the same logic as Python's `BacktestDataConfig.query`:
@@ -1329,18 +1356,25 @@ impl BacktestRunConfig {
                 ),
             );
 
+            let mut have_depth = false;
+
             for feed in &self.data {
-                errors.check(
-                    feed.data_type == NautilusDataType::OrderBookDelta
+                let valid = if feed.data_type == NautilusDataType::OrderBookDelta {
+                    let unique = !have_depth;
+                    have_depth = true;
+                    unique
                         && feed.query_identifiers().is_some_and(|ids| {
                             ids.len() == 1 && ids[0] == contract.id().to_string()
-                        }),
-                    ConfigError::invalid_value(
-                        "futures_strategy",
-                        "expected order book deltas scoped to the configured contract",
-                    ),
-                );
+                        })
+                } else {
+                    feed.is_scheduled_observation_for(|id| id == contract.id())
+                };
+                errors.check(valid, ConfigError::invalid_value("futures_strategy", "expected a single L3 feed and scoped observations for the configured contract"));
             }
+            errors.check(
+                self.data.is_empty() || have_depth,
+                ConfigError::invalid_value("futures_strategy", "missing L3 catalog feed"),
+            );
         }
 
         if let Some((replay, definitions)) = &self.mixed_strategy {
@@ -1377,34 +1411,11 @@ impl BacktestRunConfig {
                     );
                     continue;
                 }
-                let supported = matches!(
-                    feed.data_type,
-                    NautilusDataType::QuoteTick
-                        | NautilusDataType::TradeTick
-                        | NautilusDataType::Bar
-                        | NautilusDataType::InstrumentClose
-                );
-                let scoped = feed.query_identifiers().is_some_and(|ids| {
-                    ids.iter().all(|identifier| {
-                        let id = if feed.data_type == NautilusDataType::Bar {
-                            identifier
-                                .parse::<BarType>()
-                                .ok()
-                                .filter(BarType::is_externally_aggregated)
-                                .map(|bar| bar.instrument_id())
-                        } else {
-                            identifier.parse::<InstrumentId>().ok()
-                        };
-                        id.is_some_and(|id| {
-                            definitions.iter().any(|instrument| instrument.id() == id)
-                        })
-                    })
-                });
                 errors.check(
-                    supported && scoped,
+                    feed.is_scheduled_observation_for(|id| definitions.iter().any(|instrument| instrument.id()==id)),
                     ConfigError::invalid_value(
                         "mixed_strategy",
-                        "expected quotes, trades, explicit bars or session closes for scheduled instruments",
+                        "expected L2 snapshots, quotes, trades, explicit bars or session closes for scheduled instruments",
                     ),
                 );
             }

@@ -934,6 +934,25 @@ Each run accepts one schedule. The node retains the exact report in
 `result.summary` under `futures_run_reports_json` or
 `mixed_run_reports_json` after the engine is disposed.
 
+### L2 observations and executable L3 orders
+
+In a scheduled futures or mixed strategy, use the standard
+`subscribe_book_depth(instrument_id, BookType.L2_MBP, depth=10)`
+and `on_book_depth` callback with recorded `OrderBookDepth` data.
+Pass a scoped `BacktestDataConfig` of type
+`NautilusDataType.OrderBookDepth`. Preserve the original event and
+receipt times. A snapshot with no event time or one received before its
+event is rejected. Store snapshots with
+`ParquetDataCatalog.write_order_book_depths` so they remain distinct from
+executable order deltas.
+
+Futures strategies can also consume quotes, trades, external bars and
+end-of-session prices for their contract. Include one L3 order delta
+feed for execution when supplying catalog data to the futures node.
+Clearing, settlement and expiry remain part of the financial schedule.
+Snapshots and other observations reach the strategy at their receipt
+time without adding executable liquidity.
+
 ### Mixed financial schedules
 
 Pass a `MixedStrategyReplayConfig` and native instruments to the Rust
