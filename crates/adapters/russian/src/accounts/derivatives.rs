@@ -122,7 +122,7 @@ impl TBankClient {
     }
 
     /// Return the verified RUB wallet and signed positions of a quiet derivative account.
-    /// Shares, funds and bonds may share the account. No entry price or fill is inferred.
+    /// Shares, funds and bonds may share the account. Reported averages never imply fills.
     ///
     /// # Errors
     /// Returns an error if the inventory is incomplete, orders are active, collateral
@@ -165,6 +165,7 @@ impl TBankClient {
             self.require_quiet_derivative_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
             let left = self.account_withdrawal(account).await?;
+            before.wait_for_average_refresh(max_age_ns).await;
             let after = self.account_observation(account, &verified).await?;
             let right = self.account_withdrawal(account).await?;
             self.require_quiet_derivative_account(account).await?;
@@ -177,10 +178,9 @@ impl TBankClient {
             let prior = before.derivative_balance(&verified, &left, at, max_age_ns)?;
             let balance = after.derivative_balance(&verified, &right, at, max_age_ns)?;
             anyhow::ensure!(prior == balance, "derivative collateral changed");
-            Ok((
-                after.derivative_state(id, &verified, balance, at)?,
-                after.security_position_reports(id, &verified, None)?,
-            ))
+            let mut reports = after.security_position_reports(id, &verified, None)?;
+            after.attach_reported_averages(&before, &mut reports);
+            Ok((after.derivative_state(id, &verified, balance, at)?, reports))
         })
         .await
         .context("derivative account observation timed out")?

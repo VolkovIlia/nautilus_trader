@@ -3274,6 +3274,18 @@ null. In a multiple-instrument universe the two legacy position scalars
 remain null. These observations can change between reads. They do not
 create cash movements, historical executions or additional margin debits.
 
+For shares, funds, futures and options, the position, delivery and
+derivative snapshot queries can also return the broker's weighted average
+in `PositionStatusReport.avg_px_open`. The two portfolio reads must agree
+on a positive price in the instrument's quote currency or in points for
+futures. The second request must start at least one second after the
+first response to allow for [broker recalculation](https://developer.tbank.ru/invest/services/operations/methods).
+A short freshness budget, inconsistent units, missing prices or a changed
+average can leave the field unset. Flat positions, bonds and delivery wallets
+do not receive a broker average. The adapter uses `AvgPxReconciliation::OpeningOnly`
+so the observation cannot reprice an existing native position. No FIFO or
+market price substitutes for a missing weighted average.
+
 These methods verify custody as observed. Closed listings and their
 original dated terms still require retained history. A snapshot provides
 neither execution prices nor order permissions. The production derivative
@@ -3866,7 +3878,8 @@ entry price from confirmed executions in the current position cycle.
 Partial reductions preserve the entry average. A reversal starts a new
 average at the reversing trade price. Opposite sides at the same timestamp
 leave the average unset until a later cycle starts from flat. A flat
-report or a custody snapshot without execution history has no entry price.
+report has no entry price. Custody queries use the broker average described
+above when confirmed by two portfolio observations.
 
 For sandbox class settlement and terminal operation matching, execution,
 trade and commission timestamps must fall within the order's allowed

@@ -2,6 +2,7 @@
 //! absent metadata, and portfolio valuation is not a cash balance.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
+mod averages;
 mod derivatives;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -106,6 +107,7 @@ pub struct AccountObservation {
     /// Reconciled long-only securities and delivery assets, excluding settlement RUB.
     pub reported_cash_exposure_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
+    pub(crate) reported_averages: HashMap<InstrumentId, Decimal>,
     pub(crate) bond_marks: HashMap<InstrumentId, BondMarkAmounts>,
     pub(crate) futures_margin: Option<FuturesMarginObservation>,
 }
@@ -227,6 +229,7 @@ struct PortfolioRow {
     #[serde(default)]
     blocked: bool,
     blocked_lots: Option<Quotation>,
+    average_position_price: Option<Value>,
     current_price: Option<Value>,
     current_nkd: Option<Value>,
     var_margin: Option<WireMoney>,
@@ -765,6 +768,7 @@ pub(crate) fn decode_scoped(
         None
     };
 
+    let mut reported_averages = HashMap::new();
     let mut bond_rows = Vec::new();
     let mut delivery = Some(0_i128);
 
@@ -961,6 +965,12 @@ pub(crate) fn decode_scoped(
                 "portfolio inventory disagrees with Positions"
             );
 
+            if h.quantity != 0
+                && let Some(price) = row.reported_average(item)
+            {
+                reported_averages.insert(h.instrument, price);
+            }
+
             if item.manifest.family == InstrumentFamily::Bond && h.quantity != 0 {
                 bond_rows.push((h.instrument, row, h.quantity));
             } else if matches!(
@@ -1017,6 +1027,7 @@ pub(crate) fn decode_scoped(
         portfolio_rub,
         reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
         futures_margin,
+        reported_averages,
         bond_marks: HashMap::new(),
     };
 
@@ -1972,9 +1983,11 @@ impl TBankClient {
             );
             let before = self.account_observation(account, &verified).await?;
             let withdrawal = self.account_withdrawal(account).await?;
+            before.wait_for_average_refresh(max_age_ns).await;
             let after = self.account_observation(account, &verified).await?;
             before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
-            let snapshot = after.delivery_snapshot(id, &verified)?;
+            let mut snapshot = after.delivery_snapshot(id, &verified)?;
+            after.attach_reported_averages(&before, &mut snapshot.1);
             withdrawal.verify_delivery_reservations(
                 &snapshot.0,
                 before.portfolio_window.received_at,
@@ -1995,21 +2008,13 @@ impl TBankClient {
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let id = self.scoped_account(account)?;
-        self.converged_inventory(account, verified, max_age_ns)
-            .await?
-            .security_position_reports(id, verified, requested)
-    }
-
-    async fn converged_inventory(
-        &self,
-        account: &str,
-        verified: &[VerifiedInstrument],
-        max_age_ns: u64,
-    ) -> anyhow::Result<AccountObservation> {
         let before = self.account_observation(account, verified).await?;
+        before.wait_for_average_refresh(max_age_ns).await;
         let after = self.account_observation(account, verified).await?;
         before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
-        Ok(after)
+        let mut reports = after.security_position_reports(id, verified, requested)?;
+        after.attach_reported_averages(&before, &mut reports);
+        Ok(reports)
     }
 
     pub(crate) async fn account_observation(

@@ -475,6 +475,7 @@ pub(crate) mod tests {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
             }),
+            reported_averages: std::collections::HashMap::new(),
             bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };

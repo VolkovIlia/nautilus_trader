@@ -1789,6 +1789,7 @@ mod tests {
             portfolio_rub: None,
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
+            reported_averages: std::collections::HashMap::new(),
             bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
@@ -2138,6 +2139,7 @@ mod tests {
             portfolio_rub: None,
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: None,
+            reported_averages: std::collections::HashMap::new(),
             bond_marks: std::collections::HashMap::new(),
             futures_margin: None,
         };
