@@ -3197,6 +3197,39 @@ an amended entry. Local protection is inactive while the node is down.
 
 ## Execution boundaries
 
+Use `TBankHistoryClient.moex_account_instruments` to discover current
+holdings alongside additional listings. The matching Rust method is
+`TBankClient::moex_account_instruments`. The client checks two observations
+of Positions and Portfolio around typed listing resolution. Requested IDs
+come first, followed by remaining holdings sorted by native ID. The RUB
+settlement wallet is excluded from the instrument list.
+
+```python
+provider = await client.moex_account_instruments(
+    account,
+    [("future", future_id), ("option", option_id)],
+    max_age_ns=60_000_000_000,
+)
+balance, reports = await client.derivative_snapshot(
+    account,
+    provider,
+    max_age_ns=60_000_000_000,
+)
+```
+
+Rust's `TBankClient::derivative_snapshot` and the Python method above
+return one native RUB balance and a signed position report per listing.
+The account may hold shares, funds, bonds, futures and options. Include
+at least one derivative. Active orders, stops, extra wallets, missing
+positions and unconfirmed collateral prevent the snapshot. For held
+futures, both withdrawal observations must confirm the complete RUB
+block as collateral. The balance counts this amount once within total RUB.
+
+These methods verify custody as observed. Closed listings and their
+original dated terms still require retained history. A snapshot provides
+neither execution prices nor order permissions. The production derivative
+execution client continues to require a dedicated flat account.
+
 For a read-only position snapshot, pass the broker account ID and a provider
 covering the account's securities, derivatives and selected wallets to Python's
 `TBankHistoryClient` or the equivalent universe to Rust's `TBankClient`.

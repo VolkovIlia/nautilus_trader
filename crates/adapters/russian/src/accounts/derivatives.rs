@@ -1,0 +1,361 @@
+//! Discovery and broker-backed custody reports for RUB accounts with derivatives.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use super::*;
+
+fn inventory_selection(
+    account: &str,
+    portfolio: &Portfolio,
+    requested: &[(InstrumentFamily, InstrumentId)],
+) -> anyhow::Result<Vec<(InstrumentFamily, InstrumentId)>> {
+    anyhow::ensure!(
+        portfolio.account_id == account && portfolio.virtual_positions.is_empty(),
+        "invalid account portfolio"
+    );
+    let mut selected = requested.to_vec();
+    let mut held = BTreeMap::new();
+
+    for row in &portfolio.positions {
+        if row.instrument_type == "currency" && row.ticker == "RUB000UTSTOM" {
+            continue;
+        }
+        let family = [
+            InstrumentFamily::Share,
+            InstrumentFamily::Fund,
+            InstrumentFamily::Currency,
+            InstrumentFamily::Bond,
+            InstrumentFamily::Future,
+            InstrumentFamily::Option,
+        ]
+        .into_iter()
+        .find(|&family| family_name(family) == row.instrument_type)
+        .context("unsupported portfolio instrument family")?;
+        segment(&row.ticker)?;
+        segment(&row.class_code)?;
+        let id = format!("{}-{}.MOEX", row.ticker, row.class_code).parse::<InstrumentId>()?;
+        anyhow::ensure!(
+            held.insert(id, family).is_none(),
+            "duplicate portfolio listing"
+        );
+    }
+
+    for (family, id) in requested {
+        if let Some(actual) = held.remove(id) {
+            anyhow::ensure!(
+                *family == actual,
+                "requested family conflicts with portfolio"
+            );
+        }
+    }
+    selected.extend(held.into_iter().map(|(id, family)| (family, id)));
+    anyhow::ensure!(
+        !selected.is_empty(),
+        "no account instruments or requested listings"
+    );
+    Ok(selected)
+}
+
+impl TBankClient {
+    /// Discover MOEX holdings and verify them against a second account observation.
+    ///
+    /// Requested listings come first, followed by remaining holdings in instrument ID order.
+    /// The provider contains current definitions only. It grants no trading permissions.
+    ///
+    /// # Errors
+    /// Returns an error if identities, quantities, terms or account observations conflict.
+    pub async fn moex_account_instruments(
+        &self,
+        account: &str,
+        requested: &[(InstrumentFamily, InstrumentId)],
+        max_age_ns: u64,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let id = self.scoped_account(account)?;
+        let mut ids = HashSet::new();
+        anyhow::ensure!(
+            requested
+                .iter()
+                .all(|(_, id)| id.venue.as_str() == "MOEX" && ids.insert(*id)),
+            "invalid or duplicate MOEX instrument"
+        );
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid inventory observation budget"
+        );
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let raw = self.read_inventory(account).await?;
+            let portfolio = Portfolio::deserialize(&raw.portfolio)?;
+            let selection = inventory_selection(account, &portfolio, requested)?;
+            let universe = self.moex_instruments(&selection).await?;
+            universe.check_position_scope()?;
+            let verified = universe.verify_all(self).await?;
+
+            for row in &portfolio.positions {
+                if row.instrument_type == "currency" && row.ticker == "RUB000UTSTOM" {
+                    continue;
+                }
+                let instrument = universe.id_by_uid(&row.instrument_uid)?;
+                anyhow::ensure!(
+                    universe.position_uid(instrument)? == row.position_uid
+                        && instrument.symbol.as_str()
+                            == format!("{}-{}", row.ticker, row.class_code),
+                    "portfolio identity differs from broker listing"
+                );
+            }
+            let before = decode(
+                account,
+                raw.positions,
+                raw.portfolio,
+                &verified,
+                raw.windows,
+            )?;
+            let after = self.account_observation(account, &verified).await?;
+            before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+            after.security_position_reports(id, &verified, None)?;
+            Ok(universe)
+        })
+        .await
+        .context("account discovery timed out")?
+    }
+
+    /// Return the verified RUB wallet and signed positions of a quiet derivative account.
+    /// Shares, funds and bonds may share the account. No entry price or fill is inferred.
+    ///
+    /// # Errors
+    /// Returns an error if the inventory is incomplete, orders are active, collateral
+    /// cannot be attributed or account observations disagree.
+    pub async fn derivative_snapshot(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(AccountBalance, Vec<PositionStatusReport>)> {
+        let id = self.scoped_account(account)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid derivative observation budget"
+        );
+        universe.check_position_scope()?;
+        universe.check_derivative_inventory()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let verified = universe.verify_all(self).await?;
+            self.require_quiet_derivative_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let left = self.account_withdrawal(account).await?;
+            let after = self.account_observation(account, &verified).await?;
+            let right = self.account_withdrawal(account).await?;
+            self.require_quiet_derivative_account(account).await?;
+            let at = now();
+            before.verify_convergence(&after, at, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                left.window.received_at <= after.positions_window.started_at,
+                "derivative wallet observations out of order"
+            );
+            let prior = before.derivative_balance(&verified, &left, at, max_age_ns)?;
+            let balance = after.derivative_balance(&verified, &right, at, max_age_ns)?;
+            anyhow::ensure!(prior == balance, "derivative collateral changed");
+            Ok((
+                balance,
+                after.security_position_reports(id, &verified, None)?,
+            ))
+        })
+        .await
+        .context("derivative account observation timed out")?
+    }
+
+    async fn require_quiet_derivative_account(&self, account: &str) -> anyhow::Result<()> {
+        self.account_no_stops(account).await?;
+        anyhow::ensure!(
+            reconciliation::active_requests(self, account)
+                .await?
+                .is_empty(),
+            "active derivative account orders"
+        );
+        Ok(())
+    }
+}
+
+impl AccountObservation {
+    fn derivative_balance(
+        &self,
+        verified: &[VerifiedInstrument],
+        withdrawal: &WithdrawalObservation,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<AccountBalance> {
+        let guarantee = withdrawal.verify_futures_guarantee(self, at, max_age_ns)?;
+        let [wallet] = self.money.as_slice() else {
+            anyhow::bail!("one explicit RUB derivative wallet required");
+        };
+        let [row] = self.currency_rows.as_slice() else {
+            anyhow::bail!("one RUB portfolio row required");
+        };
+        let held = self.holdings.iter().any(|h| {
+            h.quantity != 0
+                && verified.iter().any(|item| {
+                    item.manifest.family == InstrumentFamily::Future
+                        && item.manifest.mapping.instrument == h.instrument
+                })
+        });
+        let total = Decimal::try_from_i128_with_scale(wallet.amount_nanos, 9)?;
+        anyhow::ensure!(
+            wallet.currency == Currency::RUB()
+                && wallet.amount_nanos >= guarantee
+                && held == (guarantee > 0)
+                && self.holdings.iter().all(|h| h.blocked == 0)
+                && self.blocked_money.first().map_or(0, |m| m.amount_nanos) == guarantee
+                && row.quantity == total
+                && self
+                    .portfolio_rub
+                    .as_ref()
+                    .is_some_and(|(uid, locked)| *uid == row.uid && *locked == guarantee),
+            "unverified RUB derivative collateral"
+        );
+        let locked = Decimal::try_from_i128_with_scale(guarantee, 9)?;
+        let money = |v| Money::from_decimal_exact(v, Currency::RUB());
+        Ok(AccountBalance::new_checked(
+            money(total)?,
+            money(locked)?,
+            money(total - locked)?,
+        )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accounts::tests::window;
+
+    #[rstest::rstest]
+    fn account_discovery_preserves_request_order_and_rejects_conflicting_listings() {
+        let row = |ticker: &str, kind: &str| {
+            json!({"instrumentType":kind,"ticker":ticker,
+            "classCode":"TQBR","instrumentUid":ticker,"positionUid":format!("pos-{ticker}"),
+            "quantity":{"units":"1"}})
+        };
+        let portfolio = |rows: Vec<Value>| {
+            serde_json::from_value::<Portfolio>(json!({"accountId":"a","positions":rows})).unwrap()
+        };
+        let held = portfolio(vec![
+            row("VTBR", "share"),
+            row("SBER", "share"),
+            row("RUB000UTSTOM", "currency"),
+        ]);
+        let future = (
+            InstrumentFamily::Future,
+            InstrumentId::from("SRH7-SPBFUT.MOEX"),
+        );
+        let vtbr = (
+            InstrumentFamily::Share,
+            InstrumentId::from("VTBR-TQBR.MOEX"),
+        );
+        let sber = (
+            InstrumentFamily::Share,
+            InstrumentId::from("SBER-TQBR.MOEX"),
+        );
+        assert_eq!(
+            inventory_selection("a", &held, &[future, vtbr]).unwrap(),
+            vec![future, vtbr, sber]
+        );
+        assert_eq!(
+            inventory_selection("a", &held, &[]).unwrap(),
+            vec![sber, vtbr]
+        );
+        assert!(inventory_selection("b", &held, &[]).is_err());
+        assert!(inventory_selection("a", &held, &[(InstrumentFamily::Fund, sber.1)]).is_err());
+
+        for rows in [
+            vec![row("TEST", "unknown")],
+            vec![row("SBER", "share"), row("SBER", "share")],
+            vec![],
+        ] {
+            assert!(inventory_selection("a", &portfolio(rows), &[]).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(-2)]
+    #[case(3)]
+    fn derivative_snapshot_reconciles_signed_mixed_inventory_and_exact_collateral(
+        #[case] lots: i64,
+    ) {
+        let (stock, _) = crate::orders::tests::fixture();
+        let listing = |family, name: &str| {
+            let mut item = stock.clone();
+            item.manifest.family = family;
+            item.manifest.mapping.instrument = format!("{name}.MOEX").parse().unwrap();
+            item.manifest.mapping.uid = name.to_string();
+            item.manifest.mapping.lot_size = 1;
+            item.manifest.position_uid = format!("pos-{name}");
+            item
+        };
+        let items = [
+            listing(InstrumentFamily::Future, "FUT"),
+            listing(InstrumentFamily::Option, "OPT"),
+            listing(InstrumentFamily::Future, "PEER"),
+            stock,
+        ];
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"1000"}],
+            "blocked":[{"currency":"rub","units":"250","nano":100_000_000}],
+            "securities":[{"instrumentUid":"uid","positionUid":"pos","balance":"10"}],
+            "futures":[{"instrumentUid":"FUT","positionUid":"pos-FUT","balance":lots.to_string()}],
+            "options":[{"instrumentUid":"OPT","positionUid":"pos-OPT","balance":"1"}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "quantity":{"units":"1000"},"blockedLots":{"units":"250","nano":100_000_000}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"share","quantity":{"units":"10"}},
+            {"instrumentUid":"FUT","positionUid":"pos-FUT","instrumentType":"futures","quantity":{"units":lots.to_string()}},
+            {"instrumentUid":"OPT","positionUid":"pos-OPT","instrumentType":"option","quantity":{"units":"1"}}
+        ]});
+        let read = |rows| {
+            decode(
+                "a",
+                positions.clone(),
+                rows,
+                &items,
+                (window(1, 2), window(2, 3)),
+            )
+        };
+        let inventory = read(portfolio.clone()).unwrap();
+        let withdrawal = json!({"money":positions["money"],"blocked":positions["blocked"],"blockedGuarantee":positions["blocked"]});
+        let balance = |raw| {
+            inventory.derivative_balance(
+                &items,
+                &WithdrawalObservation::decode(raw, window(3, 4)).unwrap(),
+                5.into(),
+                10,
+            )
+        };
+        let wallet = balance(withdrawal.clone()).unwrap();
+        assert_eq!(wallet.total.as_decimal(), Decimal::from(1000));
+        assert_eq!(wallet.locked.as_decimal(), Decimal::new(2501, 1));
+        assert_eq!(wallet.free.as_decimal(), Decimal::new(7499, 1));
+        let reports = inventory
+            .security_position_reports(AccountId::from("TBANK_PRODUCTION-a"), &items, None)
+            .unwrap();
+        assert_eq!(
+            reports
+                .iter()
+                .map(|r| r.signed_decimal_qty)
+                .collect::<Vec<_>>(),
+            vec![
+                Decimal::from(lots),
+                Decimal::ONE,
+                Decimal::ZERO,
+                Decimal::TEN
+            ]
+        );
+
+        for field in ["blocked", "blockedGuarantee", "money"] {
+            let mut changed = withdrawal.clone();
+            changed[field][0]["nano"] = json!(1);
+            assert!(balance(changed).is_err());
+        }
+        let mut wrong_total = portfolio.clone();
+        wrong_total["positions"][0]["quantity"]["units"] = json!("1250");
+        assert!(read(wrong_total).is_err());
+        let mut reversed = portfolio;
+        reversed["positions"][2]["quantity"]["units"] = json!((-lots).to_string());
+        assert!(read(reversed).is_err());
+    }
+}

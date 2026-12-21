@@ -337,6 +337,13 @@ class TBankHistoryClient:
     def moex_catalog(
         self, method: str
     ) -> typing.Awaitable[list[tuple[model.InstrumentId | None, str, str | None, str, str]]]: ...
+    def moex_account_instruments(
+        self,
+        account: str,
+        selections: typing.Sequence[tuple[str, model.InstrumentId]] | None = None,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_instruments(
         self,
         selections: typing.Sequence[tuple[str, model.InstrumentId]],
@@ -418,6 +425,9 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.Position]]: ...
+    def derivative_snapshot(
+        self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...
+    ) -> typing.Awaitable[tuple[model.AccountBalance, list[model.PositionStatusReport]]]: ...
     def delivery_snapshot(
         self, account: str, provider: TBankInstrumentProvider, *, max_age_ns: int = ...
     ) -> typing.Awaitable[tuple[list[model.AccountBalance], list[model.PositionStatusReport]]]: ...

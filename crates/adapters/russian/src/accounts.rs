@@ -2,6 +2,8 @@
 //! absent metadata, and portfolio valuation is not a cash balance.
 //! Protocol: RussianInvestments/investAPI@3eaf23a25f598fe483c913184acdbd9132bc68d2.
 
+mod derivatives;
+
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
@@ -183,6 +185,8 @@ struct PortfolioRow {
     instrument_type: String,
     #[serde(default)]
     ticker: String,
+    #[serde(default)]
+    class_code: String,
     quantity: Quotation,
     #[serde(default)]
     blocked: bool,
@@ -819,13 +823,16 @@ pub(crate) fn decode_scoped(
                     .iter()
                     .find(|row| row.currency == currency)
                     .map_or(0, |row| row.amount_nanos);
-                let future_guarantee_scope = matches!(verified, [instrument]
-                    if instrument.manifest.family == InstrumentFamily::Future)
-                    && (holdings.iter().any(|holding| holding.quantity != 0)
-                        || matches!(
-                            reservation,
-                            ClassReservation::Buy { .. } | ClassReservation::Short { .. }
-                        ));
+                let future_guarantee_scope = holdings.iter().any(|holding| {
+                    holding.quantity != 0
+                        && by_uid
+                            .get(holding.uid.as_str())
+                            .is_some_and(|item| item.manifest.family == InstrumentFamily::Future)
+                }) || matches!(verified, [instrument] if instrument.manifest.family == InstrumentFamily::Future)
+                    && matches!(
+                        reservation,
+                        ClassReservation::Buy { .. } | ClassReservation::Short { .. }
+                    );
                 // Futures Positions already reports total RUB alongside the
                 // guarantee block. Class recovery independently checks WithdrawLimits.
                 let total = if future_guarantee_scope {
@@ -1644,6 +1651,12 @@ pub(crate) struct DeliveryHistory {
     pub inventory: AccountObservation,
 }
 
+struct RawInventory {
+    positions: Value,
+    portfolio: Value,
+    windows: (ObservationWindow, ObservationWindow),
+}
+
 impl TBankClient {
     pub(crate) async fn account_access(&self, account: &str) -> anyhow::Result<AccountAccess> {
         segment(account)?;
@@ -1971,6 +1984,18 @@ impl TBankClient {
         verified: &[VerifiedInstrument],
         class: Option<&WorkingReservations>,
     ) -> anyhow::Result<AccountObservation> {
+        let raw = self.read_inventory(account).await?;
+        decode_scoped(
+            account,
+            raw.positions,
+            raw.portfolio,
+            verified,
+            raw.windows,
+            class,
+        )
+    }
+
+    async fn read_inventory(&self, account: &str) -> anyhow::Result<RawInventory> {
         segment(account)?;
         let (service, positions_method, portfolio_method) = match self.environment() {
             crate::tbank::Environment::Sandbox => (
@@ -1999,14 +2024,18 @@ impl TBankClient {
             received_at: now(),
         };
         let windows = (positions_window, portfolio_window);
-        decode_scoped(account, positions, portfolio, verified, windows, class)
+        Ok(RawInventory {
+            positions,
+            portfolio,
+            windows,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn window(a: u64, b: u64) -> ObservationWindow {
+    pub(super) fn window(a: u64, b: u64) -> ObservationWindow {
         ObservationWindow {
             started_at: a.into(),
             received_at: b.into(),

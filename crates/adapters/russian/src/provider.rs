@@ -1383,6 +1383,29 @@ impl TBankInstrumentUniverse {
         Ok(verified)
     }
 
+    pub(crate) fn check_derivative_inventory(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.manifests.iter().any(|m| matches!(
+                m.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )) && self
+                .manifests
+                .iter()
+                .all(|m| m.family != InstrumentFamily::Currency),
+            "expected derivatives and a single RUB wallet"
+        );
+        let at = get_atomic_clock_realtime().get_time_ns();
+
+        for manifest in &self.manifests {
+            let terms = self.book.resolve(manifest.mapping.instrument, at, at)?;
+            anyhow::ensure!(
+                terms.money.currency == Currency::RUB(),
+                "derivative snapshot requires RUB settlement"
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_position_scope(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.securities.position_uids.len() == self.manifests.len(),

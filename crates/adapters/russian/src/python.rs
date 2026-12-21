@@ -1032,6 +1032,27 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Discover current holdings and optional additional MOEX listings in one verified provider.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    #[pyo3(signature = (account, selections=None, *, max_age_ns=30_000_000_000))]
+    fn moex_account_instruments<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        selections: Option<Vec<(String, InstrumentId)>>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let selections = parse_selections(selections.unwrap_or_default())?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_account_instruments(&account, &selections, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
     /// Discover a mixed MOEX provider from ordered pairs of family and board-qualified ID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
     #[pyo3(signature = (selections, *, bond_terms_json=None, broker_fx_account=None, max_fx_age_ns=None))]
@@ -1054,14 +1075,7 @@ impl PyTBankHistoryClient {
             .map(parse_terms)
             .transpose()?
             .unwrap_or_default();
-        let selections = selections
-            .into_iter()
-            .map(|(family, id)| {
-                let family = serde_json::from_value(serde_json::Value::String(family))
-                    .map_err(to_pyvalue_err)?;
-                Ok((family, id))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let selections = parse_selections(selections)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let universe = if let Some((account, age)) = broker_fx_account.zip(max_fx_age_ns) {
@@ -1353,6 +1367,25 @@ impl PyTBankHistoryClient {
                     max_age_ns,
                     max_pages,
                 )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Verify a quiet derivative account and return its RUB balance and signed positions.
+    #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountBalance, list[nautilus_trader.model.PositionStatusReport]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .derivative_snapshot(&account, &provider.universe, max_age_ns)
                 .await
                 .map_err(to_pyruntime_err)
         })
@@ -4130,6 +4163,19 @@ impl PyTBankProductionExecutionClientFactory {
     fn name(&self) -> &'static str {
         TBankProductionExecutionFactory.name()
     }
+}
+
+fn parse_selections(
+    selections: Vec<(String, InstrumentId)>,
+) -> PyResult<Vec<(crate::provider::InstrumentFamily, InstrumentId)>> {
+    selections
+        .into_iter()
+        .map(|(family, id)| {
+            let family = serde_json::from_value(serde_json::Value::String(family))
+                .map_err(to_pyvalue_err)?;
+            Ok((family, id))
+        })
+        .collect()
 }
 
 fn parse_manifests(rows: Vec<String>) -> PyResult<Vec<InstrumentManifest>> {

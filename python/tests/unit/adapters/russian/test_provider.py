@@ -1679,6 +1679,45 @@ async def test_delivery_orders_check_entire_selection_before_broker_io() -> None
 
 
 @pytest.mark.asyncio
+async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
+    """
+    Reject incompatible account inventories before requesting broker data.
+    """
+    client = TBankHistoryClient("production", "test-token")
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", future]]), 100)
+
+    for age in [0, 120_000_000_001]:
+        with pytest.raises(RuntimeError, match="observation budget"):
+            await client.derivative_snapshot("account", provider, max_age_ns=age)
+        with pytest.raises(RuntimeError, match="observation budget"):
+            await client.moex_account_instruments("account", max_age_ns=age)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.derivative_snapshot("../other", provider)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.moex_account_instruments("../other")
+    with pytest.raises(RuntimeError, match="invalid or duplicate MOEX instrument"):
+        await client.moex_account_instruments("account", [("future", provider.mappings[0][0])] * 2)
+    with pytest.raises(RuntimeError, match="invalid or duplicate MOEX instrument"):
+        await client.moex_account_instruments(
+            "account",
+            [("share", InstrumentId.from_str("A.XNAS"))],
+        )
+    with pytest.raises(ValueError, match="unknown variant"):
+        client.moex_account_instruments("account", [("unsupported", provider.mappings[0][0])])
+
+    shares, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    with pytest.raises(RuntimeError, match="expected derivatives"):
+        await client.derivative_snapshot("account", shares)
+    mixed = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", future], ["currency", currency_listing("cny", 1)]]),
+        100,
+    )
+    with pytest.raises(RuntimeError, match="single RUB wallet"):
+        await client.derivative_snapshot("account", mixed)
+
+
+@pytest.mark.asyncio
 async def test_delivery_fill_reports_require_bounded_complete_scope() -> None:
     """
     Reject malformed history requests before opening any broker connection.
