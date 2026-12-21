@@ -1359,6 +1359,33 @@ impl SandboxOrderClient {
         Ok((history, final_inventory, reports))
     }
 
+    pub(crate) async fn retain_delivery_baseline(
+        &mut self,
+        instrument: &crate::provider::VerifiedInstrument,
+        book: Arc<TermsBook>,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.client.environment() == Environment::Sandbox
+                && instrument.manifest.family == crate::provider::InstrumentFamily::Currency
+                && self.journal.requests().is_empty(),
+            "delivery opening requires a sandbox journal without local orders"
+        );
+        let universe =
+            crate::provider::TBankInstrumentUniverse::new(vec![instrument.manifest.clone()], book)?;
+        let (id, history, verified) = self
+            .client
+            .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
+            .await?;
+        let [current] = verified.as_slice() else {
+            anyhow::bail!("missing delivery reference");
+        };
+        instrument.check_execution_refresh(current)?;
+        history.opening_execution_facts(id, &verified)?;
+        self.journal.retain_rest_spot_baseline(history)
+    }
+
     pub(crate) async fn retain_rest_spot_baseline(
         &mut self,
         verified: &[crate::provider::VerifiedInstrument],

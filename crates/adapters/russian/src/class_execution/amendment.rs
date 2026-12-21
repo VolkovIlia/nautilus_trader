@@ -424,7 +424,7 @@ impl Worker {
                     group,
                     &commands[1..],
                     (&cut.orders, &cut.facts),
-                    units,
+                    cut.local_units,
                 )?;
             }
         }
@@ -457,6 +457,13 @@ impl Worker {
             let [rub, delivery] = cut.balances.as_slice() else {
                 anyhow::bail!("expected settlement and delivery wallets");
             };
+
+            if revised.side() == OrderSide::Sell {
+                anyhow::ensure!(
+                    cut.local_units >= Decimal::from(revised.native_units(revised.lots())?),
+                    "replacement exceeds locally acquired delivery inventory"
+                );
+            }
             let available = replacement_delivery_units(original, delivery)?;
             let preview = client
                 .sandbox_delivery_replacement_estimate(&revised, original, terms)

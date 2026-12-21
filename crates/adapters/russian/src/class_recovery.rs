@@ -76,6 +76,21 @@ impl ClassOperations {
         })
     }
 
+    fn delivery_prefix(
+        &self,
+        baseline: &crate::history_recovery::ReconciledSpotHistory,
+        matched: &mut HashSet<String>,
+    ) -> anyhow::Result<Vec<Value>> {
+        let mut rows = Vec::new();
+        for (id, row) in &self.rows {
+            if lifecycle::timestamp(&row["date"])? <= baseline.as_of {
+                anyhow::ensure!(matched.insert(id.clone()), "duplicate delivery operation");
+                rows.push(row.clone());
+            }
+        }
+        Ok(rows)
+    }
+
     fn proof(
         &self,
         verified: &VerifiedInstrument,
@@ -286,6 +301,9 @@ impl ClassRefresh {
 }
 
 pub(crate) struct ClassCut {
+    pub opening: Vec<ExecutionFillFact>,
+    pub opening_at: UnixNanos,
+    pub local_units: Decimal,
     pub orders: Vec<OrderStatusReport>,
     pub facts: Vec<ExecutionFillFact>,
     pub units: Decimal,
@@ -705,9 +723,11 @@ impl ClassScope {
             .journal()
             .rest_spot_baseline()
             .context("missing class opening history")?;
+        let delivery_opening = self.verified.manifest.family == InstrumentFamily::Currency
+            && !baseline.executions.is_empty();
         anyhow::ensure!(
-            baseline.positions.is_empty() && baseline.executions.is_empty(),
-            "class opening history must be flat"
+            delivery_opening || (baseline.positions.is_empty() && baseline.executions.is_empty()),
+            "non-delivery class opening history must be flat"
         );
         let opened_at = baseline.opened_at;
         let initial_cash = baseline.cash_nanos;
@@ -728,6 +748,41 @@ impl ClassScope {
         .await?;
         let operations = ClassOperations::new(owner.journal().account(), rows)?;
         let mut matched_ids = HashSet::new();
+
+        // A pre-journal trade cannot also settle a native request. Reserve
+        // both its operation and fee IDs before matching local orders.
+        let (opening, opening_units) = if delivery_opening {
+            let prefix = operations.delivery_prefix(baseline, &mut matched_ids)?;
+            crate::history_recovery::verify_delivery_prefix(
+                baseline,
+                account,
+                prefix,
+                &self.verified,
+            )?;
+            let opening = baseline.opening_execution_facts(account, verified)?;
+            for fact in &opening {
+                anyhow::ensure!(
+                    owner
+                        .journal()
+                        .request_for_venue(fact.venue_order_id.as_str())
+                        .is_none()
+                        && fact
+                            .client_order_id
+                            .is_some_and(|id| owner.journal().request_for_client(id).is_none()),
+                    "delivery opening conflicts with local order"
+                );
+            }
+            (
+                opening,
+                baseline
+                    .positions
+                    .get(&self.instrument())
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        } else {
+            (Vec::new(), Decimal::ZERO)
+        };
 
         let reads: Vec<_> = requests
             .iter()
@@ -860,7 +915,8 @@ impl ClassScope {
             }
         }
         anyhow::ensure!(
-            deposit_cash.scale() == 9 && initial_cash == deposit_cash.mantissa(),
+            delivery_opening && deposit_cash.is_zero()
+                || deposit_cash.scale() == 9 && initial_cash == deposit_cash.mantissa(),
             "opening class cash differs from confirmed deposits"
         );
 
@@ -903,6 +959,29 @@ impl ClassScope {
         .transpose()?;
         let (mut cash, mut units, fills) =
             exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
+
+        let local_units = units;
+
+        if delivery_opening {
+            let trades: HashSet<_> = opening.iter().map(|fact| fact.trade_id).collect();
+            anyhow::ensure!(
+                fills
+                    .iter()
+                    .all(|fill| fill.ts_event > baseline_at && !trades.contains(&fill.trade_id)),
+                "local delivery fill overlaps opening history"
+            );
+
+            if let ClassReservation::Sell { units: reserved } = reservation {
+                anyhow::ensure!(
+                    local_units >= Decimal::from(reserved),
+                    "working sale uses external delivery inventory"
+                );
+            }
+            // Local sales must be covered by local purchases in exact_ledger.
+            units = units
+                .checked_add(opening_units)
+                .context("delivery inventory overflow")?;
+        }
 
         if let Some(expiration) = &delivery {
             anyhow::ensure!(
@@ -1016,6 +1095,9 @@ impl ClassScope {
         }
         owner.retain_class_settlements(settlements)?;
         Ok(ClassCut {
+            opening,
+            opening_at: baseline_at,
+            local_units,
             bond,
             orders,
             facts: fills
@@ -2825,6 +2907,9 @@ mod tests {
         let credit =
             json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
         let mut cut = ClassCut {
+            opening: Vec::new(),
+            opening_at: UnixNanos::default(),
+            local_units: Decimal::ONE,
             orders: vec![],
             facts: vec![],
             units: Decimal::ONE,

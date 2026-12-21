@@ -3648,7 +3648,22 @@ archives can omit the operation or commission posting date. Explicit
 nulls and malformed dates fail verification. Individual trades still
 require an execution timestamp.
 
-Class reconciliation starts with a verified flat account. Coupons,
+For one sandbox currency or metal, the standard execution client can start
+with an existing delivery history. Configure the matching instrument and
+terms, an empty native account cache and a new journal for the initial
+import. The broker account must have no working orders or stops and the
+entire history must reconcile to its RUB and asset wallets. Retain the
+journal and cache together for subsequent runs.
+
+LiveNode imports the opening fills into the account-scoped `EXTERNAL`
+position. The native cache retains closed cycles. The strategy can sell
+only its own purchases, including when submitting lists or increasing
+working sales. Reconciliation checks the original operations and fee
+debits separately from local orders. To inspect both sets of fills with
+the node stopped, call `retained_fill_reports(include_opening=True)`
+on the execution configuration. The default query covers local fills.
+
+Sandbox bond and derivative reconciliation starts flat. Coupons,
 variation margin and option expiration must have a verified fill at
 or before the posting time, even if the operation names the instrument.
 The broker can post cash after the position has closed. An option

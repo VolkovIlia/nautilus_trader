@@ -40,6 +40,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
+    position::Position,
     reports::{
         ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport,
         PositionStatusReport,
@@ -540,6 +541,14 @@ fn delivery_sale_entry(
     {
         return Ok(None);
     }
+    let external =
+        nautilus_common::cache::external_netting_position_id(order.instrument_id(), account);
+    let reserved = cache
+        .position(&external)
+        .map_or(Decimal::ZERO, |p| p.signed_qty);
+    let owned = units
+        .checked_sub(reserved)
+        .context("delivery inventory overflow")?;
     let strategy = order.strategy_id();
     let target = nautilus_common::cache::netting_position_id(order.instrument_id(), strategy);
     anyhow::ensure!(
@@ -551,7 +560,9 @@ fn delivery_sale_entry(
             && order.position_id().is_none_or(|id| id == target)
             && cache
                 .position(&target)
-                .is_some_and(|p| p.signed_qty == units && units > Decimal::ZERO),
+                .is_some_and(|p| p.signed_qty == owned
+                    && owned > Decimal::ZERO
+                    && reserved >= Decimal::ZERO),
         "delivery sale requires an owned netting position"
     );
     class_position_entry(order, cache, client, account, target).map(Some)
@@ -760,6 +771,40 @@ enum InventoryCheck<'a> {
     Replacement(&'a crate::order_journal::OrderJournal),
 }
 
+fn verify_delivery_opening(
+    position: &Position,
+    trader: TraderId,
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<()> {
+    use nautilus_model::position::PositionReplayEvent;
+
+    anyhow::ensure!(
+        position.strategy_id.is_external()
+            && position.trader_id == trader
+            && position.fill_voids.is_empty()
+            && position.replay_events.len() == facts.len(),
+        "delivery opening position ownership or history mismatch"
+    );
+
+    for (event, fact) in position.replay_events.iter().zip(facts) {
+        let PositionReplayEvent::Filled(fill) = event else {
+            anyhow::bail!("unexpected delivery opening adjustment");
+        };
+        anyhow::ensure!(
+            fill.reconciliation
+                && fill.strategy_id == position.strategy_id
+                && fill.trader_id == trader
+                && fill.position_id == Some(position.id),
+            "delivery opening execution ownership mismatch"
+        );
+        crate::recovery::match_fill(fill, &fact.clone().into_final_report()?)?;
+    }
+    let mut rebuilt = position.clone();
+    let (changed, _) = rebuilt.repair_financial_projection()?;
+    anyhow::ensure!(!changed, "delivery opening financial projection changed");
+    Ok(())
+}
+
 fn native_inventory(
     cache: &CacheView,
     scope: &ClassScope,
@@ -811,6 +856,15 @@ fn native_inventory(
                 && position.instrument_id == scope.instrument()),
         "unscoped native position"
     );
+
+    if !cut.opening.is_empty() {
+        let id = nautilus_common::cache::external_netting_position_id(scope.instrument(), account);
+        let external = cache
+            .position(&id)
+            .context("missing delivery opening position")?;
+        verify_delivery_opening(&external, trader, &cut.opening)?;
+    }
+
     let units: Decimal = positions.iter().map(|position| position.signed_qty).sum();
     if let Some(delivery) = &cut.delivery {
         let mut settled = positions.iter().filter(|position| position.is_settled());
@@ -1455,7 +1509,46 @@ impl ExecutionClient for ClassExecutionClient {
             verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
         }
 
-        if owner.journal().rest_spot_baseline().is_none() {
+        let baseline = owner.journal().rest_spot_baseline();
+        if self.scope.verified.manifest.family == InstrumentFamily::Currency && baseline.is_none() {
+            anyhow::ensure!(
+                self.cache.try_borrow()?.account(&self.account).is_none(),
+                "existing delivery account requires its original opening journal"
+            );
+            owner
+                .retain_delivery_baseline(
+                    &self.scope.verified,
+                    Arc::clone(&self.scope.book),
+                    self.scope.max_age_ns,
+                    self.scope.max_pages,
+                )
+                .await?;
+        } else if let Some(history) = baseline {
+            if !history.executions.is_empty() {
+                anyhow::ensure!(
+                    self.scope.verified.manifest.family == InstrumentFamily::Currency
+                        && access.opened_at == Some(history.opened_at),
+                    "delivery opening account changed"
+                );
+
+                for execution in &history.executions {
+                    let query =
+                        execution.order_query(owner.journal().account(), Environment::Sandbox)?;
+                    let raw = self.client.order_state(query).await?;
+                    let order = crate::history_recovery::verify_order(
+                        execution,
+                        &self.scope.verified,
+                        raw,
+                        false,
+                        false,
+                    )?;
+                    anyhow::ensure!(
+                        history.orders.get(&execution.operation_id) == Some(&order),
+                        "delivery opening order changed"
+                    );
+                }
+            }
+        } else {
             anyhow::ensure!(
                 owner.journal().requests().is_empty(),
                 "missing opening class baseline"
@@ -1502,10 +1595,22 @@ impl ExecutionClient for ClassExecutionClient {
                 cut.orders.is_empty(),
                 "retained class orders require the original native cache"
             );
+            let positions = if cut.opening.is_empty() {
+                Vec::new()
+            } else {
+                let instruments =
+                    HashMap::from([(definition.instrument.id(), definition.instrument.clone())]);
+                owner
+                    .journal()
+                    .rest_spot_baseline()
+                    .context("missing delivery opening history")?
+                    .clone()
+                    .delivery_net_positions(self.account, self.trader, verified, &instruments)?
+            };
             self.startup = Some(ExecutionStartupAccount {
                 account,
                 instruments: vec![definition.instrument],
-                positions: vec![],
+                positions,
             });
         } else {
             anyhow::ensure!(
@@ -1656,13 +1761,17 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_fill_query(&cmd, std::slice::from_ref(&self.scope.verified))?;
-        let cut = self.cut().await?;
+        let mut cut = self.cut().await?;
         anyhow::ensure!(
-            cmd.venue_order_id
-                .is_none_or(|id| cut.orders.iter().any(|order| order.venue_order_id == id)),
+            cmd.venue_order_id.is_none_or(|id| cut
+                .orders
+                .iter()
+                .any(|order| order.venue_order_id == id)
+                || cut.opening.iter().any(|fact| fact.venue_order_id == id)),
             "unknown class venue order"
         );
-        reports::selected_fills(&cmd, self.account, cut.facts)
+        cut.opening.extend(cut.facts);
+        reports::selected_fills(&cmd, self.account, cut.opening)
     }
 
     async fn generate_position_status_reports(
@@ -1729,6 +1838,9 @@ impl ExecutionClient for ClassExecutionClient {
         let cut = self.verified_cut().await?;
         let mut status =
             ExecutionMassStatus::new(self.id, self.account, self.venue(), cut.at, None);
+        if !cut.opening.is_empty() {
+            status.set_report_window(Some(cut.opening_at), true);
+        }
         status.add_position_reports(vec![self.position_report(&cut)?]);
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
@@ -2303,7 +2415,7 @@ async fn prepare(
         peers,
         &[],
         (&cut.orders, &cut.facts),
-        cut.units,
+        cut.local_units,
     )?;
 
     if verified.manifest.family == InstrumentFamily::Currency {
@@ -2390,7 +2502,7 @@ async fn class_funding<'a>(
     Ok(ClassFunding {
         max_short_lots,
         balances: &cut.balances,
-        holdings: cut.units,
+        holdings: cut.local_units,
         margin_per_lot,
     })
 }
@@ -4018,9 +4130,8 @@ mod tests {
         use nautilus_common::cache::netting_position_id;
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
-            identifiers::TradeId,
+            identifiers::{StrategyId, TradeId},
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-            position::Position,
             types::{Price, Quantity},
         };
 
@@ -4112,6 +4223,23 @@ mod tests {
         );
         let oversized = make("oversized", OrderSide::Sell, 30);
         assert!(delivery_sale_entry(&cache, client, account, &oversized, units).is_err());
+        let mut external_fill = position.events[0].clone();
+        external_fill.position_id = Some(nautilus_common::cache::external_netting_position_id(
+            id, account,
+        ));
+        external_fill.strategy_id = StrategyId::from("EXTERNAL");
+        external_fill.trade_id = TradeId::from("external-trade");
+        external_fill.client_order_id = ClientOrderId::from("external-order");
+        external_fill.reconciliation = true;
+        let external = Position::new(&instrument, external_fill);
+        cache
+            .add_position_without_order(&external, OmsType::Netting)
+            .unwrap();
+        let combined = Decimal::from(40);
+        assert!(delivery_sale_entry(&cache, client, account, &sale, combined).is_ok());
+        assert!(delivery_sale_entry(&cache, client, account, &oversized, combined).is_err());
+        assert!(delivery_sale_entry(&cache, client, account, &sale, units).is_err());
+
         let mut cmd = command(&sale);
         assert!(
             resolve_class_target(&mut cmd, &sale, &cache, client, account, &[])

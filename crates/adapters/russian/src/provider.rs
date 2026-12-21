@@ -488,7 +488,7 @@ impl VerifiedInstrument {
 
     // Both observations come from the same typed endpoint. Unlike an archived
     // listing, a live refresh cannot drop a previously supplied contract field.
-    fn check_execution_refresh(&self, current: &Self) -> anyhow::Result<()> {
+    pub(crate) fn check_execution_refresh(&self, current: &Self) -> anyhow::Result<()> {
         let family = self.manifest.family;
         let original = &self.source["instrument"];
         let row = &current.source["instrument"];

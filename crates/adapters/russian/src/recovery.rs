@@ -690,7 +690,7 @@ fn match_fill_identity(actual: &OrderFilled, expected: &FillReport) -> anyhow::R
     Ok(())
 }
 
-fn match_fill(actual: &OrderFilled, expected: &FillReport) -> anyhow::Result<()> {
+pub(crate) fn match_fill(actual: &OrderFilled, expected: &FillReport) -> anyhow::Result<()> {
     match_fill_identity(actual, expected)?;
     anyhow::ensure!(
         actual.commission == Some(expected.commission),

@@ -1628,7 +1628,7 @@ impl TBankClient {
         history.delivery_positions(id, trader_id, &verified, &instruments)
     }
 
-    async fn delivery_history(
+    pub(crate) async fn delivery_history(
         &self,
         account: &str,
         universe: &TBankInstrumentUniverse,

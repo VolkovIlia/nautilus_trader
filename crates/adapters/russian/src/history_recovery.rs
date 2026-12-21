@@ -663,7 +663,7 @@ impl ReconciledSpotHistory {
             .collect()
     }
 
-    pub(crate) fn delivery_positions(
+    pub(crate) fn delivery_net_positions(
         mut self,
         account: AccountId,
         trader: TraderId,
@@ -671,7 +671,17 @@ impl ReconciledSpotHistory {
         instruments: &HashMap<InstrumentId, InstrumentAny>,
     ) -> anyhow::Result<Vec<Position>> {
         let facts = self.delivery_facts(account, verified)?;
-        let positions = self.materialize_positions(account, trader, instruments, facts)?;
+        self.materialize_positions(account, trader, instruments, facts)
+    }
+
+    pub(crate) fn delivery_positions(
+        self,
+        account: AccountId,
+        trader: TraderId,
+        verified: &[VerifiedInstrument],
+        instruments: &HashMap<InstrumentId, InstrumentAny>,
+    ) -> anyhow::Result<Vec<Position>> {
+        let positions = self.delivery_net_positions(account, trader, verified, instruments)?;
         let mut cycles = Vec::new();
         for position in positions {
             cycles.extend(position.replay_closed_cycles()?);
@@ -738,6 +748,14 @@ impl ReconciledSpotHistory {
         account: AccountId,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        if matches!(instruments, [item] if item.manifest.family == InstrumentFamily::Currency) {
+            return Ok(self
+                .clone()
+                .delivery_facts(account, instruments)?
+                .into_iter()
+                .map(|(fact, _)| fact)
+                .collect());
+        }
         let facts = self.opening_facts(account, |execution| {
             let item = instruments
                 .iter()
@@ -1276,15 +1294,68 @@ fn replay_spot_history(
     instruments: &[VerifiedInstrument],
     scope: ReplayScope,
 ) -> anyhow::Result<ReconciledSpotHistory> {
+    anyhow::ensure!(
+        inventory.account == account,
+        "history inventory account mismatch"
+    );
+    let history = spot_ledger(account, opened_at, as_of, operations, instruments, scope)?;
+    if let ReplayScope::Delivery(id, _) = scope {
+        let (balances, reports) = inventory.delivery_snapshot(id, instruments)?;
+        let observed: HashMap<_, _> = reports
+            .into_iter()
+            .filter(|row| !row.signed_decimal_qty.is_zero())
+            .map(|row| (row.instrument_id, row.signed_decimal_qty))
+            .collect();
+        anyhow::ensure!(
+            history.positions == observed
+                && balances[0].total.as_decimal()
+                    == Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
+            "delivery history differs from custody or settlement cash"
+        );
+    } else {
+        inventory.verify_positions(&history.positions)?;
+        inventory.recovery_cash_balance(history.cash_nanos)?;
+    }
+    Ok(history)
+}
+
+// A class account may have changed since the first broker cut. Rebuild the
+// prefix independently of local orders, then verify the combined wallet
+// against the current inventory in ClassScope::reconcile.
+pub(crate) fn verify_delivery_prefix(
+    baseline: &ReconciledSpotHistory,
+    account: AccountId,
+    operations: Vec<Value>,
+    instrument: &VerifiedInstrument,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        instrument.manifest.family == InstrumentFamily::Currency,
+        "expected delivery listing"
+    );
+    let replayed = spot_ledger(
+        account.get_issuers_id(),
+        baseline.opened_at,
+        baseline.as_of,
+        operations,
+        std::slice::from_ref(instrument),
+        ReplayScope::Delivery(account, Environment::Sandbox),
+    )?;
+    baseline.verify_replay(&replayed)
+}
+
+fn spot_ledger(
+    account: &str,
+    opened_at: UnixNanos,
+    as_of: UnixNanos,
+    operations: Vec<Value>,
+    instruments: &[VerifiedInstrument],
+    scope: ReplayScope,
+) -> anyhow::Result<ReconciledSpotHistory> {
     let production = matches!(
         scope,
         ReplayScope::Production | ReplayScope::Delivery(_, Environment::Production)
     );
     let delivery = matches!(scope, ReplayScope::Delivery(..));
-    anyhow::ensure!(
-        inventory.account == account,
-        "history inventory account mismatch"
-    );
     let mut operation_ids = HashSet::new();
     let mut trade_ids = HashSet::new();
     let mut fees = HashMap::new();
@@ -1296,7 +1367,6 @@ fn replay_spot_history(
         by_id.len() == instruments.len(),
         "duplicate history instrument ID"
     );
-    let verified_scope = instruments;
     let instrument_count = instruments.len();
     let instruments: HashMap<_, _> = instruments
         .iter()
@@ -1579,23 +1649,6 @@ fn replay_spot_history(
     anyhow::ensure!(fees.is_empty(), "historical fee has no matching execution");
     positions.retain(|_, units| !units.is_zero());
 
-    if let ReplayScope::Delivery(id, _) = scope {
-        let (balances, reports) = inventory.delivery_snapshot(id, verified_scope)?;
-        let observed: HashMap<_, _> = reports
-            .into_iter()
-            .filter(|row| !row.signed_decimal_qty.is_zero())
-            .map(|row| (row.instrument_id, row.signed_decimal_qty))
-            .collect();
-        anyhow::ensure!(
-            positions == observed
-                && balances[0].total.as_decimal()
-                    == Decimal::try_from_i128_with_scale(cash_nanos, 9)?,
-            "delivery history differs from custody or settlement cash"
-        );
-    } else {
-        inventory.verify_positions(&positions)?;
-        inventory.recovery_cash_balance(cash_nanos)?;
-    }
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     dividends.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
@@ -2229,6 +2282,34 @@ mod tests {
                 .native_positions_for_account(id, trader, &native)
                 .is_err()
         );
+        let mut baseline = history.clone();
+        baseline
+            .executions
+            .retain(|row| row.instrument_id == report.instrument_id);
+        baseline.orders.retain(|id, _| id == "delivery");
+        baseline
+            .positions
+            .retain(|id, _| *id == report.instrument_id);
+        baseline.cash_nanos = 897_000_000_000;
+        let prefix = vec![rows[0].clone(), rows[3].clone(), rows[4].clone()];
+        verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1]).unwrap();
+        assert!(verify_delivery_prefix(&baseline, id, rows.clone(), &instruments[1]).is_err());
+        let mut changed = prefix.clone();
+        changed[1]["tradesInfo"]["trades"][0]["num"] = json!("other");
+        assert!(verify_delivery_prefix(&baseline, id, changed, &instruments[1]).is_err());
+        let mut missing = prefix.clone();
+        missing.pop();
+        assert!(verify_delivery_prefix(&baseline, id, missing, &instruments[1]).is_err());
+        let facts = baseline
+            .opening_execution_facts(id, &instruments[1..])
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].last_px, report.last_px);
+        assert_eq!(facts[0].last_qty, report.last_qty);
+        let mut wrong_cash = baseline;
+        wrong_cash.cash_nanos += 1;
+        assert!(verify_delivery_prefix(&wrong_cash, id, prefix, &instruments[1]).is_err());
+
         let mut reopened = history.clone();
         let initial = history
             .executions
