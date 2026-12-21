@@ -776,6 +776,34 @@ pub(crate) struct MixedStrategyEvidence {
     settlements: BTreeMap<(InstrumentId, UnixNanos), (UnixNanos, MixedBondSettlementEvidence)>,
 }
 
+// A premium quote is per underlying unit on MOEX. The order and position
+// quantity is in contracts, so the monetary tick must include the multiplier.
+fn check_premium_option_terms(
+    definition: &InstrumentAny,
+    terms: &DatedTerms,
+) -> anyhow::Result<()> {
+    if definition.id().venue.as_str() != "MOEX" {
+        return Ok(());
+    }
+    let money = terms.money;
+    let expected = money.premium_option_tick(definition.multiplier().as_decimal())?;
+    let tick = match money.quotation {
+        QuoteConvention::CurrencyPerUnit => money.price_increment,
+        QuoteConvention::Points { tick_value } => tick_value,
+        _ => anyhow::bail!("invalid premium option quotation"),
+    };
+    anyhow::ensure!(
+        tick == expected
+            && definition
+                .lot_size()
+                .is_some_and(|lot| lot.as_decimal() == money.lot_size)
+            && definition.size_increment().as_decimal() == money.quantity_increment
+            && definition.price_increment().as_decimal() == money.price_increment,
+        "premium option monetary tick or grid differs from native contract"
+    );
+    Ok(())
+}
+
 impl MixedStrategyReplayConfig {
     pub(crate) fn catalog_instruments(&self) -> BTreeSet<InstrumentId> {
         self.historical
@@ -898,10 +926,25 @@ impl MixedStrategyReplayConfig {
             );
 
             match treatment {
-                MixedStrategyInstrumentTreatment::PremiumOption => anyhow::ensure!(
-                    definition.premium_style() == Some(OptionPremiumStyle::Upfront),
-                    "premium option requires explicit upfront premium style"
-                ),
+                MixedStrategyInstrumentTreatment::PremiumOption => {
+                    anyhow::ensure!(
+                        definition.premium_style() == Some(OptionPremiumStyle::Upfront),
+                        "premium option requires explicit upfront premium style"
+                    );
+                    let mut publications = config
+                        .terms
+                        .iter()
+                        .filter(|term| term.instrument == id)
+                        .peekable();
+                    anyhow::ensure!(
+                        publications.peek().is_some(),
+                        "missing premium option terms"
+                    );
+
+                    for terms in publications {
+                        check_premium_option_terms(definition, terms)?;
+                    }
+                }
                 MixedStrategyInstrumentTreatment::MarginedOption(_) => anyhow::ensure!(
                     definition.premium_style() == Some(OptionPremiumStyle::FuturesStyle),
                     "margined option requires explicit futures-style premium"
@@ -4451,6 +4494,14 @@ impl DatedMixedModule {
                 MixedRuntimeTreatment::Cash(_) => false,
             };
             let terms = self.book.resolve(command.instrument_id, at, at)?;
+
+            if matches!(
+                treatment,
+                MixedRuntimeTreatment::Cash(PositionTreatment::PremiumOption)
+            ) {
+                check_premium_option_terms(definition, terms)?;
+            }
+
             if terms.money.currency != self.opening.currency {
                 let account = cache.try_account(&self.account)?;
                 let expected = native(ExactMoney {

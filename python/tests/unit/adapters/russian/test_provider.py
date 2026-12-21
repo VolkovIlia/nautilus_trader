@@ -71,6 +71,7 @@ from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
+from nautilus_trader.model import BookAction
 from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
 from nautilus_trader.model import ClientId
@@ -92,6 +93,7 @@ from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderBook
+from nautilus_trader.model import OrderBookDelta
 from nautilus_trader.model import OrderBookDeltas
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderEmulated
@@ -1693,6 +1695,191 @@ def _premium_option_listing() -> dict:
         style="OPTION_STYLE_EUROPEAN",
     )
     return option
+
+
+class _PremiumLimitProbe(Strategy):
+    instrument_id: InstrumentId
+    fills: list[Decimal]
+    denials: list[str]
+
+    def on_start(self) -> None:
+        self.fills = []
+        self.denials = []
+        self.clock.set_time_alert_ns("buy", 103)
+
+    def on_time_event(self, _event) -> None:
+        self.submit_order(
+            self.order_factory.limit(
+                self.instrument_id,
+                OrderSide.BUY,
+                Quantity.from_int(2),
+                Price.from_str("1.00"),
+                time_in_force=TimeInForce.DAY,
+            ),
+        )
+
+    def on_order_denied(self, event) -> None:
+        self.denials.append(event.reason)
+
+    def on_order_filled(self, event) -> None:
+        self.fills.append(event.last_qty.as_decimal())
+
+
+def _premium_limit_replay(cash_nanos: int):
+    option = _premium_option_listing()
+    source = json.dumps([["option", option]])
+    provider = TBankInstrumentProvider.from_listings(source, 100)
+    key = provider.mappings[0][0]
+    contract = provider.load_reference(key, json.dumps({"instrument": option}), 100)
+
+    policy = {
+        "instrument": str(key),
+        "at": 101,
+        "fee_per_unit": {"currency": "RUB", "amount_nanos": 10_000_000},
+        "source_sha256": "a" * 64,
+        "max_age_ns": 5,
+    }
+
+    session = {
+        "instrument": str(key),
+        "opens_at": 102,
+        "closes_at": 107,
+        "available_at": 101,
+        "source_sha256": "b" * 64,
+    }
+
+    actions = [{"enable_auto_match": policy}, {"day_session": session}]
+
+    for seq, at in enumerate((105, 106), start=1):
+        order = BookOrder(OrderSide.SELL, Price.from_str("1.00"), Quantity.from_int(1), seq)
+        delta = OrderBookDelta(key, BookAction.ADD, order, 0, seq, at, at)
+        actions.append({"market_delta": delta.to_dict()})
+
+    samples = []
+
+    for at in (104, 105, 110):
+        mark = {
+            "instrument": str(key),
+            "terms_id": option["uid"],
+            "source_sha256": "c" * 64,
+            "observed_at": at,
+            "available_at": at,
+            "price": "2",
+            "formula": "PriceDifferenceCurrentPointValue",
+        }
+
+        held = at >= 105 and cash_nanos >= 200_020_000_000
+        samples.append({"at": at, "marks": [{"other": mark}] if held else []})
+
+    replay = {
+        "schema": "nautilus-mixed-strategy-replay/v1",
+        "strategy_id": "OPTIONS-001",
+        "instruments": [{"instrument": str(key), "treatment": "premium_option"}],
+        "historical": {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "premium",
+            "opening_cash_nanos": str(cash_nanos),
+            "terms": json.loads(provider.option_premium_terms_json),
+            "actions": actions,
+            "samples": samples,
+            "max_mark_age_ns": 0,
+        },
+    }
+
+    return contract, replay
+
+
+@pytest.mark.parametrize("use_node", [False, True])
+@pytest.mark.parametrize("funded", [False, True])
+def test_option_premium_risk_reserves_only_unfilled_contracts(
+    use_node: bool,
+    funded: bool,
+) -> None:
+    """
+    Reserve the premium plus fees before matching and release each filled lot.
+    """
+    required = 200_020_000_000
+    cash = required if funded else required - 1
+    contract, replay = _premium_limit_replay(cash)
+    strategy = _PremiumLimitProbe(StrategyConfig(strategy_id=StrategyId("OPTIONS-001")))
+    strategy.instrument_id = contract.id
+    config_json = json.dumps(replay)
+
+    if use_node:
+        config = BacktestRunConfig(
+            venues=[],
+            data=[],
+            start=100,
+            end=110,
+            raise_exception=True,
+            mixed_strategy=(config_json, [contract]),
+        )
+
+        node = BacktestNode([config])
+        try:
+            node.build()
+            node.add_strategy(config.id, strategy)
+            (result,) = node.run()
+            report = json.loads(result.summary["mixed_run_reports_json"])["accounts"][0]
+        finally:
+            node.dispose()
+    else:
+        engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+        try:
+            engine.add_mixed_strategy_replay_json(config_json, [contract])
+            engine.add_strategy(strategy)
+            engine.run(start=100, end=110)
+            report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        finally:
+            engine.dispose()
+
+    assert report["complete"]
+    samples = report["samples"][1:]
+    reserves = [int(s["cash_order_reserve_nanos"]) for s in samples]
+    balances = [int(s["cash_nanos"]) for s in samples]
+
+    if funded:
+        assert strategy.denials == []
+        assert strategy.fills == [Decimal(1), Decimal(1)]
+        assert reserves == balances == [required, required // 2, 0]
+        assert [int(s["premium_option_value_nanos"]) for s in samples] == [
+            0,
+            200_000_000_000,
+            400_000_000_000,
+        ]
+    else:
+        assert strategy.fills == []
+        assert len(strategy.denials) == 1
+        assert "insufficient shared cash order collateral" in strategy.denials[0]
+        assert reserves == [0, 0, 0]
+        assert balances == [cash, cash, cash]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"quotation": "CurrencyPerUnit"},
+        {"quotation": {"Points": {"tick_value": "0.999999999"}}},
+        {"lot_size": "2"},
+        {"quantity_increment": "0.5"},
+        {"price_increment": "0.02", "quotation": {"Points": {"tick_value": "2"}}},
+    ],
+)
+def test_option_premium_risk_rejects_mismatched_terms_before_registration(change: dict) -> None:
+    """
+    Reject inconsistent dated terms before installing any native routes.
+    """
+    contract, replay = _premium_limit_replay(3_000_000_000)
+    good = json.dumps(replay)
+    replay["historical"]["terms"][0]["money"].update(change)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        with pytest.raises(ValueError, match="premium option monetary tick or grid"):
+            engine.add_mixed_strategy_replay_json(json.dumps(replay), [contract])
+        engine.add_mixed_strategy_replay_json(good, [contract])
+    finally:
+        engine.dispose()
 
 
 def test_option_premium_terms_preserve_dates_and_apply_multiplier_once() -> None:

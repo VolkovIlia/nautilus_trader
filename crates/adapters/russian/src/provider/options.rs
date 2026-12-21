@@ -45,14 +45,7 @@ fn premium_terms(
         .expected_underlying_units
         .filter(|size| *size > Decimal::ZERO)
         .context("missing option multiplier")?;
-    let tick_value = money
-        .price_increment
-        .checked_mul(multiplier)
-        .context("option monetary tick overflow")?;
-    anyhow::ensure!(
-        tick_value.checked_div(money.price_increment) == Some(multiplier),
-        "inexact option monetary tick"
-    );
+    let tick_value = money.premium_option_tick(multiplier)?;
     money.quotation = QuoteConvention::Points { tick_value };
     money.validate()?;
     Ok(money)

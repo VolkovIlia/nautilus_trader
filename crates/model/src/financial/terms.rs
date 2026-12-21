@@ -229,6 +229,21 @@ impl MoneyTerms {
         Ok(())
     }
 
+    /// Compute the settlement value of one price increment for one premium
+    /// option contract. The multiplier is the number of underlying units.
+    ///
+    /// # Errors
+    /// Returns an error if either factor is nonpositive or the product cannot
+    /// be represented exactly in settlement nanounits.
+    pub fn premium_option_tick(self, multiplier: Decimal) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            multiplier > Decimal::ZERO && self.price_increment > Decimal::ZERO,
+            "invalid premium option multiplier or price increment"
+        );
+        let nanos = scaled(&[self.price_increment, multiplier], &[], 9)?;
+        Ok(Decimal::try_from_i128_with_scale(nanos, 9)?.normalize())
+    }
+
     fn quantity_factors(
         self,
         quantity: Decimal,
@@ -769,6 +784,24 @@ mod tests {
             quotation,
             margin: MarginRates::default(),
         }
+    }
+
+    #[rstest::rstest]
+    fn premium_option_tick_is_per_contract_and_never_rounded() {
+        let mut terms = base(QuoteConvention::CurrencyPerUnit);
+        assert_eq!(terms.premium_option_tick(d("100")).unwrap(), Decimal::ONE);
+        terms.price_increment = d("0.00001");
+        assert_eq!(terms.premium_option_tick(d("10000")).unwrap(), d("0.1"));
+        assert_eq!(
+            terms.premium_option_tick(d("0.0001")).unwrap(),
+            d("0.000000001")
+        );
+
+        for size in ["0.00001", "0", "-1"] {
+            assert!(terms.premium_option_tick(d(size)).is_err());
+        }
+        terms.price_increment = Decimal::MAX;
+        assert!(terms.premium_option_tick(Decimal::TEN).is_err());
     }
 
     #[rstest::rstest]

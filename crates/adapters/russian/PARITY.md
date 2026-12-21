@@ -4274,6 +4274,15 @@ increment times the underlying multiplier. Keep prices on the original
 grid and quantities in contracts. These publications preserve the source
 and availability dates. They provide no information before those dates.
 
+When adding a MOEX premium option to a mixed strategy replay, pass those
+terms alongside its native `OptionContract`. The engine checks each
+publication against the contract before installing the strategy routes.
+A per-unit quotation is valid only for a unit multiplier. The monetary
+tick must be exact in RUB nanounits, and the price grid, size increment
+and lot must agree. Submission and modification repeat the check against
+the cached instrument at order time. Each unfilled contract reserves the
+limit premium plus its fee allowance.
+
 The estimate does not check ownership, reserve money or authorize writing
 options. Sandbox admission checks the quoted premium and commission for each
 new or revised limit against the sandbox reservation. The contract premium
