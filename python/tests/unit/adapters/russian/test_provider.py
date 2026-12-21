@@ -6466,6 +6466,72 @@ def test_sandbox_class_replay_checks_all_fills_and_aggregate_debit(
         cycle["_audit_fills"](tmp_path, "option", fills, operations)
 
 
+@pytest.mark.parametrize(
+    ("kind", "board", "ticker", "currency", "nominal"),
+    [
+        ("bond", "TQOB", "SU26238RMFS4", "rub", "1000"),
+        ("currency", "CETS", "CNYRUB_TOM", "cny", "1"),
+    ],
+)
+def test_sandbox_archived_fills_without_credentials(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    board: str,
+    ticker: str,
+    currency: str,
+    nominal: str,
+) -> None:
+    """
+    Check the original publication before opening a read-only journal.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+
+    row = {
+        "ticker": ticker,
+        "uid": "uid",
+        "positionUid": "position",
+        "exchange": "MOEX",
+        "classCode": board,
+        "currency": "rub",
+        "lot": 1,
+        "minPriceIncrement": {"nano": 10_000_000},
+        "nominal": {"units": nominal, "currency": currency},
+    }
+
+    source = json.dumps(row).encode()
+    manifest, term = cycle["native_metadata"](source, kind)
+    path = tmp_path / "orders.journal"
+
+    def replay(raw: bytes, publications: list, operations: str = "[]") -> list:
+        return TBankSandboxExecutionClientConfig.replay_archived_fills(
+            "demo-42",
+            path,
+            json.dumps(manifest),
+            json.dumps(publications),
+            raw,
+            operations,
+        )
+
+    with pytest.raises(RuntimeError):
+        replay(source, [term])
+    assert not path.exists()
+    TBankSandboxExecutionClientConfig("demo-42", "test-token", path, [], "[]").create_journal()
+    original = path.read_bytes()
+    assert replay(source, [term]) == []
+    with pytest.raises(RuntimeError, match="digest"):
+        replay(source + b" ", [term])
+    with pytest.raises(RuntimeError, match="one original"):
+        replay(source, [term, term])
+    with pytest.raises(RuntimeError, match="budget"):
+        replay(source, [term], json.dumps([{}] * 10_001))
+    manifest["position_uid"] = "foreign"
+    with pytest.raises(RuntimeError, match="identity"):
+        replay(source, [term])
+    assert path.read_bytes() == original
+
+
 def test_sandbox_derivative_recovery_binds_reference_and_requires_original_journal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

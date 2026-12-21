@@ -2852,6 +2852,30 @@ impl TBankSandboxExecutionClientConfig {
         self.max_age_ns
     }
 
+    /// Verify archived sandbox fills without credentials or a current listing.
+    #[staticmethod]
+    fn replay_archived_fills(
+        py: Python<'_>,
+        broker_account: &str,
+        journal_path: PathBuf,
+        manifest_json: &str,
+        terms_json: &str,
+        #[gen_stub(override_type(type_repr = "bytes"))] instrument_bytes: &[u8],
+        operations_json: &str,
+    ) -> PyResult<Vec<FillReport>> {
+        py.detach(move || {
+            TBankSandboxExecutionConfig::replay_archived_fills(
+                broker_account,
+                &journal_path,
+                &serde_json::from_str(manifest_json).map_err(to_pyvalue_err)?,
+                parse_terms(terms_json)?,
+                instrument_bytes,
+                serde_json::from_str(operations_json).map_err(to_pyvalue_err)?,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Verify terminal sandbox fills against a trusted JSON array of archived operation items.
     /// Requires an unlocked journal. No network request or journal write is made.
     fn replay_settled_fills(

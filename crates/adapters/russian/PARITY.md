@@ -3329,14 +3329,39 @@ items = [row for page in archived_pages for row in page["items"]]
 fills = execution_config.replay_settled_fills(json.dumps(items))
 ```
 
-Both queries require terminal orders and return fills for the journal's
+For a bond, currency, future or option, replay directly from one
+original publication without a token, a client or a current listing.
+Pass the original instrument object bytes covered by the terms digest.
+Keep the manifest, dated terms and journal from the same trusted run.
+
+```python
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+
+fills = TBankSandboxExecutionClientConfig.replay_archived_fills(
+    broker_account,
+    archive / "orders.journal",
+    (archive / "manifest.json").read_text(encoding="utf-8"),
+    (archive / "terms.json").read_text(encoding="utf-8"),
+    (archive / "instrument.json").read_bytes(),
+    json.dumps(items),
+)
+```
+
+Rust callers use `TBankSandboxExecutionConfig::replay_archived_fills`
+with the parsed manifest, dated terms and operation items. The method
+returns native fill reports and grants no trading permissions. It
+requires one terms publication and at most 10,000 operation items.
+The digest checks consistency with the supplied publication. The caller
+must authenticate the source of the publication.
+
+All three queries require terminal orders and return fills for the journal's
 retained orders in trade-time order. Each report preserves the exchange
 trade time in `ts_event`. All reports share the time the query completed
-verification in `ts_init`, including offline replay. Both queries check scope,
+verification in `ts_init`, including offline replay. All three queries check scope,
 quantities, transaction IDs, prices, fees and previously retained evidence
 before returning any fills. A missing operation for an executed order,
 duplicate trade or conflicting settlement fails the query. The archive is
-caller-supplied evidence. Neither query changes the journal or establishes
+caller-supplied evidence. No query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
 For sandbox class settlement and terminal operation matching, execution,

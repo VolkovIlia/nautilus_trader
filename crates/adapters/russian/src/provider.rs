@@ -238,29 +238,54 @@ impl InstrumentManifest {
         terms: &[DatedTerms],
         source: &[u8],
     ) -> anyhow::Result<VerifiedInstrument> {
-        let [term] = terms else {
-            anyhow::bail!("one original derivative terms publication required");
-        };
         anyhow::ensure!(
             matches!(
                 self.family,
                 InstrumentFamily::Option | InstrumentFamily::Future
-            ) && term.source_sha256 == evidence_digest(source),
+            ),
             "derivative reference digest or family mismatch"
+        );
+        self.retained_settlement_reference(terms, source)
+    }
+
+    pub(crate) fn retained_settlement_reference(
+        &self,
+        terms: &[DatedTerms],
+        source: &[u8],
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let [term] = terms else {
+            anyhow::bail!("one original settlement terms publication required");
+        };
+        anyhow::ensure!(
+            matches!(
+                self.family,
+                InstrumentFamily::Bond
+                    | InstrumentFamily::Currency
+                    | InstrumentFamily::Option
+                    | InstrumentFamily::Future
+            ) && term.source_sha256 == evidence_digest(source),
+            "settlement reference digest or family mismatch"
         );
         let at = term.available_at.max(term.effective_from);
         anyhow::ensure!(
             at <= get_atomic_clock_realtime().get_time_ns(),
-            "derivative publication is in the future"
+            "settlement publication is in the future"
         );
         let book = TermsBook::new(terms.to_vec())?;
         let row: Value = serde_json::from_slice(source)?;
-        let last = crate::lifecycle::timestamp(&row["lastTradeDate"])?;
         let mut verified = self.verify_reference(json!({"instrument": row}), &book, at)?;
-        anyhow::ensure!(
-            self.expected_activation.is_some_and(|start| start <= last) && at <= last,
-            "invalid retained derivative trading window"
-        );
+
+        if matches!(
+            self.family,
+            InstrumentFamily::Option | InstrumentFamily::Future
+        ) {
+            let last =
+                crate::lifecycle::timestamp(&verified.source["instrument"]["lastTradeDate"])?;
+            anyhow::ensure!(
+                self.expected_activation.is_some_and(|start| start <= last) && at <= last,
+                "invalid retained derivative trading window"
+            );
+        }
 
         if self.family == InstrumentFamily::Option {
             live_instruments::definition(&verified, &book, None)?;

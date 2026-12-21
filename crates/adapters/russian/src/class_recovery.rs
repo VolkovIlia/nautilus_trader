@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
     sync::Arc,
 };
 
@@ -11,7 +12,7 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
-    financial::{QuantityUnit, ReportedBondValuation, TermsBook},
+    financial::{DatedTerms, QuantityUnit, ReportedBondValuation, TermsBook},
     identifiers::{AccountId, InstrumentId, VenueOrderId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
@@ -29,7 +30,7 @@ use crate::{
     lifecycle::{self, ACCOUNT_EVIDENCE},
     order_journal::OrderJournal,
     orders::{BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder},
-    provider::{InstrumentFamily, VerifiedInstrument},
+    provider::{InstrumentFamily, InstrumentManifest, VerifiedInstrument},
     reports::{self, SandboxSettlement},
     tbank::TBankClient,
 };
@@ -100,12 +101,19 @@ impl ClassOperations {
     }
 }
 
-impl TBankSandboxExecutionConfig {
-    fn terminal_journal(&self) -> anyhow::Result<OrderJournal> {
-        let config = &self.reconciliation;
-        let [verified] = config.instruments.as_slice() else {
-            anyhow::bail!("settled fill query requires one sandbox instrument");
-        };
+struct SettlementQuery<'a> {
+    journal: OrderJournal,
+    verified: &'a VerifiedInstrument,
+    book: TermsBook,
+}
+
+impl<'a> SettlementQuery<'a> {
+    fn open(
+        path: &Path,
+        account: &str,
+        verified: &'a VerifiedInstrument,
+        terms: Vec<DatedTerms>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             matches!(
                 verified.manifest.family,
@@ -116,8 +124,7 @@ impl TBankSandboxExecutionConfig {
             ),
             "unsupported sandbox settlement family"
         );
-        let journal =
-            OrderJournal::read_terminal_sandbox(&config.journal_path, &config.broker_account)?;
+        let journal = OrderJournal::read_terminal_sandbox(path, account)?;
 
         for request in journal.requests() {
             let order = journal.order(request).context("missing sandbox order")?;
@@ -130,17 +137,20 @@ impl TBankSandboxExecutionConfig {
                 "sandbox journal outside instrument scope"
             );
         }
-        Ok(journal)
+        Ok(Self {
+            journal,
+            verified,
+            book: TermsBook::new(terms)?,
+        })
     }
 
-    fn settled_fills(
-        &self,
-        journal: OrderJournal,
-        rows: Vec<Value>,
-        through: UnixNanos,
-    ) -> anyhow::Result<Vec<FillReport>> {
+    fn fills(self, rows: Vec<Value>, through: UnixNanos) -> anyhow::Result<Vec<FillReport>> {
+        let Self {
+            journal,
+            verified,
+            book,
+        } = self;
         let operations = ClassOperations::new(journal.account(), rows)?;
-        let book = TermsBook::new(self.terms.clone())?;
         let mut settlements = Vec::new();
 
         for request in journal.requests() {
@@ -149,13 +159,7 @@ impl TBankSandboxExecutionConfig {
                 .context("missing terminal sandbox observation")?;
             if observation.lots_executed > 0 {
                 let order = journal.order(request).context("missing sandbox order")?;
-                let proof = operations.proof(
-                    &self.reconciliation.instruments[0],
-                    &book,
-                    order,
-                    observation,
-                    through,
-                )?;
+                let proof = operations.proof(verified, &book, order, observation, through)?;
                 settlements.push((request, proof));
             }
         }
@@ -173,6 +177,45 @@ impl TBankSandboxExecutionConfig {
         }
         Ok(fills)
     }
+}
+
+impl TBankSandboxExecutionConfig {
+    fn settlement_query(&self) -> anyhow::Result<SettlementQuery<'_>> {
+        let config = &self.reconciliation;
+        let [verified] = config.instruments.as_slice() else {
+            anyhow::bail!("settled fill query requires one sandbox instrument");
+        };
+        SettlementQuery::open(
+            &config.journal_path,
+            &config.broker_account,
+            verified,
+            self.terms.clone(),
+        )
+    }
+
+    /// Replay a sandbox bond, currency, future or option from its original publication.
+    ///
+    /// Supply the exact instrument object bytes covered by the dated terms digest.
+    /// No credentials, current listing or network connection are required.
+    ///
+    /// # Errors
+    /// Returns an error if evidence conflicts, orders are pending or the journal is locked.
+    pub fn replay_archived_fills(
+        broker_account: &str,
+        journal_path: &Path,
+        manifest: &InstrumentManifest,
+        terms: Vec<DatedTerms>,
+        instrument_bytes: &[u8],
+        operations: Vec<Value>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            operations.len() <= 10_000,
+            "sandbox operation archive exceeds query budget"
+        );
+        let verified = manifest.retained_settlement_reference(&terms, instrument_bytes)?;
+        SettlementQuery::open(journal_path, broker_account, &verified, terms)?
+            .fills(operations, clock())
+    }
 
     /// Replay terminal sandbox fills against trusted archived operation items.
     /// The unlocked journal is read without modification. This is scoped to retained orders.
@@ -184,7 +227,7 @@ impl TBankSandboxExecutionConfig {
             operations.len() <= 10_000,
             "sandbox operation archive exceeds query budget"
         );
-        self.settled_fills(self.terminal_journal()?, operations, clock())
+        self.settlement_query()?.fills(operations, clock())
     }
 
     /// Refresh terminal sandbox fills from broker operations without changing the journal.
@@ -193,8 +236,9 @@ impl TBankSandboxExecutionConfig {
     /// # Errors
     /// Returns an error if history is unavailable, evidence conflicts or orders remain unresolved.
     pub async fn refresh_settled_fills(&self) -> anyhow::Result<Vec<FillReport>> {
-        let journal = self.terminal_journal()?;
-        let opened_at = journal
+        let query = self.settlement_query()?;
+        let opened_at = query
+            .journal
             .rest_spot_baseline()
             .context("missing sandbox opening snapshot")?
             .opened_at;
@@ -207,13 +251,13 @@ impl TBankSandboxExecutionConfig {
         let through = clock();
         let rows = crate::reconciliation::account_operations(
             &client,
-            journal.account(),
+            query.journal.account(),
             opened_at,
             through,
             config.max_operation_pages,
         )
         .await?;
-        self.settled_fills(journal, rows, through)
+        query.fills(rows, through)
     }
 }
 
@@ -2058,7 +2102,15 @@ mod tests {
             },
         };
 
-        let (verified, terms) = bond_fixture();
+        let (verified, mut terms) = bond_fixture();
+        let source = serde_json::to_vec(&json!({
+            "uid":"uid", "positionUid":"pos", "ticker":"TEST", "classCode":"TQBR",
+            "exchange":"MOEX", "currency":"rub", "lot":1,
+            "minPriceIncrement":{"nano":10_000_000},
+            "nominal":{"currency":"rub","units":"1000"}
+        }))
+        .unwrap();
+        terms.source_sha256 = crate::tbank::evidence_digest(&source);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("batch.jsonl");
         let mut journal = OrderJournal::create(&path, "account").unwrap();
@@ -2151,6 +2203,17 @@ mod tests {
             operation("second", "B"),
             operation("first", "A"),
         ];
+        let archived = |account: &str, bytes: &[u8], items: Vec<Value>| {
+            TBankSandboxExecutionConfig::replay_archived_fills(
+                account,
+                &path,
+                &verified.manifest,
+                vec![terms.clone()],
+                bytes,
+                items,
+            )
+        };
+        assert!(archived("account", &source, rows.clone()).is_err());
         assert!(config.replay_settled_fills(rows.clone()).is_err());
         drop(journal);
 
@@ -2172,6 +2235,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B", "C"]
         );
+        let offline = archived("account", &source, rows.clone()).unwrap();
+        assert_eq!(offline.len(), fills.len());
+
+        for (original, report) in fills.iter().zip(&offline) {
+            let mut expected = fact(original);
+            expected.ts_init = report.ts_init;
+            assert_eq!(expected, fact(report));
+        }
+
+        assert!(archived("wrong", &source, rows.clone()).is_err());
+        assert!(archived("account", &source, rows[1..].to_vec()).is_err());
+        let mut changed = source;
+        changed.push(b' ');
+        assert!(archived("account", &changed, rows.clone()).is_err());
         let missing = config.replay_settled_fills(rows[1..].to_vec()).unwrap_err();
         assert_eq!(
             missing.downcast_ref::<ClientConnectionIssue>(),
@@ -2193,8 +2270,7 @@ mod tests {
         assert!(config.replay_settled_fills(foreign).is_err());
         // A posting can arrive later than the order status, but never
         // after the operation query cutoff. Check old and new settlements.
-        let replay_at_cutoff =
-            |rows| config.settled_fills(config.terminal_journal().unwrap(), rows, 21.into());
+        let replay_at_cutoff = |rows| config.settlement_query().unwrap().fills(rows, 21.into());
         for index in [0, 2] {
             let mut dated = rows.clone();
             dated[index]["date"] = json!("1970-01-01T00:00:00.000000021Z");
