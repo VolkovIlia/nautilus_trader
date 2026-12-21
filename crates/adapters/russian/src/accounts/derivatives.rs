@@ -200,7 +200,7 @@ impl TBankClient {
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let verified = universe.verify_all(self).await?;
             let (before, after, balance, at) = self
-                .derivative_observations(account, &verified, max_age_ns)
+                .derivative_observations(account, &verified, decode, max_age_ns)
                 .await?;
             let mut reports = after.security_position_reports(id, &verified, None)?;
             after.attach_reported_averages(&before, &mut reports);
@@ -386,6 +386,13 @@ impl TBankClient {
         &self,
         account: &str,
         verified: &[VerifiedInstrument],
+        decode_inventory: impl Fn(
+            &str,
+            Value,
+            Value,
+            &[VerifiedInstrument],
+            (ObservationWindow, ObservationWindow),
+        ) -> anyhow::Result<AccountObservation>,
         max_age_ns: u64,
     ) -> anyhow::Result<(
         AccountObservation,
@@ -393,11 +400,15 @@ impl TBankClient {
         AccountBalance,
         UnixNanos,
     )> {
+        let read = async || {
+            let raw = self.read_inventory(account).await?;
+            decode_inventory(account, raw.positions, raw.portfolio, verified, raw.windows)
+        };
         self.require_quiet_derivative_account(account).await?;
-        let before = self.account_observation(account, verified).await?;
+        let before = read().await?;
         let left = self.account_withdrawal(account).await?;
         before.wait_for_average_refresh(max_age_ns).await;
-        let after = self.account_observation(account, verified).await?;
+        let after = read().await?;
         let right = self.account_withdrawal(account).await?;
         self.require_quiet_derivative_account(account).await?;
         let at = now();

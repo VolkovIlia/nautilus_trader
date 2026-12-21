@@ -219,79 +219,77 @@ impl ClassScope {
         );
         let started_at = clock();
         let before = client.audit_production_margin(account).await?;
-        if self.instruments().iter().any(|item| {
-            matches!(
-                item.manifest.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+        let access = client.account_access(account).await?;
+        let operations = if let Some(history) = opening {
+            anyhow::ensure!(
+                access.opened_at == Some(history.opened_at),
+                "mixed opening account changed"
+            );
+            let through = clock();
+            let rows = crate::reconciliation::account_operations(
+                client,
+                account,
+                history.opened_at,
+                through,
+                self.max_pages,
             )
-        }) {
-            let access = client.account_access(account).await?;
-            let operations = if let Some(history) = opening {
-                anyhow::ensure!(
-                    access.opened_at == Some(history.opened_at),
-                    "mixed opening account changed"
-                );
-                let through = clock();
-                let rows = crate::reconciliation::account_operations(
-                    client,
-                    account,
-                    history.opened_at,
-                    through,
-                    self.max_pages,
-                )
-                .await?;
-                Some((history, through, rows))
-            } else {
-                None
-            };
-            let (prior, mut inventory, balance, _) = client
-                .derivative_observations(account, self.instruments(), self.max_age_ns)
-                .await?;
-            let after = client.audit_production_margin(account).await?;
-            if inventory.holdings.iter().all(|h| h.quantity == 0) {
-                verify_flat_margin(balance.total, before.as_ref(), after.as_ref())?;
-            } else {
-                verify_held_margin(before.as_ref(), after.as_ref())?;
-            }
-            inventory.reported_averages = inventory
-                .holdings
-                .iter()
-                .filter_map(|h| {
-                    inventory
-                        .stable_average(&prior, h.instrument)
-                        .map(|px| (h.instrument, px))
-                })
-                .collect();
-            let audit = ProductionCashAudit {
-                access,
-                balance,
-                inventory,
-            };
-            let mut cut = self.observed_derivative_cut(audit, started_at, clock())?;
-            if let Some((history, through, rows)) = operations {
-                let current = cut
-                    .production_inventory
-                    .as_ref()
-                    .context("missing production inventory")?;
-                let replay = history_recovery::replay_production(
-                    account,
-                    history.opened_at,
-                    through,
-                    rows,
-                    current,
-                    self.instruments(),
-                )?;
-                history.verify_replay(&replay)?;
-                cut.attach_securities_opening(self, history)?;
-            }
-            return Ok(cut);
-        }
-        let audit = client
-            .production_cash_cut(account, self.instruments(), self.max_age_ns)
+            .await?;
+            Some((history, through, rows))
+        } else {
+            None
+        };
+        let (prior, mut inventory, balance, _) = client
+            .derivative_observations(
+                account,
+                self.instruments(),
+                crate::production_cash::decode_derivative_inventory,
+                self.max_age_ns,
+            )
             .await?;
         let after = client.audit_production_margin(account).await?;
-        verify_flat_margin(audit.balance.total, before.as_ref(), after.as_ref())?;
-        self.flat_derivative_cut(audit, started_at, clock())
+        let flat = inventory.holdings.iter().all(|h| h.quantity == 0);
+        if flat {
+            verify_flat_margin(balance.total, before.as_ref(), after.as_ref())?;
+        } else {
+            verify_held_margin(before.as_ref(), after.as_ref())?;
+        }
+        inventory.reported_averages = inventory
+            .holdings
+            .iter()
+            .filter_map(|h| {
+                inventory
+                    .stable_average(&prior, h.instrument)
+                    .map(|px| (h.instrument, px))
+            })
+            .collect();
+        let audit = ProductionCashAudit {
+            access,
+            balance,
+            inventory,
+        };
+        let mut cut = if flat {
+            self.flat_derivative_cut(audit, started_at, clock())?
+        } else {
+            self.observed_derivative_cut(audit, started_at, clock())?
+        };
+
+        if let Some((history, through, rows)) = operations {
+            let current = cut
+                .production_inventory
+                .as_ref()
+                .context("missing production inventory")?;
+            let replay = history_recovery::replay_production(
+                account,
+                history.opened_at,
+                through,
+                rows,
+                current,
+                self.instruments(),
+            )?;
+            history.verify_replay(&replay)?;
+            cut.attach_securities_opening(self, history)?;
+        }
+        Ok(cut)
     }
 
     fn flat_derivative_cut(
@@ -538,6 +536,95 @@ mod tests {
             margin.funds_shortfall = if field == 4 { cash } else { zero };
             assert!(verify_flat_margin(cash, Some(&margin), Some(&margin)).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future, -2, 25)]
+    #[case(InstrumentFamily::Future, 3, 25)]
+    #[case(InstrumentFamily::Option, 1, 0)]
+    fn production_contract_only_observation_preserves_custody_without_fills(
+        #[case] family: InstrumentFamily,
+        #[case] quantity: i64,
+        #[case] locked: i64,
+    ) {
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        verified.manifest.mapping.lot_size = 1;
+        verified.manifest.expected_activation = Some(5.into());
+        verified.manifest.expected_expiry = Some(30.into());
+        verified.source = json!({"instrument":{"currency":"rub"}});
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            listings: Arc::default(),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 1,
+        };
+        let window = |n: u64| ObservationWindow {
+            started_at: n.into(),
+            received_at: (n + 1).into(),
+        };
+        let amount = |n: i64| json!({"currency":"rub","units":n.to_string()});
+        let (key, kind, currency) = if family == InstrumentFamily::Future {
+            ("futures", "futures", "pt.")
+        } else {
+            ("options", "option", "rub")
+        };
+        let positions = json!({"accountId":"account","money":[amount(100)],
+            "blocked":[amount(locked)],(key):[{"instrumentUid":"uid","positionUid":"pos",
+            "balance":quantity.to_string()}]});
+        let portfolio = json!({"accountId":"account","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+            "ticker":"RUB000UTSTOM","currentPrice":amount(1),
+            "quantity":{"units":"100"},"blockedLots":{"units":locked.to_string()}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":kind,
+            "quantity":{"units":quantity.to_string()},
+            "averagePositionPrice":{"currency":currency,"units":"12","nano":500_000_000}}
+        ],"totalVarMargin":amount(if locked > 0 { -1 } else { 0 })});
+        let inventory = crate::production_cash::decode_derivative_inventory(
+            "account",
+            positions,
+            portfolio,
+            scope.instruments(),
+            (window(14), window(16)),
+        )
+        .unwrap();
+        let money = |n| Money::from_decimal_exact(Decimal::from(n), Currency::RUB()).unwrap();
+        let audit = ProductionCashAudit {
+            access: AccountAccess {
+                account: "account".into(),
+                full_access: false,
+                opened_at: Some(1.into()),
+                window: window(12),
+            },
+            balance: AccountBalance::new_checked(money(100), money(locked), money(100 - locked))
+                .unwrap(),
+            inventory,
+        };
+        let account = Environment::Production.account_id("account").unwrap();
+        let cut = scope
+            .observed_derivative_cut(audit, 11.into(), 19.into())
+            .unwrap();
+        assert_eq!(cut.units, Decimal::from(quantity));
+        assert_eq!(
+            cut.account_state(account, &scope).balances[0].locked,
+            money(locked)
+        );
+        assert!(cut.orders.is_empty() && cut.facts.is_empty());
+        let (mass, opening) = scope
+            .mass_status(ClientId::from("TBANK"), account, cut)
+            .unwrap();
+        assert!(opening.is_empty());
+        let reports = mass.position_reports();
+        let report = &reports[&scope.instrument()][0];
+        assert_eq!(report.signed_decimal_qty, Decimal::from(quantity));
+        assert_eq!(report.avg_px_open, Some(Decimal::new(125, 1)));
+        assert_eq!(
+            report.avg_px_open_reconciliation,
+            AvgPxReconciliation::OpeningOnly
+        );
     }
 
     #[rstest::rstest]

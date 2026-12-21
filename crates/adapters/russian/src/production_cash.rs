@@ -214,6 +214,26 @@ fn verify_portfolio_cash(portfolio: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn decode_derivative_inventory(
+    account: &str,
+    positions: Value,
+    portfolio: Value,
+    verified: &[VerifiedInstrument],
+    windows: (ObservationWindow, ObservationWindow),
+) -> anyhow::Result<AccountObservation> {
+    verify_portfolio_cash(&portfolio)?;
+    let variation = verify_no_variation_margin(&portfolio);
+    let inventory = accounts::decode(account, positions, portfolio, verified, windows)?;
+    if inventory.holdings.iter().all(|h| h.quantity == 0) {
+        variation?;
+        anyhow::ensure!(
+            inventory.reported_cash_exposure_rub_nanos == Some(0),
+            "flat production account has unexplained exposure"
+        );
+    }
+    Ok(inventory)
+}
+
 fn verify_derivative_margin(
     portfolio: &Value,
     verified: &[VerifiedInstrument],
@@ -232,7 +252,7 @@ fn verify_derivative_margin(
 }
 
 // A cash history may include untraded contracts for market observation.
-// Contract-only observers retain their stricter flat account requirement.
+// The cash history cannot reconcile derivative holdings.
 fn verify_flat_contracts(
     inventory: &AccountObservation,
     verified: &[VerifiedInstrument],
@@ -1325,6 +1345,46 @@ mod tests {
         assert!(verify_flat_contracts(&inventory, &listings[1..]).is_err());
         inventory.holdings[0].instrument = listings[1].manifest.mapping.instrument;
         assert!(verify_flat_contracts(&inventory, &listings).is_err());
+    }
+
+    #[rstest]
+    fn production_contract_inventory_checks_flat_wallet_and_variation_before_publication() {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let window = |n: u64| ObservationWindow {
+            started_at: n.into(),
+            received_at: (n + 1).into(),
+        };
+        let zero = json!({"currency":"rub","units":"0"});
+        let wallet = json!({"currency":"rub","units":"100"});
+        let portfolio = json!({"accountId":"account","positions":[{
+            "instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+            "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"0"},
+            "currentPrice":{"currency":"rub","units":"1"}
+        }],"totalAmountShares":zero,"totalAmountBonds":zero,"totalAmountEtf":zero,
+        "totalAmountCurrencies":wallet,"totalAmountPortfolio":wallet});
+        let read = |rows| {
+            decode_derivative_inventory(
+                "account",
+                json!({"accountId":"account","money":[wallet]}),
+                rows,
+                std::slice::from_ref(&future),
+                (window(1), window(3)),
+            )
+        };
+        read(portfolio.clone()).unwrap();
+        for field in [
+            "totalVarMargin",
+            "totalVarMarginSettled",
+            "totalAmountShares",
+        ] {
+            let mut changed = portfolio.clone();
+            changed[field] = json!({"currency":"rub","nano":1});
+            assert!(read(changed).is_err());
+        }
+        let mut missing = portfolio;
+        missing["positions"][0]["currentPrice"] = Value::Null;
+        assert!(read(missing).is_err());
     }
 
     #[rstest]

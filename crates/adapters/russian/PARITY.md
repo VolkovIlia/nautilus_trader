@@ -4560,12 +4560,13 @@ Create the scoped journal once before the first read. The observer journal
 must contain no local order intents. Both paths refresh all contracts and
 require consistent cash, withdrawal limits and custody quantities. They
 check active orders and stops twice and compare margin availability
-before and after the account reads. Mixed portfolios use the same collateral
+before and after the account reads. Both contract-only and mixed portfolios use the same collateral
 and weighted average checks as `derivative_account_state`. Margin deficits
 and unexplained order reserves prevent publication. A negative
 `amountOfMissingFunds` must equal initial margin minus liquid portfolio
-value exactly in both observations where it occurs. With only derivative
-listings configured, the account must be flat. A nonzero margin requirement, debt,
+value exactly in both observations where it occurs. An open future requires matching RUB collateral in both inventory and withdrawal
+observations. The observer reports variation margin separately from wallet cash.
+A nonzero margin requirement, debt,
 unsettled variation margin, open position or expired contract prevents a
 flat report. Futures require a fresh price for the margin calculation.
 
