@@ -3745,6 +3745,18 @@ duplicate trade or conflicting settlement fails the query. The archive is
 caller-supplied evidence. No query changes the journal or establishes
 current account reconciliation. Live startup still requires its own checks.
 
+For shares, funds and production cash accounts, disconnecting, stopping
+or resetting an execution client preserves its exclusive journal for
+reconnection. Dispose the live node before opening the same journal
+through the public report methods. An active worker keeps the lock until
+it exits. Disposal is final for that client. Keep its original journal
+and cache when restarting.
+
+Before building another live node in the same process, drop the previous
+node. In Python, call `node.dispose()` and release all references to the
+node, including `del node` if it is the last reference. The process permits
+only one live node at a time.
+
 For a listed sandbox future or option, use the execution configuration
 from the provider with a single contract. Stop and dispose the node before
 querying. Stopping alone keeps the journal for a possible reconnect.

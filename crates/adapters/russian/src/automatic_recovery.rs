@@ -381,7 +381,7 @@ impl PendingLeg {
 }
 
 pub(crate) struct AutoRecovery {
-    pub owner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
+    pub owner: std::sync::Weak<tokio::sync::Mutex<SandboxOrderClient>>,
     pub cache: CacheView,
     pub account: AccountId,
     pub client_id: ClientId,
@@ -482,7 +482,11 @@ impl AutoRecovery {
         sandbox_poll: &SandboxPoll,
         poll_cash: bool,
     ) -> anyhow::Result<()> {
-        let owner = self.owner.try_lock().context("sandbox command lane busy")?;
+        let lane = self
+            .owner
+            .upgrade()
+            .context("T-Bank reconciliation client disposed")?;
+        let owner = lane.try_lock().context("sandbox command lane busy")?;
         let financial_source = self.health.financial_source()?;
         // Consume a change only after acquiring both the recovery lease and
         // the command lane. Repeated reports still use the idle cadence.
@@ -616,7 +620,7 @@ impl AutoRecovery {
                 .context("native replacement target missing")?
                 .1
                 .clone();
-            let inner = Arc::clone(&self.owner);
+            let inner = Arc::clone(&lane);
             let sender = self.sender.clone();
             let health = self.health.clone();
             let cancel = self.spawner.cancellation_token();
@@ -709,7 +713,7 @@ impl AutoRecovery {
             None
         };
         drop(owner);
-        let inner = Arc::clone(&self.owner);
+        let inner = lane;
         let cash = Arc::clone(&self.cash_cut);
         let health = self.health.clone();
         let instruments = self.instruments.clone();

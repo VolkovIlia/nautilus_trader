@@ -69,7 +69,7 @@ impl TBankReconciliationClient {
 
             if order.contingency_type() == Some(ContingencyType::Oto) {
                 let owner = self
-                    .inner
+                    .owner()?
                     .try_lock()
                     .context("bracket recovery in progress")?;
                 crate::bracket::verify_bracket_amendment(
@@ -106,7 +106,7 @@ impl TBankReconciliationClient {
                     .any(|other| other.client_order_id() != cmd.client_order_id)
             {
                 let owner = self
-                    .inner
+                    .owner()?
                     .try_lock()
                     .context("another reconciliation in progress")?;
                 let native = cache
@@ -174,7 +174,7 @@ impl TBankReconciliationClient {
                 ),
             "cash batch requires shares or funds"
         );
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(self.owner()?);
         let worker = Worker {
             account: self.account,
             health: self.private_health.borrow().clone(),

@@ -57,7 +57,7 @@ impl TBankReconciliationClient {
             command_at,
         ) = {
             let owner = self
-                .inner
+                .owner()?
                 .try_lock()
                 .context("another reconciliation in progress")?;
             let cache = mode.cache.try_borrow()?;
@@ -176,7 +176,7 @@ impl TBankReconciliationClient {
         let account = self.account;
         let source_client = self.id;
         let pages = self.max_pages;
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(self.owner()?);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
         let cancel = self.tasks.cancellation_token();
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
@@ -706,7 +706,7 @@ mod tests {
             }
         };
         let adapter = reopen();
-        let inner = adapter.inner.clone();
+        let inner = Arc::clone(adapter.owner().unwrap());
         let mut clock = VirtualClock::new();
         clock.advance_time(15.into(), true);
         let cache = Rc::new(RefCell::new(cache));
@@ -946,7 +946,7 @@ mod tests {
             drop(journal);
 
             let adapter = reopen();
-            let owner = adapter.inner.try_lock().unwrap();
+            let owner = adapter.owner().unwrap().try_lock().unwrap();
             let updates = retained_replacement_updates(owner.journal(), request, &order).unwrap();
             assert_eq!(updates.len(), 1);
             let revised = cache.borrow_mut().update_order(&updates[0]).unwrap();
@@ -1038,7 +1038,7 @@ mod tests {
             let adapter = reopen();
             let mut fresh = Cache::default();
             {
-                let owner = adapter.inner.try_lock().unwrap();
+                let owner = adapter.owner().unwrap().try_lock().unwrap();
                 let journal = owner.journal();
                 reports[0] = crate::reports::order_report(
                     account,

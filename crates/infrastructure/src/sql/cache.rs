@@ -279,7 +279,7 @@ mod tests {
             trader_id: TraderId::from("TRADER-001"),
             tx: DatabaseWriter(tx, Arc::clone(&buffer.settlement_fence)),
             write_failed: Arc::clone(&buffer.write_failed),
-            handle: tokio::spawn(async {}),
+            handle: Some(tokio::spawn(async {})),
         };
         database
             .add("failed".into(), Bytes::from_static(b"value"))
@@ -381,6 +381,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_postgres_cache_close_drains_once_across_repeated_disposal() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done, received) = tokio::sync::oneshot::channel();
+
+        let handle = tokio::spawn(async move {
+            let write = rx.recv().await;
+            let close = rx.recv().await;
+            done.send((write, close)).unwrap();
+        });
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+        database
+            .add("pending".into(), Bytes::from_static(b"data"))
+            .unwrap();
+        let task = tokio::task::spawn_blocking(move || {
+            database.close().unwrap();
+            assert!(database.pool.is_closed());
+            database.close().unwrap();
+            assert_eq!(database.persistence_healthy(), Some(false));
+        });
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (write, close) = received.await.unwrap();
+        let Some(WriteCommand::Query(DatabaseQuery::Add(key, value))) = write else {
+            panic!("Expected the pending write before the close command");
+        };
+        let prefix = trader_general_key_prefix(TraderId::from("TRADER-001"));
+        assert_eq!(key, format!("{prefix}pending"));
+        assert_eq!(value, Bytes::from_static(b"data"));
+        assert!(matches!(
+            close,
+            Some(WriteCommand::Query(DatabaseQuery::Close))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_flush_queues_behind_pending_write_and_waits_for_result() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
@@ -396,7 +441,7 @@ mod tests {
             trader_id,
             tx: DatabaseWriter(tx, Arc::default()),
             write_failed: Arc::default(),
-            handle,
+            handle: Some(handle),
         };
 
         database
@@ -465,7 +510,7 @@ mod tests {
             trader_id: TraderId::from("TRADER-001"),
             tx: DatabaseWriter(tx, Arc::default()),
             write_failed: Arc::default(),
-            handle,
+            handle: Some(handle),
         };
 
         let error = database
@@ -490,7 +535,7 @@ mod tests {
             trader_id: TraderId::from("TRADER-001"),
             tx: DatabaseWriter(tx, Arc::default()),
             write_failed: Arc::default(),
-            handle,
+            handle: Some(handle),
         };
 
         assert_eq!(database.persistence_healthy(), Some(false));
@@ -565,7 +610,7 @@ pub struct PostgresCacheDatabase {
     trader_id: TraderId,
     tx: DatabaseWriter,
     write_failed: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[allow(
@@ -666,7 +711,7 @@ impl PostgresCacheDatabase {
             trader_id,
             tx: DatabaseWriter(tx, settlement_fence),
             write_failed,
-            handle,
+            handle: Some(handle),
         })
     }
 
@@ -1390,8 +1435,11 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
     }
 
     fn close(&mut self) -> anyhow::Result<()> {
-        let pool = self.pool.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+        // A node may be disposed again after shutdown. A completed Tokio
+        // join handle must never be polled a second time.
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
 
         // The close command follows all pending writes on the FIFO channel and drains the buffer
         if let Err(e) = self.tx.send(DatabaseQuery::Close) {
@@ -1399,28 +1447,17 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         }
 
         log_task_awaiting("cache-write");
-
-        tokio::task::block_in_place(|| {
-            if let Err(e) = get_runtime().block_on(&mut self.handle) {
-                log::error!("Error awaiting task 'cache-write': {e:?}");
-            }
-        });
-
-        log::debug!("Closing connection pool");
-
         tokio::task::block_in_place(|| {
             get_runtime().block_on(async {
-                pool.close().await;
-
-                if let Err(e) = tx.send(()) {
-                    log::error!("Error closing pool: {e:?}");
+                if let Err(e) = handle.await {
+                    log::error!("Error awaiting task 'cache-write': {e:?}");
                 }
+                log::debug!("Closing connection pool");
+                self.pool.close().await;
             });
         });
-
         log::debug!("Closed");
-
-        Ok(rx.recv()?)
+        Ok(())
     }
 
     fn flush(&mut self) -> anyhow::Result<()> {

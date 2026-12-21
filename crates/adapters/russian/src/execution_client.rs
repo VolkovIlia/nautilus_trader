@@ -651,7 +651,7 @@ impl CashCancellations {
 pub struct TBankReconciliationClient {
     id: ClientId,
     account: AccountId,
-    inner: Arc<tokio::sync::Mutex<SandboxOrderClient>>,
+    inner: Option<Arc<tokio::sync::Mutex<SandboxOrderClient>>>,
     tasks: Rc<TaskGroup>,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
     active_list: crate::order_list::ActiveList,
@@ -845,7 +845,7 @@ impl TBankReconciliationClient {
         Ok(Self {
             id,
             account,
-            inner: Arc::new(tokio::sync::Mutex::new(inner)),
+            inner: Some(Arc::new(tokio::sync::Mutex::new(inner))),
             tasks: Rc::new(TaskGroup::new()),
             submissions: RefCell::default(),
             active_list: crate::order_list::ActiveList::default(),
@@ -868,6 +868,12 @@ impl TBankReconciliationClient {
             recovery_cash_cut: Arc::default(),
         })
     }
+    fn owner(&self) -> anyhow::Result<&Arc<tokio::sync::Mutex<SandboxOrderClient>>> {
+        self.inner
+            .as_ref()
+            .context("T-Bank reconciliation client disposed")
+    }
+
     fn with_sandbox(
         mut self,
         config: &TBankSandboxExecutionConfig,
@@ -1043,7 +1049,7 @@ impl TBankReconciliationClient {
             account: self.account,
             trader: mode.trader,
             cache: &mode.cache,
-            owner: &self.inner,
+            owner: self.owner()?,
             tasks: &self.tasks,
             dispatches: &self.dispatches,
         })
@@ -1094,7 +1100,7 @@ impl TBankReconciliationClient {
         };
         let reservation = self.cancellations.reserve(&commands)?;
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(self.owner()?);
         let account = self.account;
         let source_client = self.id;
         let pages = self.max_pages;
@@ -1217,7 +1223,7 @@ impl TBankReconciliationClient {
         anyhow::ensure!(trader_id == mode.trader, "production bond trader mismatch");
         let at = get_atomic_clock_realtime().get_time_ns();
         let verified = self
-            .inner
+            .owner()?
             .try_lock()
             .context("another reconciliation in progress")?
             .bond_reference(instrument_id, at, Some(ts_init))?;
@@ -1391,7 +1397,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let startup = Arc::clone(&self.startup_verified);
         let cash = Arc::clone(&self.recovery_cash_cut);
         let tasks = Rc::downgrade(&self.tasks);
-        let inner = Arc::downgrade(&self.inner);
+        let inner = self.inner.as_ref().map_or_default(Arc::downgrade);
 
         Some(Box::new(move |cache, order| {
             // Keep the original stop and its sibling in the emulator while a
@@ -1467,6 +1473,7 @@ impl ExecutionClient for TBankReconciliationClient {
         blocked()
     }
     fn start(&mut self) -> anyhow::Result<()> {
+        self.owner()?;
         Ok(())
     }
     fn stop(&mut self) -> anyhow::Result<()> {
@@ -1483,13 +1490,21 @@ impl ExecutionClient for TBankReconciliationClient {
         self.stop()
     }
     fn dispose(&mut self) -> anyhow::Result<()> {
-        self.stop()
+        if self.inner.is_none() {
+            return Ok(());
+        }
+        self.stop()?;
+        // A worker still draining a broker response keeps its own reference
+        // until it exits. Never unlock the journal underneath that worker.
+        self.inner.take();
+        Ok(())
     }
     async fn connect(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.connected,
             "disconnect before opening a new private generation"
         );
+        let lane = Arc::clone(self.owner()?);
         self.startup_verified.store(false, Ordering::Release);
         self.close_private_streams();
 
@@ -1499,7 +1514,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 .await?;
             self.tasks.start_generation()?;
         }
-        let access = self.inner.lock().await.account_access().await?;
+        let access = lane.lock().await.account_access().await?;
         if let Some(mode) = &self.sandbox {
             anyhow::ensure!(access.full_access, "sandbox account lacks full access");
             self.interrupted_releases = {
@@ -1510,8 +1525,7 @@ impl ExecutionClient for TBankReconciliationClient {
                         .any(|v| v.manifest.mapping.instrument == id)
                 })
             };
-            self.inner
-                .lock()
+            lane.lock()
                 .await
                 .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
                 .await?;
@@ -1529,7 +1543,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let (trades, orders, mut positions, mut portfolio) = private_handshake(|| {
                 Box::pin(async {
                     let (mut trades, mut orders, positions, portfolio) = {
-                        let owner = self.inner.lock().await;
+                        let owner = lane.lock().await;
                         tokio::try_join!(
                             open_reader(PrivateStreamStage::OpenTrades, owner.private_stream()),
                             open_reader(
@@ -1569,7 +1583,7 @@ impl ExecutionClient for TBankReconciliationClient {
             )?;
             let (financial_source, financial_streams, production_positions) = match snapshots {
                 (Some(initial_positions), Some(initial_portfolio)) => {
-                    let mut owner = self.inner.lock().await;
+                    let mut owner = lane.lock().await;
                     owner.retain_financial(initial_positions)?;
                     owner.retain_financial(initial_portfolio)?;
                     (
@@ -1609,7 +1623,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 self.startup_verified.clone(),
             );
             let recovery = crate::private_supervisor::PrivateRecovery {
-                owner: Arc::clone(&self.inner),
+                owner: Arc::clone(&lane),
                 health: self.private_health.borrow().clone(),
                 cancel: self.private_tasks.cancellation_token(),
                 account: self.account,
@@ -1627,7 +1641,7 @@ impl ExecutionClient for TBankReconciliationClient {
                 return Err(e.into());
             }
             let reconciled = async {
-                let mut owner = self.inner.lock().await;
+                let mut owner = lane.lock().await;
 
                 if self.production_order_scope.is_some() {
                     owner.start_bond_references(
@@ -1767,7 +1781,7 @@ impl ExecutionClient for TBankReconciliationClient {
             let install = (|| -> anyhow::Result<String> {
                 let name = format!("tbank-recovery-{}", self.id);
                 crate::automatic_recovery::AutoRecovery {
-                    owner: Arc::clone(&self.inner),
+                    owner: Arc::downgrade(&lane),
                     cache: mode.cache.clone(),
                     account: self.account,
                     trader: mode.trader,
@@ -1803,6 +1817,7 @@ impl ExecutionClient for TBankReconciliationClient {
     }
     async fn disconnect(&mut self) -> anyhow::Result<()> {
         self.connected = false;
+        self.cancel_recovery_timer();
         self.startup_verified.store(false, Ordering::Release);
         self.close_private_streams();
         self.opening_account = None;
@@ -1845,7 +1860,7 @@ impl ExecutionClient for TBankReconciliationClient {
         );
         let commands = {
             let cache = mode.cache.try_borrow()?;
-            let owner = self.inner.try_lock()?;
+            let owner = self.owner()?.try_lock()?;
             let commands =
                 crate::order_list::cash_commands(&cache, &owner, self.id, mode.trader, &cmd)?;
             anyhow::ensure!(
@@ -1936,7 +1951,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let financial_source = self.private_health.borrow().financial_source()?;
         let (native, positions, orders, evidence, active, cut) = {
             let owner = self
-                .inner
+                .owner()?
                 .try_lock()
                 .context("another reconciliation in progress")?;
             let cache = mode.cache.try_borrow()?;
@@ -1975,7 +1990,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let production = self.production_order_scope.is_some();
         let pages = self.max_pages;
         let cash = Arc::clone(&self.recovery_cash_cut);
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(self.owner()?);
         let health = self.private_health.borrow().clone();
         let trader = mode.trader;
         let account = self.account;
@@ -2079,7 +2094,7 @@ impl ExecutionClient for TBankReconciliationClient {
         anyhow::ensure!(self.tasks.len() < 4, "execution query capacity exhausted");
         // Validate scope on the core thread before starting an owned worker.
         let inner = self
-            .inner
+            .owner()?
             .try_lock()
             .context("another reconciliation is in progress")?;
         let id = inner.retained_request(Some(cmd.client_order_id), cmd.venue_order_id)?;
@@ -2099,7 +2114,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .clone();
         drop(inner);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
-        let inner = Arc::clone(&self.inner);
+        let inner = Arc::clone(self.owner()?);
         let account = self.account;
         let source_client = self.id;
         let pages = self.max_pages;
@@ -2156,7 +2171,7 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.ready()?;
         anyhow::ensure!(cmd.params.is_none(), "unsupported query parameters");
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.owner()?.lock().await;
         let max_age_ns = self
             .sandbox
             .as_ref()
@@ -2191,7 +2206,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     .is_none_or(|id| self.supports_order_status_query(id)),
             "order request outside configured instrument scope"
         );
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.owner()?.lock().await;
         let Some(params) = &cmd.params else {
             return inner.query_order_status_reports(self.account, cmd).await;
         };
@@ -2225,7 +2240,7 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.ready()?;
         crate::reports::validate_fill_query(&cmd, &self.instruments)?;
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.owner()?.lock().await;
         let Some(venue) = cmd.venue_order_id else {
             return self.bulk_fills(&mut inner, &cmd).await;
         };
@@ -2264,7 +2279,7 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         self.ready()?;
         crate::reports::validate_position_query(cmd, &self.instruments)?;
-        let owner = self.inner.lock().await;
+        let owner = self.owner()?.lock().await;
         let budget = self
             .sandbox
             .as_ref()
@@ -2278,7 +2293,7 @@ impl ExecutionClient for TBankReconciliationClient {
     ) -> anyhow::Result<Option<ExecutionFeeCorrectionDraft>> {
         // Explicit recovery is permitted with the locked journal even when
         // normal startup is blocked. No trading command or event is dispatched.
-        let mut owner = self.inner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         let Some(review) = owner.journal().execution_conflict_review()? else {
             return Ok(None);
         };
@@ -2312,7 +2327,7 @@ impl ExecutionClient for TBankReconciliationClient {
         &self,
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         self.ready()?;
-        let mut inner = self.inner.lock().await;
+        let mut inner = self.owner()?.lock().await;
         let (orders, mut facts) = self.refresh_execution_evidence(&mut inner).await?;
 
         if let Some(mode) = &self.sandbox {
@@ -2377,7 +2392,7 @@ impl ExecutionClient for TBankReconciliationClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderAccepted>> {
-        crate::recovery::original_acceptance(self.inner.try_lock()?.journal(), order, report)
+        crate::recovery::original_acceptance(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn retained_order_updates(
@@ -2389,7 +2404,12 @@ impl ExecutionClient for TBankReconciliationClient {
             .sandbox
             .as_ref()
             .context("missing native replacement scope")?;
-        confirmed_updates(self.inner.try_lock()?.journal(), order, report, mode.trader)
+        confirmed_updates(
+            self.owner()?.try_lock()?.journal(),
+            order,
+            report,
+            mode.trader,
+        )
     }
 
     fn retained_modify_undispatched(
@@ -2401,7 +2421,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let Some(mode) = &self.sandbox else {
             return Ok(false);
         };
-        let owner = self.inner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         Ok(order.trader_id() == mode.trader
             && report.account_id == self.account
             && owner.account_id()? == self.account
@@ -2421,7 +2441,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let Some(mode) = &self.sandbox else {
             return Ok(false);
         };
-        let owner = self.inner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         Ok(order.trader_id() == mode.trader
             && report.account_id == self.account
             && owner.account_id()? == self.account
@@ -2437,7 +2457,7 @@ impl ExecutionClient for TBankReconciliationClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
-        let owner = self.inner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         anyhow::ensure!(
             report.account_id == self.account
                 && owner.account_id()? == self.account
@@ -2452,7 +2472,7 @@ impl ExecutionClient for TBankReconciliationClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
-        let owner = self.inner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         anyhow::ensure!(
             order.order_list_id().is_some()
                 && order.contingency_type().is_none()
@@ -2467,7 +2487,7 @@ impl ExecutionClient for TBankReconciliationClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
-        crate::order_list::undispatched_members(self.inner.try_lock()?.journal(), order, report)
+        crate::order_list::undispatched_members(self.owner()?.try_lock()?.journal(), order, report)
     }
 
     fn retained_oto_submission(
@@ -2475,7 +2495,7 @@ impl ExecutionClient for TBankReconciliationClient {
         order: &OrderAny,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
-        let owner = self.inner.try_lock()?;
+        let owner = self.owner()?.try_lock()?;
         let mode = self
             .sandbox
             .as_ref()
@@ -2512,7 +2532,9 @@ impl ExecutionClient for TBankReconciliationClient {
         &self,
         report: &OrderStatusReport,
     ) -> anyhow::Result<Option<OrderSubmitted>> {
-        self.inner.try_lock()?.retained_release_submission(report)
+        self.owner()?
+            .try_lock()?
+            .retained_release_submission(report)
     }
 
     fn order_clock_lag_tolerance_ns(&self) -> u64 {
@@ -2588,7 +2610,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let Some(mode) = &self.sandbox else {
             return Ok(None);
         };
-        let mut owner = self.inner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         let requests = owner.journal().requests();
         let production = self.production_order_scope.is_some();
 
@@ -2749,7 +2771,7 @@ impl ExecutionClient for TBankReconciliationClient {
             "private recovery generation or command lane unavailable"
         );
         let financial_source = self.private_health.borrow().financial_source()?;
-        let owner = self.inner.lock().await;
+        let owner = self.owner()?.lock().await;
         if !owner.journal().pending().is_empty() {
             // The final mass-status pass checks the restored wallet against
             // complete history and a second verified active-order cut.
@@ -2803,7 +2825,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .generate_retained_execution_recovery()
             .await?
             .context("broker recovery reports unavailable")?;
-        let mut owner = self.inner.lock().await;
+        let mut owner = self.owner()?.lock().await;
         let active = !owner.journal().pending().is_empty();
         let (history, cash) = if active {
             let snapshot = self
@@ -3237,7 +3259,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
                 .with_sandbox(config, trader, cache, clock)?;
         client.list_age_ns = list_age_ns;
         {
-            let mut owner = client.inner.try_lock()?;
+            let mut owner = client.owner()?.try_lock()?;
             owner.require_exchange_session = require_exchange_session;
             owner.max_reprice_book_age_ns = policy.and_then(|p| p.max_reprice_book_age_ns);
         }
@@ -4211,6 +4233,41 @@ mod tests {
         assert_eq!(profile.risk.max_working_orders, 3);
     }
 
+    #[tokio::test]
+    async fn cash_disposal_keeps_exclusive_journal_until_the_last_worker_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        drop(OrderJournal::create(&path, "account").unwrap());
+        let original = std::fs::read(&path).unwrap();
+        let config = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "test-token".into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![crate::orders::tests::fixture().0],
+        };
+        let open = || TBankReconciliationClient::new(ClientId::from("TBANK"), &config);
+        let mut client = open().unwrap();
+        client.disconnect().await.unwrap();
+        assert!(open().is_err());
+        client.reset().unwrap();
+        client.start().unwrap();
+        assert!(open().is_err());
+        let worker = Arc::clone(client.owner().unwrap());
+        client.dispose().unwrap();
+        assert!(open().is_err());
+        drop(worker);
+        let mut next = open().unwrap();
+        assert!(client.start().is_err());
+        assert!(client.connect().await.is_err());
+        client.dispose().unwrap();
+        assert!(open().is_err());
+        next.dispose().unwrap();
+        assert!(open().is_ok());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
     #[rstest]
     #[case::cash(false, false)]
     #[case::class(false, true)]
@@ -4278,7 +4335,7 @@ mod tests {
             )
         };
 
-        let client = if production {
+        let mut client = if production {
             assert!(create(&TBankSandboxExecutionFactory).is_err());
             create(&TBankProductionExecutionFactory).unwrap()
         } else {
@@ -4289,6 +4346,15 @@ mod tests {
             client.account_id(),
             environment.account_id(&account).unwrap()
         );
+        let factory: &dyn ExecutionClientFactory = if production {
+            &TBankProductionExecutionFactory
+        } else {
+            &TBankSandboxExecutionFactory
+        };
+        client.stop().unwrap();
+        assert!(create(factory).is_err());
+        client.dispose().unwrap();
+        assert!(create(factory).is_ok());
         drop(client);
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
@@ -5126,7 +5192,7 @@ mod tests {
         client.connected = true;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         set_exec_event_sender(tx);
-        let guard = client.inner.lock().await;
+        let guard = client.owner().unwrap().lock().await;
         for cmd in &commands {
             client.cancel_order(cmd.clone()).unwrap();
         }
