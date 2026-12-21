@@ -1,8 +1,12 @@
 //! Reconstruct inventory from broker executions and cash movements.
 
+mod clearing;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
+pub(crate) use clearing::ContractCashUpdate;
+pub use clearing::VariationMarginPosting;
 use jiff::Timestamp;
 use nautilus_common::cache::external_netting_position_id;
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
@@ -2505,10 +2509,98 @@ mod tests {
         assert!(positions[0].strategy_id.is_external());
         assert_eq!(positions[0].replay_events.len(), 1);
         assert!(retained.native_positions(trader, &native).is_err());
+        check_contract_cash_restart(&scope, &history, rows.clone());
         rows[3]["id"] = json!("revised");
         let changed = scope.replay(end, rows).unwrap();
         assert_eq!(changed.cash_nanos, retained.cash_nanos);
         assert!(retained.verify_replay(&changed).is_err());
+    }
+
+    fn check_contract_cash_restart(
+        scope: &ContractHistory<'_>,
+        history: &ReconciledSpotHistory,
+        mut rows: Vec<Value>,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let id = history.executions[0].instrument_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.journal");
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        let initial = std::fs::read(&path).unwrap();
+        let later = try_datetime_to_unix_nanos("2026-01-03T02:00:00Z".parse().unwrap()).unwrap();
+        let mut credit = rows[3].clone();
+        credit["id"] = json!("credit");
+        credit["date"] = json!("2026-01-03T01:00:00Z");
+        credit["type"] = json!("OPERATION_TYPE_ACCRUING_VARMARGIN");
+        credit["payment"] = json!({"currency":"rub","units":"8","nano":1});
+        let mut debit = rows[3].clone();
+        debit["id"] = json!("debit");
+        debit["date"] = credit["date"].clone();
+        debit["payment"]["nano"] = json!(-1);
+        rows.extend([credit, debit]);
+        let mut offset = scope.replay(later, rows).unwrap();
+        offset.orders.clone_from(&history.orders);
+        assert_eq!(offset.cash_nanos, history.cash_nanos);
+        for change in 0..7 {
+            let mut invalid = offset.clone();
+            let postings = invalid.contract_postings.as_mut().unwrap();
+
+            match change {
+                0 => {
+                    postings.remove("clearing");
+                }
+                1 => postings.get_mut("clearing").unwrap()["amount_nanos"] = json!("-1"),
+                2 => postings.get_mut("credit").unwrap()["ts_event"] = json!(history.opened_at),
+                3 => invalid.cash_nanos += 1,
+                4 => invalid.executions[0].commission_nanos += 1,
+                5 => invalid.orders.get_mut("buy").unwrap().request_id.push('2'),
+                _ => {
+                    let row = postings.remove("credit").unwrap();
+                    postings.insert("deposit".into(), row);
+                }
+            }
+            assert!(journal.retain_rest_spot_baseline(invalid).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+        journal.retain_rest_spot_baseline(offset.clone()).unwrap();
+        let mut funded = offset;
+        funded.as_of = UnixNanos::from(later.as_u64() + 10);
+        funded.cash_nanos += 1;
+        funded
+            .transfers
+            .as_mut()
+            .unwrap()
+            .push(CashTransferPosting {
+                operation_id: "topup".into(),
+                at: UnixNanos::from(later.as_u64() + 1),
+                amount_nanos: 1,
+            });
+        journal.retain_rest_spot_baseline(funded.clone()).unwrap();
+        drop(journal);
+        let postings = OrderJournal::read_variation_margin(&path, "account", id).unwrap();
+        assert_eq!(postings.len(), 3);
+        assert_eq!(postings[1].amount_nanos, 8_000_000_001);
+        assert_eq!(postings[2].amount_nanos, -8_000_000_001);
+        assert_eq!(
+            OrderJournal::read_cash_transfers(&path, "account", id)
+                .unwrap()
+                .len(),
+            2
+        );
+        let bytes = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(id)).unwrap();
+        let restored = journal.rest_spot_baseline().unwrap();
+        restored.verify_replay(&funded).unwrap();
+        let mut facts = restored
+            .opening_execution_facts(scope.account, scope.instruments)
+            .unwrap();
+        journal.preserve_contract_opening_time(&mut facts);
+        assert_eq!(facts[0].ts_init, history.as_of);
+        funded.as_of = UnixNanos::from(later.as_u64() + 100);
+        journal.retain_rest_spot_baseline(funded).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
     #[rstest::rstest]

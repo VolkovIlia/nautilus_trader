@@ -29,8 +29,8 @@ use crate::{
     common::segment,
     financial_stream::{FinancialObservation, FinancialPayload},
     history_recovery::{
-        BondCouponPosting, CashTransferPosting, DividendPosting, HistoricalSpotExecution,
-        HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
+        BondCouponPosting, CashTransferPosting, ContractCashUpdate, DividendPosting,
+        HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
     },
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
@@ -99,6 +99,7 @@ enum Record {
     PrivateFinancial(FinancialObservation),
     RestSpotBaseline(Box<crate::history_recovery::ReconciledSpotHistory>),
     RestSpotCouponCredit(Box<crate::history_recovery::ReconciledSpotHistory>),
+    ContractCash(ContractCashUpdate),
     RestSpotCoupons {
         account: String,
         as_of: UnixNanos,
@@ -524,6 +525,18 @@ impl OrderJournal {
         self.rest_spot_baseline.as_deref()
     }
 
+    pub(crate) fn preserve_contract_opening_time(&self, facts: &mut [ExecutionFillFact]) {
+        if let Some(at) = self.opening_observed_at
+            && self
+                .rest_spot_baseline()
+                .is_some_and(|history| history.contract_postings.is_some())
+        {
+            for fact in facts {
+                fact.ts_init = at;
+            }
+        }
+    }
+
     fn confirmed_income(&self) -> Option<IncomeCut<'_>> {
         let baseline = self.rest_spot_baseline.as_ref()?;
         Some(match &self.retained_coupons {
@@ -583,6 +596,13 @@ impl OrderJournal {
         );
 
         if let Some(prior) = &self.rest_spot_baseline {
+            if prior.contract_postings.is_some() {
+                if let Some(update) = prior.contract_cash_update(&history)? {
+                    self.commit(Record::ContractCash(update))?;
+                }
+                return Ok(());
+            }
+
             if history.income().len() > prior.income().len() {
                 return self.commit(Record::RestSpotCouponCredit(Box::new(history)));
             }
@@ -739,6 +759,23 @@ impl OrderJournal {
             .confirmed_transfers()
             .context("missing verified transfer history")?
             .to_vec())
+    }
+
+    /// Reads posted variation margin in operation ID order from a production observer journal.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, invalid or lacks a verified contract opening.
+    pub fn read_variation_margin(
+        path: &Path,
+        account: &str,
+        production_instrument: InstrumentId,
+    ) -> anyhow::Result<Vec<crate::history_recovery::VariationMarginPosting>> {
+        let journal = Self::read_scoped(path, account, Some(production_instrument))?;
+        journal.require_consistent_executions()?;
+        journal
+            .rest_spot_baseline()
+            .context("missing contract opening")?
+            .variation_margin_postings()
     }
 
     /// Reads confirmed dividend credits and tax debits from an offline production journal.
@@ -1209,6 +1246,7 @@ impl OrderJournal {
         if let Some(history) = opening {
             let instruments = instruments.context("missing opening instruments")?;
             facts = history.opening_execution_facts(account, instruments)?;
+            self.preserve_contract_opening_time(&mut facts);
 
             if self.opening_fill_query(cmd)? {
                 return crate::reports::selected_execution_facts(cmd, account, facts);
@@ -3131,6 +3169,19 @@ impl OrderJournal {
                 );
                 prior.verify_extension(next, 0)?;
             }
+            Record::ContractCash(update) => {
+                self.require_consistent_executions()?;
+                anyhow::ensure!(
+                    self.production_instrument.is_some()
+                        && self.entries.is_empty()
+                        && self.production_scope.len() == 1,
+                    "contract cash requires a production observer"
+                );
+                update.verify(
+                    self.rest_spot_baseline()
+                        .context("missing contract opening")?,
+                )?;
+            }
             Record::RestSpotCouponCredit(history) => {
                 self.require_consistent_executions()?;
                 let prior = self
@@ -3152,6 +3203,14 @@ impl OrderJournal {
                         && history.opened_at < history.as_of,
                     "invalid broker history baseline"
                 );
+
+                if history.contract_postings.is_some() {
+                    anyhow::ensure!(
+                        self.production_instrument.is_some() && self.production_scope.len() == 1,
+                        "invalid contract journal scope"
+                    );
+                    history.variation_margin_postings()?;
+                }
                 history.validate_opening_orders()?;
                 IncomeCut {
                     at: history.opened_at,
@@ -3880,6 +3939,13 @@ impl OrderJournal {
                 self.retained_coupons = Some((as_of, postings));
                 self.retained_dividends = dividends;
                 self.retained_transfers = transfers;
+            }
+            Record::ContractCash(update) => {
+                update.install(
+                    self.rest_spot_baseline
+                        .as_mut()
+                        .expect("verified contract opening"),
+                );
             }
             Record::RestSpotBaseline(history) | Record::RestSpotCouponCredit(history) => {
                 // Income postings can advance the account cut without moving

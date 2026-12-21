@@ -914,13 +914,21 @@ impl ClassScope {
 
         if owner.environment() == crate::tbank::Environment::Production && self.is_derivative() {
             self.check_derivative_journal(owner.journal())?;
-            return self
+            let (mut cut, update) = self
                 .production_derivative_cut(
                     client,
                     owner.journal().account(),
                     owner.journal().rest_spot_baseline(),
                 )
-                .await;
+                .await?;
+            owner
+                .journal()
+                .preserve_contract_opening_time(&mut cut.opening);
+            if let Some(history) = update {
+                cut.require_fresh(clock(), self.max_age_ns)?;
+                owner.retain_observer_opening(history)?;
+            }
+            return Ok(cut);
         }
 
         if owner.environment() == crate::tbank::Environment::Production

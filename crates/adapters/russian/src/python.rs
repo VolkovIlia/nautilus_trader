@@ -3190,6 +3190,43 @@ impl PyTBankDividendPosting {
     }
 }
 
+/// A confirmed RUB variation margin credit or debit.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankVariationMarginPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankVariationMarginPosting {
+    inner: crate::history_recovery::VariationMarginPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankVariationMarginPosting {
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    /// Absent for account-level postings without a contract identity.
+    #[getter]
+    fn instrument_id(&self) -> Option<InstrumentId> {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    /// Positive for a credit and negative for a debit, in billionths of a ruble.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
+    }
+}
+
 /// Offline T-Bank journal queries without a broker connection or token.
 /// Each call exclusively locks an existing journal and releases it on return.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -3250,6 +3287,26 @@ impl PyTBankOrderJournal {
                 .map(|rows| {
                     rows.into_iter()
                         .map(|inner| PyTBankDividendPosting { inner })
+                        .collect()
+                })
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read confirmed variation margin credits and debits from a production journal.
+    /// Returns rows in broker operation ID order. Requires a confirmed opening history.
+    fn read_variation_margin(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<Vec<PyTBankVariationMarginPosting>> {
+        let instrument = self.production_instrument.ok_or_else(|| {
+            to_pyvalue_err("variation margin history requires a production journal")
+        })?;
+        py.detach(|| {
+            OrderJournal::read_variation_margin(&self.path, &self.account, instrument)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|inner| PyTBankVariationMarginPosting { inner })
                         .collect()
                 })
                 .map_err(to_pyruntime_err)
@@ -4599,6 +4656,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankCashHistoryAudit>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;
+    m.add_class::<PyTBankVariationMarginPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;
     m.add_class::<PyTBankProductionExecutionClientFactory>()?;

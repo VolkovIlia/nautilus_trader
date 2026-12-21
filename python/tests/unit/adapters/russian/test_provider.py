@@ -46,6 +46,7 @@ from nautilus_trader.adapters.russian import TBankOrderJournal
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankTradeHistory
+from nautilus_trader.adapters.russian import TBankVariationMarginPosting
 from nautilus_trader.analysis import PortfolioAnalyzer
 from nautilus_trader.backtest import BacktestDataConfig
 from nautilus_trader.backtest import BacktestEngine
@@ -8175,6 +8176,101 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+def test_offline_journal_variation_margin_checks_cash_and_identity(tmp_path: Path) -> None:
+    """
+    Preserve account-wide clearing without assigning it to the contract.
+    """
+    path = tmp_path / "clearing.jsonl"
+    instrument = InstrumentId.from_str("SRH7.MOEX")
+    journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
+    header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
+
+    execution = {
+        "operation_id": "buy",
+        "instrument_id": str(instrument),
+        "side": "BUY",
+        "commission_nanos": 0,
+        "trades": [{"id": "trade", "at": 4, "units": 1, "price_nanos": 1000000000}],
+    }
+
+    order = {"venue_order_id": "buy", "request_id": "req", "order_type": "LIMIT", "placed_at": 3}
+
+    baseline = {
+        "account": "demo",
+        "opened_at": 1,
+        "as_of": 10,
+        "cash_nanos": 100,
+        "positions": {str(instrument): "1"},
+        "executions": [execution],
+        "orders": {"buy": order},
+        "contract_postings": {},
+        "transfers": [{"operation_id": "deposit", "at": 2, "amount_nanos": 100}],
+    }
+
+    credit = {
+        "amount_nanos": "11",
+        "closed_quantity": None,
+        "instrument_id": None,
+        "ts_event": 12,
+        "type": "OPERATION_TYPE_ACCRUING_VARMARGIN",
+    }
+
+    debit = {
+        **credit,
+        "amount_nanos": "-9",
+        "instrument_id": str(instrument),
+        "ts_event": 13,
+        "type": "OPERATION_TYPE_WRITING_OFF_VARMARGIN",
+    }
+
+    update = {
+        "account": "demo",
+        "from": 10,
+        "as_of": 20,
+        "cash_nanos": 102,
+        "postings": {"credit": credit, "debit": debit},
+        "transfers": [],
+    }
+
+    def write(*changes: object) -> bytes:
+        records = [{"Header": header}, {"RestSpotBaseline": baseline}]
+        records.extend({"ContractCash": change} for change in changes)
+        data = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in records).encode()
+        path.write_bytes(data)
+        return data
+
+    write()
+    assert journal.read_variation_margin() == []
+    data = write(update)
+    first, second = journal.read_variation_margin()
+    assert isinstance(first, TBankVariationMarginPosting)
+    assert (first.operation_id, first.instrument_id, first.ts_event, first.amount_nanos) == (
+        "credit",
+        None,
+        12,
+        11,
+    )
+    assert (second.operation_id, second.instrument_id, second.ts_event, second.amount_nanos) == (
+        "debit",
+        instrument,
+        13,
+        -9,
+    )
+    with pytest.raises(AttributeError):
+        first.amount_nanos = 0
+    assert path.read_bytes() == data
+    write(update, update)
+    with pytest.raises(RuntimeError, match="invalid contract cash update scope"):
+        journal.read_variation_margin()
+    write({**update, "cash_nanos": 101})
+    with pytest.raises(RuntimeError, match="contract cash does not reconcile"):
+        journal.read_variation_margin()
+    credit["amount_nanos"] = "-11"
+    write({**update, "cash_nanos": 80})
+    with pytest.raises(RuntimeError, match="invalid contract clearing posting"):
+        journal.read_variation_margin()
 
 
 def test_offline_journal_cash_transfers_require_verified_history(tmp_path: Path) -> None:

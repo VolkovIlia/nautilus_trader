@@ -42,6 +42,7 @@ __all__ = [
     "TBankSandboxExecutionClientFactory",
     "TBankTradeHistory",
     "TBankTradingStatus",
+    "TBankVariationMarginPosting",
     "TBankVerifiedInstrument",
     "verify_tbank_sandbox_instrument",
 ]
@@ -694,6 +695,7 @@ class TBankOrderJournal:
     ) -> TBankOrderJournal: ...
     def read_cash_transfers(self) -> list[TBankCashTransferPosting]: ...
     def read_dividend_postings(self) -> list[TBankDividendPosting]: ...
+    def read_variation_margin(self) -> list[TBankVariationMarginPosting]: ...
     def read_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
@@ -1019,6 +1021,17 @@ class TBankTradingStatus:
     def market_orders(self) -> bool: ...
     @property
     def observed_at_ns(self) -> int: ...
+
+@typing.final
+class TBankVariationMarginPosting:
+    @property
+    def operation_id(self) -> str: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId | None: ...
+    @property
+    def ts_event(self) -> int: ...
+    @property
+    def amount_nanos(self) -> int: ...
 
 @typing.final
 class TBankVerifiedInstrument:

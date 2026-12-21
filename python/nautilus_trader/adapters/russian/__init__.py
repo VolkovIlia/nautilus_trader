@@ -53,6 +53,7 @@ __all__ = [
     "TBankSandboxExecutionClientFactory",
     "TBankTradeHistory",
     "TBankTradingStatus",
+    "TBankVariationMarginPosting",
     "TBankVerifiedInstrument",
     "verify_tbank_sandbox_instrument",
 ]

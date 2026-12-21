@@ -264,9 +264,10 @@ impl ClassScope {
             !history.executions.is_empty(),
             "no verified observer executions"
         );
-        let mut cut = self
+        let (mut cut, update) = self
             .production_derivative_cut(client, owner.journal().account(), Some(&history))
             .await?;
+        anyhow::ensure!(update.is_none(), "cash changed during opening verification");
         inventory.verify_convergence(
             cut.production_inventory
                 .as_ref()
@@ -277,6 +278,9 @@ impl ClassScope {
         )?;
         cut.started_at = started_at;
         cut.require_fresh(clock(), self.max_age_ns)?;
+        owner
+            .journal()
+            .preserve_contract_opening_time(&mut cut.opening);
         let fills = cut
             .opening
             .into_iter()
@@ -291,7 +295,7 @@ impl ClassScope {
         client: &TBankClient,
         account: &str,
         opening: Option<&ReconciledSpotHistory>,
-    ) -> anyhow::Result<ClassCut> {
+    ) -> anyhow::Result<(ClassCut, Option<ReconciledSpotHistory>)> {
         anyhow::ensure!(
             client.environment() == Environment::Production && self.is_derivative(),
             "expected production derivatives"
@@ -299,6 +303,7 @@ impl ClassScope {
         let started_at = clock();
         let before = client.audit_production_margin(account).await?;
         let access = client.account_access(account).await?;
+        let mut update = None;
         let operations = if let Some(history) = opening {
             anyhow::ensure!(
                 access.opened_at == Some(history.opened_at),
@@ -313,7 +318,30 @@ impl ClassScope {
                 self.max_pages,
             )
             .await?;
-            Some((history, through, rows))
+
+            if self.contracts_only() {
+                let scope = self.contract_history(account, history.opened_at)?;
+                let replay = scope.replay(through, rows)?;
+                if history.contract_postings != replay.contract_postings
+                    || history.transfers != replay.transfers
+                {
+                    // A cash change requires fresh order evidence between two
+                    // matching operation reads before checking the wallet.
+                    let (confirmed, _) = client
+                        .read_contract_history(&scope, self.max_pages, None)
+                        .await?;
+                    replay.verify_replay(&confirmed)?;
+                    history
+                        .contract_cash_update(&confirmed)?
+                        .context("missing contract cash update")?;
+                    update = Some(confirmed);
+                } else {
+                    history.verify_replay(&replay)?;
+                }
+                None
+            } else {
+                Some((history, through, rows))
+            }
         } else {
             None
         };
@@ -353,30 +381,24 @@ impl ClassScope {
         };
 
         if let Some((history, through, rows)) = operations {
-            if self.contracts_only() {
-                let replay = self
-                    .contract_history(account, history.opened_at)?
-                    .replay(through, rows)?;
-                history.verify_replay(&replay)?;
-                cut.attach_contract_opening(self, history)?;
-            } else {
-                let current = cut
-                    .production_inventory
-                    .as_ref()
-                    .context("missing production inventory")?;
-                let replay = history_recovery::replay_production(
-                    account,
-                    history.opened_at,
-                    through,
-                    rows,
-                    current,
-                    self.instruments(),
-                )?;
-                history.verify_replay(&replay)?;
-                cut.attach_securities_opening(self, history)?;
-            }
+            let current = cut
+                .production_inventory
+                .as_ref()
+                .context("missing production inventory")?;
+            let replay = history_recovery::replay_production(
+                account,
+                history.opened_at,
+                through,
+                rows,
+                current,
+                self.instruments(),
+            )?;
+            history.verify_replay(&replay)?;
+            cut.attach_securities_opening(self, history)?;
+        } else if let Some(history) = update.as_ref().or(opening) {
+            cut.attach_contract_opening(self, history)?;
         }
-        Ok(cut)
+        Ok((cut, update))
     }
 
     fn flat_derivative_cut(

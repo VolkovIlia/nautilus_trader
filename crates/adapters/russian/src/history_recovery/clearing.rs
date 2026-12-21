@@ -1,0 +1,233 @@
+//! Append-only cash movements on a verified derivatives account.
+
+use super::*;
+
+/// A confirmed signed RUB variation margin posting, in billionths of a ruble.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VariationMarginPosting {
+    pub operation_id: String,
+    /// Absent when the broker posted variation margin to the whole account.
+    pub instrument_id: Option<InstrumentId>,
+    pub at: UnixNanos,
+    pub amount_nanos: i128,
+}
+
+impl VariationMarginPosting {
+    fn decode(
+        id: &str,
+        row: &Value,
+        history: &ReconciledSpotHistory,
+        from: UnixNanos,
+        through: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        let at = UnixNanos::from(row["ts_event"].as_u64().context("missing clearing time")?);
+        let amount_nanos = row["amount_nanos"]
+            .as_str()
+            .context("missing clearing amount")?
+            .parse::<i128>()?;
+        let instrument_id =
+            serde_json::from_value::<Option<InstrumentId>>(row["instrument_id"].clone())?;
+        anyhow::ensure!(
+            !id.trim().is_empty()
+                && (from..=through).contains(&at)
+                && row.get("closed_quantity").is_some_and(Value::is_null)
+                && row.get("instrument_id").is_some()
+                && history.executions.iter().any(|execution| {
+                    instrument_id.is_none_or(|id| id == execution.instrument_id)
+                        && execution.trades.iter().any(|trade| trade.at <= at)
+                })
+                && match row["type"].as_str() {
+                    Some("OPERATION_TYPE_ACCRUING_VARMARGIN") => amount_nanos > 0,
+                    Some("OPERATION_TYPE_WRITING_OFF_VARMARGIN") => amount_nanos < 0,
+                    _ => false,
+                },
+            "invalid contract clearing posting"
+        );
+        Ok(Self {
+            operation_id: id.to_owned(),
+            instrument_id,
+            at,
+            amount_nanos,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContractCashUpdate {
+    account: String,
+    from: UnixNanos,
+    as_of: UnixNanos,
+    cash_nanos: i128,
+    postings: BTreeMap<String, Value>,
+    transfers: Vec<CashTransferPosting>,
+}
+
+impl ReconciledSpotHistory {
+    pub(crate) fn variation_margin_postings(&self) -> anyhow::Result<Vec<VariationMarginPosting>> {
+        let rows = self
+            .contract_postings
+            .as_ref()
+            .context("missing contract opening")?;
+        let transfers = self
+            .transfers
+            .as_ref()
+            .context("missing contract funding")?;
+        anyhow::ensure!(
+            !self.executions.is_empty()
+                && self.dividends.is_empty()
+                && self.bond_coupons.is_empty()
+                && transfers
+                    .iter()
+                    .all(|transfer| !rows.contains_key(&transfer.operation_id))
+                && self.orders.keys().all(|id| !rows.contains_key(id)),
+            "invalid contract opening evidence"
+        );
+        rows.iter()
+            .map(|(id, row)| {
+                VariationMarginPosting::decode(id, row, self, self.opened_at, self.as_of)
+            })
+            .collect()
+    }
+
+    // Only the independently confirmed cash movements can advance the
+    // opening. In particular a pair of offsetting trades is not a clearing.
+    pub(crate) fn contract_cash_update(
+        &self,
+        next: &Self,
+    ) -> anyhow::Result<Option<ContractCashUpdate>> {
+        let prior = self
+            .contract_postings
+            .as_ref()
+            .context("missing contract opening")?;
+        let current = next
+            .contract_postings
+            .as_ref()
+            .context("missing contract postings")?;
+        let transfers = self
+            .transfers
+            .as_deref()
+            .context("missing contract funding")?;
+        let incoming = next
+            .transfers
+            .as_deref()
+            .context("missing contract funding")?;
+        anyhow::ensure!(
+            self.account == next.account
+                && self.opened_at == next.opened_at
+                && self.as_of <= next.as_of
+                && self.positions == next.positions
+                && self.executions == next.executions
+                && self.orders == next.orders
+                && self.bond_coupons == next.bond_coupons
+                && self.dividends == next.dividends
+                && prior.iter().all(|(id, row)| current.get(id) == Some(row)),
+            "retained derivative executions or clearing evidence changed"
+        );
+        self.income()
+            .verify_extension(next.income(), self.cash_nanos)?;
+
+        if prior.len() == current.len() && transfers.len() == incoming.len() {
+            anyhow::ensure!(
+                self.cash_nanos == next.cash_nanos,
+                "unexplained contract cash change"
+            );
+            return Ok(None);
+        }
+        let update = ContractCashUpdate {
+            account: self.account.clone(),
+            from: self.as_of,
+            as_of: next.as_of,
+            cash_nanos: next.cash_nanos,
+            postings: current
+                .iter()
+                .filter(|(id, _)| !prior.contains_key(*id))
+                .map(|(id, row)| (id.clone(), row.clone()))
+                .collect(),
+            transfers: incoming
+                .iter()
+                .filter(|row| {
+                    transfers
+                        .binary_search_by(|prior| prior.operation_id.cmp(&row.operation_id))
+                        .is_err()
+                })
+                .cloned()
+                .collect(),
+        };
+        update.verify(self)?;
+        Ok(Some(update))
+    }
+}
+
+impl ContractCashUpdate {
+    pub(crate) fn verify(&self, prior: &ReconciledSpotHistory) -> anyhow::Result<()> {
+        let postings = prior
+            .contract_postings
+            .as_ref()
+            .context("missing contract opening")?;
+        let transfers = prior
+            .transfers
+            .as_ref()
+            .context("missing contract funding")?;
+        anyhow::ensure!(
+            self.account == prior.account
+                && self.from == prior.as_of
+                && self.from < self.as_of
+                && !prior.executions.is_empty()
+                && prior.dividends.is_empty()
+                && prior.bond_coupons.is_empty()
+                && (!self.postings.is_empty() || !self.transfers.is_empty()),
+            "invalid contract cash update scope"
+        );
+        let mut seen: HashSet<_> = prior
+            .orders
+            .keys()
+            .chain(postings.keys())
+            .chain(transfers.iter().map(|row| &row.operation_id))
+            .collect();
+        let mut cash = prior.cash_nanos;
+
+        for transfer in &self.transfers {
+            anyhow::ensure!(
+                !transfer.operation_id.trim().is_empty()
+                    && seen.insert(&transfer.operation_id)
+                    && (self.from..=self.as_of).contains(&transfer.at)
+                    && transfer.amount_nanos != 0,
+                "invalid contract transfer"
+            );
+            cash = cash
+                .checked_add(transfer.amount_nanos)
+                .context("transfer cash overflow")?;
+        }
+
+        for (id, row) in &self.postings {
+            anyhow::ensure!(seen.insert(id), "duplicate contract cash operation");
+            let posting = VariationMarginPosting::decode(id, row, prior, self.from, self.as_of)?;
+            cash = cash
+                .checked_add(posting.amount_nanos)
+                .context("clearing cash overflow")?;
+        }
+        anyhow::ensure!(
+            cash == self.cash_nanos && cash >= 0,
+            "contract cash does not reconcile"
+        );
+        Ok(())
+    }
+
+    // Called only after verification, including when reopening the journal.
+    pub(crate) fn install(self, history: &mut ReconciledSpotHistory) {
+        history
+            .contract_postings
+            .as_mut()
+            .expect("verified contract ledger")
+            .extend(self.postings);
+        let transfers = history
+            .transfers
+            .as_mut()
+            .expect("verified contract funding");
+        transfers.extend(self.transfers);
+        transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        history.as_of = self.as_of;
+        history.cash_nanos = self.cash_nanos;
+    }
+}

@@ -4621,8 +4621,17 @@ long option positions against custody, checks available stable entry prices
 and reconciles collateral separately from total RUB cash. The journal and
 `AccountState.info["tbank.lifecycle.v1"]` retain posted variation margin
 by operation ID. A changed posting, even for the same amount, blocks restart.
-A new trade or clearing posting after the baseline also requires a fresh
-reconciliation before the retained opening can be used again.
+For an existing contract opening, polling and restart can append new
+variation margin and external cash transfers after matching the broker's
+operation history, order stages, holdings, collateral and RUB balance.
+The original fill observation times survive these updates. New trades,
+backdated corrections and unexplained cash changes block reconciliation.
+
+Read a closed journal with Rust `OrderJournal::read_variation_margin` or
+Python `TBankOrderJournal(path, account, production_instrument=anchor).read_variation_margin()`.
+Results are ordered by operation ID. Amounts are signed RUB nanounits.
+An account-wide posting has no instrument ID. A missing contract history
+raises an error, while a verified history without postings returns an empty list.
 
 The observer cannot combine historical securities and derivative trades
 in a single opening, import short options, submit, modify or cancel broker
