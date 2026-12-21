@@ -423,8 +423,24 @@ ID, UID, lot and decimal precision against a fresh catalog. An unknown
 price step prevents mapping. Offline replay uses the supplied mapping.
 For any T-Bank mapping, Rust `TBankClient::trading_status` and Python
 `client.trading_status` check the returned UID. The result includes the
-broker status, API, limit and market order flags and local receipt time.
-Catalog flags alone cannot establish current trading status or liquidity.
+broker status, API access, effective limit and market order flags and
+local receipt time. When the broker reports [onlyBestPrice](https://github.com/RussianInvestments/investAPI/blob/main/src/docs/contracts/marketdata.proto#L473),
+both ordinary order flags are false. This leaves the exchange phase
+and API access unchanged.
+Rust `TBankClient::trading_statuses(&mappings).await?` and Python
+`await client.trading_statuses([(mapping, uid), (other_mapping, other_uid)])`
+return up to 16 statuses in request order. Both reject missing, duplicate
+or unexpected UIDs. The shared receipt time does not imply a simultaneous
+exchange observation. Catalog flags alone cannot establish current trading
+status or liquidity.
+
+Use `TBankClient::last_prices(&mappings).await?` or
+`await client.last_prices([(mapping, uid), (other_mapping, other_uid)])`
+for exchange prices with the same selection and ordering rules. Each
+Python result contains the price, event time and receipt time in UTC
+nanoseconds. Grouped index subscriptions also use this operation for
+initial and periodic reconciliation. A missing or non-exchange price
+invalidates the batch and the subscription retries each UID separately.
 DFA history accepts only candles explicitly marked `CANDLE_SOURCE_EXCHANGE`.
 An empty response can coexist with a last price. Unfiltered broker prices
 with unspecified origin cannot fill gaps in exchange history.
@@ -2377,8 +2393,12 @@ It cannot identify a broker fill or deduplicate overlapping history across
 sessions. A failed session stops and requires explicit release and repair.
 
 Use the standard strategy subscription `subscribe_instrument_status` with
-the T-Bank data client. It obtains an initial [GetTradingStatus](https://developer.tbank.ru/invest/services/quotes/marketdata/)
-snapshot per UID. One call with distinct new instruments shares an acknowledged
+the T-Bank data client. Initial and periodic snapshots use
+[GetTradingStatuses](https://developer.tbank.ru/invest/api/market-data-service-get-trading-statuses)
+for groups of 2 to 16 active instruments. The client discards an invalid
+batch in full and checks each UID separately with `GetTradingStatus`,
+which also handles single subscriptions.
+One call with distinct new instruments shares an acknowledged
 [status stream](src/subscriptions/snapshot.rs) per group of up to 16. The client
 requires the complete set of requested UIDs before accepting stream events.
 Each instrument has its own clock and change detection. Unsubscribing one

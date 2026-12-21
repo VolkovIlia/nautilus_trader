@@ -6,7 +6,10 @@
 
 mod trades;
 
-use std::num::NonZeroU64;
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU64,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -185,7 +188,9 @@ pub struct AnonymousTrade {
 pub struct TradingStatus {
     pub instrument: InstrumentId,
     pub source_status: String,
+    /// Ordinary limit orders after applying the best-price-only restriction.
     pub limit_orders: bool,
+    /// Ordinary market orders after applying the best-price-only restriction.
     pub market_orders: bool,
     pub api_trading: bool,
     pub observed_at: UnixNanos,
@@ -283,6 +288,93 @@ struct WireStatus {
     market_order_available_flag: bool,
     #[serde(default)]
     api_trade_available_flag: bool,
+    #[serde(default)]
+    only_best_price: bool,
+}
+
+impl WireStatus {
+    fn decode(
+        self,
+        mapping: &MarketMapping,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<TradingStatus> {
+        mapping.identity(&self.instrument_uid)?;
+        anyhow::ensure!(
+            !self.trading_status.trim().is_empty(),
+            "missing trading status"
+        );
+        Ok(TradingStatus {
+            instrument: mapping.instrument,
+            source_status: self.trading_status,
+            limit_orders: self.limit_order_available_flag && !self.only_best_price,
+            market_orders: self.market_order_available_flag && !self.only_best_price,
+            api_trading: self.api_trade_available_flag,
+            observed_at,
+        })
+    }
+}
+
+pub(crate) fn validate_snapshot_batch(mappings: &[MarketMapping]) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH).contains(&mappings.len()),
+        "expected 1 to 16 snapshot instruments"
+    );
+    let mut instruments = HashSet::new();
+    let mut uids = HashSet::new();
+
+    for mapping in mappings {
+        mapping.validate()?;
+        anyhow::ensure!(
+            instruments.insert(mapping.instrument) && uids.insert(&mapping.uid),
+            "duplicate snapshot instrument or UID"
+        );
+    }
+    Ok(())
+}
+
+fn decode_statuses(
+    mappings: &[MarketMapping],
+    response: Value,
+    at: UnixNanos,
+) -> anyhow::Result<Vec<TradingStatus>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Response {
+        trading_statuses: Vec<WireStatus>,
+    }
+
+    let response: Response = serde_json::from_value(response)?;
+    ordered_rows(mappings, response.trading_statuses, |row| {
+        &row.instrument_uid
+    })?
+    .into_iter()
+    .zip(mappings)
+    .map(|(row, mapping)| row.decode(mapping, at))
+    .collect()
+}
+
+fn ordered_rows<T>(
+    mappings: &[MarketMapping],
+    rows: Vec<T>,
+    uid: impl Fn(&T) -> &str,
+) -> anyhow::Result<Vec<T>> {
+    anyhow::ensure!(rows.len() == mappings.len(), "snapshot count mismatch");
+    let mut by_uid = HashMap::new();
+
+    for row in rows {
+        anyhow::ensure!(
+            by_uid.insert(uid(&row).to_owned(), row).is_none(),
+            "duplicate snapshot response UID"
+        );
+    }
+    mappings
+        .iter()
+        .map(|mapping| {
+            by_uid
+                .remove(&mapping.uid)
+                .context("missing snapshot response UID")
+        })
+        .collect()
 }
 
 fn timestamp(time: Timestamp, received: UnixNanos) -> anyhow::Result<UnixNanos> {
@@ -477,24 +569,45 @@ async fn decode_close(value: Value, mapping: &MarketMapping) -> anyhow::Result<I
 }
 
 async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
-    let mut wire: LastPrices = serde_json::from_value(value)?;
-    anyhow::ensure!(wire.last_prices.len() == 1, "expected one last price");
-    let row = wire.last_prices.pop().context("last price unavailable")?;
-    mapping.identity(&row.instrument_uid)?;
-    anyhow::ensure!(
-        row.last_price_type == "LAST_PRICE_EXCHANGE",
-        "last price source is not exchange"
-    );
-    let price = mapping.price(&row.price)?;
-    let ts_event = try_datetime_to_unix_nanos(row.time)?;
-    anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
-    let ts_init = crate::common::receipt_time(ts_event).await?;
-    Ok(MarketLastPrice {
-        instrument: mapping.instrument,
-        price,
-        ts_event,
-        ts_init,
-    })
+    decode_last_prices(value, std::slice::from_ref(mapping))
+        .await?
+        .pop()
+        .context("last price unavailable")
+}
+
+async fn decode_last_prices(
+    value: Value,
+    mappings: &[MarketMapping],
+) -> anyhow::Result<Vec<MarketLastPrice>> {
+    let wire: LastPrices = serde_json::from_value(value)?;
+    let rows = ordered_rows(mappings, wire.last_prices, |row| &row.instrument_uid)?;
+    let mut prices = Vec::with_capacity(rows.len());
+
+    for (row, mapping) in rows.into_iter().zip(mappings) {
+        anyhow::ensure!(
+            row.last_price_type == "LAST_PRICE_EXCHANGE",
+            "last price source is not exchange"
+        );
+        let price = mapping.price(&row.price)?;
+        let ts_event = try_datetime_to_unix_nanos(row.time)?;
+        anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
+        prices.push((mapping.instrument, price, ts_event));
+    }
+    let latest = prices
+        .iter()
+        .map(|(_, _, at)| *at)
+        .max()
+        .context("last price unavailable")?;
+    let ts_init = crate::common::receipt_time(latest).await?;
+    Ok(prices
+        .into_iter()
+        .map(|(instrument, price, ts_event)| MarketLastPrice {
+            instrument,
+            price,
+            ts_event,
+            ts_init,
+        })
+        .collect())
 }
 
 // GetLastTrades rounds both bounds down to minutes and excludes the
@@ -725,6 +838,28 @@ impl TBankClient {
         decode_last(value, mapping).await
     }
 
+    /// Read exchange last prices for up to 16 instruments in request order.
+    /// Prices retain individual event times and share a local receipt time.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is ambiguous or the response contains missing,
+    /// foreign or non-exchange rows, invalid times or prices outside configured precision.
+    pub async fn last_prices(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<MarketLastPrice>> {
+        validate_snapshot_batch(mappings)?;
+        let ids: Vec<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetLastPrices",
+                json!({"instrumentId": ids, "lastPriceType":"LAST_PRICE_EXCHANGE"}),
+            )
+            .await?;
+        decode_last_prices(value, mappings).await
+    }
+
     /// Read anonymous exchange trades in a bounded recent interval.
     /// The API only guarantees the last hour; this is not a full historical feed.
     ///
@@ -842,16 +977,33 @@ impl TBankClient {
             )
             .await?,
         )?;
-        mapping.identity(&wire.instrument_uid)?;
-        anyhow::ensure!(!wire.trading_status.is_empty(), "missing trading status");
-        Ok(TradingStatus {
-            instrument: mapping.instrument,
-            source_status: wire.trading_status,
-            limit_orders: wire.limit_order_available_flag,
-            market_orders: wire.market_order_available_flag,
-            api_trading: wire.api_trade_available_flag,
-            observed_at: get_atomic_clock_realtime().get_time_ns(),
-        })
+        wire.decode(mapping, get_atomic_clock_realtime().get_time_ns())
+    }
+
+    /// Read current permissions for one group of up to 16 instruments in request order.
+    /// The receipt timestamp is shared, but the exchange states need not be simultaneous.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is empty or ambiguous, or the response
+    /// has missing, duplicate or foreign rows.
+    pub async fn trading_statuses(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<TradingStatus>> {
+        validate_snapshot_batch(mappings)?;
+        let ids: Vec<_> = mappings.iter().map(|m| m.uid.as_str()).collect();
+        let response = self
+            .post(
+                "MarketDataService",
+                "GetTradingStatuses",
+                json!({"instrumentId": ids}),
+            )
+            .await?;
+        decode_statuses(
+            mappings,
+            response,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
     }
 }
 
@@ -871,6 +1023,116 @@ mod tests {
 
     fn received() -> UnixNanos {
         try_datetime_to_unix_nanos("2025-02-03T07:00:01Z".parse().unwrap()).unwrap()
+    }
+
+    #[rstest::rstest]
+    fn best_price_only_overrides_ordinary_order_flags(#[values(false, true)] only: bool) {
+        let row = json!({
+            "instrumentUid":"verified-uid",
+            "tradingStatus":"SECURITY_TRADING_STATUS_NORMAL_TRADING",
+            "apiTradeAvailableFlag":true,
+            "limitOrderAvailableFlag":true,
+            "marketOrderAvailableFlag":true,
+            "bestpriceOrderAvailableFlag":true,
+            "onlyBestPrice":only,
+        });
+        let single = serde_json::from_value::<WireStatus>(row.clone())
+            .unwrap()
+            .decode(&mapping(), received())
+            .unwrap();
+        let group =
+            decode_statuses(&[mapping()], json!({"tradingStatuses":[row]}), received()).unwrap();
+        assert_eq!(group, [single]);
+        let status = &group[0];
+        assert!(status.api_trading);
+        assert_eq!(status.limit_orders, !only);
+        assert_eq!(status.market_orders, !only);
+
+        for instruction in [
+            OrderInstruction::Market,
+            OrderInstruction::LimitDay,
+            OrderInstruction::LimitIoc,
+            OrderInstruction::LimitFok,
+        ] {
+            assert_eq!(status.require_exchange_order(instruction).is_ok(), !only);
+        }
+    }
+
+    #[rstest::rstest]
+    fn status_selection_requires_distinct_instruments_and_uids() {
+        let mappings: Vec<_> = (0..17)
+            .map(|id| MarketMapping {
+                instrument: format!("S{id}.MOEX").parse().unwrap(),
+                uid: format!("uid-{id}"),
+                ..mapping()
+            })
+            .collect();
+        assert!(validate_snapshot_batch(&[]).is_err());
+        assert!(validate_snapshot_batch(&mappings[..16]).is_ok());
+        assert!(validate_snapshot_batch(&mappings).is_err());
+        let mut duplicate = mappings[1].clone();
+        duplicate.uid.clone_from(&mappings[0].uid);
+        assert!(validate_snapshot_batch(&[mappings[0].clone(), duplicate]).is_err());
+        let mut duplicate = mappings[1].clone();
+        duplicate.instrument = mappings[0].instrument;
+        assert!(validate_snapshot_batch(&[mappings[0].clone(), duplicate]).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("valid")]
+    #[case("missing")]
+    #[case("extra")]
+    #[case("foreign")]
+    #[case("duplicate")]
+    #[case("empty")]
+    #[case("malformed")]
+    fn status_response_binds_permissions_by_uid_before_publication(#[case] fault: &str) {
+        let mappings = [
+            mapping(),
+            MarketMapping {
+                instrument: "SR280CM7-SPBOPT.MOEX".parse().unwrap(),
+                uid: "option".into(),
+                ..mapping()
+            },
+        ];
+        let mut rows = vec![
+            json!({"instrumentUid":"option","tradingStatus":"SECURITY_TRADING_STATUS_BREAK_IN_TRADING","apiTradeAvailableFlag":true}),
+            json!({"instrumentUid":"verified-uid","tradingStatus":"SECURITY_TRADING_STATUS_NORMAL_TRADING","apiTradeAvailableFlag":true,"limitOrderAvailableFlag":true}),
+        ];
+
+        match fault {
+            "missing" => rows.truncate(1),
+            "extra" => rows.push(rows[1].clone()),
+            "foreign" => rows[1]["instrumentUid"] = json!("foreign"),
+            "duplicate" => rows[1]["instrumentUid"] = json!("option"),
+            "empty" => rows[1]["tradingStatus"] = json!("  "),
+            "malformed" => rows[1]["apiTradeAvailableFlag"] = json!("true"),
+            _ => {}
+        }
+        let result = decode_statuses(&mappings, json!({"tradingStatuses":rows}), received());
+        if fault != "valid" {
+            assert!(result.is_err());
+            return;
+        }
+        let statuses = result.unwrap();
+        assert_eq!(statuses.len(), 2);
+        for (status, mapping) in statuses.iter().zip(mappings) {
+            assert_eq!(status.instrument, mapping.instrument);
+            assert_eq!(status.observed_at, received());
+            assert!(status.api_trading);
+            assert!(!status.market_orders);
+        }
+        assert!(
+            statuses[0]
+                .require_exchange_order(OrderInstruction::LimitDay)
+                .is_ok()
+        );
+        assert!(!statuses[1].limit_orders);
+        assert!(
+            statuses[1]
+                .require_exchange_order(OrderInstruction::LimitDay)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -921,6 +1183,45 @@ mod tests {
             "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
+    }
+
+    #[tokio::test]
+    async fn batch_last_prices_preserve_event_times_and_validate_all_rows() {
+        let mappings = [
+            mapping(),
+            MarketMapping {
+                instrument: "CNYRUB_TOM-CETS.MOEX".parse().unwrap(),
+                uid: "currency".into(),
+                price_precision: 4,
+                ..mapping()
+            },
+        ];
+        let raw = json!({"lastPrices": [
+            {"instrumentUid":"currency","price":{"units":"12","nano":345_600_000},"time":"2025-02-03T07:00:01Z","lastPriceType":"LAST_PRICE_EXCHANGE"},
+            {"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"}
+        ]});
+        let prices = decode_last_prices(raw.clone(), &mappings).await.unwrap();
+        assert_eq!(prices.len(), 2);
+        assert_eq!(prices[0].instrument, mappings[0].instrument);
+        assert_eq!(prices[1].instrument, mappings[1].instrument);
+        assert_eq!(prices[0].price, Price::from("100.25"));
+        assert_eq!(prices[1].price, Price::from("12.3456"));
+        assert!(prices[0].ts_event < prices[1].ts_event);
+        assert_eq!(prices[1].ts_event, received());
+        assert_eq!(prices[0].ts_init, prices[1].ts_init);
+
+        for (path, value) in [
+            ("/lastPrices/0/price/nano", json!(345_600_001)),
+            ("/lastPrices/0/time", json!("1970-01-01T00:00:00Z")),
+            ("/lastPrices/0/lastPriceType", json!("LAST_PRICE_DEALER")),
+            ("/lastPrices/0/instrumentUid", json!("foreign")),
+            ("/lastPrices/0/instrumentUid", json!("verified-uid")),
+            ("/lastPrices", json!([raw["lastPrices"][0]])),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(decode_last_prices(bad, &mappings).await.is_err());
+        }
     }
 
     #[tokio::test]

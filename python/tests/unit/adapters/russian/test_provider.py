@@ -7207,6 +7207,16 @@ def test_dfa_catalog_replay_and_data_config() -> None:
     client = TBankHistoryClient("sandbox", "test-token")
     with pytest.raises(ValueError, match="invalid instrument"):
         client.trading_status("invalid/uid", mapping)
+    with pytest.raises(ValueError, match="invalid instrument"):
+        client.trading_statuses([(mapping, "invalid/uid")])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        client.trading_statuses([(mapping, uid), (mapping, "other-uid")])
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.trading_statuses([])
+    with pytest.raises(ValueError, match="duplicate snapshot"):
+        client.last_prices([(mapping, uid), (mapping, uid)])
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.last_prices([(mapping, uid)] * 17)
     assert TBankDataClientConfig([(mapping, uid)], "sandbox", "test-token")
     with pytest.raises(ValueError, match="instrument mismatch"):
         row.bar_mapping(BarType.from_str("NDM_TEST-07.28-DFA.MOEX-1-MINUTE-LAST-EXTERNAL"))

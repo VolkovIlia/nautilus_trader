@@ -899,6 +899,18 @@ impl PyTBankTradingStatus {
     }
 }
 
+fn snapshot_mappings(
+    instruments: Vec<(PyRussianBarMapping, String)>,
+) -> PyResult<Vec<MarketMapping>> {
+    let mappings = instruments
+        .into_iter()
+        .map(|(mapping, uid)| MarketMapping::from_bar(mapping.inner, &uid))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(to_pyvalue_err)?;
+    crate::market::validate_snapshot_batch(&mappings).map_err(to_pyvalue_err)?;
+    Ok(mappings)
+}
+
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -1201,6 +1213,27 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Query up to 16 current broker statuses in the supplied mapping and UID order.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankTradingStatus]]", imports = ("typing",)))]
+    fn trading_statuses<'py>(
+        &self,
+        py: Python<'py>,
+        instruments: Vec<(PyRussianBarMapping, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = snapshot_mappings(instruments)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let statuses = client
+                .trading_statuses(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(statuses
+                .into_iter()
+                .map(|inner| PyTBankTradingStatus { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Return the exchange price, event and receipt UTC nanoseconds for one broker UID.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.Price, int, int]]", imports = ("typing", "nautilus_trader.model")))]
     fn last_price<'py>(
@@ -1217,6 +1250,27 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok((quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+        })
+    }
+
+    /// Return exchange price, event and receipt UTC nanoseconds in request order.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[tuple[nautilus_trader.model.Price, int, int]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn last_prices<'py>(
+        &self,
+        py: Python<'py>,
+        instruments: Vec<(PyRussianBarMapping, String)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let mappings = snapshot_mappings(instruments)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let quotes = client
+                .last_prices(&mappings)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(quotes
+                .into_iter()
+                .map(|quote| (quote.price, quote.ts_event.as_u64(), quote.ts_init.as_u64()))
+                .collect::<Vec<_>>())
         })
     }
 

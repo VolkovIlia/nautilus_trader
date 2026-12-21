@@ -1132,6 +1132,51 @@ async fn refresh_snapshots(
     cancel: &CancellationToken,
     sender: &EventSender<DataEvent>,
 ) -> bool {
+    if kind != Kind::Close && mappings.len() > 1 {
+        let (active, routes): (Vec<_>, Vec<_>) = mappings
+            .iter()
+            .zip(members)
+            .filter(|(_, member)| member.active())
+            .map(|(mapping, member)| (mapping.clone(), member))
+            .unzip();
+
+        if active.len() > 1 {
+            let batch = match kind {
+                Kind::Status => client.trading_statuses(&active).await.map(|statuses| {
+                    statuses
+                        .into_iter()
+                        .map(|status| {
+                            let at = status.observed_at;
+                            Observation::Status(status.source_status, at, at)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                Kind::Index => client
+                    .last_prices(&active)
+                    .await
+                    .map(|prices| prices.into_iter().map(Observation::Index).collect()),
+                Kind::Close => unreachable!("session closes are polled individually"),
+            };
+
+            match batch {
+                Ok(events) => {
+                    return routes.into_iter().zip(active).zip(events).all(
+                        |((member, mapping), event)| {
+                            member.publish(mapping.instrument, Some(event), cancel, sender)
+                        },
+                    );
+                }
+                Err(e) => {
+                    // Never publish a partial group. Read each UID independently
+                    // so one unavailable instrument cannot mask the rest.
+                    log::warn!(
+                        "T-Bank {kind:?} batch failed, refreshing individual instruments: {e:#}"
+                    );
+                }
+            }
+        }
+    }
+
     for (mapping, member) in mappings.iter().zip(members) {
         if member.active() {
             let event = Observation::snapshot(client, mapping, kind).await;

@@ -1226,7 +1226,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
         (
             "MarketDataService",
             "GetCandles" | "GetClosePrices" | "GetOrderBook" | "GetLastPrices" | "GetLastTrades"
-            | "GetTradingStatus",
+            | "GetTradingStatus" | "GetTradingStatuses",
         ) => (RequestClass::Market, true),
         (
             "InstrumentsService",
@@ -2736,6 +2736,10 @@ mod tests {
 
     #[rstest::rstest]
     fn retries_are_explicitly_read_only() {
+        assert_eq!(
+            request_policy("MarketDataService", "GetTradingStatuses"),
+            (RequestClass::Market, true)
+        );
         assert_eq!(
             request_policy("MarketDataService", "GetCandles"),
             (RequestClass::Market, true)
