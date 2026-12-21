@@ -3297,7 +3297,7 @@ def test_native_data_provider_factory(serialize: bool) -> None:
 
 def test_production_derivative_provider_refuses_cash_trading(tmp_path: Path) -> None:
     """
-    Reject cash profiles and mixed derivative scope before broker I/O.
+    Reject cash profiles and incomplete derivative inventories before broker I/O.
     """
     from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
 
@@ -3354,6 +3354,13 @@ def test_production_derivative_provider_refuses_cash_trading(tmp_path: Path) -> 
     )
     with pytest.raises(ValueError, match="invalid production cash inventory"):
         configure(*args, mixed, [instrument], max_age_ns=0)
+    mixed_ids = [mapping[0] for mapping in mixed.mappings]
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        configure(*args, mixed, mixed_ids, max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, mixed, mixed_ids[::-1], max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, mixed, mixed_ids, profile, max_age_ns=0)
     assert not path.exists()
 
 

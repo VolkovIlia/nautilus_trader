@@ -3289,7 +3289,8 @@ market price substitutes for a missing weighted average.
 These methods verify custody as observed. Closed listings and their
 original dated terms still require retained history. A snapshot provides
 neither execution prices nor order permissions. The production derivative
-execution client continues to require a dedicated flat account.
+execution client can also observe a mixed RUB portfolio under the
+restrictions below.
 
 For a read-only position snapshot, pass the broker account ID and a provider
 covering the account's securities, derivatives and selected wallets to Python's
@@ -4372,13 +4373,13 @@ new orders. Python accepts the same risk and routing settings as `verify`.
 In Rust, apply the existing profile and route settings to the returned
 configuration before registering the factory.
 
-For production observation of futures and options, use a dedicated flat
-RUB account. Include every contract in the provider and exactly once in
-the scope. The first scope ID anchors the journal independently of provider
-ordering. Keep that ID on restart. Leave the trading profile unset.
-A portfolio containing any future uses a margin account. An options-only
-portfolio uses a cash account. Each contract receives its own flat position
-report from the same broker observations. An invalid contract prevents
+For production observation of futures and options, include every contract,
+share, fund and bond in the provider and exactly once in the scope.
+The first scope ID must be a derivative and anchors the journal independently
+of provider ordering. Keep that ID on restart. Leave the trading profile unset.
+A portfolio containing any future uses a margin account. Other supported portfolios
+use a cash account. Each listing receives a signed position report from
+the same broker observations. An invalid contract prevents
 publication of the entire report.
 
 Register the same production factory with
@@ -4396,13 +4397,20 @@ state, mass = await execution.refresh_derivative_state(
 Rust exposes `TBankProductionExecutionConfig::refresh_derivative_state`.
 Create the scoped journal once before the first read. The journal must
 have no orders or opening history. Both paths refresh all contracts and
-require consistent cash, withdrawal limits and portfolio totals. They
+require consistent cash, withdrawal limits and custody quantities. They
 check active orders and stops twice and compare margin availability
-before and after the account reads. A nonzero margin requirement, debt,
+before and after the account reads. Mixed portfolios use the same collateral
+and weighted average checks as `derivative_account_state`. Margin deficits
+and unexplained order reserves prevent publication. A negative
+`amountOfMissingFunds` must equal initial margin minus liquid portfolio
+value exactly in both observations where it occurs. With only derivative
+listings configured, the account must be flat. A nonzero margin requirement, debt,
 unsettled variation margin, open position or expired contract prevents a
 flat report. Futures require a fresh price for the margin calculation.
 
-The report covers the observation time only. The client cannot reconstruct
+The report covers the observation time only. For open positions, LiveNode
+requires a retained native account with matching positions. Use the config
+method above for custody queries without a native cache. The client cannot reconstruct
 prior derivative executions, adopt positions, submit orders, change orders,
 cancel broker orders or settle expirations in this mode. The sandbox
 derivative lifecycle remains separate from production observation.

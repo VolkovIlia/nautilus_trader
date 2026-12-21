@@ -50,27 +50,27 @@ impl AccountObservation {
         before: &Self,
         reports: &mut [PositionStatusReport],
     ) {
+        for report in reports {
+            if !report.is_flat()
+                && report.avg_px_open.is_none()
+                && let Some(average) = self.stable_average(before, report.instrument_id)
+            {
+                report.avg_px_open = Some(average);
+                report.avg_px_open_reconciliation = AvgPxReconciliation::OpeningOnly;
+            }
+        }
+    }
+
+    pub(crate) fn stable_average(&self, before: &Self, id: InstrumentId) -> Option<Decimal> {
         let spacing = self
             .portfolio_window
             .started_at
             .as_u64()
             .saturating_sub(before.portfolio_window.received_at.as_u64());
 
-        if spacing < REFRESH_NS {
-            return;
-        }
-
-        for report in reports {
-            let id = report.instrument_id;
-            if !report.is_flat()
-                && report.avg_px_open.is_none()
-                && let Some(&average) = self.reported_averages.get(&id)
-                && before.reported_averages.get(&id) == Some(&average)
-            {
-                report.avg_px_open = Some(average);
-                report.avg_px_open_reconciliation = AvgPxReconciliation::OpeningOnly;
-            }
-        }
+        let average = *self.reported_averages.get(&id)?;
+        (spacing >= REFRESH_NS && before.reported_averages.get(&id) == Some(&average))
+            .then_some(average)
     }
 }
 

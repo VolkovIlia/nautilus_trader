@@ -30,7 +30,7 @@ use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_live::task::{TaskGroup, TaskSpawner};
 use nautilus_model::{
     accounts::{Account, AccountAny, CashAccount, MarginAccount},
-    enums::{AccountType, OmsType, OrderSide, OrderStatus},
+    enums::{AccountType, AvgPxReconciliation, OmsType, OrderSide, OrderStatus},
     events::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
     },
@@ -374,7 +374,16 @@ impl ClassScope {
                     cut.at,
                 )?;
 
-                if self.is_derivative() && !cut.units.is_zero() {
+                if self.is_derivative()
+                    && let Some(inventory) = &cut.production_inventory
+                {
+                    if !report.is_flat()
+                        && let Some(price) = inventory.reported_averages.get(&mapping.instrument)
+                    {
+                        report.avg_px_open = Some(*price);
+                        report.avg_px_open_reconciliation = AvgPxReconciliation::OpeningOnly;
+                    }
+                } else if self.is_derivative() && !cut.units.is_zero() {
                     report.avg_px_open = ClassCut::derivative_entry(
                         &cut.facts,
                         account,
@@ -1116,14 +1125,15 @@ fn scoped_units(
     }
 
     if scope.is_derivative() {
-        anyhow::ensure!(
-            cut.production_inventory
-                .as_ref()
-                .is_some_and(|inventory| inventory.holdings.is_empty())
-                && cut.units.is_zero(),
-            "multiple derivative reports require a flat production account"
-        );
-        return Ok(Decimal::ZERO);
+        let inventory = cut
+            .production_inventory
+            .as_ref()
+            .context("missing production derivative inventory")?;
+        return Ok(inventory
+            .holdings
+            .iter()
+            .find(|h| h.instrument == item.manifest.mapping.instrument)
+            .map_or(Decimal::ZERO, |h| Decimal::from(h.quantity)));
     }
     let asset = crate::accounts::delivery_asset(item)?;
     let balance = cut
@@ -1915,6 +1925,35 @@ impl ExecutionClient for ClassExecutionClient {
             .scope
             .reconcile(&self.client, &mut owner, self.account, ClassRefresh::Full)
             .await?;
+
+        if self.observes_production_derivative() {
+            let cache = self.cache.try_borrow()?;
+            if cache.account(&self.account).is_some() {
+                drop(cache);
+                native_inventory(
+                    &self.cache,
+                    &self.scope,
+                    self.account,
+                    self.trader,
+                    self.id,
+                    &cut,
+                    InventoryCheck::Current,
+                )?;
+            } else if cut
+                .production_inventory
+                .as_ref()
+                .context("missing production derivative inventory")?
+                .holdings
+                .iter()
+                .any(|holding| holding.quantity != 0)
+            {
+                // The engine redacts arbitrary connection errors. Give the
+                // operator a recovery instruction without exposing holdings.
+                const REASON: &str = "open production positions require the original native cache";
+                log::error!("T-Bank startup refused: {REASON}");
+                anyhow::bail!(REASON);
+            }
+        }
         let state = cut.account_state(self.account, &self.scope);
         let account = match self.scope.account_type() {
             AccountType::Cash => AccountAny::Cash(CashAccount::new(state, false, false)),

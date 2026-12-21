@@ -175,7 +175,7 @@ impl TBankProductionExecutionConfig {
             None,
         )?;
         anyhow::ensure!(
-            inventory.iter().all(|item| matches!(
+            inventory.iter().any(|item| matches!(
                 item.family,
                 InstrumentFamily::Future | InstrumentFamily::Option
             )),
@@ -209,8 +209,9 @@ impl TBankProductionExecutionConfig {
         Ok(owner)
     }
 
-    /// Verify a flat production derivative account without starting a node.
+    /// Verify a production derivative account without starting a node.
     ///
+    /// Include every security and contract. The first scoped ID must be a derivative.
     /// The unlocked journal must belong to the first scoped contract and contain no local orders.
     /// The returned mass status covers the observation time only.
     ///
@@ -457,6 +458,25 @@ mod tests {
         drop(client);
         let (profile, _, _) = crate::production_risk::tests::setup();
         assert!(create(config.clone().with_risk(profile).as_ref()).is_err());
+        for family in [
+            InstrumentFamily::Share,
+            InstrumentFamily::Fund,
+            InstrumentFamily::Bond,
+        ] {
+            let mut mixed = config.clone();
+            mixed.reconciliation.instruments[0].manifest.family = family;
+            assert!(mixed.equity_order_scope().is_empty());
+            let client = create(&mixed).unwrap();
+            assert!(client.provides_bulk_position_coverage(other));
+            assert!(!client.supports_deferred_cash_fill(other));
+            assert!(client.requires_authoritative_fills());
+            drop(client);
+            let (risk, _, _) = crate::production_risk::tests::setup();
+            assert!(create(mixed.clone().with_risk(risk).as_ref()).is_err());
+            mixed.instrument = other;
+            mixed.additional_instruments = vec![instrument];
+            assert!(mixed.derivative_scope().is_err());
+        }
         config.instrument = other;
         config.additional_instruments = vec![instrument];
         assert!(create(&config).is_err());

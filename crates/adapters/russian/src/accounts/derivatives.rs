@@ -162,28 +162,45 @@ impl TBankClient {
         universe.check_derivative_inventory()?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let verified = universe.verify_all(self).await?;
-            self.require_quiet_derivative_account(account).await?;
-            let before = self.account_observation(account, &verified).await?;
-            let left = self.account_withdrawal(account).await?;
-            before.wait_for_average_refresh(max_age_ns).await;
-            let after = self.account_observation(account, &verified).await?;
-            let right = self.account_withdrawal(account).await?;
-            self.require_quiet_derivative_account(account).await?;
-            let at = now();
-            before.verify_convergence(&after, at, max_age_ns, max_age_ns)?;
-            anyhow::ensure!(
-                left.window.received_at <= after.positions_window.started_at,
-                "derivative wallet observations out of order"
-            );
-            let prior = before.derivative_balance(&verified, &left, at, max_age_ns)?;
-            let balance = after.derivative_balance(&verified, &right, at, max_age_ns)?;
-            anyhow::ensure!(prior == balance, "derivative collateral changed");
+            let (before, after, balance, at) = self
+                .derivative_observations(account, &verified, max_age_ns)
+                .await?;
             let mut reports = after.security_position_reports(id, &verified, None)?;
             after.attach_reported_averages(&before, &mut reports);
             Ok((after.derivative_state(id, &verified, balance, at)?, reports))
         })
         .await
         .context("derivative account observation timed out")?
+    }
+
+    pub(crate) async fn derivative_observations(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+        max_age_ns: u64,
+    ) -> anyhow::Result<(
+        AccountObservation,
+        AccountObservation,
+        AccountBalance,
+        UnixNanos,
+    )> {
+        self.require_quiet_derivative_account(account).await?;
+        let before = self.account_observation(account, verified).await?;
+        let left = self.account_withdrawal(account).await?;
+        before.wait_for_average_refresh(max_age_ns).await;
+        let after = self.account_observation(account, verified).await?;
+        let right = self.account_withdrawal(account).await?;
+        self.require_quiet_derivative_account(account).await?;
+        let at = now();
+        before.verify_convergence(&after, at, max_age_ns, max_age_ns)?;
+        anyhow::ensure!(
+            left.window.received_at <= after.positions_window.started_at,
+            "derivative wallet observations out of order"
+        );
+        let prior = before.derivative_balance(verified, &left, at, max_age_ns)?;
+        let balance = after.derivative_balance(verified, &right, at, max_age_ns)?;
+        anyhow::ensure!(prior == balance, "derivative collateral changed");
+        Ok((before, after, balance, at))
     }
 
     async fn require_quiet_derivative_account(&self, account: &str) -> anyhow::Result<()> {

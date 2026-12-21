@@ -4178,7 +4178,7 @@ impl PyTBankProductionExecutionClientConfig {
         )
     }
 
-    /// Reconcile a flat production derivative account with the node stopped.
+    /// Reconcile a production derivative account with the node stopped.
     /// Returns account state and a point-in-time mass status without trade history.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
     fn refresh_derivative_state<'py>(

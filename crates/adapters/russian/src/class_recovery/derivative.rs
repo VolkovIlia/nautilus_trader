@@ -1,4 +1,4 @@
-//! A flat production account can be observed without inventing historical derivative fills.
+//! Production accounts can be observed without inventing historical derivative fills.
 
 use super::*;
 use crate::{
@@ -116,6 +116,38 @@ impl ClassScope {
         );
         let started_at = clock();
         let before = client.audit_production_margin(account).await?;
+        if self.instruments().iter().any(|item| {
+            matches!(
+                item.manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+            )
+        }) {
+            let access = client.account_access(account).await?;
+            let (prior, mut inventory, balance, _) = client
+                .derivative_observations(account, self.instruments(), self.max_age_ns)
+                .await?;
+            let after = client.audit_production_margin(account).await?;
+            if inventory.holdings.iter().all(|h| h.quantity == 0) {
+                verify_flat_margin(balance.total, before.as_ref(), after.as_ref())?;
+            } else {
+                verify_held_margin(before.as_ref(), after.as_ref())?;
+            }
+            inventory.reported_averages = inventory
+                .holdings
+                .iter()
+                .filter_map(|h| {
+                    inventory
+                        .stable_average(&prior, h.instrument)
+                        .map(|px| (h.instrument, px))
+                })
+                .collect();
+            let audit = ProductionCashAudit {
+                access,
+                balance,
+                inventory,
+            };
+            return self.observed_derivative_cut(audit, started_at, clock());
+        }
         let audit = client
             .production_cash_cut(account, self.instruments(), self.max_age_ns)
             .await?;
@@ -141,17 +173,49 @@ impl ClassScope {
             "invalid flat production account observation"
         );
 
+        self.observed_derivative_cut(audit, started_at, at)
+    }
+
+    fn observed_derivative_cut(
+        &self,
+        audit: ProductionCashAudit,
+        started_at: UnixNanos,
+        at: UnixNanos,
+    ) -> anyhow::Result<ClassCut> {
+        anyhow::ensure!(
+            audit.access.account == audit.inventory.account
+                && started_at <= audit.access.window.started_at
+                && audit.access.window.received_at <= audit.inventory.positions_window.started_at
+                && audit.inventory.portfolio_window.received_at <= at,
+            "invalid production derivative chronology"
+        );
+        let account = Environment::Production.account_id(&audit.access.account)?;
+        let positions =
+            audit
+                .inventory
+                .security_position_reports(account, self.instruments(), None)?;
+        let units = positions
+            .iter()
+            .find(|r| r.instrument_id == self.instrument())
+            .context("missing anchor position")?
+            .signed_decimal_qty;
+
         for listing in self.instruments() {
+            let contract = matches!(
+                listing.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            );
             anyhow::ensure!(
                 listing.observed_at <= started_at
-                    && listing
-                        .manifest
-                        .expected_activation
-                        .is_some_and(|start| start <= started_at)
-                    && listing
-                        .manifest
-                        .expected_expiry
-                        .is_some_and(|expiry| at < expiry)
+                    && (!contract
+                        || (listing
+                            .manifest
+                            .expected_activation
+                            .is_some_and(|start| start <= started_at)
+                            && listing
+                                .manifest
+                                .expected_expiry
+                                .is_some_and(|expiry| at < expiry)))
                     && self
                         .book
                         .resolve(listing.manifest.mapping.instrument, at, at)?
@@ -168,7 +232,7 @@ impl ClassScope {
             local_units: Decimal::ZERO,
             orders: Vec::new(),
             facts: Vec::new(),
-            units: Decimal::ZERO,
+            units,
             balances: vec![audit.balance],
             started_at,
             at,
@@ -179,6 +243,33 @@ impl ClassScope {
         cut.require_fresh(at, self.max_age_ns)?;
         Ok(cut)
     }
+}
+
+fn verify_held_margin(
+    before: Option<&ProductionMarginAudit>,
+    after: Option<&ProductionMarginAudit>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        before.is_some() == after.is_some(),
+        "margin access changed during observation"
+    );
+
+    for margin in [before, after].into_iter().flatten() {
+        // Some accounts report a signed shortfall even when collateral
+        // exceeds requirements. Accept only the exact independently observed difference.
+        let zero = Money::zero(Currency::RUB());
+        let signed_shortfall = margin.margin.initial.checked_sub(margin.liquid_portfolio);
+        anyhow::ensure!(
+            (margin.funds_shortfall == zero
+                || (margin.funds_shortfall < zero
+                    && signed_shortfall == Some(margin.funds_shortfall)))
+                && margin.margin.initial == margin.margin_with_orders
+                && margin.liquid_portfolio >= margin.margin.initial
+                && margin.liquid_portfolio >= margin.margin.maintenance,
+            "production portfolio has a margin deficit or unexplained order reserve"
+        );
+    }
+    Ok(())
 }
 
 fn verify_flat_margin(
@@ -207,7 +298,7 @@ fn verify_flat_margin(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{identifiers::ClientId, types::MarginBalance};
+    use nautilus_model::{enums::AvgPxReconciliation, identifiers::ClientId, types::MarginBalance};
 
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
@@ -282,6 +373,19 @@ mod tests {
             margin_with_orders: zero,
             funds_shortfall: zero,
         };
+        verify_held_margin(Some(&margin), Some(&margin)).unwrap();
+        assert!(verify_held_margin(None, Some(&margin)).is_err());
+        margin.margin_with_orders = cash;
+        assert!(verify_held_margin(Some(&margin), Some(&margin)).is_err());
+        margin.margin_with_orders = zero;
+        margin.funds_shortfall = cash;
+        assert!(verify_held_margin(Some(&margin), Some(&margin)).is_err());
+        margin.funds_shortfall = zero.checked_sub(cash).unwrap();
+        verify_held_margin(Some(&margin), Some(&margin)).unwrap();
+        margin.liquid_portfolio = zero;
+        assert!(verify_held_margin(Some(&margin), Some(&margin)).is_err());
+        margin.liquid_portfolio = cash;
+        margin.funds_shortfall = zero;
         verify_flat_margin(cash, None, None).unwrap();
         verify_flat_margin(cash, Some(&margin), Some(&margin)).unwrap();
         assert!(verify_flat_margin(cash, Some(&margin), None).is_err());
@@ -421,6 +525,41 @@ mod tests {
             assert!(reports[0].is_flat());
             assert!(reports[0].avg_px_open.is_none());
         }
+
+        let mut portfolio = mixed.clone();
+        let security = &mut Arc::make_mut(&mut portfolio.listings)[1].manifest;
+        security.family = InstrumentFamily::Share;
+        security.expected_activation = None;
+        security.expected_expiry = None;
+        let mut observed = audit(&portfolio);
+        observed.inventory.holdings.push(crate::accounts::Holding {
+            instrument: other,
+            uid: "other".into(),
+            position_uid: "other-position".into(),
+            terms_id: "other-terms".into(),
+            unblocked: 7,
+            blocked: 0,
+            quantity: 7,
+        });
+        let average = Decimal::new(123_456, 3);
+        observed.inventory.reported_averages.insert(other, average);
+        let cut = portfolio
+            .observed_derivative_cut(observed, 11.into(), 19.into())
+            .unwrap();
+        assert!(cut.orders.is_empty() && cut.facts.is_empty());
+        let (mass, opening) = portfolio
+            .mass_status(ClientId::from("TBANK"), account, cut)
+            .unwrap();
+        assert!(opening.is_empty());
+        let reports = mass.position_reports();
+        assert!(reports[&scope.instrument()][0].is_flat());
+        let share = &reports[&other][0];
+        assert_eq!(share.signed_decimal_qty, Decimal::from(7));
+        assert_eq!(share.avg_px_open, Some(average));
+        assert_eq!(
+            share.avg_px_open_reconciliation,
+            AvgPxReconciliation::OpeningOnly
+        );
 
         Arc::make_mut(&mut mixed.listings)[1]
             .manifest

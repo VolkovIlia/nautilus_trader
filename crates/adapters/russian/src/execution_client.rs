@@ -3298,11 +3298,14 @@ pub(crate) fn reconciliation_ids<'a>(
 
 fn derivative_inventory(inventory: &[InstrumentManifest]) -> bool {
     inventory.first().is_some_and(|first| {
-        inventory.iter().all(|item| {
+        inventory.iter().any(|item| {
             matches!(
                 item.family,
                 InstrumentFamily::Future | InstrumentFamily::Option
-            ) && item.mapping.instrument.venue == first.mapping.instrument.venue
+            )
+        }) && inventory.iter().all(|item| {
+            item.family != InstrumentFamily::Currency
+                && item.mapping.instrument.venue == first.mapping.instrument.venue
         })
     })
 }
@@ -3320,7 +3323,16 @@ pub fn validate_production_scope(
     crate::common::segment(account)?;
     let ids = reconciliation_ids(inventory)?;
     let allowed = scope.iter().copied().collect::<HashSet<_>>();
-    let derivative = risk.is_none() && allowed == ids && derivative_inventory(inventory);
+    let derivative = risk.is_none()
+        && allowed == ids
+        && derivative_inventory(inventory)
+        && inventory.iter().any(|item| {
+            Some(&item.mapping.instrument) == scope.first()
+                && matches!(
+                    item.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                )
+        });
     let delivery = risk.is_none()
         && allowed == ids
         && inventory
@@ -3458,6 +3470,14 @@ impl TBankProductionExecutionConfig {
     /// Shares and funds in order scope. Admission still requires all risk checks.
     #[must_use]
     pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        if self.reconciliation.instruments.iter().any(|item| {
+            matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+        }) {
+            return Vec::new();
+        }
         self.reconciliation
             .equity_instruments()
             .filter(|id| *id == self.instrument || self.additional_instruments.contains(id))
