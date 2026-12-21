@@ -3098,6 +3098,49 @@ pub struct TBankSandboxExecutionClientConfig {
 }
 
 impl TBankSandboxExecutionClientConfig {
+    fn from_base(
+        base: TBankSandboxExecutionConfig,
+        max_short_lots: Option<i64>,
+        require_exchange_session: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        max_list_age_ns: Option<u64>,
+    ) -> PyResult<Self> {
+        let TBankSandboxExecutionConfig {
+            reconciliation,
+            terms,
+            max_age_ns,
+        } = base;
+
+        if let Some(age) = max_list_age_ns {
+            crate::execution_client::validate_list_age(age).map_err(to_pyvalue_err)?;
+        }
+        let config = Self {
+            max_list_age_ns,
+            derivative_recovery: false,
+            require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
+            max_reprice_book_age_ns,
+            max_short_lots,
+            reconciliation,
+            terms,
+            max_age_ns,
+        };
+
+        if let Some(window) = max_reprice_book_age_ns {
+            crate::execution_client::validate_reprice_window(
+                &config.reconciliation,
+                max_age_ns,
+                window,
+            )
+            .map_err(to_pyvalue_err)?;
+        }
+
+        if let Some(limit) = max_short_lots {
+            crate::execution_client::validate_short_limit(&config.reconciliation, limit)
+                .map_err(to_pyvalue_err)?;
+        }
+        Ok(config)
+    }
+
     fn settlement_config(&self) -> TBankSandboxExecutionConfig {
         TBankSandboxExecutionConfig {
             reconciliation: self.reconciliation.clone(),
@@ -3184,15 +3227,7 @@ impl TBankSandboxExecutionClientConfig {
         max_reprice_book_age_ns: Option<u64>,
         max_list_age_ns: Option<u64>,
     ) -> PyResult<Self> {
-        if let Some(age) = max_list_age_ns {
-            crate::execution_client::validate_list_age(age).map_err(to_pyvalue_err)?;
-        }
-        let config = Self {
-            max_list_age_ns,
-            derivative_recovery: false,
-            require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
-            max_reprice_book_age_ns,
-            max_short_lots,
+        let base = TBankSandboxExecutionConfig {
             reconciliation: TBankReconciliationConfig {
                 broker_account,
                 token: token.into(),
@@ -3207,21 +3242,56 @@ impl TBankSandboxExecutionClientConfig {
             terms: parse_terms(terms_json)?,
             max_age_ns,
         };
+        Self::from_base(
+            base,
+            max_short_lots,
+            require_exchange_session,
+            max_reprice_book_age_ns,
+            max_list_age_ns,
+        )
+    }
 
-        if let Some(window) = max_reprice_book_age_ns {
-            crate::execution_client::validate_reprice_window(
-                &config.reconciliation,
+    /// Reverify a provider selection for sandbox execution without opening a journal.
+    #[staticmethod]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (broker_account, token, journal_path, provider, instrument_ids=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None, require_exchange_session=false, max_reprice_book_age_ns=None, max_list_age_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxExecutionClientConfig]", imports = ("typing",)))]
+    fn from_provider<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        provider: PyTBankInstrumentProvider,
+        instrument_ids: Option<Vec<InstrumentId>>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+        max_short_lots: Option<i64>,
+        require_exchange_session: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        max_list_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let base = TBankSandboxExecutionConfig::from_provider(
+                broker_account,
+                token.into(),
+                journal_path,
+                &provider.universe,
+                instrument_ids.as_deref(),
+                timeout_secs,
+                max_operation_pages,
                 max_age_ns,
-                window,
             )
-            .map_err(to_pyvalue_err)?;
-        }
-
-        if let Some(limit) = max_short_lots {
-            crate::execution_client::validate_short_limit(&config.reconciliation, limit)
-                .map_err(to_pyvalue_err)?;
-        }
-        Ok(config)
+            .await
+            .map_err(to_pyruntime_err)?;
+            Self::from_base(
+                base,
+                max_short_lots,
+                require_exchange_session,
+                max_reprice_book_age_ns,
+                max_list_age_ns,
+            )
+        })
     }
 
     /// Reconcile a retained sandbox derivative without a current listing. Trading is disabled.

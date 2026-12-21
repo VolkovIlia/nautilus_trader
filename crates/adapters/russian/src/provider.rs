@@ -6,6 +6,7 @@
 mod accrual;
 mod bond_fx;
 mod capabilities;
+mod sandbox;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1430,10 +1431,18 @@ impl TBankInstrumentUniverse {
         &self,
         client: &TBankClient,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
-        self.check_fx_environment(client)?;
-        let mut verified = Vec::with_capacity(self.manifests.len());
+        self.verify_manifests(client, self.manifests.iter()).await
+    }
 
-        for manifest in &self.manifests {
+    async fn verify_manifests<'a>(
+        &self,
+        client: &TBankClient,
+        manifests: impl ExactSizeIterator<Item = &'a InstrumentManifest>,
+    ) -> anyhow::Result<Vec<VerifiedInstrument>> {
+        self.check_fx_environment(client)?;
+        let mut verified = Vec::with_capacity(manifests.len());
+
+        for manifest in manifests {
             let item = client.verify_instrument(manifest, &self.book).await?;
             self.check_listing(&item)?;
             verified.push(item);
@@ -1953,6 +1962,45 @@ pub(crate) mod tests {
         row[field] = change;
         assert!(worker.retain_live_details([&reference(&row, 12)]).is_err());
         universe.retain_live_details([&original]).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn sandbox_terms_preserve_selected_revisions_and_reject_mid_batch_changes() {
+        let mut other = listing();
+        other["ticker"] = json!("OTHER");
+        other["uid"] = json!("second");
+        other["positionUid"] = json!("position-two");
+        let (mut catalog, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing(), other], 10.into()).unwrap();
+        let first = &catalog.manifests[0];
+        let reference = |book: &TermsBook, at: u64| {
+            first
+                .verify_reference(json!({"instrument":listing()}), book, at.into())
+                .unwrap()
+        };
+        let original = reference(&catalog.book, 11);
+        let mut versions = catalog.book.ordered_versions();
+        let mut correction = catalog.book.get(&original.terms_id).unwrap().clone();
+        correction.supersedes = Some(correction.id.clone());
+        correction.id = "corrected".into();
+        correction.available_at = 12.into();
+        correction.source_sha256 = "b".repeat(64);
+        versions.push(correction);
+        catalog.book = Arc::new(TermsBook::new(versions).unwrap());
+        assert!(catalog.sandbox_terms(&[original], 12.into()).is_err());
+        let revised = reference(&catalog.book, 13);
+        let selected = catalog.sandbox_terms(&[revised], 14.into()).unwrap();
+        assert_eq!(selected.len(), 2);
+        let book = TermsBook::new(selected).unwrap();
+        let id = first.mapping.instrument;
+        assert_ne!(
+            book.resolve(id, 11.into(), 11.into()).unwrap().id,
+            "corrected"
+        );
+        assert_eq!(
+            book.resolve(id, 13.into(), 13.into()).unwrap().id,
+            "corrected"
+        );
     }
 
     #[rstest::rstest]

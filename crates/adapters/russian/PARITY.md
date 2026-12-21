@@ -52,6 +52,31 @@ builder = builder.add_data_client(
 )
 ```
 
+Use the same provider to configure an execution client for a sandbox account
+whose complete trading inventory is the selected share.
+
+```python
+from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
+
+execution = await TBankSandboxExecutionClientConfig.from_provider(
+    broker_account,
+    token,
+    journal_path,
+    provider,
+    instrument_ids=[InstrumentId.from_str("SBER-TQBR.MOEX")],
+    require_exchange_session=True,
+)
+```
+
+Rust callers use `TBankSandboxExecutionConfig::from_provider` with the same
+`TBankInstrumentUniverse`. Omitting IDs selects the entire catalog. Select
+shares and funds together, distinct currency or metal wallets together, or a
+single bond, future or option. The constructor verifies broker identities in
+selection order and retains the selected dated terms. Journal creation and
+account reconciliation remain separate. For a restart with local orders,
+supply a provider with the original dated publications covering those orders.
+A new catalog snapshot establishes terms only from its observation time.
+
 The venue route lets strategies request MOEX data without naming the client.
 When multiple feeds serve MOEX, omit this route on secondary feeds and pass
 an explicit `client_id` to select one. The adapter does not claim an implicit

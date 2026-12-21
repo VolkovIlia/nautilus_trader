@@ -512,6 +512,42 @@ def currency_listing(code: str, nominal: int) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_sandbox_provider_rejects_invalid_selection_before_io(tmp_path: Path) -> None:
+    """
+    Reject invalid sandbox selections and budgets before broker I/O.
+    """
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps(
+            [["share", other], ["currency", currency_listing("kzt", 100)], ["share", SHARE]],
+        ),
+        100,
+    )
+    first, pair, last = (row[0] for row in provider.mappings)
+    path = tmp_path / "orders.journal"
+    configure = TBankSandboxExecutionClientConfig.from_provider
+
+    for selection, message in [
+        ([], "empty sandbox"),
+        ([first, first], "duplicate requested"),
+        ([first, last], "ambiguous position UID"),
+        ([pair, last], "unsupported mixed"),
+        ([InstrumentId.from_str("OTHER-TQBR.MOEX")], "unconfigured"),
+    ]:
+        with pytest.raises(RuntimeError, match=message):
+            await configure("demo", "test-token", path, provider, selection)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await configure("demo", "test-token", path, provider)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await configure("../demo", "test-token", path, provider, [pair])
+    with pytest.raises(RuntimeError, match="page limit"):
+        await configure("demo", "test-token", path, provider, [pair], max_operation_pages=101)
+    with pytest.raises(RuntimeError, match="snapshot age"):
+        await configure("demo", "test-token", path, provider, [pair], max_age_ns=0)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_provider_filters_preserve_listing_order_and_reject_mismatched_ids() -> None:
     """
     Query local identities and reject an inconsistent batch before broker I/O.
