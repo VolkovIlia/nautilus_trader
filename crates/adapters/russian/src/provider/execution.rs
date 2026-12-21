@@ -137,7 +137,7 @@ impl TBankInstrumentUniverse {
         })
     }
 
-    pub(super) fn execution_terms(
+    pub(crate) fn execution_terms(
         &self,
         instruments: &[VerifiedInstrument],
         now: UnixNanos,

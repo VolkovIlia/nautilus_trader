@@ -1,4 +1,4 @@
-//! Reconstruct sandbox spot inventory from broker executions and cash movements.
+//! Reconstruct inventory from broker executions and cash movements.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -9,7 +9,9 @@ use nautilus_core::{Params, UUID4, UnixNanos, datetime::try_datetime_to_unix_nan
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderFilled},
-    financial::{ReportedCashTransfers, ReportedDividendIncome},
+    financial::{
+        QuantityUnit, QuoteConvention, ReportedCashTransfers, ReportedDividendIncome, TermsBook,
+    },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
     },
@@ -1041,6 +1043,17 @@ pub(crate) fn verify_order(
     production: bool,
     retained_active: bool,
 ) -> anyhow::Result<HistoricalSpotOrder> {
+    verify_order_totals(execution, verified, raw, production, retained_active, None)
+}
+
+fn verify_order_totals(
+    execution: &HistoricalSpotExecution,
+    verified: &VerifiedInstrument,
+    raw: Value,
+    production: bool,
+    retained_active: bool,
+    contracts: Option<&TermsBook>,
+) -> anyhow::Result<HistoricalSpotOrder> {
     if production
         && verified.manifest.family == InstrumentFamily::Fund
         && execution.commission_nanos == 0
@@ -1077,9 +1090,13 @@ pub(crate) fn verify_order(
         executed_units = executed_units
             .checked_add(trade.units)
             .context("order unit overflow")?;
-        let amount = i128::from(trade.units)
-            .checked_mul(trade.price_nanos)
-            .context("order notional overflow")?;
+        let amount = if let Some(book) = contracts {
+            contract_amount(verified, book, trade.at, trade.price_nanos, trade.units)?
+        } else {
+            i128::from(trade.units)
+                .checked_mul(trade.price_nanos)
+                .context("order notional overflow")?
+        };
         notional = notional
             .checked_add(amount)
             .context("order notional overflow")?;
@@ -1106,7 +1123,9 @@ pub(crate) fn verify_order(
         "historical operation disagrees with broker order totals"
     );
 
-    if production {
+    if production
+        || contracts.is_some() && order.stages.as_ref().is_some_and(|rows| !rows.is_empty())
+    {
         let stages = order
             .stages
             .context("production historical order stages missing")?;
@@ -1122,7 +1141,13 @@ pub(crate) fn verify_order(
                 .iter()
                 .find(|trade| trade.id == stage.trade_id)
                 .context("unexpected historical order stage")?;
-            let stage_price = if execution.bond_cash.is_some() {
+            let stage_price = if verified.manifest.family == InstrumentFamily::Future {
+                anyhow::ensure!(
+                    stage.price.currency.eq_ignore_ascii_case("pt."),
+                    "missing futures stage points"
+                );
+                stage.price.value.decimal()?.mantissa()
+            } else if execution.bond_cash.is_some() {
                 if stage.price.currency.eq_ignore_ascii_case("pt.") {
                     stage.price.value.decimal()?.mantissa()
                 } else {
@@ -1301,7 +1326,8 @@ pub(crate) fn replay_production(
 }
 
 #[derive(Clone, Copy, Debug)]
-enum ReplayScope {
+enum ReplayScope<'a> {
+    Derivatives(&'a TermsBook),
     Spot,
     Production,
     Delivery(AccountId, Environment),
@@ -1327,6 +1353,119 @@ pub(crate) fn replay_delivery(
     )
 }
 
+fn contract_amount(
+    item: &VerifiedInstrument,
+    book: &TermsBook,
+    at: UnixNanos,
+    price: i128,
+    units: i64,
+) -> anyhow::Result<i128> {
+    let manifest = &item.manifest;
+    let mapping = &manifest.mapping;
+    let terms = book.resolve(mapping.instrument, at, at)?;
+    anyhow::ensure!(
+        terms.id == item.terms_id
+            && terms.money.currency == Currency::RUB()
+            && terms.money.lot_size == Decimal::from(mapping.lot_size)
+            && terms.money.price_increment == item.min_price_increment
+            && mapping.lot_size > 0
+            && units % i64::from(mapping.lot_size) == 0
+            && manifest
+                .expected_activation
+                .is_some_and(|start| start <= at)
+            && manifest.expected_expiry.is_some_and(|end| at <= end)
+            && matches!(
+                (manifest.family, terms.money.quotation),
+                (InstrumentFamily::Future, QuoteConvention::Points { .. })
+                    | (InstrumentFamily::Option, QuoteConvention::CurrencyPerUnit)
+            ),
+        "unverified historical contract terms or lot"
+    );
+    Ok(terms
+        .money
+        .consideration(
+            Decimal::try_from_i128_with_scale(price, 9)?,
+            Decimal::from(units),
+            QuantityUnit::Native,
+        )?
+        .amount_nanos)
+}
+
+pub(crate) struct ContractHistory<'a> {
+    pub account: AccountId,
+    pub opened: UnixNanos,
+    pub instruments: &'a [VerifiedInstrument],
+    pub book: &'a TermsBook,
+}
+
+impl ContractHistory<'_> {
+    pub(crate) fn replay(
+        &self,
+        at: UnixNanos,
+        rows: Vec<Value>,
+    ) -> anyhow::Result<ReconciledSpotHistory> {
+        anyhow::ensure!(
+            !self.instruments.is_empty()
+                && self.instruments.iter().all(|v| matches!(
+                    v.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                )),
+            "expected a derivative-only account"
+        );
+        spot_ledger(
+            self.account.get_issuers_id(),
+            self.opened,
+            at,
+            rows,
+            self.instruments,
+            ReplayScope::Derivatives(self.book),
+        )
+    }
+
+    fn listing(&self, execution: &HistoricalSpotExecution) -> anyhow::Result<&VerifiedInstrument> {
+        self.instruments
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+            .context("missing historical derivative")
+    }
+
+    pub(crate) fn verify(
+        &self,
+        execution: &HistoricalSpotExecution,
+        row: &Value,
+        raw: Value,
+    ) -> anyhow::Result<HistoricalSpotOrder> {
+        let item = self.listing(execution)?;
+        anyhow::ensure!(
+            row["id"] == execution.operation_id
+                && integer(&raw["lotsRequested"])?
+                    .checked_mul(i64::from(item.manifest.mapping.lot_size))
+                    == Some(integer(&row["quantity"])?),
+            "derivative requested quantity mismatch"
+        );
+        let placed = verify_order_totals(execution, item, raw, false, false, Some(self.book))?;
+        anyhow::ensure!(
+            placed.placed_at >= self.opened,
+            "order predates account opening"
+        );
+        Ok(placed)
+    }
+
+    pub(crate) fn reports(
+        &self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        history
+            .opening_facts(self.account, |execution| {
+                let mapping = &self.listing(execution)?.manifest.mapping;
+                Ok((mapping.size_precision, mapping.price_precision))
+            })?
+            .into_iter()
+            .map(|(fact, _)| fact.into_final_report())
+            .collect()
+    }
+}
+
 fn clean_bond_quote(cash_nanos: i128, nominal: Decimal) -> anyhow::Result<i128> {
     let mut quote = Decimal::try_from_i128_with_scale(cash_nanos, 9)?
         .checked_mul(Decimal::from(100))
@@ -1348,7 +1487,7 @@ fn replay_spot_history(
     operations: Vec<Value>,
     inventory: &AccountObservation,
     instruments: &[VerifiedInstrument],
-    scope: ReplayScope,
+    scope: ReplayScope<'_>,
 ) -> anyhow::Result<ReconciledSpotHistory> {
     anyhow::ensure!(
         inventory.account == account,
@@ -1408,13 +1547,18 @@ fn spot_ledger(
     as_of: UnixNanos,
     operations: Vec<Value>,
     instruments: &[VerifiedInstrument],
-    scope: ReplayScope,
+    scope: ReplayScope<'_>,
 ) -> anyhow::Result<ReconciledSpotHistory> {
     let production = matches!(
         scope,
         ReplayScope::Production | ReplayScope::Delivery(_, Environment::Production)
     );
     let delivery = matches!(scope, ReplayScope::Delivery(..));
+    let contracts = match scope {
+        ReplayScope::Derivatives(book) => Some(book),
+        _ => None,
+    };
+    let mut margin = Vec::new();
     let mut operation_ids = HashSet::new();
     let mut trade_ids = HashSet::new();
     let mut fees = HashMap::new();
@@ -1443,7 +1587,7 @@ fn spot_ledger(
     let mut positions = HashMap::<_, Decimal>::new();
 
     for raw in operations {
-        let operation: Operation = serde_json::from_value(raw)?;
+        let operation = Operation::deserialize(&raw)?;
         let at = try_datetime_to_unix_nanos(operation.date)?;
         anyhow::ensure!(
             !operation.id.is_empty()
@@ -1454,10 +1598,23 @@ fn spot_ledger(
             "invalid spot history operation identity or time"
         );
         let payment = operation.payment.rub_nanos(false)?;
-        cash_nanos = cash_nanos
-            .checked_add(payment)
-            .context("history cash overflow")?;
+        let trade = matches!(
+            operation.kind.as_str(),
+            "OPERATION_TYPE_BUY" | "OPERATION_TYPE_SELL"
+        );
+        // Contract notional verifies the order. Only option premiums settle as principal.
+        if !(trade && contracts.is_some()) {
+            cash_nanos = cash_nanos
+                .checked_add(payment)
+                .context("history cash overflow")?;
+        }
         let side = match operation.kind.as_str() {
+            "OPERATION_TYPE_ACCRUING_VARMARGIN" | "OPERATION_TYPE_WRITING_OFF_VARMARGIN"
+                if contracts.is_some() =>
+            {
+                margin.push(raw);
+                continue;
+            }
             "OPERATION_TYPE_INPUT" | "OPERATION_TYPE_OUTPUT" if production => {
                 let deposit = operation.kind == "OPERATION_TYPE_INPUT";
                 anyhow::ensure!(
@@ -1575,7 +1732,12 @@ fn spot_ledger(
                 verified.manifest.family,
                 InstrumentFamily::Share | InstrumentFamily::Fund
             ) || bond_nominal.is_some()
-                || delivery && verified.manifest.family == InstrumentFamily::Currency,
+                || delivery && verified.manifest.family == InstrumentFamily::Currency
+                || contracts.is_some()
+                    && matches!(
+                        verified.manifest.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    ),
             "unsupported historical cash instrument"
         );
         anyhow::ensure!(
@@ -1594,7 +1756,15 @@ fn spot_ledger(
             let id = TradeId::new_checked(row.num)?;
             let at = try_datetime_to_unix_nanos(row.date)?;
             let qty = integer(&row.quantity)?;
-            let price = row.price.rub_nanos(false)?;
+            let price = if verified.manifest.family == InstrumentFamily::Future {
+                anyhow::ensure!(
+                    row.price.currency.eq_ignore_ascii_case("pt."),
+                    "missing futures point price"
+                );
+                row.price.value.decimal()?.mantissa()
+            } else {
+                row.price.rub_nanos(false)?
+            };
             anyhow::ensure!(
                 trade_ids.insert((verified.manifest.mapping.instrument, id))
                     && qty > 0
@@ -1605,12 +1775,15 @@ fn spot_ledger(
             units = units
                 .checked_add(qty)
                 .context("historical quantity overflow")?;
+            let amount = if let Some(book) = contracts {
+                contract_amount(verified, book, at, price, qty)?
+            } else {
+                i128::from(qty)
+                    .checked_mul(price)
+                    .context("historical notional overflow")?
+            };
             gross = gross
-                .checked_add(
-                    i128::from(qty)
-                        .checked_mul(price)
-                        .context("historical notional overflow")?,
-                )
+                .checked_add(amount)
                 .context("historical notional overflow")?;
             trades.push(HistoricalSpotTrade {
                 id,
@@ -1665,6 +1838,12 @@ fn spot_ledger(
                 && payment == if sell { consideration } else { -consideration },
             "historical trade totals disagree with broker operation"
         );
+
+        if contracts.is_some() && verified.manifest.family == InstrumentFamily::Option {
+            cash_nanos = cash_nanos
+                .checked_add(payment)
+                .context("option premium overflow")?;
+        }
         let aggregate_fee = match operation.commission {
             Some(commission) => commission.rub_nanos(true)?,
             // Replay verifies the cash ledger and matching debits. Production
@@ -1706,6 +1885,29 @@ fn spot_ledger(
         );
     }
     anyhow::ensure!(fees.is_empty(), "historical fee has no matching execution");
+
+    for row in margin {
+        let uid = row["instrumentUid"]
+            .as_str()
+            .context("missing margin identity")?;
+        let future = instruments
+            .values()
+            .find(|item| {
+                item.manifest.family == InstrumentFamily::Future
+                    && (uid.is_empty() || item.manifest.mapping.uid == uid)
+            })
+            .context("unverified margin instrument")?;
+        let first = executions
+            .iter()
+            .filter(|execution| {
+                let item = by_id[&execution.instrument_id];
+                item.family == InstrumentFamily::Future
+                    && (uid.is_empty() || item.mapping.uid == uid)
+            })
+            .flat_map(|execution| execution.trades.iter().map(|trade| trade.at))
+            .min();
+        crate::lifecycle::posting(future, &row, account, opened_at, as_of, first)?;
+    }
     positions.retain(|_, units| !units.is_zero());
 
     executions.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
@@ -2083,6 +2285,89 @@ mod tests {
                 .verify_retained_extension(&wrong_cash, &facts, &active)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future, "pt.", 2500, 997)]
+    #[case(InstrumentFamily::Option, "rub", 100, 897)]
+    fn derivative_history_checks_contract_amounts_and_preserves_quotes(
+        #[case] family: InstrumentFamily,
+        #[case] currency: &str,
+        #[case] gross: i64,
+        #[case] cash: i128,
+    ) {
+        let (start, end, mut item, _, mut rows) = spot_fixture();
+        let (_, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = item.manifest.mapping.instrument;
+        terms.money.lot_size = Decimal::from(10);
+        terms.money.quotation = if family == InstrumentFamily::Future {
+            QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            }
+        } else {
+            QuoteConvention::CurrencyPerUnit
+        };
+        item.manifest.family = family;
+        item.manifest.expected_activation = Some(start);
+        item.manifest.expected_expiry = Some(end);
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let scope = ContractHistory {
+            account: AccountId::from("TBANK_SANDBOX-account"),
+            opened: start,
+            instruments: std::slice::from_ref(&item),
+            book: &book,
+        };
+        rows[1]["payment"]["units"] = json!((-gross).to_string());
+        rows[1]["tradesInfo"]["trades"][0]["price"]["currency"] = json!(currency);
+        let mut history = scope.replay(end, rows.clone()).unwrap();
+        assert_eq!(history.cash_nanos, cash * 1_000_000_000);
+        assert!(scope.reports(&history).is_err());
+        let execution = &history.executions[0];
+        let mut raw = json!({
+            "orderId":"buy", "orderRequestId":"request", "instrumentUid":"share",
+            "orderDate":"2026-01-02T09:59:59Z", "orderType":"ORDER_TYPE_LIMIT",
+            "direction":"ORDER_DIRECTION_BUY", "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested":"1", "lotsExecuted":"1", "stages":[],
+            "executedOrderPrice":{"currency":"rub","units":gross.to_string()},
+            "executedCommission":{"currency":"rub","units":"3"}
+        });
+        let order = scope.verify(execution, &rows[1], raw.clone()).unwrap();
+        history.orders.insert("buy".into(), order);
+        let fills = scope.reports(&history).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].last_px.as_decimal(), Decimal::TEN);
+        assert_eq!(fills[0].last_qty.as_decimal(), Decimal::TEN);
+        assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
+        raw["stages"] = json!([{"tradeId":"trade","quantity":"1","executionTime":"2026-01-02T10:00:00Z",
+            "price":{"currency":currency,"units":"11"}}]);
+        assert!(scope.verify(execution, &rows[1], raw.clone()).is_err());
+        raw["stages"] = json!([]);
+        raw["executedOrderPrice"]["units"] = json!("99");
+        assert!(scope.verify(execution, &rows[1], raw).is_err());
+        assert!(scope.replay(end, rows[..2].to_vec()).is_err());
+        let mut wrong = rows.clone();
+        wrong[1]["payment"]["units"] = json!("-99");
+        assert!(scope.replay(end, wrong).is_err());
+        let mut wrong = rows.clone();
+        wrong[1]["tradesInfo"]["trades"][0]["price"]["currency"] = json!("usd");
+        assert!(scope.replay(end, wrong).is_err());
+
+        let mut margin = rows[0].clone();
+        margin["id"] = json!("margin");
+        margin["type"] = json!("OPERATION_TYPE_WRITING_OFF_VARMARGIN");
+        margin["payment"]["units"] = json!("-8");
+        margin["instrumentUid"] = json!("share");
+        rows.push(margin);
+        assert!(scope.replay(end, rows.clone()).is_err());
+        rows[3]["date"] = json!("2026-01-02T12:00:00Z");
+        let later = scope.replay(end, rows);
+        if family == InstrumentFamily::Future {
+            let later = later.unwrap();
+            assert_eq!(later.cash_nanos, (cash - 8) * 1_000_000_000);
+            assert!(history.verify_replay(&later).is_err());
+        } else {
+            assert!(later.is_err());
+        }
     }
 
     fn spot_fixture() -> (

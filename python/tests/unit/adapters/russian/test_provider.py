@@ -1679,6 +1679,30 @@ async def test_delivery_orders_check_entire_selection_before_broker_io() -> None
 
 
 @pytest.mark.asyncio
+async def test_derivative_fill_reports_require_sandbox_and_bounded_history() -> None:
+    """
+    Reject unsupported environments and unbounded derivative history before I/O.
+    """
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["future", future]]), 100)
+    production = TBankHistoryClient("production", "test-token")
+    with pytest.raises(RuntimeError, match="requires sandbox"):
+        await production.derivative_fill_reports("account", provider)
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+
+    for age, pages in [(0, 1), (120_000_000_001, 1), (1, 0), (1, 101)]:
+        with pytest.raises(RuntimeError, match="history budget"):
+            await sandbox.derivative_fill_reports(
+                "account",
+                provider,
+                max_age_ns=age,
+                max_pages=pages,
+            )
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await sandbox.derivative_fill_reports("../other", provider)
+
+
+@pytest.mark.asyncio
 async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
     """
     Reject incompatible account inventories before requesting broker data.

@@ -3278,6 +3278,20 @@ positions and unconfirmed collateral prevent the snapshot. For held
 futures, both withdrawal observations must confirm the complete RUB
 block as collateral. The balance counts this amount once within total RUB.
 
+On a quiet sandbox account holding only derivatives, use
+`TBankClient::derivative_fill_reports` in Rust or
+`await client.derivative_fill_reports(account, provider)` in Python to read
+native fills without a local order journal. Restore the original provider
+snapshot covering every trade, including closed positions. Each positive
+quote requires verified terms published by execution time. Futures quotes
+stay in points. The RUB wallet includes deposits, commissions, option
+premiums and posted variation margin. Two reads must agree on operations,
+cash, holdings and collateral. Missing broker orders, unsupported transfers,
+expiration postings or conflicting contract definitions prevent recovery.
+Closed contracts remain eligible if the broker still confirms their original
+identity and terms. The query leaves order ownership and the local journal
+unchanged.
+
 Use `TBankClient::derivative_account_state` or the corresponding Python
 method when you need the native account event alongside the positions.
 

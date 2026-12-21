@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_core::{Params, UUID4};
-use nautilus_model::{enums::AccountType, events::AccountState};
+use nautilus_model::{enums::AccountType, events::AccountState, financial::TermsBook};
 
 use super::*;
 
@@ -47,6 +47,27 @@ pub(super) fn inventory_selection(
         "no account instruments or requested listings"
     );
     Ok(selected)
+}
+
+// Compare the entire operation set, including fee and margin posting IDs.
+// Cursor values describe pagination and can change between requests.
+fn contract_operations(rows: Vec<Value>) -> anyhow::Result<BTreeMap<String, Value>> {
+    let mut result = BTreeMap::new();
+
+    for mut row in rows {
+        row.as_object_mut()
+            .context("invalid derivative operation")?
+            .remove("cursor");
+        let id = row["id"]
+            .as_str()
+            .context("missing derivative operation ID")?
+            .to_owned();
+        anyhow::ensure!(
+            !id.is_empty() && result.insert(id, row).is_none(),
+            "invalid or duplicate derivative operation"
+        );
+    }
+    Ok(result)
 }
 
 impl TBankClient {
@@ -117,6 +138,99 @@ impl TBankClient {
         })
         .await
         .context("derivative account observation timed out")?
+    }
+
+    /// Recover sandbox futures and option fills from account opening without a local journal.
+    /// Requires a quiet derivatives-only account and original listings covering all trades.
+    /// Futures principal never enters the wallet. Expirations and transfers are unsupported.
+    ///
+    /// # Errors
+    /// Returns an error if history is incomplete, holdings change or order evidence conflicts.
+    pub async fn derivative_fill_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let id = self.scoped_account(account)?;
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "derivative fill history requires sandbox"
+        );
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
+            "invalid derivative history budget"
+        );
+        universe.check_position_scope()?;
+        universe.check_derivative_inventory()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let access = self.account_access(account).await?;
+            let opened = access
+                .opened_at
+                .context("missing derivative account opening time")?;
+            let verified = universe.verify_all(self).await?;
+            let book = TermsBook::new(universe.execution_terms(&verified, now())?)?;
+            let scope = history_recovery::ContractHistory {
+                account: id,
+                opened,
+                instruments: &verified,
+                book: &book,
+            };
+            self.require_quiet_derivative_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let left = self.account_withdrawal(account).await?;
+            let at = now();
+            let rows =
+                reconciliation::account_operations(self, account, opened, at, max_pages).await?;
+            let operations = contract_operations(rows)?;
+            let mut history = scope.replay(at, operations.values().cloned().collect())?;
+
+            for execution in &history.executions {
+                let query = execution.order_query(account, self.environment())?;
+                let raw = self.order_state(query).await?;
+                let row = operations
+                    .get(&execution.operation_id)
+                    .context("missing derivative operation")?;
+                let order = scope.verify(execution, row, raw)?;
+                history.orders.insert(execution.operation_id.clone(), order);
+            }
+            let end = now();
+            let rows =
+                reconciliation::account_operations(self, account, opened, end, max_pages).await?;
+            anyhow::ensure!(
+                operations == contract_operations(rows)?,
+                "derivative operations changed during recovery"
+            );
+            let after = self.account_observation(account, &verified).await?;
+            let right = self.account_withdrawal(account).await?;
+            self.require_quiet_derivative_account(account).await?;
+            let last = self.account_access(account).await?;
+            let as_of = now();
+            access.window.validate(as_of, max_age_ns, max_age_ns)?;
+            last.window.validate(as_of, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                access.opened_at == last.opened_at
+                    && access.full_access == last.full_access
+                    && left.window.received_at <= at
+                    && at <= end
+                    && end <= after.positions_window.started_at,
+                "derivative access or chronology changed"
+            );
+            before.verify_convergence(&after, as_of, max_age_ns, max_age_ns)?;
+            let balance = before.derivative_balance(&verified, &left, as_of, max_age_ns)?;
+            anyhow::ensure!(
+                balance == after.derivative_balance(&verified, &right, as_of, max_age_ns)?
+                    && balance.total.as_decimal()
+                        == Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
+                "derivative cash history or collateral mismatch"
+            );
+            after.verify_positions(&history.positions)?;
+            history.as_of = as_of;
+            scope.reports(&history)
+        })
+        .await
+        .context("derivative fill history timed out")?
     }
 
     pub(crate) async fn derivative_observations(
@@ -246,6 +360,22 @@ impl AccountObservation {
 mod tests {
     use super::*;
     use crate::accounts::tests::window;
+
+    #[rstest::rstest]
+    fn contract_operations_preserve_fee_identity_across_pages() {
+        let fee = json!({"id":"fee","parentOperationId":"buy","cursor":"first"});
+        let buy = json!({"id":"buy"});
+        let original = contract_operations(vec![fee.clone(), buy.clone()]).unwrap();
+        let mut next = fee.clone();
+        next["cursor"] = json!("next");
+        assert_eq!(
+            original,
+            contract_operations(vec![buy.clone(), next.clone()]).unwrap()
+        );
+        next["id"] = json!("changed");
+        assert_ne!(original, contract_operations(vec![buy, next]).unwrap());
+        assert!(contract_operations(vec![fee.clone(), fee]).is_err());
+    }
 
     #[rstest::rstest]
     fn account_discovery_preserves_request_order_and_rejects_conflicting_listings() {
