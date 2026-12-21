@@ -50,7 +50,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    class_recovery::{ClassCut, ClassRefresh, ClassReservation, ClassScope, clock},
+    class_recovery::{ClassCut, ClassRefresh, ClassScope, WorkingReservations, clock},
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
@@ -1751,7 +1751,11 @@ impl ExecutionClient for ClassExecutionClient {
             );
             let inventory = self
                 .client
-                .class_observation(owner.journal().account(), verified, ClassReservation::None)
+                .class_observation(
+                    owner.journal().account(),
+                    verified,
+                    &WorkingReservations::default(),
+                )
                 .await?;
             anyhow::ensure!(
                 inventory.holdings.is_empty()
@@ -2473,23 +2477,23 @@ fn verify_amendment_members(
 }
 
 // Different delivery assets share the RUB budget, but never lot counts or title.
-fn delivery_buy_peer<'a>(
+fn delivery_peer<'a>(
     scope: Option<&'a ClassScope>,
     order: &PreparedOrder,
     peer: &PreparedOrder,
 ) -> anyhow::Result<&'a VerifiedInstrument> {
-    let scope = scope.context("unscoped working purchase")?;
+    let scope = scope.context("unscoped working delivery order")?;
     let item = scope.listing(peer.instrument())?;
     anyhow::ensure!(
         !scope.delivery_scope.is_empty()
             && scope.instrument() == order.instrument()
-            && order.side() == OrderSide::Buy
+            && matches!(order.side(), OrderSide::Buy | OrderSide::Sell)
             && order.short_strategy.is_none()
-            && peer.side() == OrderSide::Buy
+            && peer.side() == order.side()
             && peer.short_strategy.is_none()
             && peer.terms_id() == item.terms_id
             && peer.uid() == item.manifest.mapping.uid,
-        "incompatible working delivery purchase"
+        "incompatible working delivery order"
     );
     Ok(item)
 }
@@ -2538,7 +2542,7 @@ fn verify_class_peers(
             .context("missing working class peer")?;
 
         if prior.instrument() != order.instrument() {
-            delivery_buy_peer(delivery_scope, order, prior)?;
+            delivery_peer(delivery_scope, order, prior)?;
         }
         anyhow::ensure!(
             pending.remove(&request)
@@ -2588,7 +2592,7 @@ fn verify_class_peers(
             anyhow::ensure!(complete, "class peer fill not applied to native order");
         }
 
-        if order.side() == OrderSide::Sell {
+        if order.side() == OrderSide::Sell && peer.instrument_id() == order.instrument() {
             reserved = reserved
                 .checked_add(peer.leaves_qty().as_decimal())
                 .context("class sale reservation overflow")?;
@@ -2917,8 +2921,8 @@ fn verify_pending_cash(
             if peer.instrument() != order.instrument() {
                 let scope = funding
                     .delivery_scope
-                    .context("unscoped working purchase")?;
-                let item = delivery_buy_peer(Some(scope), order, peer)?;
+                    .context("unscoped working delivery order")?;
+                let item = delivery_peer(Some(scope), order, peer)?;
                 let dated = scope.book.resolve(
                     peer.instrument(),
                     peer.prepared_at(),
@@ -6216,7 +6220,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn concurrent_delivery_buys_use_each_contract_quote_nominal() {
+    fn concurrent_delivery_orders_use_each_contract_quote_nominal(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -6229,7 +6235,7 @@ mod tests {
         };
         let mut items = Vec::new();
         let mut terms = Vec::new();
-        let mut buys = Vec::new();
+        let mut orders = Vec::new();
 
         for (symbol, code, lots, nominal, price) in [
             ("GLDRUB_TOM-CETS.MOEX", "xau", 1_u32, 1_i64, 9000_i64),
@@ -6249,14 +6255,14 @@ mod tests {
             dated.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
                 quote_nominal: Decimal::from(nominal),
             };
-            buys.push(
+            orders.push(
                 PreparedOrder::prepare(
                     "account",
                     UUID4::new(),
                     ClientOrderId::from(code),
                     &item,
                     &dated,
-                    OrderSide::Buy,
+                    side,
                     OrderInstruction::LimitDay,
                     Decimal::from(lots),
                     Some(Decimal::from(price)),
@@ -6269,12 +6275,13 @@ mod tests {
             items.push(item);
         }
         let dir = tempfile::tempdir().unwrap();
-        let mut journal = OrderJournal::create(&dir.path().join("buys.jsonl"), "account").unwrap();
+        let mut journal =
+            OrderJournal::create(&dir.path().join("orders.jsonl"), "account").unwrap();
         crate::recovery::tests::retain_cash_baseline(&mut journal);
-        journal.admit_submit(buys[1].clone()).unwrap();
+        journal.admit_submit(orders[1].clone()).unwrap();
         journal
             .observe(BrokerOrderObservation {
-                request_id: buys[1].request_id(),
+                request_id: orders[1].request_id(),
                 venue_order_id: "venue".into(),
                 status: BrokerOrderStatus::New,
                 lots_requested: 1,
@@ -6295,18 +6302,18 @@ mod tests {
             max_pages: 1,
         };
         drop(journal);
-        let journal = OrderJournal::reopen(&dir.path().join("buys.jsonl"), "account").unwrap();
+        let journal = OrderJournal::reopen(&dir.path().join("orders.jsonl"), "account").unwrap();
         let account = AccountId::from("TBANK_SANDBOX-account");
         let report = reports::order_report(
             account,
-            &buys[1],
-            journal.latest(buys[1].request_id()).unwrap(),
+            &orders[1],
+            journal.latest(orders[1].request_id()).unwrap(),
         )
         .unwrap();
         let mut peer = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(buys[1].instrument())
-            .client_order_id(buys[1].client_order_id())
-            .side(OrderSide::Buy)
+            .instrument_id(orders[1].instrument())
+            .client_order_id(orders[1].client_order_id())
+            .side(side)
             .quantity(report.quantity)
             .price(report.price.unwrap())
             .time_in_force(TimeInForce::Day)
@@ -6319,29 +6326,37 @@ mod tests {
             report.venue_order_id,
         ))
         .unwrap();
-        let verify = |selected: Option<&ClassScope>, row: OrderStatusReport| {
+        let verify = |selected: Option<&ClassScope>, row: OrderStatusReport, holdings| {
             verify_class_peers(
                 &journal,
                 peer.trader_id(),
-                &buys[0],
+                &orders[0],
                 std::slice::from_ref(&peer),
                 &[],
                 (&[row], &[]),
-                Decimal::ZERO,
+                holdings,
                 selected,
             )
         };
-        verify(Some(&scope), report.clone()).unwrap();
-        assert!(verify(None, report.clone()).is_err());
+        verify(Some(&scope), report.clone(), Decimal::ONE).unwrap();
+        assert!(verify(None, report.clone(), Decimal::ONE).is_err());
         let mut wrong = scope.clone();
         Arc::make_mut(&mut wrong.delivery_scope)[1]
             .manifest
             .mapping
             .uid = "other".into();
-        assert!(verify(Some(&wrong), report.clone()).is_err());
+        assert!(verify(Some(&wrong), report.clone(), Decimal::ONE).is_err());
+        assert_eq!(
+            verify(Some(&scope), report.clone(), Decimal::ZERO).is_ok(),
+            side == OrderSide::Buy
+        );
         let mut mismatch = report;
-        mismatch.instrument_id = buys[0].instrument();
-        assert!(verify(Some(&scope), mismatch).is_err());
+        mismatch.instrument_id = orders[0].instrument();
+        assert!(verify(Some(&scope), mismatch, Decimal::ONE).is_err());
+
+        if side == OrderSide::Sell {
+            return;
+        }
         let check = |free: Decimal, delivery_scope| {
             let rub = |v| Money::from_decimal_exact(v, Currency::RUB()).unwrap();
             let held = Decimal::from(2000);
@@ -6353,15 +6368,15 @@ mod tests {
                 holdings: Decimal::ZERO,
                 margin_per_lot: None,
             };
-            verify_group_cash(&journal, None, &buys[0], &items[0], &terms[0], &funding)
+            verify_group_cash(&journal, None, &orders[0], &items[0], &terms[0], &funding)
         };
         let free = Decimal::new(90055, 1);
         check(free, Some(&scope)).unwrap();
         assert!(check(free - Decimal::new(1, 9), Some(&scope)).is_err());
         assert!(check(free, None).is_err());
         let mut journal = journal;
-        let target = buys[0].request_id();
-        journal.admit_submit(buys[0].clone()).unwrap();
+        let target = orders[0].request_id();
+        journal.admit_submit(orders[0].clone()).unwrap();
         journal
             .observe(BrokerOrderObservation {
                 request_id: target,
@@ -6378,7 +6393,7 @@ mod tests {
         let revised = PreparedOrder::prepare(
             "account",
             UUID4::new(),
-            buys[0].client_order_id(),
+            orders[0].client_order_id(),
             &items[0],
             &terms[0],
             OrderSide::Buy,
@@ -6392,7 +6407,7 @@ mod tests {
         let mut single = scope.clone();
         single.delivery_scope = Arc::default();
         assert!(amendment::verify_replacement_group(&journal, target, &revised, &single).is_err());
-        let other = scope.select(buys[1].instrument()).unwrap();
+        let other = scope.select(orders[1].instrument()).unwrap();
         assert!(amendment::verify_replacement_group(&journal, target, &revised, &other).is_err());
         assert!(amendment::verify_replacement_group(&journal, target, &revised, &wrong).is_err());
         amendment::verify_replacement_group(&journal, target, &revised, &scope).unwrap();
@@ -6400,8 +6415,8 @@ mod tests {
             .admit_class_replace(target, revised.clone())
             .unwrap();
         drop(journal);
-        let reopened = OrderJournal::reopen(&dir.path().join("buys.jsonl"), "account").unwrap();
-        assert!(reopened.pending().contains(&buys[1].request_id()));
+        let reopened = OrderJournal::reopen(&dir.path().join("orders.jsonl"), "account").unwrap();
+        assert!(reopened.pending().contains(&orders[1].request_id()));
         assert!(reopened.order(revised.request_id()).is_some());
     }
 

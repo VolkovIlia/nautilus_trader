@@ -213,20 +213,22 @@ impl ListSync {
 
 // A worker holds the sole command permit through the whole burst. Closing
 // under the same lock as enqueue prevents losing a command when it exits.
-type WaitingBuy = (Arc<SubmitOrder>, Arc<ListAdmission>);
-type WaitingBuys = Mutex<Option<VecDeque<WaitingBuy>>>;
+type WaitingOrder = (Arc<SubmitOrder>, Arc<ListAdmission>);
+type WaitingOrders = Mutex<Option<VecDeque<WaitingOrder>>>;
 
 #[derive(Debug)]
-struct BuyRegistration {
+struct DeliveryRegistration {
+    side: OrderSide,
     strategy: StrategyId,
     client_order: ClientOrderId,
     command: UUID4,
     cancellation: ActiveList,
 }
 
-impl BuyRegistration {
+impl DeliveryRegistration {
     fn new(cmd: &SubmitOrder) -> Self {
         Self {
+            side: cmd.order_init.order_side,
             strategy: cmd.strategy_id,
             client_order: cmd.client_order_id,
             command: cmd.command_id,
@@ -237,21 +239,21 @@ impl BuyRegistration {
 
 #[derive(Debug, Default)]
 pub(super) struct DeliveryQueue {
-    waiting: RefCell<Weak<WaitingBuys>>,
-    cancellations: RefCell<HashMap<InstrumentId, BuyRegistration>>,
+    waiting: RefCell<Weak<WaitingOrders>>,
+    cancellations: RefCell<HashMap<InstrumentId, DeliveryRegistration>>,
 }
 
 impl DeliveryQueue {
     fn start(
         &self,
         first: &Arc<SubmitOrder>,
-    ) -> anyhow::Result<(Arc<WaitingBuys>, Arc<ListAdmission>)> {
+    ) -> anyhow::Result<(Arc<WaitingOrders>, Arc<ListAdmission>)> {
         let waiting = Arc::new(Mutex::new(Some(VecDeque::new())));
         let mut cancellations = self.cancellations.borrow_mut();
         cancellations.clear();
         let active = cancellations
             .entry(first.instrument_id)
-            .or_insert_with(|| BuyRegistration::new(first))
+            .or_insert_with(|| DeliveryRegistration::new(first))
             .cancellation
             .register(std::slice::from_ref(first))?;
         *self.waiting.borrow_mut() = Arc::downgrade(&waiting);
@@ -274,13 +276,14 @@ impl DeliveryQueue {
                 && cancellations
                     .values()
                     .all(|prior| prior.strategy == cmd.strategy_id
+                        && prior.side == cmd.order_init.order_side
                         && prior.client_order != cmd.client_order_id
                         && prior.command != cmd.command_id),
             "duplicate delivery listing or incompatible submission"
         );
         let active = cancellations
             .entry(cmd.instrument_id)
-            .or_insert_with(|| BuyRegistration::new(&cmd))
+            .or_insert_with(|| DeliveryRegistration::new(&cmd))
             .cancellation
             .register(std::slice::from_ref(&cmd))?;
         queue.push_back((cmd, active));
@@ -316,10 +319,10 @@ impl DeliveryQueue {
     }
 }
 
-fn next_buy(
-    waiting: &WaitingBuys,
+fn next_order(
+    waiting: &WaitingOrders,
     success: bool,
-) -> Result<Option<WaitingBuy>, Vec<Arc<SubmitOrder>>> {
+) -> Result<Option<WaitingOrder>, Vec<Arc<SubmitOrder>>> {
     let mut slot = waiting
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -387,7 +390,7 @@ impl ClassExecutionClient {
             && !self.scope.delivery_scope.is_empty()
             && cmd.position_id.is_none()
             && cmd.order_init.order_list_id.is_none()
-            && cmd.order_init.order_side == OrderSide::Buy
+            && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)
             && cmd.order_init.exec_algorithm_id.is_none()
             && cmd.order_init.trigger_instrument_id.is_none()
             && check_waiting(&cache, self.id, cmd).is_ok();
@@ -489,7 +492,7 @@ impl ClassExecutionClient {
 
             if let Some(waiting) = waiting {
                 batch
-                    .run_buys(&mut owner, waiting, Arc::clone(&commands[0]), snapshot)
+                    .run_queue(&mut owner, waiting, Arc::clone(&commands[0]), snapshot)
                     .await;
             } else {
                 Box::pin(batch.run(&mut owner, commands, snapshot, release_id, entry)).await;
@@ -544,10 +547,10 @@ impl Batch {
         }
     }
 
-    async fn run_buys(
+    async fn run_queue(
         &mut self,
         owner: &mut SandboxOrderClient,
-        waiting: Arc<WaitingBuys>,
+        waiting: Arc<WaitingOrders>,
         mut prior: Arc<SubmitOrder>,
         snapshot: Snapshot,
     ) {
@@ -555,7 +558,7 @@ impl Batch {
             Box::pin(self.run(owner, vec![Arc::clone(&prior)], snapshot, None, None)).await;
 
         loop {
-            let (next, active) = match next_buy(&waiting, success) {
+            let (next, active) = match next_order(&waiting, success) {
                 Ok(Some(item)) => item,
                 Ok(None) => return,
                 Err(tail) => {
@@ -820,12 +823,17 @@ mod tests {
         order_list::undispatched_members,
     };
 
-    fn delivery_buy(cache: &mut Cache, symbol: &str, tif: TimeInForce) -> Arc<SubmitOrder> {
+    fn delivery_order(
+        cache: &mut Cache,
+        symbol: &str,
+        tif: TimeInForce,
+        side: OrderSide,
+    ) -> Arc<SubmitOrder> {
         let client = ClientId::from("TBANK");
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from(symbol))
             .client_order_id(ClientOrderId::from(symbol))
-            .side(OrderSide::Buy)
+            .side(side)
             .time_in_force(tif)
             .quantity(Quantity::from(1))
             .price(Price::from("100.00"))
@@ -845,14 +853,22 @@ mod tests {
     #[rstest::rstest]
     fn delivery_queue_closes_on_failed_predecessor_and_rejects_late_arrivals(
         #[values(true, false)] success: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         let mut cache = Cache::default();
-        let first = delivery_buy(&mut cache, "GLD.MOEX", TimeInForce::Day);
-        let second = delivery_buy(&mut cache, "CNY.MOEX", TimeInForce::Day);
-        let third = delivery_buy(&mut cache, "KZT.MOEX", TimeInForce::Day);
+        let first = delivery_order(&mut cache, "GLD.MOEX", TimeInForce::Day, side);
+        let second = delivery_order(&mut cache, "CNY.MOEX", TimeInForce::Day, side);
+        let third = delivery_order(&mut cache, "KZT.MOEX", TimeInForce::Day, side);
         let queue = DeliveryQueue::default();
         let (waiting, _active) = queue.start(&first).unwrap();
         assert!(queue.enqueue(Arc::clone(&first)).is_err());
+        let mut wrong = second.as_ref().clone();
+        wrong.order_init.order_side = if side == OrderSide::Buy {
+            OrderSide::Sell
+        } else {
+            OrderSide::Buy
+        };
+        assert!(queue.enqueue(Arc::new(wrong)).is_err());
         let mut wrong = second.as_ref().clone();
         wrong.strategy_id = StrategyId::from("OTHER-001");
         assert!(queue.enqueue(Arc::new(wrong)).is_err());
@@ -863,17 +879,17 @@ mod tests {
         queue.enqueue(Arc::clone(&third)).unwrap();
         if success {
             for cmd in [&second, &third] {
-                let (next, _) = next_buy(&waiting, true).unwrap().unwrap();
+                let (next, _) = next_order(&waiting, true).unwrap().unwrap();
                 assert!(Arc::ptr_eq(&next, cmd));
             }
-            assert!(next_buy(&waiting, true).unwrap().is_none());
+            assert!(next_order(&waiting, true).unwrap().is_none());
         } else {
-            let denied = next_buy(&waiting, false).unwrap_err();
+            let denied = next_order(&waiting, false).unwrap_err();
             assert_eq!(denied.len(), 2);
             assert!(Arc::ptr_eq(&denied[0], &second));
             assert!(Arc::ptr_eq(&denied[1], &third));
         }
-        let late = delivery_buy(&mut cache, "SLV.MOEX", TimeInForce::Day);
+        let late = delivery_order(&mut cache, "SLV.MOEX", TimeInForce::Day, side);
         assert!(queue.enqueue(late).is_err());
     }
 
@@ -884,13 +900,13 @@ mod tests {
         #[values(false, true)] admitted: bool,
     ) {
         let mut cache = Cache::default();
-        let first = delivery_buy(&mut cache, "GLD.MOEX", tif);
-        let second = delivery_buy(&mut cache, "CNY.MOEX", tif);
+        let first = delivery_order(&mut cache, "GLD.MOEX", tif, OrderSide::Buy);
+        let second = delivery_order(&mut cache, "CNY.MOEX", tif, OrderSide::Buy);
         let client = ClientId::from("TBANK");
         let queue = DeliveryQueue::default();
         let (waiting, _active) = queue.start(&first).unwrap();
         queue.enqueue(Arc::clone(&second)).unwrap();
-        let (cmd, permit) = next_buy(&waiting, true).unwrap().unwrap();
+        let (cmd, permit) = next_order(&waiting, true).unwrap().unwrap();
         let cancel = CancelOrder::new(
             cmd.trader_id,
             Some(client),

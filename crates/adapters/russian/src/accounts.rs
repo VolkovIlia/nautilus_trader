@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    class_recovery::ClassReservation,
+    class_recovery::{ClassReservation, WorkingReservations},
     common::segment,
     history_recovery,
     provider::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument},
@@ -600,7 +600,7 @@ pub(crate) fn decode_scoped(
     portfolio: Value,
     verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow),
-    class: Option<ClassReservation>,
+    class: Option<&WorkingReservations>,
 ) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let valuation = CashValuation::deserialize(&portfolio).ok();
@@ -637,7 +637,10 @@ pub(crate) fn decode_scoped(
         && verified
             .iter()
             .any(|item| item.manifest.family == InstrumentFamily::Currency);
-    let reservation = class.unwrap_or_default();
+    let reservation = class.map_or_else(ClassReservation::default, |group| group.single);
+    let sales = class
+        .map(|group| &group.sales)
+        .filter(|sales| !sales.is_empty());
     let mut holdings = Vec::new();
     let mut seen_uid = HashSet::new();
     let mut seen_position = HashSet::new();
@@ -748,7 +751,7 @@ pub(crate) fn decode_scoped(
             // A read-only position query can prove a blocked quantity from
             // both inventories, but cannot attribute it to a working order.
             // Class execution still requires the journal reservation below.
-            if class.is_none()
+            if (class.is_none() || sales.is_some())
                 && let Some(item) = by_uid.get(row.instrument_uid.as_str())
                 && item.manifest.family == InstrumentFamily::Currency
             {
@@ -803,7 +806,8 @@ pub(crate) fn decode_scoped(
                                             | ClassReservation::Short { .. }
                                             | ClassReservation::Deliver { .. }
                                     ) || money.len() == 1 && blocked_money.len() == 1
-                                        || read_delivery),
+                                        || read_delivery
+                                        || sales.is_some()),
                                 "blocked portfolio currency lacks one scoped RUB wallet"
                             );
                             (Currency::RUB(), &mut rub_reservation_matched, 1)
@@ -955,7 +959,52 @@ pub(crate) fn decode_scoped(
         bond_marks: HashMap::new(),
     };
 
-    if class.is_some() && verified.len() > 1 {
+    if let Some(sales) = sales {
+        anyhow::ensure!(
+            verified.len() > 1
+                && observation.holdings.is_empty()
+                && matches!(reservation, ClassReservation::None),
+            "invalid delivery sale scope"
+        );
+        observation.delivery_positions(verified)?;
+        let mut fees = 0_i128;
+
+        for (&currency, sale) in sales {
+            let ClassReservation::Deliver {
+                asset,
+                amount_nanos,
+                commission_nanos,
+            } = *sale
+            else {
+                anyhow::bail!("invalid delivery reservation");
+            };
+            anyhow::ensure!(
+                currency == asset
+                    && currency != Currency::RUB()
+                    && amount_nanos > 0
+                    && commission_nanos > 0
+                    && observation
+                        .blocked_money
+                        .iter()
+                        .any(|row| row.currency == asset && row.amount_nanos == amount_nanos),
+                "delivery asset reservation mismatch"
+            );
+            fees = fees
+                .checked_add(commission_nanos)
+                .context("delivery fee overflow")?;
+        }
+        anyhow::ensure!(
+            rub_reservation_matched
+                && observation.blocked_money.iter().all(|row| {
+                    if row.currency == Currency::RUB() {
+                        row.amount_nanos == fees
+                    } else {
+                        row.amount_nanos == 0 || sales.contains_key(&row.currency)
+                    }
+                }),
+            "unexplained delivery reservation"
+        );
+    } else if class.is_some() && verified.len() > 1 {
         observation.delivery_positions(verified)?;
         let locked = observation
             .blocked_money
@@ -1909,7 +1958,7 @@ impl TBankClient {
         &self,
         account: &str,
         verified: &[VerifiedInstrument],
-        reservation: ClassReservation,
+        reservation: &WorkingReservations,
     ) -> anyhow::Result<AccountObservation> {
         anyhow::ensure!(
             self.environment() == crate::tbank::Environment::Sandbox && !verified.is_empty(),
@@ -1923,7 +1972,7 @@ impl TBankClient {
         &self,
         account: &str,
         verified: &[VerifiedInstrument],
-        class: Option<ClassReservation>,
+        class: Option<&WorkingReservations>,
     ) -> anyhow::Result<AccountObservation> {
         segment(account)?;
         let (service, positions_method, portfolio_method) = match self.environment() {
@@ -2045,7 +2094,7 @@ mod tests {
                 portfolio.clone(),
                 std::slice::from_ref(instrument),
                 (window(1, 2), window(2, 3)),
-                Some(ClassReservation::None),
+                Some(&WorkingReservations::default()),
             )
         };
         read(&positions, &portfolio, &verified).unwrap();
@@ -2109,7 +2158,7 @@ mod tests {
             ]}),
             &[verified],
             (window(1, 2), window(2, 3)),
-            Some(ClassReservation::None),
+            Some(&WorkingReservations::default()),
         )
         .unwrap();
         let metal = observation

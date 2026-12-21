@@ -494,6 +494,40 @@ impl ClassReservation {
     }
 }
 
+// A single-instrument scope retains the original reservation rules. In a
+// delivery portfolio only sales can lock several distinct asset wallets.
+#[derive(Debug, Default)]
+pub(crate) struct WorkingReservations {
+    pub single: ClassReservation,
+    pub sales: HashMap<Currency, ClassReservation>,
+}
+
+impl From<ClassReservation> for WorkingReservations {
+    fn from(single: ClassReservation) -> Self {
+        Self {
+            single,
+            ..Self::default()
+        }
+    }
+}
+
+impl WorkingReservations {
+    fn add(&mut self, next: ClassReservation, portfolio: bool) -> anyhow::Result<()> {
+        if portfolio && let ClassReservation::Deliver { asset, .. } = next {
+            anyhow::ensure!(
+                matches!(self.single, ClassReservation::None),
+                "mixed delivery sides"
+            );
+            let prior = self.sales.entry(asset).or_default();
+            *prior = prior.combine(next)?;
+        } else {
+            anyhow::ensure!(self.sales.is_empty(), "mixed delivery sides");
+            self.single = self.single.combine(next)?;
+        }
+        Ok(())
+    }
+}
+
 impl ClassScope {
     pub(crate) fn validate_instruments(
         instruments: &[VerifiedInstrument],
@@ -709,12 +743,12 @@ impl ClassScope {
         owner: &mut SandboxOrderClient,
         active: &HashSet<String>,
     ) -> anyhow::Result<(
-        ClassReservation,
+        WorkingReservations,
         HashMap<UUID4, crate::orders::BrokerOrderObservation>,
     )> {
         let requests = Self::working_requests(owner.journal(), active)?;
         let mut observed = HashMap::new();
-        let mut reservation = ClassReservation::None;
+        let mut reservation = WorkingReservations::default();
         let mut current = self.clone();
         let mut margin = None;
 
@@ -755,11 +789,10 @@ impl ClassScope {
             if !self.delivery_scope.is_empty() {
                 current = self.select(order.instrument())?;
             }
-            reservation = reservation.combine(current.reservation(
-                order,
-                initial.lots_executed,
-                margin,
-            )?)?;
+            reservation.add(
+                current.reservation(order, initial.lots_executed, margin)?,
+                !self.delivery_scope.is_empty(),
+            )?;
             observed.insert(request, initial);
         }
         Ok((reservation, observed))
@@ -896,7 +929,7 @@ impl ClassScope {
         let (reservation, reserved_orders) =
             self.working_reservation(client, owner, &active).await?;
         let before = client
-            .class_observation(owner.journal().account(), verified, reservation)
+            .class_observation(owner.journal().account(), verified, &reservation)
             .await?;
         let baseline = owner
             .journal()
@@ -1116,7 +1149,7 @@ impl ClassScope {
             None
         };
         let after = client
-            .class_observation(owner.journal().account(), verified, reservation)
+            .class_observation(owner.journal().account(), verified, &reservation)
             .await?;
         let basis = (self.verified.manifest.family == InstrumentFamily::Bond
             && !executions.is_empty())
@@ -1126,16 +1159,15 @@ impl ClassScope {
         let mut totals = HashMap::new();
         let (mut cash, mut units, fills) = if self.delivery_scope.is_empty() {
             if let Some(asset) = self.asset_wallet {
-                ledger.verify_delivery_sale(self.instrument(), asset, reservation)?;
+                ledger.verify_delivery_sale(self.instrument(), asset, reservation.single)?;
             }
             ledger.single(self.instrument())?
         } else {
             for item in verified {
                 let id = item.manifest.mapping.instrument;
                 let asset = crate::accounts::delivery_asset(item)?;
-                if matches!(reservation, ClassReservation::Deliver {asset: reserved, ..} if asset == reserved)
-                {
-                    ledger.verify_delivery_sale(id, asset, reservation)?;
+                if let Some(&sale) = reservation.sales.get(&asset) {
+                    ledger.verify_delivery_sale(id, asset, sale)?;
                 }
                 let local = ledger.quantities.get(&id).copied().unwrap_or_default();
                 let external = opening_positions.get(&id).copied().unwrap_or_default();
@@ -1233,7 +1265,7 @@ impl ClassScope {
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
         let balances = if self.delivery_scope.is_empty() {
-            self.verify_inventory(&after, cash, units, guarantee, reservation)?
+            self.verify_inventory(&after, cash, units, guarantee, reservation.single)?
         } else {
             let (balances, positions) = after.delivery_snapshot(account, verified)?;
             anyhow::ensure!(
@@ -2396,7 +2428,7 @@ mod tests {
             }), json!({"accountId":"account","positions":[{
                 "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
                 "ticker":"RUB000UTSTOM","quantity":{"units":total.to_string()},"blockedLots":{"units":locked.to_string()}
-            }]}), std::slice::from_ref(&scope.verified), (window, window), Some(reserve)).unwrap()
+            }]}), std::slice::from_ref(&scope.verified), (window, window), Some(&reserve.into())).unwrap()
         };
 
         if future {
@@ -2607,7 +2639,7 @@ mod tests {
                 ]}),
                 std::slice::from_ref(&scope.verified),
                 (window(1, 2), window(2, 3)),
-                Some(reserve(fee)),
+                Some(&reserve(fee).into()),
             )
         };
         // A second wallet must not change the lot size used for the CNY lock.
@@ -2619,7 +2651,7 @@ mod tests {
         gold.manifest.ticker = "GLDRUB_TOM".into();
         gold.source["instrument"]["nominal"]["currency"] = json!("xau");
         let basket = [gold, scope.verified.clone()];
-        let mixed = |gold_units: &str, reservation| {
+        let mixed = |gold_units: &str, reservation: ClassReservation| {
             let mut wallets = positions.clone();
             wallets["money"]
                 .as_array_mut()
@@ -2636,9 +2668,44 @@ mod tests {
                 ]}),
                 &basket,
                 (window(1, 2), window(2, 3)),
-                Some(reservation),
+                Some(&WorkingReservations::from(reservation)),
             )
         };
+        let gold_sale = ClassReservation::Deliver {
+            asset: Currency::from("XAU"),
+            amount_nanos: 1_000_000_000,
+            commission_nanos: 5_000_000_000,
+        };
+        let concurrent = |first, second, gold_locked: &str| {
+            let mut group = WorkingReservations::default();
+            group.add(first, true)?;
+            group.add(second, true)?;
+            decode_scoped(
+                "account",
+                json!({"accountId":"account","money":[{"currency":"cny","units":"1000"},
+                    {"currency":"rub","units":"88","nano":600_000_000}],
+                    "blocked":[{"currency":"cny","units":"1000"},{"currency":"rub","units":"11","nano":400_000_000},
+                    {"currency":"xau","units":"1"}]}),
+                json!({"accountId":"account","positions":[
+                    {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                    "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"11","nano":400_000_000}},
+                    {"instrumentUid":"gold","positionUid":"gold-pos","instrumentType":"currency","ticker":"GLDRUB_TOM","quantity":{"units":"1"},"blockedLots":{"units":gold_locked}},
+                    {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency","ticker":"CNYRUB_TOM","quantity":{"units":"2000"},"blockedLots":{"units":reported}}
+                ]}),
+                &basket,
+                (window(1, 2), window(2, 3)),
+                Some(&group),
+            )
+        };
+        concurrent(gold_sale, reserve(fee), "1").unwrap();
+        concurrent(reserve(fee), gold_sale, "1").unwrap();
+        assert!(concurrent(reserve(fee - 1), gold_sale, "1").is_err());
+        assert!(concurrent(gold_sale, reserve(fee), "0").is_err());
+        assert!(concurrent(gold_sale, gold_sale, "1").is_err());
+        let buy = ClassReservation::Buy { minimum_nanos: 1 };
+        assert!(concurrent(gold_sale, buy, "1").is_err());
+        assert!(concurrent(buy, gold_sale, "1").is_err());
+
         mixed("3", reserve(fee)).unwrap();
         assert!(mixed("4", reserve(fee)).is_err());
         assert!(mixed("3", ClassReservation::None).is_err());
@@ -2759,7 +2826,7 @@ mod tests {
                 }),
                 std::slice::from_ref(&scope.verified),
                 (window, window),
-                Some(reserve),
+                Some(&reserve.into()),
             )
         };
         assert!(read("1").is_err());

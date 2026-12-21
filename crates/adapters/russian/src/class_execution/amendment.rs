@@ -628,7 +628,7 @@ pub(super) fn verify_replacement_group(
                 "delivery terms changed"
             );
         } else {
-            delivery_buy_peer(Some(scope), revised, peer)?;
+            delivery_peer(Some(scope), revised, peer)?;
             anyhow::ensure!(
                 peer.request_id() != revised.request_id()
                     && peer.client_order_id() != revised.client_order_id()
