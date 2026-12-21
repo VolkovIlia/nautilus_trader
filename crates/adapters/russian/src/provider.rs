@@ -8,6 +8,7 @@ mod bond_fx;
 mod capabilities;
 mod execution;
 mod sandbox;
+mod snapshot;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -112,7 +113,7 @@ impl InstrumentFamily {
 
 /// Manifest binding from an external, sourced native instrument definition.
 /// Identity, board, lot size and economics must agree with the broker response.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstrumentManifest {
     pub mapping: MarketMapping,
@@ -896,7 +897,8 @@ fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<V
 }
 
 // These fields affect the native definition but are absent from MoneyTerms.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ListingDetails {
     isin: Option<String>,
     figi: Option<String>,
@@ -1002,18 +1004,30 @@ impl TBankInstrumentUniverse {
     /// # Errors
     /// Returns an error if it encounters empty selections, repeated IDs or UIDs, or mismatched symbols.
     pub fn new(manifests: Vec<InstrumentManifest>, book: Arc<TermsBook>) -> anyhow::Result<Self> {
+        Self::from_selection(manifests, book, HashMap::new())
+    }
+
+    fn from_selection(
+        manifests: Vec<InstrumentManifest>,
+        book: Arc<TermsBook>,
+        details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
+    ) -> anyhow::Result<Self> {
         let identities = manifests
             .iter()
             .map(|manifest| CatalogIdentity {
                 uid: manifest.mapping.uid.clone(),
-                figi: None,
+                figi: details
+                    .get(&manifest.mapping.instrument)
+                    .and_then(|(_, item)| item.figi.clone()),
                 ticker: manifest.ticker.clone(),
                 class_code: manifest.class_code.clone(),
                 real_exchange: Some("MOEX".to_string()),
                 exchange: Some(manifest.exchange.clone()),
             })
             .collect();
-        Self::with_identities(manifests, book, identities)
+        let mut universe = Self::with_identities(manifests, book, identities)?;
+        universe.listing_details = details;
+        Ok(universe)
     }
 
     fn with_identities(
@@ -1949,8 +1963,14 @@ pub(crate) mod tests {
         universe.retain_live_details([&item]).unwrap();
         item.source["instrument"]["buyAvailableFlag"] = json!(false);
         worker.retain_live_details([&item]).unwrap();
+        let saved = universe.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        restored.retain_live_details([&item]).unwrap();
         item.source["instrument"][field] = change;
         assert!(worker.retain_live_details([&item]).is_err());
+        assert!(restored.retain_live_details([&item]).is_err());
+        assert!(restored.historical_terms().is_some());
         assert!(universe.historical_terms().is_some());
         universe
             .load_reference(item.manifest.mapping.instrument, item.source, 5.into())
@@ -2012,6 +2032,20 @@ pub(crate) mod tests {
         versions.push(correction);
         catalog.book = Arc::new(TermsBook::new(versions).unwrap());
         assert!(catalog.execution_terms(&[original], 12.into()).is_err());
+        let saved = catalog.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        assert!(restored.historical_terms().is_none());
+        let id = first.mapping.instrument;
+        assert!(restored.book.resolve(id, 9.into(), 9.into()).is_err());
+        assert_eq!(
+            restored.book.resolve(id, 11.into(), 11.into()).unwrap().id,
+            "uid"
+        );
+        assert_eq!(
+            restored.book.resolve(id, 13.into(), 13.into()).unwrap().id,
+            "corrected"
+        );
         let revised = reference(&catalog.book, 13);
         let selected = catalog.execution_terms(&[revised], 14.into()).unwrap();
         assert_eq!(selected.len(), 2);

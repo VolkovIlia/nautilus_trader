@@ -243,6 +243,11 @@ mod tests {
         )
         .unwrap();
         universe.broker_fx_environment = Some(Environment::Sandbox);
+        let saved = universe.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.broker_fx_environment, Some(Environment::Sandbox));
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        assert!(restored.book.resolve(id, 20.into(), 20.into()).is_err());
         let source = json!({
             "environment":"Sandbox", "uid":row["uid"],
             "started_at":11,"reference_at":12,"available_at":13,

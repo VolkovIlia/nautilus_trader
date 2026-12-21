@@ -3162,6 +3162,36 @@ def test_provider_resolves_selected_broker_identities() -> None:
         other.figi(b.id)
 
 
+def test_provider_snapshot_preserves_catalog_and_rejects_changed_publications() -> None:
+    """
+    Preserve listing identities and publication times across restarts.
+    """
+    first = SHARE | {"figi": "BBG004730N88"}
+    second = first | {"uid": "other", "classCode": "TQTF"}
+    source, (a, b) = TBankInstrumentProvider.from_shares(json.dumps([second, first]), 100)
+    saved = source.snapshot_json()
+    restored = TBankInstrumentProvider.from_snapshot_json(saved)
+    assert restored.snapshot_json() == saved
+    assert restored.mappings == source.mappings
+    assert restored.id_by_figi("BBG004730N88", board="TQTF") == a.id
+    assert restored.id_by_uid("share-uid") == b.id
+    with pytest.raises(ValueError, match="ambiguous FIGI"):
+        restored.id_by_figi("BBG004730N88")
+    with pytest.raises(ValueError, match="catalog listing"):
+        restored.load_reference(b.id, json.dumps({"instrument": SHARE}), 101)
+    reference = json.dumps({"instrument": first})
+    assert restored.load_reference(b.id, reference, 100).id == b.id
+    with pytest.raises(ValueError, match="terms coverage"):
+        restored.load_reference(b.id, reference, 99)
+    damaged = json.loads(saved)
+    damaged["selection"]["terms"].pop()
+    with pytest.raises(ValueError, match="checksum"):
+        TBankInstrumentProvider.from_snapshot_json(json.dumps(damaged))
+    damaged["selection"]["version"] = 2
+    with pytest.raises(ValueError, match="version"):
+        TBankInstrumentProvider.from_snapshot_json(json.dumps(damaged))
+
+
 def test_security_lookup_keeps_distinct_listings_on_one_board() -> None:
     """
     Reject ambiguous position UIDs and ISINs even after board selection.

@@ -77,6 +77,31 @@ account reconciliation remain separate. For a restart with local orders,
 supply a provider with the original dated publications covering those orders.
 A new catalog snapshot establishes terms only from its observation time.
 
+Save the provider before the first order. Keep the original snapshot with
+the journal and native cache. Use a new path for each independent selection.
+
+```python
+from pathlib import Path
+
+from nautilus_trader.adapters.russian import TBankInstrumentProvider
+
+path = Path("moex-provider.json")
+with path.open("x", encoding="utf-8") as file:
+    file.write(provider.snapshot_json())
+
+# In the next process, use the restored provider with the same from_provider call.
+provider = TBankInstrumentProvider.from_snapshot_json(path.read_text(encoding="utf-8"))
+```
+
+Rust exposes `TBankInstrumentUniverse::snapshot_json` and
+`TBankInstrumentUniverse::from_snapshot_json`. The selection retains listing
+order, identity checks, dated terms and any broker FX environment restriction.
+Restore reads no broker data. The execution factory still verifies current
+definitions. A snapshot preserves publication times and expiration dates.
+It cannot extend expired FX terms or establish coverage before the first
+publication. Use a trusted archive. Its checksum detects accidental changes.
+Store credentials separately.
+
 The venue route lets strategies request MOEX data without naming the client.
 When multiple feeds serve MOEX, omit this route on secondary feeds and pass
 an explicit `client_id` to select one. The adapter does not claim an implicit

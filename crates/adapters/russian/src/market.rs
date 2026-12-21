@@ -38,7 +38,7 @@ use crate::{
 
 /// Verified binding of one native instrument to a T-Bank instrument UID.
 /// The caller supplies current, sourced precision and lot size.
-#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MarketMapping {
     pub instrument: InstrumentId,

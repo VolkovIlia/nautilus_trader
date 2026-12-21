@@ -1946,6 +1946,20 @@ impl PyTBankInstrumentProvider {
         Ok(Self { universe })
     }
 
+    /// Export the ordered selection, contract identities and original dated publications.
+    fn snapshot_json(&self) -> PyResult<String> {
+        self.universe.snapshot_json().map_err(to_pyvalue_err)
+    }
+
+    /// Restore a trusted provider snapshot without changing publication times or contacting the broker.
+    #[staticmethod]
+    fn from_snapshot_json(snapshot: &str) -> PyResult<Self> {
+        Ok(Self {
+            universe: TBankInstrumentUniverse::from_snapshot_json(snapshot)
+                .map_err(to_pyvalue_err)?,
+        })
+    }
+
     /// Selected bond terms for point-in-time valuation, including FX observation times.
     #[getter]
     fn bond_terms_json(&self) -> PyResult<String> {
