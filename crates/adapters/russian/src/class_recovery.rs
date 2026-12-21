@@ -361,15 +361,7 @@ impl ClassCut {
         }
 
         if let Some(margin) = &self.futures_margin {
-            info.push((
-                "tbank.futures_margin.v1".to_owned(),
-                json!({
-                    "account_indicative_nanos": margin.account_indicative.map(|value| value.to_string()),
-                    "account_scheduled_nanos": margin.account_scheduled.map(|value| value.to_string()),
-                    "position_indicative_nanos": margin.position_indicative.map(|value| value.to_string()),
-                    "position_scheduled_nanos": margin.position_scheduled.map(|value| value.to_string()),
-                }),
-            ));
+            info.push(margin.account_info());
         }
         AccountState::new(
             account,

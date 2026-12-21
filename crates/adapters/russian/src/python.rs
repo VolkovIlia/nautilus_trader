@@ -1391,6 +1391,25 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Verify a quiet derivative account and return reported RUB state, variation margin metadata and signed positions.
+    #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, list[nautilus_trader.model.PositionStatusReport]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_account_state<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .derivative_account_state(&account, &provider.universe, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Return RUB and delivery balances plus native positions from the same inventory.
     /// The provider must cover all nonzero holdings and delivery wallets.
     #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000))]

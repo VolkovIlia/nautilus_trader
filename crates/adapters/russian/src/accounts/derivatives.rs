@@ -2,6 +2,9 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use nautilus_core::{Params, UUID4};
+use nautilus_model::{enums::AccountType, events::AccountState};
+
 use super::*;
 
 fn inventory_selection(
@@ -130,6 +133,26 @@ impl TBankClient {
         universe: &TBankInstrumentUniverse,
         max_age_ns: u64,
     ) -> anyhow::Result<(AccountBalance, Vec<PositionStatusReport>)> {
+        let (state, reports) = self
+            .derivative_account_state(account, universe, max_age_ns)
+            .await?;
+        let [balance] = state.balances.as_slice() else {
+            anyhow::bail!("expected a single derivative balance");
+        };
+        Ok((*balance, reports))
+    }
+
+    /// Return a reported RUB account state and signed positions from the same broker reads.
+    /// Variation margin is retained as observed metadata and never added to cash.
+    ///
+    /// # Errors
+    /// Returns an error if the account, instruments, cash or collateral cannot be reconciled.
+    pub async fn derivative_account_state(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(AccountState, Vec<PositionStatusReport>)> {
         let id = self.scoped_account(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -155,7 +178,7 @@ impl TBankClient {
             let balance = after.derivative_balance(&verified, &right, at, max_age_ns)?;
             anyhow::ensure!(prior == balance, "derivative collateral changed");
             Ok((
-                balance,
+                after.derivative_state(id, &verified, balance, at)?,
                 after.security_position_reports(id, &verified, None)?,
             ))
         })
@@ -176,6 +199,41 @@ impl TBankClient {
 }
 
 impl AccountObservation {
+    fn derivative_state(
+        &self,
+        account: AccountId,
+        verified: &[VerifiedInstrument],
+        balance: AccountBalance,
+        at: UnixNanos,
+    ) -> anyhow::Result<AccountState> {
+        let margin = self
+            .futures_margin
+            .as_ref()
+            .context("missing derivative margin observation")?;
+        let kind = if verified
+            .iter()
+            .any(|item| item.manifest.family == InstrumentFamily::Future)
+        {
+            AccountType::Margin
+        } else {
+            AccountType::Cash
+        };
+        Ok(AccountState::new(
+            account,
+            kind,
+            vec![balance],
+            vec![],
+            true,
+            UUID4::new(),
+            self.portfolio_window.received_at,
+            at,
+            Some(Currency::RUB()),
+        )
+        .with_info(Some(Params::new(
+            [margin.account_info()].into_iter().collect(),
+        ))))
+    }
+
     fn derivative_balance(
         &self,
         verified: &[VerifiedInstrument],
@@ -345,6 +403,65 @@ mod tests {
                 Decimal::TEN
             ]
         );
+
+        let mut marked = portfolio.clone();
+        let amount = |nano| json!({"currency":"rub","nano":nano});
+        marked["totalVarMargin"] = amount(-1);
+        marked["totalVarMarginSettled"] = amount(0);
+        marked["positions"][2]["varMargin"] = amount(-11);
+        marked["positions"][2]["varMarginSettled"] = amount(0);
+        marked["positions"][3]["varMargin"] = amount(10);
+        let state = |rows| {
+            read(rows)
+                .unwrap()
+                .derivative_state(
+                    AccountId::from("TBANK_PRODUCTION-a"),
+                    &items,
+                    wallet,
+                    5.into(),
+                )
+                .unwrap()
+        };
+        let observed = state(marked.clone());
+        assert_eq!(observed.balances, vec![wallet]);
+        assert!(observed.margins.is_empty() && observed.is_reported);
+        assert_eq!(observed.account_type, AccountType::Margin);
+        assert_eq!(observed.ts_event, UnixNanos::from(3));
+        assert_eq!(observed.ts_init, UnixNanos::from(5));
+        let info = observed
+            .info
+            .as_ref()
+            .unwrap()
+            .get("tbank.futures_margin.v1")
+            .unwrap();
+        assert_eq!(info["account_indicative_nanos"], "-1");
+        assert_eq!(info["account_scheduled_nanos"], "0");
+        assert!(info["position_indicative_nanos"].is_null());
+        assert!(info["position_scheduled_nanos"].is_null());
+        assert_eq!(
+            info["positions"],
+            json!({
+                "FUT.MOEX": {"indicative_nanos":"-11", "scheduled_nanos":"0"},
+                "OPT.MOEX": {"indicative_nanos":"10", "scheduled_nanos":null}
+            })
+        );
+        marked["positions"].as_array_mut().unwrap().reverse();
+        assert_eq!(state(marked.clone()).info, observed.info);
+        // The live poll compares info to suppress duplicate account events.
+        let later = decode(
+            "a",
+            positions.clone(),
+            marked.clone(),
+            &items,
+            (window(6, 7), window(7, 8)),
+        )
+        .unwrap()
+        .derivative_state(observed.account_id, &items, wallet, 10.into())
+        .unwrap();
+        assert_ne!(observed.ts_event, later.ts_event);
+        assert_eq!(observed.info, later.info);
+        marked["positions"][0]["varMargin"]["currency"] = json!("usd");
+        assert!(read(marked).is_err());
 
         for field in ["blocked", "blockedGuarantee", "money"] {
             let mut changed = withdrawal.clone();

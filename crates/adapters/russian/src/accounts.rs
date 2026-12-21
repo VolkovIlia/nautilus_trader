@@ -4,7 +4,7 @@
 
 mod derivatives;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
@@ -116,6 +116,42 @@ pub(crate) struct FuturesMarginObservation {
     pub account_scheduled: Option<i128>,
     pub position_indicative: Option<i128>,
     pub position_scheduled: Option<i128>,
+    positions: BTreeMap<InstrumentId, VariationMargin>,
+}
+
+#[derive(Clone, Debug)]
+struct VariationMargin {
+    indicative: Option<i128>,
+    scheduled: Option<i128>,
+}
+
+impl FuturesMarginObservation {
+    pub(crate) fn account_info(&self) -> (String, Value) {
+        let nanos = |amount: Option<i128>| amount.map(|value| value.to_string());
+        let positions = self
+            .positions
+            .iter()
+            .map(|(id, margin)| {
+                (
+                    id.to_string(),
+                    json!({
+                        "indicative_nanos": nanos(margin.indicative),
+                        "scheduled_nanos": nanos(margin.scheduled),
+                    }),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        (
+            "tbank.futures_margin.v1".to_owned(),
+            json!({
+                "account_indicative_nanos": nanos(self.account_indicative),
+                "account_scheduled_nanos": nanos(self.account_scheduled),
+                "position_indicative_nanos": nanos(self.position_indicative),
+                "position_scheduled_nanos": nanos(self.position_scheduled),
+                "positions": positions,
+            }),
+        )
+    }
 }
 
 #[derive(Deserialize)]
@@ -712,13 +748,18 @@ pub(crate) fn decode_scoped(
             })
             .transpose()
     };
-    let mut futures_margin = if matches!(verified, [item] if item.manifest.family == InstrumentFamily::Future)
-    {
+    let mut futures_margin = if verified.iter().any(|item| {
+        matches!(
+            item.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        )
+    }) {
         Some(FuturesMarginObservation {
             account_indicative: margin_amount(f.total_var_margin)?,
             account_scheduled: margin_amount(f.total_var_margin_settled)?,
             position_indicative: None,
             position_scheduled: None,
+            positions: BTreeMap::new(),
         })
     } else {
         None
@@ -922,9 +963,24 @@ pub(crate) fn decode_scoped(
 
             if item.manifest.family == InstrumentFamily::Bond && h.quantity != 0 {
                 bond_rows.push((h.instrument, row, h.quantity));
-            } else if let Some(margin) = &mut futures_margin {
-                margin.position_indicative = margin_amount(row.var_margin)?;
-                margin.position_scheduled = margin_amount(row.var_margin_settled)?;
+            } else if matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ) && let Some(margin) = &mut futures_margin
+            {
+                let position = VariationMargin {
+                    indicative: margin_amount(row.var_margin)?,
+                    scheduled: margin_amount(row.var_margin_settled)?,
+                };
+                // The original scalar fields describe a single contract only.
+                if verified.len() == 1 {
+                    margin.position_indicative = position.indicative;
+                    margin.position_scheduled = position.scheduled;
+                }
+                anyhow::ensure!(
+                    margin.positions.insert(h.instrument, position).is_none(),
+                    "duplicate derivative margin observation"
+                );
             }
         }
     }

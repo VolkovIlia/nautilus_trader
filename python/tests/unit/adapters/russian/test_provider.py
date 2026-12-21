@@ -1691,6 +1691,8 @@ async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
         with pytest.raises(RuntimeError, match="observation budget"):
             await client.derivative_snapshot("account", provider, max_age_ns=age)
         with pytest.raises(RuntimeError, match="observation budget"):
+            await client.derivative_account_state("account", provider, max_age_ns=age)
+        with pytest.raises(RuntimeError, match="observation budget"):
             await client.moex_account_instruments("account", max_age_ns=age)
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
         await client.derivative_snapshot("../other", provider)
@@ -1709,6 +1711,8 @@ async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
     shares, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     with pytest.raises(RuntimeError, match="expected derivatives"):
         await client.derivative_snapshot("account", shares)
+    with pytest.raises(RuntimeError, match="expected derivatives"):
+        await client.derivative_account_state("account", shares)
     mixed = TBankInstrumentProvider.from_listings(
         json.dumps([["future", future], ["currency", currency_listing("cny", 1)]]),
         100,

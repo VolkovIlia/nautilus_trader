@@ -3225,6 +3225,30 @@ positions and unconfirmed collateral prevent the snapshot. For held
 futures, both withdrawal observations must confirm the complete RUB
 block as collateral. The balance counts this amount once within total RUB.
 
+Use `TBankClient::derivative_account_state` or the corresponding Python
+method when you need the native account event alongside the positions.
+
+```python
+state, reports = await client.derivative_account_state(account, provider)
+balance = state.balances[0]
+variation = state.info["tbank.futures_margin.v1"]
+by_contract = variation["positions"]
+```
+
+The account event and reports use the receipt time of the second portfolio
+response. A universe with futures uses a margin account. Without futures
+the account uses cash. Confirmed collateral remains part of locked RUB.
+The adapter does not allocate account collateral to individual contracts.
+
+The same metadata is available on live derivative account events.
+`account_indicative_nanos` and `account_scheduled_nanos` preserve the
+broker totals. Each reported derivative row under `positions` uses its
+native instrument ID and the fields `indicative_nanos` and `scheduled_nanos`.
+Amounts are signed strings in billionths of a ruble. Missing amounts remain
+null. In a multiple-instrument universe the two legacy position scalars
+remain null. These observations can change between reads. They do not
+create cash movements, historical executions or additional margin debits.
+
 These methods verify custody as observed. Closed listings and their
 original dated terms still require retained history. A snapshot provides
 neither execution prices nor order permissions. The production derivative
