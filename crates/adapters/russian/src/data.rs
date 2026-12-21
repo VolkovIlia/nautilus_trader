@@ -604,6 +604,36 @@ impl RussianHistoryDataClient {
         )
     }
 
+    fn snapshot_mapping(&self, id: InstrumentId, kind: Kind) -> anyhow::Result<MarketMapping> {
+        if kind != Kind::Index {
+            return self.market_mapping(id);
+        }
+        anyhow::ensure!(
+            !self
+                .history_cache
+                .as_ref()
+                .is_some_and(|policy| policy.offline),
+            "offline history client does not support live market requests"
+        );
+        let uid = crate::catalog::index_uid(id)?;
+
+        for selection in self.selections.values() {
+            if let Selection::TBank(bar, configured) = selection
+                && bar.bar_type.instrument_id() == id
+            {
+                anyhow::ensure!(configured == uid, "index UID conflicts with bar mapping");
+            }
+        }
+        // Index points use the full precision of the broker quotation.
+        Ok(MarketMapping {
+            instrument: id,
+            uid: uid.to_owned(),
+            price_precision: 9,
+            size_precision: 0,
+            lot_size: 1,
+        })
+    }
+
     fn subscribe_market_snapshot(
         &mut self,
         ids: &[InstrumentId],
@@ -616,19 +646,18 @@ impl RussianHistoryDataClient {
         );
         anyhow::ensure!(self.connected, "market client is disconnected");
 
-        if kind == Kind::Status
+        if kind != Kind::Close
             && ids.len() > 1
             && let Provider::TBank(client) = &self.provider
             && let Ok(mappings) = ids
                 .iter()
-                .map(|&id| self.market_mapping(id))
+                .map(|&id| self.snapshot_mapping(id, kind))
                 .collect::<anyhow::Result<Vec<_>>>()
-            && self.streams.can_group_status(&mappings)
+            && self.streams.can_group_snapshots(&mappings, kind)
         {
-            const MAX_STATUS_BATCH: usize = 16;
             let mut accepted = Vec::new();
 
-            for group in mappings.chunks(MAX_STATUS_BATCH) {
+            for group in mappings.chunks(crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH) {
                 if let Err(e) = self.streams.subscribe_snapshot_group(
                     client.clone(),
                     group.to_vec(),
@@ -645,7 +674,7 @@ impl RussianHistoryDataClient {
             let Provider::TBank(client) = &self.provider else {
                 anyhow::bail!("MOEX ISS streaming is unsupported");
             };
-            let mapping = self.market_mapping(id)?;
+            let mapping = self.snapshot_mapping(id, kind)?;
             self.streams
                 .subscribe_snapshot(client.clone(), mapping, kind, self.sender.clone())
         })
@@ -1335,46 +1364,7 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            is_live_subscription(cmd.params.as_ref()),
-            "index resume offsets and provider-specific params are unsupported"
-        );
-        anyhow::ensure!(self.connected, "market client is disconnected");
-        anyhow::ensure!(
-            !self
-                .history_cache
-                .as_ref()
-                .is_some_and(|policy| policy.offline),
-            "offline history client does not support live market requests"
-        );
-        let Provider::TBank(client) = &self.provider else {
-            anyhow::bail!("MOEX ISS streaming is unsupported");
-        };
-        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
-            let uid = crate::catalog::index_uid(id)?;
-
-            for selection in self.selections.values() {
-                if let Selection::TBank(bar, configured) = selection
-                    && bar.bar_type.instrument_id() == id
-                {
-                    anyhow::ensure!(configured == uid, "index UID conflicts with bar mapping");
-                }
-            }
-            // Index points use the full precision of the broker quotation.
-            let mapping = MarketMapping {
-                instrument: id,
-                uid: uid.to_owned(),
-                price_precision: 9,
-                size_precision: 0,
-                lot_size: 1,
-            };
-            self.streams.subscribe_snapshot(
-                client.clone(),
-                mapping,
-                Kind::Index,
-                self.sender.clone(),
-            )
-        })
+        self.subscribe_market_snapshot(&cmd.instrument_ids, cmd.params.as_ref(), Kind::Index)
     }
 
     fn subscribe_funding_rates(&mut self, _cmd: SubscribeFundingRates) -> anyhow::Result<()> {

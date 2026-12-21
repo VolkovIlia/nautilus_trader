@@ -25,6 +25,8 @@ pub(crate) enum Kind {
     Close,
 }
 
+pub(crate) const MAX_SNAPSHOT_BATCH: usize = 16;
+
 pub(super) enum Observation {
     Status(String, UnixNanos, UnixNanos),
     Index(MarketLastPrice),
@@ -267,7 +269,7 @@ impl SnapshotStream {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(kind != Kind::Close, "session closes require REST polling");
         anyhow::ensure!(
-            !mappings.is_empty() && (kind == Kind::Status || mappings.len() == 1),
+            !mappings.is_empty() && mappings.len() <= MAX_SNAPSHOT_BATCH,
             "invalid snapshot selection"
         );
 
@@ -662,6 +664,33 @@ mod tests {
             .update(id, source(14).unwrap(), ns(12), ns(13))
             .unwrap();
         assert_eq!(dealer.is_trading, Some(false));
+    }
+
+    #[rstest::rstest]
+    fn index_batch_requires_all_uids_and_routes_before_decoding() {
+        let mut other = mapping();
+        other.uid = "v".into();
+        other.instrument = InstrumentId::from("RGBI-TQBR.MOEX");
+        let routes = [other, mapping()];
+        let mut frame = ack();
+        frame.index_ack = frame.ack.take();
+        assert!(acknowledge(frame.clone(), &routes, Kind::Index).is_err());
+        let subs = &mut frame.index_ack.as_mut().unwrap().subscriptions;
+        subs.push(Subscription {
+            uid: "v".into(),
+            subscription_id: "j".into(),
+            ..subs[0].clone()
+        });
+        assert_eq!(acknowledge(frame, &routes, Kind::Index).unwrap(), "s");
+        let update = Response {
+            index: Some(LastPrice {
+                uid: "v".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(route(&update, &routes).unwrap(), 0);
+        assert!(route(&update, &routes[1..]).is_err());
     }
 
     #[rstest::rstest]

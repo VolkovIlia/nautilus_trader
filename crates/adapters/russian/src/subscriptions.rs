@@ -410,15 +410,16 @@ impl Subscriptions {
         self.subscribe_snapshot_group(client, vec![mapping], kind, sender)
     }
 
-    pub(crate) fn can_group_status(&self, mappings: &[MarketMapping]) -> bool {
+    pub(crate) fn can_group_snapshots(&self, mappings: &[MarketMapping], kind: Kind) -> bool {
         let mut ids = HashSet::new();
         let mut uids = HashSet::new();
-        mappings.len() > 1
+        kind != Kind::Close
+            && mappings.len() > 1
             && mappings.iter().all(|m| {
                 m.validate().is_ok()
                     && ids.insert(m.instrument)
                     && uids.insert(&m.uid)
-                    && !self.snapshots.contains_key(&(m.instrument, Kind::Status))
+                    && !self.snapshots.contains_key(&(m.instrument, kind))
             })
     }
 
@@ -430,7 +431,7 @@ impl Subscriptions {
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            mappings.len() == 1 || (kind == Kind::Status && self.can_group_status(&mappings)),
+            mappings.len() == 1 || self.can_group_snapshots(&mappings, kind),
             "invalid snapshot subscription group"
         );
         self.ensure_capacity()?;

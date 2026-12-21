@@ -2183,8 +2183,13 @@ with the host offset. Restore clock synchronization and verify fresh
 data after resubscribing. Reconcile open orders before resuming trading.
 
 Use `subscribe_index_prices` and `unsubscribe_index_prices` on a strategy
-with the T-Bank data client. The supported reference identities are
-`IMOEX-TQBR.MOEX` and `IMOEX2-TQBR.MOEX`. They can be watched alongside
+with the T-Bank data client. The [reference list](src/catalog.rs) covers 34 TQBR indices,
+including IMOEX, IMOEX2, RTSI, RGBI, RVI and the RUSFAR series.
+Subscribe by board-qualified ID, for example `RTSI-TQBR.MOEX`.
+A single request for new indices groups up to 16 distinct UIDs per stream.
+The last published exchange timestamp can be old, especially for discontinued
+or infrequently calculated series. Check it before relying on the observation.
+These indices can be watched alongside
 a configured instrument universe without becoming tradeable instruments.
 The client publishes `IndexPriceUpdate` to `on_index_price` with nine
 decimal places. It checks the stream acknowledgement, UID, exchange

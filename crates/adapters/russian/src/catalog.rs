@@ -99,9 +99,10 @@ pub struct CatalogIdentity {
     pub exchange: Option<String>,
 }
 
-// These aliases have no realExchange field. Only a pinned, board-qualified
-// reference identity is eligible for the non-tradable index feed.
-const MOEX_INDICES: [(&str, &str, &str); 2] = [
+// Board-qualified, non-tradable TQBR reference identities from T-Bank
+// Indicatives, 2026-12-21. Some indices share a FIGI. Route by UID only.
+const MOEX_INDICES: [(&str, &str, &str); 34] = [
+    ("ICALM", "MOEX", "d34b51e0-c064-45d8-8fc7-ec5aae7506c6"),
     (
         "IMOEX",
         "imoex_index",
@@ -112,6 +113,45 @@ const MOEX_INDICES: [(&str, &str, &str); 2] = [
         "imoex_two_index",
         "83ef5122-e41e-4cf4-bbe4-b11a2b3f953e",
     ),
+    ("MCFTR", "MOEX", "cce0530e-cc74-4506-89c0-fb4c753c3643"),
+    ("MIPO", "MOEX", "dd9fb100-0d4d-4fee-b7d9-d0142e347f0b"),
+    ("MOEXBTC", "MOEX", "4ca26b9c-f96d-4bbb-9f7a-fd569367a97d"),
+    ("MOEXETH", "MOEX", "ddb32d72-9c39-4e6c-8970-e9a90c470d72"),
+    ("MOEXTRX", "MOEX", "92b690e1-b3a6-4072-86f6-3ad091f76c99"),
+    ("RGBI", "MOEX", "fceffb27-3c51-4101-834c-d28c98ada458"),
+    ("RGBILP", "MOEX", "08c87aa9-a280-42f2-9168-127efe44187c"),
+    ("RGBITR", "MOEX", "8324e2c7-10a5-4f62-aa36-9c5c8a9bb062"),
+    ("RTSI", "MOEX", "3bc0de7f-4704-4c08-8112-6cd4fad7743c"),
+    ("RUCBITR", "MOEX", "02a5fb06-68fa-4331-9095-c41e558eb367"),
+    ("RUCBKEYCP", "MOEX", "ee2eeb8e-930c-45a8-a70b-68e9f6b1b614"),
+    ("RUCBKEYTR", "MOEX", "5c86c663-f49f-44d2-bf2a-d02bee55c857"),
+    ("RUCBRNCP", "MOEX", "f6812661-76df-4024-b786-f17ae60a6d3b"),
+    ("RUCBRNTR", "MOEX", "78176ea1-7f02-4578-907a-638c9321e89f"),
+    ("RUCBTRNS", "MOEX", "c3e72a08-0fc8-443d-a2bd-f68cb4ce9e9d"),
+    ("RUCNYTR", "MOEX", "b7e486c0-ebd3-43ac-960c-75c250243ffd"),
+    ("RUFLBITR", "MOEX", "79de0b18-59aa-49e0-b401-443570bef2ac"),
+    ("RUFLCBCP", "MOEX", "20e86e93-263c-45ed-b01e-50c056ba83ae"),
+    ("RUFLCBTR", "MOEX", "6caa4785-df01-4244-8c51-0e4500a7b62b"),
+    (
+        "RUGBICP5Y7Y",
+        "MOEX",
+        "6fc44b9c-2569-4677-8ef5-2e22488901fa",
+    ),
+    (
+        "RUGBITR5Y7Y",
+        "MOEX",
+        "019db6fe-d238-4aff-ab5e-6dad4b4ddb70",
+    ),
+    ("RURPLTR", "MOEX", "60d39322-bdc8-4518-a28c-5e516ef9564e"),
+    ("RUSFAR", "MOEX", "29d27068-c4cd-4727-a4fd-ba516e6111a0"),
+    ("RUSFAR1M", "MOEX", "adb2f3a5-e73f-4b40-9aed-4c0bb376e1dc"),
+    ("RUSFAR1W", "MOEX", "cf8599ea-b002-4b77-a084-62227cc88283"),
+    ("RUSFAR2W", "MOEX", "01ed55ab-8b1c-45d2-ba43-39ae8d278d43"),
+    ("RUSFAR3M", "MOEX", "eab7eda1-ffe2-4e4a-bea7-1e3a3d21c685"),
+    ("RUSFARCN1W", "MOEX", "c6d8f812-639b-4b81-a555-c4df8573ac03"),
+    ("RUSFARCNY", "MOEX", "d8303c0f-a7d3-4581-ad1a-30f9142dbc58"),
+    ("RUSFARIND", "MOEX", "332a0be1-e6ff-4f4b-9ce6-e505bbd3b996"),
+    ("RVI", "MOEX", "c83d74aa-4539-4f27-85f0-295511d50d63"),
 ];
 
 pub(crate) fn index_uid(id: InstrumentId) -> anyhow::Result<&'static str> {
@@ -319,7 +359,12 @@ mod tests {
 
     #[rstest::rstest]
     fn index_subscription_uses_only_exact_catalog_aliases() {
+        let mut uids = std::collections::HashSet::new();
+        let mut tickers = std::collections::HashSet::new();
+
         for (ticker, exchange, uid) in MOEX_INDICES {
+            assert!(uids.insert(uid));
+            assert!(tickers.insert(ticker));
             let mut reference = row(uid, "TQBR");
             reference.ticker = ticker.into();
             reference.real_exchange = None;
