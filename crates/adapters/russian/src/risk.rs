@@ -96,6 +96,20 @@ pub(crate) fn verify(
     currency: Currency,
     funding: OrderFunding,
 ) -> anyhow::Result<i64> {
+    let lots = available_lots(order, value, currency, funding)?;
+    anyhow::ensure!(
+        lots >= order.lots(),
+        "broker {funding:?} lot limit insufficient ({lots} available)"
+    );
+    Ok(lots)
+}
+
+fn available_lots(
+    order: &PreparedOrder,
+    value: Value,
+    currency: Currency,
+    funding: OrderFunding,
+) -> anyhow::Result<i64> {
     let limits = parse_limits(value, currency)?;
     let (buys, sells) = match funding {
         OrderFunding::OwnFunds => (limits.buy_limits, limits.sell_limits),
@@ -116,15 +130,34 @@ pub(crate) fn verify(
                 .sell_max_lots
         }
     };
-    let lots = lot_count(available.as_ref())?;
-    anyhow::ensure!(
-        lots >= order.lots(),
-        "broker {funding:?} lot limit insufficient ({lots} available)"
-    );
-    Ok(lots)
+    lot_count(available.as_ref())
 }
 
-fn requires_class_capacity(
+// Only the unfilled target can release its own units. The broker's free
+// sell bucket must independently cover any increase, without margin.
+pub(crate) fn delivery_sale_capacity(
+    revised: &PreparedOrder,
+    original: &PreparedOrder,
+    value: Value,
+) -> anyhow::Result<i64> {
+    revised.validate_replacement(original)?;
+    anyhow::ensure!(
+        revised.side() == OrderSide::Sell && !revised.opens_short(),
+        "expected a covered delivery sale"
+    );
+    let free = available_lots(revised, value, Currency::RUB(), OrderFunding::OwnFunds)?;
+    let capacity = original
+        .lots()
+        .checked_add(free)
+        .context("delivery sale capacity overflow")?;
+    anyhow::ensure!(
+        capacity >= revised.lots(),
+        "insufficient additional delivery sell capacity"
+    );
+    Ok(capacity)
+}
+
+pub(crate) fn requires_class_capacity(
     order: &PreparedOrder,
     original: Option<&PreparedOrder>,
 ) -> anyhow::Result<bool> {

@@ -574,14 +574,7 @@ impl TBankClient {
         order: &PreparedOrder,
         terms: &DatedTerms,
     ) -> anyhow::Result<ProductionOrderPreview> {
-        let price = order.class_unit_limit(terms)?;
-        anyhow::ensure!(
-            matches!(
-                terms.money.quotation,
-                QuoteConvention::CurrencyPerQuoteNominal { .. }
-            ) && order.cash_limit()?.as_ref() == Some(&price),
-            "delivery price differs from monetary unit limit"
-        );
+        let price = delivery_limit(order, terms)?;
         let limits = self
             .max_lots(json!({
                 "accountId":order.account(),"instrumentId":order.uid(),"price":price
@@ -590,6 +583,40 @@ impl TBankClient {
         let funding = OrderFunding::OwnFunds;
         let max_lots = risk::verify(order, limits, Currency::RUB(), funding)?;
         self.cash_order_estimate(order, funding, max_lots).await
+    }
+
+    pub(crate) async fn sandbox_delivery_replacement_estimate(
+        &self,
+        revised: &PreparedOrder,
+        original: &PreparedOrder,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "expected sandbox class account"
+        );
+        revised.validate_replacement(original)?;
+        let price = delivery_limit(revised, terms)?;
+        let funding = OrderFunding::OwnFunds;
+        let capacity = if risk::requires_class_capacity(revised, Some(original))?
+            || revised.lots() > original.lots()
+        {
+            let limits = self
+                .max_lots(json!({
+                    "accountId":revised.account(),"instrumentId":revised.uid(),"price":price
+                }))
+                .await?;
+
+            match revised.side() {
+                OrderSide::Buy => risk::verify(revised, limits, Currency::RUB(), funding)?,
+                OrderSide::Sell => risk::delivery_sale_capacity(revised, original, limits)?,
+            }
+        } else {
+            // The retained order already reserves this quantity. The live
+            // wallet check below still has to cover the revised commission.
+            original.lots()
+        };
+        self.cash_order_estimate(revised, funding, capacity).await
     }
 
     pub(crate) async fn production_order_estimate(
@@ -783,6 +810,18 @@ struct Estimate {
 #[serde(rename_all = "camelCase")]
 struct BondEstimate {
     aci_value: WireMoney,
+}
+
+fn delivery_limit(order: &PreparedOrder, terms: &DatedTerms) -> anyhow::Result<Value> {
+    let price = order.class_unit_limit(terms)?;
+    anyhow::ensure!(
+        matches!(
+            terms.money.quotation,
+            QuoteConvention::CurrencyPerQuoteNominal { .. }
+        ) && order.cash_limit()?.as_ref() == Some(&price),
+        "delivery price differs from monetary unit limit"
+    );
+    Ok(price)
 }
 
 fn verify_estimate(

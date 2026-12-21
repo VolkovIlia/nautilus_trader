@@ -2247,6 +2247,7 @@ async fn prepare(
             anyhow::bail!("expected settlement and delivery wallets");
         };
         let preview = client.delivery_order_estimate(&order, terms).await?;
+        verify_delivery_budget(&order, &verified, terms, &preview)?;
         preview.verify_delivery_coverage(&order, rub.free, delivery.free.as_decimal())?;
     } else {
         crate::risk::check_class_capacity(client, &order, None, terms).await?;
@@ -2491,6 +2492,44 @@ fn verify_pending_cash(
         "insufficient funds for working class orders"
     );
     Ok(())
+}
+
+// The group reservation includes a commission allowance for every order.
+// Reject a higher broker quote before it can consume a peer's allowance.
+fn verify_delivery_budget(
+    order: &PreparedOrder,
+    verified: &VerifiedInstrument,
+    terms: &DatedTerms,
+    preview: &crate::production_cash::ProductionOrderPreview,
+) -> anyhow::Result<()> {
+    let required = match order.side() {
+        OrderSide::Buy => preview.estimated_cash_movement,
+        OrderSide::Sell => preview.commission,
+    };
+    anyhow::ensure!(
+        required.as_decimal() <= class_cash_requirement(order, verified, terms, None)?,
+        "broker estimate exceeds sandbox delivery reservation"
+    );
+    Ok(())
+}
+
+fn replacement_delivery_units(
+    original: &PreparedOrder,
+    delivery: &AccountBalance,
+) -> anyhow::Result<Decimal> {
+    if original.side() == OrderSide::Buy {
+        return Ok(delivery.free.as_decimal());
+    }
+    let released = Decimal::from(original.native_units(original.lots())?);
+    anyhow::ensure!(
+        delivery.locked.as_decimal() >= released,
+        "missing original delivery reservation"
+    );
+    delivery
+        .free
+        .as_decimal()
+        .checked_add(released)
+        .context("delivery replacement units overflow")
 }
 
 fn verify_deliverable_replacement(
@@ -3507,6 +3546,98 @@ mod tests {
         assert!(check(Decimal::new(5, 1), free).is_err());
         assert!(check(-Decimal::ONE, free).is_err());
         assert!(check(Decimal::ZERO, Decimal::from(100)).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::buy(OrderSide::Buy)]
+    #[case::sell(OrderSide::Sell)]
+    fn delivery_replacement_respects_free_units_and_commission_budget(#[case] side: OrderSide) {
+        use nautilus_model::types::Money;
+
+        use crate::production_cash::{OrderFunding, ProductionOrderPreview};
+
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.manifest.mapping.lot_size = 10_000;
+        terms.money.lot_size = Decimal::from(10_000);
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::from(100),
+        };
+        let prepare = |lots: i64| {
+            PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("delivery"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                Decimal::from(lots * 10_000),
+                Some(Decimal::from(20)),
+                11.into(),
+                5,
+            )
+            .unwrap()
+        };
+        let original = prepare(2);
+        let revised = prepare(3);
+        let rub = |value| Money::from_decimal_exact(value, Currency::RUB()).unwrap();
+        let budget = |extra| {
+            let fee = Decimal::from(3) + extra;
+            let principal = Decimal::from(6000);
+            let preview = ProductionOrderPreview {
+                funding: OrderFunding::OwnFunds,
+                lots: 3,
+                max_lots: 3,
+                principal: rub(principal),
+                accrued_interest: None,
+                commission: rub(fee),
+                estimated_cash_movement: rub(if side == OrderSide::Buy {
+                    principal + fee
+                } else {
+                    principal - fee
+                }),
+            };
+            verify_delivery_budget(&revised, &verified, &terms, &preview)
+        };
+        budget(Decimal::ZERO).unwrap();
+        assert!(budget(Decimal::new(1, 9)).is_err());
+
+        let limits = |free: i64| {
+            json!({"currency":"rub","sellLimits":{"sellMaxLots":free.to_string()},
+            "sellMarginLimits":{"sellMaxLots":"100"}})
+        };
+        let capacity =
+            |free| crate::risk::delivery_sale_capacity(&revised, &original, limits(free));
+        let wallet = |locked, free| {
+            let money = |v: i64| {
+                Money::from_decimal_exact(Decimal::from(v), Currency::from("KZT")).unwrap()
+            };
+            AccountBalance::new(money(locked + free), money(locked), money(free))
+        };
+
+        if side == OrderSide::Sell {
+            assert_eq!(capacity(1).unwrap(), 3);
+            assert!(capacity(0).is_err());
+            assert!(capacity(i64::MAX).is_err());
+            assert!(replacement_delivery_units(&original, &wallet(19_999, 20_000)).is_err());
+            // A sibling reserves 10,000 more units. Only this target's 20,000
+            // units can be added back to the free balance.
+            assert_eq!(
+                replacement_delivery_units(&original, &wallet(30_000, 10_000)).unwrap(),
+                Decimal::from(30_000)
+            );
+            assert_eq!(
+                replacement_delivery_units(&original, &wallet(30_000, 0)).unwrap(),
+                Decimal::from(20_000)
+            );
+        } else {
+            assert!(capacity(1).is_err());
+            assert_eq!(
+                replacement_delivery_units(&original, &wallet(0, 10_000)).unwrap(),
+                Decimal::from(10_000)
+            );
+        }
     }
 
     #[rstest::rstest]

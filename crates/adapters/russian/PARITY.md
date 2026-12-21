@@ -1626,7 +1626,12 @@ The client checks the retained quote nominal against the refreshed broker
 definition and verifies the RUB wire price per unit. It reconciles both
 wallets and the delivery position. A sole working order can reuse its block.
 A larger buy requires broker capacity for the entire new quantity. A sale
-requires the full asset quantity and free RUB for the commission.
+requires the full asset quantity and free RUB for the commission. To increase
+a sale, the additional lots must fit both the free delivery balance and the
+broker's own-funds sell limit. Only the target's unfilled reservation can
+be reused. For every new or revised delivery limit the client checks the
+broker's price estimate against the sandbox commission allowance before
+dispatch. A higher fee or an unavailable estimate prevents dispatch.
 The price may stay unchanged when resizing or move away from the market.
 
 Before recording an opening balance and on both reads during class

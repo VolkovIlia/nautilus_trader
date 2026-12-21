@@ -420,6 +420,9 @@ impl Worker {
                     units,
                 )?;
             }
+        }
+
+        if group.len() > 1 || derivative || family == InstrumentFamily::Currency {
             verify_group_cash(
                 owner.journal(),
                 Some(target),
@@ -443,7 +446,24 @@ impl Worker {
             )?;
         }
 
-        crate::risk::check_class_capacity(client, &revised, Some(original), terms).await?;
+        if family == InstrumentFamily::Currency {
+            let [rub, delivery] = cut.balances.as_slice() else {
+                anyhow::bail!("expected settlement and delivery wallets");
+            };
+            let available = replacement_delivery_units(original, delivery)?;
+            let preview = client
+                .sandbox_delivery_replacement_estimate(&revised, original, terms)
+                .await?;
+            verify_delivery_budget(&revised, &verified, terms, &preview)?;
+            let cash = if revised.side() == OrderSide::Sell {
+                rub.free
+            } else {
+                rub.total
+            };
+            preview.verify_delivery_coverage(&revised, cash, available)?;
+        } else {
+            crate::risk::check_class_capacity(client, &revised, Some(original), terms).await?;
+        }
 
         refresh_class_peers(owner, Some(target)).await?;
         let observed = owner.recover(target).await?;
