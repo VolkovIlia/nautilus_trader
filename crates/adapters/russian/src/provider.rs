@@ -6,8 +6,10 @@
 mod accrual;
 mod bond_fx;
 mod capabilities;
+mod derivative_price;
 mod execution;
 mod futures;
+mod options;
 mod sandbox;
 mod snapshot;
 
@@ -33,6 +35,7 @@ use nautilus_model::{
     instruments::{Bond, BondMaturity, Equity, Instrument, InstrumentAny},
     types::{Currency, Price},
 };
+pub use options::OptionOrderPremium;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

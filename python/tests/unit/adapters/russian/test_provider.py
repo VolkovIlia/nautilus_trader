@@ -1678,6 +1678,168 @@ async def test_delivery_orders_check_entire_selection_before_broker_io() -> None
         await client.preview_delivery_orders(provider, "account", [buy], max_age_ns=0)
 
 
+def _premium_option_listing() -> dict:
+    option = _future_listing("TYPE_SECURITY", "SBER")
+    del option["futuresType"]
+    del option["minPriceIncrementAmount"]
+    option.update(
+        ticker="OPT",
+        classCode="SPBOPT",
+        paymentType="OPTION_PAYMENT_TYPE_PREMIUM",
+        settlementType="OPTION_EXECUTION_TYPE_CASH_SETTLEMENT",
+        settlementCurrency="rub",
+        strikePrice={"units": "270", "currency": "rub"},
+        direction="OPTION_DIRECTION_PUT",
+        style="OPTION_STYLE_EUROPEAN",
+    )
+    return option
+
+
+def test_option_premium_terms_preserve_dates_and_apply_multiplier_once() -> None:
+    """
+    Keep native option quantities when deriving the monetary tick.
+    """
+    option = _premium_option_listing()
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    restored = TBankInstrumentProvider.from_snapshot_json(provider.snapshot_json())
+    assert restored.option_premium_terms_json == provider.option_premium_terms_json
+    (publication,) = json.loads(provider.option_premium_terms_json)
+    assert publication["id"] == option["uid"]
+    assert int(publication["available_at"]) == 100
+    assert int(publication["effective_from"]) == 100
+    money = publication["money"]
+    assert Decimal(money["lot_size"]) == 1
+    assert Decimal(money["price_increment"]) == Decimal("0.01")
+    assert Decimal(money["quotation"]["Points"]["tick_value"]) == 1
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    assert json.loads(shares.option_premium_terms_json) == []
+
+
+@pytest.mark.parametrize("multiplier", [1, 10, 100, 10_000])
+def test_option_premium_terms_value_open_position_and_close_in_engine_and_node(
+    multiplier: int,
+) -> None:
+    """
+    Apply the contract multiplier once and charge each commission once.
+    """
+    option = _premium_option_listing() | {"basicAssetSize": {"units": str(multiplier)}}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    terms = json.loads(provider.option_premium_terms_json)
+    instrument_id = str(provider.mappings[0][0])
+    scope = {"dataset": "premium", "environment": "backtest", "account": "MOEX-001"}
+    actions = []
+    samples = []
+
+    for seq, delta, price in [(1, "2", "1"), (2, "-2", "2")]:
+        at = 100 + seq * 1_000_000_000
+
+        fill = {
+            "position_id": "option-cycle",
+            "instrument": instrument_id,
+            "terms_id": option["uid"],
+            "treatment": "PremiumOption",
+            "trade_id": str(seq),
+            "delta": delta,
+            "price": price,
+            "accrued_per_bond": None,
+            "commission": {"currency": "RUB", "amount_nanos": 10_000_000},
+        }
+
+        event = {
+            "scope": scope,
+            "event_id": str(seq),
+            "source_sha256": "b" * 64,
+            "effective_at": at,
+            "available_at": at,
+            "sequence": seq,
+            "expected_revision": seq - 1,
+            "action": {"Fill": fill},
+        }
+
+        actions.append({"financial": event})
+
+        mark = {
+            "instrument": instrument_id,
+            "terms_id": option["uid"],
+            "source_sha256": "c" * 64,
+            "observed_at": at,
+            "available_at": at,
+            "price": "2",
+            "formula": "PriceDifferenceCurrentPointValue",
+        }
+
+        samples.append({"at": at, "marks": [{"other": mark}] if seq == 1 else []})
+
+    replay = json.dumps(
+        {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "premium",
+            "opening_cash_nanos": "100000000000000",
+            "terms": terms,
+            "actions": actions,
+            "samples": samples,
+            "max_mark_age_ns": 0,
+        },
+    )
+    end = 2_000_000_100
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_mixed_replay_json(replay)
+        engine.run(start=100, end=end)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        assert report["complete"]
+        assert int(report["samples"][1]["premium_option_value_nanos"]) == multiplier * 4 * 10**9
+        assert int(report["performance"]["pnl_nanos"]) == multiplier * 2 * 10**9 - 20_000_000
+        pnl = engine.portfolio.statistics().pnls["RUB"]["PnL (total)"]
+        assert Decimal(str(pnl)) == multiplier * 2 - Decimal("0.02")
+    finally:
+        engine.dispose()
+
+    config = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=100,
+        end=end,
+        raise_exception=True,
+        historical_mixed=replay,
+    )
+
+    node = BacktestNode([config])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["mixed_run_reports_json"])["accounts"][0] == report
+    finally:
+        node.dispose()
+
+
+@pytest.mark.asyncio
+async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
+    """
+    Reject unrelated contracts and invalid option requests before I/O.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    option = _premium_option_listing()
+    price = Price.from_str("1.00")
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    request = (provider, "account", provider.mappings[0][0], OrderSide.BUY)
+    with pytest.raises(RuntimeError, match="invalid option lot count"):
+        await client.option_order_premium(*request, 0, price)
+    with pytest.raises(RuntimeError, match="bounded observation budget"):
+        await client.option_order_premium(*request, 1, price, max_age_ns=0)
+    other = TBankInstrumentProvider.from_listings(json.dumps([["future", future]]), 100)
+    with pytest.raises(RuntimeError, match="expected an option premium"):
+        await client.option_order_premium(
+            other,
+            "account",
+            other.mappings[0][0],
+            OrderSide.SELL,
+            1,
+            price,
+        )
+
+
 @pytest.mark.asyncio
 async def test_futures_order_margin_validates_contract_and_budget_before_io() -> None:
     """

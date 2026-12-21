@@ -60,8 +60,8 @@ use crate::{
     },
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
-        FuturesOrderMargin, InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse,
-        VerifiedInstrument,
+        FuturesOrderMargin, InstrumentManifest, OptionOrderPremium, TBankInstrumentProvider,
+        TBankInstrumentUniverse, VerifiedInstrument,
     },
     tbank::{
         CandleHistory, Environment, InstrumentKind, ReplayAvailability, TBankClient,
@@ -961,6 +961,38 @@ impl PyTBankFuturesOrderMargin {
     }
 }
 
+/// Contract and broker premiums in RUB, with signed account cash flow.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOptionOrderPremium",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankOptionOrderPremium {
+    inner: OptionOrderPremium,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOptionOrderPremium {
+    #[getter]
+    fn contract_premium(&self) -> Money {
+        self.inner.contract_premium
+    }
+    #[getter]
+    fn broker_premium(&self) -> Money {
+        self.inner.broker_premium
+    }
+    #[getter]
+    fn commission(&self) -> Money {
+        self.inner.commission
+    }
+    #[getter]
+    fn cash_flow(&self) -> Money {
+        self.inner.cash_flow
+    }
+}
+
 /// Broker-checked own-funds limit estimate. Cash movement is an unsigned amount.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -1225,6 +1257,42 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankFuturesOrderMargin { inner })
+        })
+    }
+
+    /// Estimate a premium-style option limit in RUB and whole lots.
+    /// Does not check wallet coverage, reserve funds or grant permission to trade.
+    #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit account, order and observation budget"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankOptionOrderPremium]", imports = ("typing",)))]
+    fn option_order_premium<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: OrderFunding::OwnFunds,
+        };
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .option_order_premium(&account, &provider.get().universe, &request, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankOptionOrderPremium { inner })
         })
     }
 
@@ -2121,6 +2189,16 @@ impl PyTBankInstrumentProvider {
             universe: TBankInstrumentUniverse::from_snapshot_json(snapshot)
                 .map_err(to_pyvalue_err)?,
         })
+    }
+
+    /// Dated premium option terms with the contract multiplier for native valuation.
+    #[getter]
+    fn option_premium_terms_json(&self) -> PyResult<String> {
+        let terms = self
+            .universe
+            .option_premium_terms()
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&terms).map_err(to_pyvalue_err)
     }
 
     /// Selected bond terms for point-in-time valuation, including FX observation times.
@@ -4484,6 +4562,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankDfa>()?;
     m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
+    m.add_class::<PyTBankOptionOrderPremium>()?;
     m.add_class::<PyTBankOrderPreview>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;

@@ -4255,6 +4255,30 @@ shorts, the account must own the full sale quantity. A purchase must fit
 both the broker lot limit and available
 cash, including collateral per futures lot or accrued interest for bonds.
 
+For premium-style cash-settled options, Rust
+`TBankClient::option_order_premium` accepts a
+`ProductionOrderPreviewRequest` with `OrderFunding::OwnFunds`. In Python
+use `await client.option_order_premium(provider, account, instrument_id, side, lots, price)`.
+The price is a RUB quote per underlying unit. All amounts cover the full
+order. `contract_premium` includes the underlying multiplier. The production
+price service uses this amount, while the sandbox price service prices the
+contract count alone. `broker_premium` preserves the selected service's
+amount. `cash_flow` includes the broker commission, with positive values
+for receipts and negative values for payments. A sale can have a negative
+cash flow when its commission exceeds the premium.
+
+For dated native valuation, risk and backtests, use Rust
+`TBankInstrumentUniverse::option_premium_terms()` or the Python provider
+property `option_premium_terms_json`. The monetary tick is the price
+increment times the underlying multiplier. Keep prices on the original
+grid and quantities in contracts. These publications preserve the source
+and availability dates. They provide no information before those dates.
+
+The estimate does not check ownership, reserve money or authorize writing
+options. Sandbox admission checks the quoted premium and commission for each
+new or revised limit against the sandbox reservation. The contract premium
+does not replace the broker's sandbox cash ledger.
+
 For a futures opening limit, `TBankClient::futures_order_margin` takes a
 `ProductionOrderPreviewRequest` with `OrderFunding::Margin`. Python exposes
 the same read on `TBankHistoryClient`.

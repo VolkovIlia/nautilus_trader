@@ -3,20 +3,18 @@
 use std::time::Duration;
 
 use anyhow::Context;
-use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
     financial::{DatedTerms, QuantityUnit},
-    identifiers::ClientOrderId,
     types::{Currency, Money},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{InstrumentFamily, TBankInstrumentUniverse};
+use super::{InstrumentFamily, TBankInstrumentUniverse, derivative_price::DerivativePrice};
 use crate::{
     live_instruments::{futures_margin, money},
-    orders::{OrderInstruction, PreparedOrder},
+    orders::PreparedOrder,
     production_cash::{OrderFunding, ProductionOrderPreviewRequest},
     tbank::{Environment, TBankClient, integer},
 };
@@ -83,52 +81,20 @@ impl TBankClient {
             .filter(|qty| *qty > 0)
             .context("invalid futures lot count")?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let first = self.account_access(account).await?;
-            let item = self.verify_instrument(manifest, &provider.book).await?;
-            provider.check_listing(&item)?;
-            let at = get_atomic_clock_realtime().get_time_ns();
-            item.require_derivative_window(at)?;
-            let terms = provider.book.resolve(request.instrument_id, at, at)?;
-            let order = PreparedOrder::prepare(
-                account,
-                UUID4::new(),
-                ClientOrderId::from("FUTURES-MARGIN"),
-                &item,
-                terms,
-                request.side,
-                OrderInstruction::LimitDay,
-                Decimal::from(units),
-                Some(request.price),
-                at,
-                max_age_ns,
-            )?;
-            let (buy, sell) = futures_margin(self, &item).await?;
+            let quote = DerivativePrice::prepare(
+                self, account, provider, manifest, request, units, max_age_ns,
+            )
+            .await?;
+            let (buy, sell) = futures_margin(self, &quote.item).await?;
             let reference = if request.side == OrderSide::Buy {
                 buy
             } else {
                 sell
             };
             let estimate = self
-                .estimate_futures_margin(&order, order.lots(), terms, reference)
+                .estimate_futures_margin(&quote.order, quote.order.lots(), quote.terms, reference)
                 .await?;
-            let last = self.account_access(account).await?;
-            let end = last.window.received_at;
-            first.window.validate(end, max_age_ns, max_age_ns)?;
-            last.window.validate(end, max_age_ns, max_age_ns)?;
-            item.require_derivative_window(end)?;
-            anyhow::ensure!(
-                first.full_access == last.full_access
-                    && first.opened_at == last.opened_at
-                    && first.window.received_at <= item.observed_at
-                    && at <= last.window.started_at
-                    && manifest
-                        .expected_activation
-                        .is_some_and(|start| start <= at)
-                    && manifest.expected_expiry.is_some_and(|expiry| end < expiry)
-                    && provider.book.resolve(request.instrument_id, end, end)?.id == terms.id,
-                "account or futures specification changed during margin estimate"
-            );
-            provider.retain_live_details([&item])?;
+            quote.confirm(self, provider, max_age_ns).await?;
             Ok(estimate)
         })
         .await
@@ -147,15 +113,7 @@ impl TBankClient {
             "invalid futures estimate size"
         );
         order.verify_futures_tick(terms)?;
-        let (service, method) = match self.environment() {
-            Environment::Sandbox => ("SandboxService", "GetSandboxOrderPrice"),
-            Environment::Production => ("OrdersService", "GetOrderPrice"),
-        };
-        let request = order.request_body()?;
-        let response = self.post(service, method, json!({
-            "accountId":order.account(), "instrumentId":order.uid(), "price":request["price"],
-            "direction":request["direction"], "quantity":lots.to_string(),
-        })).await?;
+        let response = self.derivative_order_price(order, lots).await?;
         checked_margin(
             self.environment(),
             order,
@@ -245,9 +203,12 @@ fn checked_margin(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::financial::QuoteConvention;
+    use nautilus_core::UUID4;
+    use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+    use serde_json::json;
 
     use super::*;
+    use crate::orders::OrderInstruction;
 
     #[rstest::rstest]
     #[case(6427, 10695, 941_940_000, 940_000_000, 2)]

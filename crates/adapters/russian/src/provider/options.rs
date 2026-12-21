@@ -1,0 +1,300 @@
+//! Premium estimates for cash-settled T-Bank options.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use nautilus_model::{
+    enums::OrderSide,
+    financial::{DatedTerms, MoneyTerms, QuantityUnit, QuoteConvention},
+    types::{Currency, Money},
+};
+use rust_decimal::Decimal;
+use serde_json::Value;
+
+use super::{
+    InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, VerifiedInstrument,
+    derivative_price::DerivativePrice,
+};
+use crate::{
+    live_instruments::money,
+    orders::PreparedOrder,
+    production_cash::{OrderFunding, ProductionOrderPreviewRequest},
+    tbank::{Environment, TBankClient, integer},
+};
+
+/// Contract economics and the selected broker environment's actual estimate.
+/// Cash flow is signed from the account perspective, including fees.
+#[derive(Clone, Copy, Debug)]
+pub struct OptionOrderPremium {
+    pub contract_premium: Money,
+    pub broker_premium: Money,
+    pub commission: Money,
+    pub cash_flow: Money,
+}
+
+fn premium_terms(
+    manifest: &InstrumentManifest,
+    mut money: MoneyTerms,
+) -> anyhow::Result<MoneyTerms> {
+    anyhow::ensure!(
+        manifest.family == InstrumentFamily::Option
+            && matches!(money.quotation, QuoteConvention::CurrencyPerUnit),
+        "expected per-unit option quote"
+    );
+    let multiplier = manifest
+        .expected_underlying_units
+        .filter(|size| *size > Decimal::ZERO)
+        .context("missing option multiplier")?;
+    let tick_value = money
+        .price_increment
+        .checked_mul(multiplier)
+        .context("option monetary tick overflow")?;
+    anyhow::ensure!(
+        tick_value.checked_div(money.price_increment) == Some(multiplier),
+        "inexact option monetary tick"
+    );
+    money.quotation = QuoteConvention::Points { tick_value };
+    money.validate()?;
+    Ok(money)
+}
+
+impl TBankInstrumentUniverse {
+    /// Return premium option publications for native risk, valuation and backtests.
+    /// Contract quantities stay in native units. The monetary tick includes the
+    /// underlying multiplier exactly once. Original observation dates are retained.
+    ///
+    /// # Errors
+    /// Returns an error if the premium quotation or multiplier is invalid.
+    pub fn option_premium_terms(&self) -> anyhow::Result<Vec<DatedTerms>> {
+        let mut result = Vec::new();
+
+        for mut terms in self.book.ordered_versions() {
+            if let Some(&index) = self.positions.get(&terms.instrument)
+                && self.manifests[index].family == InstrumentFamily::Option
+            {
+                terms.money = premium_terms(&self.manifests[index], terms.money)?;
+                result.push(terms);
+            }
+        }
+        Ok(result)
+    }
+}
+
+impl TBankClient {
+    /// Estimate a premium-style option limit for the full number of lots.
+    /// No wallet, position ownership or order permission is inferred.
+    ///
+    /// # Errors
+    /// Returns an error if terms, amounts, account access or observation times disagree.
+    pub async fn option_order_premium(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<OptionOrderPremium> {
+        self.scoped_account(account)?;
+        let manifest = provider.manifest(&request.instrument_id)?;
+        anyhow::ensure!(
+            manifest.family == InstrumentFamily::Option
+                && request.funding == OrderFunding::OwnFunds
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "expected an option premium request with a bounded observation budget"
+        );
+        let units = request
+            .lots
+            .checked_mul(i64::from(manifest.mapping.lot_size))
+            .filter(|qty| *qty > 0)
+            .context("invalid option lot count")?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let quote = DerivativePrice::prepare(
+                self, account, provider, manifest, request, units, max_age_ns,
+            )
+            .await?;
+            let estimate = self
+                .estimate_option_premium(&quote.order, &quote.item, quote.terms)
+                .await?;
+            quote.confirm(self, provider, max_age_ns).await?;
+            Ok(estimate)
+        })
+        .await
+        .context("option premium estimate timed out")?
+    }
+
+    pub(crate) async fn estimate_option_premium(
+        &self,
+        order: &PreparedOrder,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<OptionOrderPremium> {
+        let response = self.derivative_order_price(order, order.lots()).await?;
+        checked_premium(self.environment(), order, item, terms, &response)
+    }
+}
+
+fn checked_premium(
+    environment: Environment,
+    order: &PreparedOrder,
+    item: &VerifiedInstrument,
+    terms: &DatedTerms,
+    response: &Value,
+) -> anyhow::Result<OptionOrderPremium> {
+    let rub = Currency::RUB();
+    let manifest = &item.manifest;
+    anyhow::ensure!(
+        manifest.family == InstrumentFamily::Option
+            && order.instrument() == manifest.mapping.instrument
+            && order.uid() == manifest.mapping.uid
+            && order.instrument() == terms.instrument
+            && order.terms_id() == terms.id
+            && item.terms_id == terms.id
+            && Decimal::from(order.native_units(1)?) == terms.money.lot_size
+            && terms.money.currency == rub
+            && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
+            && integer(&response["lotsRequested"])? == order.lots(),
+        "option premium terms or lots mismatch"
+    );
+    let price = order.native_price().context("missing option limit")?;
+    let contracts = Decimal::from(order.native_units(order.lots())?);
+    let amount = |money: MoneyTerms| -> anyhow::Result<Decimal> {
+        let premium = money.consideration(price, contracts, QuantityUnit::Native)?;
+        Ok(Decimal::try_from_i128_with_scale(premium.amount_nanos, 9)?)
+    };
+    let contract = amount(premium_terms(manifest, terms.money)?)?;
+    // Sandbox prices the number of contracts without multiplying by the
+    // underlying size. Preserve the two amounts even when they coincide.
+    let quoted = match environment {
+        Environment::Sandbox => amount(terms.money)?,
+        Environment::Production => contract,
+    };
+    let broker = money(&response["initialOrderAmount"], rub)?;
+    let fee = money(&response["executedCommission"], rub)?;
+    let total = money(&response["totalOrderAmount"], rub)?;
+    let expected = match order.side() {
+        OrderSide::Buy => quoted.checked_add(fee),
+        OrderSide::Sell => quoted.checked_sub(fee),
+    };
+    anyhow::ensure!(
+        broker == quoted
+            && quoted > Decimal::ZERO
+            && fee >= Decimal::ZERO
+            && expected == Some(total),
+        "option premium, commission or cash total mismatch"
+    );
+
+    if let Some(reported) = response.get("executedCommissionRub") {
+        anyhow::ensure!(
+            money(reported, rub)? == fee,
+            "conflicting RUB option commission"
+        );
+    }
+    let cash_flow = if order.side() == OrderSide::Buy {
+        -total
+    } else {
+        total
+    };
+    let exact = |value| Money::from_decimal_exact(value, rub);
+    Ok(OptionOrderPremium {
+        contract_premium: exact(contract)?,
+        broker_premium: exact(broker)?,
+        commission: exact(fee)?,
+        cash_flow: exact(cash_flow)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_core::UUID4;
+    use nautilus_model::identifiers::ClientOrderId;
+    use serde_json::json;
+
+    use super::*;
+    use crate::orders::OrderInstruction;
+
+    #[rstest::rstest]
+    #[case(Environment::Sandbox, OrderSide::Buy, 100, 2, 1_000_000, 2, 1_000_000)]
+    #[case(
+        Environment::Sandbox,
+        OrderSide::Sell,
+        100,
+        2,
+        1_000_000,
+        1,
+        999_000_000
+    )]
+    #[case(Environment::Production, OrderSide::Buy, 100, 200, 0, 206, 0)]
+    #[case(Environment::Production, OrderSide::Sell, 100, 200, 0, 194, 0)]
+    #[case(Environment::Production, OrderSide::Sell, 1, 0, 60_000_000, 0, -30_000_000)]
+    fn option_premium_checks_multiplier_and_signed_cash_flow(
+        #[case] environment: Environment,
+        #[case] side: OrderSide,
+        #[case] size: i64,
+        #[case] units: i64,
+        #[case] fee_nanos: i32,
+        #[case] total: i64,
+        #[case] total_nanos: i32,
+    ) {
+        let (mut item, mut terms) = crate::orders::tests::bond_fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        item.manifest.expected_underlying_units = Some(Decimal::from(size));
+        terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let (lots, price) = if size == 1 {
+            (3, Decimal::new(1, 2))
+        } else {
+            (2, Decimal::ONE)
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("opt"),
+            &item,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(lots),
+            Some(price),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let rub = |v: i64, nano: i32| json!({"currency":"rub","units":v.to_string(),"nano":nano});
+        let fee = rub(if units == 200 { 6 } else { 0 }, fee_nanos);
+        let response = json!({
+            "lotsRequested":lots.to_string(),
+            "initialOrderAmount":rub(units,if units==0 {30_000_000} else {0}),
+            "executedCommission":fee,
+            "executedCommissionRub":fee,
+            "totalOrderAmount":rub(total,total_nanos),
+        });
+        let check = |row: &Value| checked_premium(environment, &order, &item, &terms, row);
+        let quote = check(&response).unwrap();
+        let base = price * Decimal::from(lots);
+        let contract = base * Decimal::from(size);
+        assert_eq!(quote.contract_premium.as_decimal(), contract);
+        assert_eq!(
+            quote.broker_premium.as_decimal(),
+            if environment == Environment::Production {
+                contract
+            } else {
+                base
+            }
+        );
+        let flow = Decimal::from(total) + Decimal::new(i64::from(total_nanos), 9);
+        assert_eq!(
+            quote.cash_flow.as_decimal(),
+            if side == OrderSide::Buy { -flow } else { flow }
+        );
+
+        for (path, value) in [
+            ("/lotsRequested", json!("1")),
+            ("/initialOrderAmount/units", json!("1")),
+            ("/executedCommissionRub/currency", json!("usd")),
+            ("/executedCommission/nano", json!(fee_nanos + 1)),
+            ("/totalOrderAmount/nano", json!(total_nanos + 1)),
+        ] {
+            let mut bad = response.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(check(&bad).is_err(), "{path}");
+        }
+    }
+}

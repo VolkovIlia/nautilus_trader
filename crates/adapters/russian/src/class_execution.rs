@@ -3114,6 +3114,19 @@ async fn class_funding<'a>(
                 .checked_add(estimate.sandbox_surcharge()?)
                 .context("working futures margin overflow")?;
         }
+    } else if verified.manifest.family == InstrumentFamily::Option {
+        for leg in std::iter::once(order).chain(tail) {
+            let quote = client.estimate_option_premium(leg, verified, terms).await?;
+            // Sandbox cash reservations use the broker's contract count.
+            // A higher fee cannot consume another leg's budget.
+            anyhow::ensure!(
+                quote.commission.as_decimal()
+                    <= crate::risk::sandbox_commission_allowance(
+                        quote.broker_premium.as_decimal()
+                    )?,
+                "option commission exceeds sandbox allowance"
+            );
+        }
     }
     Ok(ClassFunding {
         working_surcharge,

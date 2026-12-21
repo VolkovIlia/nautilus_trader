@@ -32,6 +32,7 @@ __all__ = [
     "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
+    "TBankOptionOrderPremium",
     "TBankOrderJournal",
     "TBankOrderPreview",
     "TBankProductionExecutionClientConfig",
@@ -389,6 +390,17 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[TBankFuturesOrderMargin]: ...
+    def option_order_premium(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankOptionOrderPremium]: ...
     def preview_delivery_order(
         self,
         provider: TBankInstrumentProvider,
@@ -578,6 +590,8 @@ class TBankHistoryClient:
 @typing.final
 class TBankInstrumentProvider:
     @property
+    def option_premium_terms_json(self) -> str: ...
+    @property
     def bond_terms_json(self) -> str: ...
     @property
     def mappings(self) -> list[tuple[model.InstrumentId, str, int, int, int]]: ...
@@ -648,6 +662,17 @@ class TBankInstrumentProvider:
             | model.OptionContract
         ]
     ]: ...
+
+@typing.final
+class TBankOptionOrderPremium:
+    @property
+    def contract_premium(self) -> model.Money: ...
+    @property
+    def broker_premium(self) -> model.Money: ...
+    @property
+    def commission(self) -> model.Money: ...
+    @property
+    def cash_flow(self) -> model.Money: ...
 
 @typing.final
 class TBankOrderJournal:
