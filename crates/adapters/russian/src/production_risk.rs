@@ -433,6 +433,7 @@ pub(crate) mod tests {
             money: vec![],
             blocked_money: vec![],
             currency_rows: vec![],
+            portfolio_rub: None,
             reported_cash_exposure_rub_nanos: None,
             reported_portfolio_value: Some(ExactMoney {
                 currency: Currency::RUB(),

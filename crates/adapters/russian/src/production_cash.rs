@@ -1071,6 +1071,7 @@ mod tests {
                 money: vec![],
                 blocked_money: vec![],
                 currency_rows: vec![],
+                portfolio_rub: None,
                 reported_cash_exposure_rub_nanos: None,
                 reported_portfolio_value: None,
                 bond_marks: std::collections::HashMap::new(),

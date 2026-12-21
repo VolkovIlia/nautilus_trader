@@ -2007,6 +2007,15 @@ succeeds. During startup and while a write
 is pending, manual requests are unsupported. Duplicate requests during
 recovery leave the current attempt in place.
 
+For a RUB spot wallet, recovery compares the private Positions and Portfolio
+streams with the corresponding REST snapshots. When Portfolio includes
+currency rows, only one RUB000UTSTOM row is supported. It must match free
+plus blocked RUB in Positions. The currency row's `blockedLots` is a monetary
+amount. The client compares it in nanorubles, without a lot multiplier.
+After a release, a stale private block prevents reconciliation until the
+streams agree. A confirmed reservation stays locked in the native account.
+Portfolio alone cannot authorize spending or replace a missing wallet.
+
 Strategies can query `self.cache.execution_streams_ready(client_id)` in
 Python or `cache.execution_streams_ready(client_id)` in Rust. For T-Bank
 cash clients with private streams, this returns false during startup,

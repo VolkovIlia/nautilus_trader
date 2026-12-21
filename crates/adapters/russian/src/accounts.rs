@@ -95,6 +95,9 @@ pub struct AccountObservation {
     pub money: Vec<ExactMoney>,
     pub blocked_money: Vec<ExactMoney>,
     pub currency_rows: Vec<ReportedCurrency>,
+    // Only the explicit RUB ticker identifies a settlement wallet. Preserve
+    // its UID and monetary block independently of the Positions snapshot.
+    pub(crate) portfolio_rub: Option<(String, i128)>,
     /// Reconciled long-only securities value across the entire RUB cash account.
     pub reported_cash_exposure_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
@@ -583,6 +586,7 @@ pub(crate) fn decode_scoped(
     let mut portfolio_uids = HashSet::new();
     let mut portfolio_positions = HashSet::new();
     let mut currency_rows = Vec::new();
+    let mut portfolio_rub = None;
     let mut rub_reservation_matched = false;
     let mut delivery_matched = false;
     let margin_amount = |value: Option<WireMoney>| -> anyhow::Result<Option<i128>> {
@@ -705,6 +709,17 @@ pub(crate) fn decode_scoped(
                     && !seen_position.contains(&row.position_uid),
                 "portfolio currency conflicts with security inventory"
             );
+
+            if row.ticker == "RUB000UTSTOM"
+                && row
+                    .current_price
+                    .as_ref()
+                    .is_none_or(|price| price["currency"] == "rub")
+            {
+                anyhow::ensure!(portfolio_rub.is_none(), "duplicate RUB portfolio wallet");
+                // Quotation::decimal decodes at scale 9, including fractions of a kopeck.
+                portfolio_rub = Some((row.instrument_uid.clone(), blocked.mantissa()));
+            }
             currency_rows.push(ReportedCurrency {
                 uid: row.instrument_uid,
                 position_uid: row.position_uid,
@@ -770,6 +785,7 @@ pub(crate) fn decode_scoped(
         money,
         blocked_money,
         currency_rows,
+        portfolio_rub,
         reported_portfolio_value: f.total_amount_portfolio.map(WireMoney::exact).transpose()?,
         futures_margin,
         bond_marks: HashMap::new(),
@@ -823,7 +839,8 @@ impl AccountObservation {
             self.holdings == later.holdings
                 && self.money == later.money
                 && self.blocked_money == later.blocked_money
-                && self.currency_rows == later.currency_rows,
+                && self.currency_rows == later.currency_rows
+                && self.portfolio_rub == later.portfolio_rub,
             "account inventory changed between observations"
         );
         Ok(())
@@ -920,10 +937,26 @@ impl AccountObservation {
                     .all(|row| row.currency == free.currency && row.amount_nanos >= 0),
             "invalid blocked recovery wallet"
         );
-        Ok((
-            *free,
-            self.blocked_money.first().map_or(0, |row| row.amount_nanos),
-        ))
+        let locked = self.blocked_money.first().map_or(0, |row| row.amount_nanos);
+        // Some snapshots omit currency rows altogether. If supplied, the
+        // portfolio is an independent check, never a source of spendable cash.
+        match (self.currency_rows.as_slice(), &self.portfolio_rub) {
+            ([], None) => {}
+            ([row], Some((uid, reserved))) => {
+                let total = free
+                    .amount_nanos
+                    .checked_add(locked)
+                    .context("spot wallet total overflow")?;
+                anyhow::ensure!(
+                    row.uid == *uid
+                        && *reserved == locked
+                        && row.quantity == Decimal::try_from_i128_with_scale(total, 9)?,
+                    "spot portfolio and Positions wallet differ"
+                );
+            }
+            _ => anyhow::bail!("unexpected currency in RUB spot portfolio"),
+        }
+        Ok((*free, locked))
     }
 
     pub(crate) fn recovery_cash_balance(
@@ -1128,24 +1161,12 @@ pub(crate) fn unencumbered_cash_balance(
             .all(|h| h.quantity >= 0 && h.blocked == 0 && h.unblocked == h.quantity),
         "short or encumbered holdings unsupported"
     );
-    anyhow::ensure!(
-        after
-            .currency_rows
-            .iter()
-            .all(|row| row.quantity >= Decimal::ZERO),
-        "negative reported portfolio currency quantity"
-    );
-    anyhow::ensure!(
-        after.money.len() == 1
-            && after.money[0].currency.code.as_str() == "RUB"
-            && after.money[0].amount_nanos >= 0,
-        "one explicit nonnegative RUB wallet required"
-    );
+    let (free, _) = after.recovery_cash_components()?;
     anyhow::ensure!(
         left.money == after.money && right.money == after.money,
         "Positions and WithdrawLimits money disagree"
     );
-    let currency = after.money[0].currency;
+    let currency = free.currency;
 
     for blocks in [
         &after.blocked_money,
@@ -1161,7 +1182,7 @@ pub(crate) fn unencumbered_cash_balance(
             "cash or guarantee encumbrance present"
         );
     }
-    let amount = Decimal::try_from_i128_with_scale(after.money[0].amount_nanos, 9)?;
+    let amount = Decimal::try_from_i128_with_scale(free.amount_nanos, 9)?;
     let money = Money::from_decimal_exact(amount, currency)?;
     anyhow::ensure!(
         money.as_decimal() == amount,
@@ -1669,6 +1690,51 @@ mod tests {
         portfolio["totalAmountShares"]["units"] = json!("0");
         portfolio["totalAmountPortfolio"]["units"] = json!("175");
         assert_eq!(exposure(portfolio), None);
+    }
+
+    #[rstest::rstest]
+    #[case("other-currency")]
+    #[case("wrong-quote")]
+    #[case("omitted-reserve")]
+    #[case("wrong-total")]
+    #[case("extra-wallet")]
+    fn spot_portfolio_cannot_contradict_recovery_wallet(#[case] fault: &str) {
+        let locked = fault != "wrong-total";
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"100"}],
+            "blocked":[{"currency":"rub","units":if locked {25} else {0}}]});
+        let mut portfolio = json!({"accountId":"a","positions":[{
+            "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
+            "ticker":"RUB000UTSTOM","quantity":{"units":if locked {125} else {100}},
+            "blockedLots":{"units":if locked {25} else {0}}
+        }]});
+        let read =
+            |f| decode("a", positions.clone(), f, &[], (window(1, 2), window(2, 3))).unwrap();
+        let original = read(portfolio.clone());
+        original.recovery_cash_components().unwrap();
+
+        match fault {
+            "wrong-quote" => {
+                portfolio["positions"][0]["currentPrice"] = json!({"currency":"usd","units":"1"});
+            }
+            "other-currency" => {
+                portfolio["positions"][0]["ticker"] = json!("CNYRUB_TOM");
+                portfolio["positions"][0]["blockedLots"] = Value::Null;
+            }
+            "omitted-reserve" => portfolio["positions"][0]["blockedLots"] = Value::Null,
+            "wrong-total" => portfolio["positions"][0]["quantity"]["nano"] = json!(1),
+            "extra-wallet" => portfolio["positions"].as_array_mut().unwrap().push(json!({
+                "instrumentUid":"extra","positionUid":"other","instrumentType":"currency",
+                "ticker":"CNYRUB_TOM","quantity":{"units":"1"}
+            })),
+            _ => unreachable!(),
+        }
+        let changed = decode("a", positions, portfolio, &[], (window(4, 5), window(5, 6))).unwrap();
+        assert!(changed.recovery_cash_components().is_err());
+        assert!(
+            original
+                .verify_convergence(&changed, 6.into(), 10, 2)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
