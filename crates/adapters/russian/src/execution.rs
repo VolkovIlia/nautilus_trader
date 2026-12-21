@@ -1580,6 +1580,19 @@ impl SandboxOrderClient {
         Ok((cut, facts))
     }
 
+    pub(crate) fn retain_observer_opening(
+        &mut self,
+        history: crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && self.risk.is_none()
+                && self.journal.requests().is_empty(),
+            "expected production observer without local orders"
+        );
+        self.journal.retain_rest_spot_baseline(history)
+    }
+
     pub(crate) async fn retain_rest_spot_baseline(
         &mut self,
         verified: &[crate::provider::VerifiedInstrument],

@@ -209,6 +209,30 @@ impl TBankProductionExecutionConfig {
         Ok(owner)
     }
 
+    /// Establish a verified securities opening for a read-only mixed account.
+    /// The scoped journal retains the baseline for subsequent native starts.
+    ///
+    /// # Errors
+    /// Returns an error if contracts traded, orders are active, evidence is incomplete
+    /// or the positions, cash, commissions or opening identities disagree.
+    pub async fn reconcile_opening_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+        let mut scope = self.derivative_scope()?;
+        scope.require_securities()?;
+        let mut owner = self.derivative_observer()?;
+        let (client, _) = owner.private_transport();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                scope.refresh_listings(&client).await?;
+                scope
+                    .reconcile_securities_opening(&client, &mut owner)
+                    .await
+            }),
+        )
+        .await
+        .context("mixed opening reconciliation timed out")?
+    }
+
     /// Verify a production derivative account without starting a node.
     ///
     /// Include every security and contract. The first scoped ID must be a derivative.
@@ -470,6 +494,11 @@ mod tests {
             assert!(client.provides_bulk_position_coverage(other));
             assert!(!client.supports_deferred_cash_fill(other));
             assert!(client.requires_authoritative_fills());
+            assert_eq!(
+                client.reports_bond_settlement(other),
+                family == InstrumentFamily::Bond
+            );
+            assert!(client.reported_bond_instruments().is_empty());
             drop(client);
             let (risk, _, _) = crate::production_risk::tests::setup();
             assert!(create(mixed.clone().with_risk(risk).as_ref()).is_err());

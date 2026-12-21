@@ -4423,8 +4423,8 @@ state, mass = await execution.refresh_derivative_state(
 ```
 
 Rust exposes `TBankProductionExecutionConfig::refresh_derivative_state`.
-Create the scoped journal once before the first read. The journal must
-have no orders or opening history. Both paths refresh all contracts and
+Create the scoped journal once before the first read. The observer journal
+must contain no local order intents. Both paths refresh all contracts and
 require consistent cash, withdrawal limits and custody quantities. They
 check active orders and stops twice and compare margin availability
 before and after the account reads. Mixed portfolios use the same collateral
@@ -4436,12 +4436,33 @@ listings configured, the account must be flat. A nonzero margin requirement, deb
 unsettled variation margin, open position or expired contract prevents a
 flat report. Futures require a fresh price for the margin calculation.
 
-The report covers the observation time only. For open positions, LiveNode
-requires a retained native account with matching positions. Use the config
-method above for custody queries without a native cache. The client cannot reconstruct
-prior derivative executions, adopt positions, submit orders, change orders,
-cancel broker orders or settle expirations in this mode. The sandbox
-derivative lifecycle remains separate from production observation.
+The mass report covers the observation time only. LiveNode requires the
+original cache for open positions unless the journal contains an independently
+verified securities opening. For a quiet RUB account that has traded only
+shares, funds or bonds, include the complete history selection above and an
+untraded option or future. With the node stopped, call the following once.
+
+```python
+fills = await execution.reconcile_opening_fills()
+state, mass = await execution.refresh_derivative_state(
+    ClientId("TBANK_PRODUCTION_EXECUTION"),
+)
+```
+
+Rust exposes `TBankProductionExecutionConfig::reconcile_opening_fills`.
+The method matches every execution against broker order stages, commissions,
+cash and positions before retaining the opening in the local journal.
+LiveNode verifies the opening again at startup and reconstructs account-scoped
+external positions. Opening fills are available through fill queries and
+are excluded from the current mass report to avoid applying them twice.
+Subsequent observations check the retained ledger against broker operations.
+A changed trade, nonzero variation margin or collateral prevents recovery.
+Confirmed transfers, dividends and reported bond valuations travel with the
+account state. No bond submission route is installed for the observer.
+
+This mode cannot reconstruct past derivative executions, submit, modify
+or cancel broker orders or settle expirations. The sandbox derivative
+lifecycle remains separate from production observation.
 
 For an account holding only RUB and deliverable currencies or precious
 metals, configure every delivery listing in both the inventory and the

@@ -20,7 +20,7 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::{
-    enums::{AccountType, InstrumentClass, OrderSide},
+    enums::{InstrumentClass, OrderSide},
     events::AccountState,
     identifiers::{AccountId, InstrumentId, TradeId},
     position::{Position, PositionReplayEvent},
@@ -132,8 +132,7 @@ impl ReportedBondValuation {
             Some(value) => Some(value.as_str()?.parse::<i128>().ok()?),
         };
 
-        if !event.is_reported
-            || event.account_type != AccountType::Cash
+        if !super::reports_cash_inventory(event)
             || event.account_id != position.account_id
             || position.instrument_class != InstrumentClass::Bond
             || v["account"] != event.account_id.to_string()

@@ -327,6 +327,7 @@ pub(crate) struct ClassCut {
     evidence: BTreeMap<String, Value>,
     bond: Option<Value>,
     futures_margin: Option<FuturesMarginObservation>,
+    opening_info: Option<Params>,
 }
 
 impl ClassCut {
@@ -374,7 +375,11 @@ impl ClassCut {
             self.at,
             scope.base_currency(),
         )
-        .with_info((!info.is_empty()).then(|| Params::new(info.into_iter().collect())))
+        .with_info(
+            self.opening_info
+                .clone()
+                .or_else(|| (!info.is_empty()).then(|| Params::new(info.into_iter().collect()))),
+        )
     }
 
     pub(crate) fn verify_evidence(&self, retained: &AccountState) -> anyhow::Result<()> {
@@ -889,6 +894,7 @@ impl ClassScope {
             delivery: None,
             evidence: BTreeMap::new(),
             bond: None,
+            opening_info: None,
             futures_margin: None,
         })
     }
@@ -909,7 +915,11 @@ impl ClassScope {
         if owner.environment() == crate::tbank::Environment::Production && self.is_derivative() {
             self.check_derivative_journal(owner.journal())?;
             return self
-                .production_derivative_cut(client, owner.journal().account())
+                .production_derivative_cut(
+                    client,
+                    owner.journal().account(),
+                    owner.journal().rest_spot_baseline(),
+                )
                 .await;
         }
 
@@ -1397,6 +1407,7 @@ impl ClassScope {
             at: after.portfolio_window.received_at,
             delivery,
             evidence,
+            opening_info: None,
             futures_margin: after.futures_margin,
         })
     }
@@ -3569,6 +3580,7 @@ mod tests {
             delivery: None,
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
             bond: None,
+            opening_info: None,
             futures_margin: None,
         };
         assert!(cut.answers_query(Some(1.into()), 3.into(), 2).unwrap());

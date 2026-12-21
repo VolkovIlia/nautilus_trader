@@ -2,11 +2,49 @@
 
 use super::*;
 use crate::{
+    history_recovery::{self, ReconciledSpotHistory},
     production_cash::{ProductionCashAudit, ProductionMarginAudit},
     tbank::Environment,
 };
 
 impl ClassCut {
+    fn attach_securities_opening(
+        &mut self,
+        scope: &ClassScope,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let account = Environment::Production.account_id(&history.account)?;
+        let inventory = self
+            .production_inventory
+            .as_ref()
+            .context("missing production inventory")?;
+        let margin = inventory
+            .futures_margin
+            .as_ref()
+            .context("missing derivative margin")?;
+        anyhow::ensure!(
+            self.units.is_zero()
+                && self.balances.iter().all(|b| b.locked.is_zero())
+                && !margin.has_variation(),
+            "securities opening requires unencumbered cash and flat derivatives"
+        );
+        inventory.verify_positions(&history.positions)?;
+        let opening = history.opening_execution_facts(account, scope.instruments())?;
+        let mut state = self.account_state(account, scope);
+        history.attach_cash_postings(&mut state)?;
+        history.attach_bond_values(
+            &mut state,
+            scope.instruments(),
+            inventory,
+            scope.max_age_ns,
+            &[],
+        )?;
+        self.opening_info = state.info;
+        self.opening = opening;
+        self.opening_at = history.as_of;
+        Ok(())
+    }
+
     // Use the same linear netting rule as the platform. Clearing changes
     // account cash separately and must not reprice historical contracts.
     pub(crate) fn derivative_entry(
@@ -95,20 +133,85 @@ impl ClassScope {
             journal.production_scope().len() == 1
                 && journal.production_scope().contains(&instrument)
                 && journal.requests().is_empty()
-                && journal.rest_spot_baseline().is_none(),
-            "derivative observation requires an empty production journal with one anchor"
+                && journal.rest_spot_baseline().is_none_or(
+                    |history| history.transfers.is_some() && !history.executions.is_empty()
+                ),
+            "derivative observation requires one anchor and no local orders"
         );
         Ok(())
     }
 
     pub(crate) fn check_derivative_journal(&self, journal: &OrderJournal) -> anyhow::Result<()> {
-        Self::check_observer_journal(journal, self.instrument())
+        Self::check_observer_journal(journal, self.instrument())?;
+        if let Some(history) = journal.rest_spot_baseline() {
+            self.require_securities()?;
+            history.opening_execution_facts(
+                Environment::Production.account_id(journal.account())?,
+                self.instruments(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_securities(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.is_derivative()
+                && self.instruments().iter().any(|item| matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                )),
+            "expected securities alongside a production derivative"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn reconcile_securities_opening(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let started_at = clock();
+        self.check_derivative_journal(owner.journal())?;
+        self.require_securities()?;
+        owner.verify_no_stops().await?;
+        anyhow::ensure!(
+            owner.active_requests().await?.is_empty(),
+            "active orders prevent securities opening"
+        );
+        let (history, inventory) = owner
+            .reconcile_spot_snapshot(self.instruments(), self.max_pages, self.max_age_ns)
+            .await?;
+        anyhow::ensure!(
+            !history.executions.is_empty(),
+            "no verified securities executions"
+        );
+        let mut cut = self
+            .production_derivative_cut(client, owner.journal().account(), Some(&history))
+            .await?;
+        inventory.verify_convergence(
+            cut.production_inventory
+                .as_ref()
+                .context("missing production inventory")?,
+            clock(),
+            self.max_age_ns,
+            self.max_age_ns,
+        )?;
+        cut.started_at = started_at;
+        cut.require_fresh(clock(), self.max_age_ns)?;
+        let fills = cut
+            .opening
+            .into_iter()
+            .map(ExecutionFillFact::into_final_report)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        owner.retain_observer_opening(history)?;
+        Ok(fills)
     }
 
     pub(super) async fn production_derivative_cut(
         &self,
         client: &TBankClient,
         account: &str,
+        opening: Option<&ReconciledSpotHistory>,
     ) -> anyhow::Result<ClassCut> {
         anyhow::ensure!(
             client.environment() == Environment::Production && self.is_derivative(),
@@ -123,6 +226,24 @@ impl ClassScope {
             )
         }) {
             let access = client.account_access(account).await?;
+            let operations = if let Some(history) = opening {
+                anyhow::ensure!(
+                    access.opened_at == Some(history.opened_at),
+                    "mixed opening account changed"
+                );
+                let through = clock();
+                let rows = crate::reconciliation::account_operations(
+                    client,
+                    account,
+                    history.opened_at,
+                    through,
+                    self.max_pages,
+                )
+                .await?;
+                Some((history, through, rows))
+            } else {
+                None
+            };
             let (prior, mut inventory, balance, _) = client
                 .derivative_observations(account, self.instruments(), self.max_age_ns)
                 .await?;
@@ -146,7 +267,24 @@ impl ClassScope {
                 balance,
                 inventory,
             };
-            return self.observed_derivative_cut(audit, started_at, clock());
+            let mut cut = self.observed_derivative_cut(audit, started_at, clock())?;
+            if let Some((history, through, rows)) = operations {
+                let current = cut
+                    .production_inventory
+                    .as_ref()
+                    .context("missing production inventory")?;
+                let replay = history_recovery::replay_production(
+                    account,
+                    history.opened_at,
+                    through,
+                    rows,
+                    current,
+                    self.instruments(),
+                )?;
+                history.verify_replay(&replay)?;
+                cut.attach_securities_opening(self, history)?;
+            }
+            return Ok(cut);
         }
         let audit = client
             .production_cash_cut(account, self.instruments(), self.max_age_ns)
@@ -225,6 +363,7 @@ impl ClassScope {
             );
         }
         let cut = ClassCut {
+            opening_info: None,
             futures_margin: audit.inventory.futures_margin.clone(),
             production_inventory: Some(Box::new(audit.inventory)),
             opening: Vec::new(),
@@ -543,6 +682,13 @@ mod tests {
         });
         let average = Decimal::new(123_456, 3);
         observed.inventory.reported_averages.insert(other, average);
+        let mut recovery = audit(&portfolio);
+        recovery.inventory = observed.inventory.clone();
+        let cut = portfolio
+            .observed_derivative_cut(recovery, 11.into(), 19.into())
+            .unwrap();
+        check_securities_opening(&portfolio, cut, account, other);
+
         let cut = portfolio
             .observed_derivative_cut(observed, 11.into(), 19.into())
             .unwrap();
@@ -569,5 +715,96 @@ mod tests {
                 .flat_derivative_cut(audit(&mixed), 11.into(), 19.into())
                 .is_err()
         );
+    }
+    fn check_securities_opening(
+        scope: &ClassScope,
+        mut cut: ClassCut,
+        account: AccountId,
+        other: InstrumentId,
+    ) {
+        use nautilus_model::{
+            enums::OrderType, financial::ReportedCashTransfers, identifiers::TradeId,
+        };
+
+        use crate::history_recovery::{
+            DividendPosting, HistoricalSpotExecution, HistoricalSpotOrder, HistoricalSpotTrade,
+        };
+
+        let mut history = ReconciledSpotHistory {
+            account: "account".into(),
+            opened_at: 1.into(),
+            as_of: 10.into(),
+            cash_nanos: 100_000_000_000,
+            positions: HashMap::from([(other, Decimal::from(7))]),
+            executions: vec![HistoricalSpotExecution {
+                operation_id: "order".into(),
+                instrument_id: other,
+                side: OrderSide::Buy,
+                commission_nanos: 1_000_000_000,
+                bond_cash: None,
+                trades: vec![HistoricalSpotTrade {
+                    id: TradeId::from("first"),
+                    at: 5.into(),
+                    units: 7,
+                    price_nanos: 2_000_000_000,
+                }],
+            }],
+            orders: HashMap::from([(
+                "order".to_string(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from("order"),
+                    request_id: "request".into(),
+                    order_type: OrderType::Limit,
+                    placed_at: 4.into(),
+                },
+            )]),
+            bond_coupons: Vec::new(),
+            dividends: vec![DividendPosting {
+                operation_id: "income".into(),
+                instrument_id: Some(other),
+                at: 8.into(),
+                amount_nanos: 1_000_000_000,
+            }],
+            transfers: Some(Vec::new()),
+        };
+        history.cash_nanos += 1;
+        assert!(cut.attach_securities_opening(scope, &history).is_err());
+        history.cash_nanos -= 1;
+        cut.production_inventory
+            .as_mut()
+            .unwrap()
+            .futures_margin
+            .as_mut()
+            .unwrap()
+            .account_indicative = Some(1);
+        assert!(cut.attach_securities_opening(scope, &history).is_err());
+        cut.production_inventory
+            .as_mut()
+            .unwrap()
+            .futures_margin
+            .as_mut()
+            .unwrap()
+            .account_indicative = None;
+        assert!(cut.opening.is_empty() && cut.opening_info.is_none());
+        cut.attach_securities_opening(scope, &history).unwrap();
+        let event = cut.account_state(account, scope);
+        assert!(ReportedCashTransfers::resolve(&event).unwrap().is_some());
+        assert!(
+            event
+                .info
+                .as_ref()
+                .unwrap()
+                .contains_key(history_recovery::DIVIDEND_INFO)
+        );
+        assert!(
+            event
+                .info
+                .as_ref()
+                .unwrap()
+                .contains_key("tbank.futures_margin.v1")
+        );
+        assert_eq!(cut.opening.len(), 1);
+        assert_eq!(cut.opening[0].instrument_id, other);
+        assert!(cut.facts.is_empty());
     }
 }

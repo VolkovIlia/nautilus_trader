@@ -1890,6 +1890,11 @@ impl ExecutionClient for ClassExecutionClient {
         let baseline = owner.journal().rest_spot_baseline();
         if self.observes_production_derivative() {
             self.scope.check_derivative_journal(owner.journal())?;
+            if baseline.is_some() {
+                self.scope
+                    .reconcile_securities_opening(&self.client, &mut owner)
+                    .await?;
+            }
         } else if self.scope.verified.manifest.family == InstrumentFamily::Currency
             && baseline.is_none()
         {
@@ -1939,17 +1944,18 @@ impl ExecutionClient for ClassExecutionClient {
                     &cut,
                     InventoryCheck::Current,
                 )?;
-            } else if cut
-                .production_inventory
-                .as_ref()
-                .context("missing production derivative inventory")?
-                .holdings
-                .iter()
-                .any(|holding| holding.quantity != 0)
+            } else if cut.opening.is_empty()
+                && cut
+                    .production_inventory
+                    .as_ref()
+                    .context("missing production derivative inventory")?
+                    .holdings
+                    .iter()
+                    .any(|holding| holding.quantity != 0)
             {
                 // The engine redacts arbitrary connection errors. Give the
                 // operator a recovery instruction without exposing holdings.
-                const REASON: &str = "open production positions require the original native cache";
+                const REASON: &str = "open production positions require the original native cache or verified securities history";
                 log::error!("T-Bank startup refused: {REASON}");
                 anyhow::bail!(REASON);
             }
@@ -1978,17 +1984,21 @@ impl ExecutionClient for ClassExecutionClient {
                     .iter()
                     .map(|item| (item.id(), item.clone()))
                     .collect();
-                owner
+                let history = owner
                     .journal()
                     .rest_spot_baseline()
-                    .context("missing delivery opening history")?
-                    .clone()
-                    .delivery_net_positions(
+                    .context("missing class opening history")?;
+
+                if self.observes_production_derivative() {
+                    history.native_positions_for_account(self.account, self.trader, &instruments)?
+                } else {
+                    history.clone().delivery_net_positions(
                         self.account,
                         self.trader,
                         self.scope.instruments(),
                         &instruments,
                     )?
+                }
             };
             self.startup = Some(ExecutionStartupAccount {
                 account,
@@ -2027,6 +2037,15 @@ impl ExecutionClient for ClassExecutionClient {
     fn reported_bond_instrument(&self) -> Option<InstrumentId> {
         (self.scope.verified.manifest.family == InstrumentFamily::Bond)
             .then_some(self.scope.instrument())
+    }
+    fn reports_bond_settlement(&self, instrument: InstrumentId) -> bool {
+        // Observer accounts own valuation, but must never acquire a submit route.
+        self.reported_bond_instrument() == Some(instrument)
+            || (self.observes_production_derivative()
+                && self
+                    .scope
+                    .listing(instrument)
+                    .is_ok_and(|item| item.manifest.family == InstrumentFamily::Bond))
     }
     fn reported_option_instrument(&self) -> Option<InstrumentId> {
         (self.scope.verified.manifest.family == InstrumentFamily::Option)
@@ -2190,12 +2209,12 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        anyhow::ensure!(
-            !self.observes_production_derivative(),
-            "derivative fill history unavailable"
-        );
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
         let mut cut = self.cut().await?;
+        anyhow::ensure!(
+            !self.observes_production_derivative() || !cut.opening.is_empty(),
+            "derivative fill history unavailable"
+        );
         anyhow::ensure!(
             cmd.venue_order_id.is_none_or(|id| cut
                 .orders

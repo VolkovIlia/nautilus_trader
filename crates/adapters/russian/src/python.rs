@@ -4189,6 +4189,19 @@ impl PyTBankProductionExecutionClientConfig {
         )
     }
 
+    /// Verify and retain securities executions for a mixed production observer.
+    /// Requires a quiet account, untraded contracts and an unlocked observer journal.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn reconcile_opening_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .reconcile_opening_fills()
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Reconcile a production derivative account with the node stopped.
     /// Returns account state and a point-in-time mass status without trade history.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]

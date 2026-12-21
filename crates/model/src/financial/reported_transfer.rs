@@ -20,7 +20,7 @@ use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use crate::{enums::AccountType, events::AccountState, identifiers::AccountId, types::Money};
+use crate::{events::AccountState, identifiers::AccountId, types::Money};
 
 /// A checked cumulative sum of external transfers already included in the wallet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,8 +122,7 @@ impl ReportedCashTransfers {
                 .context("missing transfer observation")?,
         );
         anyhow::ensure!(
-            event.is_reported
-                && event.account_type == AccountType::Cash
+            super::reports_cash_inventory(event)
                 && value["account"] == event.account_id.to_string()
                 && value["currency"] == currency.code.as_str()
                 && observed_at <= event.ts_event,

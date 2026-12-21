@@ -23,7 +23,6 @@ use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
 use crate::{
-    enums::AccountType,
     events::AccountState,
     identifiers::{InstrumentId, Venue},
     types::{Currency, Money},
@@ -53,7 +52,7 @@ impl ReportedDividendIncome {
     ) -> anyhow::Result<Value> {
         let currency = event.base_currency.context("missing dividend currency")?;
         anyhow::ensure!(
-            event.is_reported && event.account_type == AccountType::Cash,
+            super::reports_cash_inventory(event),
             "dividends require reported cash"
         );
         let mut amounts = BTreeMap::<String, i128>::new();
@@ -95,8 +94,7 @@ impl ReportedDividendIncome {
 
     fn decode(event: &AccountState, value: &Value, now: UnixNanos) -> Option<Self> {
         let currency = event.base_currency?;
-        if !event.is_reported
-            || event.account_type != AccountType::Cash
+        if !super::reports_cash_inventory(event)
             || value["account"] != event.account_id.to_string()
             || value["currency"] != currency.code.as_str()
             || value["observed_at"].as_u64()? > event.ts_event.as_u64()

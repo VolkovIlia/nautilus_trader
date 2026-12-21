@@ -129,6 +129,23 @@ struct VariationMargin {
 }
 
 impl FuturesMarginObservation {
+    pub(crate) fn has_variation(&self) -> bool {
+        [
+            self.account_indicative,
+            self.account_scheduled,
+            self.position_indicative,
+            self.position_scheduled,
+        ]
+        .into_iter()
+        .chain(
+            self.positions
+                .values()
+                .flat_map(|row| [row.indicative, row.scheduled]),
+        )
+        .flatten()
+        .any(|amount| amount != 0)
+    }
+
     pub(crate) fn account_info(&self) -> (String, Value) {
         let nanos = |amount: Option<i128>| amount.map(|value| value.to_string());
         let positions = self

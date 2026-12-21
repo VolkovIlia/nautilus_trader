@@ -65,3 +65,59 @@ pub use terms::{
     variation_margin,
 };
 pub use wire::calculate_published_terms;
+
+use crate::{enums::AccountType, events::AccountState};
+
+// A mixed broker account may carry securities without using any margin.
+// Keep cash-only statements out of leveraged or multi-wallet observations.
+fn reports_cash_inventory(event: &AccountState) -> bool {
+    event.is_reported
+        && (event.account_type == AccountType::Cash
+            || (event.account_type == AccountType::Margin
+                && event.margins.is_empty()
+                && matches!(event.balances.as_slice(), [wallet] if Some(wallet.currency)==event.base_currency
+                && !wallet.total.is_negative()
+                && wallet.locked.is_zero() && wallet.total==wallet.free)))
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_core::UUID4;
+
+    use super::*;
+    use crate::{
+        identifiers::AccountId,
+        types::{AccountBalance, MarginBalance, Money},
+    };
+
+    #[rstest::rstest]
+    fn reported_margin_cash_requires_one_free_base_wallet() {
+        let cash = Money::from("12 RUB");
+        let zero = Money::zero(cash.currency);
+        let wallet = AccountBalance::new_checked(cash, zero, cash).unwrap();
+        let mut event = AccountState::new(
+            AccountId::from("TEST-1"),
+            AccountType::Margin,
+            vec![wallet],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(cash.currency),
+        );
+        assert!(ReportedCashTransfers::encode(&event, 12_000_000_000).is_ok());
+        event
+            .margins
+            .push(MarginBalance::new_checked(cash, zero, None).unwrap());
+        assert!(!reports_cash_inventory(&event));
+        event.margins.clear();
+        event.balances.push(wallet);
+        assert!(!reports_cash_inventory(&event));
+        event.balances = vec![AccountBalance::new_checked(cash, cash, zero).unwrap()];
+        assert!(!reports_cash_inventory(&event));
+        event.balances = vec![wallet];
+        event.is_reported = false;
+        assert!(!reports_cash_inventory(&event));
+    }
+}
