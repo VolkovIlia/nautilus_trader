@@ -3222,7 +3222,32 @@ preview = await client.preview_delivery_order(
 print(preview.max_lots, preview.principal, preview.commission, preview.estimated_cash_movement)
 ```
 
-The account must have full access, no working orders or stops, and matching
+Use `preview_delivery_orders` in Rust or Python for up to 16 distinct
+instruments on the same account. Each purchase consumes its estimated debit
+from the shared RUB balance. Each sale consumes its fee and must be covered
+by existing units. Expected sale proceeds cannot fund another purchase.
+If any leg fails, the whole preview fails. Results follow request order.
+Each `max_lots` is an individual broker limit before the proposed orders.
+
+```python
+gold = InstrumentId.from_str("GLDRUB_TOM-CETS.MOEX")
+estimates = await client.preview_delivery_orders(
+    provider,
+    account,
+    [
+        (instrument_id, OrderSide.BUY, 1, Price.from_str("12.3755")),
+        (gold, OrderSide.BUY, 1, Price.from_str("9700.0")),
+    ],
+)
+```
+
+For a native sandbox order list on one instrument, the class execution
+client checks the remaining list before each dispatch. This includes
+currency, metal and option limits. It checks aggregate cash, fees and
+covered quantities alongside working orders. Each leg is still sent
+separately and can fail after earlier legs have reached the broker.
+
+The preview account must have full access, no working orders or stops, and matching
 unblocked balances in positions, portfolio and withdrawal limits. The cash
 movement is the estimated debit for a purchase or net proceeds for a sale.
 A sale requires owned units and free RUB for the fee. The estimate expires

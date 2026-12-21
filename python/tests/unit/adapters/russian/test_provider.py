@@ -1607,6 +1607,32 @@ async def test_delivery_preview_checks_inputs_before_broker_io(
 
 
 @pytest.mark.asyncio
+async def test_delivery_orders_check_entire_selection_before_broker_io() -> None:
+    """
+    Reject repeated wallet claims and invalid later legs before any account request.
+    """
+    listings = [
+        ["currency", currency_listing(code, nominal)]
+        for code, nominal in (("cny", 1), ("kzt", 100))
+    ]
+    provider = TBankInstrumentProvider.from_listings(json.dumps(listings), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    cny, kzt = (mapping[0] for mapping in provider.mappings)
+    buy = (cny, OrderSide.BUY, 1, Price.from_str("12.3750"))
+    sell = (cny, OrderSide.SELL, 1, Price.from_str("12.3800"))
+    invalid = (kzt, OrderSide.BUY, 0, Price.from_str("14.0000"))
+
+    with pytest.raises(RuntimeError, match="empty delivery"):
+        await client.preview_delivery_orders(provider, "account", [])
+    with pytest.raises(RuntimeError, match="duplicate snapshot"):
+        await client.preview_delivery_orders(provider, "account", [buy, sell])
+    with pytest.raises(RuntimeError, match="lot count"):
+        await client.preview_delivery_orders(provider, "account", [buy, invalid])
+    with pytest.raises(RuntimeError, match="age budget"):
+        await client.preview_delivery_orders(provider, "account", [buy], max_age_ns=0)
+
+
+@pytest.mark.asyncio
 async def test_delivery_snapshot_rejects_unscoped_reads_before_broker_io() -> None:
     """
     Refuse invalid receipt windows and duplicate custody identities.

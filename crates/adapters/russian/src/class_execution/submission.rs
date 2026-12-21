@@ -539,34 +539,27 @@ impl Batch {
                     self.scope.max_age_ns,
                 )?;
 
-                if matches!(
-                    verified.manifest.family,
-                    InstrumentFamily::Bond | InstrumentFamily::Future
-                ) {
-                    pending.short_strategy = order.short_strategy;
-                    pending.validate()?;
-                    tail.push(pending);
-                }
+                pending.short_strategy = order.short_strategy;
+                pending.validate()?;
+                tail.push(pending);
             }
 
-            if !tail.is_empty() {
-                verify_pending_cash(
-                    owner.journal(),
-                    None,
+            verify_pending_cash(
+                owner.journal(),
+                None,
+                &order,
+                &verified,
+                terms,
+                &class_funding(
+                    &self.client,
                     &order,
                     &verified,
-                    terms,
-                    &class_funding(
-                        &self.client,
-                        &order,
-                        &verified,
-                        &cut,
-                        self.scope.max_short_lots,
-                    )
-                    .await?,
-                    &tail,
-                )?;
-            }
+                    &cut,
+                    self.scope.max_short_lots,
+                )
+                .await?,
+                &tail,
+            )?;
         }
 
         command_time_left(self.command_at, clock(), self.command_age)?;

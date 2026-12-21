@@ -202,27 +202,56 @@ impl TBankClient {
         request: &ProductionOrderPreviewRequest,
         max_age_ns: u64,
     ) -> anyhow::Result<ProductionOrderPreview> {
+        let mut previews = self
+            .preview_delivery_orders(account, provider, std::slice::from_ref(request), max_age_ns)
+            .await?;
+        previews.pop().context("missing delivery estimate")
+    }
+
+    /// Check distinct currency and metal limits against one shared cash balance.
+    /// Results follow request order. Each broker lot limit is per instrument.
+    /// Execution proceeds cannot fund another leg. No orders are submitted.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is empty or ambiguous, aggregate funds
+    /// are insufficient, an instrument is unavailable or broker observations disagree.
+    pub async fn preview_delivery_orders(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
         let id = self.scoped_account(account)?;
         provider.check_position_scope()?;
-        let manifest = provider.manifest(&request.instrument_id)?;
-        anyhow::ensure!(
-            manifest.family == InstrumentFamily::Currency
-                && request.funding == OrderFunding::OwnFunds,
-            "delivery preview requires own funds and a currency or metal"
-        );
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
             "invalid delivery preview age budget"
         );
-        let units = request
-            .lots
-            .checked_mul(i64::from(manifest.mapping.lot_size))
-            .filter(|value| *value > 0)
-            .context("invalid delivery lot count")?;
-        anyhow::ensure!(
-            request.price > Decimal::ZERO,
-            "invalid delivery limit price"
-        );
+        anyhow::ensure!(!requests.is_empty(), "empty delivery preview");
+        let mut quantities = Vec::new();
+        let mut mappings = Vec::new();
+
+        for request in requests {
+            let manifest = provider.manifest(&request.instrument_id)?;
+            anyhow::ensure!(
+                manifest.family == InstrumentFamily::Currency
+                    && request.funding == OrderFunding::OwnFunds,
+                "delivery preview requires own funds and a currency or metal"
+            );
+            let units = request
+                .lots
+                .checked_mul(i64::from(manifest.mapping.lot_size))
+                .filter(|value| *value > 0)
+                .context("invalid delivery lot count")?;
+            anyhow::ensure!(
+                request.price > Decimal::ZERO,
+                "invalid delivery limit price"
+            );
+            quantities.push(units);
+            mappings.push(manifest.mapping.clone());
+        }
+        crate::market::validate_snapshot_batch(&mappings)?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let first = self.account_access(account).await?;
             anyhow::ensure!(
@@ -230,38 +259,47 @@ impl TBankClient {
                 "delivery preview requires full account access"
             );
             let verified = provider.verify_all(self).await?;
-            let item = verified
-                .iter()
-                .find(|row| row.manifest.mapping.instrument == request.instrument_id)
-                .context("delivery instrument outside verified scope")?;
             self.require_quiet_delivery_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
-            let at = get_atomic_clock_realtime().get_time_ns();
-            let terms = provider.book.resolve(request.instrument_id, at, at)?;
-            let order = PreparedOrder::prepare(
-                account,
-                UUID4::new(),
-                ClientOrderId::from("DELIVERY-PREVIEW"),
-                item,
-                terms,
-                request.side,
-                OrderInstruction::LimitDay,
-                Decimal::from(units),
-                Some(request.price),
-                at,
-                max_age_ns,
-            )?;
-            let preview = self.delivery_order_estimate(&order, terms).await?;
+            let mut estimates = Vec::new();
+
+            for (request, units) in requests.iter().zip(quantities) {
+                let item = verified
+                    .iter()
+                    .find(|row| row.manifest.mapping.instrument == request.instrument_id)
+                    .context("delivery instrument outside verified scope")?;
+                let at = get_atomic_clock_realtime().get_time_ns();
+                let terms = provider.book.resolve(request.instrument_id, at, at)?;
+                let order = PreparedOrder::prepare(
+                    account,
+                    UUID4::new(),
+                    ClientOrderId::from("DELIVERY-PREVIEW"),
+                    item,
+                    terms,
+                    request.side,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(units),
+                    Some(request.price),
+                    at,
+                    max_age_ns,
+                )?;
+                let preview = self.delivery_order_estimate(&order, terms).await?;
+                anyhow::ensure!(
+                    first.window.received_at <= item.observed_at
+                        && item.observed_at <= before.positions_window.started_at,
+                    "delivery terms outside inventory window"
+                );
+                estimates.push((order, preview, &terms.id));
+            }
             let withdrawal = self.account_withdrawal(account).await?;
             let after = self.account_observation(account, &verified).await?;
-            let positions =
-                after.security_position_reports(id, &verified, Some(request.instrument_id))?;
-            let [position] = positions.as_slice() else {
-                anyhow::bail!("missing delivery position report");
-            };
+            let positions = after.security_position_reports(id, &verified, None)?;
             self.require_quiet_delivery_account(account).await?;
-            let status = self.trading_status(&manifest.mapping).await?;
-            status.require_exchange_order(order.instruction())?;
+            let statuses = if let [mapping] = mappings.as_slice() {
+                vec![self.trading_status(mapping).await?]
+            } else {
+                self.trading_statuses(&mappings).await?
+            };
             let last = self.account_access(account).await?;
             let end = last.window.received_at;
             first.window.validate(end, max_age_ns, max_age_ns)?;
@@ -269,16 +307,32 @@ impl TBankClient {
             anyhow::ensure!(
                 last.full_access
                     && first.opened_at == last.opened_at
-                    && first.window.received_at <= item.observed_at
-                    && item.observed_at <= before.positions_window.started_at
-                    && after.portfolio_window.received_at <= status.observed_at
-                    && status.observed_at <= last.window.started_at
-                    && provider.book.resolve(request.instrument_id, end, end)?.id == terms.id,
-                "delivery account or terms changed during preview"
+                    && statuses.len() == requests.len(),
+                "delivery account or status scope changed during preview"
             );
-            let cash = withdrawal.verify_delivery_cash(&before, &after, end, max_age_ns)?;
-            preview.verify_delivery_coverage(&order, cash, position.signed_decimal_qty)?;
-            Ok(preview)
+            let mut cash = withdrawal.verify_delivery_cash(&before, &after, end, max_age_ns)?;
+            let mut previews = Vec::new();
+
+            for ((request, status), (order, preview, terms_id)) in
+                requests.iter().zip(statuses).zip(estimates)
+            {
+                status.require_exchange_order(order.instruction())?;
+                anyhow::ensure!(
+                    status.instrument == request.instrument_id
+                        && after.portfolio_window.received_at <= status.observed_at
+                        && status.observed_at <= last.window.started_at
+                        && &provider.book.resolve(request.instrument_id, end, end)?.id == terms_id,
+                    "delivery account or terms changed during preview"
+                );
+                let position = positions
+                    .iter()
+                    .find(|row| row.instrument_id == request.instrument_id)
+                    .context("missing delivery position report")?;
+                cash =
+                    preview.verify_delivery_coverage(&order, cash, position.signed_decimal_qty)?;
+                previews.push(preview);
+            }
+            Ok(previews)
         })
         .await
         .context("delivery preview timed out")?

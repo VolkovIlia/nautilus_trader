@@ -101,7 +101,7 @@ impl ProductionOrderPreview {
         order: &PreparedOrder,
         cash: Money,
         holdings: Decimal,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Money> {
         anyhow::ensure!(
             self.funding == OrderFunding::OwnFunds
                 && self.lots == order.lots()
@@ -119,10 +119,11 @@ impl ProductionOrderPreview {
             }
         };
         anyhow::ensure!(
-            required <= cash,
+            required.currency == cash.currency && required <= cash,
             "insufficient settlement cash for delivery and fees"
         );
-        Ok(())
+        cash.checked_sub(required)
+            .context("delivery cash subtraction overflow")
     }
 }
 
@@ -991,6 +992,17 @@ mod tests {
             assert_eq!(preview.principal, money(principal));
             assert_eq!(preview.estimated_cash_movement, money(total));
             let required = if side == OrderSide::Buy { total } else { fee };
+            // The next leg may use only the residual balance. No proceeds
+            // from an unfilled sale can fund a subsequent purchase.
+            let residual = preview
+                .verify_delivery_coverage(&order, money(required * 2 - 1), units)
+                .unwrap();
+            assert_eq!(residual, money(required - 1));
+            assert!(
+                preview
+                    .verify_delivery_coverage(&order, residual, units)
+                    .is_err()
+            );
             preview
                 .verify_delivery_coverage(&order, money(required), units)
                 .unwrap();

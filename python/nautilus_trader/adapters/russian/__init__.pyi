@@ -364,6 +364,14 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[TBankOrderPreview]: ...
+    def preview_delivery_orders(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        requests: typing.Sequence[tuple[model.InstrumentId, model.OrderSide, int, model.Price]],
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[list[TBankOrderPreview]]: ...
     def instrument_capabilities(
         self,
         provider: TBankInstrumentProvider,

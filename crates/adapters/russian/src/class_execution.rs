@@ -2435,7 +2435,10 @@ fn verify_pending_cash(
         anyhow::ensure!(
             matches!(
                 verified.manifest.family,
-                InstrumentFamily::Bond | InstrumentFamily::Future
+                InstrumentFamily::Bond
+                    | InstrumentFamily::Future
+                    | InstrumentFamily::Currency
+                    | InstrumentFamily::Option
             ) && child.side() == order.side()
                 && child.short_strategy == order.short_strategy
                 && child.instrument() == order.instrument(),
@@ -3429,6 +3432,93 @@ mod tests {
         }
         check_replacement_group(&verified, &terms, &order, false);
         check_replacement_group(&verified, &terms, &order, true);
+    }
+
+    #[rstest::rstest]
+    #[case::currency(InstrumentFamily::Currency, 1000, 1)]
+    #[case::scaled_currency(InstrumentFamily::Currency, 10000, 100)]
+    #[case::metal(InstrumentFamily::Currency, 1, 1)]
+    #[case::option(InstrumentFamily::Option, 1, 1)]
+    fn pending_list_requires_cash_and_units_for_every_leg(
+        #[case] family: InstrumentFamily,
+        #[case] lot: u32,
+        #[case] nominal: u32,
+    ) {
+        use nautilus_model::types::Money;
+
+        use crate::order_journal::OrderJournal;
+
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        verified.manifest.mapping.lot_size = lot;
+        terms.money.lot_size = Decimal::from(lot);
+        terms.money.quotation = if family == InstrumentFamily::Currency {
+            QuoteConvention::CurrencyPerQuoteNominal {
+                quote_nominal: Decimal::from(nominal),
+            }
+        } else {
+            QuoteConvention::CurrencyPerUnit
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let journal = OrderJournal::create(&dir.path().join("list.jsonl"), "account").unwrap();
+        let units = Decimal::from(lot);
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let make = |id: &str, price: i64| {
+                PreparedOrder::prepare(
+                    "account",
+                    UUID4::new(),
+                    ClientOrderId::from(id),
+                    &verified,
+                    &terms,
+                    side,
+                    OrderInstruction::LimitDay,
+                    units,
+                    Some(Decimal::from(price)),
+                    11.into(),
+                    5,
+                )
+                .unwrap()
+            };
+            let first = make("first", 100);
+            let tail = [make("second", 101), make("third", 102)];
+            let check = |cash, holdings| {
+                let money = Money::from_decimal_exact(cash, Currency::RUB()).unwrap();
+                let balances = [AccountBalance::new(
+                    money,
+                    Money::zero(Currency::RUB()),
+                    money,
+                )];
+                verify_pending_cash(
+                    &journal,
+                    None,
+                    &first,
+                    &verified,
+                    &terms,
+                    &ClassFunding {
+                        balances: &balances,
+                        holdings,
+                        max_short_lots: None,
+                        margin_per_lot: None,
+                    },
+                    &tail,
+                )
+            };
+            let principal = Decimal::from(303) * units / Decimal::from(nominal);
+            let fee = principal / Decimal::from(2000);
+            let required = if side == OrderSide::Buy {
+                principal + fee
+            } else {
+                fee
+            };
+            let held = units * Decimal::from(3);
+            check(required, held).unwrap();
+            assert!(check(required - Decimal::new(1, 9), held).is_err());
+
+            if side == OrderSide::Sell {
+                assert!(check(required, held - Decimal::ONE).is_err());
+            }
+        }
     }
 
     #[rstest::rstest]

@@ -1138,6 +1138,43 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Estimate distinct (instrument, side, lots, price) limits using one RUB budget.
+    /// Returns estimates in input order without submitting or reserving any orders.
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankOrderPreview]]", imports = ("typing",)))]
+    fn preview_delivery_orders<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let requests: Vec<_> = requests
+            .into_iter()
+            .map(
+                |(instrument_id, side, lots, price)| ProductionOrderPreviewRequest {
+                    instrument_id,
+                    side,
+                    lots,
+                    price: price.as_decimal(),
+                    funding: OrderFunding::OwnFunds,
+                },
+            )
+            .collect();
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = client
+                .preview_delivery_orders(&account, &provider.get().universe, &requests, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Return a JSON report of broker permissions and lot limits for one account and listing.
     /// Successful reads do not authorize orders or establish execution support.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
