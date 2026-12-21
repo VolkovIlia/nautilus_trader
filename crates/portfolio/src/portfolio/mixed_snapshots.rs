@@ -26,7 +26,9 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::AccountType,
     events::PortfolioSnapshot,
-    financial::ExactMoney,
+    financial::{
+        ExactMoney, FinancialProjection, FuturesCollateral, FuturesOrderReservations, TermsBook,
+    },
     identifiers::{AccountId, InstrumentId, Venue},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
@@ -95,45 +97,26 @@ fn mark_freshness(event: &mut PortfolioSnapshot, marks: &[MixedMark]) -> anyhow:
     Ok(())
 }
 
-fn snapshot(
-    sample: &MixedAccountSnapshot,
-    marks: &[MixedMark],
-    base: Option<Currency>,
-    convert: bool,
-    registration: bool,
-) -> anyhow::Result<PortfolioSnapshot> {
-    anyhow::ensure!(!sample.at.is_zero(), "missing mixed snapshot time");
-    let currency = sample.currency;
-    let collateral = sample.collateral;
+fn wallet(
+    collateral: &FuturesCollateral,
+    foreign_cash: &[ExactMoney],
+    foreign_reserves: &[ExactMoney],
+) -> anyhow::Result<(Vec<AccountBalance>, Vec<MarginBalance>)> {
     let cash = native(collateral.cash)?;
-    let money = |amount_nanos| {
-        native(ExactMoney {
-            currency,
-            amount_nanos,
-        })
-    };
-    let equity = money(sample.equity_nanos)?;
     let (initial, maintenance) = collateral.native_cash_locks()?;
     let initial = native(initial)?;
     let maintenance = native(maintenance)?;
     anyhow::ensure!(
-        currency == Currency::RUB()
-            && cash.currency == currency
-            && initial.currency == currency
-            && maintenance.currency == currency
-            && sample.bond_values_reconcile()
-            && sample.pnls_reconcile()
-            && sample.instrument_values.as_ref().is_none_or(|rows| {
-                rows.keys()
-                    .all(|id| id.venue == sample.account.get_issuer())
-            }),
-        "invalid mixed snapshot currency, bond values or PnL"
+        cash.currency == Currency::RUB()
+            && initial.currency == cash.currency
+            && maintenance.currency == cash.currency,
+        "invalid mixed wallet currency"
     );
     let locked = initial.max(maintenance).min(cash);
     let mut balances = vec![balance(cash, locked)?];
     let mut reserves = HashMap::new();
 
-    for reserve in &sample.foreign_cash_reserves {
+    for reserve in foreign_reserves {
         anyhow::ensure!(
             reserves
                 .insert(reserve.currency, native(*reserve)?)
@@ -142,7 +125,7 @@ fn snapshot(
         );
     }
 
-    for foreign in &sample.foreign_cash {
+    for foreign in foreign_cash {
         let total = native(*foreign)?;
         anyhow::ensure!(
             balances.iter().all(|b| b.total.currency != total.currency),
@@ -160,11 +143,46 @@ fn snapshot(
         vec![MarginBalance::new_checked(initial, maintenance, None)?]
     };
 
+    Ok((balances, margins))
+}
+
+fn snapshot(
+    sample: &MixedAccountSnapshot,
+    marks: &[MixedMark],
+    base: Option<Currency>,
+    convert: bool,
+    registration: bool,
+) -> anyhow::Result<PortfolioSnapshot> {
+    anyhow::ensure!(!sample.at.is_zero(), "missing mixed snapshot time");
+    let currency = sample.currency;
+    let money = |amount_nanos| {
+        native(ExactMoney {
+            currency,
+            amount_nanos,
+        })
+    };
+    let equity = money(sample.equity_nanos)?;
+    anyhow::ensure!(
+        currency == Currency::RUB()
+            && sample.bond_values_reconcile()
+            && sample.pnls_reconcile()
+            && sample.instrument_values.as_ref().is_none_or(|rows| {
+                rows.keys()
+                    .all(|id| id.venue == sample.account.get_issuer())
+            }),
+        "invalid mixed snapshot currency, bond values or PnL"
+    );
+    let (balances, margins) = wallet(
+        &sample.collateral,
+        &sample.foreign_cash,
+        &sample.foreign_cash_reserves,
+    )?;
+
     if registration {
         anyhow::ensure!(
             sample.revision == 0
                 && sample.net_transfers_nanos.is_none()
-                && cash == equity
+                && balances[0].total == equity
                 && margins.is_empty()
                 && balances.iter().skip(1).all(|b| b.total.is_zero()),
             "mixed snapshot requires unencumbered opening capital"
@@ -193,22 +211,31 @@ fn snapshot(
     Ok(event)
 }
 
-fn reconcile(account: &AccountAny, event: &PortfolioSnapshot) -> anyhow::Result<()> {
+fn reconcile(
+    account: &AccountAny,
+    id: AccountId,
+    balances: &[AccountBalance],
+    margins: &[MarginBalance],
+) -> anyhow::Result<()> {
     let AccountAny::Margin(margin) = account else {
         anyhow::bail!("mixed snapshots require a margin account");
     };
     anyhow::ensure!(
-        margin.id() == event.account_id
+        margin.id() == id
             && margin.margins.is_empty()
-            && margin.account_margins.len() == event.margins.len()
+            && margin.account_margins.len() == margins.len()
             && margin
                 .account_margin(&Currency::RUB())
                 .map(|m| (m.initial, m.maintenance))
-                == event.margins.first().map(|m| (m.initial, m.maintenance))
-            && margin.balances().len() == event.balances.len()
-            && event.balances.iter().all(|b| margin
-                .balance(Some(b.total.currency))
-                .is_some_and(|v| v.total == b.total && v.free == b.free && v.locked == b.locked)),
+                == margins.first().map(|m| (m.initial, m.maintenance))
+            && margin.balances().len() == balances.len()
+            && balances
+                .iter()
+                .all(|b| margin
+                    .balance(Some(b.total.currency))
+                    .is_some_and(|v| v.total == b.total
+                        && v.free == b.free
+                        && v.locked == b.locked)),
         "native wallet or collateral differs from mixed valuation"
     );
     Ok(())
@@ -245,7 +272,7 @@ impl Portfolio {
         sample: &MixedAccountSnapshot,
         marks: &[MixedMark],
     ) -> anyhow::Result<()> {
-        self.install_mixed_samples(&[(sample, marks)], false)
+        self.install_mixed_samples(&[(sample, marks)], false, None)
     }
 
     /// Restore authenticated checkpoint samples without replaying past notifications.
@@ -257,13 +284,71 @@ impl Portfolio {
         &self,
         samples: &[(&MixedAccountSnapshot, &[MixedMark])],
     ) -> anyhow::Result<()> {
-        self.install_mixed_samples(samples, true)
+        self.install_mixed_samples(samples, true, None)
+    }
+
+    /// Restore published observations when a strategy changed the wallet at
+    /// the last sample timestamp. The authenticated history retains its original
+    /// balances. Reconcile the current account against the resulting ledger.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the financial owner, clock, revision or wallet differs.
+    pub fn restore_mixed_snapshots_after_orders(
+        &self,
+        samples: &[(&MixedAccountSnapshot, &[MixedMark])],
+        projection: &FinancialProjection,
+        orders: &FuturesOrderReservations,
+        book: &TermsBook,
+    ) -> anyhow::Result<()> {
+        let last = samples.last().context("missing mixed samples")?.0;
+        let now = self.clock.borrow().timestamp_ns();
+        anyhow::ensure!(
+            last.at == now
+                && last.revision <= projection.revision()
+                && projection.scope().account == last.account.to_string()
+                && self
+                    .inner
+                    .borrow()
+                    .mixed_position_revisions
+                    .get(&last.account)
+                    .is_some_and(|(dataset, revision)| dataset == &projection.scope().dataset
+                        && *revision == projection.revision()),
+            "mixed post-sample ledger differs from restored positions"
+        );
+        let collateral = orders.collateral(projection, book, now)?;
+        let mut foreign = projection
+            .cash_balances()
+            .filter(|cash| cash.currency != last.currency)
+            .collect::<Vec<_>>();
+        let reserves = orders
+            .foreign_cash_reserves(projection, book, now)?
+            .into_values()
+            .filter(|reserve| reserve.amount_nanos != 0)
+            .collect::<Vec<_>>();
+
+        if last.revision == projection.revision() {
+            // A reservation can change the locks but cannot transfer any cash.
+            foreign.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
+            anyhow::ensure!(
+                last.collateral.cash == collateral.cash && last.foreign_cash == foreign,
+                "cash changed without a financial revision"
+            );
+        } else {
+            anyhow::ensure!(
+                projection.last_effective() == Some(now),
+                "missing same-clock financial change after mixed sample"
+            );
+        }
+        let current = wallet(&collateral, &foreign, &reserves)?;
+        self.install_mixed_samples(samples, true, Some(&current))
     }
 
     fn install_mixed_samples(
         &self,
         samples: &[(&MixedAccountSnapshot, &[MixedMark])],
         restore: bool,
+        current: Option<&(Vec<AccountBalance>, Vec<MarginBalance>)>,
     ) -> anyhow::Result<()> {
         let id = samples.first().context("missing mixed samples")?.0.account;
         let now = self.clock.borrow().timestamp_ns();
@@ -325,7 +410,11 @@ impl Portfolio {
             }
 
             if sample.at == now {
-                reconcile(&account, &event)?;
+                if let Some((balances, margins)) = current {
+                    reconcile(&account, id, balances, margins)?;
+                } else {
+                    reconcile(&account, id, &event.balances, &event.margins)?;
+                }
             }
             anyhow::ensure!(
                 (previous.is_none() || sample.net_transfers_nanos.is_some())
@@ -527,7 +616,7 @@ impl Portfolio {
                 "mixed analysis requires opening and current final valuations"
             );
             let account = cache.try_account(id)?;
-            reconcile(&account, last)?;
+            reconcile(&account, last.account_id, &last.balances, &last.margins)?;
             let equity = last.total_equity[0];
 
             // Replace only this wallet's contribution. Foreign cash is already

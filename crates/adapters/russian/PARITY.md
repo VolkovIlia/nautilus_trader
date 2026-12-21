@@ -1331,6 +1331,14 @@ on the engine. Implement strategy save and load hooks and restore future
 timers and subscriptions at startup. The current strategy route supports
 DAY and GTD limits. It requires the scheduled input schema.
 
+When a snapshot triggers a limit order, the published valuation precedes the
+order. A checkpoint at that timestamp includes the subsequent reservation
+and any fills against visible depth. If only the reservation changed, the
+checkpoint also preserves the reservations used for the published valuation.
+Recovery checks the restored wallet against current orders and keeps the
+original observation in history. It does not publish that trigger again.
+Subscribe again in `on_start` for subsequent observations.
+
 For a single order, omit the position ID to use the standard NETTING ID
 for the instrument and strategy. The financial module checks ownership
 before reservation and publishes the ID to the cache on acceptance.

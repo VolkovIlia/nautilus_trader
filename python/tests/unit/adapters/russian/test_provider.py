@@ -1905,6 +1905,69 @@ def test_option_premium_risk_reserves_only_unfilled_contracts(
         assert balances == [cash, cash, cash]
 
 
+@pytest.mark.parametrize("first_ask", [104, 105])
+def test_option_premium_snapshot_restart_preserves_order_and_history(first_ask: int) -> None:
+    """
+    Recover the reservation or partial fill without publishing the trigger again.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000, first_ask)
+    wire = json.dumps(replay)
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+    account = AccountId("MOEX-001")
+    partial = first_ask == 104
+
+    class RestartProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            super().on_start()
+            rub = Currency.from_str("RUB")
+            wallet = self.cache.account(account)
+            self.locked = wallet.balance_locked(rub).as_decimal()
+            self.cash = wallet.balance_total(rub).as_decimal()
+
+    strategy = RestartProbe(config)
+    strategy.instrument_id = contract.id
+    strategy.trade_on_snapshot = True
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [contract])
+        engine.request_mixed_strategy_checkpoint(104)
+        engine.add_strategy(strategy)
+        engine.run(start=100, end=110)
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+        expected = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    resumed = RestartProbe(config)
+    resumed.instrument_id = contract.id
+    resumed.trade_on_snapshot = True
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(resumed)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [contract],
+            checkpoint,
+            digest,
+            int(partial),
+            104,
+            110,
+        )
+        history = engine.portfolio.snapshots(account)
+        actual = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    assert actual == expected
+    assert resumed.cash == resumed.locked == Decimal("100.01" if partial else "200.02")
+    assert resumed.denials == []
+    assert resumed.fill_times == ([106] if partial else [105, 106])
+    assert resumed.observations == strategy.observations[1:]
+    assert [sample.ts_event for sample in history] == [100, 104, 105, 110]
+    assert history[1].balances[0].locked.as_decimal() == 0
+    assert history[1].total_equity[0].as_decimal() == Decimal("200.02")
+
+
 @pytest.mark.parametrize(
     "change",
     [

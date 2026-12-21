@@ -1154,6 +1154,9 @@ struct Ledger {
     sessions: super::replay_sessions::ReplaySessions,
     projection: FinancialProjection,
     orders: FuturesOrderReservations,
+    // Preserve the published reservation state only when a command changes it
+    // at the sample clock. Later fills advance the financial revision instead.
+    sampled_orders: Option<Rc<FuturesOrderReservations>>,
     clearing: FuturesClearingSchedule,
     next_action: usize,
     native_margin: Option<(Money, Money)>,
@@ -1238,6 +1241,8 @@ struct MixedCoreCheckpoint {
     config_digest: String,
     financial: Vec<u8>,
     financial_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sampled_orders: Option<(Vec<u8>, String)>,
     revision: u64,
     clearing: ClearingCheckpoint,
     depth: BTreeMap<InstrumentId, BondDepthCheckpoint>,
@@ -1358,6 +1363,21 @@ fn native(value: ExactMoney) -> anyhow::Result<Money> {
     Ok(money)
 }
 impl State {
+    fn stage_command(&mut self, mut next: Ledger, at: UnixNanos) {
+        if next.sampled_orders.is_none()
+            && self.samples.last().is_some_and(|sample| {
+                sample.at == at && sample.revision == next.projection.revision()
+            })
+        {
+            next.sampled_orders = Some(Rc::new(self.committed.orders.clone()));
+        }
+        self.pending = Some(next);
+        #[cfg(unix)]
+        {
+            self.pending_checkpoint_at = Some(at);
+        }
+    }
+
     fn new(initial: Ledger) -> Self {
         Self {
             committed: initial,
@@ -2289,6 +2309,7 @@ impl DatedMixedModule {
                 CashAuthority::Calculated,
                 opening,
             )?,
+            sampled_orders: None,
             orders: FuturesOrderReservations::new_mixed_cash(
                 scope.clone(),
                 config.opening.currency,
@@ -2494,6 +2515,16 @@ impl DatedMixedModule {
             config_digest: self.core_config_digest()?,
             financial,
             financial_digest,
+            sampled_orders: ledger
+                .sampled_orders
+                .as_ref()
+                .filter(|_| {
+                    samples.last().is_some_and(|sample| {
+                        sample.at == at && sample.revision == ledger.projection.revision()
+                    })
+                })
+                .map(|orders| orders.capture_checkpoint(&ledger.projection, &self.book, at))
+                .transpose()?,
             revision: ledger.projection.revision(),
             clearing: ledger
                 .clearing
@@ -2762,6 +2793,23 @@ impl DatedMixedModule {
             "mixed core checkpoint terms mismatch"
         );
         self.verify_transfers(&checkpoint, &projection)?;
+        let sampled_orders = if let Some((bytes, digest)) = &checkpoint.sampled_orders {
+            anyhow::ensure!(
+                checkpoint.samples.last().is_some_and(|sample| {
+                    sample.at == at && sample.revision == expected_revision
+                }),
+                "mixed sample reservations outside their valuation boundary"
+            );
+            Some(Rc::new(FuturesOrderReservations::restore_checkpoint(
+                bytes,
+                digest,
+                &projection,
+                &book,
+                at,
+            )?))
+        } else {
+            None
+        };
         // A digest authenticates the bytes against the supplied reference.
         // Recompute any valuation that could become visible as current on resume.
         if let Some(last) = checkpoint.samples.last()
@@ -2774,7 +2822,7 @@ impl DatedMixedModule {
                 .map_or(&[][..], |index| self.samples[index].marks.as_slice());
             let mut computed = value_account_with_inventory(
                 &projection,
-                &orders,
+                sampled_orders.as_deref().unwrap_or(&orders),
                 &book,
                 self.account,
                 self.opening.currency,
@@ -2824,6 +2872,7 @@ impl DatedMixedModule {
             sessions: super::replay_sessions::ReplaySessions::default(),
             projection,
             orders,
+            sampled_orders,
             clearing,
             depth,
             native_margin,
@@ -4399,11 +4448,7 @@ impl DatedMixedModule {
                 )?;
             }
         }
-        state.pending = Some(next);
-        #[cfg(unix)]
-        {
-            state.pending_checkpoint_at = Some(at);
-        }
+        state.stage_command(next, at);
         Ok(update)
     }
 
@@ -4790,11 +4835,7 @@ impl DatedMixedModule {
         self.observe(&mut next, &id, at, transition)?;
         next.runtime_orders.remove(&id);
         let update = self.wallet_update(&state.committed, &mut next, at)?;
-        state.pending = Some(next);
-        #[cfg(unix)]
-        {
-            state.pending_checkpoint_at = Some(at);
-        }
+        state.stage_command(next, at);
         Ok(update)
     }
 
@@ -7643,6 +7684,19 @@ impl SimulationModule for DatedMixedModule {
                 history.len() == state.samples.len(),
                 "missing restored marks"
             );
+            let ledger = &state.committed;
+            if state.samples.last().is_some_and(|sample| {
+                sample.at == at
+                    && (sample.revision < ledger.projection.revision()
+                        || ledger.sampled_orders.is_some())
+            }) {
+                return portfolio.restore_mixed_snapshots_after_orders(
+                    &history,
+                    &ledger.projection,
+                    &ledger.orders,
+                    &self.book,
+                );
+            }
             return portfolio.restore_mixed_snapshots(&history);
         }
         anyhow::ensure!(
@@ -7699,6 +7753,7 @@ impl SimulationModule for DatedMixedModule {
             self.max_mark_age_ns,
             self.valuation_inventory(),
         )?;
+        state.committed.sampled_orders = None;
         state.samples.push(value);
         state.next_sample += 1;
         #[cfg(unix)]
