@@ -2970,6 +2970,112 @@ impl OrderJournal {
         Ok(())
     }
 
+    // A quarantined account can still cancel a known working order. Check
+    // the same execution evidence without advancing the disputed history.
+    pub(crate) fn validate_cancel_observation(
+        &self,
+        obs: &BrokerOrderObservation,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.poisoned && self.unconfirmed_replacement.is_none(),
+            "cancellation requires journal recovery"
+        );
+        let prior = self
+            .latest(obs.request_id)
+            .context("missing retained cancel target")?;
+        anyhow::ensure!(
+            !prior.status.is_terminal() && obs.observed_at > prior.observed_at,
+            "cancel requires a fresh observation of a working order"
+        );
+        self.validate_observation(obs)
+    }
+
+    fn validate_observation(&self, obs: &BrokerOrderObservation) -> anyhow::Result<()> {
+        let entry = self
+            .entries
+            .get(&obs.request_id)
+            .context("unknown order observation")?;
+        anyhow::ensure!(
+            !self.abandoned_replacements.contains(&obs.request_id),
+            "abandoned replace appeared at broker"
+        );
+        obs.validate_retained(&entry.order)?;
+        anyhow::ensure!(
+            !self.opening_venues.contains_key(&obs.venue_order_id),
+            "venue order already belongs to opening history"
+        );
+
+        if let Some(evidence) = &entry.settlement {
+            // A later poll may add stages to an originally sparse response.
+            evidence.settlement(self.report_account()?, &entry.order, obs)?;
+        }
+
+        if entry.costs.is_some() {
+            let prior = entry
+                .latest
+                .as_ref()
+                .context("missing prior cost observation")?;
+            anyhow::ensure!(
+                obs.actual_commission == prior.actual_commission,
+                "retained commission changed; explicit correction required"
+            );
+        }
+        anyhow::ensure!(
+            self.private_request_aliases
+                .get(obs.request_id.as_str())
+                .is_none_or(|venue| venue == &obs.venue_order_id),
+            "unary alias conflicts with retained private request"
+        );
+
+        if let Some(state) = self.private_states.get(&obs.venue_order_id) {
+            state.matches_order(&entry.order)?;
+            anyhow::ensure!(
+                !obs.status.is_terminal() || obs.lots_executed >= state.executed,
+                "terminal order omits privately confirmed executions"
+            );
+            anyhow::ensure!(
+                !state.status.is_terminal()
+                    || (obs.status == state.status && obs.lots_executed == state.executed),
+                "unary observation conflicts with terminal private state"
+            );
+        }
+        anyhow::ensure!(
+            self.aliases
+                .get(&obs.venue_order_id)
+                .is_none_or(|id| *id == obs.request_id),
+            "venue order alias already belongs to another request"
+        );
+
+        if let Some(prior) = &entry.latest {
+            obs.follows(prior)?;
+        }
+
+        for stage in &obs.stages {
+            if let Some(prior) = entry.stages.get(&stage.trade_id) {
+                anyhow::ensure!(prior == stage, "retained trade stage changed");
+            }
+        }
+        let mut total = 0_i64;
+        for stage in entry.stages.values() {
+            total = total
+                .checked_add(stage.lots)
+                .context("stage lot overflow")?;
+        }
+
+        for stage in &obs.stages {
+            if !entry.stages.contains_key(&stage.trade_id) {
+                total = total
+                    .checked_add(stage.lots)
+                    .context("stage lot overflow")?;
+            }
+        }
+        anyhow::ensure!(
+            total <= obs.lots_executed,
+            "retained stage total exceeds cumulative lots"
+        );
+        Ok(())
+    }
+
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
@@ -3311,88 +3417,7 @@ impl OrderJournal {
             }
             Record::Observe(obs) => {
                 self.require_consistent_executions()?;
-                let entry = self
-                    .entries
-                    .get(&obs.request_id)
-                    .context("unknown order observation")?;
-                anyhow::ensure!(
-                    !self.abandoned_replacements.contains(&obs.request_id),
-                    "abandoned replace appeared at broker"
-                );
-                obs.validate_retained(&entry.order)?;
-                anyhow::ensure!(
-                    !self.opening_venues.contains_key(&obs.venue_order_id),
-                    "venue order already belongs to opening history"
-                );
-
-                if let Some(evidence) = &entry.settlement {
-                    // A later poll may add stages to an originally sparse response.
-                    evidence.settlement(self.report_account()?, &entry.order, obs)?;
-                }
-
-                if entry.costs.is_some() {
-                    let prior = entry
-                        .latest
-                        .as_ref()
-                        .context("missing prior cost observation")?;
-                    anyhow::ensure!(
-                        obs.actual_commission == prior.actual_commission,
-                        "retained commission changed; explicit correction required"
-                    );
-                }
-                anyhow::ensure!(
-                    self.private_request_aliases
-                        .get(obs.request_id.as_str())
-                        .is_none_or(|venue| venue == &obs.venue_order_id),
-                    "unary alias conflicts with retained private request"
-                );
-
-                if let Some(state) = self.private_states.get(&obs.venue_order_id) {
-                    state.matches_order(&entry.order)?;
-                    anyhow::ensure!(
-                        !obs.status.is_terminal() || obs.lots_executed >= state.executed,
-                        "terminal order omits privately confirmed executions"
-                    );
-                    anyhow::ensure!(
-                        !state.status.is_terminal()
-                            || (obs.status == state.status && obs.lots_executed == state.executed),
-                        "unary observation conflicts with terminal private state"
-                    );
-                }
-                anyhow::ensure!(
-                    self.aliases
-                        .get(&obs.venue_order_id)
-                        .is_none_or(|id| *id == obs.request_id),
-                    "venue order alias already belongs to another request"
-                );
-
-                if let Some(prior) = &entry.latest {
-                    obs.follows(prior)?;
-                }
-
-                for stage in &obs.stages {
-                    if let Some(prior) = entry.stages.get(&stage.trade_id) {
-                        anyhow::ensure!(prior == stage, "retained trade stage changed");
-                    }
-                }
-                let mut total = 0_i64;
-                for stage in entry.stages.values() {
-                    total = total
-                        .checked_add(stage.lots)
-                        .context("stage lot overflow")?;
-                }
-
-                for stage in &obs.stages {
-                    if !entry.stages.contains_key(&stage.trade_id) {
-                        total = total
-                            .checked_add(stage.lots)
-                            .context("stage lot overflow")?;
-                    }
-                }
-                anyhow::ensure!(
-                    total <= obs.lots_executed,
-                    "retained stage total exceeds cumulative lots"
-                );
+                self.validate_observation(obs)?;
             }
             Record::ExecutionConflict(evidence) => {
                 self.validate_execution_conflict(evidence)?;

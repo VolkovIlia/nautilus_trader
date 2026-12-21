@@ -3226,8 +3226,45 @@ impl SandboxOrderClient {
         Ok(observations)
     }
 
+    pub(crate) async fn active_for_cancel(&mut self, request_id: UUID4) -> anyhow::Result<bool> {
+        let (raw, at) = self.read_order_state(request_id, false).await?;
+        self.check_cancel_state(request_id, raw, at)
+    }
+
+    fn check_cancel_state(
+        &mut self,
+        request_id: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<bool> {
+        let observation = if self.journal.execution_conflict().is_some() {
+            // Do not publish fills or resolve a conflict from a cancellation
+            // probe. The cancel intent itself is still journaled before I/O.
+            let obs = self.decode_order_state(request_id, raw, at)?;
+            self.journal.validate_cancel_observation(&obs)?;
+            obs
+        } else {
+            self.record_order_state(request_id, raw, at)?
+        };
+        Ok(!observation.status.is_terminal())
+    }
+
     fn record_order_state(
         &mut self,
+        request_id: UUID4,
+        raw: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<BrokerOrderObservation> {
+        let obs = self.decode_order_state(request_id, raw, at)?;
+        self.journal.observe(obs)?;
+        self.journal
+            .latest(request_id)
+            .cloned()
+            .context("missing recorded broker observation")
+    }
+
+    fn decode_order_state(
+        &self,
         request_id: UUID4,
         raw: serde_json::Value,
         at: UnixNanos,
@@ -3258,12 +3295,7 @@ impl SandboxOrderClient {
         } else if replacement {
             order.verify_replacement_price(&raw)?;
         }
-        let obs = BrokerOrderObservation::decode(order, raw, at)?;
-        self.journal.observe(obs)?;
-        self.journal
-            .latest(request_id)
-            .cloned()
-            .context("missing recorded broker observation")
+        BrokerOrderObservation::decode(order, raw, at)
     }
 
     pub(crate) fn retained_request(
@@ -4482,6 +4514,105 @@ mod tests {
         owner.client =
             TBankClient::new(Environment::Production, "test-token".to_owned().into(), 1).unwrap();
         assert!(owner.recover_class_orders(&[]).await.is_err());
+    }
+
+    #[rstest::rstest]
+    fn cancel_during_execution_conflict_preserves_quarantine(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] same_order: bool,
+    ) {
+        use serde_json::json;
+
+        use crate::{
+            orders::{BrokerOrderStatus, tests::prepared},
+            recovery::tests::{reopen_working, working_journal, working_pair_on},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("conflict.jsonl");
+        let mut journal = working_journal(&path, production);
+        let scope = journal.production_instrument();
+        working_pair_on(&mut journal, true, true);
+        let id = journal.request_for_venue("V0").unwrap();
+        let active = json!({
+            "orderId":"V0", "orderRequestId":id.to_string(), "instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","orderDate":"1970-01-01T00:00:00.000000012Z"
+        });
+        let conflicting = if same_order {
+            id
+        } else {
+            journal.request_for_venue("V1").unwrap()
+        };
+        let mut conflict = journal.latest(conflicting).unwrap().clone();
+        conflict.status = BrokerOrderStatus::Partial;
+        conflict.lots_executed = 1;
+        journal.observe(conflict.clone()).unwrap();
+        let retained = journal.latest(id).unwrap().clone();
+        conflict.observed_at = 14.into();
+        conflict.status = BrokerOrderStatus::New;
+        conflict.lots_executed = 0;
+        assert!(journal.observe(conflict).is_err());
+        let evidence = journal.execution_conflict().unwrap().clone();
+        assert!(
+            journal
+                .admit_submit(prepared())
+                .unwrap_err()
+                .to_string()
+                .contains("retained execution conflict")
+        );
+        drop(journal);
+
+        let mut owner = reopen_working(&path, production, "S-001".into(), 2);
+        let original = std::fs::read(&path).unwrap();
+        assert!(
+            owner
+                .record_order_state(id, active.clone(), 15.into())
+                .is_err()
+        );
+
+        for (field, value) in [
+            ("orderId", json!("foreign")),
+            ("orderRequestId", json!(UUID4::new().to_string())),
+            ("orderDate", json!("1970-01-01T00:00:00.000000013Z")),
+            ("direction", json!("ORDER_DIRECTION_SELL")),
+            ("instrumentUid", json!("other")),
+        ] {
+            let mut changed = active.clone();
+            changed[field] = value;
+            assert!(owner.check_cancel_state(id, changed, 15.into()).is_err());
+        }
+        assert!(
+            owner
+                .check_cancel_state(id, active.clone(), retained.observed_at)
+                .is_err()
+        );
+        let mut terminal = active.clone();
+        terminal["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        assert!(!owner.check_cancel_state(id, terminal, 15.into()).unwrap());
+        assert!(owner.check_cancel_state(id, active, 16.into()).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let command = UUID4::new();
+        owner.journal.admit_cancel(command, id, 17.into()).unwrap();
+        owner
+            .journal
+            .acknowledge_cancel(command, 18.into())
+            .unwrap();
+        drop(owner);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        assert!(journal.has_cancel_intent(id));
+        assert!(journal.admit_cancel(UUID4::new(), id, 19.into()).is_err());
+        assert_eq!(journal.execution_conflict(), Some(&evidence));
+        assert_eq!(journal.latest(id), Some(&retained));
+        assert!(
+            journal
+                .admit_submit(prepared())
+                .unwrap_err()
+                .to_string()
+                .contains("retained execution conflict")
+        );
     }
 
     #[rstest::rstest]

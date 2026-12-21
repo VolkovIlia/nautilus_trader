@@ -3658,6 +3658,15 @@ calls remain serialized. Submissions and modifications are refused until the
 group finishes. Each target still requires its own confirmed result.
 A batch does not guarantee atomic cancellation at the broker.
 
+During an execution conflict, a connected client can still request
+cancellation of a known working order. The client checks a fresh broker
+response against the original request, venue ID and retained executions.
+This check leaves the disputed history unchanged. A terminal response
+prevents dispatch. A damaged journal or an unresolved replacement still
+blocks cancellation. The journal records each cancellation intent before
+dispatch and prevents a second attempt after a restart. New submissions
+remain blocked until reconciliation succeeds.
+
 A fresh order-state read can confirm an unfilled cancellation before
 the full account refresh. The journal must agree on the current request
 and venue ID, with no fills or nonzero commission. The client retains the

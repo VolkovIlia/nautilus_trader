@@ -239,8 +239,7 @@ impl Dispatch {
         let result = async {
             // The caller reconciles every target after dispatch. A retained
             // cancellation may still be in flight, even under a different UUID.
-            if !owner.journal().has_cancel_intent(target)
-                && !owner.recover(target).await?.status.is_terminal()
+            if !owner.journal().has_cancel_intent(target) && owner.active_for_cancel(target).await?
             {
                 owner.cancel(command, target).await?;
             }
