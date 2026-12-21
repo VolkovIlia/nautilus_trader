@@ -86,10 +86,8 @@ impl TBankClient {
             let first = self.account_access(account).await?;
             let item = self.verify_instrument(manifest, &provider.book).await?;
             provider.check_listing(&item)?;
-            let last_trade =
-                crate::lifecycle::timestamp(&item.source["instrument"]["lastTradeDate"])?;
             let at = get_atomic_clock_realtime().get_time_ns();
-            anyhow::ensure!(at <= last_trade, "futures trading lifetime ended");
+            item.require_derivative_window(at)?;
             let terms = provider.book.resolve(request.instrument_id, at, at)?;
             let order = PreparedOrder::prepare(
                 account,
@@ -117,9 +115,9 @@ impl TBankClient {
             let end = last.window.received_at;
             first.window.validate(end, max_age_ns, max_age_ns)?;
             last.window.validate(end, max_age_ns, max_age_ns)?;
+            item.require_derivative_window(end)?;
             anyhow::ensure!(
-                end <= last_trade
-                    && first.full_access == last.full_access
+                first.full_access == last.full_access
                     && first.opened_at == last.opened_at
                     && first.window.received_at <= item.observed_at
                     && at <= last.window.started_at

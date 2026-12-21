@@ -389,6 +389,20 @@ The other accepted catalog methods are `Etfs`, `Currencies`, `Bonds`,
 `TBankClient::moex_catalog` takes an `InstrumentKind` and returns the
 optional native ID paired with the original `CatalogIdentity`.
 
+For a current derivatives provider use
+`await client.moex_active_derivatives("Futures")` or
+`await client.moex_active_derivatives("Options")`. The Rust method accepts
+`InstrumentKind::Futures` or `InstrumentKind::Options`. Each call takes a
+single catalog snapshot. It includes API-enabled MOEX listings from
+`firstTradeDate` up to but excluding the earlier of `lastTradeDate` and
+`expirationDate`. An empty selection or invalid active contract fails the
+request. The provider does not establish session status or account access.
+Derivative capability reports include `within_derivative_lifetime` at
+receipt separately from the broker API flag and the trading session.
+The execution client checks the refreshed contract window before submitting
+or replacing a derivative order. Cancellation and historical recovery
+remain available outside that window.
+
 For full broker reference data use Rust `TBankClient::instrument_catalog` or
 Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
 These return the broker response including rows outside MOEX. The same

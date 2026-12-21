@@ -1078,6 +1078,25 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Build a provider of current API-enabled MOEX contracts from Futures or Options.
+    /// The catalog observation does not grant trading permission.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    fn moex_active_derivatives<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let kind = parse_catalog_method(method)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_active_derivatives(kind)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
     /// Discover current holdings and optional additional MOEX listings in one verified provider.
     /// Set `history_max_pages` to include purchases and sales since account opening.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]

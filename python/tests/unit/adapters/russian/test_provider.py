@@ -3195,6 +3195,20 @@ async def test_history_range_rejects_invalid_windows_before_io() -> None:
         await client.bars_range("../other", mapping, start, end, max_requests=3)
 
 
+@pytest.mark.asyncio
+async def test_active_derivatives_rejects_unrelated_catalogs_before_io() -> None:
+    """
+    Reject unrelated catalogs before fetching derivative terms.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="unknown T-Bank catalog method"):
+        history.moex_active_derivatives("FutureBy")
+
+    for method in ("Shares", "Bonds", "Indicatives"):
+        with pytest.raises(RuntimeError, match="expected Futures or Options"):
+            await history.moex_active_derivatives(method)
+
+
 def test_catalog_rejects_non_catalog_method_before_io() -> None:
     """
     Limit discovery to the broker catalog endpoints.

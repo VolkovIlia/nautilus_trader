@@ -54,6 +54,9 @@ pub struct InstrumentCapabilities {
     pub received_at: UnixNanos,
     pub full_access: bool,
     pub api_trade_available: bool,
+    /// Contract lifetime at receipt, independent of broker permission and exchange phase.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub within_derivative_lifetime: Option<bool>,
     pub buy_available: bool,
     pub sell_available: bool,
     pub trading_status: TradingStatus,
@@ -179,6 +182,12 @@ impl Observation {
                 received_at,
                 full_access: self.first.full_access,
                 api_trade_available: item.api_trade_available,
+                within_derivative_lifetime: match manifest.family {
+                    InstrumentFamily::Future | InstrumentFamily::Option => Some(
+                        super::in_derivative_window(&item.source["instrument"], received_at)?,
+                    ),
+                    _ => None,
+                },
                 buy_available: item.buy_available,
                 sell_available: item.sell_available,
                 exchange_limit_orders: self
@@ -611,6 +620,32 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn derivative_capabilities_separate_lifetime_from_exchange_and_api_flags() {
+        let mut row = listing();
+        row.as_object_mut().unwrap().remove("shareType");
+        row["classCode"] = json!("SPBFUT");
+        row["futuresType"] = json!("DELIVERY_TYPE_PHYSICAL_DELIVERY");
+        row["minPriceIncrementAmount"] = json!({"units":"1"});
+        row["basicAssetSize"] = json!({"units":"100"});
+        row["basicAsset"] = json!("SBER");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        for (last, active) in [
+            ("1970-01-01T00:00:00.000000008Z", false),
+            ("1970-01-01T00:00:00.000000009Z", true),
+        ] {
+            row["lastTradeDate"] = json!(last);
+            let (catalog, observation) = observed(InstrumentFamily::Future, &row);
+            let report = observation
+                .report(&catalog, Environment::Sandbox, 6)
+                .unwrap();
+            assert!(report.api_trade_available && report.exchange_limit_orders);
+            assert_eq!(report.within_derivative_lifetime, Some(active));
+        }
+    }
+
+    #[rstest::rstest]
     fn capability_batch_checks_every_row_before_pinning_listing_details() {
         let mut other = listing();
         other["ticker"] = json!("OTHER");
@@ -639,6 +674,7 @@ mod tests {
         let reports = check(vec![first, second]).unwrap();
         for (report, id) in reports.iter().zip(ids) {
             assert_eq!(report.instrument_id, id);
+            assert_eq!(report.within_derivative_lifetime, None);
             assert_eq!(
                 report.reads["GetTradingStatuses"],
                 ReadVerification::SandboxVerified

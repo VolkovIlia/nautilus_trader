@@ -748,7 +748,9 @@ impl Batch {
         )
         .await?;
 
-        command_time_left(self.command_at, clock(), self.command_age)?;
+        let now = clock();
+        verified.require_derivative_window(now)?;
+        command_time_left(self.command_at, now, self.command_age)?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
             "class command lane closed before dispatch"

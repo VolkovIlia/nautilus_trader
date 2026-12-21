@@ -479,6 +479,19 @@ fn verify(
 }
 
 impl VerifiedInstrument {
+    pub(crate) fn require_derivative_window(&self, at: UnixNanos) -> anyhow::Result<()> {
+        if matches!(
+            self.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        ) {
+            anyhow::ensure!(
+                in_derivative_window(&self.source["instrument"], at)?,
+                "outside derivative trading lifetime"
+            );
+        }
+        Ok(())
+    }
+
     // Reverify the typed broker identity and terms, retaining the original
     // deliverable and contract details for the lifetime of an execution scope.
     pub(crate) async fn refreshed(
@@ -713,6 +726,29 @@ impl TBankClient {
         moex_identities(kind, rows)
     }
 
+    /// Build a provider of API-enabled MOEX futures or options within their
+    /// trading lifetime. This does not establish session or account permissions.
+    ///
+    /// # Errors
+    /// Returns an error if the catalog is unrelated, empty or has incomplete active contracts.
+    pub async fn moex_active_derivatives(
+        &self,
+        kind: InstrumentKind,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let family = match kind {
+            InstrumentKind::Futures => InstrumentFamily::Future,
+            InstrumentKind::Options => InstrumentFamily::Option,
+            _ => anyhow::bail!("expected Futures or Options catalog"),
+        };
+        let response = self.instrument_catalog(kind).await?;
+        let rows = response["instruments"]
+            .as_array()
+            .context("missing instrument rows")?;
+        let observed = get_atomic_clock_realtime().get_time_ns();
+        let listings = active_derivatives(family, rows, observed)?;
+        TBankInstrumentUniverse::from_listings(&listings, observed)
+    }
+
     /// Discover a mixed data universe in caller order, fetching each required catalog once.
     ///
     /// # Errors
@@ -837,6 +873,41 @@ impl TBankClient {
             .await?;
         manifest.verify_reference(source, book, get_atomic_clock_realtime().get_time_ns())
     }
+}
+
+// A broker can leave API access enabled after the final trading session
+// or publish a series before its first session. Both endpoints matter.
+fn in_derivative_window(row: &Value, at: UnixNanos) -> anyhow::Result<bool> {
+    let first = crate::lifecycle::timestamp(&row["firstTradeDate"])?;
+    let last = crate::lifecycle::timestamp(&row["lastTradeDate"])?;
+    let expiry = crate::lifecycle::timestamp(&row["expirationDate"])?;
+    anyhow::ensure!(
+        first < last && first < expiry,
+        "invalid derivative trading lifetime"
+    );
+    Ok(first <= at && at < last && at < expiry)
+}
+
+fn active_derivatives(
+    family: InstrumentFamily,
+    rows: &[Value],
+    observed: UnixNanos,
+) -> anyhow::Result<Vec<(InstrumentFamily, Value)>> {
+    let mut listings = Vec::new();
+
+    for row in rows {
+        if CatalogIdentity::deserialize(row)?.venue() != "MOEX"
+            || row["apiTradeAvailableFlag"] != true
+        {
+            continue;
+        }
+
+        if in_derivative_window(row, observed)? {
+            listings.push((family, row.clone()));
+        }
+    }
+    anyhow::ensure!(!listings.is_empty(), "no active MOEX derivatives");
+    Ok(listings)
 }
 
 fn moex_identities(
@@ -2483,6 +2554,58 @@ pub(crate) mod tests {
                 .checked_listing(&other, source)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn active_derivatives_check_both_endpoints_and_preserve_full_catalog(
+        #[case] family: InstrumentFamily,
+    ) {
+        let mut current = listing();
+        current["firstTradeDate"] = json!("1970-01-01T00:00:00.000000005Z");
+        current["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        current["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        let mut old = current.clone();
+        old["uid"] = json!("old");
+        old["ticker"] = json!("OLD");
+        old["lastTradeDate"] = json!("1970-01-01T00:00:00.000000010Z");
+        old["minPriceIncrement"] = Value::Null;
+        let mut future = current.clone();
+        future["uid"] = json!("future");
+        future["ticker"] = json!("NEXT");
+        future["firstTradeDate"] = json!("1970-01-01T00:00:00.000000011Z");
+        let mut disabled = listing();
+        disabled["uid"] = json!("disabled");
+        disabled["ticker"] = json!("OFF");
+        disabled["apiTradeAvailableFlag"] = json!(false);
+        let mut foreign = listing();
+        foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
+        foreign["uid"] = json!("foreign");
+        let rows = [old, disabled, current.clone(), future, foreign];
+        assert_eq!(moex_identities(family.catalog(), &rows).unwrap().len(), 4);
+        assert_eq!(
+            active_derivatives(family, &rows, 10.into()).unwrap(),
+            vec![(family, current.clone())]
+        );
+        let mut item = verify(share(), &manifest(), &terms(), 10.into()).unwrap();
+        item.require_derivative_window(10.into()).unwrap();
+        item.manifest.family = family;
+        item.source["instrument"] = current.clone();
+        let check = |at: u64| item.require_derivative_window(at.into());
+        assert!(check(4).is_err());
+        check(5).unwrap();
+        check(14).unwrap();
+        assert!(check(15).is_err());
+        assert!(check(16).is_err());
+        current["lastTradeDate"] = json!("1970-01-01T00:00:00.000000030Z");
+        assert!(in_derivative_window(&current, 19.into()).unwrap());
+        assert!(!in_derivative_window(&current, 20.into()).unwrap());
+        assert!(active_derivatives(family, &[current.clone()], 20.into()).is_err());
+        for invalid in [Value::Null, json!("1970-01-01T00:00:00.000000004Z")] {
+            current["lastTradeDate"] = invalid;
+            assert!(active_derivatives(family, &[current.clone()], 10.into()).is_err());
+        }
     }
 
     #[rstest::rstest]
