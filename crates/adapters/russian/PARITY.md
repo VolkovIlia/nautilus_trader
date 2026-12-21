@@ -2779,8 +2779,16 @@ for every reported lot using the original trade IDs, quantities, prices
 and execution times. It cannot omit an earlier trade. This check does not
 map alternative trade IDs. If costs are missing, the account stays blocked
 until two broker reads confirm the execution and commission. A terminal
-response reporting fewer executed
-lots than the private stream blocks reconciliation.
+response reporting fewer executed lots than the private stream blocks
+reconciliation.
+
+When recovering a delayed private update from a journal conflict, both
+order reads must follow the conflicting message and the retained observation.
+The second read must be later than the first. Sandbox REST can return the
+same limit fills in a different order. If the journal already holds final
+costs, a nonempty list must match every retained trade. Recovery records
+the private stream sequence so that replaying the same packet after restart
+fails the sequence check.
 
 For share and fund backtests, use `MakerTakerFeeModel` with
 `exact_commission=True` in Python or `.with_exact_commission()` in Rust

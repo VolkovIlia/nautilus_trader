@@ -174,6 +174,24 @@ pub struct ExecutionConflictReview {
     pub contradiction: ExecutionConflictEvidence,
 }
 
+impl ExecutionConflictReview {
+    fn verify_recheck_times(
+        &self,
+        observations: &[BrokerOrderObservation; 2],
+    ) -> anyhow::Result<()> {
+        let ExecutionConflictEvidence::PrivateState(state) = &self.contradiction else {
+            anyhow::bail!("missing delayed private update");
+        };
+        let [first, second] = observations;
+        anyhow::ensure!(
+            first.observed_at > state.received_at.max(self.retained_observation.observed_at)
+                && second.observed_at > first.observed_at,
+            "cost verification needs two fresh broker observations"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct Entry {
     order: PreparedOrder,
@@ -3410,18 +3428,25 @@ impl OrderJournal {
                 let review = self
                     .delayed_sandbox_acknowledgement_review()?
                     .context("missing delayed sandbox acknowledgement to recheck")?;
+                review.verify_recheck_times(observations)?;
                 let [first, second] = observations.as_ref();
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
                     observation.follows(&review.retained_observation)?;
                     if review.original_order.instruction()
                         != crate::orders::OrderInstruction::Market
+                        && !observation.stages.is_empty()
                     {
+                        // REST may omit stages or reorder them. A nonempty
+                        // response must identify the entire retained fill.
                         anyhow::ensure!(
-                            observation.stages.is_empty()
-                                || observation.stages == review.retained_stages,
+                            observation.stages.len() == review.retained_stages.len(),
                             "sandbox limit execution changed during recheck"
                         );
+                        crate::reports::verify_execution_prefix_extension(
+                            &review.retained_stages,
+                            &observation.stages,
+                        )?;
                     }
                     anyhow::ensure!(
                         observation.order_date == review.retained_observation.order_date
@@ -3445,18 +3470,8 @@ impl OrderJournal {
                 matched,
             } => {
                 let review = if matches!(record, Record::RecheckedLimitCosts { .. }) {
-                    let review = self
-                        .pending_limit_cost_review()?
-                        .context("missing pending limit cost evidence")?;
-                    let ExecutionConflictEvidence::PrivateState(state) = &review.contradiction
-                    else {
-                        anyhow::bail!("missing delayed limit update");
-                    };
-                    anyhow::ensure!(
-                        observations[0].observed_at > state.received_at,
-                        "limit verification predates private update"
-                    );
-                    review
+                    self.pending_limit_cost_review()?
+                        .context("missing pending limit cost evidence")?
                 } else {
                     self.delayed_production_acknowledgement_review()?
                         .context("missing delayed production acknowledgement to recheck")?
@@ -3466,6 +3481,7 @@ impl OrderJournal {
                     .entries
                     .get(&review.request_id)
                     .context("missing order during cost verification")?;
+                review.verify_recheck_times(observations)?;
                 let [first, second] = observations.as_ref();
                 for observation in [first, second] {
                     observation.validate_retained(&review.original_order)?;
@@ -3491,11 +3507,6 @@ impl OrderJournal {
                         .is_some_and(|verified| prior.currency == verified.currency
                             && (prior.amount_nanos == 0 || prior == verified))),
                     "nonzero original commission differs from independent verification"
-                );
-                anyhow::ensure!(
-                    first.observed_at > original.observed_at
-                        && second.observed_at > first.observed_at,
-                    "cost verification needs two fresh broker observations"
                 );
                 anyhow::ensure!(
                     matched.operation_id == original.venue_order_id,
@@ -3805,8 +3816,19 @@ impl OrderJournal {
         Ok(())
     }
 
+    // A verified delayed packet advances the private stream even when
+    // it does not change the order. Rebuild the same cursor on restart.
+    fn finish_private_recheck(&mut self) {
+        if let Some(ExecutionConflictEvidence::PrivateState(state)) = self.execution_conflict.take()
+        {
+            self.private_sessions.insert(
+                state.session,
+                (state.stream_id, state.ordinal, state.received_at),
+            );
+        }
+    }
+
     fn install(&mut self, record: Record) {
-        let rechecked_limit = matches!(&record, Record::RecheckedLimitCosts { .. });
         match record {
             Record::Header { .. } => {}
             Record::ExtendProductionScope { instruments } => {
@@ -3933,18 +3955,9 @@ impl OrderJournal {
                     .get_mut(&latest.request_id)
                     .expect("validated cancelled order");
                 entry.latest = Some(latest);
-                if let Some(ExecutionConflictEvidence::PrivateState(state)) =
-                    self.execution_conflict.take()
-                {
-                    self.private_sessions.insert(
-                        state.session,
-                        (state.stream_id, state.ordinal, state.received_at),
-                    );
-                }
+                self.finish_private_recheck();
             }
-            Record::RecheckedMarketAcknowledgement { .. } => {
-                self.execution_conflict = None;
-            }
+            Record::RecheckedMarketAcknowledgement { .. } => self.finish_private_recheck(),
             Record::RecheckedLimitCosts {
                 observations,
                 matched,
@@ -3964,15 +3977,7 @@ impl OrderJournal {
                 }
                 entry.latest = Some(latest);
                 entry.costs = Some(matched);
-                if let Some(ExecutionConflictEvidence::PrivateState(state)) =
-                    self.execution_conflict.take()
-                    && rechecked_limit
-                {
-                    self.private_sessions.insert(
-                        state.session,
-                        (state.stream_id, state.ordinal, state.received_at),
-                    );
-                }
+                self.finish_private_recheck();
             }
             Record::VerifiedFeeCorrection(evidence) => {
                 self.verified_fee_correction = Some(*evidence);
@@ -4257,7 +4262,13 @@ mod tests {
         assert!(OrderJournal::reopen_scoped(&path, "account", Some(symbol)).is_ok());
     }
 
-    fn immediate_order(side: OrderSide, tif: i32, price: &str, production: bool) -> PreparedOrder {
+    fn limit_order(
+        side: OrderSide,
+        tif: i32,
+        price: &str,
+        production: bool,
+        quantity: i64,
+    ) -> PreparedOrder {
         use nautilus_common::messages::execution::SubmitOrder;
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
@@ -4270,12 +4281,13 @@ mod tests {
         let native = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(terms.instrument)
             .side(side)
-            .quantity(Quantity::from(10))
+            .quantity(Quantity::from(quantity))
             .price(Price::from(price))
             .time_in_force(match tif {
+                1 => TimeInForce::Day,
                 2 => TimeInForce::Ioc,
                 3 => TimeInForce::Fok,
-                _ => panic!("expected immediate limit"),
+                _ => panic!("expected limit"),
             })
             .build();
         let cmd = SubmitOrder::from_order(
@@ -4292,6 +4304,139 @@ mod tests {
         let account = crate::recovery::tests::working_account(production);
         order.initial_submission_event(&cmd, account, None, 12.into());
         order
+    }
+
+    #[rstest::rstest]
+    fn rechecked_limit_preserves_trade_identity_and_stream_progress(
+        #[values(false, true)] production: bool,
+        #[values(1, 2, 3)] tif: i32,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::{orders::BrokerOrderStatus, reports::AllocatedTradeCost};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("limit.jsonl");
+        let order = limit_order(OrderSide::Buy, tif, "101.00", production, 20);
+        let scope = production.then_some(order.instrument());
+        let request = order.request_id();
+        let cash = |amount_nanos| ExactMoney {
+            currency: "RUB".parse().unwrap(),
+            amount_nanos,
+        };
+        let stages: Vec<_> = [14_u64, 15]
+            .into_iter()
+            .map(|at| BrokerFillStage {
+                trade_id: format!("trade-{at}"),
+                lots: 1,
+                price: cash(100_000_000_000),
+                execution_at: at.into(),
+            })
+            .collect();
+        let filled = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Filled,
+            lots_requested: 2,
+            lots_executed: 2,
+            actual_commission: Some(cash(10_000_000)),
+            stages: stages.clone(),
+            observed_at: 16.into(),
+            order_date: Some(13.into()),
+        };
+        let matched = MatchedCosts {
+            bond_cash: None,
+            operation_id: "venue".into(),
+            costs: stages
+                .iter()
+                .map(|stage| AllocatedTradeCost {
+                    stage: stage.clone(),
+                    commission: cash(5_000_000),
+                })
+                .collect(),
+        };
+        let partial = PrivateOrderState {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "orders".into(),
+            account: "account".into(),
+            venue_order_id: "venue".into(),
+            request_id: Some(request.to_string()),
+            instrument_uid: order.uid().into(),
+            side: OrderSide::Buy,
+            status: BrokerOrderStatus::Partial,
+            order_type: 1,
+            time_in_force: tif,
+            lot_size: 10,
+            requested: 2,
+            executed: 1,
+            left: 1,
+            cancelled: 0,
+            created_at: filled.order_date,
+            completion_at: None,
+            received_at: 18.into(),
+            trades: vec![PrivateTrade {
+                trade_id: stages[0].trade_id.clone(),
+                quantity: 10,
+                quote_nanos: stages[0].price.amount_nanos,
+                execution_at: stages[0].execution_at,
+            }],
+            provisional: false,
+        };
+        let mut journal = crate::recovery::tests::working_journal(&path, production);
+        journal.admit_submit(order).unwrap();
+        journal.observe(filled.clone()).unwrap();
+        journal.retain_costs(request, matched.clone()).unwrap();
+        // Recreate a conflict written before multi-stage prefixes were recognized.
+        journal
+            .commit(Record::ExecutionConflict(
+                ExecutionConflictEvidence::PrivateState(partial.clone()),
+            ))
+            .unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let mut recheck = |pair| {
+            if production {
+                journal.retain_rechecked_production_acknowledgement(pair, matched.clone())
+            } else {
+                journal.retain_rechecked_sandbox_acknowledgement(pair, matched.clone())
+            }
+        };
+        let first = BrokerOrderObservation {
+            observed_at: 19.into(),
+            ..filled
+        };
+        let mut second = BrokerOrderObservation {
+            observed_at: 20.into(),
+            ..first.clone()
+        };
+        second.stages.reverse();
+        let mut wrong = second.clone();
+        wrong.stages[0].trade_id = "foreign".to_owned();
+        assert!(recheck([first.clone(), wrong]).is_err());
+        let mut missing = second.clone();
+        missing.stages.pop();
+        assert!(recheck([first.clone(), missing]).is_err());
+        let mut stale = first.clone();
+        stale.observed_at = partial.received_at;
+        assert!(recheck([stale, first.clone()]).is_err());
+        assert!(recheck([first.clone(), first.clone()]).is_err());
+        recheck([first, second]).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        journal.require_consistent_executions().unwrap();
+        assert_eq!(journal.matched_costs(request), Some(&matched));
+        assert_eq!(journal.stages(request).unwrap(), stages);
+        assert!(journal.observe_private_state(partial.clone()).is_err());
+        journal
+            .observe_private_state(PrivateOrderState {
+                ordinal: 2,
+                ..partial
+            })
+            .unwrap();
+        assert!(journal.private_state("venue").is_none());
     }
 
     #[rstest::rstest]
@@ -4315,7 +4460,7 @@ mod tests {
         let path = dir.path().join("market.jsonl");
         let (instrument, terms) = fixture();
         let order = if tif > 1 {
-            immediate_order(OrderSide::Buy, tif, "101.00", false)
+            limit_order(OrderSide::Buy, tif, "101.00", false, 10)
         } else {
             PreparedOrder::prepare(
                 "account",
@@ -4639,7 +4784,7 @@ mod tests {
         let path = dir.path().join("production-ack.jsonl");
         let (instrument, terms) = fixture();
         let order = if tif > 1 {
-            immediate_order(OrderSide::Sell, tif, "100.25", true)
+            limit_order(OrderSide::Sell, tif, "100.25", true, 10)
         } else {
             PreparedOrder::prepare(
                 "account",
