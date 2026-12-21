@@ -414,14 +414,76 @@ pub(crate) fn decode(
     verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow),
 ) -> anyhow::Result<AccountObservation> {
-    decode_scoped(
-        account,
-        positions,
-        portfolio,
-        verified,
-        windows,
-        ClassReservation::None,
-    )
+    decode_scoped(account, positions, portfolio, verified, windows, None)
+}
+
+// Unlike a general account read, class recovery has one settlement wallet
+// and at most one deliverable asset. Inspect tickers before normalization
+// discards them. A blocked RUB row also passes the reservation checks below,
+// which distinguish futures collateral from a separate order reserve.
+fn verify_class_wallets(
+    portfolio: &Portfolio,
+    verified: &VerifiedInstrument,
+    money: &[ExactMoney],
+    blocked: &[ExactMoney],
+) -> anyhow::Result<()> {
+    let manifest = &verified.manifest;
+    let rub = Currency::RUB();
+    let wallet = money
+        .iter()
+        .find(|row| row.currency == rub)
+        .context("missing class RUB wallet")?;
+    let locked = blocked
+        .iter()
+        .find(|row| row.currency == rub)
+        .map_or(0, |row| row.amount_nanos);
+    let mut found = false;
+
+    for row in portfolio
+        .positions
+        .iter()
+        .filter(|row| row.instrument_type == "currency")
+    {
+        anyhow::ensure!(
+            row.current_price
+                .as_ref()
+                .is_none_or(|price| price["currency"] == "rub"),
+            "unexpected class portfolio quote currency"
+        );
+
+        if row.ticker == "RUB000UTSTOM" {
+            anyhow::ensure!(
+                !found
+                    && row.instrument_uid != manifest.mapping.uid
+                    && row.position_uid != manifest.position_uid,
+                "duplicate or conflicting class RUB identity"
+            );
+            let reserved = row
+                .blocked_lots
+                .as_ref()
+                .map(Quotation::decimal)
+                .transpose()?
+                .unwrap_or_default();
+            anyhow::ensure!(
+                reserved == Decimal::try_from_i128_with_scale(locked, 9)?
+                    && (locked != 0
+                        || row.quantity.decimal()?
+                            == Decimal::try_from_i128_with_scale(wallet.amount_nanos, 9)?),
+                "class RUB portfolio differs from Positions"
+            );
+            found = true;
+        } else {
+            anyhow::ensure!(
+                manifest.family == InstrumentFamily::Currency
+                    && row.instrument_uid == manifest.mapping.uid
+                    && row.position_uid == manifest.position_uid
+                    && row.ticker == manifest.ticker,
+                "unscoped class portfolio currency"
+            );
+        }
+    }
+    anyhow::ensure!(found, "missing class RUB portfolio row");
+    Ok(())
 }
 
 pub(crate) fn decode_scoped(
@@ -430,7 +492,7 @@ pub(crate) fn decode_scoped(
     portfolio: Value,
     verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow),
-    reservation: ClassReservation,
+    class: Option<ClassReservation>,
 ) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let valuation = CashValuation::deserialize(&portfolio).ok();
@@ -459,6 +521,14 @@ pub(crate) fn decode_scoped(
     }
     let money = cash(p.money, false)?;
     let blocked_money = cash(p.blocked, true)?;
+
+    if class.is_some() {
+        let [item] = verified else {
+            anyhow::bail!("class recovery requires one verified instrument");
+        };
+        verify_class_wallets(&f, item, &money, &blocked_money)?;
+    }
+    let reservation = class.unwrap_or_default();
     let mut holdings = Vec::new();
     let mut seen_uid = HashSet::new();
     let mut seen_position = HashSet::new();
@@ -1216,8 +1286,7 @@ impl TBankClient {
         account: &str,
         verified: &[VerifiedInstrument],
     ) -> anyhow::Result<AccountObservation> {
-        self.class_observation(account, verified, ClassReservation::None)
-            .await
+        self.read_observation(account, verified, None).await
     }
 
     pub(crate) async fn class_observation(
@@ -1227,11 +1296,19 @@ impl TBankClient {
         reservation: ClassReservation,
     ) -> anyhow::Result<AccountObservation> {
         anyhow::ensure!(
-            matches!(reservation, ClassReservation::None)
-                || (self.environment() == crate::tbank::Environment::Sandbox
-                    && verified.len() == 1),
-            "class reservations require one sandbox instrument"
+            self.environment() == crate::tbank::Environment::Sandbox && verified.len() == 1,
+            "class recovery requires one sandbox instrument"
         );
+        self.read_observation(account, verified, Some(reservation))
+            .await
+    }
+
+    async fn read_observation(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+        class: Option<ClassReservation>,
+    ) -> anyhow::Result<AccountObservation> {
         segment(account)?;
         let (service, positions_method, portfolio_method) = match self.environment() {
             crate::tbank::Environment::Sandbox => (
@@ -1260,18 +1337,7 @@ impl TBankClient {
             received_at: now(),
         };
         let windows = (positions_window, portfolio_window);
-        if matches!(reservation, ClassReservation::None) {
-            decode(account, positions, portfolio, verified, windows)
-        } else {
-            decode_scoped(
-                account,
-                positions,
-                portfolio,
-                verified,
-                windows,
-                reservation,
-            )
-        }
+        decode_scoped(account, positions, portfolio, verified, windows, class)
     }
 }
 
@@ -1284,6 +1350,118 @@ mod tests {
             received_at: b.into(),
         }
     }
+    #[rstest::rstest]
+    #[case("rub-quantity")]
+    #[case("rub-absent")]
+    #[case("rub-duplicate")]
+    #[case("rub-uid")]
+    #[case("rub-position")]
+    #[case("rub-hidden-block")]
+    #[case("asset-ticker")]
+    #[case("asset-uid")]
+    #[case("asset-position")]
+    #[case("asset-price")]
+    #[case("asset-unscoped")]
+    #[case("extra-wallet")]
+    fn class_wallets_reject_conflicting_portfolio_evidence(#[case] fault: &str) {
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.manifest.ticker = "CNYRUB_TOM".into();
+        let mut positions = json!({"accountId":"a","money":[
+            {"currency":"rub","units":"100","nano":1},
+            {"currency":"cny","units":"3"}
+        ]});
+        let mut portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+             "ticker":"RUB000UTSTOM","currentPrice":{"currency":"rub","units":"1"},
+             "quantity":{"units":"100","nano":1}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency",
+             "ticker":"CNYRUB_TOM","currentPrice":{"currency":"rub","units":"12"},
+             "quantity":{"units":"3"}}
+        ]});
+        let read = |positions: &Value, portfolio: &Value, instrument: &VerifiedInstrument| {
+            decode_scoped(
+                "a",
+                positions.clone(),
+                portfolio.clone(),
+                std::slice::from_ref(instrument),
+                (window(1, 2), window(2, 3)),
+                Some(ClassReservation::None),
+            )
+        };
+        read(&positions, &portfolio, &verified).unwrap();
+        let rows = portfolio["positions"].as_array_mut().unwrap();
+
+        match fault {
+            "rub-quantity" => rows[0]["quantity"]["nano"] = json!(2),
+            "rub-absent" => {
+                rows.remove(0);
+            }
+            "rub-duplicate" | "extra-wallet" => {
+                let mut other = rows[0].clone();
+                other["instrumentUid"] = json!("foreign");
+                other["positionUid"] = json!("foreign-pos");
+                if fault == "extra-wallet" {
+                    other["ticker"] = json!("GLDRUB_TOM");
+                }
+                rows.push(other);
+            }
+            "rub-uid" => {
+                rows.truncate(1);
+                rows[0]["instrumentUid"] = json!("uid");
+            }
+            "rub-position" => {
+                rows.truncate(1);
+                rows[0]["positionUid"] = json!("pos");
+            }
+            "rub-hidden-block" => positions["blocked"] = json!([{"currency":"rub","units":"1"}]),
+            "asset-ticker" => rows[1]["ticker"] = json!("GLDRUB_TOM"),
+            "asset-uid" => rows[1]["instrumentUid"] = json!("foreign"),
+            "asset-position" => rows[1]["positionUid"] = json!("foreign-pos"),
+            "asset-price" => rows[1]["currentPrice"]["currency"] = json!("usd"),
+            "asset-unscoped" => verified.manifest.family = InstrumentFamily::Bond,
+            _ => unreachable!(),
+        }
+        assert!(read(&positions, &portfolio, &verified).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("GLDRUB_TOM", "xau")]
+    #[case("SLVRUB_TOM", "xag")]
+    #[case("PLTRUB_TOM", "xpt")]
+    #[case("PLDRUB_TOM", "xpd")]
+    fn class_wallets_preserve_metal_identity_and_delivery_units(
+        #[case] ticker: &str,
+        #[case] code: &str,
+    ) {
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.manifest.ticker = ticker.into();
+        let observation = decode_scoped(
+            "a",
+            json!({"accountId":"a","money":[
+                {"currency":"rub","units":"100"}, {"currency":code,"units":"3"}
+            ]}),
+            json!({"accountId":"a","positions":[
+                {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency",
+                 "ticker":ticker,"quantity":{"units":"3"}},
+                {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                 "ticker":"RUB000UTSTOM","quantity":{"units":"100"}}
+            ]}),
+            &[verified],
+            (window(1, 2), window(2, 3)),
+            Some(ClassReservation::None),
+        )
+        .unwrap();
+        let metal = observation
+            .currency_rows
+            .iter()
+            .find(|row| row.uid == "uid")
+            .unwrap();
+        assert_eq!(metal.quantity, Decimal::from(3));
+        assert_eq!(metal.position_uid, "pos");
+    }
+
     #[rstest::rstest]
     fn bootstrap_requires_explicit_agreeing_unencumbered_wallets() {
         let p = json!({"accountId":"a","money":[{"currency":"rub","units":"100"}]});

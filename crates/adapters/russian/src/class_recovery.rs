@@ -1903,7 +1903,7 @@ mod tests {
             }), json!({"accountId":"account","positions":[{
                 "instrumentUid":"rub-uid","positionUid":"rub-pos","instrumentType":"currency",
                 "ticker":"RUB000UTSTOM","quantity":{"units":total.to_string()},"blockedLots":{"units":locked.to_string()}
-            }]}), std::slice::from_ref(&scope.verified), (window, window), reserve).unwrap()
+            }]}), std::slice::from_ref(&scope.verified), (window, window), Some(reserve)).unwrap()
         };
 
         if future {
@@ -2052,12 +2052,15 @@ mod tests {
                 "account",
                 positions.clone(),
                 json!({
-                    "accountId":"account","positions":[{"instrumentUid":"uid","positionUid":"pos","instrumentType":name,
-                        "quantity":{"units":"3"},"blockedLots":{"units":blocked}}]
+                    "accountId":"account","positions":[
+                        {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                         "ticker":"RUB000UTSTOM","quantity":{"units":"10"}},
+                        {"instrumentUid":"uid","positionUid":"pos","instrumentType":name,
+                         "ticker":"TEST","quantity":{"units":"3"},"blockedLots":{"units":blocked}}]
                 }),
                 std::slice::from_ref(&scope.verified),
                 (window, window),
-                reserve,
+                Some(reserve),
             )
         };
         assert!(read("1").is_err());

@@ -49,7 +49,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 use crate::{
-    class_recovery::{ClassCut, ClassRefresh, ClassScope, clock},
+    class_recovery::{ClassCut, ClassRefresh, ClassReservation, ClassScope, clock},
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
@@ -1394,9 +1394,16 @@ impl ExecutionClient for ClassExecutionClient {
                 owner.journal().requests().is_empty(),
                 "missing opening class baseline"
             );
-            let inventory = owner.account_observation(verified).await?;
+            let inventory = self
+                .client
+                .class_observation(owner.journal().account(), verified, ClassReservation::None)
+                .await?;
             anyhow::ensure!(
-                inventory.holdings.is_empty(),
+                inventory.holdings.is_empty()
+                    && inventory.currency_rows.iter().all(|row| {
+                        row.uid != self.scope.verified.manifest.mapping.uid
+                            || row.quantity.is_zero()
+                    }),
                 "sandbox class account must start flat"
             );
             owner

@@ -1568,6 +1568,15 @@ A larger buy requires broker capacity for the entire new quantity. A sale
 requires the full asset quantity and free RUB for the commission.
 The price may stay unchanged when resizing or move away from the market.
 
+Before recording an opening balance and on both reads during class
+reconciliation, the sandbox client requires one RUB000UTSTOM row in
+Portfolio. Its quantity must agree with Positions down to the nanoruble.
+The client checks blocked cash separately and counts futures collateral
+within total cash. A currency or metal delivery row must match the verified
+ticker, instrument UID and position UID. An unexplained currency row stops
+reconciliation even if the RUB wallet agrees with the execution journal.
+A fresh account must have no delivery position.
+
 For sandbox bonds, submission and modification also refresh the accrued
 interest used by the next risk check. This matters when an execution
 command holds the account lock across a scheduled refresh. The instrument
