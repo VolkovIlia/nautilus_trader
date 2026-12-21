@@ -3178,6 +3178,35 @@ reported RUB wallet. Fractional or negative deliveries are unsupported.
 This read-only snapshot supplies neither cost basis nor order ownership.
 Live execution still reconciles reservations and operations separately.
 
+For delivery accounts, Rust and Python also expose `delivery_snapshot`.
+It returns native balances and position reports from the same two verified
+inventory reads. RUB comes first, followed by delivery wallets in provider
+order. A flat currency or metal has a zero balance. Non-delivery instruments
+appear only in the position reports. A blocked quantity contributes to the
+total position once, and remains separate from free units in the balance.
+For currencies and metals the broker may express portfolio blocks in lots.
+The client accepts the reported value or its whole-lot conversion only when
+it agrees with the independent native quantity in Positions. Sandbox sales
+also reconcile the RUB commission block against the remaining limit quantity
+and verify both wallet totals and blocks against WithdrawLimits.
+
+```python
+balances, reports = await client.delivery_snapshot(account, provider)
+for balance in balances:
+    print(balance.currency, balance.total, balance.locked, balance.free)
+```
+
+This read requires at least one delivery listing and matching nonnegative
+RUB wallet components. Only use it where the broker reports settlement cash
+as free cash plus blocked cash. It does not attribute reservations to orders
+or establish margin capacity.
+
+A sandbox currency or metal sale can specify the strategy's netting position
+explicitly. An ordinary sale must have an owned long position and a settled
+opening order that matches the broker report. The execution client rechecks
+ownership when modifying the order. The original reduce-only flag remains
+unchanged. A reduce-only sale cannot be enlarged.
+
 For a read-only estimate of a currency or metal limit, use
 `TBankClient::preview_delivery_order` in Rust with `OrderFunding::OwnFunds`
 or the Python method below. Supply whole lots and the exchange price per

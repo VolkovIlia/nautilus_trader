@@ -6,6 +6,7 @@ use super::*;
 use crate::{order_journal::OrderJournal, orders::command_time_left};
 
 struct Snapshot {
+    delivery_entry: Option<OrderAny>,
     group: Vec<OrderAny>,
     native: AccountState,
     units: Decimal,
@@ -86,7 +87,9 @@ impl Snapshot {
             "unscoped native class position"
         );
         let units = positions.iter().map(|p| p.signed_qty).sum();
+        let delivery_entry = delivery_sale_entry(cache, client, account, &group[0], units)?;
         Ok(Self {
+            delivery_entry,
             group,
             native,
             units,
@@ -356,6 +359,10 @@ impl Worker {
             .reconcile(client, owner, account, ClassRefresh::Current)
             .await?;
         cut.verify_evidence(native)?;
+
+        if let Some(entry) = &snapshot.delivery_entry {
+            verify_class_entry(entry, &cut.orders)?;
+        }
         anyhow::ensure!(
             cut.units == units && cut.balances == native.balances,
             "class inventory changed before modification"

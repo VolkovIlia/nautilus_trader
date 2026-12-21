@@ -1607,6 +1607,27 @@ async def test_delivery_preview_checks_inputs_before_broker_io(
 
 
 @pytest.mark.asyncio
+async def test_delivery_snapshot_rejects_unscoped_reads_before_broker_io() -> None:
+    """
+    Refuse invalid receipt windows and duplicate custody identities.
+    """
+    row = currency_listing("cny", 1)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="observation budget"):
+            await client.delivery_snapshot("account", provider, max_age_ns=age)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.delivery_snapshot("../other", provider)
+
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.delivery_snapshot("account", ambiguous)
+
+
+@pytest.mark.asyncio
 async def test_delivery_preview_rejects_equity_before_broker_io() -> None:
     """
     Keep equity estimates outside the delivery wallet path.

@@ -405,6 +405,7 @@ pub(crate) enum ClassReservation {
     Deliver {
         asset: Currency,
         amount_nanos: i128,
+        commission_nanos: i128,
     },
 }
 
@@ -442,16 +443,21 @@ impl ClassReservation {
                 Self::Deliver {
                     asset,
                     amount_nanos: a,
+                    commission_nanos: left_fee,
                 },
                 Self::Deliver {
                     asset: other,
                     amount_nanos: b,
+                    commission_nanos: right_fee,
                 },
             ) if asset == other => Ok(Self::Deliver {
                 asset,
                 amount_nanos: a
                     .checked_add(b)
                     .context("class delivery reservation overflow")?,
+                commission_nanos: left_fee
+                    .checked_add(right_fee)
+                    .context("delivery commission overflow")?,
             }),
             _ => anyhow::bail!("incompatible class reservations"),
         }
@@ -526,10 +532,25 @@ impl ClassScope {
 
         if order.side() == OrderSide::Sell {
             return match self.asset_wallet {
-                Some(asset) => Ok(ClassReservation::Deliver {
-                    asset,
-                    amount_nanos: i128::from(units) * 1_000_000_000,
-                }),
+                Some(asset) => {
+                    let price = order
+                        .native_price()
+                        .context("missing delivery sale price")?;
+                    let principal = terms
+                        .money
+                        .consideration(price, size, QuantityUnit::Native)?
+                        .amount_nanos;
+                    // The sandbox locks 0.05% of outstanding sales separately in RUB.
+                    anyhow::ensure!(
+                        principal > 0 && principal % 2000 == 0,
+                        "inexact delivery commission"
+                    );
+                    Ok(ClassReservation::Deliver {
+                        asset,
+                        amount_nanos: i128::from(units) * 1_000_000_000,
+                        commission_nanos: principal / 2000,
+                    })
+                }
                 None => Ok(ClassReservation::Sell { units }),
             };
         }
@@ -892,6 +913,13 @@ impl ClassScope {
         cash = cash
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
+
+        if let ClassReservation::Deliver { asset, .. } = reservation {
+            owner
+                .withdrawal_observation()
+                .await?
+                .verify_delivery_reservations(&after, asset, clock(), self.max_age_ns)?;
+        }
         let guarantee = if self.verified.manifest.family == InstrumentFamily::Future {
             Some(
                 owner
@@ -1090,7 +1118,12 @@ impl ClassScope {
             ClassReservation::Deliver {
                 asset,
                 amount_nanos,
+                commission_nanos,
             } => {
+                anyhow::ensure!(
+                    locked == commission_nanos,
+                    "delivery commission reservation mismatch"
+                );
                 anyhow::ensure!(self.asset_wallet == Some(asset), "delivery wallet mismatch");
                 amount_nanos
             }
@@ -1125,7 +1158,7 @@ impl ClassScope {
                 locked >= minimum_nanos,
                 "insufficient class buy reservation"
             );
-        } else if guarantee.is_none() {
+        } else if guarantee.is_none() && !matches!(reservation, ClassReservation::Deliver { .. }) {
             anyhow::ensure!(locked == 0, "unexplained class cash block");
         }
         let total = if guarantee == Some(0) && locked > 0 {
@@ -1759,6 +1792,7 @@ mod tests {
         let asset = |code: &str| ClassReservation::Deliver {
             asset: Currency::from(code),
             amount_nanos: 1_000_000_000,
+            commission_nanos: 0,
         };
         assert!(buy.combine(sell).is_err());
         assert!(sell.combine(asset("CNY")).is_err());
@@ -1861,7 +1895,9 @@ mod tests {
                 ClassReservation::Deliver {
                     asset,
                     amount_nanos,
+                    commission_nanos,
                 } => {
+                    assert_eq!(commission_nanos, 500_000);
                     assert_eq!(scope.asset_wallet, Some(asset));
                     assert_eq!(amount_nanos, 1_000_000_000);
                 }
@@ -2002,6 +2038,91 @@ mod tests {
     }
 
     #[rstest]
+    #[case("1")]
+    #[case("1000")]
+    fn delivery_sale_reconciles_lots_units_and_separate_rub_commission(#[case] reported: &str) {
+        use nautilus_model::financial::QuoteConvention;
+
+        use crate::accounts::{ObservationWindow, WithdrawalObservation, decode_scoped};
+
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.manifest.mapping.lot_size = 1000;
+        verified.manifest.ticker = "CNYRUB_TOM".into();
+        verified.source =
+            json!({"instrument":{"currency":"rub","nominal":{"currency":"cny","units":"1"}}});
+        terms.money.lot_size = Decimal::from(1000);
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::ONE,
+        };
+        let asset = Currency::from("CNY");
+        let scope = ClassScope {
+            max_short_lots: None,
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            asset_wallet: Some(asset),
+            max_age_ns: 10,
+            max_pages: 2,
+        };
+        let reserve = |commission_nanos| ClassReservation::Deliver {
+            asset,
+            amount_nanos: 1_000_000_000_000,
+            commission_nanos,
+        };
+        let fee = 6_400_000_000;
+        let window = |a: u64, b: u64| ObservationWindow {
+            started_at: a.into(),
+            received_at: b.into(),
+        };
+        let blocked = json!([{"currency":"cny","units":"1000"},{"currency":"rub","units":"6","nano":400_000_000}]);
+        let positions = json!({"accountId":"account","money":[{"currency":"cny","units":"1000"},
+            {"currency":"rub","units":"93","nano":600_000_000}],"blocked":blocked});
+        let read = |units: &str| {
+            decode_scoped(
+                "account",
+                positions.clone(),
+                json!({"accountId":"account","positions":[
+                    {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                    "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"6","nano":400_000_000}},
+                    {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency","ticker":"CNYRUB_TOM",
+                    "quantity":{"units":"2000"},"blockedLots":{"units":units}}
+                ]}),
+                std::slice::from_ref(&scope.verified),
+                (window(1, 2), window(2, 3)),
+                Some(reserve(fee)),
+            )
+        };
+        assert!(read("2").is_err());
+        let inventory = read(reported).unwrap();
+        let verify = |amount| {
+            scope.verify_inventory(
+                &inventory,
+                100_000_000_000,
+                Decimal::from(2000),
+                None,
+                reserve(amount),
+            )
+        };
+        assert!(verify(fee - 1).is_err());
+        let balances = verify(fee).unwrap();
+        assert_eq!(balances[0].locked.as_decimal(), Decimal::new(64, 1));
+        assert_eq!(balances[1].locked.as_decimal(), Decimal::from(1000));
+        let check = |total: &str| {
+            WithdrawalObservation::decode(
+                json!({
+                    "money":[{"currency":"rub","units":"100"},{"currency":"cny","units":total}],
+                    "blocked":blocked,
+                }),
+                window(3, 4),
+            )
+            .unwrap()
+            .verify_delivery_reservations(&inventory, asset, 5.into(), 5)
+        };
+        check("2000").unwrap();
+        assert!(check("1000").is_err());
+    }
+
+    #[rstest]
     #[case::bond(InstrumentFamily::Bond, "bond")]
     #[case::option(InstrumentFamily::Option, "option")]
     #[case::future(InstrumentFamily::Future, "futures")]
@@ -2027,6 +2148,7 @@ mod tests {
             Some(asset) => ClassReservation::Deliver {
                 asset,
                 amount_nanos: 2_000_000_000,
+                commission_nanos: 0,
             },
             None => ClassReservation::Sell { units: 2 },
         };
@@ -2084,6 +2206,7 @@ mod tests {
             Some(asset) => ClassReservation::Deliver {
                 asset,
                 amount_nanos: 1_000_000_000,
+                commission_nanos: 0,
             },
             None => ClassReservation::Sell { units: 1 },
         };

@@ -507,6 +507,15 @@ fn delivery_asset(item: &VerifiedInstrument) -> anyhow::Result<Currency> {
     Ok(asset)
 }
 
+// Delivery positions can report blockedLots in exchange lots or in
+// native units. Positions.blocked is the independent native-unit authority.
+fn delivery_block_matches(reported: Decimal, reserved: Decimal, lot: u32) -> bool {
+    lot > 0
+        && reported >= Decimal::ZERO
+        && reported.is_integer()
+        && (reported == reserved || reported.checked_mul(Decimal::from(lot)) == Some(reserved))
+}
+
 fn delivery_amounts(
     asset: Currency,
     money: &[ExactMoney],
@@ -572,6 +581,10 @@ pub(crate) fn decode_scoped(
         };
         verify_class_wallets(&f, item, &money, &blocked_money)?;
     }
+    let read_delivery = class.is_none()
+        && verified
+            .iter()
+            .any(|item| item.manifest.family == InstrumentFamily::Currency);
     let reservation = class.unwrap_or_default();
     let mut holdings = Vec::new();
     let mut seen_uid = HashSet::new();
@@ -691,7 +704,11 @@ pub(crate) fn decode_scoped(
                             .current_price
                             .as_ref()
                             .is_none_or(|price| price["currency"] == "rub")
-                        && blocked == reserved,
+                        && delivery_block_matches(
+                            blocked,
+                            reserved,
+                            item.manifest.mapping.lot_size
+                        ),
                     "delivery portfolio identity or reservation mismatch"
                 );
             } else if blocked.is_zero() {
@@ -710,8 +727,11 @@ pub(crate) fn decode_scoped(
                             row.ticker == "RUB000UTSTOM"
                                 && (matches!(
                                     reservation,
-                                    ClassReservation::Buy { .. } | ClassReservation::Short { .. }
-                                ) || money.len() == 1 && blocked_money.len() == 1),
+                                    ClassReservation::Buy { .. }
+                                        | ClassReservation::Short { .. }
+                                        | ClassReservation::Deliver { .. }
+                                ) || money.len() == 1 && blocked_money.len() == 1
+                                    || read_delivery),
                             "blocked portfolio currency lacks one scoped RUB wallet"
                         );
                         (Currency::RUB(), &mut rub_reservation_matched)
@@ -760,7 +780,15 @@ pub(crate) fn decode_scoped(
                         && !*matched
                         && (currency != Currency::RUB()
                             || money.iter().any(|row| row.currency == currency))
-                        && blocked == Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?
+                        && if currency == Currency::RUB() {
+                            blocked == Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?
+                        } else {
+                            delivery_block_matches(
+                                blocked,
+                                Decimal::try_from_i128_with_scale(reserve.amount_nanos, 9)?,
+                                verified[0].manifest.mapping.lot_size,
+                            )
+                        }
                         && (order_only || quantity == Decimal::try_from_i128_with_scale(total, 9)?),
                     "portfolio currency reservation differs from Positions"
                 );
@@ -822,7 +850,9 @@ pub(crate) fn decode_scoped(
 
     anyhow::ensure!(
         match reservation {
-            ClassReservation::Deliver { .. } => delivery_matched,
+            ClassReservation::Deliver {
+                commission_nanos, ..
+            } => delivery_matched && rub_reservation_matched == (commission_nanos > 0),
             ClassReservation::Buy { .. } | ClassReservation::Short { .. } =>
                 rub_reservation_matched,
             _ => true,
@@ -852,6 +882,13 @@ pub(crate) fn decode_scoped(
         futures_margin,
         bond_marks: HashMap::new(),
     };
+
+    if read_delivery && rub_reservation_matched {
+        // A mixed wallet can include both an order's RUB block and delivery
+        // units. Prove the complete wallet scope before accepting this split.
+        observation.delivery_positions(verified)?;
+        observation.delivery_rub_balance()?;
+    }
 
     if let Some(valuation) = valuation {
         let bonds = valuation.total_amount_bonds.value.decimal().ok();
@@ -960,6 +997,67 @@ impl AccountObservation {
             );
         }
         Ok(units)
+    }
+
+    fn delivery_snapshot(
+        &self,
+        account: AccountId,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<(Vec<AccountBalance>, Vec<PositionStatusReport>)> {
+        let reports = self.security_position_reports(account, instruments, None)?;
+        let mut balances = vec![self.delivery_rub_balance()?];
+
+        for item in instruments {
+            if item.manifest.family != InstrumentFamily::Currency {
+                continue;
+            }
+            let asset = delivery_asset(item)?;
+            let (total, locked) = delivery_amounts(asset, &self.money, &self.blocked_money)?;
+            balances.push(AccountBalance::new_checked(
+                Money::from_decimal_exact(total, asset)?,
+                Money::from_decimal_exact(locked, asset)?,
+                Money::from_decimal_exact(total - locked, asset)?,
+            )?);
+        }
+        anyhow::ensure!(balances.len() > 1, "missing delivery listing");
+        Ok((balances, reports))
+    }
+
+    fn delivery_rub_balance(&self) -> anyhow::Result<AccountBalance> {
+        let rub = Currency::RUB();
+        let free = self
+            .money
+            .iter()
+            .find(|row| row.currency == rub)
+            .context("missing delivery settlement cash")?
+            .amount_nanos;
+        let locked = self
+            .blocked_money
+            .iter()
+            .find(|row| row.currency == rub)
+            .map_or(0, |row| row.amount_nanos);
+        let total = free
+            .checked_add(locked)
+            .context("delivery settlement overflow")?;
+        let amount = Decimal::try_from_i128_with_scale(total, 9)?;
+        anyhow::ensure!(
+            free >= 0
+                && locked >= 0
+                && self
+                    .portfolio_rub
+                    .as_ref()
+                    .is_some_and(|(uid, reserved)| *reserved == locked
+                        && self
+                            .currency_rows
+                            .iter()
+                            .any(|row| row.uid == *uid && row.quantity == amount)),
+            "delivery settlement cash disagrees with portfolio"
+        );
+        Ok(AccountBalance::new_checked(
+            Money::from_decimal_exact(amount, rub)?,
+            Money::from_decimal_exact(Decimal::try_from_i128_with_scale(locked, 9)?, rub)?,
+            Money::from_decimal_exact(Decimal::try_from_i128_with_scale(free, 9)?, rub)?,
+        )?)
     }
 
     pub(crate) fn security_position_reports(
@@ -1158,25 +1256,46 @@ impl WithdrawalObservation {
                     .all(|row| row.quantity >= 0 && row.blocked == 0),
             "delivery preview requires matching unencumbered wallets"
         );
+        Ok(after.delivery_rub_balance()?.free)
+    }
+
+    pub(crate) fn verify_delivery_reservations(
+        &self,
+        inventory: &AccountObservation,
+        asset: Currency,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        self.window.validate(at, max_age_ns, max_age_ns)?;
         let rub = Currency::RUB();
-        let cash = self
-            .money
-            .iter()
-            .find(|row| row.currency == rub)
-            .context("missing delivery settlement cash")?;
-        let amount = Decimal::try_from_i128_with_scale(cash.amount_nanos, 9)?;
         anyhow::ensure!(
-            after
-                .portfolio_rub
-                .as_ref()
-                .is_some_and(|(uid, locked)| *locked == 0
-                    && after
-                        .currency_rows
-                        .iter()
-                        .any(|row| row.uid == *uid && row.quantity == amount)),
-            "delivery settlement cash disagrees with portfolio"
+            inventory.portfolio_window.received_at <= self.window.started_at
+                && self.guarantee.iter().all(|row| row.amount_nanos == 0)
+                && self
+                    .money
+                    .iter()
+                    .chain(&self.blocked)
+                    .all(|row| row.currency == rub || row.currency == asset),
+            "unexpected delivery withdrawal scope or chronology"
         );
-        Ok(Money::from_decimal_exact(amount, rub)?)
+        let amount = |rows: &[ExactMoney], currency| {
+            rows.iter()
+                .find(|row| row.currency == currency)
+                .map_or(0, |row| row.amount_nanos)
+        };
+
+        for currency in [rub, asset] {
+            let free = amount(&inventory.money, currency);
+            let locked = amount(&inventory.blocked_money, currency);
+            anyhow::ensure!(
+                free >= 0
+                    && locked >= 0
+                    && locked == amount(&self.blocked, currency)
+                    && free.checked_add(locked) == Some(amount(&self.money, currency)),
+                "delivery Positions and WithdrawLimits mismatch"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn verify_futures_guarantee(
@@ -1455,6 +1574,41 @@ impl TBankClient {
             .await
     }
 
+    /// Return RUB and delivery balances alongside the positions from the same
+    /// verified inventory. Balances follow provider order after RUB. This is
+    /// a custody observation and does not authorize spending or order entry.
+    ///
+    /// # Errors
+    /// Returns an error if no delivery listing is configured, account inventory
+    /// is incomplete, balances disagree or observations exceed the time budget.
+    pub async fn delivery_snapshot(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(Vec<AccountBalance>, Vec<PositionStatusReport>)> {
+        let id = self.scoped_account(account)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid delivery observation budget"
+        );
+        universe.check_position_scope()?;
+        tokio::time::timeout(std::time::Duration::from_nanos(max_age_ns), async {
+            let verified = universe.verify_all(self).await?;
+            anyhow::ensure!(
+                verified
+                    .iter()
+                    .any(|item| item.manifest.family == InstrumentFamily::Currency),
+                "missing delivery listing"
+            );
+            self.converged_inventory(account, &verified, max_age_ns)
+                .await?
+                .delivery_snapshot(id, &verified)
+        })
+        .await
+        .context("delivery snapshot timed out")?
+    }
+
     pub(crate) async fn position_snapshot(
         &self,
         account: &str,
@@ -1463,10 +1617,21 @@ impl TBankClient {
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let id = self.scoped_account(account)?;
+        self.converged_inventory(account, verified, max_age_ns)
+            .await?
+            .security_position_reports(id, verified, requested)
+    }
+
+    async fn converged_inventory(
+        &self,
+        account: &str,
+        verified: &[VerifiedInstrument],
+        max_age_ns: u64,
+    ) -> anyhow::Result<AccountObservation> {
         let before = self.account_observation(account, verified).await?;
         let after = self.account_observation(account, verified).await?;
         before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
-        after.security_position_reports(id, verified, requested)
+        Ok(after)
     }
 
     pub(crate) async fn account_observation(
@@ -2058,6 +2223,92 @@ mod tests {
         assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
         assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
+    #[rstest::rstest]
+    #[case("cny", "CNYRUB_TOM", 1000)]
+    #[case("kzt", "KZTRUB_TOM", 10000)]
+    #[case("xau", "GLDRUB_TOM", 1)]
+    fn delivery_snapshot_proves_simultaneous_cash_and_asset_reservations(
+        #[case] code: &str,
+        #[case] ticker: &str,
+        #[case] lot: u32,
+    ) {
+        let (mut asset, _) = crate::orders::tests::fixture();
+        asset.manifest.family = InstrumentFamily::Currency;
+        asset.manifest.mapping.instrument = format!("{ticker}-CETS.MOEX").parse().unwrap();
+        asset.manifest.mapping.lot_size = lot;
+        asset.manifest.ticker = ticker.into();
+        let nominal = if code == "kzt" { "100" } else { "1" };
+        asset.source =
+            json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":nominal}}});
+        let instruments = [asset];
+        let positions = json!({"accountId":"a","money":[
+            {"currency":code,"units":lot.to_string()}, {"currency":"rub","units":"80","nano":1}
+        ],"blocked":[{"currency":"rub","units":"20","nano":2},{"currency":code,"units":lot.to_string()}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"currency","ticker":ticker,
+            "quantity":{"units":(2*lot).to_string()},"blockedLots":{"units":lot.to_string()}},
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+            "quantity":{"units":"100","nano":3},"blockedLots":{"units":"20","nano":2}}
+        ]});
+        let read = |positions, portfolio| {
+            decode(
+                "a",
+                positions,
+                portfolio,
+                &instruments,
+                (window(1, 2), window(2, 3)),
+            )?
+            .delivery_snapshot(AccountId::from("TBANK_SANDBOX-a"), &instruments)
+        };
+        let (balances, reports) = read(positions.clone(), portfolio.clone()).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].signed_decimal_qty, Decimal::from(2 * lot));
+        assert_eq!(balances.len(), 2);
+        assert_eq!(balances[0].currency, Currency::RUB());
+        assert_eq!(
+            balances[0].free.as_decimal(),
+            Decimal::new(80_000_000_001, 9)
+        );
+        assert_eq!(
+            balances[0].locked.as_decimal(),
+            Decimal::new(20_000_000_002, 9)
+        );
+        assert_eq!(
+            balances[0].total.as_decimal(),
+            Decimal::new(100_000_000_003, 9)
+        );
+        assert_eq!(balances[1].currency.code.as_str(), code.to_uppercase());
+        assert_eq!(balances[1].free.as_decimal(), Decimal::from(lot));
+        assert_eq!(balances[1].locked.as_decimal(), Decimal::from(lot));
+        assert_eq!(
+            balances[1].total.as_decimal(),
+            reports[0].signed_decimal_qty
+        );
+
+        for field in ["quantity", "blockedLots"] {
+            let mut changed = portfolio.clone();
+            changed["positions"][1][field]["nano"] = json!(4);
+            assert!(read(positions.clone(), changed).is_err());
+        }
+        let mut hidden = portfolio.clone();
+        hidden["positions"][1]["blockedLots"] = json!({"units":"0"});
+        assert!(read(positions.clone(), hidden).is_err());
+        let mut unknown = positions.clone();
+        unknown["blocked"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"currency":"usd","units":"1"}));
+        assert!(read(unknown, portfolio.clone()).is_err());
+        let mut flat = positions;
+        flat["money"].as_array_mut().unwrap().remove(0);
+        flat["blocked"].as_array_mut().unwrap().pop();
+        let mut rub = portfolio;
+        rub["positions"].as_array_mut().unwrap().remove(0);
+        let (balances, reports) = read(flat, rub).unwrap();
+        assert!(reports[0].quantity.is_zero());
+        assert_eq!(balances[1].total.as_decimal(), Decimal::ZERO);
+    }
+
     #[rstest::rstest]
     #[case("cny", "CNYRUB_TOM", 1, 1000)]
     #[case("kzt", "KZTRUB_TOM", 100, 10000)]

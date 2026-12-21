@@ -470,7 +470,24 @@ fn resolve_class_target(
     )?;
 
     if !command.order_init.reduce_only {
-        if command.order_init.order_side == OrderSide::Sell {
+        if command.order_init.order_side == OrderSide::Sell
+            && is_delivery(cache, command.instrument_id)
+        {
+            // Snapshot admission verifies the opening fill against the broker.
+            // Keep this a regular covered sale so it can be resized.
+            anyhow::ensure!(
+                cached.order_side() == OrderSide::Sell
+                    && cached.quantity() == command.order_init.quantity
+                    && cache.position(&target).is_some_and(|position| position
+                        .is_opposite_side(OrderSide::Sell)
+                        && position.quantity >= cached.quantity()
+                        && position.strategy_id == command.strategy_id
+                        && position.trader_id == command.trader_id
+                        && position.instrument_id == command.instrument_id
+                        && position.account_id == account),
+                "explicit delivery sale requires an owned long position"
+            );
+        } else if command.order_init.order_side == OrderSide::Sell {
             anyhow::ensure!(
                 matches!(
                     cache.instrument(&command.instrument_id),
@@ -503,7 +520,55 @@ fn resolve_class_target(
     Ok(Some(entry))
 }
 
+fn is_delivery(cache: &Cache, id: InstrumentId) -> bool {
+    matches!(
+        cache.instrument(&id),
+        Some(InstrumentAny::CurrencyPair(_) | InstrumentAny::Commodity(_))
+    )
+}
+
+fn delivery_sale_entry(
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    order: &OrderAny,
+    units: Decimal,
+) -> anyhow::Result<Option<OrderAny>> {
+    if order.is_reduce_only()
+        || order.order_side() != OrderSide::Sell
+        || !is_delivery(cache, order.instrument_id())
+    {
+        return Ok(None);
+    }
+    let strategy = order.strategy_id();
+    let target = nautilus_common::cache::netting_position_id(order.instrument_id(), strategy);
+    anyhow::ensure!(
+        !strategy.is_external()
+            && cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting
+            && cache
+                .position_id(&order.client_order_id())
+                .is_none_or(|id| *id == target)
+            && order.position_id().is_none_or(|id| id == target)
+            && cache
+                .position(&target)
+                .is_some_and(|p| p.signed_qty == units && units > Decimal::ZERO),
+        "delivery sale requires an owned netting position"
+    );
+    class_position_entry(order, cache, client, account, target).map(Some)
+}
+
 fn class_reduction_entry(
+    cached: &OrderAny,
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    target: PositionId,
+) -> anyhow::Result<OrderAny> {
+    anyhow::ensure!(cached.is_reduce_only(), "expected reduce-only class order");
+    class_position_entry(cached, cache, client, account, target)
+}
+
+fn class_position_entry(
     cached: &OrderAny,
     cache: &Cache,
     client: ClientId,
@@ -513,12 +578,11 @@ fn class_reduction_entry(
     let position = cache.position(&target).context("class target missing")?;
     let entry = cache.try_order_owned(&position.opening_order_id)?;
     anyhow::ensure!(
-        cached.is_reduce_only()
-            && (cached.order_side() == OrderSide::Sell
-                || matches!(
-                    cache.instrument(&cached.instrument_id()),
-                    Some(InstrumentAny::FuturesContract(_))
-                ))
+        (cached.order_side() == OrderSide::Sell
+            || matches!(
+                cache.instrument(&cached.instrument_id()),
+                Some(InstrumentAny::FuturesContract(_))
+            ))
             && position.is_opposite_side(cached.order_side())
             && position.trader_id == cached.trader_id()
             && position.strategy_id == cached.strategy_id()
@@ -3855,6 +3919,119 @@ mod tests {
         );
         drop(pending);
         assert!(probe().unwrap().is_some());
+    }
+
+    #[rstest::rstest]
+    #[case("cny")]
+    #[case("xau")]
+    fn covered_delivery_sale_keeps_its_native_order_flags(#[case] asset: &str) {
+        use nautilus_common::cache::netting_position_id;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::TradeId,
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            position::Position,
+            types::{Price, Quantity},
+        };
+
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.source = json!({"instrument":{"nominal":{"currency":asset,"units":"1"}}});
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::ONE,
+        };
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let instrument = live_instruments::definition(&verified, &book, None)
+            .unwrap()
+            .instrument;
+        let id = terms.instrument;
+        let client = ClientId::from("TBANK");
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache.add_client_account(client, account);
+        let make = |name: &str, side, qty: u64| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from(name))
+                .side(side)
+                .quantity(Quantity::from(qty))
+                .price(Price::from("100.00"))
+                .time_in_force(TimeInForce::Day)
+                .build()
+        };
+        let mut entry = make("entry", OrderSide::Buy, 20);
+        let strategy = entry.strategy_id();
+        let target = netting_position_id(id, strategy);
+        let sale = make("exit", OrderSide::Sell, 10);
+        let command = |order: &OrderAny| {
+            SubmitOrder::new(
+                order.trader_id(),
+                Some(client),
+                strategy,
+                id,
+                order.client_order_id(),
+                order.init_event().clone(),
+                None,
+                Some(target),
+                None,
+                UUID4::new(),
+                11.into(),
+                None,
+            )
+        };
+        cache
+            .add_order(sale.clone(), Some(target), Some(client), false)
+            .unwrap();
+        assert!(
+            resolve_class_target(&mut command(&sale), &sale, &cache, client, account, &[]).is_err()
+        );
+        assert!(delivery_sale_entry(&cache, client, account, &sale, Decimal::ZERO).is_err());
+        cache
+            .add_order(entry.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let submitted = TestOrderEventStubs::submitted(&entry, account);
+        cache.update_order(&submitted).unwrap();
+        entry.apply(submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&entry, account, VenueOrderId::from("V1"));
+        cache.update_order(&accepted).unwrap();
+        entry.apply(accepted).unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &entry,
+            &instrument,
+            Some(TradeId::from("T1")),
+            Some(target),
+            Some(Price::from("100.00")),
+            Some(Quantity::from(20)),
+            None,
+            Some("0.01 RUB".parse().unwrap()),
+            Some(14.into()),
+            Some(account),
+        );
+        cache.update_order(&fill).unwrap();
+        let position = Position::new(&instrument, fill.into());
+        cache.add_position(&position, OmsType::Netting).unwrap();
+        let units = Decimal::from(20);
+        let opening = delivery_sale_entry(&cache, client, account, &sale, units)
+            .unwrap()
+            .unwrap();
+        assert_eq!(opening.client_order_id(), entry.client_order_id());
+        assert!(delivery_sale_entry(&cache, client, account, &sale, units + Decimal::ONE).is_err());
+        assert!(
+            delivery_sale_entry(&cache, ClientId::from("OTHER"), account, &sale, units).is_err()
+        );
+        let oversized = make("oversized", OrderSide::Sell, 30);
+        assert!(delivery_sale_entry(&cache, client, account, &oversized, units).is_err());
+        let mut cmd = command(&sale);
+        assert!(
+            resolve_class_target(&mut cmd, &sale, &cache, client, account, &[])
+                .unwrap()
+                .is_none()
+        );
+        assert!(!cmd.order_init.reduce_only && cmd.position_id.is_none());
+        let prepared =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 12.into(), 10).unwrap();
+        assert!(prepared.reduction.is_none() && !prepared.opens_short());
     }
 
     #[rstest::rstest]

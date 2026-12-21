@@ -9,6 +9,7 @@ use crate::{
 };
 
 struct Snapshot {
+    delivery_entry: Option<OrderAny>,
     peers: Vec<OrderAny>,
     state: AccountState,
     balances: Vec<AccountBalance>,
@@ -69,7 +70,16 @@ impl Snapshot {
                 "futures sale or cover requires an owned netting position"
             );
         }
+        let delivery_entry = if cmd.order_init.order_side == OrderSide::Sell
+            && is_delivery(cache, cmd.instrument_id)
+        {
+            let order = cache.try_order_owned(&cmd.client_order_id)?;
+            delivery_sale_entry(cache, client, account, &order, units)?
+        } else {
+            None
+        };
         Ok(Self {
+            delivery_entry,
             peers,
             state: native
                 .last_event()
@@ -81,6 +91,10 @@ impl Snapshot {
 
     fn verify(&self, cut: &ClassCut) -> anyhow::Result<()> {
         cut.verify_evidence(&self.state)?;
+
+        if let Some(entry) = &self.delivery_entry {
+            verify_class_entry(entry, &cut.orders)?;
+        }
         anyhow::ensure!(
             cut.units == self.units
                 && cut.balances.len() == self.balances.len()
