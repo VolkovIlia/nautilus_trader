@@ -90,6 +90,7 @@ use self::{
     orders::{MatchingOrders, OtoCommand},
 };
 use crate::{
+    engine::position_id_for_order,
     matching::{MatchAction, OrderMatchingCore, RestingOrder},
     models::{
         fee::{FeeModel, FeeModelHandle},
@@ -6135,12 +6136,12 @@ impl OrderMatchingEngine {
             && order.parent_order_id().is_some()
         {
             let cache = self.cache.borrow();
-            return Ok((Self::position_id_for_order(&cache, order), None));
+            return Ok((position_id_for_order(&cache, order), None));
         }
 
         if oms_type == OmsType::Hedging && self.config.use_reduce_only && order.is_reduce_only() {
             let cache = self.cache.as_ref().borrow();
-            if let Some(position_id) = Self::position_id_for_order(&cache, order) {
+            if let Some(position_id) = position_id_for_order(&cache, order) {
                 let position = cache
                     .position(&position_id)
                     .map(|position| position.clone_without_events());
@@ -6186,7 +6187,7 @@ impl OrderMatchingEngine {
                 "No EXTERNAL NETTING position route for {}",
                 order.instrument_id(),
             );
-            return Ok(Self::position_id_for_order(&cache, order).or(position_id));
+            return Ok(position_id_for_order(&cache, order).or(position_id));
         }
 
         if oms_type == OmsType::Hedging
@@ -6203,7 +6204,7 @@ impl OrderMatchingEngine {
     }
 
     fn position_for_order_in_cache(&self, cache: &Cache, order: &OrderAny) -> Option<Position> {
-        if let Some(position_id) = Self::position_id_for_order(cache, order)
+        if let Some(position_id) = position_id_for_order(cache, order)
             .or_else(|| self.resolve_netting_position_id_for_order(cache, order))
         {
             return cache
@@ -6264,22 +6265,6 @@ impl OrderMatchingEngine {
         } else {
             self.oms_type
         }
-    }
-
-    fn position_id_for_order(cache: &Cache, order: &OrderAny) -> Option<PositionId> {
-        cache
-            .position_id(&order.client_order_id())
-            .copied()
-            .or_else(|| {
-                order
-                    .parent_order_id()
-                    .filter(|parent_id| {
-                        cache
-                            .order(parent_id)
-                            .is_some_and(|parent| parent.instrument_id() == order.instrument_id())
-                    })
-                    .and_then(|parent_id| cache.position_id(&parent_id).copied())
-            })
     }
 
     fn open_position_reduced_by_order(cache: &Cache, order: &OrderAny) -> Option<Position> {
@@ -6712,7 +6697,7 @@ impl OrderMatchingEngine {
     ) -> anyhow::Result<Decimal> {
         let position_id = position
             .map(|position| position.id)
-            .or_else(|| Self::position_id_for_order(cache, order))
+            .or_else(|| position_id_for_order(cache, order))
             .or_else(|| self.resolve_netting_position_id_for_order(cache, order));
 
         let cached_position = position_id.as_ref().and_then(|id| cache.position(id));
@@ -6778,7 +6763,7 @@ impl OrderMatchingEngine {
                 .or_else(|| {
                     let cache = cash_cache?;
                     let order = cache.order(&fill.client_order_id)?;
-                    Self::position_id_for_order(cache, &order)
+                    position_id_for_order(cache, &order)
                 })
                 .or(fill.position_id);
 
@@ -7192,7 +7177,7 @@ impl OrderMatchingEngine {
 
         let cache = self.cache.borrow();
         let position_id = position_id
-            .or_else(|| Self::position_id_for_order(&cache, order))
+            .or_else(|| position_id_for_order(&cache, order))
             .or_else(|| {
                 self.position_for_order_in_cache(&cache, order)
                     .map(|position| position.id)
@@ -7203,7 +7188,7 @@ impl OrderMatchingEngine {
             .filter(|id| {
                 cache.order(id).is_some_and(|linked| {
                     linked.strategy_id() == order.strategy_id()
-                        && Self::position_id_for_order(&cache, &linked).or_else(|| {
+                        && position_id_for_order(&cache, &linked).or_else(|| {
                             self.position_for_order_in_cache(&cache, &linked)
                                 .map(|position| position.id)
                         }) == position_id

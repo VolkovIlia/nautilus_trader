@@ -4527,12 +4527,16 @@ impl Cache {
         venue: &Venue,
         strategy_id: &StrategyId,
     ) {
-        let strategy_id = self
-            .positions
-            .get(position_id)
-            .map(|position| position.borrow().strategy_id)
-            .filter(StrategyId::is_external)
-            .unwrap_or(*strategy_id);
+        // A submission can be denied after its order link is cached.
+        // Match build_index: an existing position determines its own owner
+        // and venue, even when a different strategy requests the link.
+        let (strategy_id, venue) =
+            self.positions
+                .get(position_id)
+                .map_or((*strategy_id, *venue), |cell| {
+                    let position = cell.borrow();
+                    (position.strategy_id, position.instrument_id.venue)
+                });
 
         // Index: PositionId -> StrategyId
         self.index
@@ -4552,7 +4556,7 @@ impl Cache {
         // Index: Venue -> set[PositionId]
         self.index
             .venue_positions
-            .entry(*venue)
+            .entry(venue)
             .or_default()
             .insert(*position_id);
     }

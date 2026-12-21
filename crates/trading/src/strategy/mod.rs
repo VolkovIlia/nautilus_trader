@@ -383,6 +383,7 @@ pub trait Strategy: DataActor {
             .borrow()
             .try_order_owned(&client_order_id)
             .map_err(|e| anyhow::anyhow!("Cannot modify order: {e}"))?;
+        check_order_owner(&order, trader_id, strategy_id)?;
 
         let mut updating = false;
 
@@ -512,6 +513,7 @@ pub trait Strategy: DataActor {
         let instrument_id = orders[0].instrument_id();
 
         for (order, (_, quantity, price, trigger_price)) in orders.iter().zip(updates.iter()) {
+            check_order_owner(order, trader_id, strategy_id)?;
             if order.instrument_id() != instrument_id {
                 anyhow::bail!(
                     "Cannot batch modify orders for different instruments: {} vs {}",
@@ -649,6 +651,7 @@ pub trait Strategy: DataActor {
             .borrow()
             .try_order_owned(&client_order_id)
             .map_err(|e| anyhow::anyhow!("Cannot cancel order: {e}"))?;
+        check_order_owner(&order, trader_id, strategy_id)?;
 
         let command_id = UUID4::new();
 
@@ -739,6 +742,7 @@ pub trait Strategy: DataActor {
         let instrument_id = orders[0].instrument_id();
 
         for order in &orders {
+            check_order_owner(order, trader_id, strategy_id)?;
             if order.instrument_id() != instrument_id {
                 anyhow::bail!(
                     "Cannot batch cancel orders for different instruments: {} vs {}",
@@ -2848,6 +2852,19 @@ fn has_trigger_price(order_type: OrderType) -> bool {
             order_type,
             OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
         )
+}
+
+fn check_order_owner(
+    order: &OrderAny,
+    trader: TraderId,
+    strategy: StrategyId,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        order.trader_id() == trader && order.strategy_id() == strategy,
+        "Order {} does not belong to trader {trader} and strategy {strategy}",
+        order.client_order_id()
+    );
+    Ok(())
 }
 
 fn required_account_id(order: &OrderAny, operation: &str) -> anyhow::Result<AccountId> {
@@ -6862,6 +6879,69 @@ mod tests {
             format!("Cannot modify order: {ORDER_NOT_FOUND}: {missing_id}")
         );
         assert!(risk_messages.get_messages().is_empty());
+    }
+
+    #[rstest]
+    fn test_foreign_order_command_preserves_pending_state(
+        #[values(false, true)] modify: bool,
+        #[values(false, true)] batch: bool,
+        #[values(false, true)] other_trader: bool,
+    ) {
+        let mut strategy = create_test_strategy();
+        register_strategy(&mut strategy);
+        let own = make_accepted_limit_order("O-OWN");
+        let mut foreign = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(if other_trader {
+                TraderId::from("OTHER-002")
+            } else {
+                own.trader_id()
+            })
+            .strategy_id(if other_trader {
+                own.strategy_id()
+            } else {
+                StrategyId::from("OTHER-002")
+            })
+            .instrument_id(own.instrument_id())
+            .client_order_id(ClientOrderId::from("O-FOREIGN"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.0"))
+            .price(Price::from("50000.0"))
+            .build();
+        let account = own.account_id().unwrap();
+        foreign
+            .apply(TestOrderEventStubs::submitted(&foreign, account))
+            .unwrap();
+        foreign
+            .apply(TestOrderEventStubs::accepted(
+                &foreign,
+                account,
+                VenueOrderId::from("V-FOREIGN"),
+            ))
+            .unwrap();
+        add_order_to_cache(&strategy, &own);
+        add_order_to_cache(&strategy, &foreign);
+        let ids = vec![own.client_order_id(), foreign.client_order_id()];
+        let price = Some(Price::from("51000.0"));
+        let result = match (modify, batch) {
+            (false, false) => strategy.cancel_order(foreign.client_order_id(), None, None),
+            (false, true) => strategy.cancel_orders(ids, None, None),
+            (true, false) => {
+                strategy.modify_order(foreign.client_order_id(), None, price, None, None, None)
+            }
+            (true, true) => strategy.modify_orders(
+                ids.into_iter().map(|id| (id, None, price, None)).collect(),
+                None,
+                None,
+            ),
+        };
+        assert!(result.unwrap_err().to_string().contains("does not belong"));
+        let cache_rc = strategy.core.cache_rc();
+        let cache = cache_rc.borrow();
+        for order in [own, foreign] {
+            let cached = cache.order(&order.client_order_id()).unwrap();
+            assert_eq!(cached.status(), OrderStatus::Accepted);
+            assert_eq!(cached.events_ref(), order.events_ref());
+        }
     }
 
     #[rstest]

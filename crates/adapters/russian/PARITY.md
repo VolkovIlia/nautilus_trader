@@ -1298,6 +1298,20 @@ order produced by OrderEmulator. Unavailable execution streams still
 block submission. The broker adapter can impose additional reconciliation
 requirements.
 
+For HEDGING, ExecutionEngine also checks the position before dispatch
+during active trading. An existing position must belong to the same
+trader, strategy, execution account and instrument. The check covers
+explicit position IDs, cached order links and links inherited from a
+parent on the same instrument. A conflict on one leg denies the entire
+list before the execution client receives it. An unused custom position
+ID can still start a new hedging cycle. Linking an order to an existing
+position leaves the position's strategy and venue unchanged in the cache,
+including when execution denies the request.
+
+The Rust and Python Strategy APIs check both trader and strategy IDs
+before modifying or canceling an order. For batch commands, every order
+must pass this check before the first pending event is applied.
+
 ### DAY limits across mixed replay and cash execution
 
 For standalone DAY orders, the same Rust or Python strategy can omit the

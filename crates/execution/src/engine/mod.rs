@@ -99,7 +99,7 @@ use nautilus_model::{
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
-        TradeId, Venue, VenueOrderId,
+        TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
     orderbook::own::{OwnBookOrder, OwnOrderBook, should_handle_own_book_order},
@@ -181,6 +181,24 @@ impl Debug for ExecutionEngine {
             .field("client_count", &self.clients.len())
             .finish()
     }
+}
+
+// Use the same position link at dispatch and matching. A child can inherit
+// a same-instrument parent's position before it has a link of its own.
+pub(crate) fn position_id_for_order(cache: &Cache, order: &OrderAny) -> Option<PositionId> {
+    cache
+        .position_id(&order.client_order_id())
+        .copied()
+        .or_else(|| {
+            order
+                .parent_order_id()
+                .filter(|parent_id| {
+                    cache
+                        .order(parent_id)
+                        .is_some_and(|parent| parent.instrument_id() == order.instrument_id())
+                })
+                .and_then(|parent_id| cache.position_id(&parent_id).copied())
+        })
 }
 
 // A settled frame can represent multiple closes. Compare the expanded trades
@@ -5695,7 +5713,9 @@ impl ExecutionEngine {
         }
 
         if let Some(reason) = self.check_position_id_against_oms(
+            std::slice::from_ref(&order),
             cmd.instrument_id,
+            cmd.trader_id,
             cmd.strategy_id,
             cmd.position_id,
             client,
@@ -5851,7 +5871,9 @@ impl ExecutionEngine {
         }
 
         if let Some(reason) = self.check_position_id_against_oms(
+            &orders,
             cmd.instrument_id,
+            cmd.trader_id,
             cmd.strategy_id,
             cmd.position_id,
             client,
@@ -7058,17 +7080,56 @@ impl ExecutionEngine {
 
     fn check_position_id_against_oms(
         &self,
+        orders: &[OrderAny],
         instrument_id: InstrumentId,
+        trader_id: TraderId,
         strategy_id: StrategyId,
         position_id: Option<PositionId>,
         client: &dyn ExecutionClient,
     ) -> Option<OrderDeniedReason> {
-        let position_id = position_id?;
         let cache = self.cache.borrow();
-        if cache.resolve_oms_type(strategy_id, Some(client.client_id())) != OmsType::Netting {
-            return None;
+        let oms = cache.resolve_oms_type(strategy_id, Some(client.client_id()));
+
+        if oms == OmsType::Hedging {
+            // A custom ID may start a new cycle. Once a position exists,
+            // both the request and the cached order must belong to its owner.
+            for order in orders {
+                let linked = position_id_for_order(&cache, order);
+                let Some(target) = position_id.or(linked) else {
+                    continue;
+                };
+
+                if linked.is_some_and(|id| id != target) {
+                    return Some(OrderDeniedReason::InvalidPositionId {
+                        position_id: target,
+                        detail: "conflicts with the cached order position".to_string(),
+                    });
+                }
+                let Some(position) = cache.position_ref(&target) else {
+                    continue;
+                };
+
+                if position.instrument_id != order.instrument_id()
+                    || (position_id.is_some() && position.instrument_id != instrument_id)
+                    || position.account_id != client.account_id()
+                    || position.strategy_id != strategy_id
+                    || position.trader_id != trader_id
+                    || order.strategy_id() != strategy_id
+                    || order.trader_id() != trader_id
+                    || cache.oms_type(&target) != Some(OmsType::Hedging)
+                {
+                    return Some(OrderDeniedReason::InvalidPositionId {
+                        position_id: target,
+                        detail: "HEDGING position ownership or instrument mismatch".to_string(),
+                    });
+                }
+            }
         }
 
+        if oms != OmsType::Netting {
+            return None;
+        }
+        let position_id = position_id?;
         let expected = netting_position_id(instrument_id, strategy_id);
         if position_id == expected {
             if strategy_id.is_external()

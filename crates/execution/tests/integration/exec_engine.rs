@@ -2200,6 +2200,182 @@ fn test_counters_increment_and_reset(mut execution_engine: ExecutionEngine) {
     assert_eq!(execution_engine.report_count(), 0);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum HedgeTarget {
+    Owned,
+    OtherStrategy,
+    OtherTrader,
+    OtherInstrument,
+    OtherAccount,
+    OtherOms,
+    ConflictingLink,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum HedgeLink {
+    Explicit,
+    Cached,
+    Parent,
+}
+
+#[rstest]
+#[case::owned(HedgeTarget::Owned)]
+#[case::strategy(HedgeTarget::OtherStrategy)]
+#[case::trader(HedgeTarget::OtherTrader)]
+#[case::instrument(HedgeTarget::OtherInstrument)]
+#[case::account(HedgeTarget::OtherAccount)]
+#[case::oms(HedgeTarget::OtherOms)]
+#[case::conflict(HedgeTarget::ConflictingLink)]
+fn test_hedging_submission_owner(
+    mut execution_engine: ExecutionEngine,
+    #[case] target: HedgeTarget,
+    #[values(false, true)] list: bool,
+    #[values(HedgeLink::Explicit, HedgeLink::Cached, HedgeLink::Parent)] source: HedgeLink,
+) {
+    let position = stub_position_long(audusd_sim());
+    let client_id = ClientId::from("STUB");
+    let account = if matches!(target, HedgeTarget::OtherAccount) {
+        AccountId::from("OTHER-002")
+    } else {
+        position.account_id
+    };
+    let client = StubExecutionClient::new(
+        client_id,
+        account,
+        Venue::test_default(),
+        OmsType::Hedging,
+        None,
+    );
+    let submitted = client.submitted_order_ids();
+    execution_engine.register_client(Box::new(client)).unwrap();
+    let trader = if matches!(target, HedgeTarget::OtherTrader) {
+        TraderId::from("OTHER-002")
+    } else {
+        position.trader_id
+    };
+    let strategy = if matches!(target, HedgeTarget::OtherStrategy) {
+        StrategyId::from("OTHER-002")
+    } else {
+        position.strategy_id
+    };
+    let instrument = if matches!(target, HedgeTarget::OtherInstrument) {
+        gbpusd_sim().id
+    } else {
+        position.instrument_id
+    };
+    let oms = if matches!(target, HedgeTarget::OtherOms) {
+        OmsType::Netting
+    } else {
+        OmsType::Hedging
+    };
+    let mut orders = Vec::new();
+    {
+        let mut cache = execution_engine.cache().borrow_mut();
+        cache.add_instrument(audusd_sim().into()).unwrap();
+        cache.add_instrument(gbpusd_sim().into()).unwrap();
+        cache.add_position(&position, oms).unwrap();
+
+        let parent = ClientOrderId::from("O-PARENT");
+
+        if matches!(source, HedgeLink::Parent) {
+            let entry = OrderTestBuilder::new(OrderType::Market)
+                .client_order_id(parent)
+                .instrument_id(instrument)
+                .strategy_id(position.strategy_id)
+                .trader_id(position.trader_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(1))
+                .build();
+            cache
+                .add_order(entry, Some(position.id), Some(client_id), false)
+                .unwrap();
+        }
+
+        for index in 0..if list { 2 } else { 1 } {
+            // The final leg alone carries the cached or inherited link.
+            let last = !list || index == 1;
+            let mut builder = OrderTestBuilder::new(OrderType::Market);
+            if last && matches!(source, HedgeLink::Parent) {
+                builder.parent_order_id(parent);
+            }
+            let order = builder
+                .trader_id(trader)
+                .strategy_id(strategy)
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::new(format!("O-EXIT-{index}")))
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from(1))
+                .reduce_only(true)
+                .build();
+            let link = (last
+                && (matches!(source, HedgeLink::Cached)
+                    || matches!(
+                        (source, target),
+                        (HedgeLink::Explicit, HedgeTarget::ConflictingLink)
+                    )))
+            .then_some(position.id);
+            cache
+                .add_order(order.clone(), link, Some(client_id), false)
+                .unwrap();
+            orders.push(order);
+        }
+    }
+    let explicit = if matches!(target, HedgeTarget::ConflictingLink) {
+        Some(PositionId::from("OTHER-TARGET"))
+    } else {
+        matches!(source, HedgeLink::Explicit).then_some(position.id)
+    };
+    let ids: Vec<_> = orders.iter().map(|order| order.client_order_id()).collect();
+    let command = if list {
+        TradingCommand::SubmitOrderList(SubmitOrderList::new(
+            trader,
+            Some(client_id),
+            strategy,
+            OrderList::new(
+                OrderListId::from("L-EXIT"),
+                instrument,
+                strategy,
+                ids.clone(),
+                UnixNanos::default(),
+            ),
+            orders
+                .iter()
+                .map(|order| order.init_event().clone())
+                .collect(),
+            None,
+            explicit,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+    } else {
+        TradingCommand::SubmitOrder(SubmitOrder::from_order(
+            &orders[0],
+            trader,
+            Some(client_id),
+            explicit,
+            UUID4::new(),
+            UnixNanos::default(),
+        ))
+    };
+    execution_engine.execute(command);
+
+    if matches!(target, HedgeTarget::Owned) {
+        assert_eq!(*submitted.borrow(), ids);
+    } else {
+        assert!(submitted.borrow().is_empty());
+        let cache = execution_engine.cache().borrow();
+        for id in ids {
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Denied);
+            assert!(
+                matches!(order.last_event(), OrderEventAny::Denied(denied) if denied.reason.starts_with("INVALID_POSITION_ID:"))
+            );
+        }
+    }
+}
+
 #[rstest]
 fn test_submit_order_denied_with_custom_position_id_under_netting(
     mut execution_engine: ExecutionEngine,

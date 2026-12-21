@@ -4568,9 +4568,103 @@ def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: b
         engine.dispose()
 
 
+class _WorkingLimit(Strategy):
+    instrument_id: InstrumentId
+    order_id: ClientOrderId
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.ts_event != 1000:
+            return
+
+        order = self.order_factory.limit(
+            instrument_id=self.instrument_id,
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_int(20),
+            price=Price.from_str("99.00"),
+            time_in_force=TimeInForce.DAY,
+        )
+        self.order_id = order.client_order_id
+        self.submit_order(order, client_id=ClientId("MOEX"))
+
+
+@pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
+@pytest.mark.parametrize("modify", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_cash_order_commands_require_owner(oms_type: OmsType, modify: bool, batch: bool) -> None:
+    """
+    Reject the whole request before any local pending event or broker dispatch.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=oms_type,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_decimal_exact(Decimal(5000), rub)],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        strategies = []
+
+        for tag in ("001", "002"):
+            strategy = _WorkingLimit(
+                StrategyConfig(strategy_id=StrategyId(f"Limit-{tag}"), order_id_tag=tag),
+            )
+
+            strategy.instrument_id = equity.id
+            engine.add_strategy(strategy)
+            strategies.append(strategy)
+        size = Quantity.from_int(100)
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.99"),
+                    Price.from_str("100.00"),
+                    size,
+                    size,
+                    1000,
+                    1000,
+                ),
+            ],
+        )
+        engine.run(streaming=True)
+        owner, other = strategies
+        before = {o.client_order_id: o.events() for o in engine.cache.orders()}
+        assert len(before) == 2
+        price = Price.from_str("99.50")
+        ids = [other.order_id, owner.order_id]
+
+        def send_command() -> None:
+            if modify and batch:
+                other.modify_orders([(oid, None, price, None) for oid in ids])
+            elif modify:
+                other.modify_order(owner.order_id, price=price)
+            elif batch:
+                other.cancel_orders(ids)
+            else:
+                other.cancel_order(owner.order_id)
+
+        with pytest.raises(RuntimeError, match="does not belong"):
+            send_command()
+
+        for order in engine.cache.orders():
+            assert order.status == OrderStatus.ACCEPTED
+            assert order.events() == before[order.client_order_id]
+    finally:
+        engine.dispose()
+
+
 class _ReducingExit(Strategy):
     instrument_id: InstrumentId
     owner: bool
+    exit_list: bool
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.instrument_id)
@@ -4582,6 +4676,19 @@ class _ReducingExit(Strategy):
             return
 
         position_id = None if opening else self.cache.positions_open()[0].id
+        if self.exit_list and not opening:
+            exits = [
+                self.order_factory.market(
+                    instrument_id=self.instrument_id,
+                    order_side=OrderSide.SELL,
+                    quantity=Quantity.from_int(10),
+                    reduce_only=True,
+                )
+                for _ in range(2)
+            ]
+            self.submit_order_list(exits, position_id=position_id, client_id=ClientId("MOEX"))
+            return
+
         order = self.order_factory.market(
             instrument_id=self.instrument_id,
             order_side=OrderSide.BUY if opening else OrderSide.SELL,
@@ -4592,9 +4699,17 @@ class _ReducingExit(Strategy):
 
 
 @pytest.mark.parametrize("oms_type", [OmsType.NETTING, OmsType.HEDGING])
-def test_reducing_exit_requires_position_owner(oms_type: OmsType) -> None:
+@pytest.mark.parametrize(
+    ("state", "exit_list"),
+    [(TradingState.REDUCING, False), (TradingState.ACTIVE, False), (TradingState.ACTIVE, True)],
+)
+def test_reducing_exit_requires_position_owner(
+    oms_type: OmsType,
+    state: TradingState,
+    exit_list: bool,
+) -> None:
     """
-    Reject a foreign exit and let the owner close the same position in reducing mode.
+    Reject a foreign exit and let the owner close the same position.
     """
     _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
     rub = Currency.from_str("RUB")
@@ -4615,6 +4730,7 @@ def test_reducing_exit_requires_position_owner(oms_type: OmsType) -> None:
                 StrategyConfig(strategy_id=StrategyId(f"Exit-{tag}"), order_id_tag=tag),
             )
 
+            strategy.exit_list = exit_list
             strategy.owner = tag == "001"
             strategy.instrument_id = equity.id
             engine.add_strategy(strategy)
@@ -4637,18 +4753,21 @@ def test_reducing_exit_requires_position_owner(oms_type: OmsType) -> None:
             engine.run(streaming=ts != 3000)
             engine.clear_data()
             if ts == 1000:
-                engine.set_trading_state(TradingState.REDUCING)
+                engine.set_trading_state(state)
 
             if ts == 2000:
                 (position,) = engine.cache.positions_open()
                 assert position.strategy_id == StrategyId("Exit-001")
+                assert engine.cache.strategy_id_for_position(position.id) == position.strategy_id
+                assert not engine.cache.positions_open(strategy_id=StrategyId("Exit-002"))
                 assert position.quantity == Quantity.from_int(20)
-                (denied,) = (o for o in engine.cache.orders() if o.status == OrderStatus.DENIED)
-                assert denied.strategy_id == StrategyId("Exit-002")
-        assert engine.trading_state == TradingState.REDUCING
+                denied = [o for o in engine.cache.orders() if o.status == OrderStatus.DENIED]
+                assert len(denied) == (2 if exit_list else 1)
+                assert all(o.strategy_id == StrategyId("Exit-002") for o in denied)
+        assert engine.trading_state == state
         assert not engine.cache.positions_open()
         fills = [o for o in engine.cache.orders() if o.status == OrderStatus.FILLED]
-        assert len(fills) == 2
+        assert len(fills) == (3 if exit_list else 2)
         assert all(o.strategy_id == StrategyId("Exit-001") for o in fills)
     finally:
         engine.dispose()

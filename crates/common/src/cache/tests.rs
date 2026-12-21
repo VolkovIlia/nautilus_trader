@@ -4695,16 +4695,14 @@ fn test_cache_orders_filters_legacy_order_position_without_backing_order(audusd_
 }
 
 #[rstest]
-#[case::external_add_order(true, StrategyId::external(), StrategyId::external())]
-#[case::external_add_position_id(false, StrategyId::external(), StrategyId::external())]
-#[case::other_add_order(true, StrategyId::from("OTHER-001"), StrategyId::test_default())]
-#[case::other_add_position_id(false, StrategyId::from("OTHER-001"), StrategyId::test_default())]
-fn test_index_position_preserves_external_owner(
+#[case::external(StrategyId::external())]
+#[case::managed(StrategyId::from("OTHER-001"))]
+fn test_position_link_preserves_owner_across_rebuild(
     mut cache: Cache,
     audusd_sim: CurrencyPair,
-    #[case] index_with_order: bool,
     #[case] owner_strategy_id: StrategyId,
-    #[case] expected_strategy_id: StrategyId,
+    #[values(false, true)] index_with_order: bool,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms: OmsType,
 ) {
     let instrument: InstrumentAny = audusd_sim.into();
     let open_order = OrderTestBuilder::new(OrderType::Market)
@@ -4727,7 +4725,7 @@ fn test_index_position_preserves_external_owner(
         None,
     );
     let position = Position::new(&instrument, fill.into());
-    cache.add_position(&position, OmsType::Netting).unwrap();
+    cache.add_position(&position, oms).unwrap();
     let order = OrderTestBuilder::new(OrderType::Market)
         .instrument_id(instrument.id())
         .client_order_id(ClientOrderId::from("STRATEGY-REDUCE"))
@@ -4756,30 +4754,31 @@ fn test_index_position_preserves_external_owner(
             .unwrap();
     }
 
-    assert_eq!(
-        cache.position_id(&order.client_order_id()),
-        Some(&position.id)
-    );
-    assert_eq!(
-        cache.strategy_id_for_position(&position.id),
-        Some(&expected_strategy_id)
-    );
-    assert_eq!(
-        cache.position_ids(None, None, Some(&owner_strategy_id), None),
-        AHashSet::from_iter([position.id])
-    );
-    assert_eq!(
-        cache.position_ids(None, None, Some(&order.strategy_id()), None),
-        if expected_strategy_id == order.strategy_id() {
+    let verify_owner = |cache: &Cache| {
+        assert_eq!(
+            cache.position_id(&order.client_order_id()),
+            Some(&position.id)
+        );
+        assert_eq!(
+            cache.strategy_id_for_position(&position.id),
+            Some(&owner_strategy_id)
+        );
+        assert_eq!(
+            cache.position_ids(None, None, Some(&owner_strategy_id), None),
             AHashSet::from_iter([position.id])
-        } else {
+        );
+        assert_eq!(
+            cache.position_ids(None, None, Some(&order.strategy_id()), None),
             AHashSet::new()
-        }
-    );
-    assert_eq!(
-        serde_json::to_value(&*cache.position(&position.id).unwrap()).unwrap(),
-        serde_json::to_value(&position).unwrap()
-    );
+        );
+        assert_eq!(
+            serde_json::to_value(&*cache.position(&position.id).unwrap()).unwrap(),
+            serde_json::to_value(&position).unwrap()
+        );
+    };
+    verify_owner(&cache);
+    cache.build_index();
+    verify_owner(&cache);
 }
 
 #[rstest]
