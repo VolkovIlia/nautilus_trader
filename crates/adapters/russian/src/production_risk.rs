@@ -56,7 +56,7 @@ pub struct ProductionCashRisk {
 pub struct CashExposureLimits {
     /// Maximum estimated debit, including accrued interest and commission.
     pub max_purchase_rub_nanos: i128,
-    /// Maximum marked securities plus dirty consideration of the proposed order.
+    /// Maximum marked holdings plus dirty consideration of all proposed buys.
     pub max_gross_exposure_rub_nanos: i128,
 }
 
@@ -69,6 +69,33 @@ impl CashExposureLimits {
             self.max_purchase_rub_nanos > 0 && self.max_gross_exposure_rub_nanos > 0,
             "nonpositive production cash exposure limit"
         );
+        Ok(())
+    }
+
+    pub(crate) fn check_purchases<'a>(
+        &self,
+        snapshot: &AccountObservation,
+        purchases: impl IntoIterator<Item = &'a PurchaseCost>,
+    ) -> anyhow::Result<()> {
+        let mut gross = snapshot
+            .reported_cash_exposure_rub_nanos
+            .filter(|amount| *amount >= 0)
+            .context("missing reconciled production securities valuation")?;
+
+        for cost in purchases {
+            gross = gross
+                .checked_add(
+                    cost.debit
+                        .checked_sub(cost.fee)
+                        .context("purchase fee overflow")?,
+                )
+                .context("gross exposure overflow")?;
+            anyhow::ensure!(
+                cost.debit <= self.max_purchase_rub_nanos
+                    && gross <= self.max_gross_exposure_rub_nanos,
+                "production purchase or gross exposure limit exceeded"
+            );
+        }
         Ok(())
     }
 }
@@ -226,21 +253,7 @@ impl ProductionAdmissionRisk {
         self.profile.check_equity(snapshot, fee)?;
 
         if let Some(limits) = self.exposure {
-            let marked = snapshot
-                .reported_cash_exposure_rub_nanos
-                .context("missing reconciled production securities valuation")?;
-            anyhow::ensure!(
-                estimate.debit <= limits.max_purchase_rub_nanos
-                    && budget
-                        .peers
-                        .iter()
-                        .all(|peer| peer.debit <= limits.max_purchase_rub_nanos)
-                    && marked >= 0
-                    && marked
-                        .checked_add(debit - fee)
-                        .is_some_and(|gross| gross <= limits.max_gross_exposure_rub_nanos),
-                "production purchase or gross exposure limit exceeded"
-            );
+            limits.check_purchases(snapshot, std::iter::once(estimate).chain(&budget.peers))?;
         }
         Ok(())
     }
@@ -693,6 +706,31 @@ pub(crate) mod tests {
                 .verify_working_scope(&pending, &pair.snapshots, None)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    fn delivery_purchases_share_marked_exposure_and_charge_fees_per_debit() {
+        let (_, mut snapshot, _) = setup();
+        let cost = |debit, fee| PurchaseCost {
+            request: UUID4::new(),
+            debit,
+            fee,
+        };
+        let buys = [cost(101, 1), cost(202, 2)];
+        let mut limits = CashExposureLimits {
+            max_purchase_rub_nanos: 202,
+            max_gross_exposure_rub_nanos: 700,
+        };
+        snapshot.reported_cash_exposure_rub_nanos = Some(400);
+        limits.check_purchases(&snapshot, &buys).unwrap();
+        limits.max_purchase_rub_nanos = 201;
+        assert!(limits.check_purchases(&snapshot, &buys).is_err());
+        limits.max_purchase_rub_nanos = 202;
+
+        for mark in [None, Some(401), Some(-1), Some(i128::MAX)] {
+            snapshot.reported_cash_exposure_rub_nanos = mark;
+            assert!(limits.check_purchases(&snapshot, &buys).is_err());
+        }
     }
 
     #[rstest::rstest]

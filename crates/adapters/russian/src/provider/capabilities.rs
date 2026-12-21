@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
+    enums::OrderSide,
     identifiers::{AccountId, ClientOrderId, InstrumentId},
     instruments::InstrumentAny,
     types::Currency,
@@ -20,6 +21,7 @@ use crate::{
     market::TradingStatus,
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{OrderFunding, ProductionOrderPreview, ProductionOrderPreviewRequest},
+    production_risk::{CashExposureLimits, PurchaseCost},
     reconciliation,
     risk::reported_limits,
     tbank::{Environment, TBankClient},
@@ -232,6 +234,27 @@ impl TBankClient {
         requests: &[ProductionOrderPreviewRequest],
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        self.preview_delivery_orders_with_limits(account, provider, requests, max_age_ns, None)
+            .await
+    }
+
+    /// Check delivery estimates against a shared RUB budget and optional exposure limits.
+    /// Pending sales cannot offset marked inventory or finance purchases.
+    ///
+    /// # Errors
+    /// Returns an error if a limit is invalid, a required valuation is missing,
+    /// a purchase exceeds a limit or a delivery preview check fails.
+    pub async fn preview_delivery_orders_with_limits(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+        limits: Option<CashExposureLimits>,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        if let Some(limits) = limits {
+            limits.validate()?;
+        }
         let id = self.scoped_account(account)?;
         provider.check_position_scope()?;
         anyhow::ensure!(
@@ -322,6 +345,7 @@ impl TBankClient {
             );
             let mut cash = withdrawal.verify_delivery_cash(&before, &after, end, max_age_ns)?;
             let mut previews = Vec::new();
+            let mut purchases = Vec::new();
 
             for ((request, status), (order, preview, terms_id)) in
                 requests.iter().zip(statuses).zip(estimates)
@@ -340,7 +364,17 @@ impl TBankClient {
                     .context("missing delivery position report")?;
                 cash =
                     preview.verify_delivery_coverage(&order, cash, position.signed_decimal_qty)?;
+                if limits.is_some() && order.side() == OrderSide::Buy {
+                    purchases.push(PurchaseCost::new(&order, &preview)?);
+                }
                 previews.push(preview);
+            }
+
+            if let Some(limits) = limits
+                && !purchases.is_empty()
+            {
+                limits.check_purchases(&before, &purchases)?;
+                limits.check_purchases(&after, &purchases)?;
             }
             Ok(previews)
         })

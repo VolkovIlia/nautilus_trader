@@ -3312,6 +3312,17 @@ estimates = await client.preview_delivery_orders(
 )
 ```
 
+For a limited preview, pass `exposure_limits_json` to Python's
+`preview_delivery_orders` or use Rust's `preview_delivery_orders_with_limits`
+with `Some(CashExposureLimits)`. Both fields use billionths of a ruble.
+`max_purchase_rub_nanos` caps each debit including the commission.
+`max_gross_exposure_rub_nanos` caps marked holdings plus principal across
+all buys. Each of the two broker observations must pass independently.
+The valuation includes locked delivery units, reconciles currency and metal
+marks against the broker's RUB totals, and excludes settlement RUB. Proposed
+sales do not reduce exposure. A missing mark for a held asset prevents a
+limited purchase preview. These estimates do not enable production trading.
+
 For a native sandbox order list on one instrument, the class execution
 client checks the remaining list before each dispatch. This includes
 currency, metal and option limits. It checks aggregate cash, fees and

@@ -371,6 +371,7 @@ class TBankHistoryClient:
         requests: typing.Sequence[tuple[model.InstrumentId, model.OrderSide, int, model.Price]],
         *,
         max_age_ns: int = ...,
+        exposure_limits_json: str | None = None,
     ) -> typing.Awaitable[list[TBankOrderPreview]]: ...
     def instrument_capabilities(
         self,

@@ -1622,6 +1622,16 @@ async def test_delivery_orders_check_entire_selection_before_broker_io() -> None
     sell = (cny, OrderSide.SELL, 1, Price.from_str("12.3800"))
     invalid = (kzt, OrderSide.BUY, 0, Price.from_str("14.0000"))
 
+    with pytest.raises(ValueError, match="invalid production cash exposure limits"):
+        await client.preview_delivery_orders(provider, "account", [buy], exposure_limits_json="{}")
+    limits = {"max_purchase_rub_nanos": 0, "max_gross_exposure_rub_nanos": 1}
+    with pytest.raises(RuntimeError, match="nonpositive production cash exposure"):
+        await client.preview_delivery_orders(
+            provider,
+            "account",
+            [buy],
+            exposure_limits_json=json.dumps(limits),
+        )
     with pytest.raises(RuntimeError, match="empty delivery"):
         await client.preview_delivery_orders(provider, "account", [])
     with pytest.raises(RuntimeError, match="duplicate snapshot"):

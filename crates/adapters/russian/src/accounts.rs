@@ -101,7 +101,7 @@ pub struct AccountObservation {
     // Only the explicit RUB ticker identifies a settlement wallet. Preserve
     // its UID and monetary block independently of the Positions snapshot.
     pub(crate) portfolio_rub: Option<(String, i128)>,
-    /// Reconciled long-only securities value across the entire RUB cash account.
+    /// Reconciled long-only securities and delivery assets, excluding settlement RUB.
     pub reported_cash_exposure_rub_nanos: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
     pub(crate) bond_marks: HashMap<InstrumentId, BondMarkAmounts>,
@@ -253,11 +253,40 @@ fn bond_marks(
     (clean_total == exposure || dirty_total == exposure).then_some(marks)
 }
 
+// Portfolio prices are RUB per custody unit. The exchange quote nominal
+// applies to order prices only. An absent mark must not turn a holding into cash.
+fn delivery_mark(row: &PortfolioRow, item: &VerifiedInstrument, quantity: Decimal) -> Option<i128> {
+    if quantity.is_zero() {
+        return Some(0);
+    }
+
+    if row.ticker != item.manifest.ticker
+        || row.blocked
+        || !quantity.is_integer()
+        || quantity.is_sign_negative()
+    {
+        return None;
+    }
+    let price = serde_json::from_value::<WireMoney>(row.current_price.clone()?)
+        .ok()?
+        .exact()
+        .ok()?;
+
+    if price.currency != Currency::RUB() || price.amount_nanos <= 0 {
+        return None;
+    }
+    price
+        .amount_nanos
+        .checked_mul(i128::try_from(quantity).ok()?)
+}
+
 impl CashValuation {
     fn exposure(
         self,
         account: &AccountObservation,
         by_uid: &HashMap<&str, &VerifiedInstrument>,
+        verified: &[VerifiedInstrument],
+        delivery: Option<i128>,
     ) -> Option<i128> {
         fn rub(value: WireMoney) -> Option<i128> {
             let money = value.exact().ok()?;
@@ -307,19 +336,30 @@ impl CashValuation {
             }
             marked = marked.checked_add(amount)?;
         }
+        let delivery = delivery?;
+        let has_delivery = verified
+            .iter()
+            .any(|item| item.manifest.family == InstrumentFamily::Currency);
+
+        if has_delivery {
+            account.delivery_positions(verified).ok()?;
+            account.delivery_rub_balance().ok()?;
+        }
         let wallet = account
             .money
             .iter()
             .chain(&account.blocked_money)
+            .filter(|money| !has_delivery || money.currency == Currency::RUB())
             .try_fold(0_i128, |sum, money| {
                 if money.currency != Currency::RUB() || money.amount_nanos < 0 {
                     return None;
                 }
                 sum.checked_add(money.amount_nanos)
             })?;
+        marked = marked.checked_add(delivery)?;
         let equity = account.reported_portfolio_value.as_ref()?;
         (equity.currency == Currency::RUB()
-            && rub(self.total_amount_currencies)? == wallet
+            && rub(self.total_amount_currencies)? == wallet.checked_add(delivery)?
             && marked.checked_add(wallet)? == equity.amount_nanos)
             .then_some(marked)
     }
@@ -680,6 +720,7 @@ pub(crate) fn decode_scoped(
     };
 
     let mut bond_rows = Vec::new();
+    let mut delivery = Some(0_i128);
 
     for row in f.positions {
         anyhow::ensure!(
@@ -691,6 +732,12 @@ pub(crate) fn decode_scoped(
         );
         let quantity = row.quantity.decimal()?;
         if row.instrument_type == "currency" {
+            if let Some(item) = by_uid.get(row.instrument_uid.as_str())
+                && item.manifest.family == InstrumentFamily::Currency
+            {
+                delivery = delivery
+                    .and_then(|total| total.checked_add(delivery_mark(&row, item, quantity)?));
+            }
             let blocked = row
                 .blocked_lots
                 .as_ref()
@@ -943,7 +990,8 @@ pub(crate) fn decode_scoped(
 
     if let Some(valuation) = valuation {
         let bonds = valuation.total_amount_bonds.value.decimal().ok();
-        observation.reported_cash_exposure_rub_nanos = valuation.exposure(&observation, &by_uid);
+        observation.reported_cash_exposure_rub_nanos =
+            valuation.exposure(&observation, &by_uid, verified, delivery);
 
         if observation.reported_cash_exposure_rub_nanos.is_some()
             && let Some(amount) = bonds
@@ -2210,6 +2258,66 @@ mod tests {
         assert_eq!(bond_marks(&rows, clean), None);
         rows[0].1.current_nkd = None;
         assert_eq!(bond_marks(&rows, clean), None);
+    }
+
+    #[rstest::rstest]
+    fn delivery_exposure_reconciles_locked_units_and_securities_without_double_counting() {
+        let (stock, _) = crate::orders::tests::fixture();
+        let mut inventory = vec![stock];
+
+        for (code, nominal, lot) in [("kzt", 100, 10000), ("xau", 1, 1)] {
+            let (mut asset, _) = crate::orders::tests::fixture();
+            let ticker = format!("{}RUB_TOM", code.to_uppercase());
+            asset.manifest.family = InstrumentFamily::Currency;
+            asset.manifest.mapping.instrument = format!("{ticker}-CETS.MOEX").parse().unwrap();
+            asset.manifest.mapping.uid = code.into();
+            asset.manifest.position_uid = format!("pos-{code}");
+            asset.manifest.mapping.lot_size = lot;
+            asset.manifest.ticker = ticker;
+            asset.source = json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":nominal.to_string()}}});
+            inventory.push(asset);
+        }
+        let positions = json!({"accountId":"a","money":[
+            {"currency":"rub","units":"80","nano":1},{"currency":"kzt","units":"10000"},{"currency":"xau","units":"1"}],
+            "blocked":[{"currency":"rub","units":"20"},{"currency":"kzt","units":"10000"}],
+            "securities":[{"instrumentUid":"uid","positionUid":"pos","balance":"1"}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"pos-rub","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "quantity":{"units":"100","nano":1},"blockedLots":{"units":"20"}},
+            {"instrumentUid":"kzt","positionUid":"pos-kzt","instrumentType":"currency","ticker":"KZTRUB_TOM",
+             "quantity":{"units":"20000"},"blockedLots":{"units":"1"},
+             "currentPrice":{"currency":"rub","units":"0","nano":150_000_000}},
+            {"instrumentUid":"xau","positionUid":"pos-xau","instrumentType":"currency","ticker":"XAURUB_TOM",
+             "quantity":{"units":"1"},"currentPrice":{"currency":"rub","units":"9000","nano":2}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"share","quantity":{"units":"1"}}],
+            "totalAmountPortfolio":{"currency":"rub","units":"12130","nano":3},
+            "totalAmountCurrencies":{"currency":"rub","units":"12100","nano":3},
+            "totalAmountShares":{"currency":"rub","units":"30"},
+            "totalAmountEtf":{"currency":"rub","units":"0"},
+            "totalAmountBonds":{"currency":"rub","units":"0"}});
+        let exposure = |data| {
+            decode(
+                "a",
+                positions.clone(),
+                data,
+                &inventory,
+                (window(1, 2), window(2, 3)),
+            )
+            .unwrap()
+            .reported_cash_exposure_rub_nanos
+        };
+        assert_eq!(exposure(portfolio.clone()), Some(12_030_000_000_002));
+        for (pointer, value) in [
+            ("/positions/1/currentPrice", Value::Null),
+            ("/positions/1/currentPrice/nano", json!(150_000_001)),
+            ("/positions/2/currentPrice/units", json!("-9000")),
+            ("/totalAmountCurrencies/nano", json!(4)),
+            ("/totalAmountPortfolio/nano", json!(4)),
+        ] {
+            let mut changed = portfolio.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(exposure(changed), None, "{pointer}");
+        }
     }
 
     #[rstest::rstest]

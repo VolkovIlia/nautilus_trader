@@ -1139,8 +1139,9 @@ impl PyTBankHistoryClient {
     }
 
     /// Estimate distinct (instrument, side, lots, price) limits using one RUB budget.
+    /// Optional exposure limits cover each debit and aggregate marked purchases.
     /// Returns estimates in input order without submitting or reserving any orders.
-    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000))]
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankOrderPreview]]", imports = ("typing",)))]
     fn preview_delivery_orders<'py>(
         &self,
@@ -1149,7 +1150,9 @@ impl PyTBankHistoryClient {
         account: String,
         requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
         max_age_ns: u64,
+        exposure_limits_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let limits = parse_exposure_limits(exposure_limits_json)?;
         let requests: Vec<_> = requests
             .into_iter()
             .map(
@@ -1165,7 +1168,13 @@ impl PyTBankHistoryClient {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = client
-                .preview_delivery_orders(&account, &provider.get().universe, &requests, max_age_ns)
+                .preview_delivery_orders_with_limits(
+                    &account,
+                    &provider.get().universe,
+                    &requests,
+                    max_age_ns,
+                    limits,
+                )
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(previews
@@ -3649,10 +3658,7 @@ impl PyTBankProductionExecutionClientConfig {
             .map(serde_json::from_str::<ProductionCashRisk>)
             .transpose()
             .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
-        let exposure_limits = exposure_limits_json
-            .map(serde_json::from_str::<CashExposureLimits>)
-            .transpose()
-            .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))?;
+        let exposure_limits = parse_exposure_limits(exposure_limits_json)?;
         crate::production_risk::ProductionAdmissionRisk::validate_capacity(
             max_working_orders,
             max_working_orders_per_instrument,
@@ -3894,6 +3900,15 @@ fn parse_manifests(rows: Vec<String>) -> PyResult<Vec<InstrumentManifest>> {
     rows.into_iter()
         .map(|row| serde_json::from_str(&row).map_err(to_pyvalue_err))
         .collect()
+}
+
+fn parse_exposure_limits(
+    exposure_limits_json: Option<&str>,
+) -> PyResult<Option<CashExposureLimits>> {
+    exposure_limits_json
+        .map(serde_json::from_str::<CashExposureLimits>)
+        .transpose()
+        .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))
 }
 
 fn parse_terms(terms_json: &str) -> PyResult<Vec<DatedTerms>> {
