@@ -72,7 +72,7 @@ fn contract_operations(rows: Vec<Value>) -> anyhow::Result<BTreeMap<String, Valu
 
 // Delisted contracts can lose their ticker and board. Never infer identity
 // from a reused symbol or treat a custody transfer as an executed order.
-fn archived_executions(
+fn contract_executions(
     item: &VerifiedInstrument,
     rows: BTreeMap<String, Value>,
 ) -> anyhow::Result<BTreeMap<String, Value>> {
@@ -83,7 +83,7 @@ fn archived_executions(
     for (id, row) in rows {
         let kind = row["type"]
             .as_str()
-            .context("missing archived operation type")?;
+            .context("missing contract operation type")?;
         let same_uid = row["instrumentUid"] == manifest.mapping.uid;
         let same_position = row["positionUid"] == manifest.position_uid;
 
@@ -92,7 +92,7 @@ fn archived_executions(
                 anyhow::ensure!(
                     row["instrumentUid"].as_str().is_some_and(|s| !s.is_empty())
                         && same_uid == same_position,
-                    "ambiguous archived execution identity"
+                    "ambiguous contract execution identity"
                 );
 
                 if same_uid {
@@ -104,7 +104,7 @@ fn archived_executions(
                             && row.get("classCode").is_none_or(
                                 |board| board == "" || board == manifest.class_code.as_str()
                             ),
-                        "conflicting archived contract identity"
+                        "conflicting contract identity"
                     );
                     selected.insert(id, row);
                 }
@@ -116,7 +116,7 @@ fn archived_executions(
             | "OPERATION_TYPE_WRITING_OFF_VARMARGIN"
             | "OPERATION_TYPE_OPTION_EXPIRATION" => {}
             _ if same_uid || same_position => {
-                anyhow::bail!("unsupported archived contract operation")
+                anyhow::bail!("unsupported contract operation")
             }
             _ => {}
         }
@@ -125,7 +125,7 @@ fn archived_executions(
     for (id, fee) in fees {
         let parent = fee["parentOperationId"]
             .as_str()
-            .context("missing archived fee parent")?;
+            .context("missing contract fee parent")?;
 
         if selected.contains_key(parent) {
             selected.insert(id, fee);
@@ -133,7 +133,7 @@ fn archived_executions(
             anyhow::ensure!(
                 fee["instrumentUid"] != manifest.mapping.uid
                     && fee["positionUid"] != manifest.position_uid,
-                "unmatched archived contract fee"
+                "unmatched contract fee"
             );
         }
     }
@@ -210,7 +210,7 @@ impl TBankClient {
         .context("derivative account observation timed out")?
     }
 
-    /// Read executed sandbox trades for one contract after its final trading session.
+    /// Read executed trades for one contract after its final trading session.
     /// Supply the original trusted instrument object and matching publication.
     /// This query verifies orders and fees only. It makes no claim about current
     /// holdings, variation margin, settlement or expiration.
@@ -229,38 +229,72 @@ impl TBankClient {
         let (item, book) = universe.archived_contract(instrument_bytes)?;
         let last = crate::lifecycle::timestamp(&item.source["instrument"]["lastTradeDate"])?;
         anyhow::ensure!(last < now(), "contract trading window is still open");
-        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let access = self.account_access(account).await?;
-            let opened = access
-                .opened_at
-                .context("missing derivative account opening time")?;
-            let scope = history_recovery::ContractHistory {
-                account: id,
-                opened,
-                instruments: std::slice::from_ref(&item),
-                book: &book,
-            };
-            let (mut history, _) = self
-                .read_contract_history(&scope, max_pages, Some(&item))
-                .await?;
-            let after = self.account_access(account).await?;
-            let at = now();
-            access.window.validate(at, max_age_ns, max_age_ns)?;
-            after.window.validate(at, max_age_ns, max_age_ns)?;
-            anyhow::ensure!(
-                access.opened_at == after.opened_at && access.full_access == after.full_access,
-                "archived derivative account access changed"
-            );
-            history.as_of = at;
-            let fills = scope.reports(&history)?;
-            anyhow::ensure!(
-                fills.iter().all(|fill| fill.ts_event <= last),
-                "execution after final trading session"
-            );
-            Ok(fills)
-        })
+        tokio::time::timeout(
+            Duration::from_nanos(max_age_ns),
+            self.contract_fills(id, &item, &book, max_age_ns, max_pages),
+        )
         .await
         .context("archived derivative fill history timed out")?
+    }
+
+    /// Verify trades and fees for one broker-listed future or option on a mixed account.
+    /// The original terms must cover every trade. This query does not reconcile custody.
+    ///
+    /// # Errors
+    /// Returns an error if the listing, trade identities, amounts or broker evidence conflict.
+    pub async fn contract_fill_reports(
+        &self,
+        account: &str,
+        universe: &TBankInstrumentUniverse,
+        instrument_id: InstrumentId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let id = self.derivative_history_account(account, max_age_ns, max_pages)?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let item = universe.verify_contract(self, instrument_id).await?;
+            let terms = universe.execution_terms(std::slice::from_ref(&item), now())?;
+            let book = TermsBook::new(terms)?;
+            self.contract_fills(id, &item, &book, max_age_ns, max_pages)
+                .await
+        })
+        .await
+        .context("contract fill history timed out")?
+    }
+
+    async fn contract_fills(
+        &self,
+        id: AccountId,
+        item: &VerifiedInstrument,
+        book: &TermsBook,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let account = id.get_issuers_id();
+        let access = self.account_access(account).await?;
+        let opened = access
+            .opened_at
+            .context("missing derivative account opening time")?;
+        let scope = history_recovery::ContractHistory {
+            environment: self.environment(),
+            account: id,
+            opened,
+            instruments: std::slice::from_ref(item),
+            book,
+        };
+        let (mut history, _) = self
+            .read_contract_history(&scope, max_pages, Some(item))
+            .await?;
+        let after = self.account_access(account).await?;
+        let at = now();
+        access.window.validate(at, max_age_ns, max_age_ns)?;
+        after.window.validate(at, max_age_ns, max_age_ns)?;
+        anyhow::ensure!(
+            access.opened_at == after.opened_at && access.full_access == after.full_access,
+            "derivative account access changed"
+        );
+        history.as_of = at;
+        scope.reports(&history)
     }
 
     fn derivative_history_account(
@@ -270,10 +304,6 @@ impl TBankClient {
         max_pages: usize,
     ) -> anyhow::Result<AccountId> {
         let id = self.scoped_account(account)?;
-        anyhow::ensure!(
-            self.environment() == Environment::Sandbox,
-            "derivative fill history requires sandbox"
-        );
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns) && (1..=100).contains(&max_pages),
             "invalid derivative history budget"
@@ -285,7 +315,7 @@ impl TBankClient {
         &self,
         scope: &history_recovery::ContractHistory<'_>,
         max_pages: usize,
-        archived: Option<&VerifiedInstrument>,
+        selected: Option<&VerifiedInstrument>,
     ) -> anyhow::Result<(history_recovery::ReconciledSpotHistory, UnixNanos)> {
         let account = scope.account.get_issuers_id();
         let read = |through| async move {
@@ -293,8 +323,8 @@ impl TBankClient {
                 reconciliation::account_operations(self, account, scope.opened, through, max_pages)
                     .await?;
             let operations = contract_operations(rows)?;
-            match archived {
-                Some(item) => archived_executions(item, operations),
+            match selected {
+                Some(item) => contract_executions(item, operations),
                 None => Ok(operations),
             }
         };
@@ -319,7 +349,7 @@ impl TBankClient {
         Ok((history, end))
     }
 
-    /// Recover sandbox futures and option fills from account opening without a local journal.
+    /// Recover futures and option fills from account opening without a local journal.
     /// Requires a quiet derivatives-only account and original listings covering all trades.
     /// Futures principal never enters the wallet. Expirations and transfers are unsupported.
     ///
@@ -343,6 +373,7 @@ impl TBankClient {
             let verified = universe.verify_all(self).await?;
             let book = TermsBook::new(universe.execution_terms(&verified, now())?)?;
             let scope = history_recovery::ContractHistory {
+                environment: self.environment(),
                 account: id,
                 opened,
                 instruments: &verified,
@@ -541,7 +572,7 @@ mod tests {
             "id": "other", "instrumentUid": "other-uid", "positionUid": "other-position",
             "type": "OPERATION_TYPE_SELL", "ticker": "TEST", "classCode": "TQBR"
         });
-        let select = |rows| archived_executions(&item, contract_operations(rows).unwrap());
+        let select = |rows| contract_executions(&item, contract_operations(rows).unwrap());
         let selected = select(vec![fee.clone(), transfer, other, trade.clone()]).unwrap();
         assert_eq!(
             selected,

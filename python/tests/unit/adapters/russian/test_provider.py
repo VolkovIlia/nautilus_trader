@@ -2185,27 +2185,39 @@ async def test_futures_order_margin_validates_contract_and_budget_before_io() ->
 
 
 @pytest.mark.asyncio
-async def test_derivative_fill_reports_require_sandbox_and_bounded_history() -> None:
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_derivative_fill_reports_require_bounded_history(environment: str) -> None:
     """
-    Reject unsupported environments and unbounded derivative history before I/O.
+    Reject unbounded history and invalid account or instrument scopes before I/O.
     """
     future = _future_listing("TYPE_SECURITY", "SBER")
     provider = TBankInstrumentProvider.from_listings(json.dumps([["future", future]]), 100)
-    production = TBankHistoryClient("production", "test-token")
-    with pytest.raises(RuntimeError, match="requires sandbox"):
-        await production.derivative_fill_reports("account", provider)
-    sandbox = TBankHistoryClient("sandbox", "test-token")
+    client = TBankHistoryClient(environment, "test-token")
+    instrument = provider.id_by_uid(future["uid"])
 
     for age, pages in [(0, 1), (120_000_000_001, 1), (1, 0), (1, 101)]:
         with pytest.raises(RuntimeError, match="history budget"):
-            await sandbox.derivative_fill_reports(
+            await client.derivative_fill_reports(
                 "account",
                 provider,
                 max_age_ns=age,
                 max_pages=pages,
             )
+        with pytest.raises(RuntimeError, match="history budget"):
+            await client.contract_fill_reports(
+                "account",
+                provider,
+                instrument,
+                max_age_ns=age,
+                max_pages=pages,
+            )
     with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
-        await sandbox.derivative_fill_reports("../other", provider)
+        await client.derivative_fill_reports("../other", provider)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.contract_fill_reports("../other", provider, instrument)
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    with pytest.raises(RuntimeError, match="expected a future or option"):
+        await client.contract_fill_reports("account", shares, shares.id_by_uid(SHARE["uid"]))
 
 
 @pytest.mark.asyncio
@@ -7707,16 +7719,16 @@ async def test_sandbox_derivative_recovery_binds_reference_and_requires_original
     production = TBankHistoryClient("production", "test-token")
     provider = TBankInstrumentProvider([json.dumps(manifest)], json.dumps([terms]))
     archive = ("demo-42", provider, source)
-    with pytest.raises(RuntimeError, match="requires sandbox"):
-        await production.archived_derivative_fill_reports(*archive)
-    with pytest.raises(RuntimeError, match="history budget"):
-        await sandbox.archived_derivative_fill_reports(*archive, max_pages=0)
-    with pytest.raises(RuntimeError, match="digest"):
-        await sandbox.archived_derivative_fill_reports(
-            "demo-42",
-            provider,
-            source.replace(b"270", b"275"),
-        )
+
+    for client in (sandbox, production):
+        with pytest.raises(RuntimeError, match="history budget"):
+            await client.archived_derivative_fill_reports(*archive, max_pages=0)
+        with pytest.raises(RuntimeError, match="digest"):
+            await client.archived_derivative_fill_reports(
+                "demo-42",
+                provider,
+                source.replace(b"270", b"275"),
+            )
     assert not path.exists()
 
     config = recover(source)

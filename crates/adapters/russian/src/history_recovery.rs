@@ -1091,7 +1091,14 @@ fn verify_order_totals(
             .checked_add(trade.units)
             .context("order unit overflow")?;
         let amount = if let Some(book) = contracts {
-            contract_amount(verified, book, trade.at, trade.price_nanos, trade.units)?
+            contract_amount(
+                verified,
+                book,
+                trade.at,
+                trade.price_nanos,
+                trade.units,
+                production,
+            )?
         } else {
             i128::from(trade.units)
                 .checked_mul(trade.price_nanos)
@@ -1327,7 +1334,7 @@ pub(crate) fn replay_production(
 
 #[derive(Clone, Copy, Debug)]
 enum ReplayScope<'a> {
-    Derivatives(&'a TermsBook),
+    Derivatives(&'a TermsBook, Environment),
     Spot,
     Production,
     Delivery(AccountId, Environment),
@@ -1359,10 +1366,13 @@ fn contract_amount(
     at: UnixNanos,
     price: i128,
     units: i64,
+    production: bool,
 ) -> anyhow::Result<i128> {
     let manifest = &item.manifest;
     let mapping = &manifest.mapping;
     let terms = book.resolve(mapping.instrument, at, at)?;
+    let last = crate::lifecycle::timestamp(&item.source["instrument"]["lastTradeDate"])?;
+    anyhow::ensure!(at <= last, "execution after final trading session");
     anyhow::ensure!(
         terms.id == item.terms_id
             && terms.money.currency == Currency::RUB()
@@ -1381,8 +1391,12 @@ fn contract_amount(
             ),
         "unverified historical contract terms or lot"
     );
-    Ok(terms
-        .money
+    let money = if production && manifest.family == InstrumentFamily::Option {
+        crate::provider::premium_terms(manifest, terms.money)?
+    } else {
+        terms.money
+    };
+    Ok(money
         .consideration(
             Decimal::try_from_i128_with_scale(price, 9)?,
             Decimal::from(units),
@@ -1392,6 +1406,7 @@ fn contract_amount(
 }
 
 pub(crate) struct ContractHistory<'a> {
+    pub environment: Environment,
     pub account: AccountId,
     pub opened: UnixNanos,
     pub instruments: &'a [VerifiedInstrument],
@@ -1405,7 +1420,8 @@ impl ContractHistory<'_> {
         rows: Vec<Value>,
     ) -> anyhow::Result<ReconciledSpotHistory> {
         anyhow::ensure!(
-            !self.instruments.is_empty()
+            self.environment.account_id(self.account.get_issuers_id())? == self.account
+                && !self.instruments.is_empty()
                 && self.instruments.iter().all(|v| matches!(
                     v.manifest.family,
                     InstrumentFamily::Future | InstrumentFamily::Option
@@ -1418,7 +1434,7 @@ impl ContractHistory<'_> {
             at,
             rows,
             self.instruments,
-            ReplayScope::Derivatives(self.book),
+            ReplayScope::Derivatives(self.book, self.environment),
         )
     }
 
@@ -1443,7 +1459,14 @@ impl ContractHistory<'_> {
                     == Some(integer(&row["quantity"])?),
             "derivative requested quantity mismatch"
         );
-        let placed = verify_order_totals(execution, item, raw, false, false, Some(self.book))?;
+        let placed = verify_order_totals(
+            execution,
+            item,
+            raw,
+            self.environment == Environment::Production,
+            false,
+            Some(self.book),
+        )?;
         anyhow::ensure!(
             placed.placed_at >= self.opened,
             "order predates account opening"
@@ -1551,11 +1574,13 @@ fn spot_ledger(
 ) -> anyhow::Result<ReconciledSpotHistory> {
     let production = matches!(
         scope,
-        ReplayScope::Production | ReplayScope::Delivery(_, Environment::Production)
+        ReplayScope::Production
+            | ReplayScope::Delivery(_, Environment::Production)
+            | ReplayScope::Derivatives(_, Environment::Production)
     );
     let delivery = matches!(scope, ReplayScope::Delivery(..));
     let contracts = match scope {
-        ReplayScope::Derivatives(book) => Some(book),
+        ReplayScope::Derivatives(book, _) => Some(book),
         _ => None,
     };
     let mut margin = Vec::new();
@@ -1634,7 +1659,9 @@ fn spot_ledger(
                 anyhow::ensure!(payment > 0, "invalid cash deposit");
                 continue;
             }
-            "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX" if production => {
+            "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX"
+                if production && contracts.is_none() =>
+            {
                 let credit = operation.kind == "OPERATION_TYPE_DIVIDEND";
                 anyhow::ensure!(
                     if credit { payment > 0 } else { payment < 0 },
@@ -1776,7 +1803,7 @@ fn spot_ledger(
                 .checked_add(qty)
                 .context("historical quantity overflow")?;
             let amount = if let Some(book) = contracts {
-                contract_amount(verified, book, at, price, qty)?
+                contract_amount(verified, book, at, price, qty, production)?
             } else {
                 i128::from(qty)
                     .checked_mul(price)
@@ -2288,6 +2315,91 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(InstrumentFamily::Future, "pt.", 2500, 987)]
+    #[case(InstrumentFamily::Option, "rub", 500, 487)]
+    fn production_contract_history_requires_stages_and_settles_only_premiums(
+        #[case] family: InstrumentFamily,
+        #[case] currency: &str,
+        #[case] gross: i64,
+        #[case] cash: i128,
+    ) {
+        let (start, end, mut item, _, mut rows) = spot_fixture();
+        let (_, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = item.manifest.mapping.instrument;
+        terms.money.lot_size = Decimal::TEN;
+        terms.money.quotation = if family == InstrumentFamily::Future {
+            QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            }
+        } else {
+            QuoteConvention::CurrencyPerUnit
+        };
+        item.manifest.family = family;
+        item.manifest.expected_activation = Some(start);
+        item.manifest.expected_expiry = Some(end);
+        item.source = json!({"instrument":{"lastTradeDate":"2026-01-02T15:00:00Z"}});
+        item.manifest.expected_underlying_units = Some(Decimal::from(5));
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id("account").unwrap(),
+            opened: start,
+            instruments: std::slice::from_ref(&item),
+            book: &book,
+        };
+        let mut withdrawal = rows[0].clone();
+        withdrawal["id"] = json!("withdrawal");
+        withdrawal["type"] = json!("OPERATION_TYPE_OUTPUT");
+        withdrawal["payment"]["units"] = json!("-10");
+        rows.push(withdrawal);
+        rows[1]["payment"]["units"] = json!((-gross).to_string());
+        rows[1]["tradesInfo"]["trades"][0]["price"]["currency"] = json!(currency);
+        let mut history = scope.replay(end, rows.clone()).unwrap();
+        assert_eq!(history.cash_nanos, cash * 1_000_000_000);
+        let execution = &history.executions[0];
+        let query = execution.order_query("account", scope.environment).unwrap();
+        assert_eq!(query["orderId"], "buy");
+        assert!(query["orderDate"].is_string());
+        let mut order = json!({
+            "orderId":"buy","orderRequestId":"request","instrumentUid":"share",
+            "orderDate":"2026-01-02T09:59:59Z","orderType":"ORDER_TYPE_LIMIT",
+            "direction":"ORDER_DIRECTION_BUY","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested":"1","lotsExecuted":"1",
+            "executedOrderPrice":{"currency":"rub","units":gross.to_string()},
+            "executedCommission":{"currency":"rub","units":"3"}
+        });
+        assert!(scope.verify(execution, &rows[1], order.clone()).is_err());
+        order["stages"] = json!([]);
+        assert!(scope.verify(execution, &rows[1], order.clone()).is_err());
+        order["stages"] = json!([{"tradeId":"trade","quantity":"1","executionTime":"2026-01-02T10:00:00Z",
+            "price":{"currency":currency,"units":"10"}}]);
+        let placed = scope.verify(execution, &rows[1], order.clone()).unwrap();
+        history.orders.insert("buy".into(), placed);
+        let fills = scope.reports(&history).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].account_id, scope.account);
+        assert_eq!(fills[0].last_px.as_decimal(), Decimal::TEN);
+        assert_eq!(fills[0].last_qty.as_decimal(), Decimal::TEN);
+        assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
+        order["stages"][0]["tradeId"] = json!("other");
+        assert!(scope.verify(execution, &rows[1], order).is_err());
+        let mut bad = rows.clone();
+        bad[1]["payment"]["units"] = json!("-100");
+        assert!(scope.replay(end, bad).is_err());
+        let mut late = rows.clone();
+        late[1]["tradesInfo"]["trades"][0]["date"] = json!("2026-01-02T15:00:00.000000001Z");
+        assert!(
+            scope
+                .replay(end, late)
+                .unwrap_err()
+                .to_string()
+                .contains("final trading session")
+        );
+        rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
+        assert!(scope.replay(end, rows).is_err());
+    }
+
+    #[rstest::rstest]
     #[case(InstrumentFamily::Future, "pt.", 2500, 997)]
     #[case(InstrumentFamily::Option, "rub", 100, 897)]
     fn derivative_history_checks_contract_amounts_and_preserves_quotes(
@@ -2310,8 +2422,10 @@ mod tests {
         item.manifest.family = family;
         item.manifest.expected_activation = Some(start);
         item.manifest.expected_expiry = Some(end);
+        item.source = json!({"instrument":{"lastTradeDate":"2026-01-02T15:00:00Z"}});
         let book = TermsBook::new(vec![terms]).unwrap();
         let scope = ContractHistory {
+            environment: Environment::Sandbox,
             account: AccountId::from("TBANK_SANDBOX-account"),
             opened: start,
             instruments: std::slice::from_ref(&item),

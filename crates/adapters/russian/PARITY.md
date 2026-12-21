@@ -3308,7 +3308,7 @@ positions and unconfirmed collateral prevent the snapshot. For held
 futures, both withdrawal observations must confirm the complete RUB
 block as collateral. The balance counts this amount once within total RUB.
 
-On a quiet sandbox account holding only derivatives, use
+On a quiet sandbox or production account holding only derivatives, use
 `TBankClient::derivative_fill_reports` in Rust or
 `await client.derivative_fill_reports(account, provider)` in Python to read
 native fills without a local order journal. Restore the original provider
@@ -3322,10 +3322,29 @@ Closed contracts remain eligible if the broker still confirms their original
 identity and terms. The query leaves order ownership and the local journal
 unchanged.
 
+For a single listed contract on a mixed account, use
+`TBankClient::contract_fill_reports` in Rust or the following Python call.
+The selected listing is checked against the broker again. Supply the original
+provider snapshot to cover the execution dates.
+
+```python
+provider = TBankInstrumentProvider.from_snapshot_json(snapshot)
+fills = await client.contract_fill_reports(account, provider, instrument_id)
+```
+
+This query and the archived query below verify only the selected executions
+and their linked commissions. An empty result means no matching fills in
+the verified operation history. It cannot establish a flat account.
+Production requires a matching broker order stage for every trade. Option
+premium totals use the contract multiplier in production and the broker's
+per-unit convention in the sandbox. Reported fill prices retain the original
+quote in both environments. A discrepancy in totals or a missing stage
+prevents publication of the entire result.
+
 After the final trading session, the current catalog may omit the ticker
 or board. Use `TBankClient::archived_derivative_fill_reports` in Rust or
 the equivalent `TBankHistoryClient` method in Python to recover trades
-for one sandbox contract without a journal.
+for one contract without a journal in either environment.
 
 ```python
 provider = TBankInstrumentProvider.from_snapshot_json(snapshot)

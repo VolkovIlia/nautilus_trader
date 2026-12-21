@@ -458,6 +458,15 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[list[model.FillReport]]: ...
+    def contract_fill_reports(
+        self,
+        account: str,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId,
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[list[model.FillReport]]: ...
     def derivative_fill_reports(
         self,
         account: str,

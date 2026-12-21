@@ -1503,7 +1503,7 @@ impl PyTBankHistoryClient {
         })
     }
 
-    /// Verify trades and fees for one sandbox contract after its final session.
+    /// Verify trades and fees for one contract after its final session.
     /// Supply the original instrument object bytes covered by the terms digest.
     /// This query does not reconcile custody, settlement or expiration.
     #[pyo3(signature = (account, provider, instrument_bytes, *, max_age_ns=30_000_000_000, max_pages=10))]
@@ -1533,7 +1533,35 @@ impl PyTBankHistoryClient {
         })
     }
 
-    /// Recover sandbox futures and option fills without a journal on a derivatives-only account.
+    /// Verify trades and fees for one listed future or option on a mixed account.
+    /// Supply original terms covering the trades. This query does not reconcile custody.
+    #[pyo3(signature = (account, provider, instrument_id, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn contract_fill_reports<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        provider: PyTBankInstrumentProvider,
+        instrument_id: InstrumentId,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            client
+                .contract_fill_reports(
+                    &account,
+                    &provider.universe,
+                    instrument_id,
+                    max_age_ns,
+                    max_pages,
+                )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Recover futures and option fills without a journal on a derivatives-only account.
     /// Include original dated listings for all trades and use a quiet account with no orders or stops.
     #[pyo3(signature = (account, provider, *, max_age_ns=30_000_000_000, max_pages=10))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]

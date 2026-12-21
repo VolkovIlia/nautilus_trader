@@ -36,6 +36,7 @@ use nautilus_model::{
     types::{Currency, Price},
 };
 pub use options::OptionOrderPremium;
+pub(crate) use options::premium_terms;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1471,6 +1472,25 @@ impl TBankInstrumentUniverse {
         let verified = manifest.verify_reference(source, &self.book, observed_at)?;
         self.check_listing(&verified)?;
         Ok(verified)
+    }
+
+    pub(crate) async fn verify_contract(
+        &self,
+        client: &TBankClient,
+        id: InstrumentId,
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let manifest = self.manifest(&id)?;
+        anyhow::ensure!(
+            matches!(
+                manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ),
+            "expected a future or option"
+        );
+        self.verify_manifests(client, std::iter::once(manifest))
+            .await?
+            .pop()
+            .context("missing verified contract")
     }
 
     pub(crate) fn archived_contract(

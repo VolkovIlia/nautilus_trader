@@ -32,7 +32,7 @@ pub struct OptionOrderPremium {
     pub cash_flow: Money,
 }
 
-fn premium_terms(
+pub(crate) fn premium_terms(
     manifest: &InstrumentManifest,
     mut money: MoneyTerms,
 ) -> anyhow::Result<MoneyTerms> {
