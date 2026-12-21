@@ -8,6 +8,52 @@ use crate::{
 };
 
 impl ClassCut {
+    fn attach_contract_opening(
+        &mut self,
+        scope: &ClassScope,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let account = Environment::Production.account_id(&history.account)?;
+        let inventory = self
+            .production_inventory
+            .as_ref()
+            .context("missing production inventory")?;
+        inventory.verify_positions(&history.positions)?;
+        let opening = history.opening_execution_facts(account, scope.instruments())?;
+        for (instrument, units) in &history.positions {
+            let facts: Vec<_> = opening
+                .iter()
+                .filter(|fact| fact.instrument_id == *instrument)
+                .cloned()
+                .collect();
+            let entry = Self::derivative_entry(&facts, account, *instrument, *units)?
+                .context("ambiguous derivative entry")?;
+            anyhow::ensure!(
+                inventory
+                    .reported_averages
+                    .get(instrument)
+                    .is_none_or(|price| *price == entry),
+                "derivative opening average differs from broker"
+            );
+        }
+        let evidence = history
+            .contract_postings
+            .as_ref()
+            .context("missing contract ledger")?;
+        let mut state = self.account_state(account, scope);
+        history.attach_cash_postings(&mut state)?;
+        if !evidence.is_empty() {
+            let mut info = state.info.as_ref().map_or_default(Params::to_shared_map);
+            info.insert(ACCOUNT_EVIDENCE.to_owned(), json!(evidence).into());
+            state.info = Some(Params::from_shared(info));
+        }
+        self.evidence.clone_from(evidence);
+        self.opening_info = state.info;
+        self.opening = opening;
+        self.opening_at = history.as_of;
+        Ok(())
+    }
+
     fn attach_securities_opening(
         &mut self,
         scope: &ClassScope,
@@ -144,7 +190,10 @@ impl ClassScope {
     pub(crate) fn check_derivative_journal(&self, journal: &OrderJournal) -> anyhow::Result<()> {
         Self::check_observer_journal(journal, self.instrument())?;
         if let Some(history) = journal.rest_spot_baseline() {
-            self.require_securities()?;
+            anyhow::ensure!(
+                self.contracts_only() == history.contract_postings.is_some(),
+                "derivative journal opening scope changed"
+            );
             history.opening_execution_facts(
                 Environment::Production.account_id(journal.account())?,
                 self.instruments(),
@@ -153,37 +202,67 @@ impl ClassScope {
         Ok(())
     }
 
-    pub(crate) fn require_securities(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.is_derivative()
-                && self.instruments().iter().any(|item| matches!(
-                    item.manifest.family,
-                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-                )),
-            "expected securities alongside a production derivative"
-        );
-        Ok(())
+    fn contracts_only(&self) -> bool {
+        self.instruments().iter().all(|item| {
+            matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+        })
     }
 
-    pub(crate) async fn reconcile_securities_opening(
+    fn contract_history(
+        &self,
+        account: &str,
+        opened: UnixNanos,
+    ) -> anyhow::Result<history_recovery::ContractHistory<'_>> {
+        Ok(history_recovery::ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id(account)?,
+            opened,
+            instruments: self.instruments(),
+            book: &self.book,
+        })
+    }
+
+    pub(crate) async fn reconcile_observer_opening(
         &self,
         client: &TBankClient,
         owner: &mut SandboxOrderClient,
     ) -> anyhow::Result<Vec<FillReport>> {
         let started_at = clock();
         self.check_derivative_journal(owner.journal())?;
-        self.require_securities()?;
+        anyhow::ensure!(
+            client.environment() == Environment::Production && self.is_derivative(),
+            "expected production derivative observer"
+        );
         owner.verify_no_stops().await?;
         anyhow::ensure!(
             owner.active_requests().await?.is_empty(),
-            "active orders prevent securities opening"
+            "active orders prevent observer opening"
         );
-        let (history, inventory) = owner
-            .reconcile_spot_snapshot(self.instruments(), self.max_pages, self.max_age_ns)
-            .await?;
+        let (history, inventory) = if self.contracts_only() {
+            let account = owner.journal().account();
+            let access = client.account_access(account).await?;
+            let opened = access
+                .opened_at
+                .context("missing derivative account opening time")?;
+            let scope = self.contract_history(account, opened)?;
+            let inventory = client
+                .account_observation(account, self.instruments())
+                .await?;
+            let (history, _) = client
+                .read_contract_history(&scope, self.max_pages, None)
+                .await?;
+            (history, inventory)
+        } else {
+            owner
+                .reconcile_spot_snapshot(self.instruments(), self.max_pages, self.max_age_ns)
+                .await?
+        };
         anyhow::ensure!(
             !history.executions.is_empty(),
-            "no verified securities executions"
+            "no verified observer executions"
         );
         let mut cut = self
             .production_derivative_cut(client, owner.journal().account(), Some(&history))
@@ -274,20 +353,28 @@ impl ClassScope {
         };
 
         if let Some((history, through, rows)) = operations {
-            let current = cut
-                .production_inventory
-                .as_ref()
-                .context("missing production inventory")?;
-            let replay = history_recovery::replay_production(
-                account,
-                history.opened_at,
-                through,
-                rows,
-                current,
-                self.instruments(),
-            )?;
-            history.verify_replay(&replay)?;
-            cut.attach_securities_opening(self, history)?;
+            if self.contracts_only() {
+                let replay = self
+                    .contract_history(account, history.opened_at)?
+                    .replay(through, rows)?;
+                history.verify_replay(&replay)?;
+                cut.attach_contract_opening(self, history)?;
+            } else {
+                let current = cut
+                    .production_inventory
+                    .as_ref()
+                    .context("missing production inventory")?;
+                let replay = history_recovery::replay_production(
+                    account,
+                    history.opened_at,
+                    through,
+                    rows,
+                    current,
+                    self.instruments(),
+                )?;
+                history.verify_replay(&replay)?;
+                cut.attach_securities_opening(self, history)?;
+            }
         }
         Ok(cut)
     }
@@ -604,6 +691,18 @@ mod tests {
             inventory,
         };
         let account = Environment::Production.account_id("account").unwrap();
+        let mut recovery = scope
+            .observed_derivative_cut(
+                ProductionCashAudit {
+                    access: audit.access.clone(),
+                    balance: audit.balance,
+                    inventory: audit.inventory.clone(),
+                },
+                11.into(),
+                19.into(),
+            )
+            .unwrap();
+        check_contract_opening(&scope, &mut recovery, quantity, account);
         let cut = scope
             .observed_derivative_cut(audit, 11.into(), 19.into())
             .unwrap();
@@ -625,6 +724,95 @@ mod tests {
             report.avg_px_open_reconciliation,
             AvgPxReconciliation::OpeningOnly
         );
+    }
+
+    fn check_contract_opening(
+        scope: &ClassScope,
+        cut: &mut ClassCut,
+        quantity: i64,
+        account: AccountId,
+    ) {
+        use nautilus_model::{
+            enums::OrderType, financial::ReportedCashTransfers, identifiers::TradeId,
+        };
+
+        use crate::history_recovery::{
+            HistoricalSpotExecution, HistoricalSpotOrder, HistoricalSpotTrade,
+        };
+
+        let instrument = scope.instrument();
+        let side = if quantity > 0 {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let mut evidence = BTreeMap::new();
+        if scope.verified.manifest.family == InstrumentFamily::Future {
+            evidence.insert(
+                "clearing".to_owned(),
+                json!({
+                    "type":"OPERATION_TYPE_ACCRUING_VARMARGIN","instrument_id":instrument,
+                    "amount_nanos":"1000000000","ts_event":9,"closed_quantity":null,
+                }),
+            );
+        }
+        let mut history = ReconciledSpotHistory {
+            account: "account".into(),
+            opened_at: 1.into(),
+            as_of: 10.into(),
+            cash_nanos: 100_000_000_000,
+            positions: HashMap::from([(instrument, Decimal::from(quantity))]),
+            executions: vec![HistoricalSpotExecution {
+                operation_id: "order".into(),
+                instrument_id: instrument,
+                side,
+                commission_nanos: 1_000_000_000,
+                bond_cash: None,
+                trades: vec![HistoricalSpotTrade {
+                    id: TradeId::from("first"),
+                    at: 6.into(),
+                    units: quantity.abs(),
+                    price_nanos: 12_500_000_000,
+                }],
+            }],
+            orders: HashMap::from([(
+                "order".to_owned(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from("order"),
+                    request_id: "request".into(),
+                    order_type: OrderType::Limit,
+                    placed_at: 5.into(),
+                },
+            )]),
+            contract_postings: Some(evidence),
+            bond_coupons: vec![],
+            dividends: vec![],
+            transfers: Some(vec![]),
+        };
+        history.cash_nanos += 1;
+        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        history.cash_nanos -= 1;
+        history.executions[0].trades[0].price_nanos += 10_000_000;
+        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        history.executions[0].trades[0].price_nanos -= 10_000_000;
+        history.positions.insert(instrument, Decimal::ZERO);
+        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        history
+            .positions
+            .insert(instrument, Decimal::from(quantity));
+        assert!(cut.opening.is_empty() && cut.opening_info.is_none());
+        cut.attach_contract_opening(scope, &history).unwrap();
+        assert_eq!(cut.opening.len(), 1);
+        assert_eq!(cut.opening[0].order_side, side);
+        assert!(cut.facts.is_empty() && cut.orders.is_empty());
+        let state = cut.account_state(account, scope);
+        assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(100));
+        assert!(ReportedCashTransfers::resolve(&state).unwrap().is_some());
+        cut.verify_evidence(&state).unwrap();
+        if scope.verified.manifest.family == InstrumentFamily::Future {
+            cut.evidence.clear();
+            assert!(cut.verify_evidence(&state).is_err());
+        }
     }
 
     #[rstest::rstest]
@@ -845,6 +1033,7 @@ mod tests {
                     placed_at: 4.into(),
                 },
             )]),
+            contract_postings: None,
             bond_coupons: Vec::new(),
             dividends: vec![DividendPosting {
                 operation_id: "income".into(),

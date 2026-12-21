@@ -4753,6 +4753,7 @@ mod tests {
         assert!(journal.extend_production_scope(&scope).is_err());
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                contract_postings: None,
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: None,
@@ -4886,6 +4887,7 @@ mod tests {
         let mut journal = OrderJournal::create_scoped(&path, "account", scope).unwrap();
         journal
             .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                contract_postings: None,
                 bond_coupons: vec![],
                 dividends: vec![],
                 transfers: None,
@@ -5028,6 +5030,7 @@ mod tests {
         if production {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    contract_postings: None,
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,
@@ -5241,6 +5244,7 @@ mod tests {
         if production {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    contract_postings: None,
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,

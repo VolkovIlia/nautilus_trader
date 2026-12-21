@@ -5563,6 +5563,7 @@ mod tests {
         )
         .unwrap();
         let history = ReconciledSpotHistory {
+            contract_postings: None,
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,

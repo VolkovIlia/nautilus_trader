@@ -13,14 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Cumulative external capital in a broker-reported cash account.
+//! Cumulative external capital in a broker-reported base currency wallet.
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use crate::{events::AccountState, identifiers::AccountId, types::Money};
+use crate::{enums::AccountType, events::AccountState, identifiers::AccountId, types::Money};
 
 /// A checked cumulative sum of external transfers already included in the wallet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,13 +30,13 @@ pub struct ReportedCashTransfers {
 }
 
 impl ReportedCashTransfers {
-    /// Metadata retained on each reconciled cash account statement.
+    /// Metadata retained on each reconciled account statement.
     pub const KEY: &'static str = "nautilus.reported_transfers.v1";
 
     /// Encode a complete signed transfer balance in base currency nanounits.
     ///
     /// # Errors
-    /// Returns an error if the account is not reported cash or the total is inexact.
+    /// Returns an error if the reported wallet is invalid or the total is inexact.
     pub fn encode(event: &AccountState, total_nanos: i128) -> anyhow::Result<Value> {
         let currency = event.base_currency.context("missing transfer currency")?;
         let value = json!({
@@ -121,8 +121,17 @@ impl ReportedCashTransfers {
                 .as_u64()
                 .context("missing transfer observation")?,
         );
+        // Reserving collateral does not change external capital. A single
+        // reported base wallet can still prove transfers while funds are locked.
+        let collateralized = event.is_reported
+            && event.account_type == AccountType::Margin
+            && event.margins.is_empty()
+            && matches!(event.balances.as_slice(), [wallet]
+                if wallet.currency == currency && wallet.locked.is_positive()
+                    && !wallet.free.is_negative()
+                    && wallet.locked.checked_add(wallet.free) == Some(wallet.total));
         anyhow::ensure!(
-            super::reports_cash_inventory(event)
+            (super::reports_cash_inventory(event) || collateralized)
                 && value["account"] == event.account_id.to_string()
                 && value["currency"] == currency.code.as_str()
                 && observed_at <= event.ts_event,
@@ -145,6 +154,37 @@ mod tests {
 
     use super::*;
     use crate::events::account::stubs::cash_account_state;
+
+    #[rstest]
+    fn reported_transfers_ignore_collateral_changes_in_one_base_wallet() {
+        let mut state = cash_account_state();
+        state.account_type = AccountType::Margin;
+        let total = Money::from("100 RUB");
+        state.base_currency = Some(total.currency);
+        state.balances = vec![
+            crate::types::AccountBalance::new_checked(
+                total,
+                Money::from("40 RUB"),
+                Money::from("60 RUB"),
+            )
+            .unwrap(),
+        ];
+        let value = ReportedCashTransfers::encode(&state, 100_000_000_000).unwrap();
+        state.info = Some(Params::new(
+            [(ReportedCashTransfers::KEY.to_owned(), value)].into(),
+        ));
+        let mut released = state.clone();
+        released.balances[0] =
+            crate::types::AccountBalance::new_checked(total, Money::zero(total.currency), total)
+                .unwrap();
+        assert!(
+            ReportedCashTransfers::changes(state.account_id, &[state.clone(), released])
+                .unwrap()
+                .is_empty()
+        );
+        state.balances.push(state.balances[0]);
+        assert!(ReportedCashTransfers::resolve(&state).is_err());
+    }
 
     #[rstest]
     fn reported_transfer_statement_rejects_foreign_or_invalid_metadata() {

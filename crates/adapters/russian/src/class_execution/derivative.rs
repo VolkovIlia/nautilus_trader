@@ -209,24 +209,21 @@ impl TBankProductionExecutionConfig {
         Ok(owner)
     }
 
-    /// Establish a verified securities opening for a read-only mixed account.
+    /// Establish a verified securities or contract opening for a read-only observer.
     /// The scoped journal retains the baseline for subsequent native starts.
     ///
     /// # Errors
-    /// Returns an error if contracts traded, orders are active, evidence is incomplete
+    /// Returns an error if trades span securities and contracts, orders are active, evidence is incomplete
     /// or the positions, cash, commissions or opening identities disagree.
     pub async fn reconcile_opening_fills(&self) -> anyhow::Result<Vec<FillReport>> {
         let mut scope = self.derivative_scope()?;
-        scope.require_securities()?;
         let mut owner = self.derivative_observer()?;
         let (client, _) = owner.private_transport();
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
                 scope.refresh_listings(&client).await?;
-                scope
-                    .reconcile_securities_opening(&client, &mut owner)
-                    .await
+                scope.reconcile_observer_opening(&client, &mut owner).await
             }),
         )
         .await

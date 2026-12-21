@@ -311,7 +311,7 @@ impl TBankClient {
         Ok(id)
     }
 
-    async fn read_contract_history(
+    pub(crate) async fn read_contract_history(
         &self,
         scope: &history_recovery::ContractHistory<'_>,
         max_pages: usize,

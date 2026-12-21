@@ -1892,7 +1892,7 @@ impl ExecutionClient for ClassExecutionClient {
             self.scope.check_derivative_journal(owner.journal())?;
             if baseline.is_some() {
                 self.scope
-                    .reconcile_securities_opening(&self.client, &mut owner)
+                    .reconcile_observer_opening(&self.client, &mut owner)
                     .await?;
             }
         } else if self.scope.verified.manifest.family == InstrumentFamily::Currency
@@ -1955,7 +1955,7 @@ impl ExecutionClient for ClassExecutionClient {
             {
                 // The engine redacts arbitrary connection errors. Give the
                 // operator a recovery instruction without exposing holdings.
-                const REASON: &str = "open production positions require the original native cache or verified securities history";
+                const REASON: &str = "open production positions require the original native cache or verified opening history";
                 log::error!("T-Bank startup refused: {REASON}");
                 anyhow::bail!(REASON);
             }

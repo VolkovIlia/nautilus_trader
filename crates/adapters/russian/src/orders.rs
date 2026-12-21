@@ -3253,6 +3253,7 @@ pub(crate) mod tests {
         if scope.is_some() {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    contract_postings: None,
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,
@@ -6490,6 +6491,7 @@ pub(crate) mod tests {
         if production {
             journal
                 .retain_rest_spot_baseline(crate::history_recovery::ReconciledSpotHistory {
+                    contract_postings: None,
                     bond_coupons: vec![],
                     dividends: vec![],
                     transfers: None,

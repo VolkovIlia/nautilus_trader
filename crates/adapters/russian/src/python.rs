@@ -4447,8 +4447,8 @@ impl PyTBankProductionExecutionClientConfig {
         )
     }
 
-    /// Verify and retain securities executions for a mixed production observer.
-    /// Requires a quiet account, untraded contracts and an unlocked observer journal.
+    /// Verify and retain securities or derivative executions for a production observer.
+    /// Requires a quiet account, a single history scope and an unlocked observer journal.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
     fn reconcile_opening_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let config = self.execution.clone();

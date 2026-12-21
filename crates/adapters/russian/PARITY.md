@@ -4591,9 +4591,12 @@ flat report. Futures require a fresh price for the margin calculation.
 
 The mass report covers the observation time only. LiveNode requires the
 original cache for open positions unless the journal contains an independently
-verified securities opening. For a quiet RUB account that has traded only
-shares, funds or bonds, include the complete history selection above and an
-untraded option or future. With the node stopped, call the following once.
+verified opening. For a quiet RUB account that has traded only shares, funds
+or bonds, include the complete history selection above and an untraded
+option or future. For a derivatives-only account, restore the original
+provider with dated terms for every traded contract, including closed
+positions. Include only futures and options in that scope. With the node
+stopped, call the following once.
 
 ```python
 fills = await execution.reconcile_opening_fills()
@@ -4609,13 +4612,22 @@ LiveNode verifies the opening again at startup and reconstructs account-scoped
 external positions. Opening fills are available through fill queries and
 are excluded from the current mass report to avoid applying them twice.
 Subsequent observations check the retained ledger against broker operations.
-A changed trade, nonzero variation margin or collateral prevents recovery.
-Confirmed transfers, dividends and reported bond valuations travel with the
-account state. No bond submission route is installed for the observer.
+For a securities opening, nonzero variation margin or collateral prevents
+recovery. Confirmed transfers, dividends and reported bond valuations travel
+with the account state.
 
-This mode cannot reconstruct past derivative executions, submit, modify
-or cancel broker orders or settle expirations. The sandbox derivative
-lifecycle remains separate from production observation.
+For a contract opening, the observer verifies signed futures positions and
+long option positions against custody, checks available stable entry prices
+and reconciles collateral separately from total RUB cash. The journal and
+`AccountState.info["tbank.lifecycle.v1"]` retain posted variation margin
+by operation ID. A changed posting, even for the same amount, blocks restart.
+A new trade or clearing posting after the baseline also requires a fresh
+reconciliation before the retained opening can be used again.
+
+The observer cannot combine historical securities and derivative trades
+in a single opening, import short options, submit, modify or cancel broker
+orders or settle expirations. The sandbox derivative lifecycle remains
+separate from production observation.
 
 For an account holding only RUB and deliverable currencies or precious
 metals, configure every delivery listing in both the inventory and the
