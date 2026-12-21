@@ -39,7 +39,7 @@ use nautilus_common::{
 };
 use nautilus_core::{UUID4, UnixNanos, WeakCell};
 use nautilus_model::{
-    data::{InstrumentStatus, OrderBookDeltas, QuoteTick, TradeTick},
+    data::{OrderBookDeltas, QuoteTick, TradeTick},
     enums::{
         ContingencyType, MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType,
         TimeInForce, TriggerType,
@@ -79,10 +79,30 @@ struct TriggerTimes {
 }
 
 #[derive(Clone, Copy)]
+enum TriggerSession {
+    Unrestricted,
+    Closed,
+    Open(TriggerTime),
+}
+
+impl TriggerSession {
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Closed, _) | (_, Self::Closed) => Self::Closed,
+            (Self::Unrestricted, session) | (session, Self::Unrestricted) => session,
+            (Self::Open(left), Self::Open(right)) => Self::Open(TriggerTime {
+                event: left.event.max(right.event),
+                received: left.received.max(right.received),
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct TriggerWindow {
     now: UnixNanos,
     max_age: Option<NonZeroU64>,
-    status: Option<InstrumentStatus>,
+    session: TriggerSession,
 }
 
 impl TriggerWindow {
@@ -91,14 +111,17 @@ impl TriggerWindow {
             return false;
         };
 
-        if let Some(status) = self.status
-            && (continuous_action(&status) != MarketStatusAction::Trading
-                || time.event < status.ts_event
-                || time.received < status.ts_init
-                || time.event > time.received
-                || time.received > self.now)
-        {
-            return false;
+        match self.session {
+            TriggerSession::Closed => return false,
+            TriggerSession::Open(start)
+                if time.event < start.event
+                    || time.received < start.received
+                    || time.event > time.received
+                    || time.received > self.now =>
+            {
+                return false;
+            }
+            _ => {}
         }
         self.max_age.is_none_or(|max_age| {
             self.now
@@ -114,7 +137,7 @@ impl TriggerTimes {
         &mut self,
         event: UnixNanos,
         received: UnixNanos,
-        window: TriggerWindow,
+        window: Option<TriggerWindow>,
     ) -> bool {
         Self::record(&mut self.quote, TriggerTime { event, received }, window)
     }
@@ -123,14 +146,19 @@ impl TriggerTimes {
         &mut self,
         event: UnixNanos,
         received: UnixNanos,
-        window: TriggerWindow,
+        window: Option<TriggerWindow>,
     ) -> bool {
         Self::record(&mut self.trade, TriggerTime { event, received }, window)
     }
 
-    fn record(last: &mut Option<TriggerTime>, time: TriggerTime, window: TriggerWindow) -> bool {
-        if !window.contains(Some(time)) || last.is_some_and(|previous| previous.event > time.event)
-        {
+    fn record(
+        last: &mut Option<TriggerTime>,
+        time: TriggerTime,
+        window: Option<TriggerWindow>,
+    ) -> bool {
+        if window.is_some_and(|w| {
+            !w.contains(Some(time)) || last.is_some_and(|previous| previous.event > time.event)
+        }) {
             return false;
         }
         *last = Some(time);
@@ -961,38 +989,57 @@ impl OrderEmulator {
         log::info!("Emulating {order}");
     }
 
-    fn session_status(&self, id: InstrumentId) -> Option<InstrumentStatus> {
+    fn trigger_session(&self, id: InstrumentId) -> TriggerSession {
         let cache = self.cache.borrow();
-        // Neutral observations do not revoke a preceding halt. Walk the
-        // bounded cache without allocating a copy of the status history.
+        // Neutral observations do not revoke a preceding halt.
         for index in 0.. {
-            let status = cache.instrument_status_at_index(&id, index)?;
+            let Some(status) = cache.instrument_status_at_index(&id, index) else {
+                break;
+            };
+
             match continuous_action(status) {
                 MarketStatusAction::Pause
                 | MarketStatusAction::Suspend
                 | MarketStatusAction::Close
-                | MarketStatusAction::Halt => return Some(*status),
-                MarketStatusAction::Trading | MarketStatusAction::PreOpen => {
-                    return (status.action == MarketStatusAction::Trading
-                        && status.is_trading == Some(true))
-                    .then_some(*status);
+                | MarketStatusAction::Halt => return TriggerSession::Closed,
+                MarketStatusAction::Trading if status.is_trading == Some(true) => {
+                    return TriggerSession::Open(TriggerTime {
+                        event: status.ts_event,
+                        received: status.ts_init,
+                    });
                 }
+                MarketStatusAction::Trading | MarketStatusAction::PreOpen => break,
                 _ => {}
             }
         }
-        None
+        TriggerSession::Unrestricted
     }
 
     fn trigger_window(&self, instrument_id: InstrumentId) -> Option<TriggerWindow> {
+        self.order_trigger_window(instrument_id, instrument_id)
+    }
+
+    // Only the price source is shared across orders. Apply the target's
+    // session at release and trailing updates without blocking other orders.
+    fn order_trigger_window(
+        &self,
+        source: InstrumentId,
+        target: InstrumentId,
+    ) -> Option<TriggerWindow> {
         let max_age = self.config.max_trigger_age_ns;
-        let status = self.session_status(instrument_id);
-        if max_age.is_none() && status.is_none() {
+        let mut session = self.trigger_session(source);
+
+        if target != source {
+            session = session.intersect(self.trigger_session(target));
+        }
+
+        if max_age.is_none() && matches!(session, TriggerSession::Unrestricted) {
             return None;
         }
         Some(TriggerWindow {
             now: self.clock.borrow().timestamp_ns(),
             max_age,
-            status,
+            session,
         })
     }
 
@@ -1330,27 +1377,18 @@ impl OrderEmulator {
                 let best_bid = book.best_bid_price();
                 let best_ask = book.best_ask_price();
 
-                if let Some(w) = window {
-                    if book.ts_last != deltas.ts_event
-                        || !self
-                            .trigger_times
-                            .entry(*instrument_id)
-                            .or_default()
-                            .record_quote(book.ts_last, deltas.ts_init, w)
-                    {
-                        return;
-                    }
-                    matching_core.bid = best_bid;
-                    matching_core.ask = best_ask;
-                } else {
-                    if let Some(best_bid) = best_bid {
-                        matching_core.set_bid_raw(best_bid);
-                    }
-
-                    if let Some(best_ask) = best_ask {
-                        matching_core.set_ask_raw(best_ask);
-                    }
+                if (window.is_some() && book.ts_last != deltas.ts_event)
+                    || !self
+                        .trigger_times
+                        .entry(*instrument_id)
+                        .or_default()
+                        .record_quote(book.ts_last, deltas.ts_init, window)
+                {
+                    return;
                 }
+                // Do not assign the new timestamp to a removed side.
+                matching_core.bid = best_bid;
+                matching_core.ask = best_ask;
             } else {
                 log::error!(
                     "Cannot handle `OrderBookDeltas`: no book being maintained for {}",
@@ -1377,13 +1415,12 @@ impl OrderEmulator {
         let window = self.trigger_window(quote.instrument_id);
         let instrument_id = &quote.instrument_id;
         if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            if window.is_some_and(|w| {
-                !self
-                    .trigger_times
-                    .entry(*instrument_id)
-                    .or_default()
-                    .record_quote(quote.ts_event, quote.ts_init, w)
-            }) {
+            if !self
+                .trigger_times
+                .entry(*instrument_id)
+                .or_default()
+                .record_quote(quote.ts_event, quote.ts_init, window)
+            {
                 return;
             }
             matching_core.set_bid_raw(quote.bid_price);
@@ -1404,13 +1441,12 @@ impl OrderEmulator {
         let window = self.trigger_window(trade.instrument_id);
         let instrument_id = &trade.instrument_id;
         if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            if window.is_some_and(|w| {
-                !self
-                    .trigger_times
-                    .entry(*instrument_id)
-                    .or_default()
-                    .record_trade(trade.ts_event, trade.ts_init, w)
-            }) {
+            if !self
+                .trigger_times
+                .entry(*instrument_id)
+                .or_default()
+                .record_trade(trade.ts_event, trade.ts_init, window)
+            {
                 return;
             }
             matching_core.set_last_raw(trade.price);
@@ -1836,18 +1872,10 @@ impl OrderEmulator {
         matching_core: &OrderMatchingCore,
         trigger_instrument_id: InstrumentId,
     ) -> Option<Price> {
-        // A separate trigger instrument does not confer permission to
-        // submit to a halted execution instrument.
-        if order.instrument_id() != trigger_instrument_id
-            && self
-                .session_status(order.instrument_id())
-                .is_some_and(|status| continuous_action(&status) != MarketStatusAction::Trading)
-        {
-            return None;
-        }
-
         let use_last = order.emulation_trigger() == Some(TriggerType::LastPrice);
-        if let Some(window) = self.trigger_window(trigger_instrument_id) {
+        if let Some(window) =
+            self.order_trigger_window(trigger_instrument_id, order.instrument_id())
+        {
             let times = self.trigger_times.get(&trigger_instrument_id)?;
             let event = if use_last { times.trade } else { times.quote };
             if !window.contains(event) {
@@ -2052,7 +2080,7 @@ impl OrderEmulator {
         let mut last = matching_core.last;
         let price_increment = matching_core.price_increment;
         let instrument_id = matching_core.instrument_id;
-        let window = self.trigger_window(instrument_id);
+        let window = self.order_trigger_window(instrument_id, order.instrument_id());
         let times = window
             .and_then(|_| self.trigger_times.get(&instrument_id))
             .copied()
@@ -2395,26 +2423,22 @@ fn seed_matching_core(
         if (core.last.is_none() || window.is_some())
             && let Some(trade) = cache.trade(&core.instrument_id)
         {
-            if let Some(w) = window {
-                let time = times.entry(core.instrument_id).or_default();
-                if time.trade.is_some_and(|at| at.event >= trade.ts_event)
-                    || !time.record_trade(trade.ts_event, trade.ts_init, w)
-                {
-                    return;
-                }
+            let time = times.entry(core.instrument_id).or_default();
+            if (window.is_some() && time.trade.is_some_and(|at| at.event >= trade.ts_event))
+                || !time.record_trade(trade.ts_event, trade.ts_init, window)
+            {
+                return;
             }
             core.set_last_raw(trade.price);
         }
     } else if (core.bid.is_none() || core.ask.is_none() || window.is_some())
         && let Some(quote) = cache.quote(&core.instrument_id)
     {
-        if let Some(w) = window {
-            let time = times.entry(core.instrument_id).or_default();
-            if time.quote.is_some_and(|at| at.event >= quote.ts_event)
-                || !time.record_quote(quote.ts_event, quote.ts_init, w)
-            {
-                return;
-            }
+        let time = times.entry(core.instrument_id).or_default();
+        if (window.is_some() && time.quote.is_some_and(|at| at.event >= quote.ts_event))
+            || !time.record_quote(quote.ts_event, quote.ts_init, window)
+        {
+            return;
         }
         core.set_bid_raw(quote.bid_price);
         core.set_ask_raw(quote.ask_price);
@@ -2500,7 +2524,7 @@ mod tests {
     };
     use nautilus_core::{Params, UUID4, UnixNanos};
     use nautilus_model::{
-        data::{QuoteTick, TradeTick},
+        data::{InstrumentStatus, QuoteTick, TradeTick},
         enums::{
             AggressorSide, OmsType, OrderSide, OrderType, TimeInForce, TrailingOffsetType,
             TriggerType,
@@ -7406,6 +7430,76 @@ mod tests {
         quote.ts_event = 100.into();
         quote.ts_init = 100.into();
         emulator.borrow_mut().on_quote_tick(quote);
+        assert_eq!(risk.get_messages().len(), 1);
+    }
+
+    #[rstest]
+    fn instrument_status_cross_trigger_respects_both_clocks(
+        instrument: CryptoPerpetual,
+        #[values(TriggerType::BidAsk, TriggerType::LastPrice)] source: TriggerType,
+        #[values(false, true)] source_status: bool,
+        #[values(false, true)] age_limit: bool,
+    ) {
+        let (clock, cache, emulator) = create_emulator();
+        let _events = register_risk_event_handler("RiskEngine.process.cross_trigger");
+        let risk = register_risk_command_handler("RiskEngine.queue_execute.cross_trigger");
+        let trigger = btcusd_bybit();
+        add_instrument_to_cache(&cache, &instrument);
+        add_instrument_to_cache(&cache, &trigger);
+        set_trigger_time(&clock, 100);
+
+        if age_limit {
+            emulator.borrow_mut().config.max_trigger_age_ns = NonZeroU64::new(20);
+        }
+        let open = |id, event: u64, received: u64| {
+            cache
+                .borrow_mut()
+                .add_instrument_status(InstrumentStatus::new(
+                    id,
+                    MarketStatusAction::Trading,
+                    event.into(),
+                    received.into(),
+                    None,
+                    None,
+                    Some(true),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        };
+        open(instrument.id(), 94, 98);
+
+        if source_status {
+            open(trigger.id(), 96, 96);
+        }
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .trigger_instrument_id(trigger.id())
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(source)
+            .build();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        let price = |event: u64, received: u64| {
+            if source == TriggerType::LastPrice {
+                let mut tick = create_trade_tick(&trigger, "5101.00");
+                tick.ts_event = event.into();
+                tick.ts_init = received.into();
+                emulator.borrow_mut().on_trade_tick(tick);
+            } else {
+                let mut tick = create_quote_tick(&trigger, "5100.00", "5101.00");
+                tick.ts_event = event.into();
+                tick.ts_init = received.into();
+                emulator.borrow_mut().on_quote_tick(tick);
+            }
+        };
+        let boundary = if source_status { 96 } else { 94 };
+        price(boundary - 1, 99);
+        assert!(risk.get_messages().is_empty());
+        price(boundary, 97);
+        assert!(risk.get_messages().is_empty());
+        price(boundary, 98);
         assert_eq!(risk.get_messages().len(), 1);
     }
 

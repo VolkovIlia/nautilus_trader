@@ -5001,6 +5001,123 @@ def test_provider_equity_emulated_stop_limit(at_start: bool, tif: TimeInForce) -
         engine.dispose()
 
 
+@pytest.mark.parametrize("max_age", [None, 2000])
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_provider_equity_emulated_cross_instrument_reopen(
+    max_age: int | None,
+    cached: bool,
+    shared: bool,
+) -> None:
+    """
+    A price from an open fund must also satisfy the share's reopening boundary.
+    """
+    equity = _cash_equity("share")
+    fund = _cash_equity("fund")
+    size = Quantity.from_int(100)
+    released = []
+    filled = []
+
+    class CrossEntry(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(fund.id)
+            self.subscribe_quotes(equity.id)
+            self.subscribe_instrument_status(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_init == (3100 if cached else 1000):
+                targets = (equity, fund) if shared else (equity,)
+                for target in targets:
+                    self.submit_order(
+                        self.order_factory.stop_limit(
+                            target.id,
+                            OrderSide.BUY,
+                            Quantity.from_int(20),
+                            price=Price.from_str("100.25"),
+                            trigger_price=Price.from_str("100.00"),
+                            trigger_type=TriggerType.BID_ASK,
+                            emulation_trigger=TriggerType.BID_ASK,
+                            trigger_instrument_id=fund.id,
+                            time_in_force=TimeInForce.DAY,
+                        ),
+                    )
+
+        def on_order_released(self, event: OrderReleased) -> None:
+            released.append(event.ts_event)
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append((event.instrument_id, event.ts_event, event.last_qty))
+
+    policy = OrderEmulatorConfig(max_trigger_age_ns=max_age)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, emulator=policy))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=Currency.from_str("RUB"),
+            starting_balances=[Money.from_str("5000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_instrument(fund)
+        engine.add_strategy(CrossEntry(StrategyConfig()))
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 1500, 1500, is_trading=False),
+                InstrumentStatus(
+                    equity.id,
+                    MarketStatusAction.TRADING,
+                    2900,
+                    3000,
+                    is_trading=True,
+                ),
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(
+                    fund.id,
+                    Price.from_str("99.90"),
+                    Price.from_str(ask),
+                    size,
+                    size,
+                    ts,
+                    at,
+                )
+                for ts, at, ask in [
+                    (1000, 1000, "99.99"),
+                    (2000, 2000, "100.00"),
+                    (2500, 3500, "100.00"),
+                    (4000, 4000, "100.00"),
+                ]
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(
+                    equity.id,
+                    Price.from_str("99.90"),
+                    Price.from_str("100.00"),
+                    size,
+                    size,
+                    3100,
+                    3100,
+                ),
+            ],
+        )
+        engine.run()
+        fund_time = 3100 if cached else 2000
+        assert released == ([fund_time, 4000] if shared else [4000])
+        expected = [(equity.id, 4000, Quantity.from_int(20))]
+        if shared:
+            expected.insert(0, (fund.id, fund_time, Quantity.from_int(20)))
+
+        assert filled == expected
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize(("max_age", "release"), [(None, 2000), (500, 3000)])
 @pytest.mark.parametrize("at_start", [False, True])
 def test_provider_stop_limit_uses_exchange_time_at_release(

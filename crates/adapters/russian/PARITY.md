@@ -2469,8 +2469,13 @@ auction or explicit trading prohibition holds the local order. After
 explicit reopening, both the event and receipt times of the trigger price
 must reach the corresponding status times. Neutral observations leave
 the previous decision in effect while it remains in the bounded cache.
-A trigger on another instrument cannot release an order on a halted
-instrument. Without status history the emulator cannot infer a pause.
+For a cross-instrument trigger, an execution instrument on pause holds
+the order even when the signal instrument remains open. On resumption
+the price must satisfy both session boundaries independently for exchange
+time and receipt time. This also applies to prices cached before submission
+and to trailing stop updates. Other orders sharing the signal instrument
+retain their own session rules. Without status history the emulator cannot
+infer a pause.
 
 To bound the age of trigger prices, pass the same emulator policy to
 the backtest and the live node. The following example permits five seconds.
