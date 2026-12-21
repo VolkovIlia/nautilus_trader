@@ -6928,6 +6928,72 @@ def test_sandbox_observe_completes_only_missing_evidence(
     assert cycle["load"](tmp_path, "buy-native") == original
 
 
+def test_sandbox_class_restart_observation_preserves_native_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Recover interrupted restart reads without treating a sale as a new fill.
+    """
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    main = cycle["main"]
+    save = cycle["save"]
+    save(tmp_path, "account", {"accountId": "demo-42"})
+    save(tmp_path, "pg", {})
+    token = tmp_path / "sandbox-token"
+    token.write_text("test-token", encoding="utf-8")
+
+    args = [
+        "sandbox_class_live.py",
+        "restart",
+        str(tmp_path),
+        "--token-file",
+        str(token),
+        "--postgres",
+        str(tmp_path / "pg.json"),
+        "--cycle",
+        "3",
+    ]
+
+    monkeypatch.setattr(sys, "argv", [*args, "--observe"])
+    node = Mock(return_value={"position": "1"})
+    broker = Mock()
+    broker.read.return_value = {"captured": True}
+    audit = Mock()
+    monkeypatch.setitem(main.__globals__, "run_live", node)
+    monkeypatch.setitem(main.__globals__, "Sandbox", Mock(return_value=broker))
+    monkeypatch.setitem(main.__globals__, "audit", audit)
+    with pytest.raises(FileNotFoundError, match="saved native checkpoint"):
+        main()
+    node.assert_not_called()
+    original = {"position": "0", "fills": []}
+    save(tmp_path, "cycle-3-restart-native", original)
+    save(tmp_path, "cycle-3-restart-orders", {"orders": []})
+    with pytest.raises(RuntimeError, match="differs"):
+        main()
+    broker.read.assert_not_called()
+    audit.assert_not_called()
+    node.return_value = original
+    main()
+    assert node.call_args.args[3:5] == ("restart", False)
+    assert node.call_args.kwargs["cycle"] == 3
+    assert [call.args[1] for call in broker.read.call_args_list] == [
+        "GetSandboxPositions",
+        "GetSandboxPortfolio",
+        "GetSandboxWithdrawLimits",
+        "GetSandboxOperationsByCursor",
+    ]
+    assert cycle["load"](tmp_path, "cycle-3-restart-native") == original
+    assert cycle["load"](tmp_path, "cycle-3-restart-orders") == {"orders": []}
+    audit.assert_called_once_with(tmp_path, "restart", original, "cycle-3-restart", cycle=3)
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(FileExistsError, match="phase already recorded"):
+        main()
+
+
 @pytest.mark.parametrize("method", ["PostSandboxOrder", "CancelSandboxOrder", "GetSandboxOrders"])
 def test_sandbox_timeout_retries_only_observations(
     method: str,

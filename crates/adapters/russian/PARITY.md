@@ -3149,7 +3149,7 @@ an amended entry. Local protection is inactive while the node is down.
 ## Execution boundaries
 
 For a read-only position snapshot, pass the broker account ID and a provider
-covering the account's entire securities and derivatives inventory to Python's
+covering the account's securities, derivatives and selected wallets to Python's
 `TBankHistoryClient` or the equivalent universe to Rust's `TBankClient`.
 
 ```python
@@ -3161,7 +3161,17 @@ for report in reports:
 The client verifies the instruments and requires two consistent observations
 of broker positions and portfolio within the age budget. Signed decimal units
 include blocked holdings. An absent holding yields a flat report for its
-configured instrument. Wallet balances are accounted for separately.
+configured instrument.
+
+Including RUB-settled currencies or metals requires one verified listing
+per delivery asset and coverage of all nonzero delivery wallets. Portfolio
+UID, position UID, ticker and quantity must match the verified listing and
+the sum of free and blocked units in Positions. Reported blocks must agree.
+Quantities are native units, independent of lot size and quote nominal.
+A missing asset in both inventories yields a flat report only with a
+reported RUB wallet. Fractional or negative deliveries are unsupported.
+This read-only snapshot supplies neither cost basis nor order ownership.
+Live execution still reconciles reservations and operations separately.
 
 LiveNode's open-order lookback includes resting orders accepted before the
 window. With `open_check_open_only=False`, the execution client also returns

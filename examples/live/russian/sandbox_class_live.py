@@ -14,6 +14,11 @@
 # -------------------------------------------------------------------------------------------------
 """
 Whole-lot LiveNode sandbox verification with a restart between buy and sell.
+
+If a snapshot stops after the native checkpoint is saved, repeat the same buy, sell or
+restart phase with --observe. The recovered native result must match before missing
+broker observations can be saved.
+
 """
 
 import argparse
@@ -1007,8 +1012,8 @@ def _parse_args() -> argparse.Namespace:
     if args.retained_derivative and args.phase != "reconcile":
         parser.error("--retained-derivative requires reconcile")
 
-    if args.observe and args.phase not in {"buy", "sell"}:
-        parser.error("--observe requires buy or sell")
+    if args.observe and args.phase not in {"buy", "sell", "restart"}:
+        parser.error("--observe requires buy, sell or restart")
 
     if args.wait_secs < 0 or (args.wait_secs and args.phase != "reconcile"):
         parser.error("--wait-secs requires reconcile and a nonnegative duration")
@@ -1083,14 +1088,18 @@ def main() -> None:
         )
         return
     label = _checkpoint(args.cycle, args.label or args.phase)
-    if not args.observe and (args.output / f"{label}-native.json").exists():
+    recorded = (args.output / f"{label}-native.json").exists()
+    if args.observe and args.phase == "restart" and not recorded:
+        raise FileNotFoundError("restart observation requires a saved native checkpoint")
+
+    if not args.observe and recorded:
         raise FileExistsError("phase already recorded, use replay or a fresh reconciliation label")
     observed = run_live(
         args.output,
         args.token_file.read_text().strip(),
         json.loads(args.postgres.read_bytes()),
         args.phase,
-        args.observe,
+        args.observe and args.phase in {"buy", "sell"},
         args.wait_secs,
         retained_derivative=args.retained_derivative,
         cycle=args.cycle,

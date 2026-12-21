@@ -489,6 +489,47 @@ fn verify_class_wallets(
     Ok(())
 }
 
+// A broker wallet is fungible across boards. Never attribute it to a
+// listing from its symbol, or use the settlement currency as delivery.
+fn delivery_asset(item: &VerifiedInstrument) -> anyhow::Result<Currency> {
+    let source = &item.source["instrument"];
+    anyhow::ensure!(
+        item.manifest.family == InstrumentFamily::Currency
+            && item.manifest.mapping.size_precision == 0
+            && source["currency"]
+                .as_str()
+                .is_some_and(|code| code.eq_ignore_ascii_case("rub")),
+        "expected integral RUB-settled delivery"
+    );
+    let nominal: WireMoney = serde_json::from_value(source["nominal"].clone())?;
+    let asset = nominal.currency.to_ascii_uppercase().parse()?;
+    crate::live_instruments::delivery_multiplier(asset, Currency::RUB(), nominal.value.decimal()?)?;
+    Ok(asset)
+}
+
+fn delivery_amounts(
+    asset: Currency,
+    money: &[ExactMoney],
+    blocked: &[ExactMoney],
+) -> anyhow::Result<(Decimal, Decimal)> {
+    let amount = |rows: &[ExactMoney]| {
+        rows.iter()
+            .find(|row| row.currency == asset)
+            .map_or(0, |row| row.amount_nanos)
+    };
+    let free = amount(money);
+    let reserved = amount(blocked);
+    let total = free
+        .checked_add(reserved)
+        .context("delivery wallet overflow")?;
+    let units = Decimal::try_from_i128_with_scale(total, 9)?;
+    anyhow::ensure!(
+        free >= 0 && reserved >= 0 && units.is_integer(),
+        "invalid delivery units"
+    );
+    Ok((units, Decimal::try_from_i128_with_scale(reserved, 9)?))
+}
+
 pub(crate) fn decode_scoped(
     account: &str,
     positions: Value,
@@ -632,7 +673,28 @@ pub(crate) fn decode_scoped(
                 .transpose()?
                 .unwrap_or_default();
 
-            if blocked.is_zero() {
+            // A read-only position query can prove a blocked quantity from
+            // both inventories, but cannot attribute it to a working order.
+            // Class execution still requires the journal reservation below.
+            if class.is_none()
+                && let Some(item) = by_uid.get(row.instrument_uid.as_str())
+                && item.manifest.family == InstrumentFamily::Currency
+            {
+                let asset = delivery_asset(item)?;
+                let (total, reserved) = delivery_amounts(asset, &money, &blocked_money)?;
+                anyhow::ensure!(
+                    quantity == total
+                        && row.ticker == item.manifest.ticker
+                        && row.position_uid == item.manifest.position_uid
+                        && !row.blocked
+                        && row
+                            .current_price
+                            .as_ref()
+                            .is_none_or(|price| price["currency"] == "rub")
+                        && blocked == reserved,
+                    "delivery portfolio identity or reservation mismatch"
+                );
+            } else if blocked.is_zero() {
                 verify_portfolio_blocked_units(row.blocked, row.blocked_lots.as_ref(), 0)?;
             } else {
                 let (currency, matched) = match reservation {
@@ -846,6 +908,60 @@ impl AccountObservation {
         Ok(())
     }
 
+    fn delivery_positions(
+        &self,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
+        let mut units = HashMap::new();
+        let mut assets = HashSet::new();
+        let mut rows: HashMap<_, _> = self
+            .currency_rows
+            .iter()
+            .map(|row| (row.uid.as_str(), row))
+            .collect();
+
+        for item in instruments
+            .iter()
+            .filter(|item| item.manifest.family == InstrumentFamily::Currency)
+        {
+            let asset = delivery_asset(item)?;
+            anyhow::ensure!(assets.insert(asset), "ambiguous delivery wallet");
+            let mapping = &item.manifest.mapping;
+            let position = rows.remove(mapping.uid.as_str());
+            let (quantity, _) = delivery_amounts(asset, &self.money, &self.blocked_money)?;
+            anyhow::ensure!(
+                position.is_none_or(|row| row.position_uid == item.manifest.position_uid)
+                    && position.map_or(Decimal::ZERO, |row| row.quantity) == quantity,
+                "delivery wallet and portfolio position disagree"
+            );
+            units.insert(mapping.instrument, quantity);
+        }
+
+        if !assets.is_empty() {
+            let (rub_uid, _) = self
+                .portfolio_rub
+                .as_ref()
+                .context("missing RUB portfolio wallet")?;
+            anyhow::ensure!(
+                rows.len() == 1
+                    && rows.get(rub_uid.as_str()).is_some_and(|rub| instruments
+                        .iter()
+                        .all(|item| item.manifest.mapping.uid != rub.uid
+                            && item.manifest.position_uid != rub.position_uid))
+                    && self.money.iter().any(|row| row.currency == Currency::RUB())
+                    && self
+                        .money
+                        .iter()
+                        .chain(&self.blocked_money)
+                        .all(|row| row.amount_nanos == 0
+                            || row.currency == Currency::RUB()
+                            || assets.contains(&row.currency)),
+                "incomplete delivery wallet scope"
+            );
+        }
+        Ok(units)
+    }
+
     pub(crate) fn security_position_reports(
         &self,
         account: AccountId,
@@ -865,14 +981,13 @@ impl AccountObservation {
             );
         }
         let mut reports = Vec::new();
+        let mut deliveries = self.delivery_positions(instruments)?;
 
         for item in instruments {
             let mapping = &item.manifest.mapping;
-            anyhow::ensure!(
-                item.manifest.family != InstrumentFamily::Currency,
-                "wallet positions require class reconciliation"
-            );
-            let units = if let Some(holding) = holdings.remove(&mapping.instrument) {
+            let units = if let Some(quantity) = deliveries.remove(&mapping.instrument) {
+                quantity
+            } else if let Some(holding) = holdings.remove(&mapping.instrument) {
                 anyhow::ensure!(
                     holding.uid == mapping.uid
                         && holding.position_uid == item.manifest.position_uid
@@ -1268,9 +1383,9 @@ impl TBankClient {
         Ok(())
     }
 
-    /// Read current security and derivative positions for a complete account universe.
+    /// Read security, derivative and deliverable positions for a complete account universe.
     /// The provider is reverified before comparing two independent inventory reads.
-    /// Currency wallets require separate delivery and cash evidence.
+    /// Delivery requires matching wallet and portfolio evidence for a unique listing.
     ///
     /// # Errors
     /// Returns an error if identities, quantities, freshness or inventory coverage disagree.
@@ -1848,6 +1963,111 @@ mod tests {
         assert!(verify_portfolio_blocked_units(true, Some(&ten), 10).is_err());
         assert!(verify_portfolio_blocked_units(false, None, 0).is_ok());
     }
+    #[rstest::rstest]
+    #[case("cny", "CNYRUB_TOM", 1, 1000)]
+    #[case("kzt", "KZTRUB_TOM", 100, 10000)]
+    #[case("xau", "GLDRUB_TOM", 1, 1)]
+    #[case("xag", "SLVRUB_TOM", 1, 100)]
+    #[case("xpt", "PLTRUB_TOM", 1, 1)]
+    #[case("xpd", "PLDRUB_TOM", 1, 1)]
+    fn mixed_position_reports_reconcile_delivery_units(
+        #[case] code: &str,
+        #[case] ticker: &str,
+        #[case] nominal: u32,
+        #[case] lot: u32,
+        #[values(false, true)] locked: bool,
+    ) {
+        let (stock, _) = crate::orders::tests::fixture();
+        let mut delivery = stock.clone();
+        let manifest = &mut delivery.manifest;
+        manifest.family = InstrumentFamily::Currency;
+        manifest.mapping.instrument = format!("{ticker}-CETS.MOEX").parse().unwrap();
+        manifest.mapping.uid = "delivery".into();
+        manifest.mapping.lot_size = lot;
+        manifest.position_uid = "delivered".into();
+        manifest.ticker = ticker.into();
+        delivery.source = json!({"instrument":{"currency":"rub","nominal":{"currency":code,"units":nominal.to_string()}}});
+        let instruments = [stock, delivery];
+        let account = AccountId::from("TBANK_PRODUCTION-a");
+        let reserve = if locked { lot } else { 0 };
+        let positions = json!({"accountId":"a","money":[
+            {"currency":"rub","units":"100"}, {"currency":code,"units":(2*lot-reserve).to_string()}
+        ],"blocked":[{"currency":code,"units":reserve.to_string()}],
+        "securities":[{"instrumentUid":"uid","positionUid":"pos","balance":"20","blocked":"10"}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"delivery","positionUid":"delivered","instrumentType":"currency",
+             "ticker":ticker,"quantity":{"units":(2*lot).to_string()},"blockedLots":{"units":reserve.to_string()}},
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+             "ticker":"RUB000UTSTOM","quantity":{"units":"100"}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"share",
+             "quantity":{"units":"30"},"blockedLots":{"units":"10"}}
+        ]});
+        let read = |positions: Value, portfolio: Value, items: &[VerifiedInstrument]| {
+            decode(
+                "a",
+                positions,
+                portfolio,
+                items,
+                (window(1, 2), window(2, 3)),
+            )?
+            .security_position_reports(account, items, None)
+        };
+        let reports = read(positions.clone(), portfolio.clone(), &instruments).unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].signed_decimal_qty, Decimal::from(30));
+        assert_eq!(
+            reports[1].instrument_id,
+            instruments[1].manifest.mapping.instrument
+        );
+        assert_eq!(reports[1].signed_decimal_qty, Decimal::from(2 * lot));
+        assert!(reports[1].avg_px_open.is_none());
+        assert_eq!(reports[1].ts_last, UnixNanos::from(3_u64));
+
+        for (field, value) in [
+            ("ticker", json!("foreign")),
+            ("positionUid", json!("other")),
+            ("instrumentUid", json!("other")),
+            ("blocked", json!(true)),
+            ("quantity", json!({"units":(2*lot).to_string(),"nano":1})),
+            ("blockedLots", json!({"units":reserve.to_string(),"nano":1})),
+            ("currentPrice", json!({"currency":"usd","units":"1"})),
+        ] {
+            let mut bad = portfolio.clone();
+            bad["positions"][0][field] = value;
+            assert!(
+                read(positions.clone(), bad, &instruments).is_err(),
+                "{field}"
+            );
+        }
+        let mut duplicate = instruments[1].clone();
+        duplicate.manifest.mapping.instrument = InstrumentId::from("OTHER-CETS.MOEX");
+        duplicate.manifest.mapping.uid = "other".into();
+        duplicate.manifest.position_uid = "other-pos".into();
+        let mut ambiguous = instruments.to_vec();
+        ambiguous.push(duplicate);
+        assert!(read(positions.clone(), portfolio.clone(), &ambiguous).is_err());
+        let mut missing = portfolio.clone();
+        missing["positions"].as_array_mut().unwrap().remove(0);
+        assert!(read(positions.clone(), missing.clone(), &instruments).is_err());
+        let mut flat = positions;
+        flat["money"].as_array_mut().unwrap().pop();
+        flat["blocked"] = json!([]);
+        assert!(read(flat.clone(), portfolio, &instruments).is_err());
+        let reports = read(flat.clone(), missing.clone(), &instruments).unwrap();
+        assert!(reports[1].quantity.is_zero());
+        let mut alias = missing.clone();
+        alias["positions"][0]["positionUid"] = json!("delivered");
+        assert!(read(flat.clone(), alias, &instruments).is_err());
+        let mut alias = missing.clone();
+        alias["positions"][0]["instrumentUid"] = json!("delivery");
+        assert!(read(flat.clone(), alias, &instruments).is_err());
+        flat["money"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"currency":"usd","units":"1"}));
+        assert!(read(flat, missing, &instruments).is_err());
+    }
+
     #[rstest::rstest]
     fn broker_position_reports_include_locks_and_explicit_flat_rows() {
         use nautilus_model::enums::PositionSide;
