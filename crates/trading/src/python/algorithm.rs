@@ -65,9 +65,9 @@ use nautilus_model::{
         OrderEmulated, OrderEventAny, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
         OrderModifyDenied, OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate,
         OrderRejected, OrderReleased, OrderSubmitted, OrderTriggered, OrderUpdated,
-        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
+        PortfolioSnapshot, PositionChanged, PositionClosed, PositionEvent, PositionOpened,
     },
-    identifiers::{ActorId, ClientId, ExecAlgorithmId, PositionId, TraderId},
+    identifiers::{AccountId, ActorId, ClientId, ExecAlgorithmId, PositionId, TraderId},
     orders::{LimitOrder, MarketOrder, MarketToLimitOrder, Order, OrderAny, OrderList},
     python::orders::pyobject_to_order_any,
     types::{Price, Quantity},
@@ -646,6 +646,10 @@ impl DataActor for PyExecutionAlgorithmInner {
         call_data_hook(self.python_instance(), signal)
     }
 
+    fn on_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot) -> anyhow::Result<()> {
+        call_data_hook(self.python_instance(), snapshot)
+    }
+
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
         call_data_hook(self.python_instance(), event)
     }
@@ -940,6 +944,19 @@ impl PyExecutionAlgorithm {
         Ok(())
     }
 
+    /// Subscribe to future portfolio snapshots for one account without changing sampling.
+    #[pyo3(name = "subscribe_portfolio_snapshots")]
+    #[pyo3(signature = (account_id, priority=None))]
+    fn py_subscribe_portfolio_snapshots(
+        &mut self,
+        account_id: AccountId,
+        priority: Option<u32>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        DataActor::subscribe_portfolio_snapshots(&mut *self.inner_mut()?, account_id, priority);
+        Ok(())
+    }
+
     #[pyo3(name = "subscribe_signal")]
     #[pyo3(signature = (name="", priority=None))]
     fn py_subscribe_signal(&mut self, name: &str, priority: Option<u32>) -> PyResult<()> {
@@ -970,6 +987,14 @@ impl PyExecutionAlgorithm {
     ) -> PyResult<()> {
         self.ensure_registered()?;
         DataActor::subscribe_socket_state(&mut *self.inner_mut()?, client_id, endpoint, priority);
+        Ok(())
+    }
+
+    /// Unsubscribe from portfolio snapshots for one account.
+    #[pyo3(name = "unsubscribe_portfolio_snapshots")]
+    fn py_unsubscribe_portfolio_snapshots(&mut self, account_id: AccountId) -> PyResult<()> {
+        self.ensure_registered()?;
+        DataActor::unsubscribe_portfolio_snapshots(&mut *self.inner_mut()?, account_id);
         Ok(())
     }
 
@@ -1029,6 +1054,11 @@ impl PyExecutionAlgorithm {
     #[allow(unused_variables)]
     #[pyo3(name = "on_signal")]
     fn py_on_signal(_slf: &Bound<'_, Self>, signal: &Signal) {}
+
+    /// Called for each published snapshot of a subscribed account.
+    #[allow(unused_variables)]
+    #[pyo3(name = "on_portfolio_snapshot")]
+    fn py_on_portfolio_snapshot(_slf: &Bound<'_, Self>, snapshot: &PortfolioSnapshot) {}
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
     #[pyo3(name = "on_queue_state")]

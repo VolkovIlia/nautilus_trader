@@ -70,6 +70,76 @@ def test_portfolio_config_defaults_equity_curve_on_and_allows_opt_out() -> None:
     assert disabled.equity_curve is False
 
 
+def test_portfolio_snapshots_reach_running_components_once_per_account() -> None:
+    """
+    Deliver the same midnight observation to each subscribed component once.
+    """
+    from nautilus_trader.common import DataActor
+    from nautilus_trader.model import AccountId
+    from nautilus_trader.model import PortfolioSnapshot
+    from nautilus_trader.trading import ExecutionAlgorithm
+    from nautilus_trader.trading import Strategy
+
+    account = AccountId("SIM-001")
+    day = 86_400_000_000_000
+    observations = []
+
+    class Monitor:
+        def on_start(self) -> None:
+            self.subscribe_portfolio_snapshots(account)
+            self.subscribe_portfolio_snapshots(account)
+
+        def on_portfolio_snapshot(self, snapshot: PortfolioSnapshot) -> None:
+            observations.append((type(self), snapshot))
+            self.unsubscribe_portfolio_snapshots(account)
+
+    class MonitorActor(Monitor, DataActor):
+        pass
+
+    class MonitorStrategy(Monitor, Strategy):
+        pass
+
+    class MonitorAlgorithm(Monitor, ExecutionAlgorithm):
+        pass
+
+    usd = Currency.from_str("USD")
+    balance = Money.from_str("1000.00 USD")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        for venue in ("SIM", "OTHER"):
+            engine.add_venue(
+                venue=Venue(venue),
+                oms_type=OmsType.HEDGING,
+                account_type=AccountType.MARGIN,
+                starting_balances=[balance],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+                base_currency=usd,
+            )
+
+        engine.add_actor(MonitorActor())
+        engine.add_strategy(MonitorStrategy())
+        engine.add_exec_algorithm(MonitorAlgorithm())
+        engine.run(start=day - 1, end=2 * day + 1)
+        history = engine.portfolio.snapshots(account)
+    finally:
+        engine.dispose()
+
+    assert len(observations) == 3
+    assert {component for component, _ in observations} == {
+        MonitorActor,
+        MonitorStrategy,
+        MonitorAlgorithm,
+    }
+    assert len({event.event_id for _, event in observations}) == 1
+    assert any(event.ts_event == 2 * day for event in history)
+
+    for _, event in observations:
+        assert isinstance(event, PortfolioSnapshot)
+        assert event.account_id == account
+        assert event.ts_event == day
+        assert event.total_equity == [balance]
+
+
 def test_portfolio_config_valuation_xrate_age() -> None:
     """
     Reject a zero age limit and preserve an explicit valuation window.

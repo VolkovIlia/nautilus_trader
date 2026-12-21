@@ -105,6 +105,7 @@ from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
+from nautilus_trader.model import PortfolioSnapshot
 from nautilus_trader.model import Price
 from nautilus_trader.model import PriceType
 from nautilus_trader.model import Quantity
@@ -1700,14 +1701,45 @@ def _premium_option_listing() -> dict:
 class _PremiumLimitProbe(Strategy):
     instrument_id: InstrumentId
     fills: list[Decimal]
+    fill_times: list[int]
     denials: list[str]
+    observations: list[tuple[int, int, Decimal, Decimal, Decimal]]
+    trade_on_snapshot: bool = False
 
     def on_start(self) -> None:
         self.fills = []
+        self.fill_times = []
         self.denials = []
-        self.clock.set_time_alert_ns("buy", 103)
+        self.observations = []
+        self.subscribe_portfolio_snapshots(AccountId("MOEX-001"))
+
+        if not self.trade_on_snapshot:
+            self.clock.set_time_alert_ns("buy", 103)
+
+    def on_portfolio_snapshot(self, snapshot: PortfolioSnapshot) -> None:
+        rub = Currency.from_str("RUB")
+        account = snapshot.account_id
+        equity = self.portfolio.equity(account_id=account)[rub]
+        position = self.portfolio.net_position(self.instrument_id, account_id=account)
+        self.observations.append(
+            (
+                snapshot.ts_event,
+                self.clock.timestamp_ns(),
+                position,
+                snapshot.total_equity[0].as_decimal(),
+                equity.as_decimal(),
+            ),
+        )
+
+        if self.trade_on_snapshot and snapshot.ts_event == 104:
+            self._buy()
+        elif snapshot.ts_event == 105:
+            self.unsubscribe_portfolio_snapshots(account)
 
     def on_time_event(self, _event) -> None:
+        self._buy()
+
+    def _buy(self) -> None:
         self.submit_order(
             self.order_factory.limit(
                 self.instrument_id,
@@ -1723,9 +1755,10 @@ class _PremiumLimitProbe(Strategy):
 
     def on_order_filled(self, event) -> None:
         self.fills.append(event.last_qty.as_decimal())
+        self.fill_times.append(event.ts_event)
 
 
-def _premium_limit_replay(cash_nanos: int):
+def _premium_limit_replay(cash_nanos: int, first_ask: int = 105):
     option = _premium_option_listing()
     source = json.dumps([["option", option]])
     provider = TBankInstrumentProvider.from_listings(source, 100)
@@ -1750,7 +1783,7 @@ def _premium_limit_replay(cash_nanos: int):
 
     actions = [{"enable_auto_match": policy}, {"day_session": session}]
 
-    for seq, at in enumerate((105, 106), start=1):
+    for seq, at in enumerate((first_ask, 106), start=1):
         order = BookOrder(OrderSide.SELL, Price.from_str("1.00"), Quantity.from_int(1), seq)
         delta = OrderBookDelta(key, BookAction.ADD, order, 0, seq, at, at)
         actions.append({"market_delta": delta.to_dict()})
@@ -1792,18 +1825,25 @@ def _premium_limit_replay(cash_nanos: int):
 
 @pytest.mark.parametrize("use_node", [False, True])
 @pytest.mark.parametrize("funded", [False, True])
+@pytest.mark.parametrize(
+    ("trade_on_snapshot", "first_ask"),
+    [(False, 105), (True, 105), (True, 104)],
+)
 def test_option_premium_risk_reserves_only_unfilled_contracts(
     use_node: bool,
     funded: bool,
+    trade_on_snapshot: bool,
+    first_ask: int,
 ) -> None:
     """
     Reserve the premium plus fees before matching and release each filled lot.
     """
     required = 200_020_000_000
     cash = required if funded else required - 1
-    contract, replay = _premium_limit_replay(cash)
+    contract, replay = _premium_limit_replay(cash, first_ask)
     strategy = _PremiumLimitProbe(StrategyConfig(strategy_id=StrategyId("OPTIONS-001")))
     strategy.instrument_id = contract.id
+    strategy.trade_on_snapshot = trade_on_snapshot
     config_json = json.dumps(replay)
 
     if use_node:
@@ -1834,6 +1874,12 @@ def test_option_premium_risk_reserves_only_unfilled_contracts(
         finally:
             engine.dispose()
 
+    opening = Decimal(cash) / Decimal(1_000_000_000)
+    marked = Decimal("300.01") if funded else opening
+    assert strategy.observations == [
+        (104, 104, Decimal(0), opening, opening),
+        (105, 105, Decimal(int(funded)), marked, marked),
+    ]
     assert report["complete"]
     samples = report["samples"][1:]
     reserves = [int(s["cash_order_reserve_nanos"]) for s in samples]
@@ -1842,7 +1888,10 @@ def test_option_premium_risk_reserves_only_unfilled_contracts(
     if funded:
         assert strategy.denials == []
         assert strategy.fills == [Decimal(1), Decimal(1)]
-        assert reserves == balances == [required, required // 2, 0]
+        assert strategy.fill_times == [first_ask, 106]
+        assert balances == [required, required // 2, 0]
+        # An order submitted from the sample cannot affect that same sample.
+        assert reserves == [0 if trade_on_snapshot else required, required // 2, 0]
         assert [int(s["premium_option_value_nanos"]) for s in samples] == [
             0,
             200_000_000_000,

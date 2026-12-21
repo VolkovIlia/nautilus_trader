@@ -42,8 +42,10 @@ use nautilus_model::{
         option_chain::{OptionChainSlice, OptionGreeks},
     },
     enums::BookType,
+    events::PortfolioSnapshot,
     identifiers::{
-        ActorId, ClientId, ExecAlgorithmId, InstrumentId, OptionSeriesId, TraderId, Venue,
+        AccountId, ActorId, ClientId, ExecAlgorithmId, InstrumentId, OptionSeriesId, TraderId,
+        Venue,
     },
     instruments::{InstrumentAny, SyntheticInstrument},
     orderbook::OrderBook,
@@ -868,6 +870,10 @@ impl DataActor for PyDataActorInner {
         call_data_hook(self.python_instance(), signal)
     }
 
+    fn on_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot) -> anyhow::Result<()> {
+        call_data_hook(self.python_instance(), snapshot)
+    }
+
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
         call_data_hook(self.python_instance(), event)
     }
@@ -1422,6 +1428,11 @@ impl PyDataActor {
     #[pyo3(name = "on_signal")]
     fn py_on_signal(_slf: &Bound<'_, Self>, signal: &Signal) {}
 
+    /// Called for each published snapshot of a subscribed account.
+    #[allow(unused_variables)]
+    #[pyo3(name = "on_portfolio_snapshot")]
+    fn py_on_portfolio_snapshot(_slf: &Bound<'_, Self>, snapshot: &PortfolioSnapshot) {}
+
     #[allow(unused_variables, clippy::needless_pass_by_value)]
     #[pyo3(name = "on_queue_state")]
     fn py_on_queue_state(_slf: &Bound<'_, Self>, event: QueueStateChanged) {}
@@ -1498,6 +1509,20 @@ impl PyDataActor {
         self.ensure_registered()?;
         let params = dict_to_params(py, params)?;
         DataActor::subscribe_data(&mut *self.inner_mut()?, data_type, client_id, params);
+        Ok(())
+    }
+
+    /// Subscribe to future portfolio snapshots for one account without changing sampling.
+    #[pyo3(name = "subscribe_portfolio_snapshots")]
+    #[pyo3(signature = (account_id, priority=None))]
+    fn py_subscribe_portfolio_snapshots(
+        slf: &Bound<'_, Self>,
+        account_id: AccountId,
+        priority: Option<u32>,
+    ) -> PyResult<()> {
+        let actor = borrow_actor_mut(slf, "subscribe_portfolio_snapshots")?;
+        actor.ensure_registered()?;
+        DataActor::subscribe_portfolio_snapshots(&mut *actor.inner_mut()?, account_id, priority);
         Ok(())
     }
 
@@ -1983,6 +2008,18 @@ impl PyDataActor {
         self.ensure_registered()?;
         let params = dict_to_params(py, params)?;
         DataActor::unsubscribe_data(&mut *self.inner_mut()?, data_type, client_id, params);
+        Ok(())
+    }
+
+    /// Unsubscribe from portfolio snapshots for one account.
+    #[pyo3(name = "unsubscribe_portfolio_snapshots")]
+    fn py_unsubscribe_portfolio_snapshots(
+        slf: &Bound<'_, Self>,
+        account_id: AccountId,
+    ) -> PyResult<()> {
+        let actor = borrow_actor_mut(slf, "unsubscribe_portfolio_snapshots")?;
+        actor.ensure_registered()?;
+        DataActor::unsubscribe_portfolio_snapshots(&mut *actor.inner_mut()?, account_id);
         Ok(())
     }
 

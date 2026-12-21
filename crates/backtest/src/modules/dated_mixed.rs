@@ -4843,6 +4843,15 @@ impl DatedMixedModule {
                 .context("missing mixed wallet")?,
         })
     }
+    pub(crate) fn has_pending_match_at(&self, at: UnixNanos) -> bool {
+        self.state
+            .borrow()
+            .committed
+            .pending_matches
+            .first()
+            .is_some_and(|(due, _)| *due == at)
+    }
+
     fn next_boundary(&self, ledger: &Ledger) -> Option<UnixNanos> {
         self.actions
             .get(ledger.next_action)

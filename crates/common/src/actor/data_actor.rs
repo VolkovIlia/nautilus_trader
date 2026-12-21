@@ -39,7 +39,10 @@ use nautilus_model::{
         option_chain::{OptionChainSlice, OptionGreeks, StrikeRange},
     },
     enums::BookType,
-    identifiers::{ActorId, ClientId, ComponentId, InstrumentId, OptionSeriesId, TraderId, Venue},
+    events::PortfolioSnapshot,
+    identifiers::{
+        AccountId, ActorId, ClientId, ComponentId, InstrumentId, OptionSeriesId, TraderId, Venue,
+    },
     instruments::{InstrumentAny, SyntheticInstrument},
     orderbook::OrderBook,
 };
@@ -468,6 +471,17 @@ pub trait DataActor {
     /// Returns an error if handling the queue state change fails.
     #[allow(unused_variables)]
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Called after the portfolio publishes a valuation for a subscribed account.
+    /// Check the snapshot's freshness and coverage before using its amounts.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if handling the snapshot fails.
+    #[allow(unused_variables)]
+    fn on_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -946,6 +960,22 @@ pub trait DataActor {
         }
 
         if let Err(e) = self.on_queue_state(event) {
+            log_error(&e);
+        }
+    }
+
+    /// Handles a published portfolio snapshot while running.
+    fn handle_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot)
+    where
+        Self: Component,
+    {
+        log_received(&snapshot);
+        if self.not_running() {
+            log_not_running(&snapshot);
+            return;
+        }
+
+        if let Err(e) = self.on_portfolio_snapshot(snapshot) {
             log_error(&e);
         }
     }
@@ -1617,6 +1647,42 @@ pub trait DataActor {
         });
 
         DataActorCore::subscribe_data(self.core_mut(), handler, data_type, client_id, params);
+    }
+
+    /// Subscribes to future portfolio snapshots for one account.
+    ///
+    /// This does not start a sampling schedule. Repeated subscriptions retain
+    /// the first priority until unsubscribed.
+    fn subscribe_portfolio_snapshots(&mut self, account_id: AccountId, priority: Option<u32>)
+    where
+        Self: DataActorNative + Debug + Sized + 'static,
+    {
+        let core = self.core_mut();
+        core.check_registered();
+        let topic: MStr<Topic> = format!("events.portfolio.{account_id}").into();
+        if core.portfolio_handlers.contains_key(&topic) {
+            return;
+        }
+
+        let actor_id = core.actor_id().inner();
+        let handler = TypedHandler::from(move |snapshot: &PortfolioSnapshot| {
+            if snapshot.account_id == account_id {
+                deliver_actor(
+                    actor_id,
+                    snapshot,
+                    "portfolio snapshot",
+                    Self::handle_portfolio_snapshot,
+                );
+            }
+        });
+        msgbus::subscribe_portfolio_snapshot(topic.into(), handler.clone(), priority);
+        core.portfolio_handlers.insert(
+            topic,
+            Subscription {
+                handler,
+                command: None,
+            },
+        );
     }
 
     /// Subscribe to [`Signal`] data by `name`.
@@ -2458,6 +2524,19 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         DataActorCore::unsubscribe_data(self.core_mut(), data_type, client_id, params);
+    }
+
+    /// Stops receiving portfolio snapshots for the specified account.
+    fn unsubscribe_portfolio_snapshots(&mut self, account_id: AccountId)
+    where
+        Self: DataActorNative + Debug + Sized + 'static,
+    {
+        let core = self.core_mut();
+        core.check_registered();
+        let topic: MStr<Topic> = format!("events.portfolio.{account_id}").into();
+        if let Some(subscription) = core.portfolio_handlers.remove(&topic) {
+            msgbus::unsubscribe_portfolio_snapshot(topic.into(), &subscription.handler);
+        }
     }
 
     /// Unsubscribe from [`Signal`] data by `name`.
@@ -3445,6 +3524,7 @@ pub struct DataActorCore {
     deltas_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDeltas>>>,
     depth_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDepth>>>,
     book_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<OrderBook>>>,
+    portfolio_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<PortfolioSnapshot>>>,
     quote_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<QuoteTick>>>,
     trade_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<TradeTick>>>,
     bar_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<Bar>>>,
@@ -4265,6 +4345,11 @@ impl DataActorCore {
             |topic, handler| msgbus::unsubscribe_book_snapshots(topic.into(), handler),
         );
         Self::drain_subscriptions(
+            std::mem::take(&mut self.portfolio_handlers),
+            &mut commands,
+            |topic, handler| msgbus::unsubscribe_portfolio_snapshot(topic.into(), handler),
+        );
+        Self::drain_subscriptions(
             std::mem::take(&mut self.quote_handlers),
             &mut commands,
             |topic, handler| msgbus::unsubscribe_quotes(topic.into(), handler),
@@ -4397,6 +4482,7 @@ impl DataActorCore {
             deltas_handlers: AHashMap::new(),
             depth_handlers: AHashMap::new(),
             book_handlers: AHashMap::new(),
+            portfolio_handlers: AHashMap::new(),
             quote_handlers: AHashMap::new(),
             trade_handlers: AHashMap::new(),
             bar_handlers: AHashMap::new(),

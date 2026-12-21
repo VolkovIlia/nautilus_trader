@@ -1282,6 +1282,14 @@ Instrument PnL and exposure are unavailable for older samples without
 a breakdown. Price overrides and alternate reporting currencies are
 unsupported for this valuation.
 
+For decisions based on published valuations, subscribe to
+[portfolio snapshots](../../../docs/concepts/portfolio.md#subscribe-to-portfolio-snapshots)
+using the replay account ID. The strategy receives the same native
+`PortfolioSnapshot` type for mixed valuation samples and scheduled live
+observations. A strategy timer at the sample timestamp may run before
+the sample is committed. A subscription does not alter the configured
+sample times, availability of marks or broker reconciliation.
+
 Ending equity includes marked assets, pending settlement, claims and FX.
 Native balances and margin locks stay separate. The analyzer counts
 translated foreign cash once and keeps other venues' balances in their

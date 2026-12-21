@@ -241,6 +241,42 @@ Set `equity_curve=false` for workloads such as optimizer runs that do not consum
 The separate `snapshot_interval_ms` setting stays opt-in. When set, it adds fine-grained snapshots only while
 the account has an open position.
 
+### Subscribe to portfolio snapshots
+
+Actors, strategies and execution algorithms can subscribe to future snapshots for a specific account.
+The subscription leaves the sampling schedule unchanged. Subscribe once for each account you need.
+The callback receives the published valuation, including its timestamp and any missing inputs.
+
+```python
+from nautilus_trader.model import AccountId, PortfolioSnapshot
+from nautilus_trader.trading import Strategy
+
+
+class EquityMonitor(Strategy):
+    def on_start(self) -> None:
+        self.account = AccountId("SIM-001")
+        self.subscribe_portfolio_snapshots(self.account)
+
+    def on_portfolio_snapshot(self, snapshot: PortfolioSnapshot) -> None:
+        if snapshot.is_stale or snapshot.unpriced_instruments:
+            return
+
+        self.latest_equity = snapshot.total_equity
+
+    def on_stop(self) -> None:
+        self.unsubscribe_portfolio_snapshots(self.account)
+```
+
+In Rust, use `DataActor::subscribe_portfolio_snapshots(account_id, None)` and implement
+`on_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot) -> anyhow::Result<()>`.
+The optional priority controls delivery order. Unsubscribe before changing it.
+
+A timer scheduled for the same timestamp can run before the portfolio publishes its valuation.
+Use the snapshot payload for decisions tied to that sample. The history already contains the
+sample at publication. With queued delivery, newer events can arrive before the callback runs.
+Use `portfolio.snapshots(account_id)` to read earlier samples, including registration snapshots
+recorded before the component started.
+
 ### Missing-price tracking
 
 The tracker keeps the latest missing set for each account-filtered query scope and the unfiltered venue scope.

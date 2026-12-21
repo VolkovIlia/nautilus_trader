@@ -14088,7 +14088,9 @@ fn test_emit_snapshot_publishes_and_appends_to_ring(instrument_audusd: Instrumen
     // Capture published snapshots
     let captured: Rc<RefCell<Vec<PortfolioSnapshot>>> = Rc::new(RefCell::new(Vec::new()));
     let captured_ref = Rc::clone(&captured);
+    let view = portfolio.clone_shallow();
     let handler = TypedHandler::from(move |snap: &PortfolioSnapshot| {
+        assert_eq!(view.snapshots(&snap.account_id).last(), Some(snap));
         captured_ref.borrow_mut().push(snap.clone());
     });
     msgbus::subscribe_portfolio_snapshot("events.portfolio.*".into(), handler, Some(10));

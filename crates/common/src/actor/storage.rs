@@ -29,7 +29,7 @@ use nautilus_model::{
         close::InstrumentClose,
         option_chain::{OptionChainSlice, OptionGreeks, OptionStrikeData},
     },
-    events::{OrderEventAny, PositionEvent},
+    events::{OrderEventAny, PortfolioSnapshot, PositionEvent},
     identifiers::{ClientOrderId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
     orderbook::{OrderBook, level::BookLevel},
@@ -70,6 +70,23 @@ impl Payload for MarkPriceUpdate {}
 impl Payload for OptionGreeks {}
 
 impl Payload for QueueStateChanged {}
+
+impl Payload for PortfolioSnapshot {
+    fn heap_bytes(&self) -> usize {
+        [
+            size_of_val(self.balances.as_slice()),
+            size_of_val(self.margins.as_slice()),
+            size_of_val(self.unrealized_pnls.as_slice()),
+            size_of_val(self.realized_pnls.as_slice()),
+            size_of_val(self.total_equity.as_slice()),
+            size_of_val(self.stale_instruments.as_slice()),
+            size_of_val(self.stale_currencies.as_slice()),
+            size_of_val(self.unpriced_instruments.as_slice()),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+}
 
 impl Payload for PositionEvent {}
 

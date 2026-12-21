@@ -4048,6 +4048,15 @@ impl BacktestEngine {
                     .borrow()
                     .sample_module_portfolios(&portfolio, ts_now)?;
             }
+
+            // Publish all venue samples before strategies react. Release the exchange
+            // borrows and settle their commands while this valuation is still current.
+            if !actor::can_skip_callback_drain() {
+                Self::drain_callbacks()?;
+                self.settle_venues(ts_now, settlement_scope)?;
+            }
+
+            self.settle_mixed_reactions(ts_now, settlement_scope)?;
             self.refresh_dynamic_module_timers(ts_now, false)?;
             if self.mixed_checkpoint_at == Some(ts_now) {
                 let runtime = self
@@ -4059,6 +4068,36 @@ impl BacktestEngine {
                 self.mixed_captured_checkpoint = Some(captured);
                 self.mixed_checkpoint_at = None;
             }
+        }
+        Ok(())
+    }
+
+    // A snapshot or fill callback can queue a new limit after the normal module
+    // pass. Only the isolated mixed venue owns these matches. Its action cursor
+    // has already advanced, so this consumes the remaining visible depth without
+    // replaying market events or publishing the same sample twice.
+    fn settle_mixed_reactions(
+        &self,
+        ts_now: UnixNanos,
+        settlement_scope: SettlementScope,
+    ) -> anyhow::Result<()> {
+        let Some(runtime) = &self.mixed_strategy_runtime else {
+            return Ok(());
+        };
+        let mut passes = 0;
+
+        while runtime.module.has_pending_match_at(ts_now) {
+            anyhow::ensure!(
+                passes < CALLBACK_DRAIN_BUDGET,
+                "mixed matching callback limit exceeded"
+            );
+            passes += 1;
+            let exchange = runtime
+                .exchange
+                .upgrade()
+                .ok_or_else(|| anyhow::anyhow!("mixed exchange dropped"))?;
+            exchange.try_borrow_mut()?.process_modules(ts_now)?;
+            self.settle_venues(ts_now, settlement_scope)?;
         }
         Ok(())
     }

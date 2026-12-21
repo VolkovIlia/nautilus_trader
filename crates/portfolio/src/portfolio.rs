@@ -6779,15 +6779,14 @@ fn emit_snapshot(
     snapshot.ts_event = ts_event;
     snapshot.is_registration = is_registration;
 
-    msgbus::publish_portfolio_snapshot(format!("events.portfolio.{account_id}").into(), &snapshot);
-
-    let mut inner_mut = inner.borrow_mut();
+    // A subscriber may immediately inspect the account history or submit an order.
     push_bounded(
-        &mut inner_mut.portfolio_snapshots,
+        &mut inner.borrow_mut().portfolio_snapshots,
         account_id,
-        snapshot,
+        snapshot.clone(),
         SNAPSHOT_BUFFER_CAP,
     );
+    msgbus::publish_portfolio_snapshot(format!("events.portfolio.{account_id}").into(), &snapshot);
 }
 
 /// Appends `snapshot` onto the per-account ring, dropping the oldest entry when at `cap`.

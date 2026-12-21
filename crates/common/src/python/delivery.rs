@@ -34,6 +34,7 @@ use nautilus_model::{
         close::InstrumentClose,
         option_chain::{OptionChainSlice, OptionGreeks},
     },
+    events::PortfolioSnapshot,
     instruments::InstrumentAny,
     orderbook::OrderBook,
     python::instruments::instrument_any_to_pyobject,
@@ -461,6 +462,7 @@ data_events! {
     Data(CustomData) => "on_data", |py, data| Ok(Py::new(py, data.clone())?.into_any());
     Signal(Signal) => "on_signal", |py, signal| signal.clone().into_py_any(py);
     QueueState(QueueStateChanged) => "on_queue_state", |py, event| event.clone().into_py_any(py);
+    Portfolio(PortfolioSnapshot) => "on_portfolio_snapshot", |py, snapshot| snapshot.clone().into_py_any(py);
     SocketState(SocketStateChanged) => "on_socket_state", |py, event| event.clone().into_py_any(py);
     Instrument(InstrumentAny) => "on_instrument",
         |py, instrument| instrument_any_to_pyobject(py, instrument.clone());

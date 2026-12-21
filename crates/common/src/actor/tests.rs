@@ -42,8 +42,10 @@ use nautilus_model::{
         stubs::*,
     },
     enums::{
-        BookAction, BookType, GreeksConvention, OrderSide, OrderType, PositionSide, PriceType,
+        AccountType, BookAction, BookType, GreeksConvention, OrderSide, OrderType, PositionSide,
+        PriceType,
     },
+    events::PortfolioSnapshot,
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OptionSeriesId,
         OrderListId, PositionId, StrategyId, Symbol, TraderId, Venue, VenueOrderId,
@@ -363,6 +365,7 @@ struct TestDataActor {
     pub received_closes: Vec<InstrumentClose>,
     pub received_greeks: Vec<OptionGreeks>,
     pub received_chain_slices: Vec<OptionChainSlice>,
+    received_snapshots: Vec<PortfolioSnapshot>,
     pub received_signals: Vec<Signal>,
     pub received_queue_state_changes: Vec<QueueStateChanged>,
     pub received_socket_state_changes: Vec<SocketStateChanged>,
@@ -473,6 +476,11 @@ impl DataActor for TestDataActor {
     fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
         self.received_data.push(data.data_type.to_string());
         self.received_custom_data.push(data.clone());
+        Ok(())
+    }
+
+    fn on_portfolio_snapshot(&mut self, snapshot: &PortfolioSnapshot) -> anyhow::Result<()> {
+        self.received_snapshots.push(snapshot.clone());
         Ok(())
     }
 
@@ -675,6 +683,7 @@ impl TestDataActor {
             received_closes: Vec::new(),
             received_greeks: Vec::new(),
             received_chain_slices: Vec::new(),
+            received_snapshots: Vec::new(),
             received_signals: Vec::new(),
             received_queue_state_changes: Vec::new(),
             received_socket_state_changes: Vec::new(),
@@ -7061,6 +7070,71 @@ fn test_update_synthetic_panics_when_unregistered() {
         .build()
         .unwrap();
     let _ = actor.update_synthetic(synthetic);
+}
+
+#[rstest]
+fn test_portfolio_snapshots_are_account_scoped_and_released(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let account = AccountId::from("SIM-001");
+    let other = AccountId::from("SIM-002");
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_portfolio_snapshots(account, None);
+    actor.subscribe_portfolio_snapshots(account, Some(10));
+    drop(actor);
+
+    let mut snapshot = PortfolioSnapshot::new(
+        account,
+        AccountType::Cash,
+        Some(Currency::USD()),
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        None,
+        false,
+        vec![],
+        vec![],
+        vec![],
+        UUID4::new(),
+        UnixNanos::from(8),
+        UnixNanos::from(9),
+    );
+    let publish = |id: AccountId, event: &PortfolioSnapshot| {
+        msgbus::publish_portfolio_snapshot(format!("events.portfolio.{id}").into(), event);
+    };
+    publish(account, &snapshot);
+    publish(other, &snapshot);
+    snapshot.account_id = other;
+    publish(account, &snapshot);
+    publish(other, &snapshot);
+
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(actor.received_snapshots.len(), 1);
+    assert_eq!(actor.received_snapshots[0].account_id, account);
+    actor.subscribe_portfolio_snapshots(other, None);
+    actor.unsubscribe_portfolio_snapshots(account);
+    actor.unsubscribe_portfolio_snapshots(account);
+    drop(actor);
+
+    publish(other, &snapshot);
+    snapshot.account_id = account;
+    publish(account, &snapshot);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(actor.received_snapshots.len(), 2);
+    assert_eq!(actor.received_snapshots[1].account_id, other);
+    actor.release_subscriptions();
+    drop(actor);
+
+    snapshot.account_id = other;
+    publish(other, &snapshot);
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(actor.received_snapshots.len(), 2);
 }
 
 #[rstest]
