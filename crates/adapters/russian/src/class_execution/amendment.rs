@@ -393,7 +393,7 @@ impl Worker {
             &verified,
             terms,
             at,
-            scope.max_age_ns,
+            scope,
         )?;
 
         let pending = owner.journal().pending();
@@ -489,7 +489,7 @@ impl Worker {
         let active = owner.active_requests().await?;
 
         if group.len() > 1 {
-            owner.journal().verify_class_replacement(target, &revised)?;
+            verify_replacement_group(owner.journal(), target, &revised, scope)?;
             anyhow::ensure!(
                 owner.journal().pending() == pending
                     && active == pending.iter().map(ToString::to_string).collect(),
@@ -577,6 +577,68 @@ impl Worker {
     }
 }
 
+// Use the journal's existing unfilled working-limit replay for a mixed
+// portfolio. Partial peers and list reductions need stronger durable proof.
+pub(super) fn verify_replacement_group(
+    journal: &OrderJournal,
+    target: UUID4,
+    revised: &PreparedOrder,
+    scope: &ClassScope,
+) -> anyhow::Result<()> {
+    let pending = journal.pending();
+    if pending.iter().all(|id| {
+        journal
+            .order(*id)
+            .is_some_and(|peer| peer.instrument() == revised.instrument())
+    }) {
+        return journal.verify_class_replacement(target, revised);
+    }
+    let original = journal
+        .order(target)
+        .context("missing delivery replacement target")?;
+    let listing = scope.listing(revised.instrument())?;
+    anyhow::ensure!(
+        journal.rest_spot_baseline().is_some()
+            && pending.len() > 1
+            && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
+            && pending.contains(&target)
+            && revised.terms_id() == listing.terms_id
+            && original.terms_id() == listing.terms_id
+            && revised.uid() == listing.manifest.mapping.uid
+            && revised.production_bond_nominal().is_none()
+            && journal
+                .submission_intent(target)?
+                .list_submission()
+                .is_none(),
+        "invalid delivery replacement target"
+    );
+    revised.validate_replacement(original)?;
+    journal.verify_working_limits(&pending)?;
+    for id in pending {
+        journal.verify_class_peer(id)?;
+        if id == target {
+            continue;
+        }
+        let peer = journal.order(id).context("missing working delivery peer")?;
+        if peer.instrument() == revised.instrument() {
+            journal.verify_cash_peer(peer, revised)?;
+            anyhow::ensure!(
+                peer.terms_id() == revised.terms_id(),
+                "delivery terms changed"
+            );
+        } else {
+            delivery_buy_peer(Some(scope), revised, peer)?;
+            anyhow::ensure!(
+                peer.request_id() != revised.request_id()
+                    && peer.client_order_id() != revised.client_order_id()
+                    && peer.production_bond_nominal().is_none(),
+                "conflicting delivery peer"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn prepare_remaining(
     journal: &OrderJournal,
     commands: &[ModifyOrder],
@@ -584,7 +646,7 @@ fn prepare_remaining(
     verified: &VerifiedInstrument,
     terms: &DatedTerms,
     at: UnixNanos,
-    max_age: u64,
+    scope: &ClassScope,
 ) -> anyhow::Result<PreparedOrder> {
     anyhow::ensure!(commands.len() <= group.len(), "missing class batch targets");
     let mut first = None;
@@ -604,9 +666,10 @@ fn prepare_remaining(
         let original = journal
             .order(target)
             .context("class modification intent missing")?;
-        let revised = original.prepare_replacement(cmd, order, verified, terms, at, max_age)?;
+        let revised =
+            original.prepare_replacement(cmd, order, verified, terms, at, scope.max_age_ns)?;
         if group.len() > 1 {
-            journal.verify_class_replacement(target, &revised)?;
+            verify_replacement_group(journal, target, &revised, scope)?;
         }
 
         if first.is_none() {
@@ -636,6 +699,15 @@ mod tests {
         #[values(false, true)] shrink: bool,
     ) {
         let (verified, terms) = bond_fixture();
+        let scope = ClassScope {
+            verified: verified.clone(),
+            delivery_scope: Arc::default(),
+            max_short_lots: None,
+            asset_wallet: None,
+            book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+            max_age_ns: 20,
+            max_pages: 1,
+        };
         let account = AccountId::from("TBANK_SANDBOX-account");
         let client = ClientId::from("TBANK");
         let dir = tempfile::tempdir().unwrap();
@@ -779,7 +851,15 @@ mod tests {
         let snapshot = Snapshot::capture(&cache, client, account, &commands).unwrap();
         let group = &snapshot.group;
         let prepare = |changes: &[ModifyOrder]| {
-            prepare_remaining(&journal, changes, group, &verified, &terms, 14.into(), 20)
+            prepare_remaining(
+                &journal,
+                changes,
+                group,
+                &verified,
+                &terms,
+                14.into(),
+                &scope,
+            )
         };
         let mut wrong_price = commands.clone();
         wrong_price[1].quantity = None;
@@ -878,7 +958,7 @@ mod tests {
             &verified,
             &terms,
             18.into(),
-            20,
+            &scope,
         )
         .unwrap();
         assert_eq!(revised.request_id(), second.command_id);

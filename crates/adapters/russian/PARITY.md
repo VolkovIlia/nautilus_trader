@@ -3657,8 +3657,11 @@ wallet and the positions before authorizing an order. The same strategy
 can submit separate DAY limit buys on different delivery instruments.
 Wait for acceptance and the updated wallet before submitting the next
 order. Each remaining purchase uses its own lot size, quote nominal and
-commission against the shared RUB balance. Cancel working
-orders on other instruments before replacing an order or submitting a sale.
+commission against the shared RUB balance. Use the standard strategy
+modification API to reprice or resize an independent buy while other
+delivery buys remain open. All orders must be unfilled. The new amount
+must fit the free RUB balance without releasing another order's reserve.
+Cancel working buys on other instruments before submitting a sale.
 
 For an initial import of existing delivery history, use an empty native
 account cache and a new journal. The broker account must have no working orders or stops and the

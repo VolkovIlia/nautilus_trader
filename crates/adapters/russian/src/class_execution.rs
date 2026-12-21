@@ -6230,6 +6230,50 @@ mod tests {
         check(free, Some(&scope)).unwrap();
         assert!(check(free - Decimal::new(1, 9), Some(&scope)).is_err());
         assert!(check(free, None).is_err());
+        let mut journal = journal;
+        let target = buys[0].request_id();
+        journal.admit_submit(buys[0].clone()).unwrap();
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: target,
+                venue_order_id: "gold".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 1,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(12.into()),
+            })
+            .unwrap();
+        let revised = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            buys[0].client_order_id(),
+            &items[0],
+            &terms[0],
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::ONE,
+            Some(Decimal::from(8900)),
+            15.into(),
+            5,
+        )
+        .unwrap();
+        let mut single = scope.clone();
+        single.delivery_scope = Arc::default();
+        assert!(amendment::verify_replacement_group(&journal, target, &revised, &single).is_err());
+        let other = scope.select(buys[1].instrument()).unwrap();
+        assert!(amendment::verify_replacement_group(&journal, target, &revised, &other).is_err());
+        assert!(amendment::verify_replacement_group(&journal, target, &revised, &wrong).is_err());
+        amendment::verify_replacement_group(&journal, target, &revised, &scope).unwrap();
+        journal
+            .admit_class_replace(target, revised.clone())
+            .unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(&dir.path().join("buys.jsonl"), "account").unwrap();
+        assert!(reopened.pending().contains(&buys[1].request_id()));
+        assert!(reopened.order(revised.request_id()).is_some());
     }
 
     #[tokio::test]
