@@ -1493,7 +1493,7 @@ impl SandboxInner {
         let instrument_id = status.instrument_id;
 
         if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-            engine.process_status(status.action);
+            engine.process_instrument_status(status);
             return;
         }
 
@@ -1502,7 +1502,7 @@ impl SandboxInner {
             self.ensure_matching_engine(&instrument);
 
             if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-                engine.process_status(status.action);
+                engine.process_instrument_status(status);
             }
         } else {
             log::warn!(

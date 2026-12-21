@@ -25,8 +25,8 @@ use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::orderbook::BookLevel;
 use nautilus_model::{
     data::{
-        Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, MarkPriceUpdate, OrderBookDelta,
-        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
+        Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, InstrumentStatus, MarkPriceUpdate,
+        OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
         order::{BookOrder, OrderId},
     },
@@ -5846,6 +5846,25 @@ fn test_pause_and_suspend_only_change_open_market(
     engine.market_status = initial;
     engine.process_status(action);
     assert_eq!(engine.market_status, expected);
+}
+
+#[rstest]
+fn test_market_status_ignores_foreign_trading_permission() {
+    let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
+    engine.process_status(MarketStatusAction::Pause);
+    let status = InstrumentStatus::new(
+        InstrumentId::from("OTHER.MOEX"),
+        MarketStatusAction::Trading,
+        1_u64.into(),
+        1_u64.into(),
+        None,
+        None,
+        Some(true),
+        None,
+        None,
+    );
+    engine.process_instrument_status(&status);
+    assert_eq!(engine.market_status, MarketStatus::Paused);
 }
 
 #[rstest]

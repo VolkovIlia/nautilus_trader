@@ -953,6 +953,17 @@ Clearing, settlement and expiry remain part of the financial schedule.
 Snapshots and other observations reach the strategy at their receipt
 time without adding executable liquidity.
 
+### Trading status in ordinary backtests and local sandbox
+
+The simulated exchange and the local sandbox use the complete
+`InstrumentStatus` for continuous matching. An explicit `is_trading=false`
+prevents opening even on a `PRE_OPEN` or `TRADING` message. An unavailable
+instrument closes. Quoting, pre-cross and cross phases pause continuous
+execution. The original observation still reaches subscribers. A neutral
+action with no trading flag leaves the ordinary matching state unchanged.
+A subsequent `TRADING` with no prohibition allows new orders. This does
+not simulate auction price formation or change broker order permissions.
+
 ### Trading status in scheduled strategies
 
 Add an `InstrumentStatus` catalog feed to the futures or mixed run and

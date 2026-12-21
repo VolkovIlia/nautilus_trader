@@ -1601,7 +1601,7 @@ impl SimulatedExchange {
     pub fn process_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
         self.pre_process_modules(&Data::InstrumentStatus(status))?;
         self.dispatch_market_data(status.instrument_id, |matching_engine| {
-            matching_engine.process_status(status.action);
+            matching_engine.process_instrument_status(&status);
             Ok(())
         })
     }

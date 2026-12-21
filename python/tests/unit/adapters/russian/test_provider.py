@@ -80,7 +80,9 @@ from nautilus_trader.model import FuturesContract
 from nautilus_trader.model import InstrumentClose
 from nautilus_trader.model import InstrumentCloseType
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import LimitOrder
+from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import OmsType
@@ -91,6 +93,7 @@ from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderModifyDenied
+from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
@@ -3204,6 +3207,80 @@ def _cash_equity(family: str) -> Equity:
     equity = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
     assert isinstance(equity, Equity)
     return equity
+
+
+@pytest.mark.parametrize(
+    ("action", "trading"),
+    [
+        (MarketStatusAction.PRE_OPEN, False),
+        (MarketStatusAction.CROSS, None),
+        (MarketStatusAction.NOT_AVAILABLE_FOR_TRADING, False),
+        (MarketStatusAction.TRADING, False),
+    ],
+)
+def test_cash_equity_status_blocks_orders_until_trading(
+    action: MarketStatusAction,
+    trading: bool | None,
+) -> None:
+    """
+    Reject an executable purchase during a restriction and fill after reopening.
+    """
+    equity = _cash_equity("share")
+    size = Quantity.from_int(10)
+    bid = Price.from_str("99.00")
+    ask = Price.from_str("100.00")
+    rejected = []
+    filled = []
+
+    class StatusProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            self.submit_order(
+                self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    size,
+                    quote.ask_price,
+                    time_in_force=TimeInForce.IOC,
+                    post_only=False,
+                ),
+            )
+
+        def on_order_rejected(self, event: OrderRejected) -> None:
+            rejected.append((event.ts_event, event.reason))
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append((event.ts_event, event.last_qty, event.last_px))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(StatusProbe(StrategyConfig()))
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, action, 200, 200, is_trading=trading),
+                InstrumentStatus(equity.id, MarketStatusAction.TRADING, 400, 400, is_trading=True),
+            ],
+        )
+        engine.add_data(
+            [QuoteTick(equity.id, bid, ask, size, size, ts, ts) for ts in (300, 500)],
+        )
+        engine.run()
+        assert filled == [(500, size, ask)]
+        assert len(rejected) == 1
+        assert rejected[0][0] == 300
+        assert "cannot accept order" in rejected[0][1]
+    finally:
+        engine.dispose()
 
 
 class _CashRoundTrip(Strategy):

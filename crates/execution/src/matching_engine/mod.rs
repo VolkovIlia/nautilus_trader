@@ -49,8 +49,8 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessResult};
 use nautilus_model::{
     data::{
-        Bar, BarType, InstrumentClose, MarkPriceUpdate, OrderBookDelta, OrderBookDeltas,
-        OrderBookDepth, QuoteTick, TradeTick,
+        Bar, BarType, InstrumentClose, InstrumentStatus, MarkPriceUpdate, OrderBookDelta,
+        OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         order::{BookOrder, OrderId},
     },
     enums::{
@@ -2847,6 +2847,33 @@ impl OrderMatchingEngine {
         self.confirm_trailing_book_prices(update_count);
         self.reset_trade_liquidity(ts_event);
         true
+    }
+
+    /// Applies a full instrument status to the continuous matching engine.
+    ///
+    /// An explicit trading prohibition takes precedence over an opening action.
+    /// Keep close and suspension reasons intact. A cross pauses continuous
+    /// executions until the market reopens.
+    pub fn process_instrument_status(&mut self, status: &InstrumentStatus) {
+        if status.instrument_id != self.instrument.id() {
+            log::warn!(
+                "Received instrument status for unknown instrument_id: {}",
+                status.instrument_id
+            );
+            return;
+        }
+        let action = match status.action {
+            MarketStatusAction::Close | MarketStatusAction::Halt | MarketStatusAction::Suspend => {
+                status.action
+            }
+            MarketStatusAction::NotAvailableForTrading => MarketStatusAction::Close,
+            MarketStatusAction::Cross
+            | MarketStatusAction::Quoting
+            | MarketStatusAction::PreCross => MarketStatusAction::Pause,
+            _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
+            _ => status.action,
+        };
+        self.process_status(action);
     }
 
     /// Processes a market status action to update the market state.

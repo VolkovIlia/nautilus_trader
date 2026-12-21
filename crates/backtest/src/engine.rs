@@ -14554,7 +14554,22 @@ instance = ResetStrategy(config)
     }
 
     #[rstest]
-    fn test_route_data_to_exchange_instrument_status(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    #[case(MarketStatusAction::Close, None, MarketStatus::Closed)]
+    #[case(MarketStatusAction::Suspend, Some(false), MarketStatus::Suspended)]
+    #[case(MarketStatusAction::PreOpen, Some(false), MarketStatus::Paused)]
+    #[case(MarketStatusAction::PreClose, Some(false), MarketStatus::Paused)]
+    #[case(MarketStatusAction::Trading, Some(false), MarketStatus::Paused)]
+    #[case(MarketStatusAction::NotAvailableForTrading, None, MarketStatus::Closed)]
+    #[case(MarketStatusAction::Cross, None, MarketStatus::Paused)]
+    #[case(MarketStatusAction::PreCross, None, MarketStatus::Paused)]
+    #[case(MarketStatusAction::Quoting, None, MarketStatus::Paused)]
+    #[case(MarketStatusAction::None, None, MarketStatus::Open)]
+    fn test_route_data_to_exchange_instrument_status(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] action: MarketStatusAction,
+        #[case] trading: Option<bool>,
+        #[case] expected: MarketStatus,
+    ) {
         let mut engine = create_engine();
         let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
         let instrument_id = instrument.id();
@@ -14562,12 +14577,12 @@ instance = ResetStrategy(config)
 
         let status = InstrumentStatus::new(
             instrument_id,
-            MarketStatusAction::Close,
+            action,
             UnixNanos::from(1),
             UnixNanos::from(1),
             None,
             None,
-            None,
+            trading,
             None,
             None,
         );
@@ -14585,6 +14600,6 @@ instance = ResetStrategy(config)
             .get_matching_engine(&instrument_id)
             .unwrap()
             .market_status;
-        assert_eq!(market_status, MarketStatus::Closed);
+        assert_eq!(market_status, expected);
     }
 }

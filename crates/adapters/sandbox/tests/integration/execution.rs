@@ -3816,6 +3816,68 @@ fn test_paper_binary_option_pending_resolution_then_close_settlement_via_data_en
 }
 
 #[rstest]
+#[case(MarketStatusAction::PreOpen, Some(false))]
+#[case(MarketStatusAction::Trading, Some(false))]
+#[case(MarketStatusAction::NotAvailableForTrading, None)]
+#[case(MarketStatusAction::Cross, None)]
+fn test_instrument_status_blocks_continuous_orders_until_trading(
+    trader_id: TraderId,
+    account_id: AccountId,
+    instrument: InstrumentAny,
+    #[case] action: MarketStatusAction,
+    #[case] trading: Option<bool>,
+) {
+    let (context, mut rx) = setup_channel_context(
+        trader_id,
+        account_id,
+        instrument.id().venue,
+        &instrument,
+        None,
+    );
+    let publish = |action, trading, at: u64| {
+        let status = InstrumentStatus::new(
+            instrument.id(),
+            action,
+            at.into(),
+            at.into(),
+            None,
+            None,
+            trading,
+            None,
+            None,
+        );
+        msgbus::publish_any(
+            nautilus_common::msgbus::switchboard::get_instrument_status_topic(instrument.id()),
+            &status,
+        );
+    };
+    publish(action, trading, 1);
+    let blocked = resting_limit(&instrument, "BLOCKED", "100.00", 1.into());
+    submit_to_client(&context, trader_id, &blocked);
+    let events = drain_order_events(&mut rx);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Rejected(rejection)
+        if rejection.client_order_id == blocked.client_order_id()
+            && rejection.reason.as_str().contains("cannot accept order"))),
+        "{events:?}"
+    );
+
+    publish(MarketStatusAction::Trading, Some(true), 2);
+    let reopened = resting_limit(&instrument, "REOPENED", "100.00", 2.into());
+    submit_to_client(&context, trader_id, &reopened);
+    let events = drain_order_events(&mut rx);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Accepted(accepted)
+        if accepted.client_order_id == reopened.client_order_id())),
+        "{events:?}"
+    );
+}
+
+#[rstest]
 fn test_instrument_status_lazy_creates_but_close_requires_existing_engine(
     trader_id: TraderId,
     account_id: AccountId,
