@@ -64,6 +64,7 @@ from nautilus_trader.live import LiveNodeBuilder
 from nautilus_trader.live import LiveNodeConfig
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
 from nautilus_trader.model import Bond
@@ -107,6 +108,7 @@ from nautilus_trader.model import RecordFlag
 from nautilus_trader.model import StopLimitOrder
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
+from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import TriggerType
@@ -3279,6 +3281,118 @@ def test_cash_equity_status_blocks_orders_until_trading(
         assert len(rejected) == 1
         assert rejected[0][0] == 300
         assert "cannot accept order" in rejected[0][1]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("action", "trading"),
+    [
+        (MarketStatusAction.PRE_OPEN, False),
+        (MarketStatusAction.CROSS, None),
+        (MarketStatusAction.NOT_AVAILABLE_FOR_TRADING, False),
+        (MarketStatusAction.TRADING, False),
+    ],
+)
+@pytest.mark.parametrize("resting", [False, True])
+@pytest.mark.parametrize("with_late_events", [False, True])
+def test_cash_equity_status_requires_fresh_quote_after_reopen(
+    with_late_events: bool,
+    resting: bool,
+    action: MarketStatusAction,
+    trading: bool | None,
+) -> None:
+    """
+    Keep resting and newly accepted orders away from stale quotes on reopening.
+    """
+    equity = _cash_equity("share")
+    size = Quantity.from_int(10)
+    bid = Price.from_str("99.00")
+    ask = Price.from_str("100.00")
+    rejected = []
+    filled = []
+
+    class StatusProbe(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(equity.id)
+            self.subscribe_instrument_status(equity.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            if resting and quote.ts_init == 150:
+                self.buy()
+
+        def on_instrument_status(self, event: InstrumentStatus) -> None:
+            if not resting and event.is_trading:
+                self.buy()
+
+        def buy(self) -> None:
+            self.submit_order(
+                self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    size,
+                    ask,
+                    time_in_force=TimeInForce.DAY,
+                    post_only=False,
+                ),
+            )
+
+        def on_order_rejected(self, event: OrderRejected) -> None:
+            rejected.append((event.ts_event, event.reason))
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append((event.ts_event, event.last_qty, event.last_px))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(StatusProbe(StrategyConfig()))
+        engine.add_data(
+            [
+                InstrumentStatus(equity.id, action, 200, 200, is_trading=trading),
+                InstrumentStatus(equity.id, MarketStatusAction.TRADING, 400, 400, is_trading=True),
+            ],
+        )
+        engine.add_data(
+            [
+                QuoteTick(equity.id, bid, Price.from_str("101.00"), size, size, 150, 150),
+                QuoteTick(equity.id, bid, ask, size, size, 300, 300),
+                QuoteTick(equity.id, bid, ask, size, size, 350, 450),
+                QuoteTick(equity.id, bid, ask, size, size, 500, 500),
+            ],
+        )
+
+        if with_late_events:
+            engine.add_data(
+                [TradeTick(equity.id, ask, size, AggressorSide.SELL, TradeId("LATE"), 320, 420)],
+            )
+            bar_type = BarType.from_str(f"{equity.id}-1-MINUTE-LAST-EXTERNAL")
+            engine.add_data([Bar(bar_type, ask, ask, ask, ask, size, 330, 430)])
+
+            depth = OrderBookDepth(
+                equity.id,
+                [BookOrder(OrderSide.BUY, bid, size, 0)],
+                [BookOrder(OrderSide.SELL, ask, size, 0)],
+                [1],
+                [1],
+                RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+                1,
+                340,
+                440,
+            )
+
+            engine.add_data([depth])
+
+        engine.run()
+        assert filled == [(500, size, ask)]
+        assert not rejected
     finally:
         engine.dispose()
 

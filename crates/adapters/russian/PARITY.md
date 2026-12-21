@@ -964,6 +964,14 @@ action with no trading flag leaves the ordinary matching state unchanged.
 A subsequent `TRADING` with no prohibition allows new orders. This does
 not simulate auction price formation or change broker order permissions.
 
+For L1, a transition from a non-trading state to an explicit
+`TRADING` with `is_trading=true` invalidates the previous executable
+prices. Working orders remain active. Incoming quotes, depth snapshots,
+trades and bars must have event and receipt times at least as recent as
+the reopening event and its receipt. A repeated open observation during
+trading leaves current prices intact. Action-only updates and incremental
+L2 and L3 books keep their existing continuity rules.
+
 ### Trading status in scheduled strategies
 
 Add an `InstrumentStatus` catalog feed to the futures or mixed run and

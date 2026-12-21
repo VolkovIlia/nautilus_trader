@@ -162,6 +162,7 @@ pub struct OrderMatchingEngine {
     tob_initialized: bool,
     last_quote_bid: Option<Price>,
     last_quote_ask: Option<Price>,
+    l1_reopen: Option<(UnixNanos, UnixNanos)>,
     trailing_reopen_prices: ReopenPrices,
     precision_mismatch_streak: u32,
     instrument_close: Option<InstrumentClose>,
@@ -264,6 +265,7 @@ impl OrderMatchingEngine {
             tob_initialized: false,
             last_quote_bid: None,
             last_quote_ask: None,
+            l1_reopen: None,
             trailing_reopen_prices: ReopenPrices::default(),
             precision_mismatch_streak: 0,
             instrument_close: None,
@@ -375,6 +377,7 @@ impl OrderMatchingEngine {
         self.tob_initialized = false;
         self.last_quote_bid = None;
         self.last_quote_ask = None;
+        self.l1_reopen = None;
         self.trailing_reopen_prices = ReopenPrices::default();
         self.last_bar_bid = None;
         self.last_bar_ask = None;
@@ -1565,32 +1568,13 @@ impl OrderMatchingEngine {
         if changed {
             self.core
                 .update_price_increment(instrument.price_increment());
-            self.book.reset();
-            self.l1_trade_size = None;
-            self.trade_consumption = 0;
-            self.bid_consumption.clear();
-            self.ask_consumption.clear();
-            self.bid_touch = TouchObservation::default();
-            self.ask_touch = TouchObservation::default();
+            self.clear_market_prices();
+            self.precision_mismatch_streak = 0;
             self.queue_pending.clear();
             self.queue_ahead_orders.clear();
             self.queue_ahead_total.clear();
             self.queue_ids_by_price.clear();
             self.queue_excess.clear();
-            self.prev_bid_price_raw = 0;
-            self.prev_ask_price_raw = 0;
-            self.tob_initialized = false;
-            self.last_quote_bid = None;
-            self.last_quote_ask = None;
-            self.precision_mismatch_streak = 0;
-            self.target_bid = None;
-            self.target_ask = None;
-            self.target_last = None;
-            self.last_bar_bid = None;
-            self.last_bar_ask = None;
-            self.core.bid = None;
-            self.core.ask = None;
-            self.core.last = None;
             log::info!(
                 "Updated instrument {} (price_precision={} size_precision={})",
                 instrument.id(),
@@ -1959,6 +1943,10 @@ impl OrderMatchingEngine {
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
         log::debug!("Processing OrderBookDepth for {}", depth.instrument_id);
 
+        if self.precedes_l1_reopen(depth.ts_event, depth.ts_init) {
+            return Ok(());
+        }
+
         // Validate precision for non-padding entries
         for order in &depth.bids {
             if order.side.is_none() || !order.size.is_positive() {
@@ -2075,6 +2063,10 @@ impl OrderMatchingEngine {
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) {
         log::debug!("Processing {quote}");
 
+        if self.precedes_l1_reopen(quote.ts_event, quote.ts_init) {
+            return;
+        }
+
         if let Err(e) = self.check_price_precision(quote.bid_price.precision, "bid_price") {
             self.log_precision_mismatch("quote tick", quote.instrument_id, &e);
             return;
@@ -2144,6 +2136,10 @@ impl OrderMatchingEngine {
     /// Panics if the time-bar step overflows interval arithmetic.
     pub fn process_bar(&mut self, bar: &Bar) {
         log::debug!("Processing {bar}");
+
+        if self.precedes_l1_reopen(bar.ts_event, bar.ts_init) {
+            return;
+        }
 
         debug_assert!(
             bar.high >= bar.open
@@ -2591,6 +2587,10 @@ impl OrderMatchingEngine {
     pub fn process_trade_tick(&mut self, trade: &TradeTick) {
         log::debug!("Processing {trade}");
 
+        if self.precedes_l1_reopen(trade.ts_event, trade.ts_init) {
+            return;
+        }
+
         if !self.accept_trade_tick(trade) {
             return;
         }
@@ -2873,7 +2873,52 @@ impl OrderMatchingEngine {
             _ if status.is_trading == Some(false) => MarketStatusAction::Pause,
             _ => status.action,
         };
+        let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
+
+        // A confirmed new session invalidates both sides of the previous L1
+        // image. Incremental books and action-only status feeds retain their
+        // own continuity rules. Keep orders and their queue tracking intact.
+        if self.book_type == BookType::L1_MBP
+            && !was_open
+            && self.market_status == MarketStatus::Open
+            && action == MarketStatusAction::Trading
+            && status.is_trading == Some(true)
+        {
+            self.clear_market_prices();
+            self.last_trade_size = None;
+            self.last_bar_trade = None;
+            self.l1_reopen = Some((status.ts_event, status.ts_init));
+        }
+    }
+
+    fn clear_market_prices(&mut self) {
+        self.book.reset();
+        self.l1_trade_size = None;
+        self.trade_consumption = 0;
+        self.bid_consumption.clear();
+        self.ask_consumption.clear();
+        self.bid_touch = TouchObservation::default();
+        self.ask_touch = TouchObservation::default();
+        self.prev_bid_price_raw = 0;
+        self.prev_ask_price_raw = 0;
+        self.tob_initialized = false;
+        self.last_quote_bid = None;
+        self.last_quote_ask = None;
+
+        self.target_bid = None;
+        self.target_ask = None;
+        self.target_last = None;
+        self.last_bar_bid = None;
+        self.last_bar_ask = None;
+        self.core.bid = None;
+        self.core.ask = None;
+        self.core.last = None;
+    }
+
+    fn precedes_l1_reopen(&self, event: UnixNanos, received: UnixNanos) -> bool {
+        self.l1_reopen
+            .is_some_and(|(opened, known)| event < opened || received < known)
     }
 
     /// Processes a market status action to update the market state.

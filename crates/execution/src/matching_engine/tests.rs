@@ -5849,6 +5849,56 @@ fn test_pause_and_suspend_only_change_open_market(
 }
 
 #[rstest]
+#[case(Some(true), true)]
+#[case(None, false)]
+fn test_market_status_l1_reopen_boundaries(#[case] trading: Option<bool>, #[case] clear: bool) {
+    let (mut engine, _) = custom_book_engine(BookType::L1_MBP, false, false);
+    let id = engine.instrument.id();
+    let quote = |event: u64, received: u64| {
+        QuoteTick::new(
+            id,
+            Price::from("1499.00"),
+            Price::from("1501.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            event.into(),
+            received.into(),
+        )
+    };
+    engine.process_status(MarketStatusAction::Pause);
+    engine.process_quote_tick(&quote(2, 2));
+    assert!(engine.book.best_ask_price().is_some());
+    let open = InstrumentStatus::new(
+        id,
+        MarketStatusAction::Trading,
+        4_u64.into(),
+        5_u64.into(),
+        None,
+        None,
+        trading,
+        None,
+        None,
+    );
+    engine.process_instrument_status(&open);
+    assert_eq!(engine.book.best_ask_price().is_none(), clear);
+    assert_eq!(engine.core.ask.is_none(), clear);
+
+    if clear {
+        for tick in [quote(3, 6), quote(4, 4)] {
+            engine.process_quote_tick(&tick);
+            assert!(engine.book.best_bid_price().is_none());
+            assert!(engine.core.ask.is_none());
+        }
+    }
+    engine.process_quote_tick(&quote(4, 7));
+    engine.process_instrument_status(&open);
+    assert_eq!(engine.core.ask, Some(Price::from("1501.00")));
+    engine.reset();
+    engine.process_quote_tick(&quote(1, 1));
+    assert_eq!(engine.core.bid, Some(Price::from("1499.00")));
+}
+
+#[rstest]
 fn test_market_status_ignores_foreign_trading_permission() {
     let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
     engine.process_status(MarketStatusAction::Pause);
