@@ -60,7 +60,7 @@ use rust_decimal::Decimal;
 use crate::{
     automatic_recovery::CashListSync,
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request, modification_denial},
-    execution::SandboxOrderClient,
+    execution::{ActiveCashSnapshot, SandboxOrderClient},
     financial_stream::MissingInitialSnapshot,
     live_instruments::spot_instrument,
     order_journal::{FinancialSource, OrderJournal},
@@ -1304,12 +1304,17 @@ impl TBankReconciliationClient {
         owner: &mut SandboxOrderClient,
         mode: &SandboxMode,
         financial_source: FinancialSource,
-        history: &crate::history_recovery::ReconciledSpotHistory,
-    ) -> anyhow::Result<(AccountBalance, crate::accounts::AccountObservation)> {
-        let broker = owner
-            .verify_active_recovery_inventory(&self.instruments, financial_source, mode.max_age_ns)
+        facts: &[ExecutionFillFact],
+    ) -> anyhow::Result<ActiveCashSnapshot> {
+        let snapshot = owner
+            .active_cash_snapshot(
+                &self.instruments,
+                financial_source,
+                mode.max_age_ns,
+                self.max_pages,
+                facts,
+            )
             .await?;
-        broker.verify_positions(&history.positions)?;
         {
             let cache = mode.cache.try_borrow()?;
             crate::recovery::verify_native_active_recovery(
@@ -1319,15 +1324,14 @@ impl TBankReconciliationClient {
                 mode.trader,
                 self.id,
                 &self.instruments,
-                &broker,
+                &snapshot.inventory,
             )?;
         }
-        let balance = broker.recovery_cash_balance(history.cash_nanos)?;
         anyhow::ensure!(
             self.private_health.borrow().is_current(financial_source),
             "private generation changed during active recovery"
         );
-        Ok((balance, broker))
+        Ok(snapshot)
     }
 }
 
@@ -2610,20 +2614,12 @@ impl ExecutionClient for TBankReconciliationClient {
                     .context("missing verified instrument for retained cash")?;
                 facts.extend(owner.retained_execution_facts(*request, verified)?);
             }
-            let history = owner
-                .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
-                .await?;
-            owner
-                .journal()
-                .rest_spot_baseline()
-                .context("missing confirmed opening cash")?
-                .verify_retained_extension(
-                    &history,
-                    &facts,
-                    &owner.journal().active_execution_venues()?,
-                )?;
-            let (balance, inventory) = self
-                .verified_active_cash(&mut owner, mode, financial_source, &history)
+            let ActiveCashSnapshot {
+                history,
+                balance,
+                inventory,
+            } = self
+                .verified_active_cash(&mut owner, mode, financial_source, &facts)
                 .await?;
             let cache = mode.cache.try_borrow()?;
             let account = cache
@@ -2809,24 +2805,24 @@ impl ExecutionClient for TBankReconciliationClient {
             .context("broker recovery reports unavailable")?;
         let mut owner = self.inner.lock().await;
         let active = !owner.journal().pending().is_empty();
-        let history = owner
-            .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
-            .await?;
-        let baseline = owner
-            .journal()
-            .rest_spot_baseline()
-            .context("verified opening history missing")?;
-        baseline.verify_retained_extension(
-            &history,
-            &retained.facts,
-            &owner.journal().active_execution_venues()?,
-        )?;
-        let baseline_at = baseline.as_of;
-        let cash = if active {
-            self.verified_active_cash(&mut owner, mode, financial_source, &history)
-                .await?
-                .0
+        let (history, cash) = if active {
+            let snapshot = self
+                .verified_active_cash(&mut owner, mode, financial_source, &retained.facts)
+                .await?;
+            (snapshot.history, snapshot.balance)
         } else {
+            let history = owner
+                .reconcile_spot_history(&self.instruments, self.max_pages, mode.max_age_ns)
+                .await?;
+            let baseline = owner
+                .journal()
+                .rest_spot_baseline()
+                .context("verified opening history missing")?;
+            baseline.verify_retained_extension(
+                &history,
+                &retained.facts,
+                &owner.journal().active_execution_venues()?,
+            )?;
             let local_positions = crate::recovery::sandbox_position_quantities(
                 owner.journal(),
                 &*mode.cache.try_borrow()?,
@@ -2842,8 +2838,13 @@ impl ExecutionClient for TBankReconciliationClient {
                 )
                 .await?;
             owner.journal().verify_private_inventory()?;
-            cash
+            (history, cash)
         };
+        let baseline_at = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified opening history missing")?
+            .as_of;
         {
             let cache = mode.cache.try_borrow()?;
             let account = cache

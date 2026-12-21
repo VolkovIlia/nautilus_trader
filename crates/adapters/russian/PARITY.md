@@ -2030,8 +2030,9 @@ streams with the corresponding REST snapshots. When Portfolio includes
 currency rows, only one RUB000UTSTOM row is supported. It must match free
 plus blocked RUB in Positions. The currency row's `blockedLots` is a monetary
 amount. The client compares it in nanorubles, without a lot multiplier.
-While refreshing cash for working orders, the history and withdrawal checks
-share the opening and closing inventory reads. Each operations cutoff must
+For working orders, the initial account state, mass status and subsequent
+cash refreshes each reconcile history and withdrawal limits within a single
+set of opening and closing inventory reads. Each phase requests fresh data. Each operations cutoff must
 fall between matching account snapshots. The client also verifies the active
 orders, their execution prefixes and stop inventory on both sides of the
 refresh. Order acceptance can precede the reported account update.

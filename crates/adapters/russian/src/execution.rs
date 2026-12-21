@@ -37,6 +37,42 @@ use crate::{
     tbank::{Environment, OrderRequest, TBankClient},
 };
 
+pub(crate) struct ActiveCashSnapshot {
+    pub(crate) history: crate::history_recovery::ReconciledSpotHistory,
+    pub(crate) inventory: crate::accounts::AccountObservation,
+    pub(crate) balance: AccountBalance,
+}
+
+impl ActiveCashSnapshot {
+    fn reconcile(
+        journal: &OrderJournal,
+        active: &HashSet<VenueOrderId>,
+        facts: &[ExecutionFillFact],
+        history: crate::history_recovery::ReconciledSpotHistory,
+        inventory: crate::accounts::AccountObservation,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            journal.active_execution_venues()? == *active,
+            "working venues changed during active cash refresh"
+        );
+        anyhow::ensure!(
+            inventory.account == journal.account(),
+            "active cash account mismatch"
+        );
+        journal
+            .rest_spot_baseline()
+            .context("missing opening cash history")?
+            .verify_retained_extension(&history, facts, active)?;
+        inventory.verify_positions(&history.positions)?;
+        let balance = inventory.recovery_cash_balance(history.cash_nanos)?;
+        Ok(Self {
+            history,
+            inventory,
+            balance,
+        })
+    }
+}
+
 // A spot replay may share the opening account and order observations with
 // a withdrawal check. Its two operations reads must remain inside that window.
 struct SpotHistoryStart<'a> {
@@ -1486,6 +1522,26 @@ impl SandboxOrderClient {
         Ok((orders, facts))
     }
 
+    pub(crate) async fn active_cash_snapshot(
+        &mut self,
+        verified: &[crate::provider::VerifiedInstrument],
+        financial_source: FinancialSource,
+        max_age_ns: u64,
+        max_pages: usize,
+        facts: &[ExecutionFillFact],
+    ) -> anyhow::Result<ActiveCashSnapshot> {
+        let active = self.journal.active_execution_venues()?;
+        anyhow::ensure!(
+            !active.is_empty() && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "unsupported active order count for cash refresh"
+        );
+        let (observation, history) = self
+            .active_inventory(verified, financial_source, max_age_ns, Some(max_pages))
+            .await?;
+        let history = history.context("missing active cash history")?;
+        ActiveCashSnapshot::reconcile(&self.journal, &active, facts, history, observation)
+    }
+
     pub(crate) async fn refresh_active_cash(
         &mut self,
         verified: &[crate::provider::VerifiedInstrument],
@@ -1496,11 +1552,6 @@ impl SandboxOrderClient {
         max_pages: usize,
     ) -> anyhow::Result<(AccountBalance, Option<AccountState>)> {
         let production = self.environment() == Environment::Production;
-        let active = self.journal.active_execution_venues()?;
-        anyhow::ensure!(
-            !active.is_empty() && active.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
-            "unsupported active order count for cash refresh"
-        );
         let mut facts = Vec::new();
 
         for id in self.journal.requests() {
@@ -1511,25 +1562,17 @@ impl SandboxOrderClient {
                 .context("missing verified instrument for active cash")?;
             facts.extend(self.retained_execution_facts(id, instrument)?);
         }
-        let (observation, history) = self
-            .active_inventory(verified, financial_source, max_age_ns, Some(max_pages))
+        let ActiveCashSnapshot {
+            history,
+            inventory: observation,
+            balance,
+        } = self
+            .active_cash_snapshot(verified, financial_source, max_age_ns, max_pages, &facts)
             .await?;
-        let history = history.context("missing active cash history")?;
-        anyhow::ensure!(
-            self.journal.active_execution_venues()? == active,
-            "working venues changed during active cash refresh"
-        );
-        self.journal
-            .rest_spot_baseline()
-            .context("missing opening cash history")?
-            .verify_retained_extension(&history, &facts, &active)?;
         anyhow::ensure!(
             &history.positions == local_positions,
             "historical positions differ from native active cash scope"
         );
-        let expected = history.cash_nanos;
-        observation.verify_positions(local_positions)?;
-        let balance = observation.recovery_cash_balance(expected)?;
         let mut event = crate::recovery::reported_cash_event(
             native,
             balance,
@@ -3709,6 +3752,77 @@ mod tests {
     use nautilus_model::enums::TimeInForce;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case("ok")]
+    #[case("venue")]
+    #[case("cash")]
+    #[case("account")]
+    #[case("history")]
+    #[case("position")]
+    fn working_cash_requires_one_consistent_snapshot(
+        #[case] fault: &str,
+        #[values(false, true)] production: bool,
+    ) {
+        use crate::{
+            accounts::{ObservationWindow, decode},
+            recovery::tests::{retain_cash_baseline, working_journal, working_pair},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = working_journal(&dir.path().join("cash.jsonl"), production);
+        if !production {
+            retain_cash_baseline(&mut journal);
+        }
+        let _pair = working_pair(&mut journal, true);
+        let mut active = journal.active_execution_venues().unwrap();
+        assert_eq!(active.len(), 2);
+        let mut history = journal.rest_spot_baseline().unwrap().clone();
+        let window = |t: u64| ObservationWindow {
+            started_at: t.into(),
+            received_at: (t + 1).into(),
+        };
+        let total = if fault == "cash" { 5001 } else { 5000 };
+        let account = if fault == "account" {
+            "other"
+        } else {
+            "account"
+        };
+        let inventory=decode(account,
+            serde_json::json!({"accountId":account,"money":[{"currency":"rub","units":total-100}],
+                "blocked":[{"currency":"rub","units":100}]}),
+            serde_json::json!({"accountId":account,"positions":[{
+                "instrumentType":"currency","ticker":"RUB000UTSTOM",
+                "instrumentUid":"rub","positionUid":"rub-pos","quantity":{"units":total},"blockedLots":{"units":100}
+            }]}),
+            &[],(window(12),window(13))).unwrap();
+
+        match fault {
+            "venue" => {
+                active.clear();
+            }
+            "history" => history.as_of = 9.into(),
+            "position" => {
+                history
+                    .positions
+                    .insert(InstrumentId::from("TEST.MOEX"), rust_decimal::Decimal::ONE);
+            }
+            _ => {}
+        }
+        let result = ActiveCashSnapshot::reconcile(&journal, &active, &[], history, inventory);
+        if fault == "ok" {
+            let snapshot = result.unwrap();
+            assert_eq!(
+                snapshot.balance.locked.as_decimal(),
+                rust_decimal::Decimal::from(100)
+            );
+            assert_eq!(
+                snapshot.balance.free.as_decimal(),
+                rust_decimal::Decimal::from(4900)
+            );
+        } else {
+            assert!(result.is_err());
+        }
+    }
 
     #[rstest::rstest]
     #[case::before_portfolio(11, 100, 25, false)]
