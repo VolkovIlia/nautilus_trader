@@ -80,6 +80,19 @@ impl Observation {
         environment: Environment,
         max_age_ns: u64,
     ) -> anyhow::Result<InstrumentCapabilities> {
+        let (report, reference) =
+            self.checked(provider, environment, max_age_ns, "GetTradingStatus")?;
+        provider.retain_live_details([&reference])?;
+        Ok(report)
+    }
+
+    fn checked(
+        self,
+        provider: &TBankInstrumentUniverse,
+        environment: Environment,
+        max_age_ns: u64,
+        status_method: &'static str,
+    ) -> anyhow::Result<(InstrumentCapabilities, VerifiedInstrument)> {
         let started_at = self.first.window.started_at;
         let received_at = self.last.window.received_at;
         self.first
@@ -143,47 +156,44 @@ impl Observation {
                 "GetMaxLots",
             ),
         };
-        let reads = [
-            accounts,
-            manifest.family.method(),
-            limits,
-            "GetTradingStatus",
-        ]
-        .map(|method| (method, verification))
-        .into();
+        let reads = [accounts, manifest.family.method(), limits, status_method]
+            .map(|method| (method, verification))
+            .into();
         let account_id = environment.account_id(&self.first.account)?;
-        provider.retain_live_details([&item])?;
-        Ok(InstrumentCapabilities {
-            account_id,
-            instrument_id,
-            uid: manifest.mapping.uid.clone(),
-            board: manifest.class_code.clone(),
-            instrument_class,
-            environment,
-            terms_id: item.terms_id,
-            currency,
-            lot_size: manifest.mapping.lot_size,
-            started_at,
-            reference_at: item.observed_at,
-            limits_at: self.limits_at,
-            received_at,
-            full_access: self.first.full_access,
-            api_trade_available: item.api_trade_available,
-            buy_available: item.buy_available,
-            sell_available: item.sell_available,
-            exchange_limit_orders: self
-                .status
-                .require_exchange_order(OrderInstruction::LimitDay)
-                .is_ok(),
-            exchange_market_orders: self
-                .status
-                .require_exchange_order(OrderInstruction::Market)
-                .is_ok(),
-            trading_status: self.status,
-            own_funds,
-            margin,
-            reads,
-        })
+        Ok((
+            InstrumentCapabilities {
+                account_id,
+                instrument_id,
+                uid: manifest.mapping.uid.clone(),
+                board: manifest.class_code.clone(),
+                instrument_class,
+                environment,
+                terms_id: item.terms_id.clone(),
+                currency,
+                lot_size: manifest.mapping.lot_size,
+                started_at,
+                reference_at: item.observed_at,
+                limits_at: self.limits_at,
+                received_at,
+                full_access: self.first.full_access,
+                api_trade_available: item.api_trade_available,
+                buy_available: item.buy_available,
+                sell_available: item.sell_available,
+                exchange_limit_orders: self
+                    .status
+                    .require_exchange_order(OrderInstruction::LimitDay)
+                    .is_ok(),
+                exchange_market_orders: self
+                    .status
+                    .require_exchange_order(OrderInstruction::Market)
+                    .is_ok(),
+                trading_status: self.status,
+                own_funds,
+                margin,
+                reads,
+            },
+            item,
+        ))
     }
 }
 
@@ -349,6 +359,23 @@ impl TBankClient {
         Ok(())
     }
 
+    async fn capability_limits(
+        &self,
+        provider: &TBankInstrumentUniverse,
+        manifest: &super::InstrumentManifest,
+        account: &str,
+    ) -> anyhow::Result<(VerifiedInstrument, Value, UnixNanos)> {
+        let reference = self.verify_instrument(manifest, &provider.book).await?;
+        provider.check_listing(&reference)?;
+        let limits = self
+            .max_lots(json!({
+                "accountId": account, "instrumentId": manifest.mapping.uid,
+            }))
+            .await?;
+        let limits_at = get_atomic_clock_realtime().get_time_ns();
+        Ok((reference, limits, limits_at))
+    }
+
     /// Reads account access, current instrument terms, unpriced lot limits and
     /// exchange status, then checks account access again. The entire request
     /// must fit the supplied budget of at most 120 seconds.
@@ -374,14 +401,8 @@ impl TBankClient {
 
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let first = self.account_access(account).await?;
-            let reference = self.verify_instrument(manifest, &provider.book).await?;
-            provider.check_listing(&reference)?;
-            let limits = self
-                .max_lots(json!({
-                    "accountId": account, "instrumentId": manifest.mapping.uid,
-                }))
-                .await?;
-            let limits_at = get_atomic_clock_realtime().get_time_ns();
+            let (reference, limits, limits_at) =
+                self.capability_limits(provider, manifest, account).await?;
             let status = self.trading_status(&manifest.mapping).await?;
             let last = self.account_access(account).await?;
             Observation {
@@ -397,6 +418,107 @@ impl TBankClient {
         .await
         .context("capability request timed out")?
     }
+
+    /// Read permissions and lot limits for 1 to 16 distinct listings on one account.
+    /// The group shares account checks and one status response. Limits are
+    /// independent observations, not a reservation or an execution guarantee.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is invalid, a read fails or expires,
+    /// or account or listing evidence conflicts. No partial result is returned.
+    pub async fn instrument_capabilities_batch(
+        &self,
+        provider: &TBankInstrumentUniverse,
+        instrument_ids: &[InstrumentId],
+        account: &str,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<InstrumentCapabilities>> {
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid capability age budget"
+        );
+        provider.check_fx_environment(self)?;
+        let environment = self.environment();
+        environment.account_id(account)?;
+        anyhow::ensure!(
+            (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH)
+                .contains(&instrument_ids.len()),
+            "expected 1 to 16 capability instruments"
+        );
+        let manifests = instrument_ids
+            .iter()
+            .map(|id| provider.manifest(id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mappings = manifests
+            .iter()
+            .map(|item| item.mapping.clone())
+            .collect::<Vec<_>>();
+        crate::market::validate_snapshot_batch(&mappings)?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let first = self.account_access(account).await?;
+            let mut rows = Vec::with_capacity(manifests.len());
+            let mut previous = first.window.received_at;
+
+            for manifest in manifests {
+                let (reference, limits, limits_at) =
+                    self.capability_limits(provider, manifest, account).await?;
+                anyhow::ensure!(
+                    previous <= reference.observed_at,
+                    "capability group clock regressed"
+                );
+                previous = limits_at;
+                rows.push((reference, limits, limits_at));
+            }
+            let statuses = self.trading_statuses(&mappings).await?;
+            let last = self.account_access(account).await?;
+            let observations = rows
+                .into_iter()
+                .zip(statuses)
+                .map(|((reference, limits, limits_at), status)| Observation {
+                    first: first.clone(),
+                    reference,
+                    limits,
+                    limits_at,
+                    status,
+                    last: last.clone(),
+                })
+                .collect();
+            capability_reports(
+                provider,
+                environment,
+                max_age_ns,
+                instrument_ids,
+                observations,
+            )
+        })
+        .await
+        .context("capability request timed out")?
+    }
+}
+
+fn capability_reports(
+    provider: &TBankInstrumentUniverse,
+    environment: Environment,
+    max_age_ns: u64,
+    instrument_ids: &[InstrumentId],
+    observations: Vec<Observation>,
+) -> anyhow::Result<Vec<InstrumentCapabilities>> {
+    anyhow::ensure!(
+        !instrument_ids.is_empty() && instrument_ids.len() == observations.len(),
+        "incomplete capability group"
+    );
+    let mut reports = Vec::with_capacity(instrument_ids.len());
+    let mut references = Vec::with_capacity(instrument_ids.len());
+
+    for (id, observation) in instrument_ids.iter().zip(observations) {
+        let (report, reference) =
+            observation.checked(provider, environment, max_age_ns, "GetTradingStatuses")?;
+        anyhow::ensure!(report.instrument_id == *id, "unexpected capability listing");
+        references.push(reference);
+        reports.push(report);
+    }
+    provider.retain_live_details(&references)?;
+    Ok(reports)
 }
 
 #[cfg(test)]
@@ -452,6 +574,44 @@ mod tests {
                 last,
             },
         )
+    }
+
+    #[rstest::rstest]
+    fn capability_batch_checks_every_row_before_pinning_listing_details() {
+        let mut other = listing();
+        other["ticker"] = json!("OTHER");
+        other["uid"] = json!("second");
+        other["positionUid"] = json!("position-two");
+        let (catalog, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing(), other.clone()], 1.into()).unwrap();
+        let universe = TBankInstrumentUniverse::new(catalog.manifests, catalog.book).unwrap();
+        let pair = || {
+            let (_, first) = observed(InstrumentFamily::Share, &listing());
+            let (_, second) = observed(InstrumentFamily::Share, &other);
+            [first, second]
+        };
+        let ids = pair().map(|obs| obs.status.instrument);
+        let check = |rows| capability_reports(&universe, Environment::Sandbox, 6, &ids, rows);
+        let [first, mut bad] = pair();
+        bad.last.full_access = true;
+        assert!(check(vec![first, bad]).is_err());
+        let [first, second] = pair();
+        assert!(check(vec![second, first]).is_err());
+        let [first, mut second] = pair();
+        second.status.instrument = ids[0];
+        assert!(check(vec![first, second]).is_err());
+        let [mut first, second] = pair();
+        first.reference.source["instrument"]["assetUid"] = json!("confirmed");
+        let reports = check(vec![first, second]).unwrap();
+        for (report, id) in reports.iter().zip(ids) {
+            assert_eq!(report.instrument_id, id);
+            assert_eq!(
+                report.reads["GetTradingStatuses"],
+                ReadVerification::SandboxVerified
+            );
+            assert!(!report.reads.contains_key("GetTradingStatus"));
+        }
+        assert!(check(Vec::from(pair())).is_err());
     }
 
     #[rstest::rstest]

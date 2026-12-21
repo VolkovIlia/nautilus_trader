@@ -379,6 +379,13 @@ class TBankHistoryClient:
         account: str,
         max_age_ns: int,
     ) -> typing.Awaitable[str]: ...
+    def instrument_capabilities_batch(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        account: str,
+        max_age_ns: int,
+    ) -> typing.Awaitable[str]: ...
     def session_close(
         self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
     ) -> typing.Awaitable[model.InstrumentClose]: ...

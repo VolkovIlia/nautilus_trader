@@ -2136,6 +2136,37 @@ async def test_instrument_capabilities_require_explicit_scope_before_io(environm
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_instrument_capabilities_batch_validates_entire_group_before_io(
+    environment: str,
+) -> None:
+    """
+    Reject ambiguous and unconfigured capability groups before reading the account.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    instrument_id = provider.mappings[0][0]
+    client = TBankHistoryClient(environment, "test-token")
+    batch = client.instrument_capabilities_batch
+
+    for selection in ([], [instrument_id] * 17):
+        with pytest.raises(RuntimeError, match="expected 1 to 16"):
+            await batch(provider, selection, "account", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="duplicate snapshot instrument"):
+        await batch(provider, [instrument_id, instrument_id], "account", 10_000_000_000)
+    with pytest.raises(RuntimeError, match="unconfigured T-Bank instrument"):
+        await batch(
+            provider,
+            [instrument_id, InstrumentId.from_str("OTHER.MOEX")],
+            "account",
+            10_000_000_000,
+        )
+    with pytest.raises(RuntimeError, match="invalid capability age budget"):
+        await batch(provider, [instrument_id], "account", 0)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await batch(provider, [instrument_id], "", 10_000_000_000)
+
+
 def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> None:
     """
     Preserve the age limit through provider and cache configuration.

@@ -1837,6 +1837,25 @@ own_buy_lots = report["own_funds"]["buy"]
 margin_sell_lots = report["margin"]["sell"]
 ```
 
+For 1 to 16 distinct configured listings, call
+`TBankClient::instrument_capabilities_batch` in Rust with a slice of IDs,
+or pass a list of IDs to the same method in Python. The result preserves
+request order. The group shares one pair of account checks and one
+`GetTradingStatuses` response. The client reads each lot limit separately.
+If any row fails verification, the client rejects the entire group and
+does not retain new listing details from that request.
+
+```python
+reports = json.loads(
+    await client.instrument_capabilities_batch(
+        provider,
+        [gold_id, currency_id],
+        account=broker_account_id,
+        max_age_ns=30_000_000_000,
+    ),
+)
+```
+
 Each report covers one account, environment, UID, board and terms revision.
 The client refreshes the instrument, reads the broker's default lot limits
 without submitting a price, and obtains current trading status. Account
