@@ -3222,6 +3222,91 @@ def test_native_data_provider_factory(serialize: bool) -> None:
         node.dispose()
 
 
+def test_production_provider_separates_inventory_and_order_scope(tmp_path: Path) -> None:
+    """
+    Reject invalid scope and risk limits before production I/O.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    other = SHARE | {"ticker": "OTHER", "uid": "other", "positionUid": "second"}
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    first, second = (row[0] for row in provider.mappings)
+    path = tmp_path / "production.journal"
+    configure = TBankProductionExecutionClientConfig.from_provider
+    args = ("account", "test-token", path, provider)
+    with pytest.raises(ValueError, match="empty production order scope"):
+        configure(*args, [])
+
+    for scope in [[second, second], [InstrumentId.from_str("UNKNOWN-TQBR.MOEX")]]:
+        with pytest.raises(ValueError, match="invalid production cash inventory"):
+            configure(*args, scope, max_age_ns=0)
+
+    profile = json.dumps(
+        {
+            "broker_account": "account",
+            "strategy_id": "TEST-001",
+            "day_start_secs": 75600,
+            "opening_equity_rub_nanos": 1000,
+            "max_daily_loss_rub_nanos": 100,
+            "limits": {str(first): {"max_order_units": 10, "max_position_units": 20}},
+        },
+    )
+    with pytest.raises(ValueError, match="invalid production cash risk scope"):
+        configure(*args, [second], profile, max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        configure(*args, [first], profile, max_age_ns=0)
+    with pytest.raises(ValueError, match="timeout outside"):
+        configure(*args, [second], timeout_secs=0)
+    with pytest.raises(ValueError, match="invalid API token"):
+        configure("account", "", path, provider, [second, first])
+    with pytest.raises(ValueError, match="immediate limits require"):
+        configure(*args, [first], profile, allow_immediate_limits=True)
+    assert not path.exists()
+
+
+def test_production_provider_requires_all_delivery_wallets(tmp_path: Path) -> None:
+    """
+    Require every wallet and explicit delivery permissions.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    rows = [["currency", currency_listing(code, 1)] for code in ("cny", "xau")]
+    provider = TBankInstrumentProvider.from_listings(json.dumps(rows), 100)
+    scope = [row[0] for row in provider.mappings]
+    path = tmp_path / "production.journal"
+    configure = TBankProductionExecutionClientConfig.from_provider
+    args = ("account", "test-token", path, provider)
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, scope[:1], max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        configure(*args, scope[::-1], max_age_ns=0)
+    with pytest.raises(ValueError, match="missing delivery FOK profile"):
+        configure(*args, scope, allow_delivery_fok=True)
+    with pytest.raises(ValueError, match="missing delivery IOC profile"):
+        configure(*args, scope, allow_delivery_ioc=True)
+    with pytest.raises(ValueError, match="exclusive single-order routing"):
+        configure(
+            *args,
+            scope,
+            allow_delivery_ioc=True,
+            allow_immediate_limits=True,
+            exposure_limits_json=json.dumps(
+                {"max_purchase_rub_nanos": 100, "max_gross_exposure_rub_nanos": 200},
+            ),
+            risk_profile_json=json.dumps(
+                {
+                    "broker_account": "account",
+                    "strategy_id": "TEST-001",
+                    "day_start_secs": 75600,
+                    "opening_equity_rub_nanos": 1000,
+                    "max_daily_loss_rub_nanos": 100,
+                    "limits": {str(scope[0]): {"max_order_units": 10, "max_position_units": 20}},
+                },
+            ),
+        )
+    assert not path.exists()
+
+
 def test_production_configuration_rejects_empty_scope(tmp_path: Path) -> None:
     """
     Fail before network access or journal creation when scope is absent.

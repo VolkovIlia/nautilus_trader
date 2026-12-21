@@ -3642,6 +3642,151 @@ struct PyTBankProductionExecutionClientConfig {
     allow_delivery_ioc: bool,
 }
 
+impl PyTBankProductionExecutionClientConfig {
+    #[expect(clippy::too_many_arguments)]
+    fn configure<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        source: impl FnOnce() -> PyResult<TBankInstrumentUniverse>,
+        order_scope: Vec<InstrumentId>,
+        risk_profile_json: Option<&str>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+        exposure_limits_json: Option<&str>,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        allow_immediate_limits: bool,
+        allow_delivery_fok: bool,
+        allow_delivery_ioc: bool,
+        max_list_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if let Some(age) = max_list_age_ns {
+            if !allow_order_lists {
+                return Err(to_pyvalue_err(
+                    "list deadline requires production list permission",
+                ));
+            }
+            crate::execution_client::validate_list_age(age).map_err(to_pyvalue_err)?;
+        }
+
+        if order_scope.is_empty() {
+            return Err(to_pyvalue_err("empty production order scope"));
+        }
+        let risk = risk_profile_json
+            .map(serde_json::from_str::<ProductionCashRisk>)
+            .transpose()
+            .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
+        let exposure_limits = parse_exposure_limits(exposure_limits_json)?;
+        crate::production_risk::ProductionAdmissionRisk::validate_capacity(
+            max_working_orders,
+            max_working_orders_per_instrument,
+            exposure_limits,
+        )
+        .map_err(to_pyvalue_err)?;
+        crate::production_risk::ProductionAdmissionRisk::validate_lists(
+            allow_order_lists,
+            max_working_orders_per_instrument,
+        )
+        .map_err(to_pyvalue_err)?;
+        if exposure_limits.is_some() && risk.is_none() {
+            return Err(to_pyvalue_err(
+                "exposure limits require a production cash profile",
+            ));
+        }
+
+        if allow_immediate_limits && exposure_limits.is_none() {
+            return Err(to_pyvalue_err(
+                "immediate limits require production exposure limits",
+            ));
+        }
+
+        if let Some(window) = max_reprice_book_age_ns {
+            crate::production_risk::ProductionAdmissionRisk::validate_repricing(
+                window,
+                max_age_ns,
+                exposure_limits,
+            )
+            .map_err(to_pyvalue_err)?;
+        }
+        let universe = source()?;
+        let inventory = universe.production_inventory();
+
+        if allow_delivery_fok || allow_delivery_ioc {
+            if allow_immediate_limits
+                || allow_order_lists
+                || max_reprice_book_age_ns.is_some()
+                || max_working_orders != 1
+                || max_working_orders_per_instrument != 1
+            {
+                return Err(to_pyvalue_err(
+                    "delivery limits require exclusive single-order routing",
+                ));
+            }
+            crate::execution_client::validate_delivery_limit_scope(
+                inventory,
+                &broker_account,
+                &order_scope,
+                risk.as_ref().ok_or_else(|| {
+                    to_pyvalue_err(if allow_delivery_ioc {
+                        "missing delivery IOC profile"
+                    } else {
+                        "missing delivery FOK profile"
+                    })
+                })?,
+                exposure_limits
+                    .ok_or_else(|| to_pyvalue_err("missing delivery exposure limits"))?,
+            )
+            .map_err(to_pyvalue_err)?;
+        } else {
+            validate_production_scope(inventory, &broker_account, &order_scope, risk.as_ref())
+                .map_err(to_pyvalue_err)?;
+        }
+
+        if allow_immediate_limits || max_reprice_book_age_ns.is_some() {
+            crate::execution_client::validate_production_equity_scope(
+                inventory,
+                &order_scope,
+                risk.as_ref()
+                    .ok_or_else(|| to_pyvalue_err("missing production cash profile"))?,
+            )
+            .map_err(to_pyvalue_err)?;
+        }
+
+        let verification = TBankProductionExecutionConfig::prepare_from_provider(
+            broker_account,
+            token.into(),
+            journal_path,
+            universe,
+            order_scope,
+            timeout_secs,
+            max_operation_pages,
+            max_age_ns,
+        )
+        .map_err(to_pyvalue_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let execution = verification.await.map_err(to_pyruntime_err)?;
+            Ok(Self {
+                max_list_age_ns,
+                max_reprice_book_age_ns,
+                execution,
+                risk,
+                exposure_limits,
+                max_working_orders,
+                max_working_orders_per_instrument,
+                allow_order_lists,
+                allow_immediate_limits,
+                allow_delivery_fok,
+                allow_delivery_ioc,
+            })
+        })
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankProductionExecutionClientConfig {
@@ -3746,142 +3891,82 @@ impl PyTBankProductionExecutionClientConfig {
         allow_delivery_ioc: bool,
         max_list_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if let Some(age) = max_list_age_ns {
-            if !allow_order_lists {
-                return Err(to_pyvalue_err(
-                    "list deadline requires production list permission",
-                ));
-            }
-            crate::execution_client::validate_list_age(age).map_err(to_pyvalue_err)?;
-        }
-        let instrument = *order_scope
-            .first()
-            .ok_or_else(|| to_pyvalue_err("empty production order scope"))?;
-        let risk = risk_profile_json
-            .map(serde_json::from_str::<ProductionCashRisk>)
-            .transpose()
-            .map_err(|_| to_pyvalue_err("invalid production cash profile"))?;
-        let exposure_limits = parse_exposure_limits(exposure_limits_json)?;
-        crate::production_risk::ProductionAdmissionRisk::validate_capacity(
+        Self::configure(
+            py,
+            broker_account,
+            token,
+            journal_path,
+            || {
+                let terms = parse_terms(terms_json)?;
+                let book = TermsBook::new(terms).map_err(to_pyvalue_err)?;
+                TBankInstrumentUniverse::new(parse_manifests(manifests)?, book.into())
+                    .map_err(to_pyvalue_err)
+            },
+            order_scope,
+            risk_profile_json,
+            timeout_secs,
+            max_operation_pages,
+            max_age_ns,
+            exposure_limits_json,
             max_working_orders,
             max_working_orders_per_instrument,
-            exposure_limits,
-        )
-        .map_err(to_pyvalue_err)?;
-        crate::production_risk::ProductionAdmissionRisk::validate_lists(
             allow_order_lists,
-            max_working_orders_per_instrument,
+            max_reprice_book_age_ns,
+            allow_immediate_limits,
+            allow_delivery_fok,
+            allow_delivery_ioc,
+            max_list_age_ns,
         )
-        .map_err(to_pyvalue_err)?;
-        if exposure_limits.is_some() && risk.is_none() {
-            return Err(to_pyvalue_err(
-                "exposure limits require a production cash profile",
-            ));
-        }
+    }
 
-        if allow_immediate_limits && exposure_limits.is_none() {
-            return Err(to_pyvalue_err(
-                "immediate limits require production exposure limits",
-            ));
-        }
-
-        if let Some(window) = max_reprice_book_age_ns {
-            crate::production_risk::ProductionAdmissionRisk::validate_repricing(
-                window,
-                max_age_ns,
-                exposure_limits,
-            )
-            .map_err(to_pyvalue_err)?;
-        }
-        let terms = parse_terms(terms_json)?;
-        let book = TermsBook::new(terms.clone()).map_err(to_pyvalue_err)?;
-        let inventory = parse_manifests(manifests)?;
-
-        if allow_delivery_fok || allow_delivery_ioc {
-            if allow_immediate_limits
-                || allow_order_lists
-                || max_reprice_book_age_ns.is_some()
-                || max_working_orders != 1
-                || max_working_orders_per_instrument != 1
-            {
-                return Err(to_pyvalue_err(
-                    "delivery limits require exclusive single-order routing",
-                ));
-            }
-            crate::execution_client::validate_delivery_limit_scope(
-                &inventory,
-                &broker_account,
-                &order_scope,
-                risk.as_ref().ok_or_else(|| {
-                    to_pyvalue_err(if allow_delivery_ioc {
-                        "missing delivery IOC profile"
-                    } else {
-                        "missing delivery FOK profile"
-                    })
-                })?,
-                exposure_limits
-                    .ok_or_else(|| to_pyvalue_err("missing delivery exposure limits"))?,
-            )
-            .map_err(to_pyvalue_err)?;
-        } else {
-            validate_production_scope(&inventory, &broker_account, &order_scope, risk.as_ref())
-                .map_err(to_pyvalue_err)?;
-        }
-
-        if allow_immediate_limits || max_reprice_book_age_ns.is_some() {
-            crate::execution_client::validate_production_equity_scope(
-                &inventory,
-                &order_scope,
-                risk.as_ref()
-                    .ok_or_else(|| to_pyvalue_err("missing production cash profile"))?,
-            )
-            .map_err(to_pyvalue_err)?;
-        }
-        let additional_instruments = order_scope.into_iter().skip(1).collect();
-
-        if !(1..=100).contains(&max_operation_pages) || !(1..=120_000_000_000).contains(&max_age_ns)
-        {
-            return Err(to_pyvalue_err("invalid production reconciliation budget"));
-        }
-        let universe =
-            TBankInstrumentUniverse::new(inventory, book.into()).map_err(to_pyvalue_err)?;
-        let token = SecretString::from(token);
-        let client = TBankClient::new(Environment::Production, token.clone(), timeout_secs)
-            .map_err(to_pyvalue_err)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let instruments = universe
-                .verify_all(&client)
-                .await
-                .map_err(to_pyruntime_err)?;
-            let reconciliation = TBankReconciliationConfig {
-                broker_account,
-                token,
-                journal_path,
-                timeout_secs,
-                max_operation_pages,
-                instruments,
-            };
-            let execution = TBankProductionExecutionConfig {
-                reconciliation,
-                terms,
-                instrument,
-                additional_instruments,
-                max_age_ns,
-            };
-            Ok(Self {
-                max_list_age_ns,
-                max_reprice_book_age_ns,
-                execution,
-                risk,
-                exposure_limits,
-                max_working_orders,
-                max_working_orders_per_instrument,
-                allow_order_lists,
-                allow_immediate_limits,
-                allow_delivery_fok,
-                allow_delivery_ioc,
-            })
-        })
+    /// Reverify all provider holdings in production with a separate explicit order scope.
+    /// The first scope ID is the permanent production journal anchor.
+    #[staticmethod]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (broker_account, token, journal_path, provider, order_scope, risk_profile_json=None, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, exposure_limits_json=None, max_working_orders=1, max_working_orders_per_instrument=1, *, allow_order_lists=false, max_reprice_book_age_ns=None, allow_immediate_limits=false, allow_delivery_fok=false, allow_delivery_ioc=false, max_list_age_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankProductionExecutionClientConfig]", imports = ("typing",)))]
+    fn from_provider<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        provider: PyTBankInstrumentProvider,
+        order_scope: Vec<InstrumentId>,
+        risk_profile_json: Option<&str>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+        exposure_limits_json: Option<&str>,
+        max_working_orders: usize,
+        max_working_orders_per_instrument: usize,
+        allow_order_lists: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        allow_immediate_limits: bool,
+        allow_delivery_fok: bool,
+        allow_delivery_ioc: bool,
+        max_list_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        Self::configure(
+            py,
+            broker_account,
+            token,
+            journal_path,
+            || Ok(provider.universe),
+            order_scope,
+            risk_profile_json,
+            timeout_secs,
+            max_operation_pages,
+            max_age_ns,
+            exposure_limits_json,
+            max_working_orders,
+            max_working_orders_per_instrument,
+            allow_order_lists,
+            max_reprice_book_age_ns,
+            allow_immediate_limits,
+            allow_delivery_fok,
+            allow_delivery_ioc,
+            max_list_age_ns,
+        )
     }
 
     /// Refresh one executed opening order against current broker evidence.

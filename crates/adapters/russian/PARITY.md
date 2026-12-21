@@ -4173,6 +4173,36 @@ the native cache. Register `TBankProductionExecutionClientFactory` through
 `LiveNode` with that configuration. These map to Rust's
 `TBankProductionExecutionConfig` and `TBankProductionExecutionFactory`.
 
+With a native provider, reuse the catalog passed to the production data
+client. For example, a provider covering SBER and SBMX can restrict order
+routing to SBER while keeping SBMX in reconciliation.
+
+```python
+from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+from nautilus_trader.model import InstrumentId
+
+execution = await TBankProductionExecutionClientConfig.from_provider(
+    broker_account,
+    token,
+    journal_path,
+    provider,
+    order_scope=[InstrumentId.from_str("SBER-TQBR.MOEX")],
+)
+```
+
+Rust's `TBankProductionExecutionConfig::from_provider` accepts the same
+ordered scope and a `TBankInstrumentUniverse`. Both paths reverify every
+listing against production, including holdings outside the order scope.
+The provider must cover the complete account inventory. Keep the original
+dated publications for historical orders. A new observation cannot replace
+a publication that was available at the time of execution.
+
+Construction reads instrument definitions without opening the journal or
+submitting orders. Without a risk profile the configuration cannot submit
+new orders. Python accepts the same risk and routing settings as `verify`.
+In Rust, apply the existing profile and route settings to the returned
+configuration before registering the factory.
+
 For an account holding only RUB and deliverable currencies or precious
 metals, configure every delivery listing in both the inventory and the
 scope. Omitting the risk profile keeps the route read-only, including cancellation.

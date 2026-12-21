@@ -672,6 +672,28 @@ class TBankProductionExecutionClientConfig:
         allow_delivery_ioc: bool = False,
         max_list_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
+    @staticmethod
+    def from_provider(
+        broker_account: str,
+        token: str,
+        journal_path: str | os.PathLike | pathlib.Path,
+        provider: TBankInstrumentProvider,
+        order_scope: typing.Sequence[model.InstrumentId],
+        risk_profile_json: str | None = None,
+        timeout_secs: int = 30,
+        max_operation_pages: int = 10,
+        max_age_ns: int = ...,
+        exposure_limits_json: str | None = None,
+        max_working_orders: int = 1,
+        max_working_orders_per_instrument: int = 1,
+        *,
+        allow_order_lists: bool = False,
+        max_reprice_book_age_ns: int | None = None,
+        allow_immediate_limits: bool = False,
+        allow_delivery_fok: bool = False,
+        allow_delivery_ioc: bool = False,
+        max_list_age_ns: int | None = None,
+    ) -> typing.Awaitable[TBankProductionExecutionClientConfig]: ...
     def opening_order_status_report(
         self,
         venue_order_id: model.VenueOrderId | None = None,

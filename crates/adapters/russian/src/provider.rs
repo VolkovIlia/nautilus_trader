@@ -6,6 +6,7 @@
 mod accrual;
 mod bond_fx;
 mod capabilities;
+mod execution;
 mod sandbox;
 
 use std::{
@@ -1987,9 +1988,9 @@ pub(crate) mod tests {
         correction.source_sha256 = "b".repeat(64);
         versions.push(correction);
         catalog.book = Arc::new(TermsBook::new(versions).unwrap());
-        assert!(catalog.sandbox_terms(&[original], 12.into()).is_err());
+        assert!(catalog.execution_terms(&[original], 12.into()).is_err());
         let revised = reference(&catalog.book, 13);
-        let selected = catalog.sandbox_terms(&[revised], 14.into()).unwrap();
+        let selected = catalog.execution_terms(&[revised], 14.into()).unwrap();
         assert_eq!(selected.len(), 2);
         let book = TermsBook::new(selected).unwrap();
         let id = first.mapping.instrument;

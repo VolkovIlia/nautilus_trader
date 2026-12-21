@@ -1,16 +1,12 @@
 //! Build a sandbox execution inventory from the same catalog used by market data.
 
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
-use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_model::{
-    financial::{DatedTerms, QuoteConvention},
-    identifiers::InstrumentId,
-    types::Currency,
-};
+use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
+use nautilus_model::identifiers::InstrumentId;
 
-use super::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument};
+use super::{InstrumentFamily, TBankInstrumentUniverse};
 use crate::{
     class_recovery::ClassScope,
     execution_client::{
@@ -76,7 +72,7 @@ impl TBankSandboxExecutionConfig {
             }
         }
         let terms =
-            provider.sandbox_terms(&instruments, get_atomic_clock_realtime().get_time_ns())?;
+            provider.execution_terms(&instruments, get_atomic_clock_realtime().get_time_ns())?;
         Ok(Self {
             reconciliation: TBankReconciliationConfig {
                 broker_account,
@@ -89,48 +85,5 @@ impl TBankSandboxExecutionConfig {
             terms,
             max_age_ns,
         })
-    }
-}
-
-impl TBankInstrumentUniverse {
-    pub(super) fn sandbox_terms(
-        &self,
-        instruments: &[VerifiedInstrument],
-        now: UnixNanos,
-    ) -> anyhow::Result<Vec<DatedTerms>> {
-        let mut ids = HashSet::new();
-
-        for item in instruments {
-            ids.insert(item.manifest.mapping.instrument);
-            let current = self
-                .book
-                .resolve(item.manifest.mapping.instrument, now, now)?;
-            anyhow::ensure!(
-                item.observed_at <= now && current.id == item.terms_id,
-                "terms changed during sandbox verification"
-            );
-            anyhow::ensure!(
-                current.money.currency == Currency::RUB(),
-                "sandbox execution requires RUB settlement"
-            );
-
-            if let QuoteConvention::CleanPercent {
-                nominal_currency,
-                nominal_fx,
-                ..
-            } = current.money.quotation
-            {
-                anyhow::ensure!(
-                    nominal_currency == Currency::RUB() && nominal_fx.is_none(),
-                    "foreign nominal bonds are data only"
-                );
-            }
-        }
-        Ok(self
-            .book
-            .ordered_versions()
-            .into_iter()
-            .filter(|v| ids.contains(&v.instrument))
-            .collect())
     }
 }
