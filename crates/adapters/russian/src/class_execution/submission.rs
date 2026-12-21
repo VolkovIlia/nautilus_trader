@@ -392,7 +392,7 @@ impl ClassExecutionClient {
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
         let independent = !list
-            && !self.scope.delivery_scope.is_empty()
+            && !self.scope.listings.is_empty()
             && cmd.position_id.is_none()
             && cmd.order_init.order_list_id.is_none()
             && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)

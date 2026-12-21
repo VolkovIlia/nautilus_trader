@@ -702,7 +702,7 @@ mod tests {
         let (verified, terms) = bond_fixture();
         let scope = ClassScope {
             verified: verified.clone(),
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             asset_wallet: None,
             book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),

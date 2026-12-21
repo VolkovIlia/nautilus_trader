@@ -214,6 +214,23 @@ fn verify_portfolio_cash(portfolio: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn verify_derivative_margin(
+    portfolio: &Value,
+    verified: &[VerifiedInstrument],
+) -> anyhow::Result<bool> {
+    let derivative = verified.iter().any(|item| {
+        matches!(
+            item.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        )
+    });
+
+    if derivative {
+        verify_no_variation_margin(portfolio)?;
+    }
+    Ok(derivative)
+}
+
 fn verify_no_variation_margin(portfolio: &Value) -> anyhow::Result<()> {
     for name in ["totalVarMargin", "totalVarMarginSettled"] {
         if let Some(value) = portfolio.get(name) {
@@ -792,11 +809,7 @@ impl TBankClient {
             received_at: now(),
         };
         verify_portfolio_cash(&portfolio)?;
-        let derivative = matches!(verified, [item] if matches!(item.manifest.family, InstrumentFamily::Future | InstrumentFamily::Option));
-
-        if derivative {
-            verify_no_variation_margin(&portfolio)?;
-        }
+        let derivative = verify_derivative_margin(&portfolio, verified)?;
         let inventory = accounts::decode(
             account,
             positions,
@@ -1236,10 +1249,16 @@ mod tests {
     #[case("totalVarMargin")]
     #[case("totalVarMarginSettled")]
     fn production_derivative_requires_no_unsettled_variation(#[case] field: &str) {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut option = future.clone();
+        option.manifest.family = InstrumentFamily::Option;
+        let contracts = [option, future];
         let mut portfolio = json!({});
         verify_no_variation_margin(&portfolio).unwrap();
         portfolio[field] = json!({"currency":"rub","units":"0"});
         verify_no_variation_margin(&portfolio).unwrap();
+        assert!(verify_derivative_margin(&portfolio, &contracts).unwrap());
 
         for value in [
             json!({"currency":"rub","nano":1}),
@@ -1249,6 +1268,7 @@ mod tests {
         ] {
             portfolio[field] = value;
             assert!(verify_no_variation_margin(&portfolio).is_err());
+            assert!(verify_derivative_margin(&portfolio, &contracts).is_err());
         }
     }
 

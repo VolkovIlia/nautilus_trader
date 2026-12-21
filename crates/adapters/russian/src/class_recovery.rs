@@ -410,7 +410,7 @@ impl ClassCut {
 pub(crate) struct ClassScope {
     pub max_short_lots: Option<i64>,
     pub verified: VerifiedInstrument,
-    pub delivery_scope: Arc<[VerifiedInstrument]>,
+    pub listings: Arc<[VerifiedInstrument]>,
     pub book: Arc<TermsBook>,
     pub asset_wallet: Option<Currency>,
     pub max_age_ns: u64,
@@ -598,10 +598,10 @@ impl ClassScope {
     }
 
     pub(crate) fn instruments(&self) -> &[VerifiedInstrument] {
-        if self.delivery_scope.is_empty() {
+        if self.listings.is_empty() {
             std::slice::from_ref(&self.verified)
         } else {
-            &self.delivery_scope
+            &self.listings
         }
     }
 
@@ -622,7 +622,11 @@ impl ClassScope {
     }
 
     pub(crate) fn account_type(&self) -> AccountType {
-        if self.verified.manifest.family == InstrumentFamily::Future {
+        if self
+            .instruments()
+            .iter()
+            .any(|item| item.manifest.family == InstrumentFamily::Future)
+        {
             AccountType::Margin
         } else {
             AccountType::Cash
@@ -820,7 +824,7 @@ impl ClassScope {
                 }
             }
 
-            let wallet = if self.delivery_scope.is_empty() {
+            let wallet = if self.listings.is_empty() {
                 None
             } else {
                 current = self.select(order.instrument())?;
@@ -1201,7 +1205,7 @@ impl ClassScope {
         .transpose()?;
         let ledger = exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
         let mut totals = HashMap::new();
-        let (mut cash, mut units, fills) = if self.delivery_scope.is_empty() {
+        let (mut cash, mut units, fills) = if self.listings.is_empty() {
             if let Some(asset) = self.asset_wallet {
                 ledger.verify_delivery_sale(self.instrument(), asset, reservation.single)?;
             }
@@ -1308,7 +1312,7 @@ impl ClassScope {
         // List recovery verifies the complete report against that exact read.
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        let balances = if self.delivery_scope.is_empty() {
+        let balances = if self.listings.is_empty() {
             self.verify_inventory(&after, cash, units, guarantee, reservation.single)?
         } else {
             let (balances, positions) = after.delivery_snapshot(account, verified)?;
@@ -1971,7 +1975,7 @@ mod tests {
 
         if side == OrderSide::Sell {
             let scope = ClassScope {
-                delivery_scope: Arc::default(),
+                listings: Arc::default(),
                 verified: verified.clone(),
                 book: book.clone(),
                 asset_wallet: None,
@@ -2036,7 +2040,7 @@ mod tests {
         let (mut verified, terms) = crate::orders::tests::bond_fixture();
         verified.manifest.family = InstrumentFamily::Future;
         let scope = ClassScope {
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -2369,7 +2373,7 @@ mod tests {
         };
         let future = family == InstrumentFamily::Future;
         let scope = ClassScope {
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
@@ -2579,7 +2583,7 @@ mod tests {
         };
         let asset = Currency::from("CNY");
         ClassScope {
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -2879,7 +2883,7 @@ mod tests {
                 json!({"instrument":{"currency":"rub","nominal":{"currency":"cny","units":"1"}}});
         }
         let scope = ClassScope {
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),

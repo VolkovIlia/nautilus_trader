@@ -195,8 +195,20 @@ impl ClassScope {
         terms: &[DatedTerms],
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
-        let verified = Self::validate_instruments(&rc.instruments)?;
-        let delivery_scope = if rc.instruments.len() == 1 {
+        Self::validate_instruments(&rc.instruments)?;
+        Self::from_validated(rc, terms, max_age_ns)
+    }
+
+    fn from_validated(
+        rc: &crate::execution_client::TBankReconciliationConfig,
+        terms: &[DatedTerms],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        let verified = rc
+            .instruments
+            .first()
+            .context("missing verified instrument")?;
+        let listings = if rc.instruments.len() == 1 {
             Arc::default()
         } else {
             Arc::from(rc.instruments.clone())
@@ -208,7 +220,7 @@ impl ClassScope {
         );
         let book = Arc::new(TermsBook::new(terms.to_vec())?);
         Ok(Self {
-            delivery_scope,
+            listings,
             max_short_lots: None,
             verified: verified.clone(),
             book,
@@ -311,10 +323,10 @@ impl ClassScope {
         );
         self.asset_wallet = definition.asset_wallet;
         let mut native = vec![definition.instrument];
-        if !self.delivery_scope.is_empty() {
+        if !self.listings.is_empty() {
             let mut verified = vec![self.verified.clone()];
 
-            for prior in self.delivery_scope.iter().skip(1) {
+            for prior in self.listings.iter().skip(1) {
                 let current = prior.refreshed(client, &self.book).await?;
                 let peer = live_instruments::current_definition(
                     client,
@@ -325,15 +337,20 @@ impl ClassScope {
                     },
                 )
                 .await?;
+                let wallet = if self.is_derivative() {
+                    None
+                } else {
+                    Some(crate::accounts::delivery_asset(&current)?)
+                };
                 anyhow::ensure!(
                     peer.instrument.quote_currency() == Currency::RUB()
-                        && peer.asset_wallet == Some(crate::accounts::delivery_asset(&current)?),
-                    "invalid sandbox delivery wallet"
+                        && peer.asset_wallet == wallet,
+                    "invalid class settlement currency or wallet"
                 );
                 native.push(peer.instrument);
                 verified.push(current);
             }
-            self.delivery_scope = verified.into();
+            self.listings = verified.into();
         }
         Ok(native)
     }
@@ -370,7 +387,7 @@ impl ClassScope {
             .collect()
     }
 
-    fn mass_status(
+    pub(crate) fn mass_status(
         &self,
         client_id: ClientId,
         account: AccountId,
@@ -407,7 +424,10 @@ impl ClassExecutionClient {
                 (&config.reconciliation, &config.terms, config.max_age_ns)
             }
         };
-        let scope = ClassScope::configured(rc, terms, max_age_ns)?;
+        let scope = match mode {
+            ClassMode::ProductionDerivative(config) => config.derivative_scope()?,
+            _ => ClassScope::configured(rc, terms, max_age_ns)?,
+        };
         let verified = &scope.verified;
         let book = &scope.book;
         let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
@@ -1091,8 +1111,19 @@ fn scoped_units(
     cut: &ClassCut,
     item: &VerifiedInstrument,
 ) -> anyhow::Result<Decimal> {
-    if scope.delivery_scope.is_empty() {
+    if scope.listings.is_empty() {
         return Ok(cut.units);
+    }
+
+    if scope.is_derivative() {
+        anyhow::ensure!(
+            cut.production_inventory
+                .as_ref()
+                .is_some_and(|inventory| inventory.holdings.is_empty())
+                && cut.units.is_zero(),
+            "multiple derivative reports require a flat production account"
+        );
+        return Ok(Decimal::ZERO);
     }
     let asset = crate::accounts::delivery_asset(item)?;
     let balance = cut
@@ -1635,7 +1666,7 @@ impl ExecutionClient for ClassExecutionClient {
         true
     }
     fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
-        (self.scope.delivery_scope.is_empty()
+        (self.scope.listings.is_empty()
             && !self.read_only()
             && matches!(
                 self.scope.verified.manifest.family,
@@ -1646,7 +1677,7 @@ impl ExecutionClient for ClassExecutionClient {
     fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
         self.deferred_cash_fill_instrument() == Some(instrument)
             || (!self.read_only()
-                && !self.scope.delivery_scope.is_empty()
+                && !self.scope.listings.is_empty()
                 && self.scope.listing(instrument).is_ok())
     }
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
@@ -2602,7 +2633,7 @@ fn delivery_peer<'a>(
     let scope = scope.context("unscoped working delivery order")?;
     let item = scope.listing(peer.instrument())?;
     anyhow::ensure!(
-        !scope.delivery_scope.is_empty()
+        !scope.listings.is_empty()
             && scope.instrument() == order.instrument()
             && scope.verified.manifest.family == InstrumentFamily::Currency
             && order.short_strategy.is_none()
@@ -5616,7 +5647,7 @@ mod tests {
         )
         .unwrap();
         let scope = ClassScope {
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
@@ -6418,7 +6449,7 @@ mod tests {
             .unwrap();
         let scope = ClassScope {
             verified: items[0].clone(),
-            delivery_scope: items.clone().into(),
+            listings: items.clone().into(),
             max_short_lots: None,
             asset_wallet: Some(Currency::from("XAU")),
             book: Arc::new(TermsBook::new(terms.clone()).unwrap()),
@@ -6465,10 +6496,7 @@ mod tests {
         verify(Some(&scope), report.clone(), Decimal::ONE).unwrap();
         assert!(verify(None, report.clone(), Decimal::ONE).is_err());
         let mut wrong = scope.clone();
-        Arc::make_mut(&mut wrong.delivery_scope)[1]
-            .manifest
-            .mapping
-            .uid = "other".into();
+        Arc::make_mut(&mut wrong.listings)[1].manifest.mapping.uid = "other".into();
         assert!(verify(Some(&wrong), report.clone(), Decimal::ONE).is_err());
         assert_eq!(
             verify(Some(&scope), report.clone(), Decimal::ZERO).is_ok(),
@@ -6538,7 +6566,7 @@ mod tests {
         )
         .unwrap();
         let mut single = scope.clone();
-        single.delivery_scope = Arc::default();
+        single.listings = Arc::default();
         assert!(amendment::verify_replacement_group(&journal, target, &revised, &single).is_err());
         let other = scope.select(orders[1].instrument()).unwrap();
         assert!(amendment::verify_replacement_group(&journal, target, &revised, &other).is_err());

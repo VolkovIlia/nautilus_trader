@@ -158,15 +158,45 @@ impl ClassExecutionClient {
 }
 
 impl TBankProductionExecutionConfig {
+    pub(super) fn derivative_scope(&self) -> anyhow::Result<ClassScope> {
+        let config = &self.reconciliation;
+        let inventory = config
+            .instruments
+            .iter()
+            .map(|item| item.manifest.clone())
+            .collect::<Vec<_>>();
+        let scope = std::iter::once(self.instrument)
+            .chain(self.additional_instruments.iter().copied())
+            .collect::<Vec<_>>();
+        crate::execution_client::validate_production_scope(
+            &inventory,
+            &config.broker_account,
+            &scope,
+            None,
+        )?;
+        anyhow::ensure!(
+            inventory.iter().all(|item| matches!(
+                item.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )),
+            "expected production derivatives"
+        );
+        let mut result = ClassScope::from_validated(config, &self.terms, self.max_age_ns)?;
+        // The journal header follows the explicit scope, independently of provider ordering.
+        if result.instrument() != self.instrument {
+            let listings = Arc::make_mut(&mut result.listings);
+            let anchor = listings
+                .iter()
+                .position(|item| item.manifest.mapping.instrument == self.instrument)
+                .context("missing production journal instrument")?;
+            listings.swap(0, anchor);
+            result.verified = listings[0].clone();
+        }
+        Ok(result)
+    }
+
     pub(super) fn derivative_observer(&self) -> anyhow::Result<SandboxOrderClient> {
         let config = &self.reconciliation;
-        anyhow::ensure!(
-            self.additional_instruments.is_empty()
-                && matches!(config.instruments.as_slice(), [item]
-                    if item.manifest.mapping.instrument == self.instrument
-                        && matches!(item.manifest.family, InstrumentFamily::Future | InstrumentFamily::Option)),
-            "expected one production derivative"
-        );
         let owner = SandboxOrderClient::reopen_production(
             &config.journal_path,
             &config.broker_account,
@@ -181,7 +211,7 @@ impl TBankProductionExecutionConfig {
 
     /// Verify a flat production derivative account without starting a node.
     ///
-    /// The unlocked journal must belong to this contract and contain no local orders.
+    /// The unlocked journal must belong to the first scoped contract and contain no local orders.
     /// The returned mass status covers the observation time only.
     ///
     /// # Errors
@@ -191,7 +221,7 @@ impl TBankProductionExecutionConfig {
         client_id: ClientId,
     ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
         let config = &self.reconciliation;
-        let mut scope = ClassScope::configured(config, &self.terms, self.max_age_ns)?;
+        let mut scope = self.derivative_scope()?;
         let mut owner = self.derivative_observer()?;
         let account = owner.account_id()?;
         let client = TBankClient::new(
@@ -389,6 +419,46 @@ mod tests {
         assert!(create(&config).is_err());
         config.reconciliation.broker_account = "account".into();
         config.additional_instruments.push(instrument);
+        assert!(create(&config).is_err());
+
+        let mut peer = config.reconciliation.instruments[0].clone();
+        let other = "OTHER.MOEX".parse().unwrap();
+        peer.manifest.family = if family == InstrumentFamily::Future {
+            InstrumentFamily::Option
+        } else {
+            InstrumentFamily::Future
+        };
+        peer.manifest.mapping.instrument = other;
+        peer.manifest.mapping.uid = "peer".into();
+        peer.manifest.position_uid = "peer-position".into();
+        peer.terms_id = "peer-terms".into();
+        let mut terms = config.terms[0].clone();
+        terms.instrument = other;
+        terms.id = peer.terms_id.clone();
+        config.terms.push(terms);
+        config.reconciliation.instruments.insert(0, peer);
+        config.additional_instruments.clear();
+        assert!(create(&config).is_err());
+        assert!(config.derivative_scope().is_err());
+        config.additional_instruments.push(other);
+        assert!(ClassScope::validate_instruments(&config.reconciliation.instruments).is_err());
+        let scope = config.derivative_scope().unwrap();
+        assert_eq!(scope.instrument(), instrument);
+        assert_eq!(
+            scope.instruments()[0].manifest.mapping.instrument,
+            instrument
+        );
+        let client = create(&config).unwrap();
+        for id in [instrument, other] {
+            assert!(client.provides_bulk_position_coverage(id));
+            assert!(!client.supports_deferred_cash_fill(id));
+        }
+        assert!(!client.settles_contract_expirations());
+        drop(client);
+        let (profile, _, _) = crate::production_risk::tests::setup();
+        assert!(create(config.clone().with_risk(profile).as_ref()).is_err());
+        config.instrument = other;
+        config.additional_instruments = vec![instrument];
         assert!(create(&config).is_err());
     }
 }

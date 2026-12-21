@@ -3296,6 +3296,17 @@ pub(crate) fn reconciliation_ids<'a>(
     Ok(ids)
 }
 
+fn derivative_inventory(inventory: &[InstrumentManifest]) -> bool {
+    inventory.first().is_some_and(|first| {
+        inventory.iter().all(|item| {
+            matches!(
+                item.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ) && item.mapping.instrument.venue == first.mapping.instrument.venue
+        })
+    })
+}
+
 /// Validate explicit production order scope before fetching any broker data.
 ///
 /// # Errors
@@ -3309,8 +3320,7 @@ pub fn validate_production_scope(
     crate::common::segment(account)?;
     let ids = reconciliation_ids(inventory)?;
     let allowed = scope.iter().copied().collect::<HashSet<_>>();
-    let derivative = risk.is_none()
-        && matches!(inventory, [item] if matches!(item.family, InstrumentFamily::Future | InstrumentFamily::Option));
+    let derivative = risk.is_none() && allowed == ids && derivative_inventory(inventory);
     let delivery = risk.is_none()
         && allowed == ids
         && inventory
@@ -3388,7 +3398,7 @@ pub(crate) fn validate_production_equity_scope<'a>(
     Ok(())
 }
 
-/// Production cash execution or observation of a single derivative.
+/// Production cash execution or observation of futures and options.
 /// The reconciliation inventory must include every holding on the broker account.
 #[derive(Clone, Debug)]
 pub struct TBankProductionExecutionConfig {
@@ -3789,8 +3799,7 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             .map(|v| v.manifest.clone())
             .collect::<Vec<_>>();
 
-        if matches!(inventory.as_slice(), [item] if matches!(item.family, InstrumentFamily::Future | InstrumentFamily::Option))
-        {
+        if derivative_inventory(&inventory) {
             anyhow::ensure!(
                 risk.is_none()
                     && list_age_ns.is_none()

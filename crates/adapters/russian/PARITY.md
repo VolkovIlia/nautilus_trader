@@ -4310,9 +4310,16 @@ new orders. Python accepts the same risk and routing settings as `verify`.
 In Rust, apply the existing profile and route settings to the returned
 configuration before registering the factory.
 
-For production observation of one future or option, use a dedicated flat
-RUB account. Supply just that contract as both the inventory and the scope.
-Leave the trading profile unset. Register the same production factory with
+For production observation of futures and options, use a dedicated flat
+RUB account. Include every contract in the provider and exactly once in
+the scope. The first scope ID anchors the journal independently of provider
+ordering. Keep that ID on restart. Leave the trading profile unset.
+A portfolio containing any future uses a margin account. An options-only
+portfolio uses a cash account. Each contract receives its own flat position
+report from the same broker observations. An invalid contract prevents
+publication of the entire report.
+
+Register the same production factory with
 `LiveNode` or read the current state from an unlocked journal while the
 node is stopped.
 
@@ -4326,7 +4333,7 @@ state, mass = await execution.refresh_derivative_state(
 
 Rust exposes `TBankProductionExecutionConfig::refresh_derivative_state`.
 Create the scoped journal once before the first read. The journal must
-have no orders or opening history. Both paths refresh the contract and
+have no orders or opening history. Both paths refresh all contracts and
 require consistent cash, withdrawal limits and portfolio totals. They
 check active orders and stops twice and compare margin availability
 before and after the account reads. A nonzero margin requirement, debt,

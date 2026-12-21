@@ -96,7 +96,7 @@ impl ClassScope {
                 && journal.production_scope().contains(&instrument)
                 && journal.requests().is_empty()
                 && journal.rest_spot_baseline().is_none(),
-            "derivative observation requires an empty single-contract production journal"
+            "derivative observation requires an empty production journal with one anchor"
         );
         Ok(())
     }
@@ -111,10 +111,8 @@ impl ClassScope {
         account: &str,
     ) -> anyhow::Result<ClassCut> {
         anyhow::ensure!(
-            client.environment() == Environment::Production
-                && self.is_derivative()
-                && self.instruments().len() == 1,
-            "expected one production derivative"
+            client.environment() == Environment::Production && self.is_derivative(),
+            "expected production derivatives"
         );
         let started_at = clock();
         let before = client.audit_production_margin(account).await?;
@@ -142,20 +140,26 @@ impl ClassScope {
                 && audit.balance.locked.as_decimal().is_zero(),
             "invalid flat production account observation"
         );
-        let listing = &self.verified;
-        anyhow::ensure!(
-            listing.observed_at <= started_at
-                && listing
-                    .manifest
-                    .expected_activation
-                    .is_some_and(|start| start <= started_at)
-                && listing
-                    .manifest
-                    .expected_expiry
-                    .is_some_and(|expiry| at < expiry)
-                && self.book.resolve(self.instrument(), at, at)?.id == listing.terms_id,
-            "production derivative outside verified contract lifetime"
-        );
+
+        for listing in self.instruments() {
+            anyhow::ensure!(
+                listing.observed_at <= started_at
+                    && listing
+                        .manifest
+                        .expected_activation
+                        .is_some_and(|start| start <= started_at)
+                    && listing
+                        .manifest
+                        .expected_expiry
+                        .is_some_and(|expiry| at < expiry)
+                    && self
+                        .book
+                        .resolve(listing.manifest.mapping.instrument, at, at)?
+                        .id
+                        == listing.terms_id,
+                "production derivative outside verified contract lifetime"
+            );
+        }
         let cut = ClassCut {
             futures_margin: audit.inventory.futures_margin.clone(),
             production_inventory: Some(Box::new(audit.inventory)),
@@ -203,7 +207,7 @@ fn verify_flat_margin(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::types::MarginBalance;
+    use nautilus_model::{identifiers::ClientId, types::MarginBalance};
 
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
@@ -307,7 +311,7 @@ mod tests {
         let scope = ClassScope {
             verified,
             book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
-            delivery_scope: Arc::default(),
+            listings: Arc::default(),
             max_short_lots: None,
             asset_wallet: None,
             max_age_ns: 10,
@@ -318,7 +322,7 @@ mod tests {
             received_at: (n + 1).into(),
         };
         let cash = Money::from_decimal_exact(Decimal::from(100), Currency::RUB()).unwrap();
-        let audit = || {
+        let audit = |scope: &ClassScope| {
             let zero = json!({"currency":"rub","units":"0"});
             let wallet = json!({"currency":"rub","units":"100"});
             let inventory = decode(
@@ -347,7 +351,7 @@ mod tests {
             }
         };
         let cut = scope
-            .flat_derivative_cut(audit(), 11.into(), 19.into())
+            .flat_derivative_cut(audit(&scope), 11.into(), 19.into())
             .unwrap();
         let state = cut.account_state(
             Environment::Production.account_id("account").unwrap(),
@@ -358,7 +362,7 @@ mod tests {
         assert_eq!(state.balances[0].total, cash);
         assert!(cut.facts.is_empty() && cut.orders.is_empty() && cut.opening.is_empty());
         assert!(cut.units.is_zero());
-        let mut changed = audit();
+        let mut changed = audit(&scope);
         changed.inventory.reported_cash_exposure_rub_nanos = Some(1);
         assert!(
             scope
@@ -367,17 +371,63 @@ mod tests {
         );
         assert!(
             scope
-                .flat_derivative_cut(audit(), 11.into(), 22.into())
+                .flat_derivative_cut(audit(&scope), 11.into(), 22.into())
                 .is_err()
         );
         assert!(
             scope
-                .flat_derivative_cut(audit(), 11.into(), 16.into())
+                .flat_derivative_cut(audit(&scope), 11.into(), 16.into())
                 .is_err()
         );
         assert!(
             scope
-                .flat_derivative_cut(audit(), 11.into(), 30.into())
+                .flat_derivative_cut(audit(&scope), 11.into(), 30.into())
+                .is_err()
+        );
+
+        let mut mixed = scope.clone();
+        let mut peer = scope.verified.clone();
+        peer.manifest.family = if family == InstrumentFamily::Option {
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let other = "OTHER.MOEX".parse().unwrap();
+        peer.manifest.mapping.instrument = other;
+        peer.manifest.mapping.uid = "other".into();
+        peer.manifest.position_uid = "other-position".into();
+        peer.terms_id = "other-terms".into();
+        let (_, first) = crate::orders::tests::fixture();
+        let mut second = first.clone();
+        second.instrument = other;
+        second.id = peer.terms_id.clone();
+        mixed.book = Arc::new(TermsBook::new(vec![first, second]).unwrap());
+        mixed.listings = vec![scope.verified.clone(), peer].into();
+        assert_eq!(mixed.account_type(), AccountType::Margin);
+        let account = Environment::Production.account_id("account").unwrap();
+        let cut = mixed
+            .flat_derivative_cut(audit(&mixed), 11.into(), 19.into())
+            .unwrap();
+        let (mass, opening) = mixed
+            .mass_status(ClientId::from("TBANK"), account, cut)
+            .unwrap();
+        assert!(opening.is_empty());
+        let positions = mass.position_reports();
+        assert_eq!(positions.len(), 2);
+
+        for id in [scope.instrument(), other] {
+            let reports = &positions[&id];
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].is_flat());
+            assert!(reports[0].avg_px_open.is_none());
+        }
+
+        Arc::make_mut(&mut mixed.listings)[1]
+            .manifest
+            .expected_expiry = Some(19.into());
+        assert!(
+            mixed
+                .flat_derivative_cut(audit(&mixed), 11.into(), 19.into())
                 .is_err()
         );
     }

@@ -3299,6 +3299,20 @@ def test_production_derivative_provider_refuses_cash_trading(tmp_path: Path) -> 
             ),
             max_age_ns=0,
         )
+    peer = row | {"uid": "peer", "positionUid": "peer-position", "ticker": "OTHER"}
+    contracts = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", row], ["future", peer]]),
+        100,
+    )
+    ids = [mapping[0] for mapping in contracts.mappings]
+    with pytest.raises(ValueError, match="invalid production reconciliation budget"):
+        configure(*args, contracts, ids[::-1], max_age_ns=0)
+
+    for scope in [ids[:1], ids * 2]:
+        with pytest.raises(ValueError, match="invalid production cash inventory"):
+            configure(*args, contracts, scope, max_age_ns=0)
+    with pytest.raises(ValueError, match="invalid production cash inventory"):
+        configure(*args, contracts, ids, profile, max_age_ns=0)
     share = SHARE | {"uid": "other", "positionUid": "second"}
     mixed = TBankInstrumentProvider.from_listings(
         json.dumps([["future", row], ["share", share]]),
