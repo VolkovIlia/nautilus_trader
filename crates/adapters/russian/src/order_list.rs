@@ -105,7 +105,7 @@ impl ActiveList {
             return Ok(false);
         };
 
-        if check_leg(cache, client, &active.members[index]).is_err() {
+        if check_waiting(cache, client, &active.members[index]).is_err() {
             return Ok(false);
         }
         let admitted = active
@@ -357,10 +357,26 @@ pub(crate) fn undispatched_members(
 }
 
 pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        cmd.order_init.time_in_force == TimeInForce::Day,
+        "list requires DAY limits"
+    );
+    check_waiting(cache, client, cmd)
+}
+
+pub(crate) fn check_waiting(
+    cache: &Cache,
+    client: ClientId,
+    cmd: &SubmitOrder,
+) -> anyhow::Result<()> {
     let order = cache.try_order_owned(&cmd.client_order_id)?;
     let init = &cmd.order_init;
     anyhow::ensure!(
-        order.init_event() == init
+        cmd.client_order_id == init.client_order_id
+            && cmd.trader_id == init.trader_id
+            && cmd.instrument_id == init.instrument_id
+            && cmd.strategy_id == init.strategy_id
+            && order.init_event() == init
             && order.status() == OrderStatus::Initialized
             && order.venue_order_id().is_none()
             && order.account_id().is_none()
@@ -371,7 +387,9 @@ pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> a
             && cache.client_id(&cmd.client_order_id) == Some(&client)
             && cache.position_id(&cmd.client_order_id).is_none()
             && init.order_type == OrderType::Limit
-            && init.time_in_force == TimeInForce::Day
+            && (init.time_in_force == TimeInForce::Day
+                || init.order_list_id.is_none()
+                    && matches!(init.time_in_force, TimeInForce::Ioc | TimeInForce::Fok))
             && init.contingency_type.is_none()
             && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
             && init.parent_order_id.is_none()

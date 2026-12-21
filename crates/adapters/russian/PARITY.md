@@ -1481,7 +1481,7 @@ The journal records each such admission separately. Reopening with tighter
 limits preserves recovery and cancellation. The current caps apply to new
 orders and replacements. Production bonds remain limited to one order per issue.
 
-Submit sequentially.
+For shares, funds and bonds, submit sequentially.
 Wait for acceptance and the reported account refresh before adding another
 order. The execution client serializes submissions. It does not queue a
 burst of commands or submit an atomic list. A status query for a matching
@@ -3322,6 +3322,22 @@ The valuation includes locked delivery units, reconciles currency and metal
 marks against the broker's RUB totals, and excludes settlement RUB. Proposed
 sales do not reduce exposure. A missing mark for a held asset prevents a
 limited purchase preview. These estimates do not enable production trading.
+
+On a multi-instrument delivery account a strategy can call `submit_order`
+for several independent limit buys in the same callback. Omit the position
+target and use a different listing for each order. The client queues at
+most one buy per configured listing from the same strategy. Sandbox DAY
+orders may remain open together. Production requires explicit permission
+for each immediate instruction and settles one order before sending the
+next. Queuing does not authorize another working order or reserve funds.
+
+Each command retains its original deadline. Before dispatch the client
+checks the preceding order in the native cache, obtains a new broker
+snapshot and rechecks available cash and the strategy's inventory.
+A cancellation before dispatch interrupts the waiting command. A failed
+admission or unresolved submission stops the remaining queue. Orders
+already sent keep their individual broker outcomes. Waiting commands
+are in memory and are never resubmitted automatically after restart.
 
 For a native sandbox order list on one instrument, the class execution
 client checks the remaining list before each dispatch. This includes

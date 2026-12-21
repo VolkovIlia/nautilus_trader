@@ -1,10 +1,14 @@
-//! Serialize independent DAY limits through the same admission path as single orders.
+//! Serialize independent limits through the same admission path as single orders.
 
-use std::fmt::Debug;
+use std::{collections::VecDeque, fmt::Debug};
+
+use nautilus_model::identifiers::StrategyId;
 
 use super::*;
 use crate::{
-    order_list::{ListAdmission, ListStop, check_leg, prepare_within_budget, until_cancel},
+    order_list::{
+        ActiveList, ListAdmission, ListStop, check_waiting, prepare_within_budget, until_cancel,
+    },
     orders::{command_time_left, submission_time},
 };
 
@@ -192,17 +196,147 @@ impl ListSync {
                     && prior.account_id() == Some(account)
                     && cache.client_id(&prior.client_order_id()) == Some(&client)
                     && prior.venue_order_id().is_some()
-                    && matches!(
+                    && (matches!(
                         prior.status(),
                         OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::Filled
-                    ),
+                    ) || pending.next.order_init.order_list_id.is_none()
+                        && prior.status() == OrderStatus::Canceled),
                 "previous list leg has not reached native execution"
             );
-            check_leg(&cache, client, &pending.next)?;
+            check_waiting(&cache, client, &pending.next)?;
             Snapshot::capture(&cache, client, account, &pending.next)
         })();
         let _ = pending.reply.send(result);
         Ok(true)
+    }
+}
+
+// A worker holds the sole command permit through the whole burst. Closing
+// under the same lock as enqueue prevents losing a command when it exits.
+type WaitingBuy = (Arc<SubmitOrder>, Arc<ListAdmission>);
+type WaitingBuys = Mutex<Option<VecDeque<WaitingBuy>>>;
+
+#[derive(Debug)]
+struct BuyRegistration {
+    strategy: StrategyId,
+    client_order: ClientOrderId,
+    command: UUID4,
+    cancellation: ActiveList,
+}
+
+impl BuyRegistration {
+    fn new(cmd: &SubmitOrder) -> Self {
+        Self {
+            strategy: cmd.strategy_id,
+            client_order: cmd.client_order_id,
+            command: cmd.command_id,
+            cancellation: ActiveList::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct DeliveryQueue {
+    waiting: RefCell<Weak<WaitingBuys>>,
+    cancellations: RefCell<HashMap<InstrumentId, BuyRegistration>>,
+}
+
+impl DeliveryQueue {
+    fn start(
+        &self,
+        first: &Arc<SubmitOrder>,
+    ) -> anyhow::Result<(Arc<WaitingBuys>, Arc<ListAdmission>)> {
+        let waiting = Arc::new(Mutex::new(Some(VecDeque::new())));
+        let mut cancellations = self.cancellations.borrow_mut();
+        cancellations.clear();
+        let active = cancellations
+            .entry(first.instrument_id)
+            .or_insert_with(|| BuyRegistration::new(first))
+            .cancellation
+            .register(std::slice::from_ref(first))?;
+        *self.waiting.borrow_mut() = Arc::downgrade(&waiting);
+        Ok((waiting, active))
+    }
+
+    fn enqueue(&self, cmd: Arc<SubmitOrder>) -> anyhow::Result<()> {
+        let waiting = self
+            .waiting
+            .borrow()
+            .upgrade()
+            .context("class command lane unavailable")?;
+        let mut slot = waiting
+            .lock()
+            .map_err(|_| anyhow::anyhow!("delivery queue lock poisoned"))?;
+        let queue = slot.as_mut().context("delivery queue closed")?;
+        let mut cancellations = self.cancellations.borrow_mut();
+        anyhow::ensure!(
+            !cancellations.contains_key(&cmd.instrument_id)
+                && cancellations
+                    .values()
+                    .all(|prior| prior.strategy == cmd.strategy_id
+                        && prior.client_order != cmd.client_order_id
+                        && prior.command != cmd.command_id),
+            "duplicate delivery listing or incompatible submission"
+        );
+        let active = cancellations
+            .entry(cmd.instrument_id)
+            .or_insert_with(|| BuyRegistration::new(&cmd))
+            .cancellation
+            .register(std::slice::from_ref(&cmd))?;
+        queue.push_back((cmd, active));
+        Ok(())
+    }
+
+    pub(super) fn interrupt_local(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &CancelOrder,
+    ) -> anyhow::Result<bool> {
+        self.cancellations
+            .borrow()
+            .get(&cmd.instrument_id)
+            .map_or(Ok(false), |active| {
+                active.cancellation.interrupt_local(cache, client, cmd)
+            })
+    }
+
+    pub(super) fn interrupt_all(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &CancelAllOrders,
+    ) -> anyhow::Result<bool> {
+        self.cancellations
+            .borrow()
+            .get(&cmd.instrument_id)
+            .map_or(Ok(false), |active| {
+                active.cancellation.interrupt_all(cache, client, cmd)
+            })
+    }
+}
+
+fn next_buy(
+    waiting: &WaitingBuys,
+    success: bool,
+) -> Result<Option<WaitingBuy>, Vec<Arc<SubmitOrder>>> {
+    let mut slot = waiting
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if success && !waiting.is_poisoned() {
+        let next = slot.as_mut().and_then(VecDeque::pop_front);
+        if next.is_none() {
+            slot.take();
+        }
+        Ok(next)
+    } else {
+        Err(slot
+            .take()
+            .into_iter()
+            .flatten()
+            .map(|(cmd, _)| cmd)
+            .collect())
     }
 }
 
@@ -233,7 +367,7 @@ impl ClassExecutionClient {
             !self.delivery_enabled || !list && commands.len() == 1,
             "production delivery lists disabled"
         );
-        let command = reserve_command(&self.commands)?;
+        let command = reserve_command(&self.commands);
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
             "class command lane unavailable"
@@ -249,6 +383,23 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
+        let independent = !list
+            && !self.scope.delivery_scope.is_empty()
+            && cmd.position_id.is_none()
+            && cmd.order_init.order_list_id.is_none()
+            && cmd.order_init.order_side == OrderSide::Buy
+            && cmd.order_init.exec_algorithm_id.is_none()
+            && cmd.order_init.trigger_instrument_id.is_none()
+            && check_waiting(&cache, self.id, cmd).is_ok();
+        if command.is_err() && independent {
+            command_time_left(cmd.ts_init, clock(), self.scope.max_age_ns)?;
+            let cmd = Arc::new(cmd.clone());
+            let mut submissions = self.submissions.borrow_mut();
+            self.delivery_queue.enqueue(Arc::clone(&cmd))?;
+            submissions.push(Arc::downgrade(&cmd));
+            return Ok(());
+        }
+        let command = command?;
         let snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
         let (release_id, entry, command_at) = if list {
             (None, None, cmd.ts_init)
@@ -301,10 +452,18 @@ impl ClassExecutionClient {
         if list {
             self.cancellations.share_list(&command);
         }
-        let batch = Batch {
-            active: list
-                .then(|| self.active_list.register(&commands))
-                .transpose()?,
+        let (waiting, active) = if independent {
+            let (waiting, active) = self.delivery_queue.start(&commands[0])?;
+            (Some(waiting), Some(active))
+        } else {
+            (
+                None,
+                list.then(|| self.active_list.register(&commands))
+                    .transpose()?,
+            )
+        };
+        let mut batch = Batch {
+            active,
             list,
             command_age: crate::order_list::submission_age(
                 list,
@@ -327,7 +486,14 @@ impl ClassExecutionClient {
         self.tasks.spawn(async move {
             let _command = command;
             let mut owner = owner.lock().await;
-            Box::pin(batch.run(&mut owner, commands, snapshot, release_id, entry)).await;
+
+            if let Some(waiting) = waiting {
+                batch
+                    .run_buys(&mut owner, waiting, Arc::clone(&commands[0]), snapshot)
+                    .await;
+            } else {
+                Box::pin(batch.run(&mut owner, commands, snapshot, release_id, entry)).await;
+            }
         })?;
         Ok(())
     }
@@ -378,6 +544,50 @@ impl Batch {
         }
     }
 
+    async fn run_buys(
+        &mut self,
+        owner: &mut SandboxOrderClient,
+        waiting: Arc<WaitingBuys>,
+        mut prior: Arc<SubmitOrder>,
+        snapshot: Snapshot,
+    ) {
+        let mut success =
+            Box::pin(self.run(owner, vec![Arc::clone(&prior)], snapshot, None, None)).await;
+
+        loop {
+            let (next, active) = match next_buy(&waiting, success) {
+                Ok(Some(item)) => item,
+                Ok(None) => return,
+                Err(tail) => {
+                    self.deny(&tail, ListStop::Recovery);
+                    return;
+                }
+            };
+            self.active = Some(active);
+            self.command_at = next.ts_init;
+            let refresh = async {
+                self.scope = self.scope.select(next.instrument_id)?;
+                self.sync
+                    .snapshot(prior, Arc::clone(&next), self.command_age)
+                    .await
+            };
+            success = match until_cancel(self.active.as_deref(), refresh).await {
+                Ok(snapshot) => {
+                    Box::pin(self.run(owner, vec![Arc::clone(&next)], snapshot, None, None)).await
+                }
+                Err(e) => {
+                    log::warn!("T-Bank delivery queue stopped before dispatch: {e:#}");
+                    self.deny(
+                        std::slice::from_ref(&next),
+                        ListStop::classify(&e, ListStop::Sync),
+                    );
+                    false
+                }
+            };
+            prior = next;
+        }
+    }
+
     async fn run(
         &self,
         owner: &mut SandboxOrderClient,
@@ -385,7 +595,7 @@ impl Batch {
         mut snapshot: Snapshot,
         release_id: Option<UUID4>,
         entry: Option<OrderAny>,
-    ) {
+    ) -> bool {
         for (index, cmd) in commands.iter().enumerate() {
             if index != 0 {
                 let next = self.sync.snapshot(
@@ -399,7 +609,7 @@ impl Batch {
                     Err(e) => {
                         log::warn!("T-Bank list stopped before dispatch: {e:#}");
                         self.deny(&commands[index..], ListStop::classify(&e, ListStop::Sync));
-                        return;
+                        return false;
                     }
                 }
             }
@@ -425,7 +635,7 @@ impl Batch {
                         &commands[index..],
                         ListStop::classify(&e, ListStop::Admission),
                     );
-                    return;
+                    return false;
                 }
             };
             let request = order.request_id();
@@ -459,7 +669,7 @@ impl Batch {
                         &commands[index..],
                         ListStop::classify(&e, ListStop::Admission),
                     );
-                    return;
+                    return false;
                 }
                 log::warn!("T-Bank class submission needs recovery: {e:#}");
             }
@@ -485,9 +695,10 @@ impl Batch {
                 log::warn!("T-Bank class execution requires reconciliation: {e:#}");
                 // Never deny the leg whose dispatch is uncertain.
                 self.deny(&commands[index + 1..], ListStop::Recovery);
-                return;
+                return false;
             }
         }
+        true
     }
 
     async fn prepare_leg(
@@ -608,6 +819,100 @@ mod tests {
         execution_client::TBankReconciliationConfig, order_journal::OrderJournal,
         order_list::undispatched_members,
     };
+
+    fn delivery_buy(cache: &mut Cache, symbol: &str, tif: TimeInForce) -> Arc<SubmitOrder> {
+        let client = ClientId::from("TBANK");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from(symbol))
+            .client_order_id(ClientOrderId::from(symbol))
+            .side(OrderSide::Buy)
+            .time_in_force(tif)
+            .quantity(Quantity::from(1))
+            .price(Price::from("100.00"))
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        cache.add_order(order, None, Some(client), true).unwrap();
+        Arc::new(cmd)
+    }
+
+    #[rstest::rstest]
+    fn delivery_queue_closes_on_failed_predecessor_and_rejects_late_arrivals(
+        #[values(true, false)] success: bool,
+    ) {
+        let mut cache = Cache::default();
+        let first = delivery_buy(&mut cache, "GLD.MOEX", TimeInForce::Day);
+        let second = delivery_buy(&mut cache, "CNY.MOEX", TimeInForce::Day);
+        let third = delivery_buy(&mut cache, "KZT.MOEX", TimeInForce::Day);
+        let queue = DeliveryQueue::default();
+        let (waiting, _active) = queue.start(&first).unwrap();
+        assert!(queue.enqueue(Arc::clone(&first)).is_err());
+        let mut wrong = second.as_ref().clone();
+        wrong.strategy_id = StrategyId::from("OTHER-001");
+        assert!(queue.enqueue(Arc::new(wrong)).is_err());
+        let mut wrong = second.as_ref().clone();
+        wrong.command_id = first.command_id;
+        assert!(queue.enqueue(Arc::new(wrong)).is_err());
+        queue.enqueue(Arc::clone(&second)).unwrap();
+        queue.enqueue(Arc::clone(&third)).unwrap();
+        if success {
+            for cmd in [&second, &third] {
+                let (next, _) = next_buy(&waiting, true).unwrap().unwrap();
+                assert!(Arc::ptr_eq(&next, cmd));
+            }
+            assert!(next_buy(&waiting, true).unwrap().is_none());
+        } else {
+            let denied = next_buy(&waiting, false).unwrap_err();
+            assert_eq!(denied.len(), 2);
+            assert!(Arc::ptr_eq(&denied[0], &second));
+            assert!(Arc::ptr_eq(&denied[1], &third));
+        }
+        let late = delivery_buy(&mut cache, "SLV.MOEX", TimeInForce::Day);
+        assert!(queue.enqueue(late).is_err());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn delivery_queue_cancel_cannot_cross_dispatch_boundary(
+        #[values(TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok)] tif: TimeInForce,
+        #[values(false, true)] admitted: bool,
+    ) {
+        let mut cache = Cache::default();
+        let first = delivery_buy(&mut cache, "GLD.MOEX", tif);
+        let second = delivery_buy(&mut cache, "CNY.MOEX", tif);
+        let client = ClientId::from("TBANK");
+        let queue = DeliveryQueue::default();
+        let (waiting, _active) = queue.start(&first).unwrap();
+        queue.enqueue(Arc::clone(&second)).unwrap();
+        let (cmd, permit) = next_buy(&waiting, true).unwrap().unwrap();
+        let cancel = CancelOrder::new(
+            cmd.trader_id,
+            Some(client),
+            cmd.strategy_id,
+            cmd.instrument_id,
+            cmd.client_order_id,
+            None,
+            UUID4::new(),
+            12.into(),
+            None,
+            None,
+        );
+        let dispatch = || crate::order_list::admit(Some(&permit), &cmd, async { Ok(()) });
+        if admitted {
+            dispatch().await.unwrap();
+        }
+        assert_eq!(
+            queue.interrupt_local(&cache, client, &cancel).unwrap(),
+            !admitted
+        );
+        assert!(dispatch().await.is_err());
+    }
 
     fn fixture(
         bond: bool,

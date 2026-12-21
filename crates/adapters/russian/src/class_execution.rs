@@ -122,6 +122,7 @@ pub(crate) struct ClassExecutionClient {
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    delivery_queue: submission::DeliveryQueue,
     active_list: crate::order_list::ActiveList,
     list_age_ns: Option<u64>,
     list_sync: submission::ListSync,
@@ -318,6 +319,7 @@ impl ClassExecutionClient {
             commands: Arc::default(),
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
+            delivery_queue: submission::DeliveryQueue::default(),
             active_list: crate::order_list::ActiveList::default(),
             list_age_ns: None,
             list_sync: submission::ListSync::default(),
@@ -2184,6 +2186,7 @@ impl ExecutionClient for ClassExecutionClient {
         {
             let cache = self.cache.try_borrow()?;
             self.active_list.interrupt_all(&cache, self.id, &cmd)?;
+            self.delivery_queue.interrupt_all(&cache, self.id, &cmd)?;
         }
 
         if commands.is_empty() {
@@ -2299,7 +2302,9 @@ impl ClassExecutionClient {
         scope.run(commands.iter().map(Request::from), |dispatch| {
             if let [cmd] = commands {
                 let cache = scope.cache.try_borrow()?;
-                if self.active_list.interrupt_local(&cache, self.id, cmd)? {
+                if self.active_list.interrupt_local(&cache, self.id, cmd)?
+                    || self.delivery_queue.interrupt_local(&cache, self.id, cmd)?
+                {
                     return Ok(());
                 }
             }
