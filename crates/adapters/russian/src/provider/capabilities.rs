@@ -3,12 +3,13 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::Context;
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     instruments::InstrumentAny,
     types::Currency,
 };
+use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -17,7 +18,9 @@ use crate::{
     accounts::AccountAccess,
     live_instruments,
     market::TradingStatus,
-    orders::OrderInstruction,
+    orders::{OrderInstruction, PreparedOrder},
+    production_cash::{OrderFunding, ProductionOrderPreview, ProductionOrderPreviewRequest},
+    reconciliation,
     risk::reported_limits,
     tbank::{Environment, TBankClient},
 };
@@ -185,6 +188,113 @@ impl Observation {
 }
 
 impl TBankClient {
+    /// Check a RUB-settled currency or metal limit against broker capacity,
+    /// estimated fees and two independent account observations. The request
+    /// uses exchange quotes and whole lots. No order or reservation is created.
+    ///
+    /// # Errors
+    /// Returns an error if the instrument, funding, trading permissions, account
+    /// inventory, price estimate or freshness budget cannot be verified.
+    pub async fn preview_delivery_order(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        let id = self.scoped_account(account)?;
+        provider.check_position_scope()?;
+        let manifest = provider.manifest(&request.instrument_id)?;
+        anyhow::ensure!(
+            manifest.family == InstrumentFamily::Currency
+                && request.funding == OrderFunding::OwnFunds,
+            "delivery preview requires own funds and a currency or metal"
+        );
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid delivery preview age budget"
+        );
+        let units = request
+            .lots
+            .checked_mul(i64::from(manifest.mapping.lot_size))
+            .filter(|value| *value > 0)
+            .context("invalid delivery lot count")?;
+        anyhow::ensure!(
+            request.price > Decimal::ZERO,
+            "invalid delivery limit price"
+        );
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let first = self.account_access(account).await?;
+            anyhow::ensure!(
+                first.full_access,
+                "delivery preview requires full account access"
+            );
+            let verified = provider.verify_all(self).await?;
+            let item = verified
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == request.instrument_id)
+                .context("delivery instrument outside verified scope")?;
+            self.require_quiet_delivery_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let at = get_atomic_clock_realtime().get_time_ns();
+            let terms = provider.book.resolve(request.instrument_id, at, at)?;
+            let order = PreparedOrder::prepare(
+                account,
+                UUID4::new(),
+                ClientOrderId::from("DELIVERY-PREVIEW"),
+                item,
+                terms,
+                request.side,
+                OrderInstruction::LimitDay,
+                Decimal::from(units),
+                Some(request.price),
+                at,
+                max_age_ns,
+            )?;
+            let preview = self.delivery_order_estimate(&order, terms).await?;
+            let withdrawal = self.account_withdrawal(account).await?;
+            let after = self.account_observation(account, &verified).await?;
+            let positions =
+                after.security_position_reports(id, &verified, Some(request.instrument_id))?;
+            let [position] = positions.as_slice() else {
+                anyhow::bail!("missing delivery position report");
+            };
+            self.require_quiet_delivery_account(account).await?;
+            let status = self.trading_status(&manifest.mapping).await?;
+            status.require_exchange_order(order.instruction())?;
+            let last = self.account_access(account).await?;
+            let end = last.window.received_at;
+            first.window.validate(end, max_age_ns, max_age_ns)?;
+            last.window.validate(end, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                last.full_access
+                    && first.opened_at == last.opened_at
+                    && first.window.received_at <= item.observed_at
+                    && item.observed_at <= before.positions_window.started_at
+                    && after.portfolio_window.received_at <= status.observed_at
+                    && status.observed_at <= last.window.started_at
+                    && provider.book.resolve(request.instrument_id, end, end)?.id == terms.id,
+                "delivery account or terms changed during preview"
+            );
+            let cash = withdrawal.verify_delivery_cash(&before, &after, end, max_age_ns)?;
+            preview.verify_delivery_coverage(&order, cash, position.signed_decimal_qty)?;
+            Ok(preview)
+        })
+        .await
+        .context("delivery preview timed out")?
+    }
+
+    async fn require_quiet_delivery_account(&self, account: &str) -> anyhow::Result<()> {
+        self.account_no_stops(account).await?;
+        anyhow::ensure!(
+            reconciliation::active_requests(self, account)
+                .await?
+                .is_empty(),
+            "working orders during delivery preview"
+        );
+        Ok(())
+    }
+
     /// Reads account access, current instrument terms, unpriced lot limits and
     /// exchange status, then checks account access again. The entire request
     /// must fit the supplied budget of at most 120 seconds.

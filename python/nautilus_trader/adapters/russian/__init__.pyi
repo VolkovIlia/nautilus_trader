@@ -32,6 +32,7 @@ __all__ = [
     "TBankHistoryClient",
     "TBankInstrumentProvider",
     "TBankOrderJournal",
+    "TBankOrderPreview",
     "TBankProductionExecutionClientConfig",
     "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",
@@ -352,6 +353,17 @@ class TBankHistoryClient:
         max_age_ns: int = ...,
         max_pages: int = 10,
     ) -> typing.Awaitable[TBankCashHistoryAudit]: ...
+    def preview_delivery_order(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankOrderPreview]: ...
     def instrument_capabilities(
         self,
         provider: TBankInstrumentProvider,
@@ -564,6 +576,19 @@ class TBankOrderJournal:
         start_ns: int | None = None,
         end_ns: int | None = None,
     ) -> list[model.FillReport]: ...
+
+@typing.final
+class TBankOrderPreview:
+    @property
+    def lots(self) -> int: ...
+    @property
+    def max_lots(self) -> int: ...
+    @property
+    def principal(self) -> model.Money: ...
+    @property
+    def commission(self) -> model.Money: ...
+    @property
+    def estimated_cash_movement(self) -> model.Money: ...
 
 @typing.final
 class TBankProductionExecutionClientConfig:

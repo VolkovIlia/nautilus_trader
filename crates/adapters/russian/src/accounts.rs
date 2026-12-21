@@ -1127,6 +1127,58 @@ impl WithdrawalObservation {
         })
     }
 
+    // A delivery preview uses the Positions wallet only after a quiet
+    // portfolio and an independent withdrawal response confirm the same cash.
+    pub(crate) fn verify_delivery_cash(
+        &self,
+        before: &AccountObservation,
+        after: &AccountObservation,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Money> {
+        before.verify_convergence(after, at, max_age_ns, max_age_ns)?;
+        self.window.validate(at, max_age_ns, max_age_ns)?;
+        anyhow::ensure!(
+            before.portfolio_window.received_at <= self.window.started_at
+                && self.window.received_at <= after.positions_window.started_at,
+            "delivery withdrawal outside inventory observations"
+        );
+        anyhow::ensure!(
+            self.money == after.money
+                && self.money.iter().all(|row| row.amount_nanos >= 0)
+                && self
+                    .blocked
+                    .iter()
+                    .chain(&self.guarantee)
+                    .chain(&after.blocked_money)
+                    .all(|row| row.amount_nanos == 0)
+                && after
+                    .holdings
+                    .iter()
+                    .all(|row| row.quantity >= 0 && row.blocked == 0),
+            "delivery preview requires matching unencumbered wallets"
+        );
+        let rub = Currency::RUB();
+        let cash = self
+            .money
+            .iter()
+            .find(|row| row.currency == rub)
+            .context("missing delivery settlement cash")?;
+        let amount = Decimal::try_from_i128_with_scale(cash.amount_nanos, 9)?;
+        anyhow::ensure!(
+            after
+                .portfolio_rub
+                .as_ref()
+                .is_some_and(|(uid, locked)| *locked == 0
+                    && after
+                        .currency_rows
+                        .iter()
+                        .any(|row| row.uid == *uid && row.quantity == amount)),
+            "delivery settlement cash disagrees with portfolio"
+        );
+        Ok(Money::from_decimal_exact(amount, rub)?)
+    }
+
     pub(crate) fn verify_futures_guarantee(
         &self,
         inventory: &AccountObservation,
@@ -1486,6 +1538,49 @@ mod tests {
             received_at: b.into(),
         }
     }
+
+    #[rstest::rstest]
+    fn delivery_cash_requires_matching_unlocked_wallets_in_sequence() {
+        let cash = json!({"currency":"rub","units":"100"});
+        let read =
+            |start| {
+                decode(
+            "a", json!({"accountId":"a","money":[cash]}),
+            json!({"accountId":"a","positions":[{"instrumentUid":"rub","positionUid":"rub-pos",
+                "instrumentType":"currency","ticker":"RUB000UTSTOM","quantity":{"units":"100"},
+                "currentPrice":{"currency":"rub","units":"1"}}]}),
+            &[], (window(start,start+1),window(start+1,start+2)),
+        ).unwrap()
+            };
+        let before = read(1);
+        let mut after = read(4);
+        let withdrawal = |value| WithdrawalObservation::decode(value, window(3, 4)).unwrap();
+        let good = withdrawal(json!({"money":[cash]}));
+        let check =
+            |row: &WithdrawalObservation| row.verify_delivery_cash(&before, &after, 7.into(), 6);
+        assert_eq!(check(&good).unwrap().as_decimal(), Decimal::from(100));
+        assert!(
+            good.verify_delivery_cash(&before, &after, 8.into(), 6)
+                .is_err()
+        );
+        assert!(
+            check(&withdrawal(
+                json!({"money":[{"currency":"rub","units":"99"}]})
+            ))
+            .is_err()
+        );
+
+        for field in ["blocked", "blockedGuarantee"] {
+            assert!(check(&withdrawal(json!({"money":[cash],field:[cash]}))).is_err());
+        }
+
+        after.currency_rows[0].quantity += Decimal::ONE;
+        assert!(
+            good.verify_delivery_cash(&before, &after, 7.into(), 6)
+                .is_err()
+        );
+    }
+
     #[rstest::rstest]
     #[case("rub-quantity")]
     #[case("rub-absent")]

@@ -2242,7 +2242,15 @@ async fn prepare(
         cut.units,
     )?;
 
-    crate::risk::check_class_capacity(client, &order, None, terms).await?;
+    if verified.manifest.family == InstrumentFamily::Currency {
+        let [rub, delivery] = cut.balances.as_slice() else {
+            anyhow::bail!("expected settlement and delivery wallets");
+        };
+        let preview = client.delivery_order_estimate(&order, terms).await?;
+        preview.verify_delivery_coverage(&order, rub.free, delivery.free.as_decimal())?;
+    } else {
+        crate::risk::check_class_capacity(client, &order, None, terms).await?;
+    }
 
     if order.side() == OrderSide::Buy
         || !peers.is_empty()

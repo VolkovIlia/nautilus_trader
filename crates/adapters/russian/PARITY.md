@@ -3173,6 +3173,29 @@ reported RUB wallet. Fractional or negative deliveries are unsupported.
 This read-only snapshot supplies neither cost basis nor order ownership.
 Live execution still reconciles reservations and operations separately.
 
+For a read-only estimate of a currency or metal limit, use
+`TBankClient::preview_delivery_order` in Rust with `OrderFunding::OwnFunds`
+or the Python method below. Supply whole lots and the exchange price per
+quote nominal. The adapter converts it to a per-unit price for T-Bank.
+
+```python
+from nautilus_trader.model import InstrumentId, OrderSide, Price
+
+instrument_id = InstrumentId.from_str("CNYRUB_TOM-CETS.MOEX")
+preview = await client.preview_delivery_order(
+    provider, account, instrument_id, OrderSide.BUY, 1, Price.from_str("12.3755")
+)
+print(preview.max_lots, preview.principal, preview.commission, preview.estimated_cash_movement)
+```
+
+The account must have full access, no working orders or stops, and matching
+unblocked balances in positions, portfolio and withdrawal limits. The cash
+movement is the estimated debit for a purchase or net proceeds for a sale.
+A sale requires owned units and free RUB for the fee. The estimate expires
+with market and account changes and reserves nothing. Sandbox execution
+checks capacity and estimated cash again on new delivery orders. Production
+execution permissions remain unchanged.
+
 LiveNode's open-order lookback includes resting orders accepted before the
 window. With `open_check_open_only=False`, the execution client also returns
 the last status of each closed native order retained in this account journal.

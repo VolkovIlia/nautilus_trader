@@ -20,6 +20,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
+    enums::OrderSide,
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
@@ -27,7 +28,7 @@ use nautilus_model::{
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
-    types::AccountBalance,
+    types::{AccountBalance, Money, Price},
 };
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{IntoPyObjectExt, prelude::*, types::PyBytes};
@@ -53,7 +54,10 @@ use crate::{
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::OrderJournal,
-    production_cash::ProductionCashHistoryAudit,
+    production_cash::{
+        OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
+        ProductionOrderPreviewRequest,
+    },
     production_risk::{CashExposureLimits, ProductionCashRisk},
     provider::{
         InstrumentManifest, TBankInstrumentProvider, TBankInstrumentUniverse, VerifiedInstrument,
@@ -911,6 +915,46 @@ fn snapshot_mappings(
     Ok(mappings)
 }
 
+/// Broker-checked own-funds limit estimate. Cash movement is an unsigned amount.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOrderPreview",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankOrderPreview {
+    inner: ProductionOrderPreview,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOrderPreview {
+    #[getter]
+    fn lots(&self) -> i64 {
+        self.inner.lots
+    }
+
+    #[getter]
+    fn max_lots(&self) -> i64 {
+        self.inner.max_lots
+    }
+
+    #[getter]
+    fn principal(&self) -> Money {
+        self.inner.principal
+    }
+
+    #[getter]
+    fn commission(&self) -> Money {
+        self.inner.commission
+    }
+
+    #[getter]
+    fn estimated_cash_movement(&self) -> Money {
+        self.inner.estimated_cash_movement
+    }
+}
+
 /// Read-only T-Bank history client with explicit sandbox or production endpoint.
 #[derive(Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -1055,6 +1099,42 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankCashHistoryAudit::from(inner))
+        })
+    }
+
+    /// Estimate a currency or metal limit in whole lots using native exchange prices.
+    /// Requires a quiet account and does not submit an order or reserve funds.
+    #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit account, order and observation budget"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankOrderPreview]", imports = ("typing",)))]
+    fn preview_delivery_order<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: OrderFunding::OwnFunds,
+        };
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .preview_delivery_order(&account, &provider.get().universe, &request, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankOrderPreview { inner })
         })
     }
 
@@ -3738,6 +3818,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
     m.add_class::<PyTBankTradingStatus>()?;
+    m.add_class::<PyTBankOrderPreview>()?;
     m.add_class::<PyTBankHistoryClient>()?;
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;

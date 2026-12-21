@@ -1571,6 +1571,60 @@ def test_archived_future_requires_matching_quote_and_both_margin_sides(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lots", "price", "age", "error"),
+    [
+        (0, "100", 1, "lot count"),
+        (-1, "100", 1, "lot count"),
+        (2**63 - 1, "100", 1, "lot count"),
+        (1, "0", 1, "limit price"),
+        (1, "100", 0, "age budget"),
+        (1, "100", 120_000_000_001, "age budget"),
+    ],
+)
+async def test_delivery_preview_checks_inputs_before_broker_io(
+    lots: int,
+    price: str,
+    age: int,
+    error: str,
+) -> None:
+    """
+    Reject malformed or overflowing requests without consulting a live account.
+    """
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match=error):
+        await client.preview_delivery_order(
+            provider,
+            "account",
+            provider.mappings[0][0],
+            OrderSide.BUY,
+            lots,
+            Price.from_str(price),
+            max_age_ns=age,
+        )
+
+
+@pytest.mark.asyncio
+async def test_delivery_preview_rejects_equity_before_broker_io() -> None:
+    """
+    Keep equity estimates outside the delivery wallet path.
+    """
+    provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="currency or metal"):
+        await client.preview_delivery_order(
+            provider,
+            "account",
+            equity.id,
+            OrderSide.BUY,
+            1,
+            Price.from_str("100"),
+        )
+
+
+@pytest.mark.asyncio
 async def test_position_reports_require_scope_and_age_before_broker_io() -> None:
     """
     Reject malformed account scope or a zero observation budget before sending requests.

@@ -19,7 +19,7 @@ use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
-    financial::TermsBook,
+    financial::{DatedTerms, QuoteConvention, TermsBook},
     identifiers::{ClientOrderId, InstrumentId},
     types::{AccountBalance, Currency, MarginBalance, Money},
 };
@@ -93,6 +93,37 @@ pub struct ProductionOrderPreview {
     pub accrued_interest: Option<Money>,
     pub commission: Money,
     pub estimated_cash_movement: Money,
+}
+
+impl ProductionOrderPreview {
+    pub(crate) fn verify_delivery_coverage(
+        &self,
+        order: &PreparedOrder,
+        cash: Money,
+        holdings: Decimal,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.funding == OrderFunding::OwnFunds
+                && self.lots == order.lots()
+                && self.max_lots >= self.lots
+                && self.accrued_interest.is_none()
+                && cash.currency == Currency::RUB(),
+            "invalid delivery funding"
+        );
+        let required = match order.side() {
+            OrderSide::Buy => self.estimated_cash_movement,
+            OrderSide::Sell => {
+                let units = Decimal::from(order.native_units(self.lots)?);
+                anyhow::ensure!(holdings >= units, "sale exceeds delivery wallet");
+                self.commission
+            }
+        };
+        anyhow::ensure!(
+            required <= cash,
+            "insufficient settlement cash for delivery and fees"
+        );
+        Ok(())
+    }
 }
 
 /// Margin availability reported by the production broker account endpoint.
@@ -538,6 +569,29 @@ impl TBankClient {
         Ok(preview)
     }
 
+    pub(crate) async fn delivery_order_estimate(
+        &self,
+        order: &PreparedOrder,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        let price = order.class_unit_limit(terms)?;
+        anyhow::ensure!(
+            matches!(
+                terms.money.quotation,
+                QuoteConvention::CurrencyPerQuoteNominal { .. }
+            ) && order.cash_limit()?.as_ref() == Some(&price),
+            "delivery price differs from monetary unit limit"
+        );
+        let limits = self
+            .max_lots(json!({
+                "accountId":order.account(),"instrumentId":order.uid(),"price":price
+            }))
+            .await?;
+        let funding = OrderFunding::OwnFunds;
+        let max_lots = risk::verify(order, limits, Currency::RUB(), funding)?;
+        self.cash_order_estimate(order, funding, max_lots).await
+    }
+
     pub(crate) async fn production_order_estimate(
         &self,
         order: &PreparedOrder,
@@ -749,18 +803,17 @@ fn verify_estimate(
         "production price estimate requires nonnegative RUB amounts"
     );
     let units = order.native_units(order.lots())?;
-    let mut principal_amount = order
-        .native_price()
+    // The broker quotes cash per native unit, including FX contracts
+    // whose exchange price is quoted for a multiple of the base asset.
+    let principal_nanos = order
+        .cash_price_nanos()?
         .context("limit price required")?
-        .checked_mul(Decimal::from(units))
+        .checked_mul(i128::from(units))
         .context("production order notional overflow")?;
+    let principal_amount = Decimal::try_from_i128_with_scale(principal_nanos, 9)?;
     let mut accrued = Decimal::ZERO;
 
-    if let Some(nominal) = order.production_bond_nominal() {
-        principal_amount = principal_amount
-            .checked_mul(nominal)
-            .and_then(|amount| amount.checked_div(Decimal::from(100)))
-            .context("production bond clean notional overflow")?;
+    if order.production_bond_nominal().is_some() {
         let value = estimate
             .extra_bond
             .context("production estimate omitted bond accrued interest")?
@@ -839,6 +892,96 @@ mod tests {
 
     use super::*;
     use crate::orders::tests::prepared;
+
+    #[rstest]
+    #[case(1000, 1, 123_755, 1, 12_375_500_000_000, 6_187_750_000)]
+    #[case(1, 1, 97_775_000, 1, 9_777_500_000_000, 4_888_750_000)]
+    #[case(10_000, 100, 1_002_500, 2, 20_050_000_000_000, 10_025_000_000)]
+    fn delivery_estimate_checks_cash_per_unit_and_free_balances(
+        #[case] lot: u32,
+        #[case] nominal: u32,
+        #[case] quote: i64,
+        #[case] lots: i64,
+        #[case] principal: i64,
+        #[case] fee: i64,
+    ) {
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Currency;
+        verified.manifest.mapping.lot_size = lot;
+        verified.manifest.mapping.price_precision = 4;
+        verified.min_price_increment = Decimal::new(1, 4);
+        terms.money.lot_size = Decimal::from(lot);
+        terms.money.price_increment = verified.min_price_increment;
+        terms.money.quotation = QuoteConvention::CurrencyPerQuoteNominal {
+            quote_nominal: Decimal::from(nominal),
+        };
+        let units = Decimal::from(lot) * Decimal::from(lots);
+        let wire = |n: i64| json!({"currency":"rub","units":(n / 1_000_000_000).to_string(),"nano":n % 1_000_000_000});
+        let money = |n| Money::from_decimal_exact(Decimal::new(n, 9), Currency::RUB()).unwrap();
+
+        for side in [OrderSide::Buy, OrderSide::Sell] {
+            let order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from("DELIVERY"),
+                &verified,
+                &terms,
+                side,
+                OrderInstruction::LimitDay,
+                units,
+                Some(Decimal::new(quote, 4)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            assert_eq!(
+                order.cash_limit().unwrap(),
+                Some(order.class_unit_limit(&terms).unwrap())
+            );
+            let total = if side == OrderSide::Buy {
+                principal + fee
+            } else {
+                principal - fee
+            };
+            let response = json!({
+                "lotsRequested":lots.to_string(), "initialOrderAmount":wire(principal),
+                "executedCommission":wire(fee), "totalOrderAmount":wire(total),
+            });
+            let check = |value| verify_estimate(&order, value, OrderFunding::OwnFunds, lots);
+            let preview = check(response.clone()).unwrap();
+            assert_eq!(preview.principal, money(principal));
+            assert_eq!(preview.estimated_cash_movement, money(total));
+            let required = if side == OrderSide::Buy { total } else { fee };
+            preview
+                .verify_delivery_coverage(&order, money(required), units)
+                .unwrap();
+            assert!(
+                preview
+                    .verify_delivery_coverage(&order, money(required - 1), units)
+                    .is_err()
+            );
+
+            if side == OrderSide::Sell {
+                assert!(
+                    preview
+                        .verify_delivery_coverage(&order, money(required), units - Decimal::ONE)
+                        .is_err()
+                );
+            }
+
+            for (field, invalid) in [
+                ("initialOrderAmount", wire(principal + 1)),
+                ("executedCommission", wire(fee - 1)),
+                ("totalOrderAmount", wire(total + 1)),
+                ("lotsRequested", json!("0")),
+                ("executedCommission", json!({"currency":"usd","units":"1"})),
+            ] {
+                let mut changed = response.clone();
+                changed[field] = invalid;
+                assert!(check(changed).is_err());
+            }
+        }
+    }
 
     #[rstest]
     fn production_bond_multiple_lots_reconcile_quote_partial_reserve_and_split_fills() {

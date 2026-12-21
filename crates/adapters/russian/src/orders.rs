@@ -1213,7 +1213,7 @@ impl PreparedOrder {
         wire_price(amount.amount_nanos / units)
     }
 
-    fn cash_price_nanos(&self) -> anyhow::Result<Option<i128>> {
+    pub(crate) fn cash_price_nanos(&self) -> anyhow::Result<Option<i128>> {
         let Some(nominal) = self.production_bond_nominal else {
             return Ok(self.price_nanos);
         };
