@@ -162,7 +162,8 @@ pub struct OrderMatchingEngine {
     tob_initialized: bool,
     last_quote_bid: Option<Price>,
     last_quote_ask: Option<Price>,
-    l1_reopen: Option<(UnixNanos, UnixNanos)>,
+    book_reopen: Option<(UnixNanos, UnixNanos)>,
+    pending_l2_snapshot: Option<Box<OrderBook>>,
     trailing_reopen_prices: ReopenPrices,
     precision_mismatch_streak: u32,
     instrument_close: Option<InstrumentClose>,
@@ -265,7 +266,8 @@ impl OrderMatchingEngine {
             tob_initialized: false,
             last_quote_bid: None,
             last_quote_ask: None,
-            l1_reopen: None,
+            book_reopen: None,
+            pending_l2_snapshot: None,
             trailing_reopen_prices: ReopenPrices::default(),
             precision_mismatch_streak: 0,
             instrument_close: None,
@@ -377,7 +379,8 @@ impl OrderMatchingEngine {
         self.tob_initialized = false;
         self.last_quote_bid = None;
         self.last_quote_ask = None;
-        self.l1_reopen = None;
+        self.book_reopen = None;
+        self.pending_l2_snapshot = None;
         self.trailing_reopen_prices = ReopenPrices::default();
         self.last_bar_bid = None;
         self.last_bar_ask = None;
@@ -1748,6 +1751,13 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
+        if self.book_type == BookType::L2_MBP
+            && self.book_reopen.is_some()
+            && self.stage_l2_snapshot(std::slice::from_ref(delta))?
+        {
+            return Ok(());
+        }
+
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         if matches!(delta.action, BookAction::Add | BookAction::Update) {
             self.check_price_precision(delta.order.price.precision, "delta order price")?;
@@ -1807,6 +1817,13 @@ impl OrderMatchingEngine {
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
 
+        if self.book_type == BookType::L2_MBP
+            && self.book_reopen.is_some()
+            && self.stage_l2_snapshot(&deltas.deltas)?
+        {
+            return Ok(());
+        }
+
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         for delta in &deltas.deltas {
             if matches!(delta.action, BookAction::Add | BookAction::Update) {
@@ -1854,6 +1871,72 @@ impl OrderMatchingEngine {
 
         self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
         Ok(())
+    }
+
+    // A replacement may span multiple rows or chunks. Never expose a
+    // partially rebuilt book to callbacks, timers or order submission.
+    fn stage_l2_snapshot(&mut self, rows: &[OrderBookDelta]) -> anyhow::Result<bool> {
+        let mut pending = self.pending_l2_snapshot.take();
+
+        if rows
+            .iter()
+            .any(|d| self.precedes_book_reopen(d.ts_event, d.ts_init))
+        {
+            return Ok(true);
+        }
+
+        if pending.is_none() && !rows.iter().any(|d| RecordFlag::F_SNAPSHOT.matches(d.flags)) {
+            return Ok(false);
+        }
+
+        // A new clear supersedes any incomplete image. Do not publish a
+        // prefix if validation of a later row in this batch fails.
+        for delta in rows {
+            if delta.action == BookAction::Clear {
+                pending = Some(Box::new(OrderBook::new(
+                    self.instrument.id(),
+                    BookType::L2_MBP,
+                )));
+            }
+
+            let Some(book) = pending.as_mut() else {
+                // A snapshot tail may arrive after an interruption or reopen.
+                continue;
+            };
+
+            if matches!(delta.action, BookAction::Add | BookAction::Update) {
+                self.check_price_precision(delta.order.price.precision, "delta order price")?;
+                self.check_size_precision(delta.order.size.precision, "delta order size")?;
+            }
+            book.apply_delta(delta)?;
+        }
+
+        let Some(pending) = pending else {
+            return Ok(true);
+        };
+        let Some(last) = rows.last().filter(|d| RecordFlag::F_LAST.matches(d.flags)) else {
+            self.pending_l2_snapshot = Some(pending);
+            return Ok(true);
+        };
+        self.book = *pending;
+        self.trailing_reopen_prices.bids.clear();
+        self.trailing_reopen_prices.asks.clear();
+
+        if self.config.liquidity_consumption {
+            let changed = Some(self.book.ts_last);
+            self.bid_touch
+                .observe(self.book.best_bid_price(), changed, self.book.ts_last);
+            self.ask_touch
+                .observe(self.book.best_ask_price(), changed, self.book.ts_last);
+        }
+
+        if self.config.queue_position {
+            self.queue_snapshot_in_progress = false;
+            self.rebase_queue_positions();
+            self.seed_tob_baseline();
+        }
+        self.iterate(last.ts_init, AggressorSide::NoAggressor);
+        Ok(true)
     }
 
     /// Updates L2 liquidity consumption state after `deltas` were applied to the book.
@@ -1943,7 +2026,7 @@ impl OrderMatchingEngine {
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
         log::debug!("Processing OrderBookDepth for {}", depth.instrument_id);
 
-        if self.precedes_l1_reopen(depth.ts_event, depth.ts_init) {
+        if self.precedes_book_reopen(depth.ts_event, depth.ts_init) {
             return Ok(());
         }
 
@@ -1990,6 +2073,7 @@ impl OrderMatchingEngine {
             self.last_quote_ask = top_ask.map(|order| order.price);
         } else {
             self.book.apply_depth(depth)?;
+            self.pending_l2_snapshot = None;
 
             // A depth snapshot restates every level, including both best prices
             if self.book_type == BookType::L2_MBP && self.config.liquidity_consumption {
@@ -2063,7 +2147,7 @@ impl OrderMatchingEngine {
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) {
         log::debug!("Processing {quote}");
 
-        if self.precedes_l1_reopen(quote.ts_event, quote.ts_init) {
+        if self.precedes_book_reopen(quote.ts_event, quote.ts_init) {
             return;
         }
 
@@ -2137,7 +2221,7 @@ impl OrderMatchingEngine {
     pub fn process_bar(&mut self, bar: &Bar) {
         log::debug!("Processing {bar}");
 
-        if self.precedes_l1_reopen(bar.ts_event, bar.ts_init) {
+        if self.precedes_book_reopen(bar.ts_event, bar.ts_init) {
             return;
         }
 
@@ -2587,7 +2671,7 @@ impl OrderMatchingEngine {
     pub fn process_trade_tick(&mut self, trade: &TradeTick) {
         log::debug!("Processing {trade}");
 
-        if self.precedes_l1_reopen(trade.ts_event, trade.ts_init) {
+        if self.precedes_book_reopen(trade.ts_event, trade.ts_init) {
             return;
         }
 
@@ -2876,10 +2960,10 @@ impl OrderMatchingEngine {
         let was_open = self.market_status == MarketStatus::Open;
         self.process_status(action);
 
-        // A confirmed new session invalidates both sides of the previous L1
-        // image. Incremental books and action-only status feeds retain their
-        // own continuity rules. Keep orders and their queue tracking intact.
-        if self.book_type == BookType::L1_MBP
+        // L1 and L2 prices must be observed again in the new session.
+        // L3 order identities and action-only feeds retain their continuity
+        // rules. Keep working orders and their queue tracking intact.
+        if matches!(self.book_type, BookType::L1_MBP | BookType::L2_MBP)
             && !was_open
             && self.market_status == MarketStatus::Open
             && action == MarketStatusAction::Trading
@@ -2888,11 +2972,12 @@ impl OrderMatchingEngine {
             self.clear_market_prices();
             self.last_trade_size = None;
             self.last_bar_trade = None;
-            self.l1_reopen = Some((status.ts_event, status.ts_init));
+            self.book_reopen = Some((status.ts_event, status.ts_init));
         }
     }
 
     fn clear_market_prices(&mut self) {
+        self.pending_l2_snapshot = None;
         self.book.reset();
         self.l1_trade_size = None;
         self.trade_consumption = 0;
@@ -2916,8 +3001,8 @@ impl OrderMatchingEngine {
         self.core.last = None;
     }
 
-    fn precedes_l1_reopen(&self, event: UnixNanos, received: UnixNanos) -> bool {
-        self.l1_reopen
+    fn precedes_book_reopen(&self, event: UnixNanos, received: UnixNanos) -> bool {
+        self.book_reopen
             .is_some_and(|(opened, known)| event < opened || received < known)
     }
 

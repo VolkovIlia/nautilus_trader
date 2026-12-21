@@ -5849,6 +5849,106 @@ fn test_pause_and_suspend_only_change_open_market(
 }
 
 #[rstest]
+fn test_market_status_l2_reopen_waits_for_complete_snapshot(#[values(false, true)] consume: bool) {
+    let (mut engine, _) = custom_book_engine(BookType::L2_MBP, consume, false);
+    let id = engine.instrument.id();
+    engine.process_status(MarketStatusAction::Pause);
+    let open = InstrumentStatus::new(
+        id,
+        MarketStatusAction::Trading,
+        4_u64.into(),
+        5_u64.into(),
+        None,
+        None,
+        Some(true),
+        None,
+        None,
+    );
+    engine.process_instrument_status(&open);
+    assert!(engine.book.best_ask_price().is_none());
+    let ask = |ts: u64, received: u64, flags| {
+        OrderBookDelta::new(
+            id,
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1500.00"),
+                Quantity::from("1.000"),
+                0,
+            ),
+            flags,
+            1,
+            ts.into(),
+            received.into(),
+        )
+    };
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let last = RecordFlag::F_LAST as u8;
+    engine.process_order_book_delta(&ask(3, 5, last)).unwrap();
+    engine.process_order_book_delta(&ask(4, 4, last)).unwrap();
+    assert!(engine.book.best_ask_price().is_none());
+
+    let clear = OrderBookDelta::clear(id, 1, 5_u64.into(), 5_u64.into());
+    engine
+        .process_order_book_deltas(&OrderBookDeltas::new(id, vec![clear, ask(5, 5, snapshot)]))
+        .unwrap();
+    assert!(engine.book.best_ask_price().is_none());
+    assert!(engine.core.ask.is_none());
+
+    let bid = OrderBookDelta::new(
+        id,
+        BookAction::Add,
+        BookOrder::new(
+            OrderSide::Buy,
+            Price::from("1499.00"),
+            Quantity::from("1.000"),
+            0,
+        ),
+        snapshot | last,
+        1,
+        5_u64.into(),
+        6_u64.into(),
+    );
+    // A pre-open row or a malformed price invalidates the whole image.
+    engine
+        .process_order_book_delta(&ask(3, 6, snapshot))
+        .unwrap();
+    engine.process_order_book_delta(&bid).unwrap();
+    assert!(engine.book.best_ask_price().is_none());
+    assert!(engine.book.best_bid_price().is_none());
+    engine.process_order_book_delta(&clear).unwrap();
+    engine
+        .process_order_book_delta(&ask(5, 5, snapshot))
+        .unwrap();
+    let mut invalid = bid;
+    invalid.order.price = Price::from("1499.001");
+    assert!(engine.process_order_book_delta(&invalid).is_err());
+    engine.process_order_book_delta(&bid).unwrap();
+    assert!(engine.book.best_ask_price().is_none());
+    assert!(engine.book.best_bid_price().is_none());
+    engine.process_order_book_delta(&clear).unwrap();
+    engine
+        .process_order_book_delta(&ask(5, 5, snapshot))
+        .unwrap();
+    engine.process_order_book_delta(&bid).unwrap();
+    assert_eq!(engine.book.best_ask_price(), Some(Price::from("1500.00")));
+    assert_eq!(engine.core.bid, Some(Price::from("1499.00")));
+    engine
+        .process_order_book_deltas(&OrderBookDeltas::new(
+            id,
+            vec![
+                OrderBookDelta::clear(id, 2, 3_u64.into(), 7_u64.into()),
+                ask(3, 7, snapshot | last),
+            ],
+        ))
+        .unwrap();
+    assert_eq!(engine.book.best_bid_price(), Some(Price::from("1499.00")));
+    engine.reset();
+    engine.process_order_book_delta(&ask(1, 1, last)).unwrap();
+    assert_eq!(engine.core.ask, Some(Price::from("1500.00")));
+}
+
+#[rstest]
 #[case(Some(true), true)]
 #[case(None, false)]
 fn test_market_status_l1_reopen_boundaries(#[case] trading: Option<bool>, #[case] clear: bool) {

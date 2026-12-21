@@ -964,13 +964,20 @@ action with no trading flag leaves the ordinary matching state unchanged.
 A subsequent `TRADING` with no prohibition allows new orders. This does
 not simulate auction price formation or change broker order permissions.
 
-For L1, a transition from a non-trading state to an explicit
+For L1 and L2, a transition from a non-trading state to an explicit
 `TRADING` with `is_trading=true` invalidates the previous executable
 prices. Working orders remain active. Incoming quotes, depth snapshots,
 trades and bars must have event and receipt times at least as recent as
 the reopening event and its receipt. A repeated open observation during
-trading leaves current prices intact. Action-only updates and incremental
-L2 and L3 books keep their existing continuity rules.
+trading leaves current prices intact. For L2, incremental updates restore
+only the prices they report. A replacement beginning with a snapshot clear
+stays private to the matching engine until the last row. A late batch with
+pre-open timestamps cannot replace the fresh book. Action-only updates
+and L3 books keep their existing continuity rules.
+
+When streaming a catalog, an instrument status can arrive in an earlier
+chunk than the first book. A depth venue still requires a book for that
+instrument by the end of replay.
 
 ### Trading status in scheduled strategies
 

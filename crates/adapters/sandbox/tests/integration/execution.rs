@@ -12481,6 +12481,49 @@ fn test_book_depth_handler_lifecycle(
 }
 
 #[rstest]
+fn test_instrument_status_l2_reopen_waits_for_fresh_depth(
+    trader_id: TraderId,
+    instrument: InstrumentAny,
+) {
+    let mut harness = setup_engine_harness_with_config(trader_id, &instrument, None, |config| {
+        config.book_type = BookType::L2_MBP;
+    });
+    let mut data_engine = DataEngine::new(harness.test_clock.clone(), harness.cache.clone(), None);
+    let id = instrument.id();
+    let status = |action, at: u64, trading| {
+        Data::InstrumentStatus(InstrumentStatus::new(
+            id,
+            action,
+            at.into(),
+            at.into(),
+            None,
+            None,
+            Some(trading),
+            None,
+            None,
+        ))
+    };
+    let depth = |event: u64, received: u64| {
+        let mut depth = create_depth(id, &[("1000.00", "1.000")]);
+        depth.ts_event = event.into();
+        depth.ts_init = received.into();
+        Data::BookDepth(Box::new(depth))
+    };
+    data_engine.process_data(status(MarketStatusAction::Pause, 1, false));
+    data_engine.process_data(depth(2, 2));
+    data_engine.process_data(status(MarketStatusAction::Trading, 4, true));
+    let order = submit_through_engine(&harness, trader_id, &instrument, "DEPTH-REOPEN", "1001.00");
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    data_engine.process_data(depth(3, 5));
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Accepted);
+    data_engine.process_data(depth(6, 6));
+    harness.settle();
+    assert_eq!(cached_status(&harness.cache, &order), OrderStatus::Filled);
+}
+
+#[rstest]
 fn test_book_depth_drains_due_commands(trader_id: TraderId, instrument: InstrumentAny) {
     const LATENCY: u64 = 1_000_000_000;
     let mut harness = setup_engine_harness_with_config(

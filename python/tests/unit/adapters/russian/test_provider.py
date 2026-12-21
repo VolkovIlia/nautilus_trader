@@ -3397,6 +3397,114 @@ def test_cash_equity_status_requires_fresh_quote_after_reopen(
         engine.dispose()
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("submit_at", [None, 150, 400])
+def test_cash_equity_status_l2_catalog_after_reopen(
+    tmp_path: Path,
+    chunk_size: int | None,
+    submit_at: int | None,
+) -> None:
+    """
+    Exclude old L2 offers and late replacements when the trading session reopens.
+    """
+    equity = _cash_equity("share")
+    size = Quantity.from_int(10)
+    ask = Price.from_str("100.00")
+    filled = []
+
+    class StatusBuyer(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_instrument_status(equity.id)
+
+        def on_instrument_status(self, event: InstrumentStatus) -> None:
+            if event.ts_init == submit_at:
+                self.submit_order(
+                    self.order_factory.limit(
+                        equity.id,
+                        OrderSide.BUY,
+                        size,
+                        ask,
+                        time_in_force=TimeInForce.DAY,
+                        post_only=False,
+                    ),
+                )
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            filled.append((event.ts_event, event.last_qty, event.last_px))
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([equity])
+    catalog.write_instrument_statuses(
+        [
+            InstrumentStatus(equity.id, MarketStatusAction.TRADING, 150, 150, is_trading=True),
+            InstrumentStatus(equity.id, MarketStatusAction.PAUSE, 200, 200, is_trading=False),
+            InstrumentStatus(equity.id, MarketStatusAction.TRADING, 400, 400, is_trading=True),
+        ],
+    )
+    book = OrderBook(equity.id, BookType.L2_MBP)
+    deltas = []
+
+    for event, received in [(300, 300), (350, 450), (500, 500)]:
+        depth = OrderBookDepth(
+            equity.id,
+            [BookOrder(OrderSide.BUY, Price.from_str("99.00"), size, 0)],
+            [BookOrder(OrderSide.SELL, ask, size, 0)],
+            [1],
+            [1],
+            RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+            1,
+            event,
+            received,
+        )
+
+        book.apply_depth(depth)
+        deltas.extend(book.to_deltas(event, received).deltas)
+
+    if submit_at is not None:
+        catalog.write_order_book_deltas(deltas)
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                book_type=BookType.L2_MBP,
+                base_currency=Currency.from_str("RUB"),
+                starting_balances=["20000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=equity.id,
+            )
+            for kind in (NautilusDataType.InstrumentStatus, NautilusDataType.OrderBookDelta)
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, StatusBuyer(StrategyConfig()))
+
+        if submit_at is None:
+            with pytest.raises(RuntimeError, match="No order book data found"):
+                node.run()
+            return
+
+        assert len(node.run()) == 1
+        assert filled == [(500, size, ask)]
+    finally:
+        node.dispose()
+
+
 class _CashRoundTrip(Strategy):
     instrument_id: InstrumentId
 

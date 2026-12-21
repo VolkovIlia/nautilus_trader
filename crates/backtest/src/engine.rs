@@ -457,6 +457,8 @@ pub struct BacktestEngine {
     exec_clients: Vec<BacktestExecutionClient>,
     initial_instruments: Option<AHashMap<InstrumentId, InitialInstrument>>,
     has_data: AHashSet<InstrumentId>,
+    status_only: AHashSet<InstrumentId>,
+    pending_depth: AHashSet<InstrumentId>,
     has_book_data: AHashSet<InstrumentId>,
     has_book_processed: AHashSet<InstrumentId>,
     data_iterator: BacktestDataIterator,
@@ -540,6 +542,8 @@ impl BacktestEngine {
             exec_clients: Vec::new(),
             initial_instruments: None,
             has_data: AHashSet::new(),
+            status_only: AHashSet::new(),
+            pending_depth: AHashSet::new(),
             has_book_data: AHashSet::new(),
             has_book_processed: AHashSet::new(),
             data_iterator: BacktestDataIterator::new(),
@@ -2203,9 +2207,15 @@ impl BacktestEngine {
 
         let instr_id = item.instrument_id();
         if *last_instrument != Some(instr_id) {
-            self.has_data.insert(instr_id);
+            if self.has_data.insert(instr_id) && matches!(item, DataRef::InstrumentStatus(_)) {
+                self.status_only.insert(instr_id);
+            }
             self.add_market_data_client_if_not_exists(instr_id.venue);
             *last_instrument = Some(instr_id);
+        }
+
+        if !self.status_only.is_empty() && !matches!(item, DataRef::InstrumentStatus(_)) {
+            self.status_only.remove(&instr_id);
         }
 
         if item.is_order_book_data() {
@@ -2452,7 +2462,7 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
-        self.validate_run_data()?;
+        self.validate_run_data(streaming)?;
 
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
         let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
@@ -2516,7 +2526,7 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn validate_run_data(&self) -> anyhow::Result<()> {
+    fn validate_run_data(&mut self, streaming: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.sorted,
             "Data has been added but not sorted, call `engine.sort_data()` or use \
@@ -2536,6 +2546,12 @@ impl BacktestEngine {
                     && !self.has_book_processed.contains(instrument_id);
 
                 if has_data && missing_book_data {
+                    // A status can precede the opening book in a separate catalog
+                    // chunk. Require actual depth before the stream completes.
+                    if streaming && self.status_only.contains(instrument_id) {
+                        self.pending_depth.insert(*instrument_id);
+                        continue;
+                    }
                     anyhow::bail!(
                         "No order book data found for instrument '{instrument_id}' when `book_type` \
                          is '{:?}'. Set the venue `book_type` to 'L1_MBP' (for top-of-book data \
@@ -2982,7 +2998,15 @@ impl BacktestEngine {
             } else {
                 self.settle_error_callbacks(e)
             }
-        })
+        })?;
+
+        for id in &self.pending_depth {
+            anyhow::ensure!(
+                self.has_book_processed.contains(id),
+                "No order book data found for instrument '{id}' after streaming instrument status"
+            );
+        }
+        Ok(())
     }
 
     fn settle_error_callbacks(&mut self, error: anyhow::Error) -> anyhow::Error {
@@ -3203,6 +3227,7 @@ impl BacktestEngine {
         self.last_liquidation_ns = None;
         self.end_ns = UnixNanos::default();
         self.has_book_processed.clear();
+        self.pending_depth.clear();
 
         self.accumulator.clear();
 
@@ -3313,6 +3338,7 @@ impl BacktestEngine {
     /// Clear the engine's internal data stream. Does not clear instruments.
     pub fn clear_data(&mut self) {
         self.has_data.clear();
+        self.status_only.clear();
         self.has_book_data.clear();
         self.data_iterator = BacktestDataIterator::new();
         self.data_len = 0;
