@@ -1960,17 +1960,19 @@ mod model_tests {
         py: Python<'_>,
         globals: &Bound<'_, PyDict>,
         stock: InstrumentId,
+        replay: &crate::modules::dated_mixed::MixedStrategyReplayConfig,
+        batched: bool,
     ) -> tempfile::TempDir {
         use nautilus_model::{
             data::{InstrumentClose, NautilusDataType, QuoteTick, TradeTick},
-            enums::{AggressorSide, InstrumentCloseType},
+            enums::{AggressorSide, InstrumentCloseType, RecordFlag},
             identifiers::TradeId,
         };
         use nautilus_persistence::{
             backend::parquet::catalog::ParquetDataCatalog, config::DataCatalogConfig,
         };
 
-        use crate::config::BacktestDataConfig;
+        use crate::{config::BacktestDataConfig, modules::dated_mixed::MixedReplayAction};
 
         let dir = tempfile::tempdir().unwrap();
         let catalog = ParquetDataCatalog::builder()
@@ -2006,6 +2008,41 @@ mod model_tests {
             .write_to_parquet(&[trade], None, None, None)
             .unwrap();
         catalog.write_to_parquet(&[bar], None, None, None).unwrap();
+        let mut depth_feeds = Vec::new();
+
+        for rule in &replay.instruments {
+            let id = rule.instrument;
+            let mut rows = Vec::new();
+
+            for action in &replay.historical.actions {
+                if let MixedReplayAction::MarketDelta(delta) = action
+                    && delta.instrument_id == id
+                {
+                    let mut row = *delta;
+                    if batched {
+                        row.flags |= RecordFlag::F_LAST as u8;
+                    }
+                    rows.push(row);
+                }
+            }
+            catalog.write_to_parquet(&rows, None, None, None).unwrap();
+            depth_feeds.push(
+                BacktestDataConfig::builder()
+                    .catalog(DataCatalogConfig::new(
+                        dir.path().to_str().unwrap().to_owned(),
+                        None,
+                        None,
+                    ))
+                    .data_type(NautilusDataType::OrderBookDelta)
+                    .instrument_id(id)
+                    .batch_deltas(batched)
+                    .build()
+                    .unwrap(),
+            );
+        }
+        globals.set_item("depth_feeds", depth_feeds).unwrap();
+        globals.set_item("l3", BookType::L3_MBO).unwrap();
+
         let feed = |kind, id, bars| {
             BacktestDataConfig::builder()
                 .catalog(DataCatalogConfig::new(
@@ -2914,7 +2951,7 @@ assert closer.portfolio.total_pnls()[reporting_currency].as_decimal() == cash_ou
                     py.get_type::<crate::config::BacktestRunConfig>(),
                 )
                 .unwrap();
-            let _signal_dir = scheduled_signals(py, &globals, stock);
+            let _signal_dir = scheduled_signals(py, &globals, stock, &config, day);
             let mut short = config.clone();
 
             for action in &mut short.historical.actions {
@@ -3192,6 +3229,57 @@ class CatalogStrategy(MixedStrategy):
 
     def on_bar(self, bar):
         self.rows.append(("bar", bar.ts_init))
+
+class DepthStrategy(MixedStrategy):
+    def on_start(self):
+        super().on_start()
+        self.observed_depth = []
+        self.subscribe_book_deltas([instruments[index] for index in indexes], l3)
+
+    def on_book_deltas(self, deltas):
+        self.observed_depth.extend(
+            (str(delta.instrument_id), delta.sequence, delta.ts_init) for delta in deltas.deltas
+        )
+
+for indexes in ([1], [0, 1, 2, 3]):
+    routed_ids = {str(instruments[index]) for index in indexes}
+    routed_config = json.loads(config_json)
+    routed_actions = []
+    for action in routed_config["historical"]["actions"]:
+        if action.get("market_delta", {}).get("instrument_id") in routed_ids:
+            continue
+        if action.get("enable_auto_match", {}).get("instrument") in routed_ids:
+            action = {"enable_catalog_match": action["enable_auto_match"]}
+        routed_actions.append(action)
+    routed_config["historical"]["actions"] = routed_actions
+    routed_json = json.dumps(routed_config)
+    books = [depth_feeds[index] for index in indexes]
+    for chunk in (None, 1):
+        node, observed = scheduled_node("book", 1, DepthStrategy, data=books, replay_json=routed_json, chunk_size=chunk)
+        check_scheduled(node, observed, "book")
+        assert sorted(observed.observed_depth) == sorted(
+            (key, sequence, at) for key in routed_ids for sequence, at in [(1, 4), (2, 9)]
+        ), observed.observed_depth
+        node.dispose()
+    conflict = json.loads(routed_json)
+    conflict["historical"]["actions"].append(next(
+        action for action in json.loads(config_json)["historical"]["actions"]
+        if action.get("market_delta", {}).get("instrument_id") in routed_ids
+    ))
+    try:
+        scheduled_node("overlap", 1, data=books, replay_json=json.dumps(conflict))
+    except RuntimeError as exc:
+        assert "cannot overlap scheduled depth" in str(exc), exc
+    else:
+        raise AssertionError("scheduled and external depth accepted together")
+
+    for rejected in (books[:-1], [*books, books[0]]):
+        try:
+            scheduled_node("bad-book", 1, data=rejected, replay_json=routed_json)
+        except ValueError as exc:
+            assert "L3" in str(exc), exc
+        else:
+            raise AssertionError("missing or duplicate book allowed")
 
 for chunk in (None, 1):
     node, observed = scheduled_node("catalog", 1, CatalogStrategy, signals, chunk_size=chunk)

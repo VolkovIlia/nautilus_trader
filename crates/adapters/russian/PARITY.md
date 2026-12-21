@@ -944,6 +944,30 @@ clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
 
+### Mixed strategy depth from Parquet
+
+For each instrument whose executable L3 book comes from the catalog,
+replace `MixedReplayAction::EnableAutoMatch` with
+`MixedReplayAction::EnableCatalogMatch` using the same fee policy
+and remove all `MarketDelta` actions for that instrument. The JSON
+key is `enable_catalog_match`. Add one scoped `OrderBookDelta` feed
+per instrument to the run configuration. Instruments may share a feed.
+Other instruments can continue using scheduled depth. When using
+`BacktestEngine` directly, add the same deltas via `add_data`.
+
+Catalog records must have strictly increasing source sequences per
+instrument. The executable book rejects price levels (`F_MBP`), top
+of book (`F_TOB`) and snapshot orders (`F_SNAPSHOT`). A native initial
+clear may carry the snapshot flag. Use the broker's aggregated L2
+snapshots for observation only. Do not remove flags or synthesize
+individual orders to replay these snapshots as L3 liquidity. A batch is applied in full before matching. The strategy
+receives the original feed and simulated fills consume only executable
+liquidity. Keep point-in-time settlement publications in the financial
+schedule. Recovery from a scheduled checkpoint requires a run without
+catalog data.
+
+### Funding a mixed portfolio
+
 To schedule RUB funding or taxes on this shared wallet, use
 `MixedReplayAction::CashAdjustment(DatedCashAdjustment)` in Rust. Python
 can reuse the deposit object from the previous section in the historical
@@ -987,8 +1011,8 @@ use `NautilusDataType.InstrumentClose` and subscribe with
 events with a nonzero exchange timestamp at or before the observation time.
 Settlement and expiry come from the financial schedule.
 The data engine delivers observations at initialization time. The financial
-module matches orders against scheduled depth and values positions using
-scheduled marks. A catalog tick cannot independently fill an order.
+module matches orders against the selected L3 source and values positions using
+scheduled marks. Quotes, trades and bars alone cannot fill an order.
 Set `chunk_size` to stream observations. Rows sharing a timestamp stay
 together. Settlement and valuation continue to the configured end even
 when the catalog ends early or the query returns no rows.

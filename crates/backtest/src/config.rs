@@ -1343,7 +1343,8 @@ impl BacktestRunConfig {
             }
         }
 
-        if let Some((_, definitions)) = &self.mixed_strategy {
+        if let Some((replay, definitions)) = &self.mixed_strategy {
+            let mut required_depth = replay.catalog_instruments();
             errors.check(
                 self.venues.is_empty()
                     && (self.chunk_size.is_none() || !self.data.is_empty())
@@ -1355,6 +1356,27 @@ impl BacktestRunConfig {
             );
 
             for feed in &self.data {
+                if feed.data_type == NautilusDataType::OrderBookDelta {
+                    let valid = feed.query_identifiers().is_some_and(|ids| {
+                        !ids.is_empty()
+                            && ids.into_iter().all(|key| {
+                                key.parse::<InstrumentId>().is_ok_and(|id| {
+                                    required_depth.remove(&id)
+                                        && definitions
+                                            .iter()
+                                            .any(|instrument| instrument.id() == id)
+                                })
+                            })
+                    });
+                    errors.check(
+                        valid,
+                        ConfigError::invalid_value(
+                            "mixed_strategy",
+                            "expected one L3 feed per catalog matching instrument",
+                        ),
+                    );
+                    continue;
+                }
                 let supported = matches!(
                     feed.data_type,
                     NautilusDataType::QuoteTick
@@ -1387,6 +1409,10 @@ impl BacktestRunConfig {
                 );
             }
 
+            errors.check(
+                required_depth.is_empty(),
+                ConfigError::invalid_value("mixed_strategy", "missing L3 catalog feed"),
+            );
             errors.check(
                 (1..=4096).contains(&definitions.len()),
                 ConfigError::range(

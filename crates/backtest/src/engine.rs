@@ -819,6 +819,15 @@ impl BacktestEngine {
         );
         let venue = config.venue;
         let module = self.install_mixed_replay(config)?;
+        self.bind_mixed_runtime(venue, module, lane)
+    }
+
+    fn bind_mixed_runtime(
+        &self,
+        venue: Venue,
+        module: Rc<crate::modules::dated_mixed::DatedMixedModule>,
+        lane: FuturesCommandLane,
+    ) -> anyhow::Result<MixedRuntimeCommands> {
         let exchange = self
             .venues
             .get(&venue)
@@ -1285,7 +1294,7 @@ impl BacktestEngine {
         config: crate::modules::dated_mixed::MixedStrategyReplayConfig,
         definitions: Vec<InstrumentAny>,
     ) -> anyhow::Result<MixedRuntimeCommands> {
-        use nautilus_common::messages::execution::futures::FuturesCommandLane;
+        use crate::modules::dated_mixed::DatedMixedModule;
         let lane = FuturesCommandLane {
             trader_id: self.config.trader_id(),
             strategy_id: config.strategy_id,
@@ -1314,7 +1323,10 @@ impl BacktestEngine {
                 "mixed strategy requires fresh instrument and route ownership"
             );
         }
-        let runtime = self.add_mixed_runtime_replay(historical, lane)?;
+        let venue = historical.venue;
+        let module = Rc::new(DatedMixedModule::build(historical, true)?);
+        let module = self.install_mixed_module(venue, module)?;
+        let runtime = self.bind_mixed_runtime(venue, module, lane)?;
         self.register_mixed_strategy_routes(
             &runtime,
             definitions,
@@ -1429,7 +1441,10 @@ impl BacktestEngine {
     pub fn request_mixed_strategy_checkpoint(&mut self, at: UnixNanos) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.run_id.is_none()
-                && self.mixed_strategy_runtime.is_some()
+                && self
+                    .mixed_strategy_runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.module.catalog_depth().is_empty())
                 && self.venues.len() == 1
                 && self.data_len == 0
                 && !at.is_zero()
@@ -2104,7 +2119,7 @@ impl BacktestEngine {
             "DeFi data requires the nautilus-backtest `defi` feature"
         );
 
-        if self.mixed_strategy_runtime.is_some() {
+        if let Some(runtime) = &self.mixed_strategy_runtime {
             anyhow::ensure!(
                 self.mixed_checkpoint_at.is_none(),
                 "scheduled checkpoints require no catalog data"
@@ -2113,6 +2128,18 @@ impl BacktestEngine {
 
             for item in items.clone() {
                 let event = match item {
+                    DataRef::BookDelta(_) | DataRef::BookDeltas(_)
+                        if risk.has_mixed_submit_route(item.instrument_id()) =>
+                    {
+                        anyhow::ensure!(
+                            runtime
+                                .module
+                                .catalog_depth()
+                                .contains(&item.instrument_id()),
+                            "unexpected catalog depth for scheduled instrument"
+                        );
+                        continue;
+                    }
                     DataRef::Quote(quote) => quote.ts_event,
                     DataRef::Trade(trade) => trade.ts_event,
                     DataRef::Bar(bar) => bar.ts_event,
@@ -2724,11 +2751,15 @@ impl BacktestEngine {
                 data = self.data_iterator.peek().expect("replay row exists");
             }
 
-            // The financial module owns matching from scheduled depth. Catalog
-            // observations still reach the cache and native strategy subscriptions.
-            let scheduled = self.mixed_strategy_runtime.is_some()
+            // The module owns executable depth. The unchanged feed also reaches
+            // the standard data engine and native strategy subscriptions.
+            if let Some(runtime) = &self.mixed_strategy_runtime
                 && match data {
-                    DataRef::Quote(_) | DataRef::Trade(_) | DataRef::Bar(_) => true,
+                    DataRef::Quote(_)
+                    | DataRef::Trade(_)
+                    | DataRef::Bar(_)
+                    | DataRef::BookDelta(_)
+                    | DataRef::BookDeltas(_) => true,
                     DataRef::InstrumentClose(close) => {
                         close.close_type == InstrumentCloseType::EndOfSession
                     }
@@ -2738,9 +2769,22 @@ impl BacktestEngine {
                     .kernel
                     .risk_engine
                     .borrow()
-                    .has_mixed_submit_route(data.instrument_id());
-
-            if !scheduled {
+                    .has_mixed_submit_route(data.instrument_id())
+            {
+                match data {
+                    DataRef::BookDelta(delta) => runtime.module.apply_catalog_depth(
+                        delta.instrument_id,
+                        std::slice::from_ref(delta),
+                        ts_init,
+                    )?,
+                    DataRef::BookDeltas(batch) => runtime.module.apply_catalog_depth(
+                        batch.instrument_id,
+                        &batch.deltas,
+                        ts_init,
+                    )?,
+                    _ => {}
+                }
+            } else {
                 Self::route_data_to_exchange(
                     &self.venues,
                     &mut self.has_book_processed,

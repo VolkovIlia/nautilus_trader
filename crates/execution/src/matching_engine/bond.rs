@@ -21,7 +21,7 @@ use anyhow::Context;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{OrderBookDelta, order::BookOrder},
-    enums::{BookAction, BookType, OrderSide},
+    enums::{BookAction, BookType, OrderSide, RecordFlag},
     financial::{
         CashOrderIntent, ExactMoney, FinancialAction, FinancialEvent, FinancialProjection,
         FinancialReceipt, FuturesOrderIntent, FuturesOrderReservations, PublishedBondQuote,
@@ -908,6 +908,15 @@ impl BondReplayDepth {
     /// Returns an error if it encounters inconsistent instrument, source clocks, sequence or
     /// order data.
     pub fn apply_delta(&mut self, delta: &OrderBookDelta, now: UnixNanos) -> anyhow::Result<()> {
+        // A native initial Clear carries F_SNAPSHOT. It contains no executable
+        // quantity. Price levels and snapshot rows cannot identify live orders.
+        anyhow::ensure!(
+            !RecordFlag::F_MBP.matches(delta.flags)
+                && !RecordFlag::F_TOB.matches(delta.flags)
+                && (delta.action == BookAction::Clear
+                    || !RecordFlag::F_SNAPSHOT.matches(delta.flags)),
+            "executable L3 depth requires individual incremental orders"
+        );
         anyhow::ensure!(
             delta.instrument_id == self.depth.instrument_id
                 && !delta.ts_event.is_zero()
@@ -1748,6 +1757,37 @@ mod tests {
             .apply_delta(&bid(BookAction::Update, 3, 99, 51, later), later)
             .unwrap();
         assert!(liquidation_depth.book().best_bid_price().is_none());
+    }
+
+    #[rstest::rstest]
+    #[case(RecordFlag::F_MBP)]
+    #[case(RecordFlag::F_TOB)]
+    #[case(RecordFlag::F_SNAPSHOT)]
+    fn replay_depth_rejects_non_order_liquidity_before_advancing_sequence(
+        #[case] flag: RecordFlag,
+        #[values(false, true)] last: bool,
+    ) {
+        let id = InstrumentId::from("OFZ.MOEX");
+        let mut replay = BondReplayDepth::new(id);
+        let at = UnixNanos::from(1_u64);
+        replay
+            .apply_delta(&OrderBookDelta::clear(id, 1, at, at), at)
+            .unwrap();
+        let mut row = OrderBookDelta::new(
+            id,
+            BookAction::Add,
+            BookOrder::new(OrderSide::Buy, Price::from("98"), Quantity::from(1), 42),
+            flag as u8 | if last { RecordFlag::F_LAST as u8 } else { 0 },
+            2,
+            at,
+            at,
+        );
+        let err = replay.apply_delta(&row, at).unwrap_err();
+        assert!(err.to_string().contains("individual incremental orders"));
+        assert!(replay.book().best_bid_size().is_none());
+        row.flags = RecordFlag::F_LAST as u8;
+        replay.apply_delta(&row, at).unwrap();
+        assert_eq!(replay.book().best_bid_size(), Some(Quantity::from(1)));
     }
 
     #[rstest::rstest]

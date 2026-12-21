@@ -521,6 +521,9 @@ pub enum MixedReplayAction {
     /// Historical L3 update with independent exchange and availability clocks.
     MarketDelta(OrderBookDelta),
     EnableAutoMatch(MixedAutoMatchPolicy),
+    /// Use L3 deltas supplied through the standard engine data stream for this
+    /// instrument. Incompatible with scheduled deltas and checkpoint recovery.
+    EnableCatalogMatch(MixedAutoMatchPolicy),
     /// Published window for DAY orders, including the exclusive expiry boundary.
     DaySession {
         instrument: InstrumentId,
@@ -623,7 +626,7 @@ impl MixedReplayAction {
             | Self::MatchBond { event: e, .. }
             | Self::MatchCash { event: e, .. } => e.effective_at,
             Self::MarketDelta(delta) => delta.ts_init,
-            Self::EnableAutoMatch(policy) => policy.at,
+            Self::EnableAutoMatch(policy) | Self::EnableCatalogMatch(policy) => policy.at,
             Self::DaySession { opens_at, .. } => *opens_at,
             Self::EnableMarginControl(policy) => policy.at,
             Self::BondSettlementEvidence(evidence)
@@ -774,6 +777,17 @@ pub(crate) struct MixedStrategyEvidence {
 }
 
 impl MixedStrategyReplayConfig {
+    pub(crate) fn catalog_instruments(&self) -> BTreeSet<InstrumentId> {
+        self.historical
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                MixedReplayAction::EnableCatalogMatch(policy) => Some(policy.instrument),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn build(
         self,
         definitions: &[InstrumentAny],
@@ -808,7 +822,11 @@ impl MixedStrategyReplayConfig {
                 MixedReplayAction::MarketDelta(delta) => {
                     markets.insert(delta.instrument_id);
                 }
-                MixedReplayAction::EnableAutoMatch(policy) => {
+                MixedReplayAction::EnableAutoMatch(policy)
+                | MixedReplayAction::EnableCatalogMatch(policy) => {
+                    if matches!(action, MixedReplayAction::EnableCatalogMatch(_)) {
+                        markets.insert(policy.instrument);
+                    }
                     anyhow::ensure!(
                         fees.insert(policy.instrument, policy.clone()).is_none(),
                         "duplicate mixed strategy fee policy"
@@ -1103,6 +1121,7 @@ struct Ledger {
     // Submissions and replacements can become marketable between L3 updates.
     // These same-clock matches must drain before any checkpoint can be captured.
     pending_matches: BTreeSet<(UnixNanos, InstrumentId)>,
+    pending_depth: BTreeMap<InstrumentId, BondReplayDepth>,
     runtime_orders: BTreeMap<String, FuturesOrderIntent>,
     notifications: Vec<FuturesOrderNotification>,
     expired: BTreeSet<InstrumentId>,
@@ -1253,6 +1272,7 @@ pub struct DatedMixedModule {
     max_mark_age_ns: u64,
     deadlines: Vec<UnixNanos>,
     market_instruments: BTreeSet<InstrumentId>,
+    catalog_instruments: BTreeSet<InstrumentId>,
     day_sessions: BTreeMap<InstrumentId, BTreeMap<UnixNanos, UnixNanos>>,
     bond_ends: BTreeMap<(InstrumentId, UnixNanos), UnixNanos>,
     expiries: BTreeMap<InstrumentId, UnixNanos>,
@@ -1315,7 +1335,11 @@ impl DatedMixedModule {
     ///
     /// # Errors
     /// Returns an error if it encounters invalid clocks, currency, scope, opening funds or terms.
-    pub fn new(mut config: MixedReplayConfig) -> anyhow::Result<Self> {
+    pub fn new(config: MixedReplayConfig) -> anyhow::Result<Self> {
+        Self::build(config, false)
+    }
+
+    pub(crate) fn build(mut config: MixedReplayConfig, strategy: bool) -> anyhow::Result<Self> {
         anyhow::ensure!(
             config.opening.currency.code.as_str() == "RUB" && config.opening.amount_nanos > 0,
             "mixed replay requires positive RUB opening capital"
@@ -1460,7 +1484,7 @@ impl DatedMixedModule {
             account: account.to_string(),
         };
         let mut deadlines = BTreeSet::new();
-        let market_instruments: BTreeSet<_> = config
+        let mut market_instruments: BTreeSet<_> = config
             .actions
             .iter()
             .filter_map(|action| {
@@ -1471,6 +1495,20 @@ impl DatedMixedModule {
                 }
             })
             .collect();
+        let catalog_instruments: BTreeSet<_> = config
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                MixedReplayAction::EnableCatalogMatch(policy) => Some(policy.instrument),
+                _ => None,
+            })
+            .collect();
+        anyhow::ensure!(
+            catalog_instruments.is_empty()
+                || (strategy && market_instruments.is_disjoint(&catalog_instruments)),
+            "catalog depth requires a strategy and cannot overlap scheduled depth"
+        );
+        market_instruments.extend(&catalog_instruments);
         anyhow::ensure!(
             market_instruments.len() <= 4096
                 && market_instruments.iter().all(|id| id.venue == config.venue
@@ -1533,7 +1571,9 @@ impl DatedMixedModule {
                 deadlines.insert(*closes_at);
             }
 
-            if let MixedReplayAction::EnableAutoMatch(policy) = action {
+            if let MixedReplayAction::EnableAutoMatch(policy)
+            | MixedReplayAction::EnableCatalogMatch(policy) = action
+            {
                 anyhow::ensure!(
                     market_instruments.contains(&policy.instrument)
                         && automatic.insert(policy.instrument)
@@ -2224,6 +2264,7 @@ impl DatedMixedModule {
             auto_match: BTreeMap::new(),
             bond_evidence: BTreeMap::new(),
             pending_matches: BTreeSet::new(),
+            pending_depth: BTreeMap::new(),
             runtime_orders: BTreeMap::new(),
             notifications: Vec::new(),
             expired: BTreeSet::new(),
@@ -2241,6 +2282,7 @@ impl DatedMixedModule {
             max_mark_age_ns: config.max_mark_age_ns,
             deadlines: deadlines.into_iter().collect(),
             market_instruments,
+            catalog_instruments,
             day_sessions,
             bond_ends,
             expiries,
@@ -2271,7 +2313,8 @@ impl DatedMixedModule {
     ) -> anyhow::Result<()> {
         let state = self.state.borrow();
         anyhow::ensure!(
-            !state.opened
+            self.catalog_instruments.is_empty()
+                && !state.opened
                 && !state.failed
                 && state.pending.is_none()
                 && state.committed.projection.revision() == 0
@@ -2369,7 +2412,8 @@ impl DatedMixedModule {
         let state = self.state.borrow();
         let ledger = &state.committed;
         anyhow::ensure!(
-            state.opened
+            self.catalog_instruments.is_empty()
+                && state.opened
                 && !state.failed
                 && state.pending.is_none()
                 && !at.is_zero()
@@ -2544,6 +2588,10 @@ impl DatedMixedModule {
         expected_revision: u64,
         at: UnixNanos,
     ) -> anyhow::Result<(Ledger, Vec<MixedAccountSnapshot>, usize, usize)> {
+        anyhow::ensure!(
+            self.catalog_instruments.is_empty(),
+            "catalog depth cannot resume a scheduled checkpoint"
+        );
         anyhow::ensure!(
             bytes.len() <= 768 * 1024 * 1024
                 && blake3::hash(bytes).to_hex().as_str() == expected_digest,
@@ -2738,6 +2786,7 @@ impl DatedMixedModule {
             auto_match: checkpoint.auto_match,
             bond_evidence: checkpoint.bond_evidence,
             pending_matches: BTreeSet::new(),
+            pending_depth: BTreeMap::new(),
             runtime_orders: checkpoint.runtime_orders,
             notifications: checkpoint.notifications,
             expired: checkpoint.expired,
@@ -3745,6 +3794,75 @@ impl DatedMixedModule {
         self.account
     }
 
+    pub(crate) const fn catalog_depth(&self) -> &BTreeSet<InstrumentId> {
+        &self.catalog_instruments
+    }
+
+    /// Retain the source book separately from simulated consumption. Validate a
+    /// complete batch before making any change visible to strategy callbacks.
+    pub(crate) fn apply_catalog_depth(
+        &self,
+        id: InstrumentId,
+        deltas: &[OrderBookDelta],
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let mut state = self.state.borrow_mut();
+        anyhow::ensure!(
+            self.catalog_instruments.contains(&id)
+                && state.opened
+                && !state.failed
+                && state.pending.is_none()
+                && !deltas.is_empty()
+                && self
+                    .next_boundary(&state.committed)
+                    .is_none_or(|due| due >= at),
+            "invalid mixed catalog depth or clock"
+        );
+        let ledger = &mut state.committed;
+        // A coupon, principal change or split retires the previous source
+        // book before matching. Validate the first new batch against a fresh
+        // sequence and install it only after the scheduled reset.
+        let reset = self.actions[ledger.next_action..]
+            .iter()
+            .take_while(|action| action.at() == at)
+            .any(|action| match action {
+                MixedReplayAction::BondCoupon(coupon) => coupon.entitlement.instrument == id,
+                MixedReplayAction::BondPrincipal(principal)
+                | MixedReplayAction::DeferredBondPrincipal { principal, .. } => {
+                    principal.instrument == id
+                }
+                MixedReplayAction::StockSplit(split) => split.instrument == id,
+                _ => false,
+            });
+        let cutoff = if reset {
+            Some(at)
+        } else {
+            ledger.split_clocks.get(&id).copied()
+        };
+        let mut staged = if let Some(book) = ledger.pending_depth.get(&id) {
+            book.clone()
+        } else if reset {
+            BondReplayDepth::new(id)
+        } else {
+            ledger
+                .depth
+                .get(&id)
+                .context("unregistered mixed catalog depth")?
+                .clone()
+        };
+
+        for delta in deltas {
+            anyhow::ensure!(
+                cutoff.is_none_or(|time| delta.ts_event >= time),
+                "pre-reset market data cannot enter mixed catalog depth"
+            );
+            staged.apply_delta(delta, at)?;
+        }
+        ledger.pending_depth.insert(id, staged);
+        ledger.pending_matches.insert((at, id));
+        Ok(())
+    }
+
     pub(crate) fn attach_runtime_cache(
         &self,
         cache: Rc<RefCell<Cache>>,
@@ -3758,6 +3876,7 @@ impl DatedMixedModule {
                     action,
                     MixedReplayAction::MarketDelta(_)
                         | MixedReplayAction::EnableAutoMatch(_)
+                        | MixedReplayAction::EnableCatalogMatch(_)
                         | MixedReplayAction::DaySession { .. }
                         | MixedReplayAction::BondSettlementEvidence(_)
                         | MixedReplayAction::BondSettlementWindow { .. }
@@ -6987,7 +7106,8 @@ impl DatedMixedModule {
                     );
                 }
                 MixedReplayAction::DaySession { .. } => {}
-                MixedReplayAction::EnableAutoMatch(policy) => {
+                MixedReplayAction::EnableAutoMatch(policy)
+                | MixedReplayAction::EnableCatalogMatch(policy) => {
                     anyhow::ensure!(
                         next.auto_match
                             .insert(policy.instrument, policy.clone())
@@ -7145,6 +7265,15 @@ impl DatedMixedModule {
                 }
             }
             next.next_action += 1;
+        }
+
+        for (id, depth) in std::mem::take(&mut next.pending_depth) {
+            anyhow::ensure!(
+                !next.expired.contains(&id),
+                "catalog depth after instrument expiry"
+            );
+            next.depth.insert(id, depth);
+            touched.insert(id);
         }
         self.advance_automatic_bonds(&mut next, at)?;
         if next.clearing.next_deadline() == Some(at) {
@@ -8478,6 +8607,56 @@ mod tests {
                 split("split", "reverse", 1, denominator, 7, "c"),
             ],
         };
+        let mut streamed = config(2);
+        streamed.actions.retain_mut(|action| match action {
+            MixedReplayAction::EnableAutoMatch(policy) => {
+                *action = MixedReplayAction::EnableCatalogMatch(policy.clone());
+                true
+            }
+            MixedReplayAction::StockSplit(_) => true,
+            _ => false,
+        });
+        let streamed = DatedMixedModule::build(streamed, true).unwrap();
+        let delta = |price: &str, event: u64, observed: u64| {
+            OrderBookDelta::new(
+                stock,
+                BookAction::Add,
+                BookOrder::new(OrderSide::Sell, Price::from(price), Quantity::from(1), 1),
+                0,
+                1,
+                event.into(),
+                observed.into(),
+            )
+        };
+        {
+            let committed = streamed.stage(&streamed.initial, 2_u64.into()).unwrap();
+            let mut state = streamed.state.borrow_mut();
+            state.opened = true;
+            state.committed = committed;
+        }
+        streamed
+            .apply_catalog_depth(stock, &[delta("100", 3, 3)], 3_u64.into())
+            .unwrap();
+        let before = streamed
+            .stage(&streamed.state.borrow().committed, 3_u64.into())
+            .unwrap();
+        streamed.state.borrow_mut().committed = before;
+        assert!(
+            streamed
+                .apply_catalog_depth(stock, &[delta("100", 4, 5)], 5_u64.into())
+                .is_err()
+        );
+        streamed
+            .apply_catalog_depth(stock, &[delta("50", 5, 5)], 5_u64.into())
+            .unwrap();
+        let refreshed = streamed
+            .stage(&streamed.state.borrow().committed, 5_u64.into())
+            .unwrap();
+        assert_eq!(
+            refreshed.depth[&stock].book().best_ask_price(),
+            Some(Price::from("50"))
+        );
+
         let module = DatedMixedModule::new(config(2)).unwrap();
         let reserved = module.stage(&module.initial, 2_u64.into()).unwrap();
         let bought = module.stage(&reserved, 3_u64.into()).unwrap();
@@ -12467,6 +12646,50 @@ mod tests {
         assert_eq!(evidence.policies[&instrument].1.fee_per_unit.currency, usd);
         let module = DatedMixedModule::new(historical).unwrap();
         assert_eq!(module.initial.projection.balance(usd), Some(0));
+
+        // Reuse the same terms with external depth. An invalid second row
+        // must not advance sequence or trigger matching on the first row.
+        let mut streamed = config(usd, usd);
+        let MixedReplayAction::MarketDelta(delta) = streamed.historical.actions.pop().unwrap()
+        else {
+            unreachable!()
+        };
+        let MixedReplayAction::EnableAutoMatch(policy) = streamed.historical.actions.pop().unwrap()
+        else {
+            unreachable!()
+        };
+        streamed
+            .historical
+            .actions
+            .push(MixedReplayAction::EnableCatalogMatch(policy));
+        let (history, _) = streamed.build(&definitions).unwrap();
+        assert!(DatedMixedModule::new(history.clone()).is_err());
+        let module = DatedMixedModule::build(history, true).unwrap();
+        {
+            let committed = module.stage(&module.initial, 2_u64.into()).unwrap();
+            let mut state = module.state.borrow_mut();
+            state.opened = true;
+            state.committed = committed;
+        }
+        let at = delta.ts_init;
+        let error = module
+            .apply_catalog_depth(instrument, &[delta, delta], at)
+            .unwrap_err();
+        assert!(error.to_string().contains("chronology"));
+        {
+            let state = module.state.borrow();
+            assert!(state.committed.pending_matches.is_empty());
+            assert!(
+                state.committed.depth[&instrument]
+                    .last_available()
+                    .is_none()
+            );
+        }
+        module
+            .apply_catalog_depth(instrument, &[delta], at)
+            .unwrap();
+        let next = module.stage(&module.state.borrow().committed, at).unwrap();
+        assert_eq!(next.depth[&instrument].last_available(), Some(at));
     }
 
     #[rstest::rstest]
