@@ -786,6 +786,15 @@ class TBankProductionExecutionClientConfig:
     def market_data_config(
         self, bars: typing.Sequence[model.BarType], *, max_book_age_ns: int | None = None
     ) -> TBankDataClientConfig: ...
+    def dated_market_data_config(
+        self,
+        bars: typing.Sequence[model.BarType],
+        *,
+        max_book_age_ns: int | None = None,
+        calendars: typing.Sequence[RussianTradingCalendar] | None = None,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
+    ) -> TBankDataClientConfig: ...
     @staticmethod
     def verify(
         broker_account: str,
@@ -961,6 +970,15 @@ class TBankSandboxExecutionClientConfig:
     ) -> typing.Awaitable[TBankDerivativeOrderPreview]: ...
     def market_data_config(
         self, bars: typing.Sequence[model.BarType], *, max_book_age_ns: int | None = None
+    ) -> TBankDataClientConfig: ...
+    def dated_market_data_config(
+        self,
+        bars: typing.Sequence[model.BarType],
+        *,
+        max_book_age_ns: int | None = None,
+        calendars: typing.Sequence[RussianTradingCalendar] | None = None,
+        cache_directory: str | os.PathLike | pathlib.Path | None = None,
+        offline: bool = False,
     ) -> TBankDataClientConfig: ...
     def __new__(
         cls,

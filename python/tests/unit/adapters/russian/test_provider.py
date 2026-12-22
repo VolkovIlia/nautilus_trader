@@ -8148,6 +8148,65 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
     node.dispose()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
+async def test_dated_execution_mapping_replays_cached_futures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Route an offline strategy request through the verified execution mapping.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    row = _future_listing("TYPE_SECURITY", "SBER")
+    row["firstTradeDate"] = "2026-03-01T00:00:00Z"
+    row["lastTradeDate"] = "2026-03-30T00:00:00Z"
+    row["expirationDate"] = "2026-03-31T00:00:00Z"
+    source = json.dumps(row).encode()
+    manifest, terms = cycle["native_metadata"](source, "future")
+    mapping = manifest["mapping"]
+    instrument = mapping["instrument"]
+    archive, digest, request, _, _ = _candle_archive(
+        instrument=instrument,
+        uid=mapping["uid"],
+        lot=str(mapping["lot_size"]),
+        precision=mapping["price_precision"],
+    )
+    page = TBankCandleHistory.from_archive(archive, digest, **request)
+    page.publish_to_cache(tmp_path)
+    terms["available_at"] = terms["effective_from"] = int(page.start.timestamp()) * 10**9
+    metadata = json.dumps([terms])
+    args = ("demo-42", "test-token", tmp_path / "offline.journal")
+    retained = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+        *args,
+        json.dumps(manifest),
+        metadata,
+        source,
+    )
+    bars = [BarType.from_str(f"{instrument}-1-MINUTE-LAST-EXTERNAL")]
+    with pytest.raises(ValueError, match="read-only"):
+        retained.dated_market_data_config(bars)
+
+    execution = TBankSandboxExecutionClientConfig(*args, retained.instruments, metadata)
+    assert execution.market_data_config(bars).terms_json is None
+    with pytest.raises(ValueError, match="max_book_age_ns"):
+        execution.dated_market_data_config(bars, max_book_age_ns=0)
+
+    config = execution.dated_market_data_config(
+        bars,
+        cache_directory=tmp_path,
+        offline=True,
+        max_book_age_ns=5_000_000_000,
+    )
+    assert config.max_book_age_ns == 5_000_000_000
+    assert json.loads(config.terms_json) == json.loads(execution.terms_json)
+    received, failure = await _request_cached_bars(config, page.start, page.end, None, instrument)
+    assert failure is None
+    assert received == page.replay()
+    assert not args[2].exists()
+
+
 @pytest.mark.parametrize("require_exchange_session", [False, True])
 def test_sandbox_futures_short_limit_is_explicit_and_scoped(
     require_exchange_session: bool,

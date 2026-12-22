@@ -2782,6 +2782,22 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
 }
 
 impl TBankDataClientConfig {
+    fn from_dated_execution(
+        config: TBankDatedDataConfig,
+        max_book_age_ns: Option<u64>,
+        calendars: Option<Vec<PyRussianTradingCalendar>>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<Self> {
+        Ok(Self {
+            dated: Some(config.terms),
+            max_book_age_ns: checked_book_age(max_book_age_ns)?,
+            history: history_cache_policy("T-Bank", cache_directory, offline)?,
+            calendars: checked_calendars(calendars)?,
+            ..config.base.into()
+        })
+    }
+
     fn from_execution(config: TBankDataConfig, max_book_age_ns: Option<u64>) -> PyResult<Self> {
         Ok(Self {
             max_book_age_ns: checked_book_age(max_book_age_ns)?,
@@ -3926,6 +3942,36 @@ impl TBankSandboxExecutionClientConfig {
             .and_then(|config| TBankDataClientConfig::from_execution(config, max_book_age_ns))
     }
 
+    /// Derive market data using the execution history for the selected instruments.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    #[pyo3(signature = (bars, *, max_book_age_ns=None, calendars=None, cache_directory=None, offline=false))]
+    fn dated_market_data_config(
+        &self,
+        bars: Vec<BarType>,
+        max_book_age_ns: Option<u64>,
+        calendars: Option<Vec<PyRussianTradingCalendar>>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<TBankDataClientConfig> {
+        if self.derivative_recovery {
+            return Err(to_pyvalue_err("derivative recovery is read-only"));
+        }
+        let config = self
+            .reconciliation
+            .dated_market_data_config(Environment::Sandbox, &bars, &self.terms)
+            .map_err(to_pyvalue_err)?;
+        TBankDataClientConfig::from_dated_execution(
+            config,
+            max_book_age_ns,
+            calendars,
+            cache_directory,
+            offline,
+        )
+    }
+
     /// Shares and funds in order scope, subject to risk checks.
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
@@ -4602,6 +4648,33 @@ impl PyTBankProductionExecutionClientConfig {
             .market_data_config(&bars)
             .map_err(to_pyvalue_err)
             .and_then(|config| TBankDataClientConfig::from_execution(config, max_book_age_ns))
+    }
+
+    /// Derive market data using the execution history for the selected instruments.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    #[pyo3(signature = (bars, *, max_book_age_ns=None, calendars=None, cache_directory=None, offline=false))]
+    fn dated_market_data_config(
+        &self,
+        bars: Vec<BarType>,
+        max_book_age_ns: Option<u64>,
+        calendars: Option<Vec<PyRussianTradingCalendar>>,
+        cache_directory: Option<PathBuf>,
+        offline: bool,
+    ) -> PyResult<TBankDataClientConfig> {
+        let config = self
+            .execution
+            .dated_market_data_config(&bars)
+            .map_err(to_pyvalue_err)?;
+        TBankDataClientConfig::from_dated_execution(
+            config,
+            max_book_age_ns,
+            calendars,
+            cache_directory,
+            offline,
+        )
     }
 
     /// Shares and funds in order scope, subject to risk checks.

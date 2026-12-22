@@ -519,6 +519,41 @@ impl TBankReconciliationConfig {
         })
     }
 
+    pub(crate) fn dated_market_data_config(
+        &self,
+        environment: crate::tbank::Environment,
+        bars: &[BarType],
+        history: &[DatedTerms],
+    ) -> anyhow::Result<crate::data::TBankDatedDataConfig> {
+        let base = self.market_data_config(environment, bars)?;
+        let selected: HashSet<_> = bars.iter().map(|bar| bar.instrument_id()).collect();
+        let terms = TermsBook::new(
+            history
+                .iter()
+                .filter(|term| selected.contains(&term.instrument))
+                .cloned()
+                .collect(),
+        )?;
+
+        for item in &self.instruments {
+            if !selected.contains(&item.manifest.mapping.instrument) {
+                continue;
+            }
+            let bound =
+                item.manifest
+                    .verify_reference(item.source.clone(), &terms, item.observed_at)?;
+            anyhow::ensure!(
+                bound.terms_id == item.terms_id
+                    && bound.min_price_increment == item.min_price_increment,
+                "market data terms conflict with the verified execution instrument"
+            );
+        }
+        Ok(crate::data::TBankDatedDataConfig {
+            base,
+            terms: Arc::new(terms),
+        })
+    }
+
     pub(crate) fn sandbox_equity_order_scope(&self) -> Vec<InstrumentId> {
         // Other sandbox classes require a dedicated single-instrument account.
         let scope: Vec<_> = self.equity_instruments().collect();
@@ -3100,6 +3135,21 @@ impl TBankSandboxExecutionConfig {
             .market_data_config(crate::tbank::Environment::Sandbox, bars)
     }
 
+    /// Derive market data with all published terms for the requested instruments.
+    ///
+    /// # Errors
+    /// Returns an error if bars are invalid or terms conflict with the broker observation.
+    pub fn dated_market_data_config(
+        &self,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDatedDataConfig> {
+        self.reconciliation.dated_market_data_config(
+            crate::tbank::Environment::Sandbox,
+            bars,
+            &self.terms,
+        )
+    }
+
     /// Shares and funds in order scope. Admission still requires all risk checks.
     #[must_use]
     pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
@@ -3128,6 +3178,17 @@ pub struct TBankSandboxOrderConfig {
 pub type TBankSandboxFuturesConfig = TBankSandboxOrderConfig;
 
 impl TBankSandboxOrderConfig {
+    /// Derive market data with all published terms for the requested instruments.
+    ///
+    /// # Errors
+    /// Returns an error if bars are invalid or terms conflict with the broker observation.
+    pub fn dated_market_data_config(
+        &self,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDatedDataConfig> {
+        self.base.dated_market_data_config(bars)
+    }
+
     /// Enable standalone IOC limits across sandbox contracts under the bound risk profile.
     ///
     /// # Errors
@@ -3690,6 +3751,21 @@ impl TBankProductionExecutionConfig {
     ) -> anyhow::Result<crate::data::TBankDataConfig> {
         self.reconciliation
             .market_data_config(crate::tbank::Environment::Production, bars)
+    }
+
+    /// Derive market data with all published terms for the requested instruments.
+    ///
+    /// # Errors
+    /// Returns an error if bars are invalid or terms conflict with the broker observation.
+    pub fn dated_market_data_config(
+        &self,
+        bars: &[BarType],
+    ) -> anyhow::Result<crate::data::TBankDatedDataConfig> {
+        self.reconciliation.dated_market_data_config(
+            crate::tbank::Environment::Production,
+            bars,
+            &self.terms,
+        )
     }
 
     fn observes_derivatives(&self) -> bool {
@@ -4585,6 +4661,91 @@ mod tests {
         // The journal anchor is still required when production order scope moves.
         adapter.instruments[0].manifest.mapping.lot_size += 1;
         assert!(pending(&adapter).is_err());
+    }
+
+    #[rstest]
+    fn dated_broker_bars_bind_selected_history_to_execution_evidence() {
+        let manifest = crate::provider::tests::manifest();
+        let instrument = manifest.mapping.instrument;
+        let (_, other) = crate::orders::tests::fixture();
+        let mut current = other.clone();
+        current.id = "current".into();
+        current.instrument = instrument;
+        current.effective_from = 5_u64.into();
+        current.available_at = 5_u64.into();
+        let mut old = other.clone();
+        old.id = "previous".into();
+        old.instrument = instrument;
+        old.effective_to = Some(5_u64.into());
+        old.money.lot_size = Decimal::ONE;
+        old.money.price_increment = Decimal::new(5, 3);
+        let terms = vec![other, old, current];
+        let verified = manifest
+            .verify_reference(
+                serde_json::json!({"instrument": crate::provider::tests::listing()}),
+                &TermsBook::new(terms.clone()).unwrap(),
+                10_u64.into(),
+            )
+            .unwrap();
+        let mut sandbox = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: "unused".into(),
+                timeout_secs: 12,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms,
+            max_age_ns: 1,
+        };
+        let bars = [
+            "SBER.MOEX-1-MINUTE-LAST-EXTERNAL".parse().unwrap(),
+            "SBER.MOEX-1-HOUR-LAST-EXTERNAL".parse().unwrap(),
+        ];
+        let production = TBankProductionExecutionConfig {
+            reconciliation: sandbox.reconciliation.clone(),
+            terms: sandbox.terms.clone(),
+            instrument,
+            additional_instruments: vec![],
+            max_age_ns: 1,
+        };
+        let data = sandbox.dated_market_data_config(&bars).unwrap();
+        let live = production.dated_market_data_config(&bars).unwrap();
+        assert_eq!(data.base.environment, crate::tbank::Environment::Sandbox);
+        assert_eq!(live.base.environment, crate::tbank::Environment::Production);
+        for config in [data, live] {
+            assert_eq!(config.base.instruments.len(), 2);
+            assert_eq!(config.terms.ordered_versions().len(), 2);
+            let earlier = config
+                .terms
+                .resolve(instrument, 4_u64.into(), 4_u64.into())
+                .unwrap();
+            assert_eq!(earlier.money.lot_size, Decimal::ONE);
+            assert_eq!(earlier.money.price_increment, Decimal::new(5, 3));
+            let later = config
+                .terms
+                .resolve(instrument, 5_u64.into(), 5_u64.into())
+                .unwrap();
+            assert_eq!(later.money.lot_size, Decimal::TEN);
+            assert_eq!(later.money.price_increment, Decimal::new(1, 2));
+        }
+        assert!(
+            sandbox
+                .dated_market_data_config(&[bars[0], bars[0]])
+                .is_err()
+        );
+        let item = &mut sandbox.reconciliation.instruments[0];
+        item.manifest.mapping.uid = "other".into();
+        assert!(sandbox.dated_market_data_config(&bars).is_err());
+        sandbox.reconciliation = production.reconciliation;
+        sandbox.reconciliation.instruments[0].min_price_increment = Decimal::ONE;
+        assert!(sandbox.dated_market_data_config(&bars).is_err());
+        sandbox.reconciliation.instruments[0].min_price_increment = Decimal::new(1, 2);
+        sandbox.terms[2].id = "unverified".into();
+        assert!(sandbox.dated_market_data_config(&bars).is_err());
+        sandbox.terms.pop();
+        assert!(sandbox.dated_market_data_config(&bars).is_err());
     }
 
     #[rstest]

@@ -2068,6 +2068,34 @@ pipeline writes follow `disable_historical_cache`. Record events with
 `BacktestNode` with `NautilusDataType.InstrumentClose` to preserve the
 exchange and observation timestamps.
 
+### Market data from execution history
+
+For sandbox and production configurations, use the same verified listings
+and dated terms for execution and data. Register the result with the usual
+`TBankDataClientFactory` on `LiveNode`.
+
+```python
+data_config = execution_config.dated_market_data_config(
+    bars,
+    calendars=calendars,
+    max_book_age_ns=5_000_000_000,
+)
+```
+
+Rust callers use `execution_config.dated_market_data_config(&bars)?` to obtain
+a `TBankDatedDataConfig`. Multiple intervals share one history per instrument.
+The method checks the stored broker response against the terms available at
+the observation time and includes every revision for the selected instruments.
+It makes no broker request and does not change order permissions.
+
+Live and recovered bars, trades and book snapshots use event-time terms.
+Supply publications covering the start of each requested candle, including
+warm-up and reconnect windows. A current catalog observation cannot establish
+earlier trading conditions. In Python, set `cache_directory` and `offline=True`
+for cached history requests. Inspect the selected publications via
+`data_config.terms_json`. The existing `market_data_config` keeps a fixed grid
+and lot size.
+
 ### Book freshness
 
 Set `max_book_age_ns` on `TBankDataClientConfig` or pass it to the sandbox
