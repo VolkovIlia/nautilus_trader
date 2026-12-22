@@ -3789,6 +3789,122 @@ impl TBankProductionExecutionConfig {
             .collect()
     }
 
+    fn spot_opening_owner(&self) -> anyhow::Result<SandboxOrderClient> {
+        let config = &self.reconciliation;
+        let inventory: Vec<_> = config
+            .instruments
+            .iter()
+            .map(|item| item.manifest.clone())
+            .collect();
+        let scope: Vec<_> = std::iter::once(self.instrument)
+            .chain(self.additional_instruments.iter().copied())
+            .collect();
+        validate_production_scope(&inventory, &config.broker_account, &scope, None)?;
+        anyhow::ensure!(
+            (1..=100).contains(&config.max_operation_pages)
+                && (1..=120_000_000_000).contains(&self.max_age_ns),
+            "invalid opening reconciliation budget"
+        );
+        let owner = SandboxOrderClient::reopen_production(
+            &config.journal_path,
+            &config.broker_account,
+            config.token.clone(),
+            config.timeout_secs,
+            self.instrument,
+            None,
+        )?;
+        let journal = owner.journal();
+        journal.verify_private_recovery_inventory()?;
+        anyhow::ensure!(
+            journal
+                .production_scope()
+                .iter()
+                .all(|id| inventory.iter().any(|m| m.mapping.instrument == *id))
+                && journal.requests().is_empty()
+                && journal.undispatched_queue()?.is_empty()
+                && !journal.has_pending_list_members()?
+                && journal
+                    .rest_spot_baseline()
+                    .is_none_or(|history| history.contract_postings.is_none()),
+            "opening reconciliation requires a matching journal without local orders"
+        );
+        Ok(owner)
+    }
+
+    /// Establish or verify the production opening before any local submission.
+    /// Use a quiet account and the stopped node's journal. Securities, delivery
+    /// wallets and derivative observers follow their respective live recovery paths.
+    ///
+    /// # Errors
+    /// Returns an error if scope, broker history, order identity or balances disagree.
+    pub async fn reconcile_opening_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+        if self.observes_derivatives() {
+            return self.reconcile_contract_opening().await;
+        }
+        let config = &self.reconciliation;
+        let book = Arc::new(TermsBook::new(self.terms.clone())?);
+        let mut owner = self.spot_opening_owner()?;
+        let (client, _) = owner.private_transport();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                let (history, instruments) = if config
+                    .instruments
+                    .iter()
+                    .all(|item| item.manifest.family == InstrumentFamily::Currency)
+                {
+                    let cut = owner
+                        .verified_delivery_history(
+                            &config.instruments,
+                            book,
+                            self.max_age_ns,
+                            config.max_operation_pages,
+                        )
+                        .await?;
+                    (cut.history, cut.instruments)
+                } else {
+                    let mut instruments = Vec::with_capacity(config.instruments.len());
+                    for original in &config.instruments {
+                        let current = original.refreshed(&client, &book).await?;
+                        if current.manifest.family == InstrumentFamily::Bond {
+                            current.production_bond_nominal()?;
+                        }
+                        instruments.push(current);
+                    }
+                    owner.verify_no_stops().await?;
+                    anyhow::ensure!(
+                        owner.active_requests().await?.is_empty(),
+                        "active orders prevent opening reconciliation"
+                    );
+                    let history = owner
+                        .reconcile_spot_history(
+                            &instruments,
+                            config.max_operation_pages,
+                            self.max_age_ns,
+                        )
+                        .await?;
+                    owner.verify_no_stops().await?;
+                    anyhow::ensure!(
+                        owner.active_requests().await?.is_empty(),
+                        "active orders prevent opening reconciliation"
+                    );
+                    (history, instruments)
+                };
+                let mut facts =
+                    history.opening_execution_facts(owner.account_id()?, &instruments)?;
+                owner.journal().preserve_opening_time(&mut facts);
+                let fills = facts
+                    .into_iter()
+                    .map(ExecutionFillFact::into_final_report)
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                owner.retain_observer_opening(history)?;
+                Ok(fills)
+            }),
+        )
+        .await
+        .context("production opening reconciliation timed out")?
+    }
+
     /// Refresh one executed order from this production journal's opening history.
     ///
     /// # Errors
@@ -5226,6 +5342,15 @@ mod tests {
             max_operation_pages: 1,
             instruments: vec![verified],
         };
+        let observer = TBankProductionExecutionConfig {
+            reconciliation: config.clone(),
+            terms: vec![terms],
+            max_age_ns: 30_000_000_000,
+            instrument,
+            additional_instruments: vec![],
+        };
+        assert!(observer.spot_opening_owner().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let owner = SandboxOrderClient::reopen_production(
             &path,
             "account",
@@ -5300,6 +5425,56 @@ mod tests {
         assert_eq!(rows[0], report);
         std::fs::set_permissions(&path, permissions).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[rstest]
+    #[case(InstrumentFamily::Share)]
+    #[case(InstrumentFamily::Fund)]
+    #[case(InstrumentFamily::Bond)]
+    #[case(InstrumentFamily::Currency)]
+    #[tokio::test]
+    async fn production_spot_opening_validates_scope_and_ownership_before_io(
+        #[case] family: InstrumentFamily,
+    ) {
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening.jsonl");
+        let mut config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            instrument: terms.instrument,
+            terms: vec![terms],
+            additional_instruments: vec![],
+            max_age_ns: 30_000_000_000,
+        };
+        config.create_journal().unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let owner = config.spot_opening_owner().unwrap();
+        assert_eq!(owner.environment(), crate::tbank::Environment::Production);
+        let err = config.reconcile_opening_fills().await.unwrap_err();
+        assert!(err.to_string().contains("journal already owned"));
+        drop(owner);
+        config.additional_instruments.push(config.instrument);
+        let err = config.reconcile_opening_fills().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid production cash inventory")
+        );
+        config.additional_instruments.clear();
+        config.reconciliation.max_operation_pages = 0;
+        let err = config.reconcile_opening_fills().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid opening reconciliation budget")
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
     }
 
     #[rstest]

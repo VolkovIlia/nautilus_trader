@@ -675,13 +675,7 @@ impl TBankProductionExecutionConfig {
         .context("production derivative profile preview timed out")?
     }
 
-    /// Establish a verified securities and contract opening for a read-only observer.
-    /// The scoped journal retains the baseline for subsequent native starts.
-    ///
-    /// # Errors
-    /// Returns an error if orders are active, evidence is incomplete
-    /// or the positions, cash, commissions or opening identities disagree.
-    pub async fn reconcile_opening_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+    pub(crate) async fn reconcile_contract_opening(&self) -> anyhow::Result<Vec<FillReport>> {
         let mut scope = self.derivative_scope()?;
         let mut owner = self.derivative_observer()?;
         let (client, _) = owner.private_transport();

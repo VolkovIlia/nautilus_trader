@@ -501,6 +501,32 @@ and accrued amounts separately.
 Coverage measures the supplied reports against the full cash history.
 Missing trades can require additional reporting periods.
 
+Before the first local submission, a production execution configuration
+can reconcile the opening inventory without starting a node. Use the same
+verified provider and journal anchor as the live client. Create the journal
+once with `execution_config.create_journal()` and keep it across restarts.
+
+```python
+fills = await execution_config.reconcile_opening_fills()
+retained = execution_config.retained_fill_reports(include_opening=True)
+```
+
+The Rust method is `TBankProductionExecutionConfig::reconcile_opening_fills`.
+For shares, funds and fixed RUB bonds include all previously traded listings,
+even if only one is in order scope. Currency and metal accounts require a
+complete delivery scope. Derivative inventories retain the contract observer
+requirements. The broker account must have no working orders or stops.
+The method refreshes listings and reconciles operations with holdings before
+persisting the opening. It cannot adopt local orders or grant trading access.
+After local submissions, use the live client's normal recovery path.
+
+A verified fill can survive without a complete historical order status.
+For example, T-Bank may omit the time in force on an executed limit order.
+In that case a status query including that order fails instead of assigning
+a default. Use `opening_order_status_report(venue_order_id)` for a specific
+order or filter `retained_order_status_reports` by instrument. Fill queries
+remain available across the whole account.
+
 For a stopped production node, compare the same tasks with all native
 `FillReport` records in the execution journal, including opening trades.
 

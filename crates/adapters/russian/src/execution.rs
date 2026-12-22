@@ -1515,6 +1515,42 @@ impl SandboxOrderClient {
         Ok(facts)
     }
 
+    pub(crate) async fn verified_delivery_history(
+        &self,
+        instruments: &[crate::provider::VerifiedInstrument],
+        book: Arc<TermsBook>,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<crate::accounts::DeliveryHistory> {
+        let universe = crate::provider::TBankInstrumentUniverse::new(
+            instruments
+                .iter()
+                .map(|item| item.manifest.clone())
+                .collect(),
+            book,
+        )?;
+        let cut = self
+            .client
+            .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
+            .await?;
+        anyhow::ensure!(
+            cut.account == self.account_id()? && cut.instruments.len() == instruments.len(),
+            "missing delivery reference"
+        );
+
+        for instrument in instruments {
+            let current = cut
+                .instruments
+                .iter()
+                .find(|item| {
+                    item.manifest.mapping.instrument == instrument.manifest.mapping.instrument
+                })
+                .context("missing delivery listing")?;
+            instrument.check_execution_refresh(current)?;
+        }
+        Ok(cut)
+    }
+
     pub(crate) async fn reconcile_delivery(
         &mut self,
         instruments: &[crate::provider::VerifiedInstrument],
@@ -1547,32 +1583,9 @@ impl SandboxOrderClient {
                     .await?;
             }
         }
-        let universe = crate::provider::TBankInstrumentUniverse::new(
-            instruments
-                .iter()
-                .map(|item| item.manifest.clone())
-                .collect(),
-            book,
-        )?;
         let mut cut = self
-            .client
-            .delivery_history(self.journal.account(), &universe, max_age_ns, max_pages)
+            .verified_delivery_history(instruments, book, max_age_ns, max_pages)
             .await?;
-        anyhow::ensure!(
-            cut.account == self.account_id()? && cut.instruments.len() == instruments.len(),
-            "missing delivery reference"
-        );
-
-        for instrument in instruments {
-            let current = cut
-                .instruments
-                .iter()
-                .find(|item| {
-                    item.manifest.mapping.instrument == instrument.manifest.mapping.instrument
-                })
-                .context("missing delivery listing")?;
-            instrument.check_execution_refresh(current)?;
-        }
         cut.history
             .opening_execution_facts(cut.account, &cut.instruments)?;
 
