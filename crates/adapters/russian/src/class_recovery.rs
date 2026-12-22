@@ -676,7 +676,9 @@ impl ClassScope {
         let mut selected = self.clone();
         if self.instrument() != id {
             selected.verified = self.listing(id)?.clone();
-            selected.asset_wallet = Some(crate::accounts::delivery_asset(&selected.verified)?);
+            if !self.multiple_contracts() {
+                selected.asset_wallet = Some(crate::accounts::delivery_asset(&selected.verified)?);
+            }
         }
         Ok(selected)
     }
@@ -1046,10 +1048,7 @@ impl ClassScope {
         let verified = self.instruments();
         let multiple = self.multiple_contracts();
         let active = if multiple {
-            anyhow::ensure!(
-                owner.journal().pending().is_empty(),
-                "working orders require single-contract recovery"
-            );
+            self.check_contract_pending(owner.journal())?;
             HashSet::new()
         } else {
             owner.verify_no_stops().await?;

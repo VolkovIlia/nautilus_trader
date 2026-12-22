@@ -211,6 +211,7 @@ impl ClassExecutionClient {
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
                 && !self.read_only()
+                && !self.derivative_ioc
                 && !self.delivery_enabled
                 && cmd.trader_id == self.trader
                 && self.scope.listing(cmd.instrument_id).is_ok(),

@@ -209,11 +209,7 @@ impl TBankSandboxExecutionConfig {
         let units = listing.manifest.derivative_request_units(request)?;
 
         if scope.multiple_contracts() {
-            scope.max_short_lots = risk
-                .max_short_units
-                .get(&request.instrument_id)
-                .filter(|v| **v > 0)
-                .map(|v| v / i64::from(listing.manifest.mapping.lot_size));
+            scope.max_short_lots = risk.short_lots(listing);
         }
         let client = owner.private_transport().0;
         let age = scope.max_age_ns;
@@ -621,6 +617,12 @@ mod tests {
     async fn mixed_sandbox_contracts_are_read_only_and_require_unique_identities(
         #[case] reverse: bool,
     ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
         let (mut future, dated) = crate::orders::tests::fixture();
         future.manifest.family = InstrumentFamily::Future;
         let mut option = future.clone();
@@ -684,6 +686,92 @@ mod tests {
             assert!(!client.supports_deferred_cash_fill(id));
         }
         assert!(client.deferred_futures_fill_instrument().is_none());
+        let (profile, _, _) = crate::production_risk::tests::setup();
+        let future = InstrumentId::from("TEST.MOEX");
+        let risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::from([(future, 20)]),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let policy = config
+            .clone()
+            .with_derivative_risk(risk.clone())
+            .unwrap()
+            .with_derivative_ioc()
+            .unwrap();
+        assert!(
+            crate::execution_client::with_order_list_age(Box::new(policy), 1_000_000_000).is_err()
+        );
+        let client = client
+            .with_order_policy(None, Some(risk.clone()), true, true, None)
+            .unwrap();
+        assert!(!client.read_only());
+        assert!(client.deferred_futures_fill_instrument().is_none());
+
+        for (tif, list) in [
+            (TimeInForce::Day, false),
+            (TimeInForce::Fok, false),
+            (TimeInForce::Ioc, true),
+            (TimeInForce::Ioc, false),
+        ] {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(other)
+                .side(OrderSide::Buy)
+                .time_in_force(tif)
+                .quantity(Quantity::from(10))
+                .price(Price::from("100.00"))
+                .build();
+            let cmd = SubmitOrder::from_order(
+                &order,
+                order.trader_id(),
+                Some(id),
+                None,
+                UUID4::new(),
+                11.into(),
+            );
+            let err = client.submit_commands(vec![cmd], list).unwrap_err();
+            if tif == TimeInForce::Ioc && !list {
+                assert_eq!(err.to_string(), "class command lane unavailable");
+            } else {
+                assert!(err.to_string().contains("standalone IOC"));
+            }
+        }
+
+        for (id, cap) in [(future, Some(2)), (other, None)] {
+            let selected = client.scope.select(id).unwrap();
+            assert_eq!(selected.instrument(), id);
+            assert_eq!(selected.instruments().len(), 2);
+            assert_eq!(selected.account_type(), AccountType::Margin);
+            assert!(selected.asset_wallet.is_none());
+            assert_eq!(risk.short_lots(&selected.verified), cap);
+            assert!(!client.supports_deferred_cash_fill(id));
+        }
+
+        let item = client.scope.listing(other).unwrap();
+        let terms = &config.terms[1];
+        let lost = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("lost"),
+            item,
+            terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitIoc,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let recovery = dir.path().join("lost.journal");
+        let mut journal = crate::order_journal::OrderJournal::create(&recovery, "account").unwrap();
+        journal.admit_submit(lost.clone()).unwrap();
+        drop(journal);
+        let reopened = crate::order_journal::OrderJournal::reopen(&recovery, "account").unwrap();
+        client.scope.check_class_journal(&reopened).unwrap();
+        assert_eq!(reopened.pending(), vec![lost.request_id()]);
+
         let listings = &mut config.reconciliation.instruments;
         listings[1].manifest.position_uid = listings[0].manifest.position_uid.clone();
         assert!(ClassScope::validate_sandbox_scope(listings).is_err());

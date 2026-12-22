@@ -375,6 +375,18 @@ impl ClassExecutionClient {
             !self.delivery_enabled || !list && commands.len() == 1,
             "production delivery lists disabled"
         );
+
+        if self.derivative_ioc {
+            use nautilus_model::enums::OrderType;
+            anyhow::ensure!(
+                !list
+                    && commands.len() == 1
+                    && commands[0].order_init.order_type == OrderType::Limit
+                    && commands[0].order_init.time_in_force == TimeInForce::Ioc
+                    && commands[0].order_init.order_list_id.is_none(),
+                "multiple contracts require a standalone IOC limit"
+            );
+        }
         let command = reserve_command(&self.commands);
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -390,8 +402,18 @@ impl ClassExecutionClient {
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
-        let selected = self.scope.select(cmd.instrument_id)?;
+        let mut selected = self.scope.select(cmd.instrument_id)?;
+
+        if self.derivative_ioc {
+            let owner = self.owner()?.try_lock()?;
+            let risk = owner
+                .derivative_risk
+                .as_ref()
+                .context("missing derivative profile")?;
+            selected.max_short_lots = risk.short_lots(&selected.verified);
+        }
         let independent = !list
+            && !self.derivative_ioc
             && !self.scope.listings.is_empty()
             && cmd.position_id.is_none()
             && cmd.order_init.order_list_id.is_none()
@@ -438,6 +460,11 @@ impl ClassExecutionClient {
                 self.id,
                 self.client.environment(),
             )?;
+
+            anyhow::ensure!(
+                !self.derivative_ioc || release.is_none(),
+                "linked derivative IOC disabled"
+            );
 
             if release.is_none() {
                 anyhow::ensure!(

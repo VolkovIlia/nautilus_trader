@@ -3007,6 +3007,7 @@ impl ClientConfig for TBankSandboxExecutionConfig {
 #[derive(Clone, Debug)]
 pub struct TBankSandboxOrderConfig {
     base: TBankSandboxExecutionConfig,
+    derivative_ioc: bool,
     derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     pub(crate) max_short_lots: Option<i64>,
     require_exchange_session: bool,
@@ -3017,6 +3018,19 @@ pub struct TBankSandboxOrderConfig {
 pub type TBankSandboxFuturesConfig = TBankSandboxOrderConfig;
 
 impl TBankSandboxOrderConfig {
+    /// Enable standalone IOC limits across sandbox contracts under the bound risk profile.
+    ///
+    /// # Errors
+    /// Returns an error if multiple contracts or the derivative profile are missing.
+    pub fn with_derivative_ioc(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.derivative_risk.is_some() && self.base.reconciliation.instruments.len() > 1,
+            "sandbox IOC requires multiple contracts and a derivative profile"
+        );
+        self.derivative_ioc = true;
+        Ok(self)
+    }
+
     /// Estimate a single limit using the bound strategy profile and sandbox reserves.
     /// Requires a stopped node, a reconciled journal and no outstanding orders.
     /// May record verified settlements but never sends an order.
@@ -3051,6 +3065,7 @@ impl TBankSandboxExecutionConfig {
     pub fn with_exchange_session(self) -> TBankSandboxOrderConfig {
         TBankSandboxOrderConfig {
             base: self,
+            derivative_ioc: false,
             derivative_risk: None,
             max_short_lots: None,
             require_exchange_session: true,
@@ -3097,11 +3112,7 @@ impl TBankSandboxExecutionConfig {
             risk.profile.strategy_id,
             &config.instruments,
         )?;
-        let limit = risk
-            .max_short_units
-            .get(&item.manifest.mapping.instrument)
-            .filter(|units| **units > 0)
-            .map(|units| units / i64::from(item.manifest.mapping.lot_size));
+        let limit = risk.short_lots(item);
         let mut policy = self.with_exchange_session();
         policy.max_short_lots = limit.filter(|_| policy.base.reconciliation.instruments.len() == 1);
         policy.derivative_risk = Some(risk);
@@ -3119,6 +3130,7 @@ impl TBankSandboxExecutionConfig {
         validate_short_limit(&self.reconciliation, max_short_lots)?;
         Ok(TBankSandboxOrderConfig {
             base: self,
+            derivative_ioc: false,
             derivative_risk: None,
             max_short_lots: Some(max_short_lots),
             require_exchange_session: false,
@@ -3240,7 +3252,9 @@ pub fn with_order_list_age(
     let base = config.as_any();
     anyhow::ensure!(
         base.is::<TBankSandboxExecutionConfig>()
-            || base.is::<TBankSandboxOrderConfig>()
+            || base
+                .downcast_ref::<TBankSandboxOrderConfig>()
+                .is_some_and(|policy| !policy.derivative_ioc)
             || base
                 .downcast_ref::<ProfiledProductionConfig>()
                 .is_some_and(|p| p.risk.allow_order_lists),
@@ -3308,6 +3322,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
             return Ok(Box::new(client.with_order_policy(
                 policy.and_then(|p| p.max_short_lots),
                 policy.and_then(|p| p.derivative_risk.clone()),
+                policy.is_some_and(|p| p.derivative_ioc),
                 require_exchange_session,
                 list_age_ns,
             )?));

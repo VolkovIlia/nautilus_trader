@@ -3983,8 +3983,8 @@ state, status = await contracts.refresh_derivative_state(
 )
 ```
 
-This scope is read-only in LiveNode. It requires a quiet account with no
-pending journal requests, broker orders or stops. The client reconciles
+LiveNode defaults to read-only for this scope. Reconciliation requires a quiet
+account with no active broker orders or stops. The client reconciles
 one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
@@ -3995,6 +3995,22 @@ For a new order estimate, call `with_derivative_risk` on this configuration,
 then `preview_derivative_order` for one of the selected contracts.
 The daily limit and cash budget use the shared account. Short limits apply
 only to the specified future. A preview never enables multi-contract trading.
+
+To submit standalone IOC limits in the sandbox, enable them explicitly
+on the profiled configuration before registering the execution client.
+
+```python
+guarded = contracts.with_derivative_risk(json.dumps(derivative_risk))
+execution = guarded.with_derivative_ioc()
+builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
+```
+
+Rust exposes `TBankSandboxOrderConfig::with_derivative_ioc`. Submit one
+order at a time across the account. Lists, linked releases, amendments
+and cancellations are disabled. After a lost reply, reopen the same
+journal and native cache. The client looks up the pending IOC by request
+ID and requires terminal status and reconciled fills before resuming.
+It never resubmits the pending request. This mode is sandbox-only.
 
 ### Delisted sandbox contracts
 

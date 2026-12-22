@@ -133,6 +133,7 @@ pub(crate) struct ClassExecutionClient {
     amendment_sync: amendment::AmendmentSync,
     cancellations: ClassCancellations,
     connected: bool,
+    derivative_ioc: bool,
     derivative_recovery: bool,
     delivery_enabled: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
@@ -232,16 +233,34 @@ impl ClassScope {
         })
     }
 
+    // A lost IOC response must be resolved by request ID before another command.
+    pub(super) fn check_contract_pending(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+    ) -> anyhow::Result<()> {
+        if self.multiple_contracts() {
+            let pending = journal.pending();
+            anyhow::ensure!(
+                pending.is_empty()
+                    || (pending.len() == 1
+                        && journal.order(pending[0]).is_some_and(|order| {
+                            order.instruction() == OrderInstruction::LimitIoc
+                                && order.list_submission().is_none()
+                                && self.listing(order.instrument()).is_ok()
+                        })),
+                "working orders require single-contract recovery"
+            );
+        }
+        Ok(())
+    }
+
     // Recovery can append observations while reading working and terminal
     // orders. Reject an incomplete configuration before the first refresh.
     fn check_class_journal(
         &self,
         journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.multiple_contracts() || journal.pending().is_empty(),
-            "working orders require single-contract recovery"
-        );
+        self.check_contract_pending(journal)?;
 
         if let Some(baseline) = journal.rest_spot_baseline() {
             anyhow::ensure!(
@@ -552,6 +571,7 @@ impl ClassExecutionClient {
             amendment_sync: amendment::AmendmentSync::default(),
             cancellations: ClassCancellations::default(),
             connected: false,
+            derivative_ioc: false,
             derivative_recovery,
             delivery_enabled: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
@@ -568,7 +588,7 @@ impl ClassExecutionClient {
 
     fn read_only(&self) -> bool {
         self.derivative_recovery
-            || self.scope.multiple_contracts()
+            || self.scope.multiple_contracts() && !self.derivative_ioc
             || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
 
@@ -590,9 +610,21 @@ impl ClassExecutionClient {
         mut self,
         limit: Option<i64>,
         derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
+        derivative_ioc: bool,
         require_exchange_session: bool,
         list_age_ns: Option<u64>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            !derivative_ioc
+                || (self.client.environment() == Environment::Sandbox
+                    && self.scope.multiple_contracts()
+                    && derivative_risk.is_some()
+                    && require_exchange_session
+                    && list_age_ns.is_none()
+                    && limit.is_none()),
+            "invalid sandbox derivative IOC policy"
+        );
+        self.derivative_ioc = derivative_ioc;
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
         {
@@ -1733,11 +1765,14 @@ impl ExecutionClient for ClassExecutionClient {
     fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
         self.deferred_cash_fill_instrument() == Some(instrument)
             || (!self.read_only()
+                && !self.scope.multiple_contracts()
                 && !self.scope.listings.is_empty()
                 && self.scope.listing(instrument).is_ok())
     }
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
-        (!self.read_only() && self.scope.verified.manifest.family == InstrumentFamily::Future)
+        (!self.read_only()
+            && !self.scope.multiple_contracts()
+            && self.scope.verified.manifest.family == InstrumentFamily::Future)
             .then_some(self.scope.instrument())
     }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
@@ -2589,7 +2624,7 @@ impl ClassExecutionClient {
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.read_only() && !self.delivery_enabled,
+            !self.read_only() && !self.derivative_ioc && !self.delivery_enabled,
             "class cancellation unavailable"
         );
 
@@ -3876,9 +3911,9 @@ async fn publish_order(
         return publish_confirmed_order(id, report, Vec::new(), sender);
     }
 
-    // A delivery IOC can still be settling. Keep the command lane closed
+    // An immediate limit can still be settling. Keep the command lane closed
     // until the canceled remainder, fees and both wallets reconcile.
-    if !order.is_production_delivery() {
+    if !scope.multiple_contracts() && !order.is_production_delivery() {
         if report.order_status == OrderStatus::PartiallyFilled {
             let complete = owner.journal().has_complete_execution_prefix(request)?;
             publication.publish_partial(owner.journal(), scope, id, report.clone(), sender)?;

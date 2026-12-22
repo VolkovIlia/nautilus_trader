@@ -3594,6 +3594,7 @@ impl PyTBankSandboxAccount {
     from_py_object
 )]
 pub struct TBankSandboxExecutionClientConfig {
+    derivative_ioc: bool,
     derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     max_list_age_ns: Option<u64>,
     derivative_recovery: bool,
@@ -3625,6 +3626,7 @@ impl TBankSandboxExecutionClientConfig {
         let config = Self {
             max_list_age_ns,
             derivative_recovery: false,
+            derivative_ioc: false,
             derivative_risk: None,
             require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
             max_reprice_book_age_ns,
@@ -3684,6 +3686,21 @@ impl TBankSandboxExecutionClientConfig {
         config.max_short_lots = policy.max_short_lots;
         config.derivative_risk = Some(risk);
         config.require_exchange_session = true;
+        Ok(config)
+    }
+
+    /// Enable standalone IOC limits for a profiled multi-contract sandbox account.
+    fn with_derivative_ioc(&self) -> PyResult<Self> {
+        if self.max_list_age_ns.is_some()
+            || self.derivative_risk.is_none()
+            || self.reconciliation.instruments.len() < 2
+        {
+            return Err(to_pyvalue_err(
+                "sandbox IOC requires multiple contracts, a derivative profile and no list deadline",
+            ));
+        }
+        let mut config = self.clone();
+        config.derivative_ioc = true;
         Ok(config)
     }
 
@@ -3908,6 +3925,7 @@ impl TBankSandboxExecutionClientConfig {
         .0;
         Ok(Self {
             derivative_recovery: true,
+            derivative_ioc: false,
             derivative_risk: None,
             max_list_age_ns: None,
             require_exchange_session: false,
@@ -5057,7 +5075,12 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 let execution: Box<dyn ClientConfig> = if config.derivative_recovery {
                     Box::new(TBankSandboxDerivativeRecoveryConfig(base))
                 } else if let Some(risk) = config.derivative_risk {
-                    Box::new(base.with_derivative_risk(risk).map_err(to_pyvalue_err)?)
+                    let policy = base.with_derivative_risk(risk).map_err(to_pyvalue_err)?;
+                    Box::new(if config.derivative_ioc {
+                        policy.with_derivative_ioc().map_err(to_pyvalue_err)?
+                    } else {
+                        policy
+                    })
                 } else if let Some(limit) = config.max_short_lots {
                     let policy = base
                         .with_futures_short_limit(limit)

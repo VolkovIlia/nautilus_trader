@@ -23,6 +23,13 @@ pub struct ProductionDerivativeRisk {
 }
 
 impl ProductionDerivativeRisk {
+    pub(crate) fn short_lots(&self, item: &VerifiedInstrument) -> Option<i64> {
+        self.max_short_units
+            .get(&item.manifest.mapping.instrument)
+            .filter(|units| **units > 0)
+            .and_then(|units| units.checked_div(i64::from(item.manifest.mapping.lot_size)))
+    }
+
     pub(crate) fn validate(
         &self,
         account: &str,
