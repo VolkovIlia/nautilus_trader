@@ -278,6 +278,17 @@ fn verify_coupon_postings(
     Ok(cash)
 }
 
+// Opening reports expose the original request string as a client order ID.
+// Compare UUID requests by value without rewriting the broker evidence.
+pub(crate) fn opening_request_key(id: &str) -> std::borrow::Cow<'_, str> {
+    if let Ok(uuid) = id.parse::<UUID4>()
+        && uuid.as_str() != id
+    {
+        return std::borrow::Cow::Owned(uuid.to_string());
+    }
+    std::borrow::Cow::Borrowed(id)
+}
+
 /// Independently queried broker order identity and order terms.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -631,8 +642,8 @@ impl ReconciledSpotHistory {
                 .context("missing historical order")?;
             anyhow::ensure!(
                 venues.insert(order.venue_order_id)
-                    && !order.request_id.is_empty()
-                    && requests.insert(&order.request_id),
+                    && ClientOrderId::new_checked(&order.request_id).is_ok()
+                    && requests.insert(opening_request_key(&order.request_id)),
                 "duplicate or invalid historical order identity"
             );
             anyhow::ensure!(

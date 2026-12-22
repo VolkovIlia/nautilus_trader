@@ -4937,6 +4937,13 @@ The batch selects the original opening observation, including both time
 bounds. A later clearing does not move that observation. An open-only
 query verifies the account is quiet and excludes terminal history.
 
+Opening reports use the original broker request ID as the client order ID.
+The journal reserves that identity for the imported order. A local order
+cannot reuse it as a client order ID or command ID, including before
+dispatch or during replacement and cancellation. UUID spellings compare
+by value while reports retain the exact broker string. Reopening an
+ambiguous journal stops recovery before the client can send orders.
+
 The observer checks the operation quantity, order stages, exact trade
 prices and commissions, then reconciles the wallet and positions.
 Futures limits require exchange points and option limits require RUB.

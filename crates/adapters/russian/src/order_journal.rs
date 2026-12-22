@@ -41,6 +41,7 @@ use crate::{
     history_recovery::{
         BondCouponPosting, CashTransferPosting, ContractCashUpdate, DividendPosting,
         HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
+        opening_request_key,
     },
     orders::{BrokerFillStage, BrokerOrderObservation, OrderInstruction, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
@@ -500,6 +501,7 @@ struct JournalWriter {
     queue_fenced: bool,
     lists: HashMap<OrderListId, AdmittedList>,
     queued: HashMap<ClientOrderId, QueueReceipt>,
+    opening_requests: HashSet<String>,
     submitted: HashSet<ClientOrderId>,
     requests: HashSet<UUID4>,
     queued_commands: HashSet<UUID4>,
@@ -507,7 +509,19 @@ struct JournalWriter {
 }
 
 impl JournalWriter {
+    fn check_opening_identity(&self, client: ClientOrderId, command: UUID4) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.opening_requests.contains(command.as_str())
+                && !self
+                    .opening_requests
+                    .contains(opening_request_key(client.as_str()).as_ref()),
+            "local order conflicts with opening request identity"
+        );
+        Ok(())
+    }
+
     fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
+        self.check_opening_identity(row.id, row.command)?;
         anyhow::ensure!(
             !self.queue_fenced,
             "execution conflict requires reconciliation"
@@ -565,6 +579,24 @@ impl JournalWriter {
 
     fn check(&self, record: &Record) -> anyhow::Result<()> {
         match record {
+            Record::RestSpotBaseline(history) if !self.queued.is_empty() => {
+                // A worker can record a local receipt before the first account cut.
+                let opening: HashSet<_> = history
+                    .orders
+                    .values()
+                    .map(|order| opening_request_key(&order.request_id))
+                    .collect();
+                anyhow::ensure!(
+                    self.queued
+                        .keys()
+                        .all(|id| !opening.contains(opening_request_key(id.as_str()).as_ref()))
+                        && self
+                            .queued_commands
+                            .iter()
+                            .all(|id| !opening.contains(id.as_str())),
+                    "opening request conflicts with queued order"
+                );
+            }
             Record::ListAdmission { command, members } => self.check_list(*command, members)?,
             Record::QueuedLimit(row) => {
                 row.check_queued_limit(self.production)?;
@@ -578,6 +610,11 @@ impl JournalWriter {
                 self.check_receipt(row)?;
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+                self.check_opening_identity(order.client_order_id(), order.request_id())?;
+                for (id, _, command) in &order.list_tail {
+                    self.check_opening_identity(*id, *command)?;
+                }
+
                 if let Some(row) = self.queued.get(&order.client_order_id()) {
                     row.verify_submission(order, self.production)?;
                     if let Some(list) = row.list {
@@ -632,8 +669,8 @@ impl JournalWriter {
 
     fn check_unreserved(&self, id: UUID4) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.queued_commands.contains(&id),
-            "command reserved by queued order"
+            !self.queued_commands.contains(&id) && !self.opening_requests.contains(id.as_str()),
+            "command reserved by queued or opening order"
         );
         Ok(())
     }
@@ -646,6 +683,13 @@ impl JournalWriter {
 
     fn track(&mut self, record: &Record) {
         match record {
+            Record::RestSpotBaseline(history) => {
+                self.opening_requests = history
+                    .orders
+                    .values()
+                    .map(|order| opening_request_key(&order.request_id).into_owned())
+                    .collect();
+            }
             Record::ExecutionConflict(_) => self.queue_fenced = true,
             Record::QueuedLimit(row)
             | Record::QueuedIoc(row)
@@ -856,6 +900,7 @@ impl OrderJournal {
                 queue_fenced: false,
                 lists: HashMap::new(),
                 queued: HashMap::new(),
+                opening_requests: HashSet::new(),
                 submitted: HashSet::new(),
                 requests: HashSet::new(),
                 queued_commands: HashSet::new(),
@@ -1260,9 +1305,12 @@ impl OrderJournal {
     /// Broker mutations are journaled before dispatch. A failed append
     /// leaves the durable outcome uncertain until the journal is reopened.
     pub(crate) fn proves_not_dispatched(&self, id: UUID4) -> bool {
-        !self.unavailable()
+        !self.poisoned
             && !self.entries.contains_key(&id)
             && !self.cancellations.contains_key(&id)
+            && self.writer.lock().is_ok_and(|writer| {
+                !writer.poisoned && !writer.opening_requests.contains(id.as_str())
+            })
     }
 
     #[must_use]
@@ -2913,6 +2961,10 @@ impl OrderJournal {
         );
         anyhow::ensure!(
             !self.entries.contains_key(&command)
+                && self
+                    .writer
+                    .lock()
+                    .is_ok_and(|writer| writer.check_unreserved(command).is_ok())
                 && self
                     .cancellations
                     .get(&command)
@@ -5065,6 +5117,200 @@ impl OrderJournal {
 mod tests {
     use super::*;
     use crate::orders::tests::prepared;
+
+    fn opening_history(request_id: &str) -> ReconciledSpotHistory {
+        use nautilus_model::enums::OrderType;
+
+        use crate::history_recovery::HistoricalSpotTrade;
+        let instrument = prepared().instrument();
+        ReconciledSpotHistory {
+            account: "account".to_owned(),
+            opened_at: 1.into(),
+            as_of: 10.into(),
+            cash_nanos: 100_000_000_000,
+            positions: HashMap::from([(instrument, 10.into())]),
+            executions: vec![HistoricalSpotExecution {
+                operation_id: "external".into(),
+                instrument_id: instrument,
+                side: OrderSide::Buy,
+                commission_nanos: 0,
+                bond_cash: None,
+                trades: vec![HistoricalSpotTrade {
+                    id: "opening-trade".into(),
+                    at: 5.into(),
+                    units: 10,
+                    price_nanos: 100_000_000_000,
+                }],
+            }],
+            orders: HashMap::from([(
+                "external".into(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from("external-venue"),
+                    request_id: request_id.to_owned(),
+                    order_type: OrderType::Limit,
+                    placed_at: 3.into(),
+                },
+            )]),
+            contract_postings: None,
+            bond_coupons: vec![],
+            dividends: vec![],
+            transfers: None,
+        }
+    }
+
+    #[rstest::rstest]
+    fn opening_requests_are_reserved_before_dispatch_and_after_restart(
+        #[values(false, true)] production: bool,
+        #[values("client", "request", "uppercase", "compact")] collision: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opening.jsonl");
+        let order = prepared();
+        let command = order.request_id();
+        let anchor = production.then_some(order.instrument());
+        let request = match collision {
+            "client" => order.client_order_id().to_string(),
+            "request" => command.to_string(),
+            "uppercase" => command.to_string().to_ascii_uppercase(),
+            "compact" => command.to_string().replace('-', ""),
+            _ => unreachable!(),
+        };
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        journal
+            .retain_rest_spot_baseline(opening_history(&request))
+            .unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        for _ in 0..2 {
+            let e = journal.admit_submit(order.clone()).unwrap_err();
+            assert!(e.to_string().contains("opening request identity"));
+            assert!(journal.requests().is_empty());
+            assert_eq!(
+                journal.proves_not_dispatched(command),
+                collision == "client"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        }
+
+        let query = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            20.into(),
+            Some(order.instrument()),
+            Some(ClientOrderId::from(request.as_str())),
+            Some(VenueOrderId::from("external-venue")),
+            None,
+            None,
+        );
+        assert_eq!(
+            journal.opening_order(&query).unwrap().unwrap().1.request_id,
+            request
+        );
+    }
+
+    #[rstest::rstest]
+    fn opening_request_cannot_be_reused_for_a_mutation(#[values(false, true)] production: bool) {
+        use crate::orders::BrokerOrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.jsonl");
+        let order = prepared();
+        let id = order.client_order_id();
+        let target = order.request_id();
+        let command = UUID4::new();
+        let anchor = production.then_some(order.instrument());
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        journal
+            .retain_rest_spot_baseline(opening_history(command.as_str()))
+            .unwrap();
+        journal.admit_submit(order).unwrap();
+        let venue = VenueOrderId::from("local-venue");
+        journal
+            .observe(BrokerOrderObservation {
+                request_id: target,
+                venue_order_id: venue.to_string(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 15.into(),
+                order_date: Some(11.into()),
+            })
+            .unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        assert!(!journal.modify_undispatched(id, venue, command));
+        assert!(!journal.cancel_undispatched(id, venue, command));
+        assert!(journal.validate_cancel_identity(command, target).is_err());
+        assert!(journal.admit_cancel(command, target, 16.into()).is_err());
+        let fresh = UUID4::new();
+        assert!(journal.cancel_undispatched(id, venue, fresh));
+        journal.admit_cancel(fresh, target, 16.into()).unwrap();
+        journal.validate_cancel_identity(fresh, target).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn opening_request_conflicts_with_queue_in_either_append_order(
+        #[values(false, true)] opening_first: bool,
+        #[values("client", "command", "parent")] collision: &str,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let client = ClientId::from("TBANK");
+        let instrument = prepared().instrument();
+        let (cache, list) = crate::order_list::tests::cash_pair(client, instrument);
+        let legs = crate::order_list::list_commands(
+            &cache,
+            crate::tbank::Environment::Sandbox,
+            client,
+            list.trader_id,
+            instrument,
+            &list,
+        )
+        .unwrap();
+        let external = match collision {
+            "client" => legs[1].client_order_id.to_string(),
+            "command" => legs[1].command_id.to_string(),
+            "parent" => list.command_id.to_string(),
+            _ => unreachable!(),
+        };
+        let history = opening_history(&external);
+        let retain = |journal: &OrderJournal| {
+            journal.retain_list_admission(&cache, client, &legs, InstrumentFamily::Share)
+        };
+
+        if opening_first {
+            journal.retain_rest_spot_baseline(history).unwrap();
+            assert!(retain(&journal).is_err());
+        } else {
+            retain(&journal).unwrap();
+            assert!(journal.retain_rest_spot_baseline(history).is_err());
+        }
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(journal.has_pending_list_members().unwrap(), !opening_first);
+        assert_eq!(journal.rest_spot_baseline().is_some(), opening_first);
+        assert!(journal.requests().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn opening_request_aliases_cannot_claim_two_venue_orders() {
+        let command = UUID4::new();
+        let mut history = opening_history(command.as_str());
+        let mut second = history.executions[0].clone();
+        second.operation_id = "second".into();
+        second.trades[0].id = "second-trade".into();
+        history.executions.push(second);
+        let mut order = history.orders["external"].clone();
+        order.venue_order_id = VenueOrderId::from("second-venue");
+        order.request_id = command.to_string().replace('-', "");
+        history.orders.insert("second".into(), order);
+        assert!(history.validate_opening_orders().is_err());
+        history.orders.get_mut("second").unwrap().request_id = UUID4::new().to_string();
+        history.validate_opening_orders().unwrap();
+    }
 
     #[rstest::rstest]
     fn modification_recovery_requires_an_unused_command_and_healthy_journal() {
