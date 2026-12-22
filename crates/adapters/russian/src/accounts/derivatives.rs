@@ -156,7 +156,7 @@ impl TBankClient {
         requested: &[(InstrumentFamily, InstrumentId)],
         max_age_ns: u64,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
-        self.discover_account(account, requested, max_age_ns, None)
+        self.discover_account(account, requested, max_age_ns, None, None)
             .await
     }
 

@@ -3491,6 +3491,30 @@ balance, reports = await client.derivative_snapshot(
 )
 ```
 
+For bonds with foreign principal and RUB settlement, pass `max_fx_age_ns`
+to request current conversion estimates using the same account. Rust exposes
+`TBankClient::moex_account_instruments_with_broker_fx`. The selection covers
+requested listings, holdings and any traded listings added by `history_max_pages`.
+The inventory timeout starts before the first account read. The FX window starts
+when listing discovery begins. Each budget must be positive and at most
+120 seconds. The client checks that each verified publication still applies
+after the second inventory read.
+
+```python
+provider = await client.moex_account_instruments(
+    account,
+    [("bond", bond_id)],
+    max_age_ns=60_000_000_000,
+    max_fx_age_ns=110_000_000_000,
+)
+reports = await client.position_status_reports(account, provider, 30_000_000_000)
+```
+
+The estimate is for current valuation only. Historical settlement still
+requires dated evidence. Discovery does not submit orders or retain the
+account for later requests. Configure `with_bond_fx_refresh` separately
+when subscribing to live definition updates.
+
 For a cash history audit, include closed positions by passing
 `history_max_pages` (1 to 100). Rust exposes
 `TBankClient::moex_account_history_instruments`. The client scans executed

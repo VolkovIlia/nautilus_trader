@@ -150,12 +150,34 @@ impl TBankClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
-        anyhow::ensure!(
-            (1..=100).contains(&max_pages),
-            "invalid operation page budget"
-        );
-        self.discover_account(account, requested, max_age_ns, Some(max_pages))
+        self.discover_account(account, requested, max_age_ns, Some(max_pages), None)
             .await
+    }
+
+    /// Discover account listings with current broker conversion estimates for
+    /// foreign bond principal. Optional history adds traded listings only.
+    ///
+    /// The inventory and FX budgets are independent and each at most 120 seconds.
+    /// No account credentials or automatic refresh policy are retained.
+    ///
+    /// # Errors
+    /// Returns an error if identity, history, inventory or current terms cannot be verified.
+    pub async fn moex_account_instruments_with_broker_fx(
+        &self,
+        account: &str,
+        requested: &[(InstrumentFamily, InstrumentId)],
+        max_age_ns: u64,
+        max_fx_age_ns: u64,
+        history_max_pages: Option<usize>,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        self.discover_account(
+            account,
+            requested,
+            max_age_ns,
+            history_max_pages,
+            Some(max_fx_age_ns),
+        )
+        .await
     }
 
     pub(super) async fn discover_account(
@@ -164,7 +186,16 @@ impl TBankClient {
         requested: &[(InstrumentFamily, InstrumentId)],
         max_age_ns: u64,
         history_pages: Option<usize>,
+        max_fx_age_ns: Option<u64>,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
+        anyhow::ensure!(
+            history_pages.is_none_or(|pages| (1..=100).contains(&pages)),
+            "invalid operation page budget"
+        );
+        anyhow::ensure!(
+            max_fx_age_ns.is_none_or(|age| (1..=120_000_000_000).contains(&age)),
+            "invalid bond FX age budget"
+        );
         let id = self.scoped_account(account)?;
         let mut ids = HashSet::new();
         anyhow::ensure!(
@@ -193,7 +224,13 @@ impl TBankClient {
             };
             let selected = extend_selection(requested, &history)?;
             let selection = inventory_selection(account, &portfolio, &selected)?;
-            let universe = self.moex_instruments(&selection).await?;
+            let universe = match max_fx_age_ns {
+                Some(age) => {
+                    self.moex_instruments_with_broker_fx(&selection, account, age)
+                        .await?
+                }
+                None => self.moex_instruments(&selection).await?,
+            };
             universe.check_position_scope()?;
             for (id, listing) in history {
                 listing.check(id, &universe)?;
@@ -220,7 +257,9 @@ impl TBankClient {
                 raw.windows,
             )?;
             let after = self.account_observation(account, &verified).await?;
-            before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+            let as_of = now();
+            before.verify_convergence(&after, as_of, max_age_ns, max_age_ns)?;
+            universe.check_inventory_terms(&verified, as_of)?;
             after.security_position_reports(id, &verified, None)?;
             Ok(universe)
         })
@@ -232,7 +271,27 @@ impl TBankClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::tests::listing;
+    use crate::{provider::tests::listing, tbank::Environment};
+
+    #[tokio::test]
+    async fn account_fx_discovery_validates_both_clocks_and_history_before_io() {
+        let client =
+            TBankClient::new(Environment::Sandbox, "test-token".to_owned().into(), 1).unwrap();
+
+        for (inventory, fx, pages, message) in [
+            (0, 1, None, "invalid inventory observation budget"),
+            (1, 0, None, "invalid bond FX age budget"),
+            (1, 120_000_000_001, Some(1), "invalid bond FX age budget"),
+            (1, 1, Some(0), "invalid operation page budget"),
+            (1, 1, Some(101), "invalid operation page budget"),
+        ] {
+            let error = client
+                .moex_account_instruments_with_broker_fx("account", &[], inventory, fx, pages)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), message);
+        }
+    }
 
     fn purchase() -> Value {
         json!({

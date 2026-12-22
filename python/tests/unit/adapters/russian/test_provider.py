@@ -2303,6 +2303,31 @@ async def test_derivative_fill_reports_require_bounded_history(environment: str)
 
 
 @pytest.mark.asyncio
+async def test_account_discovery_checks_bond_fx_and_history_before_io() -> None:
+    """
+    Reject invalid budgets and conflicting selections before reading account data.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    bond = ("bond", InstrumentId.from_str("TEST-TQCB.MOEX"))
+
+    for pages in (None, 1):
+        for age in (0, 120_000_000_001):
+            with pytest.raises(RuntimeError, match="invalid bond FX age budget"):
+                await client.moex_account_instruments(
+                    "account",
+                    [bond],
+                    max_fx_age_ns=age,
+                    history_max_pages=pages,
+                )
+    with pytest.raises(RuntimeError, match="invalid operation page budget"):
+        await client.moex_account_instruments("account", max_fx_age_ns=1, history_max_pages=0)
+    with pytest.raises(RuntimeError, match="invalid inventory observation budget"):
+        await client.moex_account_instruments("account", max_age_ns=0, max_fx_age_ns=1)
+    with pytest.raises(RuntimeError, match="invalid or duplicate MOEX instrument"):
+        await client.moex_account_instruments("account", [bond, bond], max_fx_age_ns=1)
+
+
+@pytest.mark.asyncio
 async def test_derivative_snapshot_rejects_incomplete_scope_before_io() -> None:
     """
     Reject incompatible account inventories before requesting broker data.

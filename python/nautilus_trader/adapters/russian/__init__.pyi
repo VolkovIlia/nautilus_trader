@@ -413,6 +413,7 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
         history_max_pages: int | None = None,
+        max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_instruments(
         self,
