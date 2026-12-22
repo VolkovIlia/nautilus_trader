@@ -431,23 +431,16 @@ impl Worker {
         }
 
         if group.len() > 1 || derivative || family == InstrumentFamily::Currency {
-            verify_group_cash(
-                owner.journal(),
-                Some(target),
-                &revised,
+            verify_class_funding(
+                client,
+                (&revised, &[]),
                 &verified,
+                &cut,
+                scope,
                 terms,
-                &class_funding(
-                    client,
-                    (&revised, &[]),
-                    &verified,
-                    &cut,
-                    scope,
-                    terms,
-                    (owner.journal(), Some(target)),
-                )
-                .await?,
-            )?;
+                (owner, cmd.strategy_id, Some(target)),
+            )
+            .await?;
         }
 
         if let Some(admitted) = economics {

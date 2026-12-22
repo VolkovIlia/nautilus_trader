@@ -102,17 +102,17 @@ impl TBankClient {
         lots: i64,
         terms: &DatedTerms,
         reference: Option<Decimal>,
-    ) -> anyhow::Result<Decimal> {
+    ) -> anyhow::Result<(Decimal, Decimal)> {
         anyhow::ensure!(
             self.environment() == Environment::Sandbox,
             "expected sandbox futures funding"
         );
 
         if let Some(reference) = reference {
-            return self
+            let quote = self
                 .estimate_futures_margin(order, lots, terms, reference)
-                .await?
-                .sandbox_surcharge();
+                .await?;
+            return Ok((quote.sandbox_surcharge()?, quote.commission.as_decimal()));
         }
         // A reduction requires the broker fee, without reserving another
         // opening guarantee or anticipating release of existing collateral.
@@ -124,7 +124,7 @@ impl TBankClient {
         let response = self.derivative_order_price(order, lots).await?;
         let (notional, _, fee) =
             checked_amounts(self.environment(), order, lots, terms, &response)?;
-        excess_commission(notional, fee)
+        Ok((excess_commission(notional, fee)?, fee))
     }
 
     pub(crate) async fn estimate_futures_margin(

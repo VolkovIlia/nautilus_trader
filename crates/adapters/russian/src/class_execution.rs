@@ -37,7 +37,8 @@ use nautilus_model::{
     },
     financial::{DatedTerms, QuantityUnit, QuoteConvention, TermsBook},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TraderId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TraderId, Venue,
+        VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
@@ -46,7 +47,7 @@ use nautilus_model::{
         ExecutionFillFact, ExecutionMassStatus, FillCommission, FillReport, OrderStatusReport,
         PositionStatusReport,
     },
-    types::{AccountBalance, Currency, MarginBalance},
+    types::{AccountBalance, Currency, MarginBalance, Money},
 };
 use rust_decimal::Decimal;
 
@@ -308,16 +309,34 @@ impl ClassScope {
         &mut self,
         client: &TBankClient,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
+        let purpose = live_instruments::DefinitionPurpose::Execution {
+            max_age_ns: self.max_age_ns,
+        };
+        self.refresh_definitions(client, purpose).await
+    }
+
+    // Only stopped queries may use the last close. Discard these definitions
+    // so they cannot populate an execution cache or price a new order.
+    async fn refresh_reconciliation_listings(
+        &mut self,
+        client: &TBankClient,
+    ) -> anyhow::Result<()> {
+        let purpose = live_instruments::DefinitionPurpose::Reconciliation {
+            max_age_ns: self.max_age_ns,
+        };
+        self.refresh_definitions(client, purpose).await?;
+        Ok(())
+    }
+
+    async fn refresh_definitions(
+        &mut self,
+        client: &TBankClient,
+        purpose: live_instruments::DefinitionPurpose,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
         self.verified = self.verified.refreshed(client, &self.book).await?;
-        let definition = live_instruments::current_definition(
-            client,
-            &self.verified,
-            &self.book,
-            live_instruments::DefinitionPurpose::Execution {
-                max_age_ns: self.max_age_ns,
-            },
-        )
-        .await?;
+        let definition =
+            live_instruments::current_definition(client, &self.verified, &self.book, purpose)
+                .await?;
         anyhow::ensure!(
             definition.instrument.quote_currency() == Currency::RUB(),
             "sandbox settlement currency must be RUB"
@@ -329,15 +348,9 @@ impl ClassScope {
 
             for prior in self.listings.iter().skip(1) {
                 let current = prior.refreshed(client, &self.book).await?;
-                let peer = live_instruments::current_definition(
-                    client,
-                    &current,
-                    &self.book,
-                    live_instruments::DefinitionPurpose::Execution {
-                        max_age_ns: self.max_age_ns,
-                    },
-                )
-                .await?;
+                let peer =
+                    live_instruments::current_definition(client, &current, &self.book, purpose)
+                        .await?;
                 let wallet = if self.is_derivative() {
                     None
                 } else {
@@ -556,12 +569,17 @@ impl ClassExecutionClient {
     pub(crate) fn with_order_policy(
         mut self,
         limit: Option<i64>,
+        derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
         require_exchange_session: bool,
         list_age_ns: Option<u64>,
     ) -> anyhow::Result<Self> {
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
-        self.owner()?.try_lock()?.require_exchange_session = require_exchange_session;
+        {
+            let mut owner = self.owner()?.try_lock()?;
+            owner.require_exchange_session = require_exchange_session;
+            owner.derivative_risk = derivative_risk;
+        }
         Ok(self)
     }
 
@@ -2998,25 +3016,16 @@ async fn prepare(
             tail.push(pending);
         }
 
-        let funding = class_funding(
+        verify_class_funding(
             client,
             (&order, &tail),
             &verified,
             cut,
             scope,
             terms,
-            (owner.journal(), None),
+            (owner, command.strategy_id, None),
         )
         .await?;
-        verify_pending_cash(
-            owner.journal(),
-            None,
-            &order,
-            &verified,
-            terms,
-            &funding,
-            &tail,
-        )?;
     }
 
     if !peers.is_empty() {
@@ -3090,15 +3099,21 @@ fn working_derivatives<'a>(
     Ok(remaining)
 }
 
-async fn class_funding<'a>(
+async fn verify_class_funding(
     client: &TBankClient,
     (order, tail): (&PreparedOrder, &[PreparedOrder]),
     verified: &VerifiedInstrument,
-    cut: &'a ClassCut,
-    scope: &'a ClassScope,
+    cut: &ClassCut,
+    scope: &ClassScope,
     terms: &DatedTerms,
-    (journal, replacing): (&crate::order_journal::OrderJournal, Option<UUID4>),
-) -> anyhow::Result<ClassFunding<'a>> {
+    (owner, strategy, replacing): (&SandboxOrderClient, StrategyId, Option<UUID4>),
+) -> anyhow::Result<()> {
+    let journal = owner.journal();
+    let mut fees = Decimal::ZERO;
+
+    if let Some(risk) = &owner.derivative_risk {
+        risk.validate(order.account(), strategy, scope.instruments(), clock())?;
+    }
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)
     } else if verified.manifest.family == InstrumentFamily::Future
@@ -3114,9 +3129,10 @@ async fn class_funding<'a>(
 
     if verified.manifest.family == InstrumentFamily::Future {
         for leg in std::iter::once(order).chain(tail) {
-            let extra = client
+            let (extra, fee) = client
                 .sandbox_futures_surcharge(leg, leg.lots(), terms, margin_per_lot)
                 .await?;
+            fees = fees.checked_add(fee).context("derivative fees overflow")?;
             futures_surcharge = futures_surcharge
                 .checked_add(extra)
                 .context("futures list margin overflow")?;
@@ -3125,9 +3141,10 @@ async fn class_funding<'a>(
         // A replacement releases only its target. Reprice the remaining
         // quantity of every other order, including partial reductions.
         for (peer, lots) in working_derivatives(journal, replacing, order, terms)? {
-            let extra = client
+            let (extra, fee) = client
                 .sandbox_futures_surcharge(peer, lots, terms, margin_per_lot)
                 .await?;
+            fees = fees.checked_add(fee).context("derivative fees overflow")?;
             working_surcharge = working_surcharge
                 .checked_add(extra)
                 .context("working futures reserve overflow")?;
@@ -3142,6 +3159,9 @@ async fn class_funding<'a>(
             let quote = client
                 .estimate_option_premium(leg, lots, verified, terms)
                 .await?;
+            fees = fees
+                .checked_add(quote.commission.as_decimal())
+                .context("derivative fees overflow")?;
             // Sandbox cash reservations use the broker's contract count.
             // A higher fee cannot consume another leg's budget.
             anyhow::ensure!(
@@ -3153,7 +3173,7 @@ async fn class_funding<'a>(
             );
         }
     }
-    Ok(ClassFunding {
+    let funding = ClassFunding {
         working_surcharge,
         futures_surcharge,
         max_short_lots: scope.max_short_lots,
@@ -3161,7 +3181,74 @@ async fn class_funding<'a>(
         balances: &cut.balances,
         holdings: cut.local_units,
         margin_per_lot,
-    })
+    };
+    let budget = if tail.is_empty() {
+        verify_group_cash(journal, replacing, order, verified, terms, &funding)?
+    } else {
+        verify_pending_cash(journal, replacing, order, verified, terms, &funding, tail)?
+    };
+
+    if let Some(risk) = &owner.derivative_risk {
+        let observations = cut
+            .sandbox_risk
+            .as_deref()
+            .context("missing derivative risk observations")?;
+        budget.check_profile(risk, order, tail, cut.local_units)?;
+        let fees = Money::from_decimal_exact(fees, Currency::RUB())?;
+        risk.check_observations(
+            &[&observations.before, &observations.after],
+            Some(&observations.deposits),
+            crate::execution::money_nanos(fees)?,
+            clock(),
+        )?;
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ClassBudget {
+    lots: i64,
+    debit: Decimal,
+    remaining: Decimal,
+}
+
+impl ClassBudget {
+    fn check_profile(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        tail: &[PreparedOrder],
+        held: Decimal,
+    ) -> anyhow::Result<()> {
+        let largest = tail
+            .iter()
+            .map(PreparedOrder::lots)
+            .fold(order.lots(), i64::max);
+        let units = order.native_units(self.lots)?;
+        anyhow::ensure!(held.is_integer(), "fractional derivative position");
+        let held = i64::try_from(held)?;
+        let projected = match order.side() {
+            OrderSide::Buy => held.checked_add(units),
+            OrderSide::Sell => held.checked_sub(units),
+        }
+        .context("derivative position overflow")?;
+        anyhow::ensure!(
+            (held == 0 || projected == 0 || held.signum() == projected.signum())
+                && (projected >= 0 || order.short_strategy.is_some()),
+            "derivative reversal or unmarked short position"
+        );
+        risk.check_position(
+            order.instrument(),
+            u64::try_from(order.native_units(largest)?)?,
+            projected,
+        )?;
+        anyhow::ensure!(
+            self.debit <= Decimal::try_from_i128_with_scale(risk.max_batch_debit_rub_nanos, 9)?
+                && self.remaining >= Decimal::try_from_i128_with_scale(risk.min_free_rub_nanos, 9)?,
+            "derivative debit or free cash limit exceeded"
+        );
+        Ok(())
+    }
 }
 
 // With several limits the broker's block cannot be attributed to one
@@ -3174,7 +3261,7 @@ fn verify_group_cash(
     verified: &VerifiedInstrument,
     terms: &DatedTerms,
     funding: &ClassFunding<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ClassBudget> {
     verify_pending_cash(journal, replacing, order, verified, terms, funding, &[])
 }
 
@@ -3186,7 +3273,7 @@ fn verify_pending_cash(
     terms: &DatedTerms,
     funding: &ClassFunding<'_>,
     tail: &[PreparedOrder],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ClassBudget> {
     let rub = funding
         .balances
         .first()
@@ -3234,21 +3321,25 @@ fn verify_pending_cash(
 
     // The guarantee covers both held contracts and working lots. Never
     // release the portion attributable to an existing position.
-    if let Some(per_lot) = margin {
+    let held_collateral = if let Some(per_lot) = margin {
         let lot = terms.money.lot_size;
         anyhow::ensure!(
             (funding.holdings >= Decimal::ZERO || order.opens_short())
                 && funding.holdings.checked_rem(lot) == Some(Decimal::ZERO),
             "invalid futures contract inventory"
         );
-        required = funding
+        funding
             .holdings
             .abs()
             .checked_div(lot)
             .and_then(|lots| lots.checked_mul(per_lot))
-            .and_then(|held| held.checked_add(required))
-            .context("futures position collateral overflow")?;
-    }
+            .context("futures position collateral overflow")?
+    } else {
+        Decimal::ZERO
+    };
+    required = required
+        .checked_add(held_collateral)
+        .context("held collateral overflow")?;
     let pending = journal.pending();
     let mut available = rub.free.as_decimal();
 
@@ -3359,7 +3450,13 @@ fn verify_pending_cash(
         available >= proposed && aggregate.as_decimal() >= required,
         "insufficient funds for working class orders"
     );
-    Ok(())
+    Ok(ClassBudget {
+        lots: requested,
+        debit: required
+            .checked_sub(held_collateral)
+            .context("derivative debit overflow")?,
+        remaining: (available - proposed).min(aggregate.as_decimal() - required),
+    })
 }
 
 // The group reservation includes a commission allowance for every order.
@@ -4380,6 +4477,122 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(InstrumentFamily::Future, true)]
+    #[case(InstrumentFamily::Future, false)]
+    #[case(InstrumentFamily::Option, false)]
+    fn sandbox_derivative_profile_checks_list_units_debit_and_free_balance(
+        #[case] family: InstrumentFamily,
+        #[case] short: bool,
+    ) {
+        use crate::production_risk::{CashPositionLimits, ProductionDerivativeRisk};
+        let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
+        verified.manifest.family = family;
+        verified.source["instrument"]["shortEnabledFlag"] = true.into();
+        let future = family == InstrumentFamily::Future;
+        terms.money.quotation = if future {
+            QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            }
+        } else {
+            QuoteConvention::CurrencyPerUnit
+        };
+        let (mut profile, _, now) = crate::production_risk::tests::setup();
+        let strategy = profile.strategy_id;
+        let id = verified.manifest.mapping.instrument;
+        profile.limits = HashMap::from([(
+            id,
+            CashPositionLimits {
+                max_order_units: 1,
+                max_position_units: 3,
+            },
+        )]);
+        let make = |name| {
+            let mut leg = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(name),
+                &verified,
+                &terms,
+                if short {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                },
+                OrderInstruction::LimitDay,
+                Decimal::ONE,
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            leg.short_strategy = short.then_some(strategy);
+            leg
+        };
+        let first = make("one");
+        let tail = [make("two")];
+        let held = if short { -Decimal::ONE } else { Decimal::ONE };
+        let locked = if future {
+            Decimal::from(150)
+        } else {
+            Decimal::ZERO
+        };
+        let debit = if future {
+            Decimal::new(3025, 1)
+        } else {
+            Decimal::new(2001, 1)
+        };
+        let rub = |value| Money::from_decimal_exact(value, Currency::RUB()).unwrap();
+        let free = debit + Decimal::TEN;
+        let balances =
+            [AccountBalance::new_checked(rub(free + locked), rub(locked), rub(free)).unwrap()];
+        let dir = tempfile::tempdir().unwrap();
+        let journal =
+            crate::order_journal::OrderJournal::create(&dir.path().join("risk.journal"), "account")
+                .unwrap();
+        let funding = ClassFunding {
+            delivery_scope: None,
+            max_short_lots: short.then_some(3),
+            balances: &balances,
+            holdings: held,
+            margin_per_lot: future.then_some(locked),
+            futures_surcharge: Decimal::ZERO,
+            working_surcharge: Decimal::ZERO,
+        };
+        let budget =
+            verify_pending_cash(&journal, None, &first, &verified, &terms, &funding, &tail)
+                .unwrap();
+        assert_eq!(budget.debit, debit);
+        assert_eq!(budget.remaining, Decimal::TEN);
+        let mut risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: if short {
+                HashMap::from([(id, 3)])
+            } else {
+                HashMap::new()
+            },
+            max_batch_debit_rub_nanos: crate::execution::money_nanos(rub(debit)).unwrap(),
+            min_free_rub_nanos: 10_000_000_000,
+        };
+        risk.validate("account", strategy, std::slice::from_ref(&verified), now)
+            .unwrap();
+        let check =
+            |risk: &ProductionDerivativeRisk| budget.check_profile(risk, &first, &tail, held);
+        check(&risk).unwrap();
+        risk.max_batch_debit_rub_nanos -= 1;
+        assert!(check(&risk).is_err());
+        risk.max_batch_debit_rub_nanos += 1;
+        risk.min_free_rub_nanos += 1;
+        assert!(check(&risk).is_err());
+        risk.min_free_rub_nanos -= 1;
+        if short {
+            risk.max_short_units.insert(id, 2);
+        } else {
+            risk.profile.limits.get_mut(&id).unwrap().max_position_units = 2;
+        }
+        assert!(check(&risk).is_err());
+    }
+
+    #[rstest::rstest]
     fn short_futures_cap_cash_and_cover_include_the_entire_list() {
         use nautilus_model::{identifiers::StrategyId, types::Money};
 
@@ -4615,7 +4828,10 @@ mod tests {
         let original = prepare("first");
         let target = original.request_id();
         journal.admit_submit(original).unwrap();
-        check(&journal, Some(target), Decimal::from(100), &[]).unwrap();
+        let replacement = check(&journal, Some(target), Decimal::from(100), &[]).unwrap();
+        assert_eq!(replacement.lots, 1);
+        assert_eq!(replacement.debit, Decimal::new(25125, 2));
+        assert_eq!(replacement.remaining, Decimal::ZERO);
         assert!(check(&journal, Some(target), Decimal::from(100) - nano, &[]).is_err());
     }
 

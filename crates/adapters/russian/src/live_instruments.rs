@@ -508,7 +508,9 @@ fn margin_ratio(
         .round_dp_with_strategy(9, RoundingStrategy::ToPositiveInfinity))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum DefinitionPurpose {
+    Reconciliation { max_age_ns: u64 },
     Data,
     Execution { max_age_ns: u64 },
 }
@@ -523,9 +525,14 @@ impl DefinitionPurpose {
             (_, FuturesMark::Close(_, at) | FuturesMark::Bid(_, at)) if at > now => {
                 anyhow::bail!(ClientConnectionIssue::FutureDatedReference)
             }
-            (Self::Data, FuturesMark::Close(price, at)) => Ok(("close", price, at)),
+            (Self::Data | Self::Reconciliation { .. }, FuturesMark::Close(price, at)) => {
+                Ok(("close", price, at))
+            }
             (Self::Data, FuturesMark::Bid(price, at)) => Ok(("bid", price, at)),
-            (Self::Execution { max_age_ns }, FuturesMark::Bid(price, at)) => {
+            (
+                Self::Execution { max_age_ns } | Self::Reconciliation { max_age_ns },
+                FuturesMark::Bid(price, at),
+            ) => {
                 let age_ns = now.as_u64() - at.as_u64();
                 anyhow::ensure!(
                     age_ns <= max_age_ns,
@@ -547,7 +554,7 @@ pub(crate) async fn current_definition(
     purpose: DefinitionPurpose,
 ) -> anyhow::Result<MarketDefinition> {
     if verified.manifest.family == InstrumentFamily::Bond
-        && matches!(purpose, DefinitionPurpose::Execution { .. })
+        && !matches!(purpose, DefinitionPurpose::Data)
     {
         return Ok(MarketDefinition {
             instrument: spot_instrument(verified, Currency::RUB(), Some(book))?,
@@ -641,6 +648,37 @@ mod tests {
             changed[field] = Value::Null;
             assert!(verified_futures_margin(&changed, &verified).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn stopped_reconciliation_accepts_a_close_but_rejects_stale_bids_and_future_marks() {
+        let purpose = DefinitionPurpose::Reconciliation { max_age_ns: 10 };
+        let now = UnixNanos::from(100_u64);
+        let price = Price::from("12.34");
+        let prior = UnixNanos::from(89_u64);
+        let later = UnixNanos::from(101_u64);
+        assert_eq!(
+            purpose
+                .reference(FuturesMark::Close(price, prior), now)
+                .unwrap(),
+            ("close", price, prior),
+        );
+        assert!(
+            purpose
+                .reference(FuturesMark::Bid(price, prior), now)
+                .is_err()
+        );
+        assert!(
+            purpose
+                .reference(FuturesMark::Close(price, later), now)
+                .is_err()
+        );
+        assert!(
+            purpose
+                .reference(FuturesMark::Bid(price, later), now)
+                .is_err()
+        );
+        assert!(purpose.reference(FuturesMark::Bid(price, now), now).is_ok());
     }
 
     #[rstest::rstest]

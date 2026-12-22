@@ -50,7 +50,7 @@ impl ClassScope {
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
-                scope.refresh_listings(&client).await?;
+                scope.refresh_reconciliation_listings(&client).await?;
                 let (current, cut, mut reports) = scope
                     .verified_observer_opening(&client, owner, &selected)
                     .await?;
@@ -203,7 +203,7 @@ impl TBankSandboxExecutionConfig {
             Duration::from_nanos(scope.max_age_ns),
             Box::pin(async {
                 if !retained {
-                    scope.refresh_listings(&client).await?;
+                    scope.refresh_reconciliation_listings(&client).await?;
                 }
                 let access = owner.account_access().await?;
                 anyhow::ensure!(
@@ -395,7 +395,7 @@ impl TBankProductionExecutionConfig {
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
-                scope.refresh_listings(&client).await?;
+                scope.refresh_reconciliation_listings(&client).await?;
                 scope.reconcile_observer_opening(&client, &mut owner).await
             }),
         )
@@ -427,7 +427,7 @@ impl TBankProductionExecutionConfig {
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
-                scope.refresh_listings(&client).await?;
+                scope.refresh_reconciliation_listings(&client).await?;
                 let cut = scope
                     .reconcile(&client, &mut owner, account, ClassRefresh::Full)
                     .await?;

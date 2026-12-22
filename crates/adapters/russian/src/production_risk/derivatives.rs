@@ -1,4 +1,4 @@
-//! Operator limits for one production derivative preview, independent of execution consent.
+//! Operator limits shared by sandbox execution and production derivative previews.
 
 use super::{
     AccountObservation, Context, Deserialize, HashMap, InstrumentId, ProductionCashRisk,
@@ -30,8 +30,17 @@ impl ProductionDerivativeRisk {
         listings: &[VerifiedInstrument],
         now: UnixNanos,
     ) -> anyhow::Result<()> {
+        self.profile.check_day(now)?;
+        self.validate_scope(account, strategy, listings)
+    }
+
+    pub(crate) fn validate_scope(
+        &self,
+        account: &str,
+        strategy: StrategyId,
+        listings: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
         let profile = &self.profile;
-        profile.check_day(now)?;
         anyhow::ensure!(
             account == profile.broker_account
                 && strategy == profile.strategy_id
@@ -72,31 +81,39 @@ impl ProductionDerivativeRisk {
         Ok(())
     }
 
+    pub(crate) fn check_position(
+        &self,
+        id: InstrumentId,
+        max_order_units: u64,
+        projected: i64,
+    ) -> anyhow::Result<()> {
+        let limits = self
+            .profile
+            .limits
+            .get(&id)
+            .context("contract outside derivative profile")?;
+        let short = self.max_short_units.get(&id).copied().unwrap_or(0);
+        anyhow::ensure!(
+            max_order_units > 0
+                && max_order_units <= u64::try_from(limits.max_order_units)?
+                && projected <= limits.max_position_units
+                && projected >= short.checked_neg().context("short limit overflow")?,
+            "derivative order or position exceeds profile"
+        );
+        Ok(())
+    }
+
     pub(crate) fn check_batch(&self, previews: &[DerivativeOrderPreview]) -> anyhow::Result<i128> {
         anyhow::ensure!(!previews.is_empty(), "empty derivative risk batch");
         let mut debit = 0_i128;
         let mut fees = 0_i128;
 
         for row in previews {
-            let limits = self
-                .profile
-                .limits
-                .get(&row.instrument_id)
-                .context("contract outside derivative profile")?;
-            let units = row.projected_units.abs_diff(row.position_units);
-            let short = self
-                .max_short_units
-                .get(&row.instrument_id)
-                .copied()
-                .unwrap_or(0);
-            anyhow::ensure!(
-                units > 0
-                    && units <= u64::try_from(limits.max_order_units)?
-                    && row.projected_units <= limits.max_position_units
-                    && row.projected_units
-                        >= short.checked_neg().context("short limit overflow")?,
-                "derivative order or position exceeds profile"
-            );
+            self.check_position(
+                row.instrument_id,
+                row.projected_units.abs_diff(row.position_units),
+                row.projected_units,
+            )?;
             let cost = money_nanos(row.required_cash)?;
             let fee = money_nanos(row.commission)?;
             debit = debit

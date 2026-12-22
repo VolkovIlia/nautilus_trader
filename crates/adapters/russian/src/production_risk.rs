@@ -325,7 +325,7 @@ impl ProductionCashRisk {
         Ok(())
     }
 
-    fn check_day(&self, at: UnixNanos) -> anyhow::Result<()> {
+    pub(crate) fn check_day(&self, at: UnixNanos) -> anyhow::Result<()> {
         let start = self.day_start_secs;
         anyhow::ensure!(
             start % 86_400 == 21 * 3600

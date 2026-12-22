@@ -3594,6 +3594,7 @@ impl PyTBankSandboxAccount {
     from_py_object
 )]
 pub struct TBankSandboxExecutionClientConfig {
+    derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     max_list_age_ns: Option<u64>,
     derivative_recovery: bool,
     require_exchange_session: bool,
@@ -3624,6 +3625,7 @@ impl TBankSandboxExecutionClientConfig {
         let config = Self {
             max_list_age_ns,
             derivative_recovery: false,
+            derivative_risk: None,
             require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
             max_reprice_book_age_ns,
             max_short_lots,
@@ -3660,6 +3662,31 @@ impl TBankSandboxExecutionClientConfig {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl TBankSandboxExecutionClientConfig {
+    /// Return a new sandbox configuration enforcing a daily derivative risk profile.
+    /// The profile owns short limits and requires an exchange session.
+    fn with_derivative_risk(&self, risk_profile_json: &str) -> PyResult<Self> {
+        if self.derivative_recovery
+            || self.max_short_lots.is_some()
+            || self.max_reprice_book_age_ns.is_some()
+            || self.derivative_risk.is_some()
+        {
+            return Err(to_pyvalue_err("incompatible sandbox derivative policy"));
+        }
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(to_pyvalue_err)?;
+        let policy = self
+            .settlement_config()
+            .with_derivative_risk(risk.clone())
+            .map_err(to_pyvalue_err)?;
+        let mut config = self.clone();
+        config.max_short_lots = policy.max_short_lots;
+        config.derivative_risk = Some(risk);
+        config.require_exchange_session = true;
+        Ok(config)
+    }
+
     /// Dispatch deadline for an entire order list. None uses the observation age.
     #[getter]
     fn max_list_age_ns(&self) -> Option<u64> {
@@ -3835,6 +3862,7 @@ impl TBankSandboxExecutionClientConfig {
         .0;
         Ok(Self {
             derivative_recovery: true,
+            derivative_risk: None,
             max_list_age_ns: None,
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
@@ -4982,6 +5010,8 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
                 let execution: Box<dyn ClientConfig> = if config.derivative_recovery {
                     Box::new(TBankSandboxDerivativeRecoveryConfig(base))
+                } else if let Some(risk) = config.derivative_risk {
+                    Box::new(base.with_derivative_risk(risk).map_err(to_pyvalue_err)?)
                 } else if let Some(limit) = config.max_short_lots {
                     let policy = base
                         .with_futures_short_limit(limit)

@@ -3958,6 +3958,10 @@ Rust exposes `TBankSandboxExecutionConfig::refresh_derivative_state`.
 The query refreshes the current contract and uses the same opening
 checks and reconciliation as LiveNode. It can record a verified opening
 balance, broker observations and settlements. It sends no trading commands.
+When the futures book is empty, stopped sandbox and production reconciliation
+can verify a current contract using the broker's timestamped close. These
+temporary definitions never enter the execution cache. LiveNode and the
+profiled production order preview still require a fresh bid.
 Keep the original native cache for resuming a strategy with local orders.
 
 For a current account reconciliation after delisting, stop the node and
@@ -4414,6 +4418,32 @@ estimate. No trading permissions or risk settings persist after the call.
 This check requires a reconciled opening journal. A funded account without
 trades can establish its opening from verified transfers as described below.
 An empty journal alone provides no evidence of funding.
+
+To apply the same limits to sandbox execution, select one future or
+premium option and bind the profile before registering the client.
+
+```python
+guarded = sandbox_config.with_derivative_risk(json.dumps(derivative_risk))
+builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), guarded)
+```
+
+Rust exposes `TBankSandboxExecutionConfig::with_derivative_risk`. Python
+returns a new configuration. Use the sandbox broker account and the
+strategy ID that will submit the orders. This policy requires exchange
+trading and supplies its own short limits. It cannot be combined with a
+separate `max_short_lots` setting or a settlement-only recovery config.
+
+The client checks the Moscow day and strategy for submissions and
+replacements. The per-order cap applies to each proposed leg. The position
+limit includes holdings, remaining lots on working orders and the pending
+list. The debit cap covers proposed and outstanding reservations including
+commission allowances. Existing position collateral reduces available
+funds without consuming the new order budget. Only the replaced order can
+release its reservation. The daily equity floor includes broker commissions
+on outstanding and proposed lots. Both portfolio observations exclude
+confirmed same-day opening deposits from performance. Recovery and
+cancellation remain available when the profile expires. The policy
+does not enable production derivative submission.
 
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing

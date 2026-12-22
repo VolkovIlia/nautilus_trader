@@ -312,7 +312,14 @@ impl ClassRefresh {
     }
 }
 
+pub(crate) struct SandboxRiskCut {
+    pub before: AccountObservation,
+    pub after: AccountObservation,
+    pub deposits: Vec<crate::history_recovery::CashTransferPosting>,
+}
+
 pub(crate) struct ClassCut {
+    pub sandbox_risk: Option<Box<SandboxRiskCut>>,
     pub production_inventory: Option<Box<AccountObservation>>,
     pub opening: Vec<ExecutionFillFact>,
     pub opening_at: UnixNanos,
@@ -877,6 +884,7 @@ impl ClassScope {
             "invalid delivery opening observation"
         );
         Ok(ClassCut {
+            sandbox_risk: None,
             production_inventory: None,
             opening: baseline.opening_execution_facts(account, instruments)?,
             opening_at: baseline.as_of,
@@ -1129,6 +1137,7 @@ impl ClassScope {
             .min();
         let mut posted_cash = 0_i128;
         let mut deposit_cash = Decimal::ZERO;
+        let mut deposits = Vec::new();
         let mut evidence = BTreeMap::new();
         let mut delivery = None;
 
@@ -1145,6 +1154,19 @@ impl ClassScope {
                         && amount > Decimal::ZERO,
                     "invalid opening deposit"
                 );
+
+                if owner.derivative_risk.is_some() {
+                    let at = lifecycle::timestamp(&row["date"])?;
+                    anyhow::ensure!(
+                        at >= opened_at && amount.scale() == 9,
+                        "invalid derivative deposit"
+                    );
+                    deposits.push(crate::history_recovery::CashTransferPosting {
+                        operation_id: id.clone(),
+                        at,
+                        amount_nanos: amount.mantissa(),
+                    });
+                }
                 deposit_cash = deposit_cash
                     .checked_add(amount)
                     .context("class deposit overflow")?;
@@ -1398,7 +1420,18 @@ impl ClassScope {
             owner.retain_working_class_stages(request, stages)?;
         }
         owner.retain_class_settlements(settlements)?;
+        let started_at = before.positions_window.started_at;
+        let at = after.portfolio_window.received_at;
+        let futures_margin = after.futures_margin.clone();
+        let sandbox_risk = owner.derivative_risk.as_ref().map(|_| {
+            Box::new(SandboxRiskCut {
+                before,
+                after,
+                deposits,
+            })
+        });
         Ok(ClassCut {
+            sandbox_risk,
             production_inventory: None,
             opening,
             opening_at: baseline_at,
@@ -1411,12 +1444,12 @@ impl ClassScope {
                 .collect(),
             units,
             balances,
-            started_at: before.positions_window.started_at,
-            at: after.portfolio_window.received_at,
+            started_at,
+            at,
             delivery,
             evidence,
             opening_info: None,
-            futures_margin: after.futures_margin,
+            futures_margin,
         })
     }
 
@@ -3575,6 +3608,7 @@ mod tests {
         let credit =
             json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
         let mut cut = ClassCut {
+            sandbox_risk: None,
             production_inventory: None,
             opening: Vec::new(),
             opening_at: UnixNanos::default(),

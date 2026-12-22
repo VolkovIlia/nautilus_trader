@@ -517,6 +517,7 @@ impl ClassScope {
             );
         }
         let cut = ClassCut {
+            sandbox_risk: None,
             opening_info: None,
             futures_margin: audit.inventory.futures_margin.clone(),
             production_inventory: Some(Box::new(audit.inventory)),

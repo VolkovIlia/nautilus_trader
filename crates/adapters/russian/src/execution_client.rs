@@ -3007,7 +3007,8 @@ impl ClientConfig for TBankSandboxExecutionConfig {
 #[derive(Clone, Debug)]
 pub struct TBankSandboxOrderConfig {
     base: TBankSandboxExecutionConfig,
-    max_short_lots: Option<i64>,
+    derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
+    pub(crate) max_short_lots: Option<i64>,
     require_exchange_session: bool,
     max_reprice_book_age_ns: Option<u64>,
 }
@@ -3030,6 +3031,7 @@ impl TBankSandboxExecutionConfig {
     pub fn with_exchange_session(self) -> TBankSandboxOrderConfig {
         TBankSandboxOrderConfig {
             base: self,
+            derivative_risk: None,
             max_short_lots: None,
             require_exchange_session: true,
             max_reprice_book_age_ns: None,
@@ -3052,6 +3054,35 @@ impl TBankSandboxExecutionConfig {
         Ok(policy)
     }
 
+    /// Enforce daily strategy limits on one sandbox future or premium option.
+    /// Requires exchange trading. Expired profiles still permit recovery and cancellation.
+    ///
+    /// # Errors
+    /// Returns an error if the profile or instrument scope is inconsistent.
+    pub fn with_derivative_risk(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<TBankSandboxOrderConfig> {
+        let config = &self.reconciliation;
+        let [item] = config.instruments.as_slice() else {
+            anyhow::bail!("derivative profile requires one sandbox contract");
+        };
+        risk.validate_scope(
+            &config.broker_account,
+            risk.profile.strategy_id,
+            &config.instruments,
+        )?;
+        let limit = risk
+            .max_short_units
+            .get(&item.manifest.mapping.instrument)
+            .filter(|units| **units > 0)
+            .map(|units| units / i64::from(item.manifest.mapping.lot_size));
+        let mut policy = self.with_exchange_session();
+        policy.max_short_lots = limit;
+        policy.derivative_risk = Some(risk);
+        Ok(policy)
+    }
+
     /// Cap the combined held and outstanding short exposure in broker lots.
     ///
     /// # Errors
@@ -3063,6 +3094,7 @@ impl TBankSandboxExecutionConfig {
         validate_short_limit(&self.reconciliation, max_short_lots)?;
         Ok(TBankSandboxOrderConfig {
             base: self,
+            derivative_risk: None,
             max_short_lots: Some(max_short_lots),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
@@ -3250,6 +3282,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
             )?;
             return Ok(Box::new(client.with_order_policy(
                 policy.and_then(|p| p.max_short_lots),
+                policy.and_then(|p| p.derivative_risk.clone()),
                 require_exchange_session,
                 list_age_ns,
             )?));

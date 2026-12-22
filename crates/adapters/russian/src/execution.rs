@@ -133,6 +133,7 @@ fn opening_quantities(
 /// A local durable owner and sandbox transport. Never falls back to production.
 #[derive(Debug)]
 pub struct SandboxOrderClient {
+    pub(crate) derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     delivery_policy: DeliveryPolicy,
     pub(crate) require_exchange_session: bool,
     pub(crate) max_reprice_book_age_ns: Option<u64>,
@@ -370,6 +371,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
@@ -393,6 +395,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
@@ -427,6 +430,7 @@ impl SandboxOrderClient {
             client,
             risk,
             bonds: None,
+            derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
@@ -2937,6 +2941,12 @@ impl SandboxOrderClient {
             .then_some(())
             .context(crate::production_risk::AdmissionDenied::Stale)?;
 
+        if let Some(risk) = &self.derivative_risk {
+            risk.profile
+                .check_day(at)
+                .context(crate::production_risk::AdmissionDenied::Risk)?;
+        }
+
         if self.client.environment() == Environment::Production {
             let evidence = admission.context("missing production admission snapshot")?;
             match (order.list_submission(), evidence.list) {
@@ -3395,6 +3405,10 @@ impl SandboxOrderClient {
                 && revised.production_bond_nominal().is_none(),
             "replacement requires a scoped sandbox owner"
         );
+
+        if let Some(risk) = &self.derivative_risk {
+            risk.profile.check_day(now())?;
+        }
         let original = self
             .journal
             .order(target)

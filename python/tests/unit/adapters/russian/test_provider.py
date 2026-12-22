@@ -7854,6 +7854,86 @@ def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
     ).require_exchange_session
 
 
+@pytest.mark.parametrize("family", ["future", "option"])
+def test_sandbox_derivative_profile_is_bound_to_the_factory(
+    family: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Bind an expired profile for recovery without installing it on the original config.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    row = (
+        _future_listing("TYPE_SECURITY", "SBER")
+        if family == "future"
+        else _premium_option_listing()
+    )
+    row["firstTradeDate"] = "1970-01-01T00:00:01Z"
+    row["lastTradeDate"] = "1970-12-30T00:00:00Z"
+    source = json.dumps(row).encode()
+    manifest, terms = cycle["native_metadata"](source, family)
+    terms["available_at"] = terms["effective_from"] = 2_000_000_000
+    metadata = json.dumps([terms])
+    path = tmp_path / "profile.journal"
+    retained = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+        "demo-42",
+        "test-token",
+        path,
+        json.dumps(manifest),
+        metadata,
+        source,
+    )
+    args = ("demo-42", "test-token", path, retained.instruments, metadata)
+    config = TBankSandboxExecutionClientConfig(*args)
+    instrument = manifest["mapping"]["instrument"]
+    lot = manifest["mapping"]["lot_size"]
+
+    profile = {
+        "broker_account": "demo-42",
+        "strategy_id": "TEST-001",
+        "day_start_secs": 75600,
+        "opening_equity_rub_nanos": 1000,
+        "max_daily_loss_rub_nanos": 100,
+        "limits": {instrument: {"max_order_units": lot, "max_position_units": 3 * lot}},
+    }
+
+    limits = {
+        "profile": profile,
+        "max_short_units": {instrument: 2 * lot} if family == "future" else {},
+        "max_batch_debit_rub_nanos": 500,
+        "min_free_rub_nanos": 1,
+    }
+
+    encoded = json.dumps(limits)
+    with pytest.raises(ValueError, match="incompatible sandbox"):
+        retained.with_derivative_risk(encoded)
+    with pytest.raises(ValueError, match="routing"):
+        config.with_derivative_risk(
+            json.dumps(limits | {"profile": profile | {"broker_account": "other"}}),
+        )
+
+    if family == "option":
+        with pytest.raises(ValueError, match="position limits"):
+            config.with_derivative_risk(json.dumps(limits | {"max_short_units": {instrument: lot}}))
+    else:
+        with pytest.raises(ValueError, match="incompatible sandbox"):
+            TBankSandboxExecutionClientConfig(*args, max_short_lots=1).with_derivative_risk(encoded)
+
+    bound = config.with_derivative_risk(encoded)
+    assert bound.require_exchange_session
+    assert bound.max_short_lots == (2 if family == "future" else None)
+    assert config.max_short_lots is None
+    assert not config.require_exchange_session
+    with pytest.raises(ValueError, match="incompatible sandbox"):
+        bound.with_derivative_risk(encoded)
+    bound.create_journal()
+    builder = LiveNode.builder("RISK", TraderId("TESTER-042"), Environment.SANDBOX)
+    node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), bound).build()
+    node.dispose()
+
+
 @pytest.mark.parametrize("require_exchange_session", [False, True])
 def test_sandbox_futures_short_limit_is_explicit_and_scoped(
     require_exchange_session: bool,
