@@ -4632,6 +4632,56 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Check a derivative batch against an explicit daily profile and the opening journal.
+    /// The node must be stopped. No order is sent and the profile is not installed.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_orders<'py>(
+        &self,
+        py: Python<'py>,
+        strategy_id: StrategyId,
+        requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+        risk_profile_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(to_pyvalue_err)?;
+        let config = self.execution.clone();
+        let requests = requests
+            .into_iter()
+            .map(|(instrument_id, side, lots, price)| {
+                let item = config
+                    .reconciliation
+                    .instruments
+                    .iter()
+                    .find(|row| row.manifest.mapping.instrument == instrument_id)
+                    .ok_or_else(|| to_pyvalue_err("instrument outside derivative inventory"))?;
+                let funding = item
+                    .manifest
+                    .family
+                    .derivative_funding()
+                    .map_err(to_pyvalue_err)?;
+                Ok(ProductionOrderPreviewRequest {
+                    instrument_id,
+                    side,
+                    lots,
+                    price: price.as_decimal(),
+                    funding,
+                })
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_derivative_orders(strategy_id, &requests, &risk)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Reconcile a production derivative account with the node stopped.
     /// Returns account state and a point-in-time mass status without trade history.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]

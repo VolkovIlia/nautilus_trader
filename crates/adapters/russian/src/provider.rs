@@ -1392,7 +1392,7 @@ impl TBankInstrumentUniverse {
 
     // Explicit manifests lack the catalog's contract details. Keep the first
     // successful live selection across client clones, never across archives.
-    fn retain_live_details<'a>(
+    pub(crate) fn retain_live_details<'a>(
         &self,
         items: impl IntoIterator<Item = &'a VerifiedInstrument>,
     ) -> anyhow::Result<()> {

@@ -54,9 +54,15 @@ struct Estimate {
 
 impl TBankInstrumentUniverse {
     pub(crate) fn derivative_funding(&self, id: InstrumentId) -> anyhow::Result<OrderFunding> {
-        match self.manifest(&id)?.family {
-            InstrumentFamily::Future => Ok(OrderFunding::Margin),
-            InstrumentFamily::Option => Ok(OrderFunding::OwnFunds),
+        self.manifest(&id)?.family.derivative_funding()
+    }
+}
+
+impl InstrumentFamily {
+    pub(crate) fn derivative_funding(self) -> anyhow::Result<OrderFunding> {
+        match self {
+            Self::Future => Ok(OrderFunding::Margin),
+            Self::Option => Ok(OrderFunding::OwnFunds),
             _ => anyhow::bail!("expected a future or option"),
         }
     }
@@ -167,6 +173,23 @@ impl TBankClient {
         requests: &[ProductionOrderPreviewRequest],
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<DerivativeOrderPreview>> {
+        let (previews, _, _) = self
+            .derivative_preview_cut(account, provider, requests, max_age_ns)
+            .await?;
+        Ok(previews)
+    }
+
+    pub(crate) async fn derivative_preview_cut(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+    ) -> anyhow::Result<(
+        Vec<DerivativeOrderPreview>,
+        crate::accounts::AccountObservation,
+        crate::accounts::AccountObservation,
+    )> {
         let account_id = self.scoped_account(account)?;
         provider.check_position_scope()?;
         provider.check_derivative_inventory()?;
@@ -332,7 +355,7 @@ impl TBankClient {
                     observed_at: end,
                 });
             }
-            Ok(previews)
+            Ok((previews, before, after))
         })
         .await
         .context("derivative preview timed out")?

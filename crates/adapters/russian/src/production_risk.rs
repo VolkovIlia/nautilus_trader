@@ -1,8 +1,11 @@
-//! Operator-supplied admission limits for the unleveraged production cash route.
+//! Operator-supplied cash admission and derivative preview limits.
+
+mod derivatives;
 
 use std::{borrow::Cow, collections::HashMap, fmt::Display};
 
 use anyhow::Context;
+pub use derivatives::ProductionDerivativeRisk;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,

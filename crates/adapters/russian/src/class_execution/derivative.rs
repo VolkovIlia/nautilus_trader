@@ -1,5 +1,7 @@
 //! Derivative observation uses the same broker cut as the live client.
 
+use nautilus_model::identifiers::StrategyId;
+
 use super::*;
 use crate::execution_client::{
     TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig,
@@ -298,6 +300,86 @@ impl TBankProductionExecutionConfig {
         let scope = self.derivative_scope()?;
         let owner = self.derivative_observer()?;
         scope.observer_order_reports(&owner, query, None).await
+    }
+
+    /// Price derivative limits under an operator profile with the node stopped.
+    /// Requires a reconciled opening journal. No orders are sent or authorized.
+    ///
+    /// # Errors
+    /// Returns an error if broker evidence conflicts with the journal, the account
+    /// changes during pricing or the batch exceeds an operator limit.
+    pub async fn preview_derivative_orders(
+        &self,
+        strategy: StrategyId,
+        requests: &[crate::production_cash::ProductionOrderPreviewRequest],
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        let mut scope = self.derivative_scope()?;
+        let account = &self.reconciliation.broker_account;
+        let started = clock();
+        risk.validate(account, strategy, scope.instruments(), started)?;
+        anyhow::ensure!(
+            requests
+                .iter()
+                .all(|request| risk.profile.limits.contains_key(&request.instrument_id)),
+            "contract outside derivative profile"
+        );
+        let provider = crate::provider::TBankInstrumentUniverse::new(
+            scope
+                .instruments()
+                .iter()
+                .map(|item| item.manifest.clone())
+                .collect(),
+            Arc::clone(&scope.book),
+        )?;
+        provider.retain_live_details(scope.instruments())?;
+        let owner = self.derivative_observer()?;
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified derivative opening required")?;
+        let (client, _) = owner.private_transport();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                let (previews, before, after) = client
+                    .derivative_preview_cut(account, &provider, requests, self.max_age_ns)
+                    .await?;
+                let fees = risk.check_batch(&previews)?;
+                scope.refresh_listings(&client).await?;
+                let (history, cut, _) = scope
+                    .verified_observer_opening(&client, &owner, &HashSet::new())
+                    .await?;
+                prior.verify_replay(&history)?;
+                anyhow::ensure!(
+                    prior.orders == history.orders,
+                    "derivative opening order identities changed"
+                );
+                let current = cut
+                    .production_inventory
+                    .as_deref()
+                    .context("missing production derivative inventory")?;
+                let end = clock();
+                anyhow::ensure!(
+                    started <= before.positions_window.started_at
+                        && end
+                            .as_u64()
+                            .checked_sub(started.as_u64())
+                            .is_some_and(|age| age <= self.max_age_ns),
+                    "stale derivative profile preview"
+                );
+                after.verify_convergence(current, end, self.max_age_ns, self.max_age_ns)?;
+                risk.check_observations(
+                    &[&before, &after, current],
+                    history.transfers.as_deref(),
+                    fees,
+                    end,
+                )?;
+                Ok(previews)
+            }),
+        )
+        .await
+        .context("production derivative profile preview timed out")?
     }
 
     /// Establish a verified securities and contract opening for a read-only observer.

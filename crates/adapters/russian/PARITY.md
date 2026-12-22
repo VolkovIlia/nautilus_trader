@@ -4379,6 +4379,41 @@ execution or predict fills. Check `exchange_limit_orders` separately for
 each listing. The sandbox execution client can require additional cash
 for its commission allowance.
 
+For a production account with a verified opening history, use the execution
+configuration to check the same batch against operator limits. Stop the
+node first. The configuration acquires the journal lock, checks the
+opening fills and cash postings against broker history and releases the
+lock without submitting or recording any orders.
+
+```python
+estimates = await execution.preview_derivative_orders(
+    strategy_id,
+    requests,
+    json.dumps(derivative_risk),
+)
+```
+
+The Rust method is `TBankProductionExecutionConfig::preview_derivative_orders`.
+Its final argument is a `ProductionDerivativeRisk` reference. Python accepts
+the following fields in the JSON object. All four fields are required.
+
+| Field                       | Meaning                                                                                                                                             |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profile`                   | Account, strategy, Moscow day, opening equity, loss limit and instrument limits in the `ProductionCashRisk` format. Only derivatives may be listed. |
+| `max_short_units`           | Map from futures instrument ID to maximum short position in native units. An empty map prohibits short positions.                                   |
+| `max_batch_debit_rub_nanos` | Positive maximum sum of estimated debits, including commissions.                                                                                    |
+| `min_free_rub_nanos`        | Nonnegative minimum remaining free cash after each debit.                                                                                           |
+
+Use whole lots expressed in native units for the order and position
+limits. The profile's `max_position_units` caps the projected long position.
+The loss check uses reported RUB portfolio value before and after pricing
+and during final reconciliation. It removes net external transfers since
+Moscow midnight and deducts all proposed commissions at each observation.
+Reaching the daily loss limit fails the check. The result is a read-only
+estimate. No trading permissions or risk settings persist after the call.
+This check requires an existing opening journal with verified executions.
+A new account without trade history can use the history client estimate.
+
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
 commission allowance for each leg, even when the quoted fee is smaller.
