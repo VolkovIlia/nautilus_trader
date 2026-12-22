@@ -544,6 +544,7 @@ mod tests {
             cash_nanos: 0,
             positions: HashMap::new(),
             executions: vec![HistoricalSpotExecution {
+                contract: None,
                 bond_cash: None,
                 operation_id: "operation-1".into(),
                 instrument_id: instrument.manifest.mapping.instrument,

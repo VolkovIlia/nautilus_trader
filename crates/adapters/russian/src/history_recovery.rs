@@ -1,6 +1,7 @@
 //! Reconstruct inventory from broker executions and cash movements.
 
 mod clearing;
+mod settlement;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -27,6 +28,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use settlement::ContractSettlement;
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -57,6 +59,8 @@ pub struct HistoricalSpotExecution {
     pub trades: Vec<HistoricalSpotTrade>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) bond_cash: Option<BondTradeCash>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) contract: Option<Box<ContractSettlement>>,
 }
 
 struct ContractGrid {
@@ -446,7 +450,7 @@ impl ReconciledSpotHistory {
                 && self.as_of <= next.as_of
                 && self.cash_nanos == next.cash_nanos
                 && self.positions == next.positions
-                && self.executions == next.executions
+                && self.same_executions(next)
                 && self.contract_postings == next.contract_postings
                 && self.bond_coupons == next.bond_coupons
                 && self.dividends == next.dividends
@@ -661,6 +665,7 @@ impl ReconciledSpotHistory {
                 "transfer predates account opening or conflicts with an order"
             );
         }
+        self.validate_contract_operations()?;
         let mut venues = HashSet::new();
         let mut requests = HashSet::new();
         let mut trades = HashSet::new();
@@ -781,6 +786,8 @@ impl ReconciledSpotHistory {
             fact.validate()?;
             facts.push((fact, order.order_type));
         }
+
+        self.verify_contract_payments()?;
         Ok(facts)
     }
 
@@ -925,6 +932,7 @@ impl ReconciledSpotHistory {
                 );
                 Ok(OpeningPrecision::verified(item))
             })?;
+            self.verify_contract_listings(instruments)?;
             let mut last = HashMap::new();
             let mut quantities = HashMap::<_, Decimal>::new();
 
@@ -1048,6 +1056,12 @@ impl ReconciledSpotHistory {
                 },
             })
         })?;
+
+        for execution in &self.executions {
+            if let Some(contract) = &execution.contract {
+                contract.verify_native(&instruments[&execution.instrument_id])?;
+            }
+        }
         self.materialize_positions(account_id, trader_id, instruments, facts)
     }
 
@@ -1244,6 +1258,7 @@ fn verify_order_totals(
     {
         crate::reports::verify_production_fund_commission_waiver(&raw)?;
     }
+    let contract_fok = contracts.is_some() && raw["timeInForce"] == "TIME_IN_FORCE_FILL_OR_KILL";
     let order: OrderState = serde_json::from_value(raw)?;
     let direction = match execution.side {
         OrderSide::Buy => "ORDER_DIRECTION_BUY",
@@ -1303,6 +1318,10 @@ fn verify_order_totals(
     anyhow::ensure!(
         lots > 0
             && requested >= lots
+            && (!contract_fok || lots == requested)
+            && (contracts.is_none()
+                || order.execution_report_status != "EXECUTION_REPORT_STATUS_CANCELLED"
+                || lots < requested)
             && (order.execution_report_status != "EXECUTION_REPORT_STATUS_FILL"
                 || lots == requested)
             && (order.execution_report_status != "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
@@ -1717,10 +1736,11 @@ impl ContractHistory<'_> {
         &self,
         history: &ReconciledSpotHistory,
     ) -> anyhow::Result<Vec<FillReport>> {
-        history
-            .opening_facts(self.account, |execution| {
-                Ok(OpeningPrecision::verified(self.listing(execution)?))
-            })?
+        let facts = history.opening_facts(self.account, |execution| {
+            Ok(OpeningPrecision::verified(self.listing(execution)?))
+        })?;
+        history.verify_contract_listings(self.instruments)?;
+        facts
             .into_iter()
             .map(|(fact, _)| fact.into_final_report())
             .collect()
@@ -1980,7 +2000,12 @@ fn spot_ledger(
                     .parent_operation_id
                     .filter(|id| !id.is_empty())
                     .context("fee parent missing")?;
-                let debit = (payment, operation.instrument_uid, operation.position_uid);
+                let debit = (
+                    payment,
+                    operation.instrument_uid,
+                    operation.position_uid,
+                    Some(operation.id),
+                );
                 anyhow::ensure!(
                     payment < 0 && fees.insert(parent, debit).is_none(),
                     "invalid or duplicate history fee"
@@ -2135,6 +2160,17 @@ fn spot_ledger(
             .context("historical position overflow")?;
         trades.sort_unstable_by_key(|trade| (trade.at, trade.id));
         executions.push(HistoricalSpotExecution {
+            contract: if let Some(book) = contract.filter(|_| production) {
+                Some(Box::new(ContractSettlement::capture(
+                    verified,
+                    book,
+                    trades[0].at,
+                    requested,
+                    payment,
+                )?))
+            } else {
+                None
+            },
             operation_id: operation.id,
             instrument_id,
             side,
@@ -2144,8 +2180,12 @@ fn spot_ledger(
         });
     }
 
-    for execution in &executions {
-        let (payment, uid, position) = fees.remove(&execution.operation_id).unwrap_or_default();
+    for execution in &mut executions {
+        let (payment, uid, position, fee_id) =
+            fees.remove(&execution.operation_id).unwrap_or_default();
+        if let Some(contract) = &mut execution.contract {
+            contract.fee_id = fee_id;
+        }
         let manifest = by_id[&execution.instrument_id];
         anyhow::ensure!(
             uid.as_deref()
@@ -2417,6 +2457,7 @@ mod tests {
         let (instrument, _) = crate::orders::tests::fixture();
         let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
         let execution = HistoricalSpotExecution {
+            contract: None,
             bond_cash: None,
             operation_id: "opening".into(),
             instrument_id: instrument.manifest.mapping.instrument,
@@ -2490,6 +2531,7 @@ mod tests {
         let venue = VenueOrderId::from("partial-order");
         let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
         let execution = HistoricalSpotExecution {
+            contract: None,
             bond_cash: None,
             operation_id: venue.to_string(),
             instrument_id,
@@ -2743,6 +2785,15 @@ mod tests {
                 at: UnixNanos::from(later.as_u64() + 1),
                 amount_nanos: 1,
             });
+        let mut conflict = funded.clone();
+        conflict
+            .transfers
+            .as_mut()
+            .unwrap()
+            .last_mut()
+            .unwrap()
+            .operation_id = history.contract_fee_ids().next().unwrap().clone();
+        assert!(journal.retain_rest_spot_baseline(conflict).is_err());
         journal.retain_rest_spot_baseline(funded.clone()).unwrap();
         drop(journal);
         let postings = OrderJournal::read_variation_margin(&path, "account", id).unwrap();
@@ -2928,6 +2979,7 @@ mod tests {
         assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
         check_mixed_contract_history(&scope, end, rows.clone(), &history, order.clone());
         check_contract_fill_grid(&scope, &history);
+        check_settlement_restart(&scope, &history, &rows);
         if family == InstrumentFamily::Option {
             check_native_option_grid(&item, scope.account, &history);
         }
@@ -2947,6 +2999,78 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_settlement_restart(
+        scope: &ContractHistory<'_>,
+        history: &ReconciledSpotHistory,
+        rows: &[Value],
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let id = history.executions[0].instrument_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settlement.journal");
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        let mut serialized = serde_json::to_value(history).unwrap();
+        serialized["executions"][0]["contract"]["payment_nanos"] = json!(1);
+        let invalid = serde_json::from_value(serialized).unwrap();
+        assert!(journal.retain_rest_spot_baseline(invalid).is_err());
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let initial = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(id)).unwrap();
+        let retained = journal.rest_spot_baseline().unwrap().clone();
+        assert_eq!(retained.executions, history.executions);
+
+        if scope.instruments[0].manifest.family == InstrumentFamily::Future {
+            let at = retained.executions[0].trades[0].at;
+            let mut terms = scope.book.resolve(id, at, at).unwrap().clone();
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(26, 2),
+            };
+            let book = TermsBook::new(vec![terms]).unwrap();
+            let revised = ContractHistory {
+                book: &book,
+                ..*scope
+            };
+            let mut changed = rows.to_vec();
+            changed[1]["payment"]["units"] = json!("-2600");
+            let fresh = revised.replay(history.as_of, changed).unwrap();
+            assert_eq!(fresh.cash_nanos, retained.cash_nanos);
+            assert!(retained.verify_replay(&fresh).is_err());
+        }
+        let mut changed_fee = rows.to_vec();
+        changed_fee[2]["id"] = json!("revised-fee");
+        let mut changed_qty = rows.to_vec();
+        changed_qty[1]["quantity"] = json!("20");
+        changed_qty[1]["quantityRest"] = json!("10");
+        for revised in [changed_fee, changed_qty] {
+            let mut fresh = scope.replay(history.as_of, revised).unwrap();
+            fresh.orders.clone_from(&history.orders);
+            assert_eq!(fresh.cash_nanos, retained.cash_nanos);
+            assert!(retained.verify_replay(&fresh).is_err());
+            assert!(journal.retain_rest_spot_baseline(fresh).is_err());
+        }
+        let mut changed = scope.instruments[0].clone();
+        changed.manifest.position_uid.push('2');
+        assert!(
+            history
+                .opening_execution_facts(scope.account, &[changed])
+                .is_err()
+        );
+        let mut legacy = history.clone();
+        legacy.executions[0].contract = None;
+        assert!(journal.retain_rest_spot_baseline(legacy.clone()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), initial);
+        drop(journal);
+
+        let path = dir.path().join("legacy.journal");
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        journal.retain_rest_spot_baseline(legacy).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(id)).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
     }
 
     fn check_native_option_grid(
@@ -2983,6 +3107,14 @@ mod tests {
             .ts_init(history.as_of)
             .build()
             .unwrap();
+        let mut wrong = option.clone();
+        wrong.multiplier = Quantity::from(6);
+        let mismatch = HashMap::from([(id, InstrumentAny::OptionContract(wrong))]);
+        assert!(
+            history
+                .native_positions_for_account(account, TraderId::from("TEST-001"), &mismatch)
+                .is_err()
+        );
         let native = HashMap::from([(id, InstrumentAny::OptionContract(option))]);
         let replay = |ledger: &ReconciledSpotHistory| {
             ledger.native_positions_for_account(account, TraderId::from("TEST-001"), &native)
@@ -3072,10 +3204,12 @@ mod tests {
         assert!(read(&row, &state).is_err());
         state["initialSecurityPrice"]["units"] = json!("10");
         state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        assert!(scope.verify(execution, &row, state.clone()).is_err());
         state["lotsRequested"] = json!("2");
         assert!(read(&row, &state).is_err());
         row["quantity"] = json!("20");
         row["quantityRest"] = json!("10");
+        assert!(scope.verify(execution, &row, state.clone()).is_err());
         assert!(read(&row, &state).is_err());
         state["timeInForce"] = json!("TIME_IN_FORCE_FILL_AND_KILL");
         let partial = read(&row, &state).unwrap();

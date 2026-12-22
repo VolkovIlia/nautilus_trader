@@ -982,6 +982,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(instrument, Decimal::from(quantity))]),
             executions: vec![HistoricalSpotExecution {
+                contract: None,
                 operation_id: "order".into(),
                 instrument_id: instrument,
                 side,
@@ -1484,6 +1485,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(other, Decimal::from(7))]),
             executions: vec![HistoricalSpotExecution {
+                contract: None,
                 operation_id: "order".into(),
                 instrument_id: other,
                 side: OrderSide::Buy,

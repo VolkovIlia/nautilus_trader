@@ -163,7 +163,7 @@ impl ReconciledSpotHistory {
                 && self.opened_at == next.opened_at
                 && self.as_of <= next.as_of
                 && self.positions == next.positions
-                && self.executions == next.executions
+                && self.same_executions(next)
                 && self.orders == next.orders
                 && prior.iter().all(|(id, row)| current.get(id) == Some(row)),
             "retained derivative executions or clearing evidence changed"
@@ -254,6 +254,7 @@ impl ContractCashUpdate {
             .orders
             .keys()
             .chain(postings.keys())
+            .chain(prior.contract_fee_ids())
             .chain(prior.dividends.iter().map(|row| &row.operation_id))
             .chain(prior.bond_coupons.iter().map(|row| &row.operation_id))
             .chain(transfers.iter().map(|row| &row.operation_id))

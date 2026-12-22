@@ -5004,6 +5004,15 @@ Native fill reports and position reconstruction validate each futures and
 option trade against its price increment and lot size. An aggregate quantity
 of whole lots cannot justify invalid individual fills.
 Options and securities in the same account still require positive prices.
+
+New production opening journals retain the contract and position UIDs,
+dated terms ID, lot size, price increment, monetary tick, requested units,
+signed payment and broker fee operation ID. A changed futures notional
+blocks reconciliation even when cash is unchanged. Position recovery
+checks the native multiplier against the monetary tick. Earlier journals
+remain readable. Fields missing from an older opening cannot be compared
+across restarts and are not backfilled from a later broker response.
+
 The journal and
 `AccountState.info["tbank.lifecycle.v1"]` retain posted variation margin
 by operation ID. A changed posting, even for the same amount, blocks restart.

@@ -6007,6 +6007,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(instrument_id, Decimal::from(5))]),
             executions: vec![HistoricalSpotExecution {
+                contract: None,
                 bond_cash: None,
                 operation_id: "operation".to_owned(),
                 instrument_id,

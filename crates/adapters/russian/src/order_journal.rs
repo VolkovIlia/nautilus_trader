@@ -3898,6 +3898,7 @@ impl OrderJournal {
                         "invalid contract journal scope"
                     );
                     history.variation_margin_postings()?;
+                    history.verify_contract_payments()?;
                 }
                 history.validate_opening_orders()?;
                 IncomeCut {
@@ -5224,6 +5225,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(instrument, 10.into())]),
             executions: vec![HistoricalSpotExecution {
+                contract: None,
                 operation_id: "external".into(),
                 instrument_id: instrument,
                 side: OrderSide::Buy,
