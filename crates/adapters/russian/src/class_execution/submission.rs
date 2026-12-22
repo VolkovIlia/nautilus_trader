@@ -166,11 +166,16 @@ impl ListSync {
         // applied. Only wait for the exact prior leg on the original route.
         let cache = view.try_borrow()?;
         let cmd = &waiting.prior;
+        let immediate = matches!(
+            cmd.order_init.time_in_force,
+            TimeInForce::Ioc | TimeInForce::Fok
+        );
+
         if cache.client_id(&cmd.client_order_id) == Some(&client)
             && cache.order(&cmd.client_order_id).is_some_and(|order| {
-                // An IOC may be accepted or partially filled while the node
-                // is still applying the terminal report and fill events.
-                if cmd.order_init.time_in_force == TimeInForce::Ioc
+                // A terminal broker report can produce several native fill
+                // events. Wait for all of them before reading the next wallet.
+                if immediate
                     && matches!(
                         order.status(),
                         OrderStatus::Accepted | OrderStatus::PartiallyFilled
@@ -209,7 +214,7 @@ impl ListSync {
                     && cache.client_id(&prior.client_order_id()) == Some(&client)
                     && prior.venue_order_id().is_some()
                     && (prior.status() == OrderStatus::Filled
-                        || pending.prior.order_init.time_in_force != TimeInForce::Ioc
+                        || !immediate
                             && matches!(
                                 prior.status(),
                                 OrderStatus::Accepted | OrderStatus::PartiallyFilled
@@ -217,6 +222,12 @@ impl ListSync {
                         || pending.next.order_init.order_list_id.is_none()
                             && prior.status() == OrderStatus::Canceled),
                 "previous list leg has not reached native execution"
+            );
+            anyhow::ensure!(
+                prior.time_in_force() != TimeInForce::Fok
+                    || prior.status() != OrderStatus::Canceled
+                    || prior.filled_qty().is_zero(),
+                "canceled FOK has executed quantity"
             );
             check_waiting(&cache, client, &pending.next)?;
             Snapshot::capture(&cache, client, account, &pending.next)
@@ -1653,6 +1664,123 @@ mod tests {
                 assert_eq!(order.events_ref().len(), 2);
                 assert_eq!(order.time_in_force(), tif);
             }
+        }
+    }
+
+    #[rstest::rstest]
+    fn immediate_delivery_queue_waits_for_terminal_cache_event(
+        #[values(TimeInForce::Fok, TimeInForce::Ioc)] tif: TimeInForce,
+        #[values(false, true)] filled: bool,
+        #[values(false, true)] split: bool,
+    ) {
+        use nautilus_model::identifiers::TradeId;
+
+        use crate::class_execution::tests::delivery_listing;
+
+        let (_dir, adapter, cache, _, _) = fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let (gold, terms) = delivery_listing("GLDRUB_TOM-CETS.MOEX", "xau", 1);
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let instrument = live_instruments::definition(&gold, &book, None)
+            .unwrap()
+            .instrument;
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(gold.manifest.mapping.instrument)
+            .client_order_id(ClientOrderId::from("GLD"))
+            .side(OrderSide::Buy)
+            .time_in_force(tif)
+            .quantity(Quantity::from(if split { 2 } else { 1 }))
+            .price(Price::from("100.00"))
+            .build();
+        let prior = Arc::new(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        ));
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client), true)
+            .unwrap();
+        let next = delivery_order(
+            &mut cache.borrow_mut(),
+            "CNYRUB_TOM-CETS.MOEX",
+            tif,
+            OrderSide::Buy,
+        );
+        let mut first = cache
+            .borrow()
+            .try_order_owned(&prior.client_order_id)
+            .unwrap();
+        let venue = VenueOrderId::from("FIRST");
+        let submitted = TestOrderEventStubs::submitted(&first, account);
+        first.apply(submitted.clone()).unwrap();
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&first, account, venue);
+        first.apply(accepted.clone()).unwrap();
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let (reply, mut receiver) = tokio::sync::oneshot::channel();
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg { prior, next, reply });
+        let answer = || {
+            adapter
+                .list_sync
+                .answer(&adapter.cache, client, account)
+                .unwrap()
+        };
+        assert!(answer());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let fill = |order: &OrderAny, trade: &str| {
+            TestOrderEventStubs::filled(
+                order,
+                &instrument,
+                Some(TradeId::from(trade)),
+                None,
+                Some(Price::from("100.00")),
+                Some(Quantity::from(1)),
+                None,
+                Some("0.01 RUB".parse().unwrap()),
+                Some(14.into()),
+                Some(account),
+            )
+        };
+
+        if split {
+            let partial = fill(&first, "PARTIAL");
+            first.apply(partial.clone()).unwrap();
+            cache.borrow_mut().update_order(&partial).unwrap();
+            assert!(answer());
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+        let terminal = if filled {
+            fill(&first, "FINAL")
+        } else {
+            TestOrderEventStubs::canceled(&first, account, Some(venue))
+        };
+        cache.borrow_mut().update_order(&terminal).unwrap();
+        assert!(answer());
+        assert!(!answer());
+        let snapshot = receiver.try_recv().unwrap();
+
+        if split && !filled && tif == TimeInForce::Fok {
+            assert_eq!(
+                snapshot.err().unwrap().to_string(),
+                "canceled FOK has executed quantity"
+            );
+        } else {
+            assert!(snapshot.unwrap().peers.is_empty());
         }
     }
 

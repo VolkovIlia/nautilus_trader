@@ -3608,6 +3608,8 @@ next. Queuing does not authorize another working order or reserve funds.
 Each command retains its original deadline. Before dispatch the client
 checks the preceding order in the native cache, obtains a new broker
 snapshot and rechecks available cash and the strategy's inventory.
+An IOC or FOK must reach a terminal state in the cache before the next
+wallet check. A canceled FOK must have zero executed quantity.
 A cancellation before dispatch interrupts the waiting command. A failed
 admission or unresolved submission stops the remaining queue. Orders
 already sent keep their individual broker outcomes.
