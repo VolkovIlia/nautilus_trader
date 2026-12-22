@@ -4411,8 +4411,9 @@ and during final reconciliation. It removes net external transfers since
 Moscow midnight and deducts all proposed commissions at each observation.
 Reaching the daily loss limit fails the check. The result is a read-only
 estimate. No trading permissions or risk settings persist after the call.
-This check requires an existing opening journal with verified executions.
-A new account without trade history can use the history client estimate.
+This check requires a reconciled opening journal. A funded account without
+trades can establish its opening from verified transfers as described below.
+An empty journal alone provides no evidence of funding.
 
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
@@ -4682,7 +4683,16 @@ state, mass = await execution.refresh_derivative_state(
 ```
 
 Rust exposes `TBankProductionExecutionConfig::reconcile_opening_fills`.
-The method matches every execution against broker order stages, commissions,
+Before the first trade the same method returns an empty list after verifying
+a RUB deposit and any subsequent transfers against the entire wallet.
+The account must have no positions, blocked funds, variation margin,
+income postings or working orders. Without a verified deposit the method
+fails even if the reported balance is zero. On restart the client replays
+the retained transfer IDs and amounts, checks the current wallet again and
+accepts only new confirmed transfers. Fill queries can then distinguish
+a verified empty history from an account observed without a baseline.
+
+For accounts with trades, the method matches every execution against broker order stages, commissions,
 cash and positions before retaining the opening in the local journal.
 LiveNode verifies the opening again at startup and reconstructs account-scoped
 external positions. Opening fills are available through fill queries and

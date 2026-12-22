@@ -830,20 +830,22 @@ impl ReconciledSpotHistory {
                             | InstrumentFamily::Fund
                             | InstrumentFamily::Bond
                     ))
-                    && self
-                        .executions
-                        .iter()
-                        .any(|execution| instruments.iter().any(|item| item
-                            .manifest
-                            .mapping
-                            .instrument
-                            == execution.instrument_id
-                            && matches!(
-                                item.manifest.family,
-                                InstrumentFamily::Future | InstrumentFamily::Option
-                            ))),
+                    && instruments.iter().any(|item| {
+                        matches!(
+                            item.manifest.family,
+                            InstrumentFamily::Future | InstrumentFamily::Option
+                        ) && (self.executions.is_empty()
+                            || self.executions.iter().any(|execution| {
+                                item.manifest.mapping.instrument == execution.instrument_id
+                            }))
+                    }),
                 "invalid contract opening inventory"
             );
+
+            if self.executions.is_empty() {
+                self.verify_transfer_opening()?;
+                return Ok(Vec::new());
+            }
             let facts = self.opening_facts(account, |execution| {
                 let item = instruments
                     .iter()
@@ -2111,6 +2113,8 @@ fn spot_ledger(
     transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     dividends.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
     bond_coupons.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+    let contract_ledger = traded_contract
+        || contracts.is_some() && (!securities || (production && executions.is_empty()));
     Ok(ReconciledSpotHistory {
         account: account.to_owned(),
         opened_at,
@@ -2120,8 +2124,7 @@ fn spot_ledger(
         executions,
         orders: HashMap::new(),
         bond_coupons,
-        contract_postings: (traded_contract || contracts.is_some() && !securities)
-            .then_some(postings),
+        contract_postings: contract_ledger.then_some(postings),
         dividends,
         transfers: production.then_some(transfers),
     })
@@ -2985,6 +2988,62 @@ mod tests {
         } else {
             assert!(later.is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn mixed_derivative_funding_requires_complete_transfer_evidence() {
+        let (start, end, share, _, rows) = spot_fixture();
+        let (mut contract, terms) = crate::orders::tests::fixture();
+        contract.manifest.family = InstrumentFamily::Future;
+        let listings = [contract, share];
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id("account").unwrap(),
+            opened: start,
+            instruments: &listings,
+            book: &TermsBook::new(vec![terms]).unwrap(),
+        };
+        let history = scope.replay(end, vec![rows[0].clone()]).unwrap();
+        history.verify_transfer_opening().unwrap();
+        assert!(
+            history
+                .opening_execution_facts(scope.account, &listings)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            history
+                .opening_execution_facts(scope.account, &listings[1..])
+                .is_err()
+        );
+        assert!(
+            scope
+                .replay(end, vec![])
+                .unwrap()
+                .verify_transfer_opening()
+                .is_err()
+        );
+        let mut invalid = history.clone();
+        invalid.transfers = None;
+        assert!(invalid.verify_transfer_opening().is_err());
+        let mut invalid = history.clone();
+        invalid.cash_nanos += 1;
+        assert!(invalid.verify_transfer_opening().is_err());
+        let mut invalid = history.clone();
+        invalid
+            .positions
+            .insert(listings[0].manifest.mapping.instrument, Decimal::ONE);
+        assert!(invalid.verify_transfer_opening().is_err());
+        let mut invalid = history.clone();
+        invalid
+            .contract_postings
+            .as_mut()
+            .unwrap()
+            .insert("clearing".into(), json!({}));
+        assert!(invalid.variation_margin_postings().is_err());
+        let mut invalid = history;
+        invalid.transfers.as_mut().unwrap()[0].at = UnixNanos::default();
+        assert!(invalid.verify_transfer_opening().is_err());
     }
 
     fn spot_fixture() -> (

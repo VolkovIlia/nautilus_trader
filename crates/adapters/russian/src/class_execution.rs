@@ -2228,7 +2228,7 @@ impl ExecutionClient for ClassExecutionClient {
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
         let mut cut = self.cut().await?;
         anyhow::ensure!(
-            !self.observes_production_derivative() || !cut.opening.is_empty(),
+            !self.observes_production_derivative() || cut.has_verified_opening(),
             "derivative fill history unavailable"
         );
         anyhow::ensure!(

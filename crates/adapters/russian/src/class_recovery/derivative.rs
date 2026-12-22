@@ -8,6 +8,10 @@ use crate::{
 };
 
 impl ClassCut {
+    pub(crate) fn has_verified_opening(&self) -> bool {
+        self.opening_info.is_some()
+    }
+
     fn attach_contract_opening(
         &mut self,
         scope: &ClassScope,
@@ -18,6 +22,19 @@ impl ClassCut {
             .production_inventory
             .as_ref()
             .context("missing production inventory")?;
+
+        if history.executions.is_empty() {
+            history.verify_transfer_opening()?;
+            anyhow::ensure!(
+                inventory.holdings.is_empty()
+                    && inventory
+                        .futures_margin
+                        .as_ref()
+                        .is_some_and(|margin| !margin.has_variation())
+                    && self.balances.iter().all(|balance| balance.locked.is_zero()),
+                "unexplained positions, collateral or variation before first trade"
+            );
+        }
         inventory.verify_positions(&history.positions)?;
         let opening = history.opening_execution_facts(account, scope.instruments())?;
         for (instrument, units) in &history.positions {
@@ -187,11 +204,17 @@ impl ClassScope {
             journal.production_scope().len() == 1
                 && journal.production_scope().contains(&instrument)
                 && journal.requests().is_empty()
-                && journal.rest_spot_baseline().is_none_or(
-                    |history| history.transfers.is_some() && !history.executions.is_empty()
-                ),
+                && journal
+                    .rest_spot_baseline()
+                    .is_none_or(|history| history.transfers.is_some()),
             "derivative observation requires one anchor and no local orders"
         );
+
+        if let Some(history) = journal.rest_spot_baseline()
+            && history.executions.is_empty()
+        {
+            history.verify_transfer_opening()?;
+        }
         Ok(())
     }
 
@@ -288,10 +311,10 @@ impl ClassScope {
             owner.active_requests().await?.is_empty(),
             "active orders during observer opening"
         );
-        anyhow::ensure!(
-            !history.executions.is_empty(),
-            "no verified observer executions"
-        );
+
+        if history.executions.is_empty() {
+            history.verify_transfer_opening()?;
+        }
         let (mut cut, update) = self
             .production_derivative_cut(client, owner.journal().account(), Some(&history))
             .await?;
@@ -968,6 +991,157 @@ mod tests {
             .unwrap()
             .verify_replay(&next)
             .unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn derivative_transfer_opening_survives_restart_without_synthetic_fills(
+        #[case] family: InstrumentFamily,
+    ) {
+        use history_recovery::CashTransferPosting;
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        verified.manifest.family = family;
+        verified.manifest.expected_activation = Some(5.into());
+        verified.manifest.expected_expiry = Some(30.into());
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            listings: Arc::default(),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 1,
+        };
+        let account = Environment::Production.account_id("account").unwrap();
+        let ledger = scope.contract_history("account", 1.into()).unwrap();
+        let mut history = ledger
+            .replay(
+                9.into(),
+                vec![json!({
+                    "id":"a","brokerAccountId":"account","date":"1970-01-01T00:00:00.000000003Z",
+                    "type":"OPERATION_TYPE_INPUT","state":"OPERATION_STATE_EXECUTED",
+                    "payment":{"currency":"rub","units":"120"}
+                })],
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("funded.journal");
+        let anchor = Some(scope.instrument());
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        scope.check_derivative_journal(&journal).unwrap();
+        history.as_of = 11.into();
+        history
+            .transfers
+            .as_mut()
+            .unwrap()
+            .push(CashTransferPosting {
+                operation_id: "b".into(),
+                at: 10.into(),
+                amount_nanos: -20_000_000_000,
+            });
+        history.cash_nanos -= 20_000_000_000;
+        let mut changed = history.clone();
+        changed.transfers.as_mut().unwrap()[0].amount_nanos += 1;
+        changed.transfers.as_mut().unwrap()[1].amount_nanos -= 1;
+        assert!(journal.retain_rest_spot_baseline(changed).is_err());
+        let mut invalid = history.clone();
+        invalid.dividends.push(history_recovery::DividendPosting {
+            operation_id: "c".into(),
+            instrument_id: None,
+            at: 10.into(),
+            amount_nanos: 1,
+        });
+        invalid.cash_nanos += 1;
+        assert!(journal.retain_rest_spot_baseline(invalid).is_err());
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        assert!(
+            OrderJournal::read_variation_margin(&path, "account", scope.instrument())
+                .unwrap()
+                .is_empty()
+        );
+        let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        scope.check_derivative_journal(&journal).unwrap();
+        let retained = journal.rest_spot_baseline().unwrap();
+        retained.verify_replay(&history).unwrap();
+        let window = |n: u64| ObservationWindow {
+            started_at: n.into(),
+            received_at: (n + 1).into(),
+        };
+        let wallet = json!({"currency":"rub","units":"100"});
+        let zero = json!({"currency":"rub","units":"0"});
+        let inventory = decode(
+            "account",
+            json!({"accountId":"account","money":[wallet]}),
+            json!({"accountId":"account","positions":[{
+                "instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+                "ticker":"RUB000UTSTOM","quantity":{"units":"100"},"blockedLots":{"units":"0"},
+                "currentPrice":{"currency":"rub","units":"1"}
+            }],"totalAmountShares":zero,"totalAmountBonds":zero,"totalAmountEtf":zero,
+            "totalAmountCurrencies":wallet,"totalAmountPortfolio":wallet}),
+            scope.instruments(),
+            (window(14), window(16)),
+        )
+        .unwrap();
+        let cash = Money::from("100 RUB");
+        let mut cut = scope
+            .flat_derivative_cut(
+                ProductionCashAudit {
+                    access: AccountAccess {
+                        account: "account".into(),
+                        full_access: true,
+                        opened_at: Some(1.into()),
+                        window: window(12),
+                    },
+                    balance: AccountBalance::new_checked(cash, Money::zero(Currency::RUB()), cash)
+                        .unwrap(),
+                    inventory,
+                },
+                11.into(),
+                19.into(),
+            )
+            .unwrap();
+        assert!(!cut.has_verified_opening());
+        let mut incorrect = retained.clone();
+        incorrect.transfers.as_mut().unwrap()[0].amount_nanos += 1;
+        incorrect.cash_nanos += 1;
+        assert!(cut.attach_contract_opening(&scope, &incorrect).is_err());
+        cut.production_inventory
+            .as_mut()
+            .unwrap()
+            .futures_margin
+            .as_mut()
+            .unwrap()
+            .account_scheduled = Some(1);
+        assert!(cut.attach_contract_opening(&scope, retained).is_err());
+        cut.production_inventory
+            .as_mut()
+            .unwrap()
+            .futures_margin
+            .as_mut()
+            .unwrap()
+            .account_scheduled = None;
+        cut.attach_contract_opening(&scope, retained).unwrap();
+        assert!(cut.has_verified_opening());
+        assert!(cut.opening.is_empty() && cut.orders.is_empty() && cut.facts.is_empty());
+        let state = cut.account_state(account, &scope);
+        assert_eq!(state.balances[0].free, cash);
+        assert!(
+            state
+                .info
+                .unwrap()
+                .contains_key("nautilus.reported_transfers.v1")
+        );
+        let (mass, fills) = scope
+            .mass_status(ClientId::from("TBANK"), account, cut)
+            .unwrap();
+        assert!(fills.is_empty());
+        assert!(mass.position_reports()[&scope.instrument()][0].is_flat());
     }
 
     #[rstest::rstest]

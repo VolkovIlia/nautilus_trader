@@ -68,7 +68,45 @@ pub(crate) struct ContractCashUpdate {
 }
 
 impl ReconciledSpotHistory {
+    // An account without trades needs positive evidence of external funding.
+    // Recompute from zero even when reopening an already verified journal.
+    pub(crate) fn verify_transfer_opening(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.executions.is_empty()
+                && self.orders.is_empty()
+                && self.positions.is_empty()
+                && self
+                    .contract_postings
+                    .as_ref()
+                    .is_some_and(BTreeMap::is_empty)
+                && self.dividends.is_empty()
+                && self.bond_coupons.is_empty()
+                && self
+                    .transfers
+                    .as_ref()
+                    .is_some_and(|rows| rows.iter().any(|row| row.amount_nanos > 0))
+                && self.opened_at < self.as_of
+                && self.cash_nanos >= 0,
+            "expected a derivative opening with only verified transfers"
+        );
+        let opening = IncomeCut {
+            at: self.opened_at,
+            transfers: Some(&[]),
+            dividends: &[],
+            coupons: &[],
+        };
+        anyhow::ensure!(
+            opening.verify_extension(self.income(), 0)? == self.cash_nanos,
+            "derivative opening cash differs from net transfers"
+        );
+        Ok(())
+    }
+
     pub(crate) fn variation_margin_postings(&self) -> anyhow::Result<Vec<VariationMarginPosting>> {
+        if self.executions.is_empty() {
+            self.verify_transfer_opening()?;
+            return Ok(Vec::new());
+        }
         let rows = self
             .contract_postings
             .as_ref()
@@ -78,11 +116,9 @@ impl ReconciledSpotHistory {
             .as_ref()
             .context("missing contract funding")?;
         anyhow::ensure!(
-            !self.executions.is_empty()
-                && self
-                    .dividends
-                    .iter()
-                    .all(|row| !rows.contains_key(&row.operation_id))
+            self.dividends
+                .iter()
+                .all(|row| !rows.contains_key(&row.operation_id))
                 && self
                     .bond_coupons
                     .iter()
@@ -189,6 +225,13 @@ impl ReconciledSpotHistory {
 
 impl ContractCashUpdate {
     pub(crate) fn verify(&self, prior: &ReconciledSpotHistory) -> anyhow::Result<()> {
+        if prior.executions.is_empty() {
+            prior.verify_transfer_opening()?;
+            anyhow::ensure!(
+                self.postings.is_empty() && self.dividends.is_empty() && self.coupons.is_empty(),
+                "unexpected non-transfer posting before first trade"
+            );
+        }
         let postings = prior
             .contract_postings
             .as_ref()
@@ -201,7 +244,6 @@ impl ContractCashUpdate {
             self.account == prior.account
                 && self.from == prior.as_of
                 && self.from < self.as_of
-                && !prior.executions.is_empty()
                 && (!self.postings.is_empty()
                     || !self.transfers.is_empty()
                     || !self.dividends.is_empty()
