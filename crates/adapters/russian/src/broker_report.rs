@@ -544,6 +544,7 @@ mod tests {
             cash_nanos: 0,
             positions: HashMap::new(),
             executions: vec![HistoricalSpotExecution {
+                opening: None,
                 contract: None,
                 bond_cash: None,
                 operation_id: "operation-1".into(),

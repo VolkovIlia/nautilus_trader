@@ -104,6 +104,7 @@ fn order_status_query(
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 fn read_retained_orders(
     py: Python<'_>,
     config: &TBankReconciliationConfig,
@@ -112,15 +113,26 @@ fn read_retained_orders(
     start_ns: Option<u64>,
     end_ns: Option<u64>,
     open_only: bool,
+    include_opening: bool,
 ) -> PyResult<Vec<OrderStatusReport>> {
     let cmd = order_status_query(instrument_id, start_ns, end_ns, open_only);
     py.detach(|| {
-        OrderJournal::read_order_status_reports(
-            &config.journal_path,
-            &config.broker_account,
-            anchor,
-            &cmd,
-        )
+        if include_opening {
+            OrderJournal::read_order_status_reports_with_opening(
+                &config.journal_path,
+                &config.broker_account,
+                anchor,
+                &cmd,
+                &config.instruments,
+            )
+        } else {
+            OrderJournal::read_order_status_reports(
+                &config.journal_path,
+                &config.broker_account,
+                anchor,
+                &cmd,
+            )
+        }
         .map_err(to_pyruntime_err)
     })
 }
@@ -4218,9 +4230,9 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
-    /// Read the last durable status of each native order from an offline journal.
+    /// Read the last durable status of each local order and optionally verified opening orders.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
-    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false, *, include_opening=false))]
     fn retained_order_status_reports(
         &self,
         py: Python<'_>,
@@ -4228,6 +4240,7 @@ impl TBankSandboxExecutionClientConfig {
         start_ns: Option<u64>,
         end_ns: Option<u64>,
         open_only: bool,
+        include_opening: bool,
     ) -> PyResult<Vec<OrderStatusReport>> {
         read_retained_orders(
             py,
@@ -4237,6 +4250,7 @@ impl TBankSandboxExecutionClientConfig {
             start_ns,
             end_ns,
             open_only,
+            include_opening,
         )
     }
 
@@ -4724,9 +4738,9 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
-    /// Read the last durable status of each native order from an offline journal.
+    /// Read the last durable status of each local order and optionally verified opening orders.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
-    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false, *, include_opening=false))]
     fn retained_order_status_reports(
         &self,
         py: Python<'_>,
@@ -4734,6 +4748,7 @@ impl PyTBankProductionExecutionClientConfig {
         start_ns: Option<u64>,
         end_ns: Option<u64>,
         open_only: bool,
+        include_opening: bool,
     ) -> PyResult<Vec<OrderStatusReport>> {
         read_retained_orders(
             py,
@@ -4743,6 +4758,7 @@ impl PyTBankProductionExecutionClientConfig {
             start_ns,
             end_ns,
             open_only,
+            include_opening,
         )
     }
 

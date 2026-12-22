@@ -3662,8 +3662,26 @@ or production execution config to read the same journal offline. Optional
 owner holds an exclusive lock. Rust exposes
 `OrderJournal::read_order_status_reports` for an offline journal and
 `OrderJournal::retained_order_status_reports` for its current owner.
-Offline open statuses can be stale. These queries do not reconstruct past
-snapshots or external orders.
+Offline open statuses can be stale. The default query covers local orders.
+To include executed orders from the verified opening, use the original
+instrument definitions and request the opening explicitly.
+
+```python
+reports = execution_config.retained_order_status_reports(
+    instrument_id=instrument_id,
+    include_opening=True,
+)
+```
+
+Rust exposes `OrderJournal::read_order_status_reports_with_opening` and
+`OrderJournal::retained_order_status_reports_with_opening`. Opening reports
+use the first verified account observation for both `ts_last` and `ts_init`.
+They retain the requested quantity and distinguish a canceled remainder
+from a full fill. The limit comes from the broker's initial price, even
+when the trades executed at a better price. A selected order with missing
+terms, including a legacy record, fails the entire offline query. Use
+`opening_order_status_reports` for fresh broker verification. Open-only
+queries exclude opening orders.
 
 ```python
 from nautilus_trader.live import LiveExecutionEngineConfig

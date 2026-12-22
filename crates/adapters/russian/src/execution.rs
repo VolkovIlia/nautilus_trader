@@ -1127,7 +1127,11 @@ impl SandboxOrderClient {
             )
             .await?;
         anyhow::ensure!(
-            history.executions.contains(execution)
+            history
+                .executions
+                .iter()
+                .any(|row| row.operation_id == execution.operation_id
+                    && execution.matches_opening(row, true))
                 && history.orders.get(&execution.operation_id) == Some(order),
             "opening order or execution changed since reconciliation"
         );
@@ -1175,12 +1179,11 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             current.len() == history.executions.len()
                 && reports.len() == selected.len()
-                && baseline
-                    .executions
-                    .iter()
-                    .all(|row| current.get(row.operation_id.as_str()) == Some(&row)
-                        && history.orders.get(&row.operation_id)
-                            == baseline.orders.get(&row.operation_id)),
+                && baseline.executions.iter().all(|row| current
+                    .get(row.operation_id.as_str())
+                    .is_some_and(|fresh| row.matches_opening(fresh, true))
+                    && history.orders.get(&row.operation_id)
+                        == baseline.orders.get(&row.operation_id)),
             "opening order or execution changed since reconciliation"
         );
 
@@ -1305,7 +1308,7 @@ impl SandboxOrderClient {
             .collect();
         let mut requests = std::collections::HashSet::new();
 
-        for execution in &history.executions {
+        for execution in &mut history.executions {
             let query = execution.order_query(self.journal.account(), self.client.environment())?;
 
             if self.client.environment() == Environment::Production
@@ -1330,13 +1333,10 @@ impl SandboxOrderClient {
                         .request_for_venue(&execution.operation_id)
                         .is_some_and(|id| id.to_string() == request)
             });
-            let selected_state = selected
-                .contains(execution.operation_id.as_str())
-                .then(|| raw.clone());
             let order = crate::history_recovery::verify_order(
                 execution,
                 instrument,
-                raw,
+                raw.clone(),
                 production,
                 retained_active,
             )?;
@@ -1345,13 +1345,17 @@ impl SandboxOrderClient {
                 "duplicate historical order request"
             );
 
-            if let Some(state) = selected_state {
+            if !retained_active {
+                execution.confirm_opening(&order, instrument, &raw)?;
+            }
+
+            if selected.contains(execution.operation_id.as_str()) {
                 reports.push(crate::history_recovery::opening_order_report(
                     self.account_id()?,
                     execution,
                     &order,
                     instrument,
-                    &state,
+                    &raw,
                     *requested
                         .get(&execution.operation_id)
                         .context("missing requested units")?,

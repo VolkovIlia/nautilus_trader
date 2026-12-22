@@ -1,0 +1,280 @@
+//! Immutable broker order terms alongside opening executions.
+
+use super::*;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpeningTerms {
+    pub(super) family: InstrumentFamily,
+    pub(super) uid: String,
+    pub(super) position_uid: String,
+    pub(super) lot_size: u32,
+    pub(super) requested_units: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<ConfirmedOrder>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmedOrder {
+    time_in_force: Option<TimeInForce>,
+    limit_nanos: Option<i128>,
+}
+
+impl HistoricalSpotExecution {
+    // Operations-only cuts cannot supply order terms. Compare those terms on
+    // every full read, allowing only legacy journals to lack the original.
+    pub(crate) fn matches_opening(&self, fresh: &Self, full: bool) -> bool {
+        if self == fresh {
+            return true;
+        }
+        let mut current = fresh.clone();
+
+        if let Some(prior) = &self.opening {
+            if let Some(next) = &mut current.opening
+                && (!full || prior.confirmed.is_none())
+            {
+                next.confirmed.clone_from(&prior.confirmed);
+            }
+        } else {
+            current.opening = None;
+        }
+        self == &current
+    }
+
+    pub(crate) fn confirm_opening(
+        &mut self,
+        order: &HistoricalSpotOrder,
+        item: &VerifiedInstrument,
+        state: &Value,
+    ) -> anyhow::Result<()> {
+        let mut terms = self
+            .opening
+            .clone()
+            .context("missing opening operation terms")?;
+        terms.confirm(self, order, item, state)?;
+        self.opening = Some(terms);
+        Ok(())
+    }
+}
+
+impl OpeningTerms {
+    pub(super) fn new(item: &VerifiedInstrument, requested_units: i64) -> Self {
+        let manifest = &item.manifest;
+        Self {
+            family: manifest.family,
+            uid: manifest.mapping.uid.clone(),
+            position_uid: manifest.position_uid.clone(),
+            lot_size: manifest.mapping.lot_size,
+            requested_units,
+            confirmed: None,
+        }
+    }
+
+    fn filled(execution: &HistoricalSpotExecution) -> anyhow::Result<i64> {
+        execution
+            .trades
+            .iter()
+            .try_fold(0_i64, |sum, trade| sum.checked_add(trade.units))
+            .context("opening order quantity overflow")
+    }
+
+    pub(super) fn validate(
+        &self,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+    ) -> anyhow::Result<()> {
+        let Some(state) = &self.confirmed else {
+            return Ok(());
+        };
+        let filled = Self::filled(execution)?;
+        let lot = i64::from(self.lot_size);
+        anyhow::ensure!(
+            lot > 0
+                && filled > 0
+                && filled <= self.requested_units
+                && filled % lot == 0
+                && self.requested_units % lot == 0,
+            "opening order quantity mismatch"
+        );
+
+        anyhow::ensure!(
+            matches!(
+                (order.order_type, state.time_in_force),
+                (OrderType::Market, Some(TimeInForce::Day))
+                    | (
+                        OrderType::Limit,
+                        None | Some(TimeInForce::Day | TimeInForce::Ioc | TimeInForce::Fok)
+                    )
+            ) && (state.time_in_force != Some(TimeInForce::Fok) || filled == self.requested_units),
+            "opening order time in force unavailable or inconsistent"
+        );
+
+        if let Some(nanos) = state.limit_nanos {
+            anyhow::ensure!(
+                order.order_type == OrderType::Limit
+                    && (nanos > 0 || self.family == InstrumentFamily::Future)
+                    && execution.trades.iter().all(|trade| match execution.side {
+                        OrderSide::Buy => trade.price_nanos <= nanos,
+                        OrderSide::Sell => trade.price_nanos >= nanos,
+                    }),
+                "opening limit price disagrees with execution"
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn confirm(
+        &mut self,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        verified: &VerifiedInstrument,
+        state: &Value,
+    ) -> anyhow::Result<()> {
+        let mapping = &verified.manifest.mapping;
+        let units = |field: &str| -> anyhow::Result<i64> {
+            integer(&state[field])?
+                .checked_mul(i64::from(mapping.lot_size))
+                .context("opening order quantity overflow")
+        };
+        let filled = Self::filled(execution)?;
+        anyhow::ensure!(
+            self.requested_units == units("lotsRequested")?
+                && filled == units("lotsExecuted")?
+                && execution.instrument_id == mapping.instrument,
+            "opening order quantity, instrument or timestamp mismatch"
+        );
+        anyhow::ensure!(
+            match state["executionReportStatus"].as_str() {
+                Some("EXECUTION_REPORT_STATUS_FILL") => self.requested_units == filled,
+                Some("EXECUTION_REPORT_STATUS_CANCELLED") => self.requested_units > filled,
+                _ => false,
+            },
+            "inconsistent terminal opening order status"
+        );
+        let time_in_force = match (
+            order.order_type,
+            state.get("timeInForce").and_then(Value::as_str),
+        ) {
+            (OrderType::Market, None) if state.get("timeInForce").is_none() => {
+                Some(TimeInForce::Day)
+            }
+            (OrderType::Market | OrderType::Limit, Some("TIME_IN_FORCE_DAY")) => {
+                Some(TimeInForce::Day)
+            }
+            (OrderType::Limit, Some("TIME_IN_FORCE_FILL_AND_KILL")) => Some(TimeInForce::Ioc),
+            (OrderType::Limit, Some("TIME_IN_FORCE_FILL_OR_KILL")) => Some(TimeInForce::Fok),
+            (OrderType::Limit, None | Some("TIME_IN_FORCE_UNSPECIFIED")) => None,
+            _ => anyhow::bail!("opening order time in force unavailable or inconsistent"),
+        };
+        let limit_nanos = if order.order_type == OrderType::Limit
+            && !state["initialSecurityPrice"].is_null()
+        {
+            let wire = Money::deserialize(&state["initialSecurityPrice"])?;
+            let nanos = if verified.manifest.family == InstrumentFamily::Future {
+                anyhow::ensure!(
+                    wire.currency.eq_ignore_ascii_case("pt."),
+                    "missing futures point limit"
+                );
+                wire.value.decimal()?.mantissa()
+            } else if execution.bond_cash.is_some() {
+                if wire.currency.eq_ignore_ascii_case("pt.") {
+                    wire.value.decimal()?.mantissa()
+                } else {
+                    clean_bond_quote(wire.rub_nanos(false)?, verified.production_bond_nominal()?)?
+                }
+            } else {
+                wire.rub_nanos(false)?
+            };
+            Some(nanos)
+        } else {
+            None
+        };
+        self.confirmed = Some(ConfirmedOrder {
+            time_in_force,
+            limit_nanos,
+        });
+        self.validate(execution, order)
+    }
+
+    pub(crate) fn report(
+        &self,
+        account: AccountId,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        verified: &VerifiedInstrument,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<OrderStatusReport> {
+        self.validate(execution, order)?;
+        let mapping = &verified.manifest.mapping;
+        anyhow::ensure!(
+            execution.instrument_id == mapping.instrument
+                && self.uid == mapping.uid
+                && self.position_uid == verified.manifest.position_uid
+                && self.lot_size == mapping.lot_size
+                && self.family == verified.manifest.family
+                && order.placed_at <= observed_at,
+            "opening listing or timestamp mismatch"
+        );
+        let state = self
+            .confirmed
+            .as_ref()
+            .context("opening order terms unavailable")?;
+        let tif = state
+            .time_in_force
+            .context("opening order time in force unavailable or inconsistent")?;
+        let requested_units = self.requested_units;
+        let filled = Self::filled(execution)?;
+        let status = if filled == requested_units {
+            OrderStatus::Filled
+        } else {
+            OrderStatus::Canceled
+        };
+        let mut report = OrderStatusReport::new(
+            account,
+            mapping.instrument,
+            Some(ClientOrderId::new_checked(&order.request_id)?),
+            order.venue_order_id,
+            Some(execution.side),
+            order.order_type,
+            tif,
+            status,
+            Quantity::from_decimal_dp(Decimal::from(requested_units), mapping.size_precision)?,
+            Quantity::from_decimal_dp(Decimal::from(filled), mapping.size_precision)?,
+            order.placed_at,
+            observed_at,
+            observed_at,
+            None,
+        );
+
+        if order.order_type == OrderType::Limit {
+            let nanos = state.limit_nanos.context("opening limit unavailable")?;
+            let quote_nanos = if verified.manifest.family == InstrumentFamily::Currency {
+                let asset = crate::accounts::delivery_asset(verified)?;
+                let nominal = crate::live_instruments::money(
+                    &verified.source["instrument"]["nominal"],
+                    asset,
+                )?;
+                nanos
+                    .checked_mul(i128::try_from(nominal).context("invalid delivery quote nominal")?)
+                    .context("delivery quote overflow")?
+            } else {
+                nanos
+            };
+            let exact = Decimal::try_from_i128_with_scale(quote_nanos, 9)?;
+            let price = Price::from_decimal_dp(exact, mapping.price_precision)?;
+            anyhow::ensure!(price.as_decimal() == exact, "inexact opening limit");
+            if matches!(
+                self.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ) {
+                anyhow::ensure!(
+                    exact.checked_rem(verified.min_price_increment) == Some(Decimal::ZERO),
+                    "historical derivative limit off tick"
+                );
+            }
+            report.price = Some(price);
+        }
+        Ok(report)
+    }
+}

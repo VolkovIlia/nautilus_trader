@@ -362,7 +362,7 @@ impl ClassScope {
                 .account_observation(account, self.instruments())
                 .await?;
             let (history, _, reports) = client
-                .read_contract_orders(&scope, self.max_pages, None, report_ids)
+                .read_contract_orders(&scope, self.max_pages, None, Some(report_ids))
                 .await?;
             (history, inventory, reports)
         };
@@ -433,8 +433,8 @@ impl ClassScope {
             {
                 // A cash change requires fresh order evidence between two
                 // matching operation reads before checking the wallet.
-                let (confirmed, _) = client
-                    .read_contract_history(&scope, self.max_pages, None)
+                let (confirmed, _, _) = client
+                    .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
                     .await?;
                 replay.verify_replay(&confirmed)?;
                 anyhow::ensure!(
@@ -982,6 +982,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(instrument, Decimal::from(quantity))]),
             executions: vec![HistoricalSpotExecution {
+                opening: None,
                 contract: None,
                 operation_id: "order".into(),
                 instrument_id: instrument,
@@ -1485,6 +1486,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(other, Decimal::from(7))]),
             executions: vec![HistoricalSpotExecution {
+                opening: None,
                 contract: None,
                 operation_id: "order".into(),
                 instrument_id: other,

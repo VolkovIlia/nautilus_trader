@@ -1926,15 +1926,21 @@ impl TBankClient {
                 .map(|item| (item.manifest.mapping.instrument, item))
                 .collect();
 
-            for execution in &history.executions {
+            for execution in &mut history.executions {
                 let item = by_id
                     .get(&execution.instrument_id)
                     .context("missing delivery history instrument")?;
                 let query = execution.order_query(account, self.environment())?;
                 let production = self.environment() == Environment::Production;
                 let raw = self.order_state(query).await?;
-                let order =
-                    history_recovery::verify_order(execution, item, raw, production, false)?;
+                let order = history_recovery::verify_order(
+                    execution,
+                    item,
+                    raw.clone(),
+                    production,
+                    false,
+                )?;
+                execution.confirm_opening(&order, item, &raw)?;
                 history.orders.insert(execution.operation_id.clone(), order);
             }
             let end = now();

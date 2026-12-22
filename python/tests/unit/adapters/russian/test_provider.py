@@ -8703,6 +8703,9 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     assert not path.exists()
     config.create_journal()
     original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="verified opening history missing"):
+        config.retained_order_status_reports(include_opening=True)
+    assert config.retained_order_status_reports(open_only=True, include_opening=True) == []
     assert config.retained_order_status_reports() == []
     assert config.retained_fill_reports() == []
     with pytest.raises(RuntimeError, match="verified opening history missing"):

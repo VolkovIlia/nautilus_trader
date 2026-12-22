@@ -1,6 +1,7 @@
 //! Reconstruct inventory from broker executions and cash movements.
 
 mod clearing;
+mod opening;
 mod settlement;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -25,6 +26,7 @@ use nautilus_model::{
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
     types::{Currency, Money as NativeMoney, Price, Quantity},
 };
+use opening::OpeningTerms;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +63,8 @@ pub struct HistoricalSpotExecution {
     pub(crate) bond_cash: Option<BondTradeCash>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) contract: Option<Box<ContractSettlement>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) opening: Option<Box<OpeningTerms>>,
 }
 
 struct ContractGrid {
@@ -462,7 +466,7 @@ impl ReconciledSpotHistory {
 
     pub(crate) fn verify_income_extension(&self, next: &Self) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.executions == next.executions
+            self.same_executions(next)
                 && self.orders == next.orders
                 && self.positions == next.positions
                 && self.income().len() < next.income().len(),
@@ -536,7 +540,7 @@ impl ReconciledSpotHistory {
         for execution in &next.executions {
             if let Some(prior) = baseline.remove(execution.operation_id.as_str()) {
                 anyhow::ensure!(
-                    execution == prior
+                    prior.matches_opening(execution, true)
                         && self.orders.get(&execution.operation_id)
                             == next.orders.get(&execution.operation_id),
                     "confirmed opening execution changed"
@@ -675,6 +679,10 @@ impl ReconciledSpotHistory {
                 .orders
                 .get(&execution.operation_id)
                 .context("missing historical order")?;
+
+            if let Some(terms) = &execution.opening {
+                terms.validate(execution, order)?;
+            }
             anyhow::ensure!(
                 venues.insert(order.venue_order_id)
                     && ClientOrderId::new_checked(&order.request_id).is_ok()
@@ -837,6 +845,7 @@ impl ReconciledSpotHistory {
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         crate::execution_client::reconciliation_ids(instruments.iter().map(|item| &item.manifest))?;
+        self.validate_opening_orders()?;
         let mut assets = HashSet::new();
         let mut definitions = HashMap::new();
 
@@ -857,6 +866,9 @@ impl ReconciledSpotHistory {
                 .iter_mut()
                 .filter(|row| row.instrument_id == mapping.instrument)
             {
+                // Limit evidence is per native unit. It was checked before
+                // converting this disposable copy to exchange quotes.
+                execution.opening = None;
                 for trade in &mut execution.trades {
                     trade.price_nanos = trade
                         .price_nanos
@@ -1397,9 +1409,6 @@ fn verify_order_totals(
     })
 }
 
-// The opening journal retains trades and identity, but cannot distinguish
-// a full fill from a canceled remainder. Require the authenticated order
-// state and both current operation cuts before publishing a status.
 pub(crate) fn opening_order_report(
     account: AccountId,
     execution: &HistoricalSpotExecution,
@@ -1409,98 +1418,9 @@ pub(crate) fn opening_order_report(
     requested_units: i64,
     observed_at: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
-    let mapping = &verified.manifest.mapping;
-    let units = |field: &str| -> anyhow::Result<i64> {
-        integer(&state[field])?
-            .checked_mul(i64::from(mapping.lot_size))
-            .context("opening order quantity overflow")
-    };
-    let filled = units("lotsExecuted")?;
-    anyhow::ensure!(
-        requested_units == units("lotsRequested")?
-            && filled > 0
-            && order.placed_at <= observed_at
-            && execution.instrument_id == mapping.instrument,
-        "opening order quantity, instrument or timestamp mismatch"
-    );
-    let status = match state["executionReportStatus"].as_str() {
-        Some("EXECUTION_REPORT_STATUS_FILL") if requested_units == filled => OrderStatus::Filled,
-        Some("EXECUTION_REPORT_STATUS_CANCELLED") if requested_units > filled => {
-            OrderStatus::Canceled
-        }
-        _ => anyhow::bail!("inconsistent terminal opening order status"),
-    };
-    let tif = match (
-        order.order_type,
-        state.get("timeInForce").and_then(Value::as_str),
-    ) {
-        // Market orders use the same DAY mapping as locally submitted orders.
-        (OrderType::Market, None) if state.get("timeInForce").is_none() => TimeInForce::Day,
-        (OrderType::Market | OrderType::Limit, Some("TIME_IN_FORCE_DAY")) => TimeInForce::Day,
-        (OrderType::Limit, Some("TIME_IN_FORCE_FILL_AND_KILL")) => TimeInForce::Ioc,
-        (OrderType::Limit, Some("TIME_IN_FORCE_FILL_OR_KILL")) if filled == requested_units => {
-            TimeInForce::Fok
-        }
-        _ => anyhow::bail!("opening order time in force unavailable or inconsistent"),
-    };
-    let mut report = OrderStatusReport::new(
-        account,
-        mapping.instrument,
-        Some(ClientOrderId::new_checked(&order.request_id)?),
-        order.venue_order_id,
-        Some(execution.side),
-        order.order_type,
-        tif,
-        status,
-        Quantity::from_decimal_dp(Decimal::from(requested_units), mapping.size_precision)?,
-        Quantity::from_decimal_dp(Decimal::from(filled), mapping.size_precision)?,
-        order.placed_at,
-        observed_at,
-        observed_at,
-        None,
-    );
-
-    if order.order_type == OrderType::Limit {
-        let wire = Money::deserialize(&state["initialSecurityPrice"])?;
-        let nanos = if verified.manifest.family == InstrumentFamily::Future {
-            anyhow::ensure!(
-                wire.currency.eq_ignore_ascii_case("pt."),
-                "missing futures point limit"
-            );
-            wire.value.decimal()?.mantissa()
-        } else if execution.bond_cash.is_some() {
-            if wire.currency.eq_ignore_ascii_case("pt.") {
-                wire.value.decimal()?.mantissa()
-            } else {
-                clean_bond_quote(wire.rub_nanos(false)?, verified.production_bond_nominal()?)?
-            }
-        } else {
-            wire.rub_nanos(false)?
-        };
-        let quote_nanos = if verified.manifest.family == InstrumentFamily::Currency {
-            let asset = crate::accounts::delivery_asset(verified)?;
-            let nominal =
-                crate::live_instruments::money(&verified.source["instrument"]["nominal"], asset)?;
-            nanos
-                .checked_mul(i128::try_from(nominal).context("invalid delivery quote nominal")?)
-                .context("delivery quote overflow")?
-        } else {
-            nanos
-        };
-        let exact = Decimal::try_from_i128_with_scale(quote_nanos, 9)?;
-        let price = Price::from_decimal_dp(exact, mapping.price_precision)?;
-        anyhow::ensure!(
-            (nanos > 0 || verified.manifest.family == InstrumentFamily::Future)
-                && price.as_decimal() == exact
-                && execution.trades.iter().all(|trade| match execution.side {
-                    OrderSide::Buy => trade.price_nanos <= nanos,
-                    OrderSide::Sell => trade.price_nanos >= nanos,
-                }),
-            "opening limit price disagrees with execution"
-        );
-        report.price = Some(price);
-    }
-    Ok(report)
+    let mut terms = OpeningTerms::new(verified, requested_units);
+    terms.confirm(execution, order, verified, state)?;
+    terms.report(account, execution, order, verified, observed_at)
 }
 
 pub(crate) fn replay(
@@ -1657,7 +1577,10 @@ impl ContractHistory<'_> {
         )
     }
 
-    fn listing(&self, execution: &HistoricalSpotExecution) -> anyhow::Result<&VerifiedInstrument> {
+    pub(crate) fn listing(
+        &self,
+        execution: &HistoricalSpotExecution,
+    ) -> anyhow::Result<&VerifiedInstrument> {
         self.instruments
             .iter()
             .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
@@ -1708,7 +1631,7 @@ impl ContractHistory<'_> {
     ) -> anyhow::Result<OrderStatusReport> {
         let item = self.listing(execution)?;
         let units = integer(&row["quantity"])?;
-        let report = opening_order_report(
+        opening_order_report(
             self.account,
             execution,
             order,
@@ -1716,20 +1639,7 @@ impl ContractHistory<'_> {
             state,
             units,
             observed_at,
-        )?;
-
-        if let Some(price) = report.price
-            && matches!(
-                item.manifest.family,
-                InstrumentFamily::Future | InstrumentFamily::Option
-            )
-        {
-            anyhow::ensure!(
-                price.as_decimal().checked_rem(item.min_price_increment) == Some(Decimal::ZERO),
-                "historical derivative limit off tick"
-            );
-        }
-        Ok(report)
+        )
     }
 
     pub(crate) fn reports(
@@ -2160,6 +2070,7 @@ fn spot_ledger(
             .context("historical position overflow")?;
         trades.sort_unstable_by_key(|trade| (trade.at, trade.id));
         executions.push(HistoricalSpotExecution {
+            opening: Some(Box::new(OpeningTerms::new(verified, requested))),
             contract: if let Some(book) = contract.filter(|_| production) {
                 Some(Box::new(ContractSettlement::capture(
                     verified,
@@ -2457,6 +2368,7 @@ mod tests {
         let (instrument, _) = crate::orders::tests::fixture();
         let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
         let execution = HistoricalSpotExecution {
+            opening: None,
             contract: None,
             bond_cash: None,
             operation_id: "opening".into(),
@@ -2531,6 +2443,7 @@ mod tests {
         let venue = VenueOrderId::from("partial-order");
         let at = try_datetime_to_unix_nanos("2026-01-03T10:00:00Z".parse().unwrap()).unwrap();
         let execution = HistoricalSpotExecution {
+            opening: None,
             contract: None,
             bond_cash: None,
             operation_id: venue.to_string(),
@@ -2980,6 +2893,7 @@ mod tests {
         check_mixed_contract_history(&scope, end, rows.clone(), &history, order.clone());
         check_contract_fill_grid(&scope, &history);
         check_settlement_restart(&scope, &history, &rows);
+        check_opening_status_restart(&scope, &rows, order.clone(), end, currency);
         if family == InstrumentFamily::Option {
             check_native_option_grid(&item, scope.account, &history);
         }
@@ -2999,6 +2913,112 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_opening_status_restart(
+        scope: &ContractHistory<'_>,
+        rows: &[Value],
+        mut state: Value,
+        end: UnixNanos,
+        currency: &str,
+    ) {
+        use nautilus_common::messages::execution::GenerateOrderStatusReports;
+
+        use crate::order_journal::OrderJournal;
+
+        let mut rows = rows.to_vec();
+        rows[1]["quantity"] = json!("20");
+        rows[1]["quantityRest"] = json!("10");
+        state["lotsRequested"] = json!("2");
+        state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        state["timeInForce"] = json!("TIME_IN_FORCE_FILL_AND_KILL");
+        state["initialSecurityPrice"] = json!({"currency":currency,"units":"11"});
+        let capture = |state: &Value| {
+            let mut history = scope.replay(end, rows.clone()).unwrap();
+            let execution = &mut history.executions[0];
+            let order = scope.verify(execution, &rows[1], state.clone()).unwrap();
+            execution
+                .confirm_opening(&order, &scope.instruments[0], state)
+                .unwrap();
+            history.orders.insert("buy".into(), order);
+            history
+        };
+        let history = capture(&state);
+        let mut inconsistent = history.clone();
+        inconsistent.executions[0]
+            .opening
+            .as_mut()
+            .unwrap()
+            .requested_units += 10;
+        assert!(inconsistent.verify_contract_payments().is_err());
+        history
+            .verify_replay(&scope.replay(end, rows.clone()).unwrap())
+            .unwrap();
+        let id = history.executions[0].instrument_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statuses.journal");
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        let mut query = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            end,
+            false,
+            Some(id),
+            Some(end),
+            Some(end),
+            None,
+            None,
+        );
+        let read = |cmd: &GenerateOrderStatusReports, items: &[VerifiedInstrument]| {
+            OrderJournal::read_order_status_reports_with_opening(
+                &path,
+                "account",
+                Some(id),
+                cmd,
+                items,
+            )
+        };
+        let reports = read(&query, scope.instruments).unwrap();
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.time_in_force, TimeInForce::Ioc);
+        assert_eq!(report.quantity.as_decimal(), Decimal::from(20));
+        assert_eq!(report.filled_qty.as_decimal(), Decimal::TEN);
+        assert_eq!(report.price.unwrap().as_decimal(), Decimal::from(11));
+        assert_eq!(report.ts_last, end);
+        assert_eq!(report.ts_init, end);
+        let mut wrong = scope.instruments[0].clone();
+        wrong.manifest.mapping.uid.push('2');
+        assert!(read(&query, &[wrong]).is_err());
+        query.open_only = true;
+        assert!(read(&query, scope.instruments).is_err());
+        query.end = None;
+        assert!(read(&query, scope.instruments).unwrap().is_empty());
+        query.open_only = false;
+        query.start = None;
+        query.end = Some((end.as_u64() - 1).into());
+        assert!(read(&query, scope.instruments).unwrap().is_empty());
+
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", Some(id)).unwrap();
+
+        for (field, value) in [
+            (
+                "initialSecurityPrice",
+                json!({"currency":currency,"units":"12"}),
+            ),
+            ("timeInForce", json!("TIME_IN_FORCE_DAY")),
+            ("timeInForce", Value::Null),
+        ] {
+            let mut changed = state.clone();
+            changed[field] = value;
+            let revised = capture(&changed);
+            assert!(history.verify_replay(&revised).is_err());
+            assert!(journal.retain_rest_spot_baseline(revised).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     fn check_settlement_restart(
@@ -3061,6 +3081,7 @@ mod tests {
         );
         let mut legacy = history.clone();
         legacy.executions[0].contract = None;
+        legacy.executions[0].opening = None;
         assert!(journal.retain_rest_spot_baseline(legacy.clone()).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), initial);
         drop(journal);

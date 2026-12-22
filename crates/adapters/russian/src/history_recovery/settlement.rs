@@ -64,6 +64,16 @@ impl ContractSettlement {
     }
 
     fn verify_payment(&self, execution: &HistoricalSpotExecution) -> anyhow::Result<()> {
+        if let Some(terms) = &execution.opening {
+            anyhow::ensure!(
+                terms.family == self.family
+                    && terms.uid == self.uid
+                    && terms.position_uid == self.position_uid
+                    && terms.lot_size == self.lot_size
+                    && terms.requested_units == self.requested_units,
+                "opening order disagrees with contract settlement"
+            );
+        }
         let money = MoneyTerms {
             currency: Currency::RUB(),
             lot_size: Decimal::from(self.lot_size),
@@ -129,18 +139,19 @@ impl ReconciledSpotHistory {
                 .iter()
                 .zip(&next.executions)
                 .all(|(prior, fresh)| {
-                    // Older journals have no settlement evidence. Only a fresh
-                    // broker read may supply it, never discard retained evidence.
+                    let full = !next.orders.is_empty();
+                    // Only legacy contract histories may lack both sets of terms.
                     if prior.contract.is_none()
+                        && prior.opening.is_none()
                         && fresh.contract.is_some()
                         && self.contract_postings.is_some()
                         && self.transfers.is_some()
                     {
                         let mut legacy = fresh.clone();
                         legacy.contract = None;
-                        return prior == &legacy;
+                        return prior.matches_opening(&legacy, full);
                     }
-                    prior == fresh
+                    prior.matches_opening(fresh, full)
                 })
     }
 

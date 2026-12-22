@@ -129,10 +129,19 @@ impl ClassScope {
             let order = crate::history_recovery::verify_order(
                 execution,
                 self.listing(execution.instrument_id)?,
-                raw,
+                raw.clone(),
                 false,
                 false,
             )?;
+
+            if execution.opening.is_some() {
+                let mut fresh = execution.clone();
+                fresh.confirm_opening(&order, self.listing(execution.instrument_id)?, &raw)?;
+                anyhow::ensure!(
+                    execution.matches_opening(&fresh, true),
+                    "delivery opening terms changed"
+                );
+            }
             anyhow::ensure!(
                 history.orders.get(&execution.operation_id) == Some(&order),
                 "delivery opening order changed"

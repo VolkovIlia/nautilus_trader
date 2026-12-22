@@ -847,6 +847,8 @@ class TBankProductionExecutionClientConfig:
         start_ns: int | None = None,
         end_ns: int | None = None,
         open_only: bool = False,
+        *,
+        include_opening: bool = False,
     ) -> list[model.OrderStatusReport]: ...
     def retained_execution_facts(
         self,
@@ -1040,6 +1042,8 @@ class TBankSandboxExecutionClientConfig:
         start_ns: int | None = None,
         end_ns: int | None = None,
         open_only: bool = False,
+        *,
+        include_opening: bool = False,
     ) -> list[model.OrderStatusReport]: ...
     def retained_execution_facts(
         self,

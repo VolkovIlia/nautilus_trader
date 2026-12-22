@@ -313,14 +313,14 @@ impl TBankClient {
         Ok(id)
     }
 
-    pub(crate) async fn read_contract_history(
+    async fn read_contract_history(
         &self,
         scope: &history_recovery::ContractHistory<'_>,
         max_pages: usize,
         selected: Option<&VerifiedInstrument>,
     ) -> anyhow::Result<(history_recovery::ReconciledSpotHistory, UnixNanos)> {
         let (history, end, _) = self
-            .read_contract_orders(scope, max_pages, selected, &HashSet::new())
+            .read_contract_orders(scope, max_pages, selected, None)
             .await?;
         Ok((history, end))
     }
@@ -330,7 +330,7 @@ impl TBankClient {
         scope: &history_recovery::ContractHistory<'_>,
         max_pages: usize,
         selected: Option<&VerifiedInstrument>,
-        report_ids: &HashSet<&str>,
+        report_ids: Option<&HashSet<&str>>,
     ) -> anyhow::Result<(
         history_recovery::ReconciledSpotHistory,
         UnixNanos,
@@ -351,21 +351,24 @@ impl TBankClient {
         let operations = read(at).await?;
         let mut history = scope.replay(at, operations.values().cloned().collect())?;
 
-        let mut reports = Vec::with_capacity(report_ids.len());
+        let requested = report_ids.map_or(0, HashSet::len);
+        let mut reports = Vec::with_capacity(requested);
 
-        for execution in &history.executions {
+        for execution in &mut history.executions {
             let query = execution.order_query(account, self.environment())?;
             let raw = self.order_state(query).await?;
             let row = operations
                 .get(&execution.operation_id)
                 .context("missing derivative operation")?;
-            let state = report_ids
-                .contains(execution.operation_id.as_str())
-                .then(|| raw.clone());
-            let order = scope.verify(execution, row, raw)?;
-
-            if let Some(state) = state {
-                reports.push(scope.order_report(execution, &order, row, &state, now())?);
+            let order = scope.verify(execution, row, raw.clone())?;
+            // Standalone fill reads can verify executions even when an archived
+            // order lacks a native point limit. Journal owners retain terms
+            // for every order, including those outside the requested subset.
+            if let Some(ids) = report_ids {
+                execution.confirm_opening(&order, scope.listing(execution)?, &raw)?;
+                if ids.contains(execution.operation_id.as_str()) {
+                    reports.push(scope.order_report(execution, &order, row, &raw, now())?);
+                }
             }
             history.orders.insert(execution.operation_id.clone(), order);
         }
@@ -375,7 +378,7 @@ impl TBankClient {
             "derivative operations changed during recovery"
         );
         anyhow::ensure!(
-            reports.len() == report_ids.len(),
+            reports.len() == requested,
             "missing selected historical order"
         );
         Ok((history, end, reports))

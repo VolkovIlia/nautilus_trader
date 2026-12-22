@@ -1221,6 +1221,12 @@ impl OrderJournal {
             }
 
             if history.income().len() > prior.income().len() {
+                let mut history = history;
+                if prior.executions != history.executions {
+                    // New broker fields cannot be backdated to a legacy opening.
+                    prior.verify_income_extension(&history)?;
+                    history.executions.clone_from(&prior.executions);
+                }
                 return self.commit(Record::RestSpotCouponCredit(Box::new(history)));
             }
             prior.verify_replay(&history)?;
@@ -1493,6 +1499,70 @@ impl OrderJournal {
             reports.push(report);
         }
         retain_order_status_reports(&mut reports, cmd);
+        Ok(reports)
+    }
+
+    /// Reopen the original journal and return local and verified opening order statuses.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked or the selected orders lack verified terms.
+    pub fn read_order_status_reports_with_opening(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateOrderStatusReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        Self::read_scoped(path, account, production_instrument)?
+            .retained_order_status_reports_with_opening(cmd, instruments)
+    }
+
+    /// Include terminal opening orders at their first observation time without a broker RPC.
+    ///
+    /// # Errors
+    /// Returns an error if the query, listing, journal or selected order evidence is incomplete.
+    pub fn retained_order_status_reports_with_opening(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let mut reports = self.retained_order_status_reports(cmd)?;
+        if cmd.open_only {
+            return Ok(reports);
+        }
+        let (at, selected) = self.opening_order_scope(cmd)?;
+        let ids = crate::execution_client::reconciliation_ids(
+            instruments.iter().map(|item| &item.manifest),
+        )?;
+        anyhow::ensure!(
+            cmd.instrument_id.is_none_or(|id| ids.contains(&id)),
+            "opening order outside inventory"
+        );
+        let account = self.report_account()?;
+        let history = self
+            .rest_spot_baseline()
+            .context("missing opening history")?;
+
+        for execution in &history.executions {
+            if !selected.contains(execution.operation_id.as_str()) {
+                continue;
+            }
+            let item = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+                .context("missing opening listing")?;
+            let terms = execution
+                .opening
+                .as_ref()
+                .context("opening order terms unavailable in legacy journal")?;
+            let order = history
+                .orders
+                .get(&execution.operation_id)
+                .context("missing opening order")?;
+            reports.push(terms.report(account, execution, order, item, at)?);
+        }
+        reports
+            .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
         Ok(reports)
     }
 
@@ -5255,6 +5325,7 @@ mod tests {
             cash_nanos: 100_000_000_000,
             positions: HashMap::from([(instrument, 10.into())]),
             executions: vec![HistoricalSpotExecution {
+                opening: None,
                 contract: None,
                 operation_id: "external".into(),
                 instrument_id: instrument,
