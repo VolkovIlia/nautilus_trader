@@ -408,6 +408,12 @@ fn decode_active_requests(
                     "active cash list differs from individual broker state"
                 );
                 listed.follows(prior)?;
+                if listed.lots_executed > 0 {
+                    // GetOrderState may no longer include earlier trades. Check
+                    // the list against the durable prefix, never merge it.
+                    let stages = journal.complete_execution_prefix(request)?;
+                    crate::reports::verify_execution_prefix(order, &listed, &stages)?;
+                }
             }
         }
     }
@@ -478,6 +484,92 @@ mod tests {
             json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
         partial["orders"][1]["lotsExecuted"] = json!("1");
         assert!(check(&partial).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[rstest::rstest]
+    fn concurrent_partial_cash_orders_retain_each_trade_after_restart(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] fund: bool,
+    ) {
+        use nautilus_model::reports::FillCommission;
+
+        use crate::{
+            provider::InstrumentFamily,
+            recovery::tests::{working_account, working_journal, working_pair_for},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let mut journal = working_journal(&path, production);
+        let scope = journal.production_instrument();
+        let family = if fund {
+            InstrumentFamily::Fund
+        } else {
+            InstrumentFamily::Share
+        };
+        let pair = working_pair_for(&mut journal, true, false, family);
+        let mut rows = Vec::new();
+
+        for (index, (id, _)) in pair.snapshots.iter().enumerate() {
+            let order = journal.order(*id).unwrap();
+            let row = json!({
+                "orderId":journal.latest(*id).unwrap().venue_order_id,
+                "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+                "lotsRequested":"2","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY",
+                "orderType":"ORDER_TYPE_LIMIT", "orderDate":"1970-01-01T00:00:00.000000012Z",
+                "stages":[{"tradeId":format!("trade-{index}"),"quantity":"1",
+                    "price":{"currency":"rub","units":"100"},
+                    "executionTime":"1970-01-01T00:00:00.000000014Z"}]
+            });
+            let partial = BrokerOrderObservation::decode(order, row.clone(), 15.into()).unwrap();
+            let mut sparse = partial.clone();
+            sparse.stages.clear();
+            sparse.observed_at = 16.into();
+            journal.observe(partial).unwrap();
+            journal.observe(sparse).unwrap();
+            rows.push(row);
+        }
+        drop(journal);
+
+        let journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let check = |value: &Value| decode_active_requests(value, Some(&journal), 17.into());
+        let raw = json!({"orders":[rows[1],rows[0]]});
+        assert_eq!(check(&raw).unwrap().len(), 2);
+        let mut sparse = raw.clone();
+        sparse["orders"][0]["stages"] = json!([]);
+        assert_eq!(check(&sparse).unwrap().len(), 2);
+
+        for (field, value) in [
+            ("tradeId", json!("trade-1")),
+            ("tradeId", json!("foreign")),
+            ("price", json!({"currency":"rub","units":"99"})),
+            ("executionTime", json!("1970-01-01T00:00:00.000000015Z")),
+        ] {
+            let mut changed = raw.clone();
+            changed["orders"][1]["stages"][0][field] = value;
+            assert!(check(&changed).is_err(), "{field}");
+        }
+
+        for (index, (id, _)) in pair.snapshots.iter().enumerate() {
+            let order = journal.order(*id).unwrap();
+            let latest = journal.latest(*id).unwrap();
+            let instrument = &pair.instruments[index];
+            assert_eq!(
+                order
+                    .remaining_spot_buy_notional(latest, instrument)
+                    .unwrap(),
+                1_002_500_000_000
+            );
+            let facts = journal
+                .spot_execution_facts(working_account(production), *id, instrument)
+                .unwrap();
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].trade_id.as_str(), format!("trade-{index}"));
+            assert_eq!(facts[0].commission, FillCommission::Unknown);
+        }
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 

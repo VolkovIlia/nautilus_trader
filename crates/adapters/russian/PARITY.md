@@ -1651,8 +1651,21 @@ can exceed the configured observation deadline. A replacement needs room
 for both request IDs until the broker outcome is known. Linked and locally
 released orders require exclusive admission. Class accounts use the
 single-instrument checks described below.
-Offline restart and wallet tests cover both environments. Broker acceptance
-under concurrent fills remains outstanding.
+
+A sandbox process restart on 2026-12-22 recovered two working DAY buys,
+one SBER lot at 250 RUB and two SBMX lots at 14.125 RUB. The broker and
+native account agreed on a combined reserve of 278.389125 RUB. Both
+orders were canceled after recovery. A further restart preserved the
+original order identities, two cancellations and the released balance.
+
+The client checks the final active list against the individual order
+observations during execution recovery. A partial response may omit
+trades already present in the journal. Every trade it does report must
+match a retained trade on the same order, including execution time,
+price and quantity. A list alone cannot supply missing executions or
+establish final fees. Offline restart tests cover concurrent partial
+fills in both environments. Broker acceptance under concurrent partial
+fills remains outstanding.
 
 ### Changing a working limit
 

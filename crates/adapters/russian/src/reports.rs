@@ -1231,7 +1231,6 @@ fn verify_spot_operation(
         "operation cumulative quantity mismatch"
     );
     verify_execution_prefix(order, obs, stages)?;
-    verify_execution_prefix_extension(&obs.stages, stages)?;
     let mut indexed = HashMap::new();
     let mut gross = 0_i128;
 
@@ -1354,14 +1353,14 @@ pub fn verify_execution_prefix(
     stages: &[BrokerFillStage],
 ) -> anyhow::Result<()> {
     obs.validate_retained(order)?;
-    let mut ids = HashSet::new();
+    // A sparse response can omit retained trades, but every reported stage
+    // must match an execution in the complete cumulative prefix.
+    verify_execution_prefix_extension(&obs.stages, stages)?;
     let mut lots = 0_i64;
 
     for stage in stages {
         anyhow::ensure!(
             !stage.trade_id.is_empty()
-                && ids.insert(stage.trade_id.as_str())
-                && stage.lots > 0
                 && crate::orders::broker_timestamp_in_window(
                     stage.execution_at,
                     order.prepared_at(),

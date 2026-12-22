@@ -1792,7 +1792,8 @@ impl SandboxOrderClient {
                 facts.push(fact);
             }
         }
-        let after = self.active_requests().await?;
+        let after =
+            crate::reconciliation::active_cash_requests(&self.client, &self.journal).await?;
         anyhow::ensure!(
             before == after && after == active,
             "active broker inventory incomplete or changed"
