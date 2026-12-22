@@ -4532,6 +4532,14 @@ the following fields in the JSON object. All four fields are required.
 
 Use whole lots expressed in native units for the order and position
 limits. The profile's `max_position_units` caps the projected long position.
+Each risk check compares the proposed starting quantities with every
+broker inventory observation. A nonzero derivative holding outside the
+profile or beyond its long or short limit blocks increases across all
+contracts. A batch that only reduces existing positions can proceed
+subject to the usual order, projected position, funding and loss checks.
+A planned exit cannot offset a simultaneous increase in another contract.
+Spot holdings in a mixed account do not require derivative limits.
+
 The loss check uses reported RUB portfolio value before and after pricing
 and during final reconciliation. It removes net external transfers since
 Moscow midnight and deducts all proposed commissions at each observation.

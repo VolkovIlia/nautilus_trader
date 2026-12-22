@@ -88,6 +88,21 @@ impl ProductionDerivativeRisk {
         Ok(())
     }
 
+    fn check_holding(&self, id: InstrumentId, quantity: i64) -> anyhow::Result<()> {
+        let limits = self
+            .profile
+            .limits
+            .get(&id)
+            .context("contract outside derivative profile")?;
+        let short = self.max_short_units.get(&id).copied().unwrap_or(0);
+        anyhow::ensure!(
+            quantity <= limits.max_position_units
+                && quantity >= short.checked_neg().context("short limit overflow")?,
+            "derivative order or position exceeds profile"
+        );
+        Ok(())
+    }
+
     pub(crate) fn check_position(
         &self,
         id: InstrumentId,
@@ -99,15 +114,11 @@ impl ProductionDerivativeRisk {
             .limits
             .get(&id)
             .context("contract outside derivative profile")?;
-        let short = self.max_short_units.get(&id).copied().unwrap_or(0);
         anyhow::ensure!(
-            max_order_units > 0
-                && max_order_units <= u64::try_from(limits.max_order_units)?
-                && projected <= limits.max_position_units
-                && projected >= short.checked_neg().context("short limit overflow")?,
+            max_order_units > 0 && max_order_units <= u64::try_from(limits.max_order_units)?,
             "derivative order or position exceeds profile"
         );
-        Ok(())
+        self.check_holding(id, projected)
     }
 
     pub(crate) fn check_batch(&self, previews: &[DerivativeOrderPreview]) -> anyhow::Result<i128> {
@@ -138,7 +149,102 @@ impl ProductionDerivativeRisk {
         Ok(fees)
     }
 
-    pub(crate) fn check_observations(
+    // Orders in a batch can execute independently. Never use a planned
+    // reduction to justify an increase while any contract breaches its cap.
+    pub(crate) fn check_portfolio(
+        &self,
+        listings: &[VerifiedInstrument],
+        snapshots: &[&AccountObservation],
+        projections: impl IntoIterator<Item = (InstrumentId, i64, i64)>,
+        transfers: Option<&[CashTransferPosting]>,
+        fees: i128,
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.check_observations(snapshots, transfers, fees, now)?;
+        let inventory: HashMap<_, _> = listings
+            .iter()
+            .map(|item| (item.manifest.mapping.instrument, item))
+            .collect();
+        anyhow::ensure!(
+            inventory.len() == listings.len(),
+            "duplicate derivative inventory"
+        );
+        let mut positions = HashMap::new();
+        let mut reducing = true;
+
+        for (id, held, projected) in projections {
+            let item = inventory.get(&id).context("projection outside inventory")?;
+            let lot = i64::from(item.manifest.mapping.lot_size);
+            anyhow::ensure!(
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ) && lot > 0
+                    && projected % lot == 0
+                    && positions.insert(id, held).is_none()
+                    && held != projected
+                    && (held == 0 || projected == 0 || held.signum() == projected.signum()),
+                "invalid derivative portfolio projection"
+            );
+            self.check_holding(id, projected)?;
+            reducing &= projected.unsigned_abs() < held.unsigned_abs();
+        }
+        anyhow::ensure!(
+            !positions.is_empty() && !snapshots.is_empty(),
+            "missing derivative portfolio evidence"
+        );
+
+        for snapshot in snapshots {
+            anyhow::ensure!(
+                snapshot.account == self.profile.broker_account,
+                "derivative portfolio account mismatch"
+            );
+            let mut observed = HashMap::new();
+
+            for row in &snapshot.holdings {
+                let item = inventory
+                    .get(&row.instrument)
+                    .context("unmapped portfolio holding")?;
+                let mapping = &item.manifest.mapping;
+                anyhow::ensure!(
+                    row.uid == mapping.uid
+                        && row.position_uid == item.manifest.position_uid
+                        && row.terms_id == item.terms_id
+                        && observed.insert(row.instrument, row.quantity).is_none(),
+                    "derivative portfolio holding identity mismatch"
+                );
+
+                if !matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ) {
+                    continue;
+                }
+                let lot = i64::from(mapping.lot_size);
+                anyhow::ensure!(
+                    lot > 0
+                        && row.quantity % lot == 0
+                        && row.blocked >= 0
+                        && row.unblocked.checked_add(row.blocked) == Some(row.quantity),
+                    "invalid derivative portfolio quantity"
+                );
+
+                if !reducing && row.quantity != 0 {
+                    self.check_holding(row.instrument, row.quantity)?;
+                }
+            }
+
+            for (id, held) in &positions {
+                anyhow::ensure!(
+                    observed.get(id).copied().unwrap_or(0) == *held,
+                    "derivative projection differs from account holdings"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_observations(
         &self,
         snapshots: &[&AccountObservation],
         transfers: Option<&[CashTransferPosting]>,
@@ -178,6 +284,164 @@ mod tests {
             max_batch_debit_rub_nanos: 100,
             min_free_rub_nanos: 10,
         }
+    }
+
+    fn contract(
+        symbol: &str,
+        family: InstrumentFamily,
+        quantity: i64,
+    ) -> (VerifiedInstrument, crate::accounts::Holding) {
+        let (mut item, _) = fixture();
+        let instrument = InstrumentId::from(symbol);
+        item.manifest.family = family;
+        item.manifest.mapping.instrument = instrument;
+        item.manifest.mapping.uid = format!("uid-{symbol}");
+        item.manifest.position_uid = format!("position-{symbol}");
+        let holding = crate::accounts::Holding {
+            instrument,
+            uid: item.manifest.mapping.uid.clone(),
+            position_uid: item.manifest.position_uid.clone(),
+            terms_id: item.terms_id.clone(),
+            unblocked: quantity,
+            blocked: 0,
+            quantity,
+        };
+        (item, holding)
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future, 20, true, true)]
+    #[case(InstrumentFamily::Future, 30, true, false)]
+    #[case(InstrumentFamily::Future, -10, true, true)]
+    #[case(InstrumentFamily::Future, -20, true, false)]
+    #[case(InstrumentFamily::Option, 30, true, false)]
+    #[case(InstrumentFamily::Option, -10, true, false)]
+    #[case(InstrumentFamily::Option, 10, false, false)]
+    #[case(InstrumentFamily::Future, 0, false, true)]
+    #[case(InstrumentFamily::Bond, 100, false, true)]
+    fn derivative_portfolio_limits_each_held_contract(
+        #[case] family: InstrumentFamily,
+        #[case] quantity: i64,
+        #[case] authorized: bool,
+        #[case] allowed: bool,
+        #[values(false, true)] closing: bool,
+    ) {
+        let mut risk = risk();
+        let (_, mut snapshot, now) = setup();
+        let id = fixture().0.manifest.mapping.instrument;
+        let (target, held) = contract(&id.to_string(), InstrumentFamily::Future, 10);
+        let (peer, mut other) = contract("PEER.MOEX", family, quantity);
+
+        if authorized {
+            risk.profile
+                .limits
+                .insert(other.instrument, risk.profile.limits[&id].clone());
+            if family == InstrumentFamily::Future {
+                risk.max_short_units.insert(other.instrument, 10);
+            }
+        }
+
+        if quantity > 0 {
+            other.blocked = 10;
+            other.unblocked -= 10;
+        }
+        let listings = [target, peer];
+        risk.validate_scope(&snapshot.account, risk.profile.strategy_id, &listings)
+            .unwrap();
+        snapshot.holdings = vec![held, other];
+        let projected = if closing { 0 } else { 20 };
+        let result = risk.check_portfolio(
+            &listings,
+            &[&snapshot],
+            [(id, 10, projected)],
+            Some(&[]),
+            0,
+            now,
+        );
+        assert_eq!(result.is_ok(), allowed || closing, "{result:?}");
+    }
+
+    #[rstest::rstest]
+    #[case("scope")]
+    #[case("account")]
+    #[case("uid")]
+    #[case("position")]
+    #[case("terms")]
+    #[case("blocked")]
+    #[case("duplicate")]
+    #[case("lot")]
+    #[case("quantity")]
+    #[case("missing")]
+    fn derivative_portfolio_checks_every_observation_even_on_exit(#[case] change: &str) {
+        let risk = risk();
+        let (_, mut snapshot, now) = setup();
+        let id = fixture().0.manifest.mapping.instrument;
+        let (target, held) = contract(&id.to_string(), InstrumentFamily::Future, 10);
+        snapshot.holdings.push(held.clone());
+        let mut other = snapshot.clone();
+        let row = &mut other.holdings[0];
+
+        match change {
+            "scope" => row.instrument = InstrumentId::from("OTHER.MOEX"),
+            "account" => other.account = "other".into(),
+            "uid" => row.uid.push('x'),
+            "position" => row.position_uid.push('x'),
+            "terms" => row.terms_id.push('x'),
+            "blocked" => row.blocked = 10,
+            "duplicate" => other.holdings.push(held),
+            "lot" => {
+                row.quantity = 9;
+                row.unblocked = 9;
+            }
+            "quantity" => {
+                row.quantity = 20;
+                row.unblocked = 20;
+            }
+            "missing" => other.holdings.clear(),
+            _ => unreachable!(),
+        }
+        assert!(
+            risk.check_portfolio(
+                &[target],
+                &[&snapshot, &other, &snapshot],
+                [(id, 10, 0)],
+                Some(&[]),
+                0,
+                now,
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(-30)]
+    #[case(30)]
+    fn derivative_portfolio_never_funds_an_increase_with_an_unfilled_exit(#[case] quantity: i64) {
+        let mut risk = risk();
+        let (_, mut snapshot, now) = setup();
+        let id = fixture().0.manifest.mapping.instrument;
+        let (target, held) = contract(&id.to_string(), InstrumentFamily::Future, quantity);
+        let (peer, other) = contract("PEER.MOEX", InstrumentFamily::Option, 10);
+        let second = other.instrument;
+        risk.profile
+            .limits
+            .insert(second, risk.profile.limits[&id].clone());
+        risk.max_short_units.insert(id, 20);
+        snapshot.holdings = vec![held, other];
+        let listings = [target, peer];
+        let check = |next| {
+            risk.check_portfolio(
+                &listings,
+                &[&snapshot],
+                [(id, quantity, quantity.signum() * 10), (second, 10, next)],
+                Some(&[]),
+                0,
+                now,
+            )
+        };
+        check(0).unwrap();
+        assert!(check(20).is_err());
+        assert!(check(-10).is_err());
     }
 
     fn rub(nanos: i64) -> Money {

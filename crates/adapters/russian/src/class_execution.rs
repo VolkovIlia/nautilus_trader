@@ -3342,10 +3342,12 @@ async fn verify_class_funding(
             .sandbox_risk
             .as_deref()
             .context("missing derivative risk observations")?;
-        budget.check_profile(risk, order, tail, cut.local_units)?;
+        let (held, projected) = budget.check_profile(risk, order, tail, cut.local_units)?;
         let fees = Money::from_decimal_exact(fees, Currency::RUB())?;
-        risk.check_observations(
+        risk.check_portfolio(
+            scope.instruments(),
             &[&observations.before, &observations.after],
+            [(order.instrument(), held, projected)],
             Some(&observations.deposits),
             crate::execution::money_nanos(fees)?,
             clock(),
@@ -3385,12 +3387,12 @@ impl ClassBudget {
         order: &PreparedOrder,
         tail: &[PreparedOrder],
         held: Decimal,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<(i64, i64)> {
         let largest = tail
             .iter()
             .map(PreparedOrder::lots)
             .fold(order.lots(), i64::max);
-        let (_, projected) = self.positions(order, held)?;
+        let (held, projected) = self.positions(order, held)?;
         risk.check_position(
             order.instrument(),
             u64::try_from(order.native_units(largest)?)?,
@@ -3401,7 +3403,7 @@ impl ClassBudget {
                 && self.remaining >= Decimal::try_from_i128_with_scale(risk.min_free_rub_nanos, 9)?,
             "derivative debit or free cash limit exceeded"
         );
-        Ok(())
+        Ok((held, projected))
     }
 }
 

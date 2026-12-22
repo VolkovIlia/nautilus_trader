@@ -375,8 +375,12 @@ impl TBankSandboxExecutionConfig {
                     previews.push(preview);
                 }
                 let fees = risk.check_batch(&previews)?;
-                risk.check_observations(
+                risk.check_portfolio(
+                    scope.instruments(),
                     &[&observations.before, &observations.after, &after],
+                    previews
+                        .iter()
+                        .map(|row| (row.instrument_id, row.position_units, row.projected_units)),
                     Some(&observations.deposits),
                     fees,
                     end,
@@ -582,8 +586,12 @@ impl TBankProductionExecutionConfig {
                     "stale derivative profile preview"
                 );
                 after.verify_convergence(current, end, self.max_age_ns, self.max_age_ns)?;
-                risk.check_observations(
+                risk.check_portfolio(
+                    scope.instruments(),
                     &[&before, &after, current],
+                    previews
+                        .iter()
+                        .map(|row| (row.instrument_id, row.position_units, row.projected_units)),
                     history.transfers.as_deref(),
                     fees,
                     end,
