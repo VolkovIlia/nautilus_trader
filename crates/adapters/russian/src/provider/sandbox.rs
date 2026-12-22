@@ -6,7 +6,7 @@ use anyhow::Context;
 use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::identifiers::InstrumentId;
 
-use super::{InstrumentFamily, TBankInstrumentUniverse};
+use super::{InstrumentFamily, TBankInstrumentUniverse, TermsBook};
 use crate::{
     class_recovery::ClassScope,
     execution_client::{
@@ -32,6 +32,34 @@ impl TBankSandboxExecutionConfig {
         max_operation_pages: usize,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
+        Self::from_providers(
+            broker_account,
+            token,
+            journal_path,
+            &[(provider, instrument_ids)],
+            timeout_secs,
+            max_operation_pages,
+            max_age_ns,
+        )
+        .await
+    }
+
+    /// Build one account inventory from ordered provider selections. Each provider
+    /// keeps its own reference checks and dated publications, including on restart.
+    /// Use `None` to include all instruments of a provider.
+    ///
+    /// # Errors
+    /// Returns an error if a selection is empty, identities overlap, the combined
+    /// scope is unsupported, or broker verification or terms validation fails.
+    pub async fn from_providers(
+        broker_account: String,
+        token: SecretString,
+        journal_path: PathBuf,
+        providers: &[(&TBankInstrumentUniverse, Option<&[InstrumentId]>)],
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
         Environment::Sandbox.account_id(&broker_account)?;
         anyhow::ensure!(
             (1..=100).contains(&max_operation_pages),
@@ -41,7 +69,17 @@ impl TBankSandboxExecutionConfig {
             (1..=120_000_000_000).contains(&max_age_ns),
             "invalid snapshot age"
         );
-        let manifests = provider.select(instrument_ids, None)?;
+        let mut selections = Vec::with_capacity(providers.len());
+        let mut manifests = Vec::new();
+
+        for &(provider, ids) in providers {
+            let selected = provider.select(ids, None)?;
+            anyhow::ensure!(!selected.is_empty(), "empty sandbox execution selection");
+            let start = manifests.len();
+            manifests.extend(selected);
+            selections.push((provider, start..manifests.len()));
+        }
+
         let first = manifests
             .first()
             .context("empty sandbox execution selection")?;
@@ -62,9 +100,15 @@ impl TBankSandboxExecutionConfig {
             "unsupported mixed sandbox execution scope"
         );
         let client = TBankClient::new(Environment::Sandbox, token.clone(), timeout_secs)?;
-        let instruments = provider
-            .verify_manifests(&client, manifests.iter().copied())
-            .await?;
+        let mut instruments = Vec::with_capacity(manifests.len());
+
+        for (provider, range) in &selections {
+            instruments.extend(
+                provider
+                    .verify_manifests(&client, manifests[range.clone()].iter().copied())
+                    .await?,
+            );
+        }
 
         if !equities {
             ClassScope::validate_sandbox_scope(&instruments)?;
@@ -75,8 +119,18 @@ impl TBankSandboxExecutionConfig {
                 crate::accounts::delivery_asset(item)?;
             }
         }
-        let terms =
-            provider.execution_terms(&instruments, get_atomic_clock_realtime().get_time_ns())?;
+        // Resolve every publication at the same instant after the last broker call.
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let mut terms = Vec::new();
+
+        for (provider, range) in selections {
+            terms.extend(provider.execution_terms(&instruments[range], now)?);
+        }
+
+        if providers.len() > 1 {
+            TermsBook::new(terms.clone())?;
+        }
+
         Ok(Self {
             reconciliation: TBankReconciliationConfig {
                 broker_account,
@@ -89,5 +143,40 @@ impl TBankSandboxExecutionConfig {
             terms,
             max_age_ns,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::provider::tests::listing;
+
+    #[tokio::test]
+    async fn sandbox_providers_reject_overlapping_inventory_before_io() {
+        let (first, _) = TBankInstrumentUniverse::from_shares(vec![listing()], 10.into()).unwrap();
+        let mut row = listing();
+        row["classCode"] = json!("TQTF");
+        row["uid"] = json!("other");
+        let (other, _) = TBankInstrumentUniverse::from_shares(vec![row], 20.into()).unwrap();
+
+        for (next, message) in [
+            (&first, "duplicate reconciliation instrument"),
+            (&other, "ambiguous position UID"),
+        ] {
+            let error = TBankSandboxExecutionConfig::from_providers(
+                "demo".into(),
+                "test-token".into(),
+                PathBuf::from("orders.journal"),
+                &[(&first, None), (next, None)],
+                30,
+                10,
+                30_000_000_000,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.to_string().contains(message));
+        }
     }
 }

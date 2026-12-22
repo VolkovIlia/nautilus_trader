@@ -71,10 +71,27 @@ execution = await TBankSandboxExecutionClientConfig.from_provider(
 Rust callers use `TBankSandboxExecutionConfig::from_provider` with the same
 `TBankInstrumentUniverse`. Omitting IDs selects the entire catalog. Select
 shares and funds together, distinct currency or metal wallets together, or a
-single bond, future or option. The constructor verifies broker identities in
+single bond, or futures and options together. The constructor verifies broker identities in
 selection order and retains the selected dated terms. Journal creation and
 account reconciliation remain separate. For a restart with local orders,
 supply a provider with the original dated publications covering those orders.
+
+For a journal spanning separate provider snapshots, use
+`TBankSandboxExecutionConfig::from_providers` in Rust or the Python equivalent.
+Each pair selects IDs in caller order. Pass `None` for the whole provider.
+
+```python
+execution = await TBankSandboxExecutionClientConfig.from_providers(
+    account_id, token, journal_path, [(previous, None), (options, [option_id])]
+)
+```
+
+Include the original journal instruments even when opening orders only on
+the new contracts. The factory checks the combined inventory for duplicate
+IDs, broker UIDs and ambiguous position UIDs before broker requests. It
+rechecks each listing against its own provider and resolves all terms at a
+common time after verification. Configure risk limits on the combined scope.
+
 A new catalog snapshot establishes terms only from its observation time.
 
 Save the provider before the first order. Keep the original snapshot with

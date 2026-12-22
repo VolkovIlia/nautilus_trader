@@ -4368,13 +4368,51 @@ impl TBankSandboxExecutionClientConfig {
         max_reprice_book_age_ns: Option<u64>,
         max_list_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
+        Self::from_providers(
+            py,
+            broker_account,
+            token,
+            journal_path,
+            vec![(provider, instrument_ids)],
+            timeout_secs,
+            max_operation_pages,
+            max_age_ns,
+            max_short_lots,
+            require_exchange_session,
+            max_reprice_book_age_ns,
+            max_list_age_ns,
+        )
+    }
+
+    /// Reverify ordered (provider, instrument IDs or None) pairs as one sandbox inventory.
+    #[staticmethod]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (broker_account, token, journal_path, providers, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000, *, max_short_lots=None, require_exchange_session=false, max_reprice_book_age_ns=None, max_list_age_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxExecutionClientConfig]", imports = ("typing",)))]
+    fn from_providers<'py>(
+        py: Python<'py>,
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        providers: Vec<(PyTBankInstrumentProvider, Option<Vec<InstrumentId>>)>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+        max_short_lots: Option<i64>,
+        require_exchange_session: bool,
+        max_reprice_book_age_ns: Option<u64>,
+        max_list_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let base = TBankSandboxExecutionConfig::from_provider(
+            let selections = providers
+                .iter()
+                .map(|(provider, ids)| (&provider.universe, ids.as_deref()))
+                .collect::<Vec<_>>();
+            let base = TBankSandboxExecutionConfig::from_providers(
                 broker_account,
                 token.into(),
                 journal_path,
-                &provider.universe,
-                instrument_ids.as_deref(),
+                &selections,
                 timeout_secs,
                 max_operation_pages,
                 max_age_ns,

@@ -517,6 +517,34 @@ def currency_listing(code: str, nominal: int) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_sandbox_providers_validate_combined_inventory_before_io(tmp_path: Path) -> None:
+    """
+    Reject conflicts across separately valid selections without opening a journal.
+    """
+    first, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    second = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", other], ["currency", currency_listing("kzt", 100)]]),
+        200,
+    )
+    share, pair = (row[0] for row in second.mappings)
+    path = tmp_path / "orders.journal"
+    configure = TBankSandboxExecutionClientConfig.from_providers
+
+    for selections, message in [
+        ([], "empty sandbox"),
+        ([(first, None), (second, [])], "empty sandbox"),
+        ([(first, None), (first, None)], "duplicate reconciliation instrument"),
+        ([(first, None), (second, [share])], "ambiguous position UID"),
+        ([(first, None), (second, [pair])], "unsupported mixed"),
+        ([(first, None), (second, [first.mappings[0][0]])], "unconfigured"),
+    ]:
+        with pytest.raises(RuntimeError, match=message):
+            await configure("demo", "test-token", path, selections)
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
 async def test_sandbox_provider_rejects_invalid_selection_before_io(tmp_path: Path) -> None:
     """
     Reject invalid sandbox selections and budgets before broker I/O.

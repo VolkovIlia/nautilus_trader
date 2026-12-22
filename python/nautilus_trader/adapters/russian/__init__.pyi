@@ -1104,6 +1104,23 @@ class TBankSandboxExecutionClientConfig:
         max_list_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankSandboxExecutionClientConfig]: ...
     @staticmethod
+    def from_providers(
+        broker_account: str,
+        token: str,
+        journal_path: str | os.PathLike | pathlib.Path,
+        providers: typing.Sequence[
+            tuple[TBankInstrumentProvider, typing.Sequence[model.InstrumentId] | None]
+        ],
+        timeout_secs: int = 30,
+        max_operation_pages: int = 10,
+        max_age_ns: int = ...,
+        *,
+        max_short_lots: int | None = None,
+        require_exchange_session: bool = False,
+        max_reprice_book_age_ns: int | None = None,
+        max_list_age_ns: int | None = None,
+    ) -> typing.Awaitable[TBankSandboxExecutionClientConfig]: ...
+    @staticmethod
     def for_derivative_recovery(
         broker_account: str,
         token: str,
