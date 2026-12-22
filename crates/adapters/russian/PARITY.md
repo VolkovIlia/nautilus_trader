@@ -1659,13 +1659,12 @@ For T-Bank shares, funds and production fixed-nominal RUB bonds the cash
 client converts native units to whole lots. A quantity-only change keeps the previous price. By default a new price
 must decrease for a buy or increase for a sale. An independent share
 or fund order can opt into [passive changes](#passive-limit-changes)
-at unchanged size. The client checks the
+while keeping or reducing its size. The client checks the
 current venue ID, unfilled DAY order, active inventory and private streams.
 An increase must fit the broker's own-funds limit for the full new order
 even if the broker still blocks the old reservation. This conservative
 check can refuse an increase until funds are released. Production also
-checks the configured risk profile and estimated purchase cost. Linked
-orders cannot change quantity. Reduce-only sales cannot grow.
+checks the configured risk profile and estimated purchase cost. List members and sandbox bracket entries can only shrink. Reduce-only sales cannot grow.
 
 For a bond, keep the strategy price in percent of nominal. RiskEngine
 checks the entire revised dirty consideration against the monetary limit
@@ -2657,10 +2656,21 @@ and cancellation do not require enabling repricing. Production admission and
 replay have local test coverage. Broker acceptance in production is unverified.
 
 Use `Strategy.modify_order` or `Strategy.modify_orders` for independent
-unfilled DAY limits, including members of a cash order list. Keep the
-quantity unchanged for each price change toward the market. Sandbox
-strategies can also modify an unfilled bracket entry individually while
-both exits are held.
+unfilled DAY limits, including members of a cash order list. A move toward
+the market can keep or reduce the current quantity in whole lots. A buy
+must stay at or below the best bid and a sale at or above the best ask.
+For example, to raise a two-lot buy to the bid and keep one 10-unit lot,
+send both changes in one command.
+
+```python
+self.modify_order(order.client_order_id, quantity=Quantity.from_int(10), price=quote.bid_price)
+```
+
+The client checks each new size against the last confirmed revision.
+A combined reduction requires a retained share or fund identity and
+an account-bound quote. Older clients cannot replay such revisions.
+Sandbox strategies can also modify an unfilled bracket entry individually
+while both exits are held.
 
 After a standalone emulated DAY limit has been released and accepted,
 use a single `modify_order` on its original client order ID. The client
@@ -2961,8 +2971,9 @@ checks the combined purchase cost or unblocked sale quantity. The fee
 reserve includes commissions for working limits. The client waits for
 the native account to reflect the new broker reserve before continuing.
 A partial fill stops further cash submissions until reconciliation.
-An unfilled cash limit can move away from the market after dispatch.
-Its quantity and terms must remain unchanged. Recovery follows the
+An unfilled cash list member can shrink in whole lots after dispatch.
+It can move away from the market or use an enabled passive change.
+Its dated terms must remain unchanged. Recovery follows the
 confirmed replacement chain to verify the original list membership.
 
 For bonds, the risk engine checks
@@ -3266,7 +3277,7 @@ exchange session, a flat instrument and no other working orders. A working
 entry can be canceled. Use the strategy's standard `modify_order` to lower
 the price of an unfilled DAY limit while both original exits are still held.
 With passive repricing enabled, you can also raise the limit up to the
-current bid at unchanged size. Each new price must stay strictly between
+current bid while keeping or reducing the size. Each new price must stay strictly between
 the original stop and target, including after a prior reduction or restart.
 You can also reduce the unfilled
 entry in whole lots, with or without a price change. For example, use

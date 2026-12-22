@@ -4293,7 +4293,13 @@ impl OrderJournal {
                         "replacement book differs from original release"
                     );
                     anyhow::ensure!(
-                        matches!(record, Record::Replace { .. })
+                        matches!(
+                            record,
+                            Record::Replace { .. }
+                                | Record::ReduceCashListMember { .. }
+                                | Record::ReduceBracketEntry { .. }
+                        ) && (order.lots() == original.order.lots()
+                            || initial.family() == order.family())
                             && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
                             && (initial.direct_submission().is_some()
                                 || initial.list_submission().is_some()

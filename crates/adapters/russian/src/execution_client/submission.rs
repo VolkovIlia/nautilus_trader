@@ -1059,6 +1059,7 @@ mod tests {
         #[values(false, true)] production: bool,
         #[values(None, Some(0), Some(1))] reduce_at: Option<usize>,
         #[values(false, true)] passive: bool,
+        #[values(false, true)] passive_reduction: bool,
     ) {
         let (mut verified, terms) = fixture();
         verified.manifest.family = family;
@@ -1231,7 +1232,7 @@ mod tests {
                 .try_order_owned(&legs[0].client_order_id)
                 .unwrap();
             let reducing = reduce_at == Some(index);
-            let toward = passive && !reducing;
+            let toward = if reducing { passive_reduction } else { passive };
             let price = if toward {
                 ["100.30", "100.35"][index]
             } else {

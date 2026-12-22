@@ -1846,6 +1846,18 @@ impl PreparedOrder {
         }
     }
 
+    // Compare against the immediately preceding revision, even after a restart.
+    // Older journals without a listing family only support price-only moves.
+    pub(crate) fn valid_passive_size(&self, original: &Self) -> bool {
+        self.lots == original.lots
+            || (self.lots < original.lots
+                && original.family == self.family
+                && matches!(
+                    self.family,
+                    Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+                ))
+    }
+
     pub(crate) fn has_reprice_book(&self) -> bool {
         self.reprice_book.is_some()
     }
@@ -2012,7 +2024,8 @@ impl PreparedOrder {
             anyhow::ensure!(
                 book.target == original.request_id
                     && self.moves_toward_market(original)
-                    && self.lots == original.lots
+                    && self.valid_passive_size(original)
+                    && (self.lots == original.lots || book.account_id.is_some())
                     && self.terms_id == original.terms_id
                     && self.price_unit == PriceUnit::Currency
                     && self.price_nanos == Some(ratio(new, Decimal::ONE, 9)?)
@@ -3910,14 +3923,14 @@ pub(crate) mod tests {
             .into_iter()
             .enumerate()
         {
-            let passive = matches!(entry, Entry::Passive(step) if i == step)
+            let passive = matches!(entry, Entry::Passive(step) | Entry::PassiveReduction(step) if i == step)
                 || matches!(entry, Entry::RaiseTwice);
             let price = match (entry, i) {
                 (Entry::RaiseTwice, 1) => "100.45",
                 _ if passive => "100.35",
                 _ => price,
             };
-            let reduce = matches!(entry, Entry::Reduced(step) if i == step)
+            let reduce = matches!(entry, Entry::Reduced(step) | Entry::PassiveReduction(step) if i == step)
                 || matches!(entry, Entry::Passive(1)) && i == 0;
             let native = cache.order_owned(&id).unwrap();
             verify_bracket_amendment(&journal, &native, cache, client, account).unwrap();
@@ -3929,7 +3942,7 @@ pub(crate) mod tests {
                 id,
                 native.venue_order_id(),
                 reduce.then(|| parent.quantity() - Quantity::from(10)),
-                (!(reduce && i == 0)).then(|| Price::from(price)),
+                (passive || !reduce || i != 0).then(|| Price::from(price)),
                 None,
                 UUID4::new(),
                 13.into(),
@@ -4098,14 +4111,17 @@ pub(crate) mod tests {
         }
         assert_eq!(
             restored.quantity(),
-            if matches!(entry, Entry::Reduced(_) | Entry::Passive(1)) {
+            if matches!(
+                entry,
+                Entry::Reduced(_) | Entry::Passive(1) | Entry::PassiveReduction(_)
+            ) {
                 parent.quantity() - Quantity::from(10)
             } else {
                 parent.quantity()
             }
         );
         let expected_price = match entry {
-            Entry::Passive(1) => "100.35",
+            Entry::Passive(1) | Entry::PassiveReduction(1) => "100.35",
             Entry::RaiseTwice => "100.45",
             _ => "100.05",
         };
@@ -4402,6 +4418,26 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[case("98.00", 1)]
     #[case("102.00", 2)]
+    fn cash_bracket_passive_reduction_recovers_protected_quantity(
+        #[case] bid: &str,
+        #[case] leg: usize,
+        #[values(0, 1)] step: usize,
+        #[values(false, true)] partial: bool,
+    ) {
+        run_cash_bracket(
+            bid,
+            leg,
+            true,
+            partial,
+            Some(bid),
+            false,
+            Entry::PassiveReduction(step),
+        );
+    }
+
+    #[rstest::rstest]
+    #[case("98.00", 1)]
+    #[case("102.00", 2)]
     fn cash_bracket_rechecks_passive_book_on_each_revision(#[case] bid: &str, #[case] leg: usize) {
         run_cash_bracket(bid, leg, true, false, Some(bid), false, Entry::RaiseTwice);
     }
@@ -4445,6 +4481,7 @@ pub(crate) mod tests {
         Limit,
         Repriced,
         Passive(usize),
+        PassiveReduction(usize),
         RaiseTwice,
         Reduced(usize),
     }
@@ -4470,7 +4507,10 @@ pub(crate) mod tests {
         use crate::bracket::resolve_cash_order;
 
         let defer = terminal_bid.is_some();
-        let reduced = matches!(entry_kind, Entry::Reduced(_) | Entry::Passive(1));
+        let reduced = matches!(
+            entry_kind,
+            Entry::Reduced(_) | Entry::Passive(1) | Entry::PassiveReduction(_)
+        );
         let canceled_before_restart = restart && partial && (!defer || reduced);
         let settle = defer
             && (reduced
@@ -4629,7 +4669,11 @@ pub(crate) mod tests {
 
         let accepted = if matches!(
             entry_kind,
-            Entry::Repriced | Entry::Passive(_) | Entry::RaiseTwice | Entry::Reduced(_)
+            Entry::Repriced
+                | Entry::Passive(_)
+                | Entry::RaiseTwice
+                | Entry::Reduced(_)
+                | Entry::PassiveReduction(_)
         ) {
             journal = amend_bracket(
                 entry_kind,
@@ -6288,6 +6332,20 @@ pub(crate) mod tests {
         let decoded: PreparedOrder = serde_json::from_slice(&raw).unwrap();
         assert_eq!(decoded, revised);
         decoded.validate_replacement(&original).unwrap();
+        let mut smaller = revised.clone();
+        smaller.lots -= 1;
+        let body = smaller.replace_body(&original, "venue").unwrap();
+        assert_eq!(body["quantity"], "1");
+        assert_eq!(body["confirmMarginTrade"], false);
+        let mut legacy = smaller.clone();
+        legacy.reprice_book.as_mut().unwrap().account_id = None;
+        assert!(legacy.validate_replacement(&original).is_err());
+        let mut unknown = original.clone();
+        unknown.family = None;
+        assert!(smaller.validate_replacement(&unknown).is_err());
+        let mut stale = smaller;
+        stale.reprice_book.as_mut().unwrap().checked_at = 15.into();
+        assert!(stale.validate_replacement(&original).is_err());
         let mut larger = revised.clone();
         larger.lots += 1;
         assert!(larger.validate_replacement(&original).is_err());
@@ -6313,6 +6371,7 @@ pub(crate) mod tests {
     #[rstest::rstest]
     fn passive_replacement_journal_checks_submission_and_replays_lost_reply(
         #[values(false, true)] direct: bool,
+        #[values(1, 2)] lots: i64,
         #[values(false, true)] production: bool,
     ) {
         use crate::{
@@ -6327,6 +6386,7 @@ pub(crate) mod tests {
         let mut original = prepared();
         let mut revised = original.clone();
         revised.request_id = UUID4::new();
+        revised.lots = lots;
         revised.native_price = Some(Decimal::from(101));
         revised.price_nanos = Some(101_000_000_000);
         revised.prepared_at = 15.into();

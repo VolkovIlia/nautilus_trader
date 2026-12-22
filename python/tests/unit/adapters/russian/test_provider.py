@@ -5743,9 +5743,19 @@ def test_cash_amendment_reserves_both_price_increases(
 
 @pytest.mark.parametrize("family", ["share", "fund"])
 @pytest.mark.parametrize("as_list", [False, True])
-def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: bool) -> None:
+@pytest.mark.parametrize(
+    ("new_price", "reserved", "remaining"),
+    [("98.00", 1980, 3020), ("99.50", 1995, 3005)],
+)
+def test_cash_batch_shrinks_limits_and_releases_reserves(
+    family: str,
+    as_list: bool,
+    new_price: str,
+    reserved: int,
+    remaining: int,
+) -> None:
     """
-    Reduce two orders, preserving the first price and lowering the second.
+    Reduce both orders and change the second price.
     """
     equity = _cash_equity(family)
     rub = Currency.from_str("RUB")
@@ -5788,7 +5798,7 @@ def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: b
                         (
                             second.client_order_id,
                             Quantity.from_int(10),
-                            Price.from_str("98.00"),
+                            Price.from_str(new_price),
                             None,
                         ),
                     ],
@@ -5821,9 +5831,9 @@ def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: b
         engine.add_data(ticks)
         engine.run()
         assert locked[1500] == Decimal(3980)
-        assert locked[1600] == Decimal(1980)
+        assert locked[1600] == Decimal(reserved)
         first, second = sorted(engine.cache.orders(), key=lambda order: order.ts_closed)
-        assert [first.price, second.price] == [Price.from_str("100.00"), Price.from_str("98.00")]
+        assert [first.price, second.price] == [Price.from_str("100.00"), Price.from_str(new_price)]
         assert first.order_list_id == second.order_list_id
         assert (first.order_list_id is not None) == as_list
         for order in (first, second):
@@ -5833,7 +5843,7 @@ def test_cash_batch_shrinks_limits_and_releases_reserves(family: str, as_list: b
         (position,) = engine.cache.positions_open()
         assert position.quantity.as_decimal() == 20
         account = engine.cache.account_for_venue(equity.id.venue)
-        assert account.balance_total(rub).as_decimal() == Decimal(3020)
+        assert account.balance_total(rub).as_decimal() == Decimal(remaining)
         assert account.balance_locked(rub).as_decimal() == 0
     finally:
         engine.dispose()

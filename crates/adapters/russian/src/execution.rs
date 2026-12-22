@@ -3196,8 +3196,8 @@ impl SandboxOrderClient {
                         || initial.retained_event(cached)?.is_some())
                     && initial.terms_id() == revised.terms_id()
                     && !cached.is_reduce_only()
-                    && revised.lots() == original.lots(),
-                "passive repricing requires an eligible cash limit at unchanged size"
+                    && revised.valid_passive_size(original),
+                "passive repricing requires an eligible cash limit without a size increase"
             );
         } else {
             revised.validate_replacement(original)?;
@@ -4217,6 +4217,7 @@ mod tests {
     #[rstest::rstest]
     fn released_limit_repricing_preserves_exclusive_route(
         #[values(false, true)] production: bool,
+        #[values(None, Some(1), Some(2))] reduce_at: Option<u64>,
         #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
     ) {
         use nautilus_model::{
@@ -4324,6 +4325,11 @@ mod tests {
             } else {
                 10025 - step
             };
+            let lots = if reduce_at.is_some_and(|at| step >= at) {
+                1_i64
+            } else {
+                2
+            };
             let mut next = PreparedOrder::prepare(
                 "account",
                 UUID4::new(),
@@ -4332,7 +4338,7 @@ mod tests {
                 &terms,
                 side,
                 OrderInstruction::LimitDay,
-                Decimal::from(20),
+                Decimal::from(lots * 10),
                 Some(Decimal::from(cents) / Decimal::from(100)),
                 at.into(),
                 10,
@@ -4393,6 +4399,7 @@ mod tests {
             obs.observed_at = (at + 1).into();
             owner.journal.observe(obs.clone()).unwrap();
             obs.request_id = id;
+            obs.lots_requested = lots;
             obs.status = BrokerOrderStatus::New;
             obs.venue_order_id = format!("V{step}");
             obs.order_date = Some((at + 2).into());
@@ -4403,6 +4410,7 @@ mod tests {
             let updates = retained_replacement_updates(&owner.journal, id, &cached).unwrap();
             assert_eq!(updates.len(), 1);
             cached.apply(updates.into_iter().next().unwrap()).unwrap();
+            assert_eq!(cached.quantity().as_decimal(), Decimal::from(lots * 10));
             assert_eq!(
                 cached.venue_order_id().unwrap().as_str(),
                 obs.venue_order_id
