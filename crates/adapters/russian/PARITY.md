@@ -4959,7 +4959,12 @@ with the account state.
 
 For a contract opening, the observer verifies signed futures positions and
 long option positions against custody, checks available stable entry prices
-and reconciles collateral separately from total RUB cash. The journal and
+and reconciles collateral separately from total RUB cash. Futures opening
+fills and limits can be zero or negative in points. Replay checks the point
+currency, dated tick value, signed operation amount and order stages.
+Conversion to native reports checks the individual futures tick grid.
+Options and securities in the same account still require positive prices.
+The journal and
 `AccountState.info["tbank.lifecycle.v1"]` retain posted variation margin
 by operation ID. A changed posting, even for the same amount, blocks restart.
 For an existing contract opening, polling and restart can append new

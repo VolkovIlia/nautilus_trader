@@ -59,8 +59,26 @@ pub struct HistoricalSpotExecution {
     pub(crate) bond_cash: Option<BondTradeCash>,
 }
 
+struct OpeningPrecision {
+    size: u8,
+    price: u8,
+    futures_tick: Option<Decimal>,
+}
+
+impl OpeningPrecision {
+    fn verified(item: &VerifiedInstrument) -> Self {
+        let mapping = &item.manifest.mapping;
+        Self {
+            size: mapping.size_precision,
+            price: mapping.price_precision,
+            futures_tick: (item.manifest.family == InstrumentFamily::Future)
+                .then_some(item.min_price_increment),
+        }
+    }
+}
+
 impl HistoricalSpotExecution {
-    fn opening_precision(&self, item: &VerifiedInstrument) -> anyhow::Result<(u8, u8)> {
+    fn opening_precision(&self, item: &VerifiedInstrument) -> anyhow::Result<OpeningPrecision> {
         anyhow::ensure!(
             match item.manifest.family {
                 InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Currency =>
@@ -70,8 +88,7 @@ impl HistoricalSpotExecution {
             },
             "invalid opening instrument family"
         );
-        let mapping = &item.manifest.mapping;
-        Ok((mapping.size_precision, mapping.price_precision))
+        Ok(OpeningPrecision::verified(item))
     }
 
     pub(crate) fn order_query(
@@ -649,9 +666,12 @@ impl ReconciledSpotHistory {
             anyhow::ensure!(
                 !execution.trades.is_empty()
                     && execution.trades.iter().all(|trade| {
+                        // The typed projection checks the listing for each mixed ledger trade.
                         trades.insert((execution.instrument_id, trade.id))
                             && trade.units > 0
-                            && trade.price_nanos > 0
+                            && (trade.price_nanos > 0
+                                || self.contract_postings.is_some()
+                                    && execution.bond_cash.is_none())
                             && (self.opened_at..=self.as_of).contains(&trade.at)
                     }),
                 "duplicate or invalid historical trade"
@@ -663,7 +683,7 @@ impl ReconciledSpotHistory {
     fn opening_facts(
         &self,
         account_id: AccountId,
-        precision: impl Fn(&HistoricalSpotExecution) -> anyhow::Result<(u8, u8)>,
+        precision: impl Fn(&HistoricalSpotExecution) -> anyhow::Result<OpeningPrecision>,
     ) -> anyhow::Result<Vec<(ExecutionFillFact, OrderType)>> {
         anyhow::ensure!(
             account_id.get_issuers_id() == self.account,
@@ -700,11 +720,19 @@ impl ReconciledSpotHistory {
         let mut facts = Vec::with_capacity(ordered.len());
 
         for (trade, execution, order, fee_nanos) in ordered {
-            let (size_precision, price_precision) = precision(execution)?;
+            let grid = precision(execution)?;
             let units = Decimal::from(trade.units);
-            let qty = Quantity::from_decimal_dp(units, size_precision)?;
+            let qty = Quantity::from_decimal_dp(units, grid.size)?;
             let exact = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
-            let price = Price::from_decimal_dp(exact, price_precision)?;
+            let price = Price::from_decimal_dp(exact, grid.price)?;
+            anyhow::ensure!(
+                match grid.futures_tick {
+                    Some(tick) =>
+                        tick > Decimal::ZERO && exact.checked_rem(tick) == Some(Decimal::ZERO),
+                    None => exact > Decimal::ZERO,
+                },
+                "invalid opening trade price for instrument"
+            );
             anyhow::ensure!(
                 qty.as_decimal() == units && price.as_decimal() == exact,
                 "inexact historical fill"
@@ -873,8 +901,7 @@ impl ReconciledSpotHistory {
                     execution.bond_cash.is_none(),
                     "bond cash on derivative fill"
                 );
-                let mapping = &item.manifest.mapping;
-                Ok((mapping.size_precision, mapping.price_precision))
+                Ok(OpeningPrecision::verified(item))
             })?;
             let mut last = HashMap::new();
             let mut quantities = HashMap::<_, Decimal>::new();
@@ -979,7 +1006,12 @@ impl ReconciledSpotHistory {
                     && currency.code.as_str() == "RUB",
                 "invalid native historical instrument definition"
             );
-            Ok((instrument.size_precision(), instrument.price_precision()))
+            Ok(OpeningPrecision {
+                size: instrument.size_precision(),
+                price: instrument.price_precision(),
+                futures_tick: matches!(instrument, InstrumentAny::FuturesContract(_))
+                    .then(|| instrument.price_increment().as_decimal()),
+            })
         })?;
         self.materialize_positions(account_id, trader_id, instruments, facts)
     }
@@ -1404,7 +1436,7 @@ pub(crate) fn opening_order_report(
         let exact = Decimal::try_from_i128_with_scale(quote_nanos, 9)?;
         let price = Price::from_decimal_dp(exact, mapping.price_precision)?;
         anyhow::ensure!(
-            nanos > 0
+            (nanos > 0 || verified.manifest.family == InstrumentFamily::Future)
                 && price.as_decimal() == exact
                 && execution.trades.iter().all(|trade| match execution.side {
                     OrderSide::Buy => trade.price_nanos <= nanos,
@@ -1492,6 +1524,10 @@ fn contract_amount(
     production: bool,
 ) -> anyhow::Result<i128> {
     let manifest = &item.manifest;
+    anyhow::ensure!(
+        price > 0 || manifest.family == InstrumentFamily::Future,
+        "invalid option premium"
+    );
     let mapping = &manifest.mapping;
     let terms = book.resolve(mapping.instrument, at, at)?;
     let last = crate::lifecycle::timestamp(&item.source["instrument"]["lastTradeDate"])?;
@@ -1648,8 +1684,7 @@ impl ContractHistory<'_> {
     ) -> anyhow::Result<Vec<FillReport>> {
         history
             .opening_facts(self.account, |execution| {
-                let mapping = &self.listing(execution)?.manifest.mapping;
-                Ok((mapping.size_precision, mapping.price_precision))
+                Ok(OpeningPrecision::verified(self.listing(execution)?))
             })?
             .into_iter()
             .map(|(fact, _)| fact.into_final_report())
@@ -1973,7 +2008,7 @@ fn spot_ledger(
             anyhow::ensure!(
                 trade_ids.insert((verified.manifest.mapping.instrument, id))
                     && qty > 0
-                    && price > 0
+                    && (price > 0 || verified.manifest.family == InstrumentFamily::Future)
                     && (opened_at..=as_of).contains(&at),
                 "invalid or duplicate historical trade"
             );
@@ -2697,6 +2732,88 @@ mod tests {
         funded.as_of = UnixNanos::from(later.as_u64() + 100);
         journal.retain_rest_spot_baseline(funded).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[rstest::rstest]
+    #[case(-10)]
+    #[case(0)]
+    fn signed_futures_opening_requires_point_evidence_and_matching_listing(#[case] points: i64) {
+        let (start, end, mut item, _, mut rows) = spot_fixture();
+        let (_, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = item.manifest.mapping.instrument;
+        terms.money.lot_size = Decimal::TEN;
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        item.manifest.family = InstrumentFamily::Future;
+        item.manifest.expected_activation = Some(start);
+        item.manifest.expected_expiry = Some(end);
+        item.source = json!({"instrument":{"lastTradeDate":"2026-01-02T15:00:00Z"}});
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id("account").unwrap(),
+            opened: start,
+            instruments: std::slice::from_ref(&item),
+            book: &book,
+        };
+        let price = json!({"currency":"pt.", "units":points.to_string()});
+        let amount = points * 250;
+        rows[1]["payment"]["units"] = json!((-amount).to_string());
+        rows[1]["tradesInfo"]["trades"][0]["price"] = price.clone();
+        let mut history = scope.replay(end, rows.clone()).unwrap();
+        assert_eq!(history.cash_nanos, 997_000_000_000);
+        let execution = &history.executions[0];
+        let mut state = json!({
+            "orderId":"buy","orderRequestId":"request","instrumentUid":"share",
+            "orderDate":"2026-01-02T09:59:59Z","orderType":"ORDER_TYPE_LIMIT",
+            "direction":"ORDER_DIRECTION_BUY","executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+            "lotsRequested":"1","lotsExecuted":"1","timeInForce":"TIME_IN_FORCE_FILL_OR_KILL",
+            "initialSecurityPrice":price,
+            "executedOrderPrice":{"currency":"rub","units":amount.to_string()},
+            "executedCommission":{"currency":"rub","units":"3"},
+            "stages":[{"tradeId":"trade","quantity":"1","executionTime":"2026-01-02T10:00:00Z","price":price}]
+        });
+        let order = scope.verify(execution, &rows[1], state.clone()).unwrap();
+        let read = |state: &Value| scope.order_report(execution, &order, &rows[1], state, end);
+        let expected = Decimal::from(points);
+        assert_eq!(read(&state).unwrap().price.unwrap().as_decimal(), expected);
+        state["initialSecurityPrice"]["units"] = json!((points - 1).to_string());
+        assert!(read(&state).is_err());
+        state["stages"][0]["price"]["currency"] = json!("rub");
+        assert!(scope.verify(execution, &rows[1], state).is_err());
+        history.orders.insert("buy".into(), order);
+        let restored: ReconciledSpotHistory =
+            serde_json::from_slice(&serde_json::to_vec(&history).unwrap()).unwrap();
+        assert_eq!(
+            scope.reports(&restored).unwrap()[0].last_px.as_decimal(),
+            expected
+        );
+        let facts =
+            |items: &[VerifiedInstrument]| restored.opening_execution_facts(scope.account, items);
+        assert_eq!(
+            facts(scope.instruments).unwrap()[0].last_px.as_decimal(),
+            expected
+        );
+        let mut other = item.clone();
+        other.manifest.family = InstrumentFamily::Option;
+        assert!(facts(std::slice::from_ref(&other)).is_err());
+        other.manifest.family = InstrumentFamily::Share;
+        let mut second = item.clone();
+        second.manifest.mapping.instrument = InstrumentId::from("SECOND.MOEX");
+        let mixed = ContractHistory {
+            instruments: &[other, second],
+            ..scope
+        };
+        assert!(
+            mixed
+                .reports(&restored)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid opening trade price")
+        );
+        rows[1]["tradesInfo"]["trades"][0]["price"]["currency"] = json!("rub");
+        assert!(scope.replay(end, rows).is_err());
     }
 
     #[rstest::rstest]
