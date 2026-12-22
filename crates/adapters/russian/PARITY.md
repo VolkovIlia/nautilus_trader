@@ -3986,6 +3986,23 @@ in Python. The engine publishes newly admitted trades and commission changes
 before applying them to native orders and positions. The topic covers all
 clients on the bus.
 
+For a stopped sandbox node, compare the fee on a terminal share or fund
+order with the executed operation and its linked fee debit. The Rust method
+`TBankSandboxExecutionConfig::audit_order_commission` and Python method
+below use two independent broker reads under the journal lock. Pass the
+client order ID to inspect a particular order or omit it to inspect the
+quarantined request.
+
+```python
+audit = await execution_config.audit_order_commission()
+difference = audit.posted_fee_rub_nanos - audit.order_fee_rub_nanos
+```
+
+Both amounts are positive costs or zero, in billionths of a ruble.
+`journal_has_conflict` concerns the entire journal. An audit records no
+fills, changes no balances and leaves any quarantine in place. Check the
+cash statement separately. A difference must not be silently rounded away.
+
 Use `retained_execution_facts` on either execution config to inspect
 confirmed trades while a commission is still pending. The method reads
 an unlocked journal and checks the configured instruments. Rust exposes

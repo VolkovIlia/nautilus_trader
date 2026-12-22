@@ -13,7 +13,7 @@ use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, PositionSide},
     financial::{DatedTerms, ExactMoney, QuantityUnit, QuoteConvention},
-    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     reports::{ExecutionFillFact, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity},
 };
@@ -1175,6 +1175,96 @@ fn verify_spot_operation(
     production: bool,
     waived_fund_commission: bool,
 ) -> anyhow::Result<(String, Option<BondTradeCash>, ExactMoney)> {
+    let (id, bond_cash, actual, reported) = spot_operation_evidence(
+        order,
+        obs,
+        stages,
+        verified,
+        op,
+        production,
+        waived_fund_commission,
+    )?;
+    anyhow::ensure!(
+        reported.currency == actual.currency
+            && (reported.amount_nanos == actual.amount_nanos
+                || (actual.amount_nanos >= 0 && reported.amount_nanos == -actual.amount_nanos)),
+        "actual aggregate commission mismatch"
+    );
+    Ok((id, bond_cash, actual))
+}
+
+/// Read-only comparison of a sandbox order with its independently posted fee.
+/// A matching amount does not clear a journal conflict or authorize settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxCommissionAudit {
+    pub client_order_id: ClientOrderId,
+    pub venue_order_id: VenueOrderId,
+    pub instrument_id: InstrumentId,
+    pub order_fee_rub_nanos: i128,
+    pub posted_fee_rub_nanos: i128,
+    pub journal_has_conflict: bool,
+}
+
+pub(crate) fn audit_sandbox_commission(
+    order: &PreparedOrder,
+    observation: &BrokerOrderObservation,
+    verified: &VerifiedInstrument,
+    operation: Value,
+    debit: Option<&Value>,
+    journal_has_conflict: bool,
+) -> anyhow::Result<(SandboxCommissionAudit, Vec<BrokerFillStage>)> {
+    observation.validate_retained(order)?;
+    anyhow::ensure!(
+        observation.status.is_terminal()
+            && observation.lots_executed > 0
+            && matches!(
+                verified.manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            ),
+        "commission audit requires a terminal sandbox share or fund execution"
+    );
+    let op = serde_json::from_value(operation)?;
+    let mut stages = spot_operation_trades(order, observation, &op)?;
+    stages
+        .sort_unstable_by(|a, b| (a.execution_at, &a.trade_id).cmp(&(b.execution_at, &b.trade_id)));
+    let (id, _, actual, reported) =
+        spot_operation_evidence(order, observation, &stages, verified, op, false, false)?;
+    anyhow::ensure!(
+        reported.currency == Currency::RUB() && reported.amount_nanos <= 0,
+        "sandbox operation must report a RUB debit"
+    );
+    let posted = ExactMoney {
+        currency: reported.currency,
+        amount_nanos: reported
+            .amount_nanos
+            .checked_neg()
+            .context("fee overflow")?,
+    };
+    verify_fee_debit_scope(order, &id, &verified.manifest.position_uid, posted, debit)?;
+    Ok((
+        SandboxCommissionAudit {
+            client_order_id: order.client_order_id(),
+            venue_order_id: VenueOrderId::new_checked(&observation.venue_order_id)?,
+            instrument_id: order.instrument(),
+            order_fee_rub_nanos: actual.amount_nanos,
+            posted_fee_rub_nanos: posted.amount_nanos,
+            journal_has_conflict,
+        },
+        stages,
+    ))
+}
+
+// Both paths verify the full trade economics. Only the diagnostic path
+// may return two different amounts, without constructing matched costs.
+fn spot_operation_evidence(
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    verified: &VerifiedInstrument,
+    op: Operation,
+    production: bool,
+    waived_fund_commission: bool,
+) -> anyhow::Result<(String, Option<BondTradeCash>, ExactMoney, ExactMoney)> {
     let bond = production
         && order.production_bond_nominal().is_some()
         && verified.manifest.family == InstrumentFamily::Bond;
@@ -1331,13 +1421,7 @@ fn verify_spot_operation(
         }
         None => anyhow::bail!("operation commission missing"),
     };
-    anyhow::ensure!(
-        reported.currency == actual.currency
-            && (reported.amount_nanos == actual.amount_nanos
-                || (actual.amount_nanos >= 0 && reported.amount_nanos == -actual.amount_nanos)),
-        "actual aggregate commission mismatch"
-    );
-    Ok((op.id, bond_cash, actual))
+    Ok((op.id, bond_cash, actual, reported))
 }
 
 /// Verify a cumulative execution prefix independently of fee finality.
@@ -1990,6 +2074,62 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn sandbox_commission_audit_preserves_conflicting_nanos_without_matching_costs() {
+        use serde_json::json;
+
+        let order = crate::orders::tests::prepared();
+        let (verified, _) = crate::orders::tests::fixture();
+        let observation = BrokerOrderObservation::decode(
+            &order,
+            json!({
+                "orderId":"venue", "orderRequestId":order.request_id().to_string(),
+                "instrumentUid":"uid", "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
+                "lotsRequested":"2", "lotsExecuted":"2", "direction":"ORDER_DIRECTION_BUY",
+                "orderType":"ORDER_TYPE_LIMIT", "stages":[],
+                "executedCommission":{"currency":"rub","units":"0","nano":7_830_500}
+            }),
+            20.into(),
+        )
+        .unwrap();
+        let operation = json!({
+            "id":"venue", "brokerAccountId":"account", "instrumentUid":"uid",
+            "positionUid":"pos", "state":"OPERATION_STATE_EXECUTED", "type":"OPERATION_TYPE_BUY",
+            "quantity":"20", "quantityDone":"20",
+            "commission":{"currency":"rub","units":"0","nano":-7_831_000},
+            "payment":{"currency":"rub","units":"-2000"},
+            "tradesInfo":{"trades":[{
+                "num":"trade", "date":"1970-01-01T00:00:00.000000012Z",
+                "quantity":"20", "price":{"currency":"rub","units":"100"}
+            }]}
+        });
+        let debit = json!({
+            "id":"fee", "brokerAccountId":"account","parentOperationId":"venue",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BROKER_FEE",
+            "payment":operation["commission"]
+        });
+        let check =
+            |op, fee| audit_sandbox_commission(&order, &observation, &verified, op, fee, true);
+        let (audit, stages) = check(operation.clone(), Some(&debit)).unwrap();
+        assert_eq!(audit.order_fee_rub_nanos, 7_830_500);
+        assert_eq!(audit.posted_fee_rub_nanos, 7_831_000);
+        assert!(audit.journal_has_conflict);
+        assert!(
+            match_terminal_costs(&order, &observation, &stages, &verified, operation.clone())
+                .is_err()
+        );
+        assert!(check(operation.clone(), None).is_err());
+        let mut wrong = debit.clone();
+        wrong["payment"]["nano"] = json!(-7_830_500);
+        assert!(check(operation.clone(), Some(&wrong)).is_err());
+        let mut foreign = debit.clone();
+        foreign["parentOperationId"] = json!("foreign");
+        assert!(check(operation.clone(), Some(&foreign)).is_err());
+        let mut altered = operation;
+        altered["payment"]["units"] = json!("-1999");
+        assert!(check(altered, Some(&debit)).is_err());
+    }
+
+    #[rstest::rstest]
     fn sandbox_operation_recovers_sparse_order_stages_and_matches_fee_debit() {
         use serde_json::json;
 
@@ -2047,7 +2187,6 @@ mod tests {
         #[case] family: InstrumentFamily,
         #[case] production: bool,
     ) {
-        use nautilus_model::identifiers::ClientOrderId;
         use serde_json::json;
 
         let (mut verified, terms) = crate::orders::tests::fixture();

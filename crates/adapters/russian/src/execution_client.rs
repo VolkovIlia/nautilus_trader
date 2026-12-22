@@ -1635,10 +1635,26 @@ impl ExecutionClient for TBankReconciliationClient {
                         .any(|v| v.manifest.mapping.instrument == id)
                 })
             };
-            lane.lock()
-                .await
-                .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
-                .await?;
+            {
+                let mut owner = lane.lock().await;
+                let recheck = owner
+                    .verify_delayed_order_acknowledgement(&self.instruments, self.max_pages)
+                    .await;
+                // Resolve eligible delayed acknowledgements first. A remaining
+                // sandbox conflict cannot be repaired by reopening private streams.
+                if owner.environment() == crate::tbank::Environment::Sandbox
+                    && owner.journal().execution_conflict().is_some()
+                {
+                    log::warn!(
+                        "T-Bank sandbox execution conflict remains after startup recheck, inspect the stopped journal before restarting"
+                    );
+                }
+                recheck?;
+
+                if owner.environment() == crate::tbank::Environment::Sandbox {
+                    owner.journal().require_consistent_executions()?;
+                }
+            }
 
             if !self.private_tasks.is_open() {
                 self.private_tasks

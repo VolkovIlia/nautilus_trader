@@ -44,6 +44,7 @@ from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankVerifiedInstrument
 from nautilus_trader.adapters.russian import verify_tbank_sandbox_instrument
 from nautilus_trader.common import Environment
+from nautilus_trader.common import ExecutionFactBatch
 from nautilus_trader.infrastructure import PostgresCacheConfig
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import AccountId
@@ -51,6 +52,7 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
 from nautilus_trader.model import Currency
+from nautilus_trader.model import ExecutionFillFact
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Position
@@ -254,6 +256,7 @@ class FundCycle(Strategy):
         self.observe_only = observe_only
         self.buy = opening_order
         self.sell = None
+        self.execution_updates: list[ExecutionFillFact] = []
         self.result: CycleResult | None = None
 
     def on_start(self) -> None:
@@ -263,14 +266,42 @@ class FundCycle(Strategy):
         if self.observe_only:
             self.finish()
         else:
+            self.subscribe_topic(ExecutionFactBatch.topic(), self.on_execution_facts)
             self.subscribe_quotes(self.instrument, client_id=self.data_client)
 
     def on_stop(self) -> None:
         """
-        Unsubscribe from quotes after execution.
+        Release quote and execution subscriptions after the cycle.
         """
         if not self.observe_only:
+            self.unsubscribe_topic(ExecutionFactBatch.topic(), self.on_execution_facts)
             self.unsubscribe_quotes(self.instrument, client_id=self.data_client)
+
+    def on_execution_facts(self, batch: object) -> None:
+        """
+        Track broker commission updates for this cycle without driving order submission.
+        """
+        if not isinstance(batch, ExecutionFactBatch):
+            return
+
+        if self.exec_client is not None and batch.client_id != self.exec_client:
+            return
+
+        for fact in batch.facts:
+            if (
+                fact.account_id == self.account
+                and fact.instrument_id == self.instrument
+                and fact.client_order_id is not None
+                and fact.client_order_id in (self.buy, self.sell)
+            ):
+                self.execution_updates.append(fact)
+                print(
+                    "NATIVE_COMMISSION",
+                    fact.trade_id,
+                    fact.commission_state,
+                    fact.commission,
+                    flush=True,
+                )
 
     def positions(self) -> list[Position]:
         """

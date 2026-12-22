@@ -7646,6 +7646,69 @@ def test_sandbox_cash_cycle_replays_sber_through_node(
         node.dispose()
 
 
+def test_sandbox_cash_cycle_scopes_execution_updates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Retain only the configured client's updates for orders belonging to the cycle.
+    """
+    from unittest.mock import Mock
+
+    from nautilus_trader.common import ExecutionFactBatch
+    from nautilus_trader.model import ExecutionFillFact
+
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_fund_cycle.py"))
+    instrument = _cash_equity("fund")
+    strategy = cycle["FundCycle"]()
+    strategy.configure(
+        instrument.id,
+        instrument.lot_size,
+        AccountId("MOEX-001"),
+        exec_client=cycle["EXEC"],
+        opening_order=ClientOrderId("ENTRY"),
+    )
+
+    row = {
+        "account_id": "MOEX-001",
+        "instrument_id": str(instrument.id),
+        "venue_order_id": "v-1",
+        "trade_id": "t-1",
+        "order_side": "BUY",
+        "last_qty": "1",
+        "last_px": "15.66",
+        "commission": {"state": "unknown"},
+        "liquidity_side": "NO_LIQUIDITY_SIDE",
+        "client_order_id": "ENTRY",
+        "venue_position_id": None,
+        "ts_event": 90,
+        "ts_init": 95,
+    }
+
+    initial = ExecutionFillFact.from_dict(row)
+    final = ExecutionFillFact.from_dict(
+        {**row, "commission": {"state": "final", "amount": "0.01 RUB"}, "ts_init": 96},
+    )
+    other = [
+        ExecutionFillFact.from_dict({**row, **override})
+        for override in (
+            {"account_id": "MOEX-002"},
+            {"instrument_id": "SBER-TQBR.MOEX"},
+            {"client_order_id": "FOREIGN"},
+            {"client_order_id": None},
+        )
+    ]
+    strategy.on_execution_facts(
+        Mock(spec=ExecutionFactBatch, client_id=ClientId("OTHER"), facts=[initial]),
+    )
+    strategy.on_execution_facts(
+        Mock(spec=ExecutionFactBatch, client_id=cycle["EXEC"], facts=[*other, initial]),
+    )
+    strategy.on_execution_facts(
+        Mock(spec=ExecutionFactBatch, client_id=cycle["EXEC"], facts=[final]),
+    )
+    assert strategy.execution_updates == [initial, final]
+    assert strategy.sell is None
+
+
 def test_sandbox_cash_cycle_waits_for_release_before_selling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -8914,6 +8977,22 @@ async def test_opening_fills_require_verified_instruments_before_io(tmp_path: Pa
     with pytest.raises(RuntimeError, match="verified sandbox shares or funds"):
         await config.reconcile_opening_fills()
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_commission_audit_requires_retained_order(tmp_path: Path) -> None:
+    """
+    Reject missing evidence locally and preserve the original journal.
+    """
+    path = tmp_path / "sandbox.jsonl"
+    config = TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]")
+    config.create_journal()
+    original = path.read_bytes()
+    with pytest.raises(RuntimeError, match="no quarantined execution"):
+        await config.audit_order_commission()
+    with pytest.raises(RuntimeError, match="unknown sandbox client order"):
+        await config.audit_order_commission(ClientOrderId("UNKNOWN"))
+    assert path.read_bytes() == original
 
 
 @pytest.mark.asyncio

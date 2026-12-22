@@ -117,7 +117,9 @@ def on_start(self) -> None:
     self.subscribe_topic(ExecutionFactBatch.topic(), self.on_executions)
 
 
-def on_executions(self, batch: ExecutionFactBatch) -> None:
+def on_executions(self, batch: object) -> None:
+    if not isinstance(batch, ExecutionFactBatch):
+        return
     for fact in batch.facts:
         if fact.account_id == self.account_id and fact.instrument_id == self.instrument_id:
             self.log.info(f"{batch.client_id} {fact.trade_id} fee status {fact.commission_state}")

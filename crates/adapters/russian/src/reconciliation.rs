@@ -5,6 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_model::identifiers::ClientOrderId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -35,6 +36,91 @@ fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
         .as_u64()
         .saturating_sub(crate::orders::MAX_BROKER_CLOCK_LAG_NS)
         .into()
+}
+
+impl crate::execution_client::TBankSandboxExecutionConfig {
+    /// Compare a terminal share or fund order with its posted operation and fee debit.
+    /// Without an order ID, inspect the quarantined request. Requires a stopped node.
+    /// The audit holds a read-only journal lock and never promotes either fee to final.
+    ///
+    /// # Errors
+    /// Returns an error if identity, quantity, trade economics or debit evidence is missing,
+    /// inconsistent or changes between two independent broker reads.
+    pub async fn audit_order_commission(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+    ) -> anyhow::Result<crate::reports::SandboxCommissionAudit> {
+        use crate::tbank::Environment;
+        let config = &self.reconciliation;
+        let journal =
+            OrderJournal::read_scoped(&config.journal_path, &config.broker_account, None)?;
+        let request = match client_order_id {
+            Some(id) => journal
+                .request_for_client(id)
+                .context("unknown sandbox client order")?,
+            None => {
+                journal
+                    .execution_conflict_review()?
+                    .context("no quarantined execution")?
+                    .request_id
+            }
+        };
+        let order = journal.order(request).context("missing order")?;
+        let prior = journal
+            .latest(request)
+            .context("missing retained order state")?;
+        anyhow::ensure!(
+            prior.status.is_terminal()
+                && prior.lots_executed > 0
+                && order.account() == config.broker_account,
+            "audit requires a retained terminal execution"
+        );
+        let retained = journal.stages(request).context("missing stage inventory")?;
+        let mut listings = config
+            .instruments
+            .iter()
+            .filter(|v| order.matches_listing(v));
+        let verified = listings
+            .next()
+            .context("missing verified sandbox listing")?;
+        anyhow::ensure!(listings.next().is_none(), "ambiguous sandbox listing");
+        let client = TBankClient::new(
+            Environment::Sandbox,
+            config.token.clone(),
+            config.timeout_secs,
+        )?;
+        let read = || async {
+            let raw = client.order_state(order.query_body()).await?;
+            if order.is_cash_immediate_limit() {
+                order.verify_immediate_limit(&raw, Environment::Sandbox)?;
+            }
+            let at = get_atomic_clock_realtime().get_time_ns();
+            let observation = BrokerOrderObservation::decode(order, raw, at)?;
+            observation.follows(prior)?;
+            anyhow::ensure!(
+                observation.actual_commission == prior.actual_commission,
+                "sandbox order commission changed since journal observation"
+            );
+            let (operation, debit) =
+                sandbox_operation_and_fee(&client, order, &observation, config.max_operation_pages)
+                    .await?;
+            let (audit, stages) = crate::reports::audit_sandbox_commission(
+                order,
+                &observation,
+                verified,
+                operation,
+                debit.as_ref(),
+                journal.execution_conflict().is_some(),
+            )?;
+            crate::reports::verify_execution_prefix_extension(&retained, &stages)?;
+            let debit_id = debit.map(|row| row["id"].clone());
+            Ok::<_, anyhow::Error>((audit, stages, observation.order_date, debit_id))
+        };
+        let first = read().await?;
+        let second = read().await?;
+        anyhow::ensure!(first == second, "unstable sandbox commission audit");
+        Ok(first.0)
+    }
 }
 
 pub(crate) async fn terminal_operation_stages(
