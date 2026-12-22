@@ -4645,6 +4645,30 @@ far. The profile caps the total debit and checks the combined broker fees
 against the daily loss limit. A duplicate contract or a failed check rejects
 the entire estimate. Submit each IOC separately during exchange trading.
 The client checks the current account again for each submission.
+Repeated sandbox checks of settled IOC fills update the receipt time in
+memory. An unchanged response adds no journal record. A newly reported
+trade stage still requires verification and durable storage.
+
+To price the same independent IOC limits that a strategy constructs, pass
+their native initialization events. Each order carries the strategy ID,
+client order ID, quantity in native units and limit price. The adapter
+converts whole lots and prepares each IOC again against the refreshed
+listing. Stop the node before either call so the journal is available.
+
+```python
+events = [future_limit.init_event, option_limit.init_event]
+sandbox_estimates = await guarded.preview_derivative_ioc(events)
+production_estimates = await production.preview_derivative_ioc(events, risk_profile_json)
+```
+
+Rust accepts a slice of `OrderInitialized` events in
+`TBankSandboxOrderConfig::preview_derivative_ioc` and
+`TBankProductionExecutionConfig::preview_derivative_ioc`. The latter
+also takes a reference to `ProductionDerivativeRisk`. Both require one
+trader and strategy and reject repeated contracts, duplicate identities,
+non-IOC orders and unsupported instructions. The production estimate uses
+the observer journal and grants no trading authority. Neither call
+reserves order IDs or sends orders.
 
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing

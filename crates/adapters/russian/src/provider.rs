@@ -23,6 +23,7 @@ pub use accrual::BondAccrualSnapshot;
 use anyhow::Context;
 use async_trait::async_trait;
 pub use capabilities::{InstrumentCapabilities, ReadVerification};
+pub(crate) use derivative_preview::DerivativeBatch;
 pub use derivative_preview::DerivativeOrderPreview;
 pub use futures::FuturesOrderMargin;
 use jiff::Timestamp;

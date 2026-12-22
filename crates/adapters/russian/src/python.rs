@@ -21,6 +21,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
     enums::OrderSide,
+    events::OrderInitialized,
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
@@ -3732,6 +3733,34 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
+    /// Estimate independent IOC limit orders from native initialization events in native units.
+    /// Requires a stopped node. No broker order is submitted or reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_ioc<'py>(
+        &self,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = self
+            .derivative_risk
+            .clone()
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_derivative_ioc(&orders)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Estimate distinct limits together using one sandbox wallet and the bound profile.
     /// Requires a stopped node. No orders are sent and no funds are reserved.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
@@ -4779,6 +4808,32 @@ impl PyTBankProductionExecutionClientConfig {
                 .reconcile_opening_fills()
                 .await
                 .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Estimate independent IOC limit orders from native initialization events in native units.
+    /// Requires a stopped node. No broker order is submitted or reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_ioc<'py>(
+        &self,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+        risk_profile_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(to_pyvalue_err)?;
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_derivative_ioc(&orders, &risk)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
         })
     }
 

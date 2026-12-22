@@ -764,13 +764,35 @@ impl PreparedOrder {
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
+        let instruction = Self::check_command(command, terms.instrument, at)?;
+        let init = &command.order_init;
+        Self::prepare(
+            account,
+            command.command_id,
+            command.client_order_id,
+            verified,
+            terms,
+            init.order_side,
+            instruction,
+            init.quantity.as_decimal(),
+            init.price.map(|p| p.as_decimal()),
+            at,
+            max_age_ns,
+        )
+    }
+
+    pub(crate) fn check_command(
+        command: &SubmitOrder,
+        instrument: InstrumentId,
+        at: UnixNanos,
+    ) -> anyhow::Result<OrderInstruction> {
         let init = &command.order_init;
         anyhow::ensure!(
             command.instrument_id == init.instrument_id
                 && command.client_order_id == init.client_order_id
                 && command.trader_id == init.trader_id
                 && command.strategy_id == init.strategy_id
-                && command.instrument_id == terms.instrument,
+                && command.instrument_id == instrument,
             "command/order identity mismatch"
         );
         anyhow::ensure!(
@@ -801,20 +823,7 @@ impl PreparedOrder {
                 && init.exec_spawn_id.is_none(),
             "unsupported native order instructions"
         );
-        let instruction = OrderInstruction::from_native(init.order_type, init.time_in_force)?;
-        Self::prepare(
-            account,
-            command.command_id,
-            command.client_order_id,
-            verified,
-            terms,
-            init.order_side,
-            instruction,
-            init.quantity.as_decimal(),
-            init.price.map(|p| p.as_decimal()),
-            at,
-            max_age_ns,
-        )
+        OrderInstruction::from_native(init.order_type, init.time_in_force)
     }
 
     /// Broker instrument family, absent for requests from earlier journals.

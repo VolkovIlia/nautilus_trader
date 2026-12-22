@@ -5975,10 +5975,38 @@ mod tests {
         );
         assert!(owner.retain_class_settlements(proof(limit)).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        owner.record_order_state(request, raw, 16.into()).unwrap();
+        owner
+            .record_order_state(request, raw.clone(), 16.into())
+            .unwrap();
         owner.retain_class_settlements(proof(price)).unwrap();
         drop(owner);
-        let owner = reopen();
+        let mut owner = reopen();
+        let settled = std::fs::read(&path).unwrap();
+        let refreshed = owner
+            .record_order_state(request, raw.clone(), 18.into())
+            .unwrap();
+        assert_eq!(refreshed.observed_at, UnixNanos::from(18_u64));
+        assert!(
+            owner
+                .record_order_state(request, raw.clone(), 17.into())
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), settled);
+
+        let mut stages = raw;
+        stages["stages"] = json!([{"tradeId":"A","quantity":qty.to_string(),"executionTime":"1970-01-01T00:00:00.000000012Z",
+            "price":{"currency":currency,"units":price.to_string()}}]);
+        owner
+            .record_order_state(request, stages.clone(), 19.into())
+            .unwrap();
+        let detailed = std::fs::read(&path).unwrap();
+        assert!(detailed.len() > settled.len());
+        drop(owner);
+        let mut owner = reopen();
+        owner
+            .record_order_state(request, stages, 20.into())
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), detailed);
         assert_eq!(
             owner.journal.order(request).unwrap().native_price(),
             Some(Decimal::from(limit))

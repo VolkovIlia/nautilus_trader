@@ -99,6 +99,7 @@ from nautilus_trader.model import OrderBookDeltas
 from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderInitialized
 from nautilus_trader.model import OrderModifyDenied
 from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderReleased
@@ -7954,6 +7955,38 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         )
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_orders(strategy, requests)
+
+    def native_ioc(key: str, name: str, owner: StrategyId = strategy) -> OrderInitialized:
+        return LimitOrder(
+            trader_id=TraderId("TESTER-042"),
+            strategy_id=owner,
+            instrument_id=InstrumentId.from_str(ids[key]),
+            client_order_id=ClientOrderId(name),
+            order_side=OrderSide.BUY,
+            quantity=Quantity.from_int(1),
+            price=Price.from_str("1"),
+            time_in_force=TimeInForce.IOC,
+            post_only=False,
+            reduce_only=False,
+            quote_quantity=False,
+            init_id=UUID4(),
+            ts_init=1,
+        ).init_event
+
+    future = native_ioc("future", "future-buy")
+    option = native_ioc("option", "option-buy")
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        await config.preview_derivative_ioc([future])
+    with pytest.raises(RuntimeError, match="empty derivative IOC batch"):
+        await trading.preview_derivative_ioc([])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await trading.preview_derivative_ioc([future, native_ioc("option", "future-buy")])
+    with pytest.raises(RuntimeError, match="misrouted"):
+        await trading.preview_derivative_ioc(
+            [future, native_ioc("option", "other", StrategyId("OTHER-001"))],
+        )
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await trading.preview_derivative_ioc([option, future])
     assert not path.exists()
     guarded.create_journal()
     builder = LiveNode.builder("OBSERVE", TraderId("TESTER-042"), Environment.SANDBOX)

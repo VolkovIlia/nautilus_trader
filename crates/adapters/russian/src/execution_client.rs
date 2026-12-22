@@ -43,7 +43,8 @@ use nautilus_model::{
     data::BarType,
     enums::{AccountType, ContingencyType, OmsType, OrderSide, OrderStatus},
     events::{
-        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
+        AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderInitialized, OrderSubmitted,
+        OrderUpdated,
     },
     financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
@@ -3172,7 +3173,33 @@ impl TBankSandboxOrderConfig {
             .as_ref()
             .context("missing sandbox derivative profile")?;
         self.base
-            .preview_profiled_derivatives(strategy, requests, risk)
+            .preview_profiled_derivatives(
+                strategy,
+                &crate::provider::DerivativeBatch::limits(requests),
+                risk,
+            )
+            .await
+    }
+
+    /// Estimate independent native IOC limits using the bound sandbox profile.
+    /// Requires a stopped node. No order is sent and no capital is reserved.
+    ///
+    /// # Errors
+    /// Returns an error if native limits are invalid, the profile is absent or broker evidence conflicts.
+    pub async fn preview_derivative_ioc(
+        &self,
+        orders: &[OrderInitialized],
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        let risk = self
+            .derivative_risk
+            .as_ref()
+            .context("missing sandbox derivative profile")?;
+        let (strategy, batch) = crate::provider::DerivativeBatch::native_ioc(
+            orders,
+            &self.base.reconciliation.instruments,
+        )?;
+        self.base
+            .preview_profiled_derivatives(strategy, &batch, risk)
             .await
     }
 

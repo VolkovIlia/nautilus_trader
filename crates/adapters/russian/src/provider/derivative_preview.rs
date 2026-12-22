@@ -1,13 +1,15 @@
 //! Read-only estimates sharing one observed derivative wallet.
 
-use std::time::Duration;
+use std::{borrow::Cow, collections::HashSet, time::Duration};
 
 use anyhow::Context;
+use nautilus_common::messages::execution::SubmitOrder;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
+    events::OrderInitialized,
     financial::DatedTerms,
-    identifiers::{AccountId, ClientOrderId, InstrumentId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -50,6 +52,166 @@ struct Estimate {
     required_cash: Money,
     remaining_cash: Money,
     commission: Money,
+}
+
+// Keep the native command through the broker metadata refresh. Broker lots
+// alone cannot represent native flags, client identity or time in force.
+pub(crate) struct DerivativeBatch<'a> {
+    pub(crate) requests: Cow<'a, [ProductionOrderPreviewRequest]>,
+    commands: Vec<SubmitOrder>,
+}
+
+impl<'a> DerivativeBatch<'a> {
+    pub(crate) fn limits(requests: &'a [ProductionOrderPreviewRequest]) -> Self {
+        Self {
+            requests: Cow::Borrowed(requests),
+            commands: Vec::new(),
+        }
+    }
+
+    pub(crate) fn native_ioc(
+        orders: &[OrderInitialized],
+        listings: &[VerifiedInstrument],
+    ) -> anyhow::Result<(StrategyId, Self)> {
+        let first = orders.first().context("empty derivative IOC batch")?;
+        let mut clients = HashSet::new();
+        let mut events = HashSet::new();
+        let mut instruments = HashSet::new();
+        let mut commands = Vec::new();
+        let mut requests = Vec::new();
+        let now = get_atomic_clock_realtime().get_time_ns();
+
+        for init in orders {
+            let id = init.instrument_id;
+            let item = listings
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == id)
+                .context("order outside derivative inventory")?;
+            anyhow::ensure!(
+                init.trader_id == first.trader_id
+                    && init.strategy_id == first.strategy_id
+                    && init.ts_event <= now
+                    && init.ts_init <= now
+                    && clients.insert(crate::history_recovery::opening_request_key(
+                        init.client_order_id.as_str()
+                    ))
+                    && events.insert(init.event_id)
+                    && instruments.insert(id),
+                "duplicate, future-dated or misrouted derivative IOC"
+            );
+            let command = SubmitOrder::new(
+                init.trader_id,
+                None,
+                init.strategy_id,
+                id,
+                init.client_order_id,
+                init.clone(),
+                None,
+                None,
+                None,
+                UUID4::new(),
+                now,
+                None,
+            );
+            anyhow::ensure!(
+                PreparedOrder::check_command(&command, id, now)? == OrderInstruction::LimitIoc,
+                "expected independent derivative IOC limit"
+            );
+            let quantity = init.quantity.as_decimal();
+            let lot = Decimal::from(item.manifest.mapping.lot_size);
+            anyhow::ensure!(
+                quantity > Decimal::ZERO && quantity.checked_rem(lot) == Some(Decimal::ZERO),
+                "invalid native derivative quantity"
+            );
+            let request = ProductionOrderPreviewRequest {
+                instrument_id: id,
+                side: init.order_side,
+                lots: i64::try_from(
+                    quantity
+                        .checked_div(lot)
+                        .context("invalid derivative lot size")?,
+                )?,
+                price: init
+                    .price
+                    .context("missing derivative IOC limit")?
+                    .as_decimal(),
+                funding: item.manifest.family.derivative_funding()?,
+            };
+            item.manifest.derivative_request_units(&request)?;
+            requests.push(request);
+            commands.push(command);
+        }
+        Ok((
+            first.strategy_id,
+            Self {
+                requests: Cow::Owned(requests),
+                commands,
+            },
+        ))
+    }
+
+    pub(crate) fn check_journal(
+        &self,
+        journal: &crate::order_journal::OrderJournal,
+    ) -> anyhow::Result<()> {
+        for command in &self.commands {
+            journal.check_preview_identity(command)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn instruction(&self) -> OrderInstruction {
+        if self.commands.is_empty() {
+            OrderInstruction::LimitDay
+        } else {
+            OrderInstruction::LimitIoc
+        }
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        index: usize,
+        account: &str,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        at: UnixNanos,
+        age: u64,
+    ) -> anyhow::Result<PreparedOrder> {
+        let request = self
+            .requests
+            .get(index)
+            .context("missing derivative request")?;
+        let units = item.manifest.derivative_request_units(request)?;
+
+        if self.commands.is_empty() {
+            return PreparedOrder::prepare(
+                account,
+                UUID4::new(),
+                ClientOrderId::from("DERIVATIVE-PREVIEW"),
+                item,
+                terms,
+                request.side,
+                self.instruction(),
+                Decimal::from(units),
+                Some(request.price),
+                at,
+                age,
+            );
+        }
+        let command = self
+            .commands
+            .get(index)
+            .context("missing native derivative command")?;
+        let order = PreparedOrder::from_command(account, command, item, terms, at, age)?;
+        anyhow::ensure!(
+            order.instruction() == self.instruction()
+                && order.lots() == request.lots
+                && order.side() == request.side
+                && order.native_price() == Some(request.price),
+            "native derivative order changed during refresh"
+        );
+        Ok(order)
+    }
 }
 
 impl TBankInstrumentUniverse {
@@ -199,7 +361,12 @@ impl TBankClient {
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<DerivativeOrderPreview>> {
         let (previews, _, _) = self
-            .derivative_preview_cut(account, provider, requests, max_age_ns)
+            .derivative_preview_cut(
+                account,
+                provider,
+                &DerivativeBatch::limits(requests),
+                max_age_ns,
+            )
             .await?;
         Ok(previews)
     }
@@ -208,13 +375,14 @@ impl TBankClient {
         &self,
         account: &str,
         provider: &TBankInstrumentUniverse,
-        requests: &[ProductionOrderPreviewRequest],
+        batch: &DerivativeBatch<'_>,
         max_age_ns: u64,
     ) -> anyhow::Result<(
         Vec<DerivativeOrderPreview>,
         crate::accounts::AccountObservation,
         crate::accounts::AccountObservation,
     )> {
+        let requests = batch.requests.as_ref();
         let account_id = self.scoped_account(account)?;
         provider.check_position_scope()?;
         provider.check_derivative_inventory()?;
@@ -247,7 +415,7 @@ impl TBankClient {
             let mut free = balance.free;
             let mut estimates = Vec::new();
 
-            for (request, units) in requests.iter().zip(quantities) {
+            for (index, (request, units)) in requests.iter().zip(quantities).enumerate() {
                 let instrument_id = request.instrument_id;
                 let item = verified
                     .iter()
@@ -262,19 +430,7 @@ impl TBankClient {
                 );
                 item.require_derivative_window(at)?;
                 let terms = provider.book.resolve(instrument_id, at, at)?;
-                let order = PreparedOrder::prepare(
-                    account,
-                    UUID4::new(),
-                    ClientOrderId::from("DERIVATIVE-PREVIEW"),
-                    item,
-                    terms,
-                    request.side,
-                    OrderInstruction::LimitDay,
-                    Decimal::from(units),
-                    Some(request.price),
-                    at,
-                    max_age_ns,
-                )?;
+                let order = batch.prepare(index, account, item, terms, at, max_age_ns)?;
                 let held = before
                     .holdings
                     .iter()
@@ -362,7 +518,7 @@ impl TBankClient {
                     remaining_cash: estimate.remaining_cash,
                     commission: estimate.commission,
                     exchange_limit_orders: status
-                        .require_exchange_order(OrderInstruction::LimitDay)
+                        .require_exchange_order(batch.instruction())
                         .is_ok(),
                     observed_at: end,
                 });
@@ -377,6 +533,88 @@ impl TBankClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future, "-1.25")]
+    #[case(InstrumentFamily::Option, "1.25")]
+    fn native_ioc_preview_preserves_units_limit_and_identity(
+        #[case] family: InstrumentFamily,
+        #[case] limit: &str,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            financial::QuoteConvention,
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        use crate::order_journal::OrderJournal;
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+        }
+        let init = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .client_order_id(ClientOrderId::from("native-ioc"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20))
+            .price(Price::from(limit))
+            .time_in_force(TimeInForce::Ioc)
+            .build()
+            .init_event()
+            .clone();
+        let build = |init: &OrderInitialized| {
+            DerivativeBatch::native_ioc(std::slice::from_ref(init), std::slice::from_ref(&item))
+        };
+        let (strategy, batch) = build(&init).unwrap();
+        assert_eq!(strategy, init.strategy_id);
+        assert_eq!(batch.requests[0].lots, 2);
+        let mut refreshed = item.clone();
+        let at = get_atomic_clock_realtime().get_time_ns();
+        refreshed.observed_at = at;
+        let order = batch
+            .prepare(0, "account", &refreshed, &terms, at, 1)
+            .unwrap();
+        assert_eq!(order.client_order_id(), init.client_order_id);
+        assert_eq!(order.native_price(), init.price.map(|px| px.as_decimal()));
+        assert_eq!(order.native_units(order.lots()).unwrap(), 20);
+        let body = order.request_body().unwrap();
+        assert_eq!(body["timeInForce"], "TIME_IN_FORCE_FILL_AND_KILL");
+        assert_eq!(body["quantity"], "2");
+        assert_eq!(body["confirmMarginTrade"], false);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.journal");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        batch.check_journal(&journal).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        journal.admit_submit(order).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let (_, duplicate) = build(&init).unwrap();
+        assert!(duplicate.check_journal(&journal).is_err());
+        refreshed.manifest.mapping.lot_size = 5;
+        terms.money.lot_size = Decimal::from(5);
+        assert!(
+            batch
+                .prepare(0, "account", &refreshed, &terms, at, 1)
+                .is_err()
+        );
+
+        let mut invalid = init.clone();
+        invalid.quantity = Quantity::from(11);
+        assert!(build(&invalid).is_err());
+        invalid = init.clone();
+        invalid.time_in_force = TimeInForce::Day;
+        assert!(build(&invalid).is_err());
+        invalid = init;
+        invalid.reduce_only = true;
+        assert!(build(&invalid).is_err());
+    }
 
     #[rstest::rstest]
     #[case(InstrumentFamily::Future, OrderFunding::Margin)]

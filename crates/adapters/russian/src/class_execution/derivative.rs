@@ -1,10 +1,11 @@
 //! Derivative observation uses the same broker cut as the live client.
 
-use nautilus_model::identifiers::StrategyId;
+use nautilus_model::{events::OrderInitialized, identifiers::StrategyId};
 
 use super::*;
-use crate::execution_client::{
-    TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig,
+use crate::{
+    execution_client::{TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig},
+    provider::DerivativeBatch,
 };
 
 pub(crate) enum ObserverOrderQuery<'a> {
@@ -233,9 +234,10 @@ impl TBankSandboxExecutionConfig {
     pub(crate) async fn preview_profiled_derivatives(
         &self,
         strategy: StrategyId,
-        requests: &[crate::production_cash::ProductionOrderPreviewRequest],
+        batch: &DerivativeBatch<'_>,
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        let requests = batch.requests.as_ref();
         let config = &self.reconciliation;
         let account = &config.broker_account;
         risk.validate(account, strategy, &config.instruments, clock())?;
@@ -244,6 +246,7 @@ impl TBankSandboxExecutionConfig {
         let journal = owner.journal();
         journal.require_consistent_executions()?;
         scope.check_class_journal(journal)?;
+        batch.check_journal(journal)?;
         let opened = journal
             .rest_spot_baseline()
             .context("verified derivative opening required")?
@@ -253,11 +256,10 @@ impl TBankSandboxExecutionConfig {
             "working sandbox derivative orders"
         );
         let mut mappings = Vec::new();
-        let mut quantities = Vec::new();
 
         for request in requests {
             let listing = scope.listing(request.instrument_id)?;
-            quantities.push(listing.manifest.derivative_request_units(request)?);
+            listing.manifest.derivative_request_units(request)?;
             mappings.push(listing.manifest.mapping.clone());
         }
         crate::market::validate_snapshot_batch(&mappings)?;
@@ -298,7 +300,7 @@ impl TBankSandboxExecutionConfig {
                 let mut spent = Decimal::ZERO;
                 let mut free = balance.free.as_decimal();
 
-                for (request, units) in requests.iter().zip(quantities) {
+                for (index, request) in requests.iter().enumerate() {
                     let item = scope.listing(request.instrument_id)?;
                     cut.units = scoped_units(&scope, &cut, item)?;
                     cut.local_units = cut.units;
@@ -307,19 +309,7 @@ impl TBankSandboxExecutionConfig {
                     let at = clock();
                     item.require_derivative_window(at)?;
                     let terms = scope.book.resolve(request.instrument_id, at, at)?;
-                    let mut order = PreparedOrder::prepare(
-                        account,
-                        UUID4::new(),
-                        ClientOrderId::from("DERIVATIVE-PREVIEW"),
-                        item,
-                        terms,
-                        request.side,
-                        OrderInstruction::LimitDay,
-                        Decimal::from(units),
-                        Some(request.price),
-                        at,
-                        age,
-                    )?;
+                    let mut order = batch.prepare(index, account, item, terms, at, age)?;
                     mark_futures_short(&mut order, item, &selected, &cut, strategy)?;
                     let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
                     let (budget, fee) = verify_class_funding(
@@ -398,9 +388,8 @@ impl TBankSandboxExecutionConfig {
                             && scope.book.resolve(id, end, end)?.id == terms_id,
                         "sandbox derivative status or terms changed"
                     );
-                    preview.exchange_limit_orders = status
-                        .require_exchange_order(OrderInstruction::LimitDay)
-                        .is_ok();
+                    preview.exchange_limit_orders =
+                        status.require_exchange_order(batch.instruction()).is_ok();
                     preview.observed_at = end;
                     previews.push(preview);
                 }
@@ -561,6 +550,32 @@ impl TBankProductionExecutionConfig {
         requests: &[crate::production_cash::ProductionOrderPreviewRequest],
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        self.preview_batch(strategy, &DerivativeBatch::limits(requests), risk)
+            .await
+    }
+
+    /// Check native IOC limits from one strategy against the production opening and daily profile.
+    /// Requires a stopped node. No order is sent and no capital is reserved.
+    ///
+    /// # Errors
+    /// Returns an error if instructions are unsupported, identities repeat, risk limits fail or broker evidence conflicts.
+    pub async fn preview_derivative_ioc(
+        &self,
+        orders: &[OrderInitialized],
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        let (strategy, batch) =
+            DerivativeBatch::native_ioc(orders, &self.reconciliation.instruments)?;
+        self.preview_batch(strategy, &batch, risk).await
+    }
+
+    async fn preview_batch(
+        &self,
+        strategy: StrategyId,
+        batch: &DerivativeBatch<'_>,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        let requests = batch.requests.as_ref();
         let mut scope = self.derivative_scope()?;
         let account = &self.reconciliation.broker_account;
         let started = clock();
@@ -581,6 +596,7 @@ impl TBankProductionExecutionConfig {
         )?;
         provider.retain_live_details(scope.instruments())?;
         let owner = self.derivative_observer()?;
+        batch.check_journal(owner.journal())?;
         let prior = owner
             .journal()
             .rest_spot_baseline()
@@ -590,7 +606,7 @@ impl TBankProductionExecutionConfig {
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
                 let (mut previews, before, after) = client
-                    .derivative_preview_cut(account, &provider, requests, self.max_age_ns)
+                    .derivative_preview_cut(account, &provider, batch, self.max_age_ns)
                     .await?;
                 let fees = risk.check_batch(&previews)?;
                 scope.refresh_listings(&client).await?;

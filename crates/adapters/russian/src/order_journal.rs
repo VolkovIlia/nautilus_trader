@@ -551,18 +551,22 @@ impl JournalWriter {
     }
 
     fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
-        self.check_opening_identity(row.id, row.command)?;
+        self.check_identity(row.id, row.command, row.init)
+    }
+
+    fn check_identity(&self, id: ClientOrderId, command: UUID4, init: UUID4) -> anyhow::Result<()> {
+        self.check_opening_identity(id, command)?;
         anyhow::ensure!(
             !self.queue_fenced,
             "execution conflict requires reconciliation"
         );
         anyhow::ensure!(
-            !self.submitted.contains(&row.id)
-                && !self.queued.contains_key(&row.id)
-                && row.command != row.init
-                && !self.requests.contains(&row.command)
-                && !self.queued_commands.contains(&row.command)
-                && !self.queued_inits.contains(&row.init),
+            !self.submitted.contains(&id)
+                && !self.queued.contains_key(&id)
+                && command != init
+                && !self.requests.contains(&command)
+                && !self.queued_commands.contains(&command)
+                && !self.queued_inits.contains(&init),
             "duplicate queued order identity"
         );
         Ok(())
@@ -1315,6 +1319,13 @@ impl OrderJournal {
             return Ok(());
         }
         self.commit(Record::VerifiedFeeCorrection(Box::new(evidence)))
+    }
+
+    pub(crate) fn check_preview_identity(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        self.writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .check_identity(cmd.client_order_id, cmd.command_id, cmd.order_init.event_id)
     }
 
     /// Reject new economic admissions while contradictory execution evidence
@@ -5109,6 +5120,25 @@ impl OrderJournal {
 
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
+        // A full sandbox refresh polls settled IOC orders on every preview
+        // and restart. Keep the latest receipt time in memory without
+        // appending another copy of already durable settlement evidence.
+        if let Record::SandboxIocExecution {
+            observation,
+            executed_nanos,
+        } = &record
+            && let Some(entry) = self.entries.get_mut(&observation.request_id)
+            && entry.settlement.is_some()
+            && entry.ioc_total == Some(*executed_nanos)
+            && let Some(prior) = entry.latest.as_mut()
+        {
+            let mut refreshed = prior.clone();
+            refreshed.observed_at = observation.observed_at;
+            if refreshed == *observation {
+                prior.observed_at = observation.observed_at;
+                return Ok(());
+            }
+        }
         let bytes = self.append(&record)?;
         let changed = match &record {
             Record::Observe(obs)
