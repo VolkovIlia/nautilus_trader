@@ -1719,6 +1719,15 @@ impl SandboxOrderClient {
         Ok((balance, at, after))
     }
 
+    // Keep active and unconfirmed requests on the serial path. Both broker
+    // and journal must agree that the sandbox account has no working orders.
+    fn can_pair_cash_reads(&self, active: &HashSet<String>) -> bool {
+        self.environment() == Environment::Sandbox
+            && active.is_empty()
+            && self.journal.unconfirmed_replacement().is_none()
+            && self.journal.pending().is_empty()
+    }
+
     // Bulk reports and stream recovery must resolve the same execution
     // prefixes, including sandbox partial fills missing from GetOrderState.
     pub(crate) async fn refresh_execution_evidence(
@@ -1734,8 +1743,25 @@ impl SandboxOrderClient {
         let mut facts = Vec::new();
         let mut orders = Vec::new();
         let requests = self.journal().requests();
+        let mut closed = if self.can_pair_cash_reads(&before) {
+            Some(self.recover_sandbox_orders(&requests).await?.into_iter())
+        } else {
+            None
+        };
+
         for id in requests {
-            let obs = self.recover(id).await?;
+            let obs = if let Some(reads) = &mut closed {
+                let obs = reads
+                    .next()
+                    .context("missing closed cash order observation")?;
+                anyhow::ensure!(
+                    obs.request_id == id && obs.status.is_terminal(),
+                    "closed cash order changed during recovery"
+                );
+                obs
+            } else {
+                self.recover(id).await?
+            };
             let order = self.journal().order(id).context("missing retained order")?;
             let report = crate::reports::order_report(account, order, &obs)?;
             if report.order_status.is_open() {
@@ -3654,13 +3680,13 @@ impl SandboxOrderClient {
     // Keep the entire inventory between the two account observations. Only
     // reads overlap. The journal still advances in deterministic request order
     // and each response keeps its own receipt time.
-    pub(crate) async fn recover_class_orders(
+    pub(crate) async fn recover_sandbox_orders(
         &mut self,
         requests: &[UUID4],
     ) -> anyhow::Result<Vec<BrokerOrderObservation>> {
         anyhow::ensure!(
             self.client.environment() == Environment::Sandbox,
-            "class order recovery requires sandbox"
+            "paired order recovery requires sandbox"
         );
         let mut observations = Vec::with_capacity(requests.len());
         let (pairs, remainder) = requests.as_chunks::<2>();
@@ -5582,6 +5608,38 @@ mod tests {
         assert_eq!(body["confirmMarginTrade"], false);
     }
 
+    #[rstest::rstest]
+    fn paired_cash_reads_require_closed_sandbox_inventory(#[values(false, true)] production: bool) {
+        use nautilus_model::orders::Order;
+
+        use crate::{
+            orders::BrokerOrderStatus,
+            recovery::tests::{reopen_working, working_journal, working_pair},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("closed.jsonl");
+        let mut journal = working_journal(&path, production);
+        let pair = working_pair(&mut journal, true);
+        let strategy = pair.snapshots[0].1.strategy_id();
+        let requests = journal.requests();
+        assert_eq!(requests.len(), 2);
+        drop(journal);
+
+        for id in &requests {
+            let mut owner = reopen_working(&path, production, strategy, 2);
+            assert!(!owner.can_pair_cash_reads(&HashSet::new()));
+            let mut closed = owner.journal.latest(*id).unwrap().clone();
+            closed.status = BrokerOrderStatus::Cancelled;
+            closed.observed_at = 15.into();
+            owner.journal.observe(closed).unwrap();
+        }
+
+        let owner = reopen_working(&path, production, strategy, 2);
+        assert_eq!(owner.can_pair_cash_reads(&HashSet::new()), !production);
+        assert!(!owner.can_pair_cash_reads(&HashSet::from([requests[0].to_string()])));
+    }
+
     #[tokio::test]
     async fn class_recovery_refuses_unknown_requests_and_production_transport() {
         let dir = tempfile::tempdir().unwrap();
@@ -5590,16 +5648,16 @@ mod tests {
         let mut owner =
             SandboxOrderClient::reopen(&path, "account", "test-token".to_owned().into(), 1)
                 .unwrap();
-        assert!(owner.recover_class_orders(&[]).await.unwrap().is_empty());
+        assert!(owner.recover_sandbox_orders(&[]).await.unwrap().is_empty());
         let requests = [UUID4::new(), UUID4::new()];
         for ids in [&requests[..1], &requests[..]] {
-            let error = owner.recover_class_orders(ids).await.unwrap_err();
+            let error = owner.recover_sandbox_orders(ids).await.unwrap_err();
             assert!(error.to_string().contains("unknown original request"));
             assert!(owner.journal().requests().is_empty());
         }
         owner.client =
             TBankClient::new(Environment::Production, "test-token".to_owned().into(), 1).unwrap();
-        assert!(owner.recover_class_orders(&[]).await.is_err());
+        assert!(owner.recover_sandbox_orders(&[]).await.is_err());
     }
 
     #[rstest::rstest]

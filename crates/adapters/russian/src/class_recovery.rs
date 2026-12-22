@@ -1131,7 +1131,7 @@ impl ClassScope {
             .copied()
             .filter(|id| refresh.needs_read(owner.journal().latest(*id)))
             .collect();
-        owner.recover_class_orders(&reads).await?;
+        owner.recover_sandbox_orders(&reads).await?;
 
         for &request in &requests {
             let observation = owner

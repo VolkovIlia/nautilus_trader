@@ -4493,6 +4493,13 @@ between the initial and final account snapshots. Each response keeps its
 own receipt timestamp. Journal writes remain sequential in request order.
 The same freshness and convergence checks apply to the entire inventory.
 
+For sandbox shares and funds, the cash client also reads states in pairs
+when both the broker and the journal show no working orders and there is
+no unresolved replacement. It checks the identities and terminal statuses
+before reporting fills. The final broker inventory must still agree with
+the initial one. Working cash orders and production cash orders retain
+sequential reads.
+
 If shutdown interrupts a class limit modification before dispatch,
 LiveNode can restore the original working order. The latest native pending
 event must identify the command. The refreshed broker report must confirm
