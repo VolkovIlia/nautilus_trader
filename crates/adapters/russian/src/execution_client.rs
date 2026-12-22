@@ -3042,12 +3042,28 @@ impl TBankSandboxOrderConfig {
         strategy: StrategyId,
         request: &crate::production_cash::ProductionOrderPreviewRequest,
     ) -> anyhow::Result<crate::provider::DerivativeOrderPreview> {
+        self.preview_derivative_orders(strategy, std::slice::from_ref(request))
+            .await?
+            .pop()
+            .context("missing derivative estimate")
+    }
+
+    /// Estimate distinct sandbox limits in order against one reconciled wallet.
+    /// Requires a stopped node. No orders are sent and no funds are reserved.
+    ///
+    /// # Errors
+    /// Returns an error if the batch, profile, account evidence or aggregate budget is invalid.
+    pub async fn preview_derivative_orders(
+        &self,
+        strategy: StrategyId,
+        requests: &[crate::production_cash::ProductionOrderPreviewRequest],
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let risk = self
             .derivative_risk
             .as_ref()
             .context("missing sandbox derivative profile")?;
         self.base
-            .preview_profiled_derivative(strategy, request, risk, self.max_short_lots)
+            .preview_profiled_derivatives(strategy, requests, risk)
             .await
     }
 

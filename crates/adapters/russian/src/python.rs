@@ -3584,6 +3584,34 @@ impl PyTBankSandboxAccount {
     }
 }
 
+fn derivative_requests(
+    config: &TBankReconciliationConfig,
+    requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+) -> PyResult<Vec<ProductionOrderPreviewRequest>> {
+    requests
+        .into_iter()
+        .map(|(instrument_id, side, lots, price)| {
+            let item = config
+                .instruments
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == instrument_id)
+                .ok_or_else(|| to_pyvalue_err("instrument outside derivative inventory"))?;
+            let funding = item
+                .manifest
+                .family
+                .derivative_funding()
+                .map_err(to_pyvalue_err)?;
+            Ok(ProductionOrderPreviewRequest {
+                instrument_id,
+                side,
+                lots,
+                price: price.as_decimal(),
+                funding,
+            })
+        })
+        .collect()
+}
+
 /// Configuration for journal-backed T-Bank sandbox execution in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -3702,6 +3730,36 @@ impl TBankSandboxExecutionClientConfig {
         let mut config = self.clone();
         config.derivative_ioc = true;
         Ok(config)
+    }
+
+    /// Estimate distinct limits together using one sandbox wallet and the bound profile.
+    /// Requires a stopped node. No orders are sent and no funds are reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_orders<'py>(
+        &self,
+        py: Python<'py>,
+        strategy_id: StrategyId,
+        requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = self
+            .derivative_risk
+            .clone()
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        let requests = derivative_requests(&self.reconciliation, requests)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_derivative_orders(strategy_id, &requests)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
     }
 
     /// Estimate one limit with the bound profile, reconciled journal and sandbox reserves.
@@ -4739,29 +4797,7 @@ impl PyTBankProductionExecutionClientConfig {
         )
         .map_err(to_pyvalue_err)?;
         let config = self.execution.clone();
-        let requests = requests
-            .into_iter()
-            .map(|(instrument_id, side, lots, price)| {
-                let item = config
-                    .reconciliation
-                    .instruments
-                    .iter()
-                    .find(|row| row.manifest.mapping.instrument == instrument_id)
-                    .ok_or_else(|| to_pyvalue_err("instrument outside derivative inventory"))?;
-                let funding = item
-                    .manifest
-                    .family
-                    .derivative_funding()
-                    .map_err(to_pyvalue_err)?;
-                Ok(ProductionOrderPreviewRequest {
-                    instrument_id,
-                    side,
-                    lots,
-                    price: price.as_decimal(),
-                    funding,
-                })
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let requests = derivative_requests(&config.reconciliation, requests)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = config
                 .preview_derivative_orders(strategy_id, &requests, &risk)

@@ -148,6 +148,25 @@ impl TBankSandboxDerivativeRecoveryConfig {
     }
 }
 
+impl ClassBudget {
+    // Each estimate uses the original wallet. Subtract earlier debits from
+    // this leg's ceiling and carry forward any tighter collateral constraint.
+    fn reserve_preview(&self, spent: &mut Decimal, free: &mut Decimal) -> anyhow::Result<Money> {
+        let remaining = free
+            .checked_sub(self.debit)
+            .zip(self.remaining.checked_sub(*spent))
+            .map(|(wallet, ceiling)| wallet.min(ceiling))
+            .filter(|value| *value >= Decimal::ZERO && self.debit >= Decimal::ZERO)
+            .context("insufficient sandbox derivative cash")?;
+        let amount = Money::from_decimal_exact(remaining, Currency::RUB())?;
+        *spent = spent
+            .checked_add(self.debit)
+            .context("derivative debit overflow")?;
+        *free = remaining;
+        Ok(amount)
+    }
+}
+
 impl TBankSandboxExecutionConfig {
     /// Reconcile current sandbox futures and options with the node stopped.
     ///
@@ -181,18 +200,16 @@ impl TBankSandboxExecutionConfig {
         Ok((scope, owner))
     }
 
-    pub(crate) async fn preview_profiled_derivative(
+    pub(crate) async fn preview_profiled_derivatives(
         &self,
         strategy: StrategyId,
-        request: &crate::production_cash::ProductionOrderPreviewRequest,
+        requests: &[crate::production_cash::ProductionOrderPreviewRequest],
         risk: &crate::production_risk::ProductionDerivativeRisk,
-        short_limit: Option<i64>,
-    ) -> anyhow::Result<crate::provider::DerivativeOrderPreview> {
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let config = &self.reconciliation;
         let account = &config.broker_account;
         risk.validate(account, strategy, &config.instruments, clock())?;
         let (mut scope, mut owner) = self.derivative_owner()?;
-        scope.max_short_lots = short_limit;
         owner.derivative_risk = Some(risk.clone());
         let journal = owner.journal();
         journal.require_consistent_executions()?;
@@ -205,12 +222,15 @@ impl TBankSandboxExecutionConfig {
             journal.pending().is_empty(),
             "working sandbox derivative orders"
         );
-        let listing = scope.listing(request.instrument_id)?;
-        let units = listing.manifest.derivative_request_units(request)?;
+        let mut mappings = Vec::new();
+        let mut quantities = Vec::new();
 
-        if scope.multiple_contracts() {
-            scope.max_short_lots = risk.short_lots(listing);
+        for request in requests {
+            let listing = scope.listing(request.instrument_id)?;
+            quantities.push(listing.manifest.derivative_request_units(request)?);
+            mappings.push(listing.manifest.mapping.clone());
         }
+        crate::market::validate_snapshot_batch(&mappings)?;
         let client = owner.private_transport().0;
         let age = scope.max_age_ns;
         tokio::time::timeout(
@@ -227,11 +247,6 @@ impl TBankSandboxExecutionConfig {
                 let mut cut = scope
                     .reconcile(&client, &mut owner, account_id, ClassRefresh::Full)
                     .await?;
-                let item = scope.listing(request.instrument_id)?;
-                if scope.multiple_contracts() {
-                    cut.units = scoped_units(&scope, &cut, item)?;
-                    cut.local_units = cut.units;
-                }
                 let observations = cut
                     .sandbox_risk
                     .as_deref()
@@ -249,85 +264,124 @@ impl TBankSandboxExecutionConfig {
                         && owner.journal().pending().is_empty(),
                     "sandbox derivative journal and wallet disagree"
                 );
-                let at = clock();
-                item.require_derivative_window(at)?;
-                let terms = scope.book.resolve(request.instrument_id, at, at)?;
-                let mut order = PreparedOrder::prepare(
-                    account,
-                    UUID4::new(),
-                    ClientOrderId::from("DERIVATIVE-PREVIEW"),
-                    item,
-                    terms,
-                    request.side,
-                    OrderInstruction::LimitDay,
-                    Decimal::from(units),
-                    Some(request.price),
-                    at,
-                    age,
-                )?;
-                mark_futures_short(&mut order, item, &scope, &cut, strategy)?;
-                let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
-                let (budget, fee) = verify_class_funding(
-                    &client,
-                    (&order, &[]),
-                    item,
-                    &cut,
-                    &scope,
-                    terms,
-                    (&owner, strategy, None),
-                )
-                .await?;
-                let (position_units, projected_units) =
-                    budget.positions(&order, cut.local_units)?;
-                let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
+                let mut estimates = Vec::new();
+                let mut spent = Decimal::ZERO;
+                let mut free = balance.free.as_decimal();
+
+                for (request, units) in requests.iter().zip(quantities) {
+                    let item = scope.listing(request.instrument_id)?;
+                    cut.units = scoped_units(&scope, &cut, item)?;
+                    cut.local_units = cut.units;
+                    let mut selected = scope.select(request.instrument_id)?;
+                    selected.max_short_lots = risk.short_lots(item);
+                    let at = clock();
+                    item.require_derivative_window(at)?;
+                    let terms = scope.book.resolve(request.instrument_id, at, at)?;
+                    let mut order = PreparedOrder::prepare(
+                        account,
+                        UUID4::new(),
+                        ClientOrderId::from("DERIVATIVE-PREVIEW"),
+                        item,
+                        terms,
+                        request.side,
+                        OrderInstruction::LimitDay,
+                        Decimal::from(units),
+                        Some(request.price),
+                        at,
+                        age,
+                    )?;
+                    mark_futures_short(&mut order, item, &selected, &cut, strategy)?;
+                    let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
+                    let (budget, fee) = verify_class_funding(
+                        &client,
+                        (&order, &[]),
+                        item,
+                        &cut,
+                        &selected,
+                        terms,
+                        (&owner, strategy, None),
+                    )
+                    .await?;
+                    let (position_units, projected_units) =
+                        budget.positions(&order, cut.local_units)?;
+                    let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
+                    let remaining_cash = budget.reserve_preview(&mut spent, &mut free)?;
+                    estimates.push((
+                        terms.id.clone(),
+                        crate::provider::DerivativeOrderPreview {
+                            account_id,
+                            instrument_id: request.instrument_id,
+                            side: request.side,
+                            lots: request.lots,
+                            max_lots,
+                            position_units,
+                            projected_units,
+                            commission,
+                            required_cash: Money::from_decimal_exact(
+                                budget.debit,
+                                Currency::RUB(),
+                            )?,
+                            remaining_cash,
+                            exchange_limit_orders: false,
+                            observed_at: at,
+                        },
+                    ));
+                }
+                let priced_at = clock();
                 let after = scope
                     .sandbox_inventory(&client, account, &WorkingReservations::default())
                     .await?;
                 let right = client.account_withdrawal(account).await?;
                 client.require_quiet_derivative_account(account).await?;
-                let status = client.trading_status(&item.manifest.mapping).await?;
+                let statuses = if let [mapping] = mappings.as_slice() {
+                    vec![client.trading_status(mapping).await?]
+                } else {
+                    client.trading_statuses(&mappings).await?
+                };
                 let last = owner.account_access().await?;
                 let end = clock();
                 first.window.validate(end, age, age)?;
                 last.window.validate(end, age, age)?;
                 cut.require_fresh(end, age)?;
-                item.require_derivative_window(end)?;
                 observations
                     .after
                     .verify_convergence(&after, end, age, age)?;
                 anyhow::ensure!(
                     last.full_access
                         && last.opened_at == Some(opened)
-                        && status.instrument == request.instrument_id
-                        && status.observed_at >= right.window.received_at
-                        && status.observed_at <= last.window.started_at
-                        && scope.book.resolve(request.instrument_id, end, end)?.id == terms.id
+                        && statuses.len() == estimates.len()
+                        && left.window.received_at <= priced_at
+                        && priced_at <= after.positions_window.started_at
                         && after.derivative_balance(scope.instruments(), &right, end, age)?
                             == balance,
-                    "sandbox derivative account, status or terms changed"
+                    "sandbox derivative account or chronology changed"
                 );
+                let mut previews = Vec::new();
+
+                for ((terms_id, mut preview), status) in estimates.into_iter().zip(statuses) {
+                    let id = preview.instrument_id;
+                    scope.listing(id)?.require_derivative_window(end)?;
+                    anyhow::ensure!(
+                        status.instrument == id
+                            && status.observed_at >= right.window.received_at
+                            && status.observed_at <= last.window.started_at
+                            && scope.book.resolve(id, end, end)?.id == terms_id,
+                        "sandbox derivative status or terms changed"
+                    );
+                    preview.exchange_limit_orders = status
+                        .require_exchange_order(OrderInstruction::LimitDay)
+                        .is_ok();
+                    preview.observed_at = end;
+                    previews.push(preview);
+                }
+                let fees = risk.check_batch(&previews)?;
                 risk.check_observations(
-                    &[&after],
+                    &[&observations.before, &observations.after, &after],
                     Some(&observations.deposits),
-                    crate::execution::money_nanos(commission)?,
+                    fees,
                     end,
                 )?;
-                Ok(crate::provider::DerivativeOrderPreview {
-                    account_id,
-                    instrument_id: request.instrument_id,
-                    side: request.side,
-                    lots: request.lots,
-                    max_lots,
-                    position_units,
-                    projected_units,
-                    commission,
-                    required_cash: Money::from_decimal_exact(budget.debit, Currency::RUB())?,
-                    remaining_cash: Money::from_decimal_exact(budget.remaining, Currency::RUB())?,
-                    exchange_limit_orders: status
-                        .require_exchange_order(OrderInstruction::LimitDay)
-                        .is_ok(),
-                    observed_at: end,
-                })
+                Ok(previews)
             }),
         )
         .await
@@ -609,6 +663,52 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    fn sandbox_preview_carries_collateral_and_prior_debits(#[values(false, true)] reverse: bool) {
+        let mut legs = [
+            ClassBudget {
+                lots: 1,
+                debit: Decimal::from(30),
+                remaining: Decimal::from(50),
+            },
+            ClassBudget {
+                lots: 1,
+                debit: Decimal::from(20),
+                remaining: Decimal::from(80),
+            },
+        ];
+
+        if reverse {
+            legs.reverse();
+        }
+        let mut spent = Decimal::ZERO;
+        let mut free = Decimal::from(100);
+        for leg in legs {
+            let reserve = leg.reserve_preview(&mut spent, &mut free).unwrap();
+            assert_eq!(reserve.as_decimal(), free);
+        }
+        assert_eq!(free, Decimal::from(30));
+        assert_eq!(spent, Decimal::from(50));
+
+        let mut final_leg = ClassBudget {
+            lots: 1,
+            debit: Decimal::new(30_000_000_001, 9),
+            remaining: Decimal::new(69_999_999_999, 9),
+        };
+        assert!(final_leg.reserve_preview(&mut spent, &mut free).is_err());
+        assert_eq!((spent, free), (Decimal::from(50), Decimal::from(30)));
+        final_leg.debit = Decimal::from(30);
+        final_leg.remaining = Decimal::from(70);
+        assert!(
+            final_leg
+                .reserve_preview(&mut spent, &mut free)
+                .unwrap()
+                .as_decimal()
+                .is_zero()
+        );
+        assert_eq!(spent, Decimal::from(80));
+    }
 
     #[rstest::rstest]
     #[case(false)]

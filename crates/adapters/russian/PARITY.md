@@ -4519,6 +4519,27 @@ Reconciliation can record verified settlements. The estimate reserves no
 funds and sends no order. Check `exchange_limit_orders` separately. A price
 estimate outside trading hours confers no trading permission.
 
+For up to 16 distinct contracts, call
+`TBankSandboxOrderConfig::preview_derivative_orders` in Rust or use the
+same method on the profiled Python configuration.
+
+```python
+estimates = await guarded.preview_derivative_orders(
+    strategy_id,
+    [
+        (future_id, OrderSide.BUY, 1, future_price),
+        (option_id, OrderSide.BUY, 1, option_price),
+    ],
+)
+```
+
+All rows share one reconciled wallet and observation time. Each remaining
+balance reflects earlier debits and the tightest collateral constraint so
+far. The profile caps the total debit and checks the combined broker fees
+against the daily loss limit. A duplicate contract or a failed check rejects
+the entire estimate. Submit each IOC separately during exchange trading.
+The client checks the current account again for each submission.
+
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
 commission allowance for each leg, even when the quoted fee is smaller.

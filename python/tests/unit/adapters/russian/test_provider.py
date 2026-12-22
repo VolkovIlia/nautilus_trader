@@ -7938,6 +7938,23 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
                 1,
                 Price.from_str("1"),
             )
+    requests = [
+        (InstrumentId.from_str(key), OrderSide.BUY, 1, Price.from_str("1")) for key in ids.values()
+    ]
+    strategy = StrategyId("TEST-001")
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        await config.preview_derivative_orders(strategy, requests)
+    with pytest.raises(ValueError, match="outside derivative inventory"):
+        await guarded.preview_derivative_orders(
+            strategy,
+            [
+                *requests,
+                (InstrumentId.from_str("OTHER.MOEX"), OrderSide.BUY, 1, Price.from_str("1")),
+            ],
+        )
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await trading.preview_derivative_orders(strategy, requests)
+    assert not path.exists()
     guarded.create_journal()
     builder = LiveNode.builder("OBSERVE", TraderId("TESTER-042"), Environment.SANDBOX)
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), guarded).build()

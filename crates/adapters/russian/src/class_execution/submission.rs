@@ -402,16 +402,7 @@ impl ClassExecutionClient {
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
-        let mut selected = self.scope.select(cmd.instrument_id)?;
-
-        if self.derivative_ioc {
-            let owner = self.owner()?.try_lock()?;
-            let risk = owner
-                .derivative_risk
-                .as_ref()
-                .context("missing derivative profile")?;
-            selected.max_short_lots = risk.short_lots(&selected.verified);
-        }
+        let selected = self.scope.select(cmd.instrument_id)?;
         let independent = !list
             && !self.derivative_ioc
             && !self.scope.listings.is_empty()
@@ -625,13 +616,23 @@ impl Batch {
     }
 
     async fn run(
-        &self,
+        &mut self,
         owner: &mut SandboxOrderClient,
         commands: Vec<Arc<SubmitOrder>>,
         mut snapshot: Snapshot,
         release_id: Option<UUID4>,
         entry: Option<OrderAny>,
     ) -> bool {
+        // A lifecycle poll can own the journal during submit_commands.
+        // Resolve the short limit after acquiring the same lock as admission.
+        if self.scope.multiple_contracts() {
+            let Some(risk) = &owner.derivative_risk else {
+                self.deny(&commands, ListStop::Admission);
+                return false;
+            };
+            self.scope.max_short_lots = risk.short_lots(&self.scope.verified);
+        }
+
         for (index, cmd) in commands.iter().enumerate() {
             if index != 0 {
                 let next = self.sync.snapshot(
