@@ -3058,7 +3058,7 @@ struct ClassFunding<'a> {
     working_surcharge: Decimal,
 }
 
-fn working_futures<'a>(
+fn working_derivatives<'a>(
     journal: &'a crate::order_journal::OrderJournal,
     replacing: Option<UUID4>,
     order: &PreparedOrder,
@@ -3070,10 +3070,12 @@ fn working_futures<'a>(
         if Some(id) == replacing {
             continue;
         }
-        let peer = journal.order(id).context("missing working futures order")?;
+        let peer = journal
+            .order(id)
+            .context("missing working derivative order")?;
         let filled = journal
             .latest(id)
-            .context("missing working futures status")?
+            .context("missing working derivative status")?
             .lots_executed;
         anyhow::ensure!(
             peer.instrument() == order.instrument()
@@ -3081,7 +3083,7 @@ fn working_futures<'a>(
                 && peer.short_strategy == order.short_strategy
                 && peer.terms_id() == terms.id
                 && (0..peer.lots()).contains(&filled),
-            "incompatible working futures order"
+            "incompatible working derivative order"
         );
         remaining.push((peer, peer.lots() - filled));
     }
@@ -3110,29 +3112,36 @@ async fn class_funding<'a>(
     let mut futures_surcharge = Decimal::ZERO;
     let mut working_surcharge = Decimal::ZERO;
 
-    if let Some(reference) = margin_per_lot {
+    if verified.manifest.family == InstrumentFamily::Future {
         for leg in std::iter::once(order).chain(tail) {
-            let estimate = client
-                .estimate_futures_margin(leg, leg.lots(), terms, reference)
+            let extra = client
+                .sandbox_futures_surcharge(leg, leg.lots(), terms, margin_per_lot)
                 .await?;
             futures_surcharge = futures_surcharge
-                .checked_add(estimate.sandbox_surcharge()?)
+                .checked_add(extra)
                 .context("futures list margin overflow")?;
         }
 
-        // Reprice only the outstanding lots. An amended order replaces
-        // its original reservation, while queued siblings retain theirs.
-        for (peer, lots) in working_futures(journal, replacing, order, terms)? {
-            let estimate = client
-                .estimate_futures_margin(peer, lots, terms, reference)
+        // A replacement releases only its target. Reprice the remaining
+        // quantity of every other order, including partial reductions.
+        for (peer, lots) in working_derivatives(journal, replacing, order, terms)? {
+            let extra = client
+                .sandbox_futures_surcharge(peer, lots, terms, margin_per_lot)
                 .await?;
             working_surcharge = working_surcharge
-                .checked_add(estimate.sandbox_surcharge()?)
-                .context("working futures margin overflow")?;
+                .checked_add(extra)
+                .context("working futures reserve overflow")?;
         }
     } else if verified.manifest.family == InstrumentFamily::Option {
-        for leg in std::iter::once(order).chain(tail) {
-            let quote = client.estimate_option_premium(leg, verified, terms).await?;
+        let peers = working_derivatives(journal, replacing, order, terms)?;
+        let proposed = std::iter::once(order)
+            .chain(tail)
+            .map(|leg| (leg, leg.lots()));
+
+        for (leg, lots) in proposed.chain(peers) {
+            let quote = client
+                .estimate_option_premium(leg, lots, verified, terms)
+                .await?;
             // Sandbox cash reservations use the broker's contract count.
             // A higher fee cannot consume another leg's budget.
             anyhow::ensure!(
@@ -4166,17 +4175,30 @@ mod tests {
         let check = |target, total, locked| check_budget(target, total, locked, Decimal::ZERO);
         let total = proposed + other + margin.unwrap_or_default() * holdings;
 
-        if margin.is_some() {
-            let remaining = working_futures(&journal, Some(target), revised, terms).unwrap();
+        if matches!(
+            verified.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        ) {
+            let remaining = working_derivatives(&journal, Some(target), revised, terms).unwrap();
             assert_eq!(remaining.len(), 1);
             assert_eq!(remaining[0].0.request_id(), peer);
             assert_eq!(remaining[0].1, 1);
             assert_eq!(
-                working_futures(&journal, None, revised, terms)
+                working_derivatives(&journal, None, revised, terms)
                     .unwrap()
                     .len(),
                 2
             );
+        }
+
+        if verified.manifest.family == InstrumentFamily::Future && margin.is_none() {
+            let extra = Decimal::new(1, 9);
+            check_budget(Some(target), total + extra, Decimal::ZERO, extra).unwrap();
+            assert!(check_budget(Some(target), total, Decimal::ZERO, extra).is_err());
+            assert!(check_budget(Some(target), total + extra, extra, extra).is_err());
+        }
+
+        if margin.is_some() {
             let extra = Decimal::from(47);
             let block = total + extra - proposed;
             check_budget(Some(target), total + extra, block, extra).unwrap();
@@ -4444,6 +4466,34 @@ mod tests {
         check(&buy, covers, -2, None, fees).unwrap();
         assert!(check(&buy, covers, -1, Some(3), fees).is_err());
         assert!(check(&buy, covers, -2, Some(3), fees - Decimal::new(1, 9)).is_err());
+        let extra = Decimal::new(1, 9);
+        let cover_budget = |free: Decimal| {
+            let locked = Decimal::from(300);
+            let balances = [AccountBalance::new(
+                money(locked + free),
+                money(locked),
+                money(free),
+            )];
+            verify_pending_cash(
+                &journal,
+                None,
+                &buy,
+                &verified,
+                &terms,
+                &ClassFunding {
+                    delivery_scope: None,
+                    balances: &balances,
+                    holdings: -Decimal::TWO,
+                    max_short_lots: None,
+                    working_surcharge: Decimal::ZERO,
+                    futures_surcharge: extra,
+                    margin_per_lot: None,
+                },
+                covers,
+            )
+        };
+        assert!(cover_budget(fees).is_err());
+        cover_budget(fees + extra).unwrap();
         let mut replacement = prepare("sell", OrderSide::Sell, 101);
         replacement.validate_replacement(&sell).unwrap();
         replacement.short_strategy = None;

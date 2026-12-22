@@ -105,7 +105,7 @@ impl TBankClient {
             )
             .await?;
             let estimate = self
-                .estimate_option_premium(&quote.order, &quote.item, quote.terms)
+                .estimate_option_premium(&quote.order, quote.order.lots(), &quote.item, quote.terms)
                 .await?;
             quote.confirm(self, provider, max_age_ns).await?;
             Ok(estimate)
@@ -117,17 +117,19 @@ impl TBankClient {
     pub(crate) async fn estimate_option_premium(
         &self,
         order: &PreparedOrder,
+        lots: i64,
         item: &VerifiedInstrument,
         terms: &DatedTerms,
     ) -> anyhow::Result<OptionOrderPremium> {
-        let response = self.derivative_order_price(order, order.lots()).await?;
-        checked_premium(self.environment(), order, item, terms, &response)
+        let response = self.derivative_order_price(order, lots).await?;
+        checked_premium(self.environment(), order, lots, item, terms, &response)
     }
 }
 
 fn checked_premium(
     environment: Environment,
     order: &PreparedOrder,
+    lots: i64,
     item: &VerifiedInstrument,
     terms: &DatedTerms,
     response: &Value,
@@ -135,7 +137,8 @@ fn checked_premium(
     let rub = Currency::RUB();
     let manifest = &item.manifest;
     anyhow::ensure!(
-        manifest.family == InstrumentFamily::Option
+        (1..=order.lots()).contains(&lots)
+            && manifest.family == InstrumentFamily::Option
             && order.instrument() == manifest.mapping.instrument
             && order.uid() == manifest.mapping.uid
             && order.instrument() == terms.instrument
@@ -144,11 +147,11 @@ fn checked_premium(
             && Decimal::from(order.native_units(1)?) == terms.money.lot_size
             && terms.money.currency == rub
             && matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit)
-            && integer(&response["lotsRequested"])? == order.lots(),
+            && integer(&response["lotsRequested"])? == lots,
         "option premium terms or lots mismatch"
     );
     let price = order.native_price().context("missing option limit")?;
-    let contracts = Decimal::from(order.native_units(order.lots())?);
+    let contracts = Decimal::from(order.native_units(lots)?);
     let amount = |money: MoneyTerms| -> anyhow::Result<Decimal> {
         let premium = money.consideration(price, contracts, QuantityUnit::Native)?;
         Ok(Decimal::try_from_i128_with_scale(premium.amount_nanos, 9)?)
@@ -205,6 +208,51 @@ mod tests {
     use crate::orders::OrderInstruction;
 
     #[rstest::rstest]
+    #[case(OrderSide::Buy, 10_005_000_000)]
+    #[case(OrderSide::Sell, 9_995_000_000)]
+    fn option_price_rechecks_only_unfilled_lots(#[case] side: OrderSide, #[case] total: i64) {
+        let (mut item, mut terms) = crate::orders::tests::bond_fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        item.manifest.expected_underlying_units = Some(Decimal::from(100));
+        terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("partial"),
+            &item,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(3),
+            Some(Decimal::TEN),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let rub = |amount: i64| json!({"currency":"rub","units":(amount/1_000_000_000).to_string(),"nano":amount%1_000_000_000});
+        let response = json!({
+            "lotsRequested":"1","initialOrderAmount":rub(10_000_000_000),
+            "executedCommission":rub(5_000_000),"totalOrderAmount":rub(total),
+        });
+        let check = |lots, value: &Value| {
+            checked_premium(Environment::Sandbox, &order, lots, &item, &terms, value)
+        };
+        let quote = check(1, &response).unwrap();
+        assert_eq!(quote.broker_premium.as_decimal(), Decimal::TEN);
+        assert_eq!(quote.contract_premium.as_decimal(), Decimal::from(1000));
+        assert_eq!(quote.commission.as_decimal(), Decimal::new(5, 3));
+        assert!(check(3, &response).is_err());
+        for lots in [0_i64, 4] {
+            let mut invalid = response.clone();
+            invalid["lotsRequested"] = json!(lots.to_string());
+            invalid["initialOrderAmount"] = rub(10_000_000_000 * lots);
+            invalid["executedCommission"] = rub(5_000_000 * lots);
+            invalid["totalOrderAmount"] = rub(total * lots);
+            assert!(check(lots, &invalid).is_err());
+        }
+    }
+
+    #[rstest::rstest]
     #[case(Environment::Sandbox, OrderSide::Buy, 100, 2, 1_000_000, 2, 1_000_000)]
     #[case(
         Environment::Sandbox,
@@ -259,7 +307,8 @@ mod tests {
             "executedCommissionRub":fee,
             "totalOrderAmount":rub(total,total_nanos),
         });
-        let check = |row: &Value| checked_premium(environment, &order, &item, &terms, row);
+        let check =
+            |row: &Value| checked_premium(environment, &order, order.lots(), &item, &terms, row);
         let quote = check(&response).unwrap();
         let base = price * Decimal::from(lots);
         let contract = base * Decimal::from(size);

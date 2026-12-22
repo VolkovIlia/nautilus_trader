@@ -40,15 +40,10 @@ impl FuturesOrderMargin {
             .as_decimal()
             .checked_sub(self.reference_margin.as_decimal())
             .context("futures margin difference overflow")?;
-        let allowance = crate::risk::sandbox_commission_allowance(self.notional.as_decimal())?;
-        let fee = self
-            .commission
-            .as_decimal()
-            .checked_sub(allowance)
-            .context("futures fee difference overflow")?;
+        let fee = excess_commission(self.notional.as_decimal(), self.commission.as_decimal())?;
         margin
             .max(Decimal::ZERO)
-            .checked_add(fee.max(Decimal::ZERO))
+            .checked_add(fee)
             .context("futures reserve difference overflow")
     }
 }
@@ -101,6 +96,37 @@ impl TBankClient {
         .context("futures margin estimate timed out")?
     }
 
+    pub(crate) async fn sandbox_futures_surcharge(
+        &self,
+        order: &PreparedOrder,
+        lots: i64,
+        terms: &DatedTerms,
+        reference: Option<Decimal>,
+    ) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "expected sandbox futures funding"
+        );
+
+        if let Some(reference) = reference {
+            return self
+                .estimate_futures_margin(order, lots, terms, reference)
+                .await?
+                .sandbox_surcharge();
+        }
+        // A reduction requires the broker fee, without reserving another
+        // opening guarantee or anticipating release of existing collateral.
+        anyhow::ensure!(
+            order.covers_short() || (order.side() == OrderSide::Sell && !order.opens_short()),
+            "missing futures opening margin"
+        );
+        order.verify_futures_tick(terms)?;
+        let response = self.derivative_order_price(order, lots).await?;
+        let (notional, _, fee) =
+            checked_amounts(self.environment(), order, lots, terms, &response)?;
+        excess_commission(notional, fee)
+    }
+
     pub(crate) async fn estimate_futures_margin(
         &self,
         order: &PreparedOrder,
@@ -125,14 +151,21 @@ impl TBankClient {
     }
 }
 
-fn checked_margin(
+fn excess_commission(notional: Decimal, commission: Decimal) -> anyhow::Result<Decimal> {
+    let allowance = crate::risk::sandbox_commission_allowance(notional)?;
+    commission
+        .checked_sub(allowance)
+        .map(|extra| extra.max(Decimal::ZERO))
+        .context("futures fee difference overflow")
+}
+
+fn checked_amounts(
     environment: Environment,
     order: &PreparedOrder,
     lots: i64,
     terms: &DatedTerms,
-    reference_per_lot: Decimal,
     response: &Value,
-) -> anyhow::Result<FuturesOrderMargin> {
+) -> anyhow::Result<(Decimal, Decimal, Decimal)> {
     order.verify_futures_tick(terms)?;
 
     let rub = Currency::RUB();
@@ -142,7 +175,6 @@ fn checked_margin(
             && order.terms_id() == terms.id
             && Decimal::from(order.native_units(1)?) == terms.money.lot_size
             && terms.money.currency == rub
-            && reference_per_lot > Decimal::ZERO
             && integer(&response["lotsRequested"])? == lots,
         "futures margin terms or lots mismatch"
     );
@@ -164,17 +196,13 @@ fn checked_margin(
     };
     let commission = money(&response["executedCommission"], rub)?;
     let total = money(&response["totalOrderAmount"], rub)?;
-    let margin = money(&response["extraFuture"]["initialMargin"], rub)?;
     let expected = match order.side() {
         OrderSide::Buy => quoted.checked_add(commission),
         OrderSide::Sell => quoted.checked_sub(commission),
     };
     anyhow::ensure!(
-        quoted == broker_notional
-            && expected == Some(total)
-            && commission >= Decimal::ZERO
-            && margin > Decimal::ZERO,
-        "futures price, commission or margin mismatch"
+        quoted == broker_notional && expected == Some(total) && commission >= Decimal::ZERO,
+        "futures price or commission mismatch"
     );
 
     if let Some(reported) = response.get("executedCommissionRub") {
@@ -183,6 +211,25 @@ fn checked_margin(
             "conflicting RUB futures commission"
         );
     }
+    Ok((notional, broker_notional, commission))
+}
+
+fn checked_margin(
+    environment: Environment,
+    order: &PreparedOrder,
+    lots: i64,
+    terms: &DatedTerms,
+    reference_per_lot: Decimal,
+    response: &Value,
+) -> anyhow::Result<FuturesOrderMargin> {
+    let (notional, broker_notional, commission) =
+        checked_amounts(environment, order, lots, terms, response)?;
+    let rub = Currency::RUB();
+    let margin = money(&response["extraFuture"]["initialMargin"], rub)?;
+    anyhow::ensure!(
+        reference_per_lot > Decimal::ZERO && margin > Decimal::ZERO,
+        "invalid futures margin"
+    );
     let reference = reference_per_lot
         .checked_mul(Decimal::from(lots))
         .context("reference margin overflow")?;
@@ -331,6 +378,18 @@ mod tests {
         } else {
             rub(5342, 622_999_030)
         };
+        let mut reduction = single.clone();
+        reduction.as_object_mut().unwrap().remove("extraFuture");
+        let (notional, _, commission) =
+            checked_amounts(Environment::Sandbox, &order, 1, &terms, &reduction).unwrap();
+        assert_eq!(
+            excess_commission(notional, commission).unwrap(),
+            Decimal::new(2_673_985_485, 9)
+        );
+        assert!(remaining(1, &reduction).is_err());
+        assert!(checked_amounts(Environment::Sandbox, &order, 2, &terms, &reduction).is_err());
+        reduction["executedCommissionRub"]["nano"] = json!(347_970_971);
+        assert!(checked_amounts(Environment::Sandbox, &order, 1, &terms, &reduction).is_err());
         let single = remaining(1, &single).unwrap();
         assert_eq!(
             single.notional.as_decimal() * Decimal::TWO,

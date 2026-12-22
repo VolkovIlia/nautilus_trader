@@ -4356,8 +4356,17 @@ The client reprices the remaining lots of other working limits. Their
 extra collateral and fees count against total funds, so a broker block
 already reflected in free cash is not deducted twice. Recovery and
 cancellation do not require these new price estimates.
-Missing or inconsistent estimates block new exposure. A reduction keeps
-the existing commission and position checks without requiring opening margin.
+The sandbox client checks the broker's quoted commission for closing
+futures sales and short covers, including remaining lots on working orders.
+Reductions require free RUB for the greater of the allowance and the quoted
+fee. They neither reserve a new opening guarantee nor spend collateral
+expected to be released. A missing or inconsistent price or fee estimate
+blocks submission or replacement.
+
+For premium options the sandbox client verifies the price, multiplier and
+fee allowance for each proposed order and the remaining lots of each
+working order. A replacement excludes only its own original reservation.
+The fee on one order cannot consume another order's budget.
 
 The sandbox requests `GetSandboxMaxLots` at the limit price on submission
 and when a replacement increases lots or absolute price. The broker must
