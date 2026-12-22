@@ -3986,12 +3986,14 @@ in Python. The engine publishes newly admitted trades and commission changes
 before applying them to native orders and positions. The topic covers all
 clients on the bus.
 
-During sandbox cash submission and automatic recovery, a fully executed
-share or fund can have a posted debit that differs from the order fee.
+During sandbox cash submission, order queries, cancellation and automatic
+recovery, a share or fund can have a posted debit that differs from the
+order fee. This includes a partial execution followed by cancellation.
 The client rereads the operation and debit twice. Stable, verified trades
 are journaled and sent to the execution engine with an unknown fee.
-The client withholds final fill reports, stops further list submissions
-and keeps new cash orders blocked pending reconciliation. Missing or
+The client withholds final fill reports and confirmation of any canceled
+remainder, stops further list submissions and keeps new cash orders blocked
+pending reconciliation. Missing or
 conflicting trade evidence cannot enter this path.
 
 For a stopped sandbox node, compare the fee on a terminal share or fund

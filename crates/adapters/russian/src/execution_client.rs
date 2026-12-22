@@ -236,6 +236,73 @@ pub(crate) fn publish_cancel_facts_before_fee(
     Ok(true)
 }
 
+// Keep disputed commissions out of final reports across submission, query,
+// cancellation and automatic recovery. A missing stream never blocks a
+// cancellation RPC. It only prevents publishing a disputed trade.
+pub(crate) struct CashFillRecovery<'a> {
+    pub(crate) client_id: ClientId,
+    pub(crate) sender: &'a EventSender<ExecutionEvent>,
+    pub(crate) health: &'a crate::private_supervisor::PrivateHealth,
+    pub(crate) source: Option<FinancialSource>,
+    pub(crate) cached: Option<(&'a OrderAny, TraderId)>,
+}
+
+impl CashFillRecovery<'_> {
+    pub(crate) async fn reconcile(
+        &self,
+        owner: &mut SandboxOrderClient,
+        obs: &crate::orders::BrokerOrderObservation,
+        report: &OrderStatusReport,
+        verified: &VerifiedInstrument,
+        pages: usize,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let request = obs.request_id;
+        let result = owner
+            .fills_for_observation(report.account_id, request, obs, verified, pages)
+            .await;
+        let Err(e) = result else { return result };
+        if !e.is::<crate::reports::FeeDebitMismatch>()
+            || owner.environment() != crate::tbank::Environment::Sandbox
+            || !matches!(
+                report.order_status,
+                OrderStatus::Filled | OrderStatus::Canceled
+            )
+            || self.cached.is_some_and(|(order, _)| order.is_closed())
+        {
+            return Err(e);
+        }
+        let Some(source) = self.source.filter(|source| self.health.is_current(*source)) else {
+            return Err(e);
+        };
+        let facts = owner
+            .disputed_sandbox_facts(request, verified, pages)
+            .await?;
+        anyhow::ensure!(
+            self.health.is_current(source),
+            "private generation changed during sandbox trade recovery"
+        );
+        let needs_acceptance = if let Some((order, trader)) = self.cached {
+            if crate::recovery::verify_unsettled_fact_prefix(order, trader, report, &facts)? {
+                return Err(e);
+            }
+            order.status() == OrderStatus::Submitted
+        } else {
+            true
+        };
+        publish_observed_trades(
+            report.clone(),
+            ExecutionFactBatch {
+                client_id: self.client_id,
+                facts,
+            },
+            needs_acceptance,
+            self.sender,
+        )?;
+        // Never advance the remaining list or report settled cash.
+        Err(e)
+    }
+}
+
 // A fresh submission needs the broker's acceptance before the authoritative
 // partial trades. Never move a pending cancellation back to an active state.
 pub(crate) fn publish_partial(
@@ -253,7 +320,7 @@ pub(crate) fn publish_partial(
 
 // Order status establishes acceptance for a submitted order. The durable
 // execution source prevents the engine from inferring missing fills.
-pub(crate) fn publish_observed_trades(
+fn publish_observed_trades(
     report: OrderStatusReport,
     batch: ExecutionFactBatch,
     needs_acceptance: bool,
@@ -263,11 +330,13 @@ pub(crate) fn publish_observed_trades(
     batch.validate()?;
     anyhow::ensure!(
         report.order_status == OrderStatus::PartiallyFilled
-            || (report.order_status == OrderStatus::Filled
-                && batch
-                    .facts
-                    .iter()
-                    .all(|fact| fact.commission == FillCommission::Unknown)),
+            || (matches!(
+                report.order_status,
+                OrderStatus::Filled | OrderStatus::Canceled
+            ) && batch
+                .facts
+                .iter()
+                .all(|fact| fact.commission == FillCommission::Unknown)),
         "unexpected unsettled broker execution"
     );
     crate::recovery::broker_fact_prefix(&report, &batch.facts)?;
@@ -859,8 +928,9 @@ pub(crate) fn validate_cancel_targets(
     trader: TraderId,
     instrument: InstrumentId,
     commands: &[CancelOrder],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<HashMap<ClientOrderId, OrderAny>> {
     let cache = view.try_borrow()?;
+    let mut snapshots = HashMap::with_capacity(commands.len());
 
     for cmd in commands {
         anyhow::ensure!(
@@ -881,8 +951,9 @@ pub(crate) fn validate_cancel_targets(
                 && !order.is_closed(),
             "cancel cache identity mismatch"
         );
+        snapshots.insert(cmd.client_order_id, order);
     }
-    Ok(())
+    Ok(snapshots)
 }
 
 pub(crate) fn validate_cancel_batch(
@@ -1215,7 +1286,7 @@ impl TBankReconciliationClient {
             .context("missing cancel instrument")?
             .clone();
 
-        validate_cancel_targets(
+        let snapshots = validate_cancel_targets(
             &mode.cache,
             self.id,
             self.account,
@@ -1223,6 +1294,9 @@ impl TBankReconciliationClient {
             first.instrument_id,
             &commands,
         )?;
+        let trader = mode.trader;
+        let health = self.private_health.borrow().clone();
+        let source = health.financial_source().ok();
         let list = {
             let cache = mode.cache.try_borrow()?;
             self.active_list.matching(&cache, &commands)
@@ -1276,19 +1350,29 @@ impl TBankReconciliationClient {
                             );
                         }
 
+                        let cached = snapshots
+                            .get(&order.client_order_id())
+                            .context("missing cancellation snapshot")?;
+
                         if publish_cancel_facts_before_fee(
                             &owner,
                             id,
                             &verified,
                             source_client,
-                            None,
+                            Some((cached, trader)),
                             &sender,
                         )? {
                             return Ok(());
                         }
-                        let fills = owner
-                            .fills_for_observation(account, id, &obs, &verified, pages)
-                            .await?;
+                        let fills = CashFillRecovery {
+                            client_id: source_client,
+                            sender: &sender,
+                            health: &health,
+                            source,
+                            cached: Some((cached, trader)),
+                        }
+                        .reconcile(&mut owner, &obs, &report, &verified, pages)
+                        .await?;
 
                         if obs.lots_executed > 0 {
                             publish_execution_facts(&owner, id, &verified, source_client, &sender)?;
@@ -2259,6 +2343,8 @@ impl ExecutionClient for TBankReconciliationClient {
         let account = self.account;
         let source_client = self.id;
         let pages = self.max_pages;
+        let health = self.private_health.borrow().clone();
+        let source = cached.as_ref().and_then(|_| health.financial_source().ok());
         let cancel = self.tasks.cancellation_token();
         self.tasks.spawn(async move {
             let result = tokio::select! {
@@ -2266,6 +2352,10 @@ impl ExecutionClient for TBankReconciliationClient {
                 ()=cancel.cancelled()=>return,
                 result=async{
                     let mut owner=inner.lock().await;
+                    anyhow::ensure!(
+                        owner.retained_request(Some(cmd.client_order_id),cmd.venue_order_id)? == id,
+                        "order query superseded during reconciliation"
+                    );
                     let obs=owner.recover(id).await?;
                     let order=owner.journal().order(id).context("missing retained request")?;
                     let report=crate::reports::order_report(account,order,&obs)?;
@@ -2281,7 +2371,10 @@ impl ExecutionClient for TBankReconciliationClient {
                     if publish_cancel_facts_before_fee(&owner,id,&verified,source_client,cached.as_ref().map(|order| (order,cmd.trader_id)),&sender)? {
                         return Ok(None);
                     }
-                    let fills=owner.fills_for_observation(account,id,&obs,&verified,pages).await?;
+                    let fills=CashFillRecovery {
+                        client_id:source_client,sender:&sender,health:&health,source,
+                        cached:cached.as_ref().map(|order|(order,cmd.trader_id)),
+                    }.reconcile(&mut owner,&obs,&report,&verified,pages).await?;
                     if obs.lots_executed>0{
                         publish_execution_facts(&owner,id,&verified,source_client,&sender)?;
                     }
@@ -5667,7 +5760,9 @@ mod tests {
     }
 
     #[rstest]
-    fn disputed_sandbox_trade_publishes_only_status_and_unknown_fee_facts() {
+    fn disputed_sandbox_trade_publishes_only_status_and_unknown_fee_facts(
+        #[values(false, true)] canceled: bool,
+    ) {
         use nautilus_common::{
             cache::Cache,
             clock::VirtualClock,
@@ -5690,19 +5785,24 @@ mod tests {
         let intent = prepared();
         let (verified, _) = fixture();
         let account = AccountId::from("TBANK_SANDBOX-account");
+        let lots = if canceled { 1 } else { 2 };
         let observation = BrokerOrderObservation {
             request_id: intent.request_id(),
             venue_order_id: "venue".into(),
-            status: BrokerOrderStatus::Filled,
+            status: if canceled {
+                BrokerOrderStatus::Cancelled
+            } else {
+                BrokerOrderStatus::Filled
+            },
             lots_requested: 2,
-            lots_executed: 2,
+            lots_executed: lots,
             actual_commission: Some(ExactMoney {
                 currency: Currency::RUB(),
                 amount_nanos: 7_830_500,
             }),
             stages: vec![BrokerFillStage {
                 trade_id: "TRADE-1".into(),
-                lots: 2,
+                lots,
                 price: ExactMoney {
                     currency: Currency::RUB(),
                     amount_nanos: 100_250_000_000,
@@ -5810,8 +5910,18 @@ mod tests {
         for _ in 0..2 {
             engine.observe_execution_facts(&received).unwrap();
             let order = current();
-            assert_eq!(order.status(), OrderStatus::Filled);
-            assert_eq!(order.filled_qty(), Quantity::from(20));
+            assert_eq!(
+                order.status(),
+                if canceled {
+                    OrderStatus::PartiallyFilled
+                } else {
+                    OrderStatus::Filled
+                }
+            );
+            assert_eq!(
+                order.filled_qty(),
+                Quantity::from(if canceled { 10 } else { 20 })
+            );
             assert_eq!(order.trade_ids().len(), 1);
             let OrderEventAny::Filled(fill) = order.events_ref().last().unwrap() else {
                 panic!("expected observed fill");

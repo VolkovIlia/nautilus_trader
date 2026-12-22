@@ -600,36 +600,15 @@ impl CashBatch {
                 &self.sender,
             );
         }
-        let fills = match owner
-            .fills_for_observation(self.account, id, &obs, verified, self.pages)
-            .await
-        {
-            Err(e)
-                if e.is::<crate::reports::FeeDebitMismatch>()
-                    && owner.environment() == crate::tbank::Environment::Sandbox
-                    && report.order_status == OrderStatus::Filled =>
-            {
-                let facts = owner
-                    .disputed_sandbox_facts(id, verified, self.pages)
-                    .await?;
-                anyhow::ensure!(
-                    self.health.is_current(self.financial_source),
-                    "private generation changed during sandbox trade recovery"
-                );
-                publish_observed_trades(
-                    report,
-                    ExecutionFactBatch {
-                        client_id: self.source_client,
-                        facts,
-                    },
-                    true,
-                    &self.sender,
-                )?;
-                // Stop the remaining commands in a list and leave settlement pending.
-                return Err(e);
-            }
-            result => result?,
-        };
+        let fills = CashFillRecovery {
+            client_id: self.source_client,
+            sender: &self.sender,
+            health: &self.health,
+            source: Some(self.financial_source),
+            cached: None,
+        }
+        .reconcile(owner, &obs, &report, verified, self.pages)
+        .await?;
 
         if obs.lots_executed > 0 {
             publish_execution_facts(owner, id, verified, self.source_client, &self.sender)?;

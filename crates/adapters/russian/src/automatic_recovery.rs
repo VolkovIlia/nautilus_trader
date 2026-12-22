@@ -21,7 +21,7 @@ use nautilus_common::{
     live::sender::EventSender,
     messages::{
         ExecutionEvent,
-        execution::{ExecutionFactBatch, ExecutionReport, SubmitOrder},
+        execution::{ExecutionReport, SubmitOrder},
     },
     timer::{TimeEvent, TimeEventCallback},
 };
@@ -786,21 +786,10 @@ impl AutoRecovery {
                         )? {
                             return Ok(());
                         }
-                        let fills=match owner.fills_for_observation(account,*id,&obs,verified,pages).await {
-                            Err(e) if !production && e.is::<crate::reports::FeeDebitMismatch>()
-                                && report.order_status==OrderStatus::Filled && !cached.is_closed() => {
-                                let facts=owner.disputed_sandbox_facts(*id,verified,pages).await?;
-                                let applied=recovery::verify_unsettled_fact_prefix(cached,trader,&report,&facts)?;
-                                anyhow::ensure!(health.is_current(financial_source),"private generation changed during sandbox trade recovery");
-                                if !applied {
-                                    crate::execution_client::publish_observed_trades(
-                                        report,ExecutionFactBatch{client_id,facts},cached.status()==OrderStatus::Submitted,&sender,
-                                    )?;
-                                }
-                                return Err(e);
-                            }
-                            result=>result?,
-                        };
+                        let fills=crate::execution_client::CashFillRecovery {
+                            client_id,sender:&sender,health:&health,source:Some(financial_source),
+                            cached:Some((cached,trader)),
+                        }.reconcile(&mut owner,&obs,&report,verified,pages).await?;
                         let (complete,fee_pending)=evidence.preflight_terminal_report(cached,trader,&report,&fills)?;
                         anyhow::ensure!(health.is_current(financial_source),"private generation changed during order recovery");
                         // Preflight precedes any publication. A legitimate deferred

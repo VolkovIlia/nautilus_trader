@@ -273,7 +273,14 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn joins_terminal_order_to_trade_and_independent_debit() {
+    #[case::full("EXECUTION_REPORT_STATUS_FILL", 2, -2_001_000_000_000)]
+    #[case::cancelled_remainder("EXECUTION_REPORT_STATUS_CANCELLED", 1, -1_001_000_000_000)]
+    fn joins_terminal_order_to_trade_and_independent_debit(
+        #[case] status: &str,
+        #[case] lots: i64,
+        #[case] expected: i128,
+    ) {
+        let units = lots * 10;
         let dir = tempfile::tempdir().unwrap();
         let mut journal = OrderJournal::create(&dir.path().join("orders"), "account").unwrap();
         let (listing, _) = crate::orders::tests::fixture();
@@ -292,8 +299,8 @@ mod tests {
             &order,
             json!({
                 "orderId":"venue", "orderRequestId":order.request_id().to_string(),
-                "instrumentUid":"uid", "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL",
-                "lotsRequested":"2", "lotsExecuted":"2", "direction":"ORDER_DIRECTION_BUY",
+                "instrumentUid":"uid", "executionReportStatus":status,
+                "lotsRequested":"2", "lotsExecuted":lots.to_string(), "direction":"ORDER_DIRECTION_BUY",
                 "orderType":"ORDER_TYPE_LIMIT", "stages":[],
                 "executedCommission":{"currency":"rub","units":"1"}
             }),
@@ -306,10 +313,10 @@ mod tests {
         let trade = json!({
             "id":"venue", "brokerAccountId":"account", "date":at, "instrumentUid":"uid",
             "positionUid":"pos", "state":"OPERATION_STATE_EXECUTED", "type":"OPERATION_TYPE_BUY",
-            "quantity":"20", "quantityDone":"20",
+            "quantity":"20", "quantityDone":units.to_string(),"quantityRest":(20-units).to_string(),
             "commission":{"currency":"rub","units":"-1","nano":-1},
-            "payment":{"currency":"rub","units":"-2000"},
-            "tradesInfo":{"trades":[{"num":"trade","date":at,"quantity":"20","price":{"currency":"rub","units":"100"}}]}
+            "payment":{"currency":"rub","units":(-100*units).to_string()},
+            "tradesInfo":{"trades":[{"num":"trade","date":at,"quantity":units.to_string(),"price":{"currency":"rub","units":"100"}}]}
         });
         let debit = json!({
             "id":"fee", "brokerAccountId":"account", "date":at, "parentOperationId":"venue",
@@ -326,9 +333,9 @@ mod tests {
         assert_eq!(fact.commission, FillCommission::Unknown);
         assert!(journal.matched_costs(observation.request_id).is_none());
         assert!(journal.stages(observation.request_id).unwrap().is_empty());
-        assert_eq!(ledger.cash_nanos, -2_001_000_000_001);
+        assert_eq!(ledger.cash_nanos, expected - 1);
         let audit = project(ledger.cash_nanos, ledger.cash_nanos, false, fees).unwrap();
-        assert_eq!(audit.orders_rub_nanos, -2_001_000_000_000);
+        assert_eq!(audit.orders_rub_nanos, expected);
         assert!(!audit.amounts_match());
 
         let mut confirmed = trade.clone();

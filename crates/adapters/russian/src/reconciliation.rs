@@ -59,8 +59,8 @@ impl OrderJournal {
             .context("missing sandbox observation")?
             .clone();
         anyhow::ensure!(
-            obs.status == crate::orders::BrokerOrderStatus::Filled,
-            "expected fully executed sandbox order"
+            obs.status.is_terminal() && obs.lots_executed > 0,
+            "expected terminal sandbox order with executions"
         );
         let (operation, debit) = first;
         let debit = debit.context("missing disputed sandbox debit")?;
