@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::{HashMap, HashSet};
+use std::{collections::HashMap, ops::Range};
 
 use anyhow::Context;
 use jiff::civil::Date;
@@ -498,11 +498,64 @@ impl DatedTerms {
     }
 }
 
+#[derive(Debug)]
+struct Publication {
+    index: usize,
+    // Preorder interval containing this revision and all its descendants.
+    subtree: Range<usize>,
+    // Latest end through this entry in effective-time order. None is unbounded.
+    prefix_end: Option<UnixNanos>,
+}
+
+// Each revision has at most one parent. Walk from the roots once instead
+// of retracing the full ancestry of each successive broker observation.
+fn revision_ranges(
+    versions: &[DatedTerms],
+    by_id: &HashMap<String, usize>,
+) -> anyhow::Result<Vec<Range<usize>>> {
+    let mut children = vec![Vec::new(); versions.len()];
+    let mut stack = Vec::new();
+
+    for (index, version) in versions.iter().enumerate() {
+        if let Some(previous) = &version.supersedes {
+            let &parent = by_id.get(previous).context("missing superseded terms")?;
+            let prior = &versions[parent];
+            anyhow::ensure!(
+                prior.instrument == version.instrument
+                    && prior.money.currency == version.money.currency
+                    && prior.available_at <= version.available_at,
+                "invalid terms revision"
+            );
+            children[parent].push(index);
+        } else {
+            stack.push((index, false));
+        }
+    }
+
+    // Use an explicit stack even for long chains of overlapping fixings.
+    let mut ranges = vec![0..0; versions.len()];
+    let mut visited = 0;
+
+    while let Some((index, exiting)) = stack.pop() {
+        if exiting {
+            ranges[index].end = visited;
+        } else {
+            ranges[index].start = visited;
+            visited += 1;
+            stack.push((index, true));
+            stack.extend(children[index].iter().map(|&child| (child, false)));
+        }
+    }
+    anyhow::ensure!(visited == versions.len(), "cyclic terms revision");
+    Ok(ranges)
+}
+
 /// Resolves terms only from publications visible at the supplied information clock.
 #[derive(Debug)]
 pub struct TermsBook {
-    versions: HashMap<String, DatedTerms>,
-    by_instrument: HashMap<InstrumentId, Vec<String>>,
+    versions: Vec<DatedTerms>,
+    by_id: HashMap<String, usize>,
+    by_instrument: HashMap<InstrumentId, Vec<Publication>>,
 }
 
 impl TermsBook {
@@ -512,9 +565,9 @@ impl TermsBook {
     /// Returns an error if it encounters malformed terms, digests, intervals and invalid revision
     /// links.
     pub fn new(versions: Vec<DatedTerms>) -> anyhow::Result<Self> {
-        let mut index = HashMap::new();
+        let mut by_id = HashMap::with_capacity(versions.len());
 
-        for version in versions {
+        for (index, version) in versions.iter().enumerate() {
             version.money.validate()?;
             anyhow::ensure!(!version.id.is_empty(), "empty terms ID");
             anyhow::ensure!(
@@ -532,35 +585,38 @@ impl TermsBook {
                 "invalid effective interval"
             );
             anyhow::ensure!(
-                index.insert(version.id.clone(), version).is_none(),
+                by_id.insert(version.id.clone(), index).is_none(),
                 "duplicate terms ID"
             );
         }
 
-        for version in index.values() {
-            let mut current = version;
-            let mut visited = HashSet::new();
-            while let Some(previous) = &current.supersedes {
-                anyhow::ensure!(visited.insert(current.id.as_str()), "cyclic terms revision");
-                let prior = index.get(previous).context("missing superseded terms")?;
-                anyhow::ensure!(
-                    prior.instrument == current.instrument
-                        && prior.money.currency == current.money.currency
-                        && prior.available_at <= current.available_at,
-                    "invalid terms revision"
-                );
-                current = prior;
-            }
-        }
-        let mut by_instrument = HashMap::<InstrumentId, Vec<String>>::new();
-        for version in index.values() {
+        let ranges = revision_ranges(&versions, &by_id)?;
+        let mut by_instrument = HashMap::<InstrumentId, Vec<Publication>>::new();
+
+        for (index, subtree) in ranges.into_iter().enumerate() {
+            let version = &versions[index];
             by_instrument
                 .entry(version.instrument)
                 .or_default()
-                .push(version.id.clone());
+                .push(Publication {
+                    index,
+                    subtree,
+                    prefix_end: version.effective_to,
+                });
+        }
+
+        for entries in by_instrument.values_mut() {
+            entries.sort_unstable_by_key(|entry| versions[entry.index].effective_from);
+            let mut end = Some(UnixNanos::default());
+
+            for entry in entries {
+                end = end.zip(entry.prefix_end).map(|(a, b)| a.max(b));
+                entry.prefix_end = end;
+            }
         }
         Ok(Self {
-            versions: index,
+            versions,
+            by_id,
             by_instrument,
         })
     }
@@ -572,13 +628,13 @@ impl TermsBook {
             .get(&instrument)
             .into_iter()
             .flatten()
-            .map(|id| &self.versions[id])
+            .map(|entry| &self.versions[entry.index])
     }
 
     // Deterministic ordering for replay archives; no hash-map iteration leaks into the wire.
     #[must_use]
     pub fn ordered_versions(&self) -> Vec<DatedTerms> {
-        let mut versions: Vec<_> = self.versions.values().cloned().collect();
+        let mut versions = self.versions.clone();
         versions.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         versions
     }
@@ -586,7 +642,7 @@ impl TermsBook {
     /// Retrieves an explicitly named historical version without a new as-of lookup.
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&DatedTerms> {
-        self.versions.get(id)
+        self.by_id.get(id).map(|&index| &self.versions[index])
     }
 
     /// Resolves the unique eligible version; explicit supersession is required for overlaps.
@@ -599,34 +655,41 @@ impl TermsBook {
         effective: UnixNanos,
         available: UnixNanos,
     ) -> anyhow::Result<&DatedTerms> {
-        let candidates: Vec<_> = self
-            .publications(instrument)
-            .filter(|v| {
-                v.available_at <= available
-                    && v.effective_from <= effective
-                    && v.effective_to.is_none_or(|end| effective < end)
-            })
-            .collect();
-        let mut superseded = HashSet::new();
+        let entries = self
+            .by_instrument
+            .get(&instrument)
+            .context("missing published terms coverage")?;
+        let limit =
+            entries.partition_point(|entry| self.versions[entry.index].effective_from <= effective);
+        let mut winner: Option<&Publication> = None;
 
-        for candidate in &candidates {
-            let mut prior = candidate.supersedes.as_ref();
-            while let Some(id) = prior {
-                superseded.insert(id.as_str());
-                prior = self
-                    .versions
-                    .get(id)
-                    .context("missing revision")?
-                    .supersedes
-                    .as_ref();
+        for entry in entries[..limit].iter().rev() {
+            if entry.prefix_end.is_some_and(|end| end <= effective) {
+                break;
             }
+            let terms = &self.versions[entry.index];
+            if terms.available_at > available
+                || terms.effective_to.is_some_and(|end| end <= effective)
+            {
+                continue;
+            }
+
+            // Only a descendant can displace an eligible ancestor. Two
+            // unrelated branches cannot have a common descendant.
+            if let Some(current) = winner {
+                if entry.subtree.contains(&current.subtree.start) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    current.subtree.contains(&entry.subtree.start),
+                    "conflicting published terms"
+                );
+            }
+            winner = Some(entry);
         }
-        let mut winners = candidates
-            .into_iter()
-            .filter(|v| !superseded.contains(v.id.as_str()));
-        let winner = winners.next().context("missing published terms coverage")?;
-        anyhow::ensure!(winners.next().is_none(), "conflicting published terms");
-        Ok(winner)
+        winner
+            .map(|entry| &self.versions[entry.index])
+            .context("missing published terms coverage")
     }
 
     /// Requires complete published coverage for every segment of a half-open window.
@@ -643,7 +706,7 @@ impl TermsBook {
         anyhow::ensure!(start < end, "empty coverage window");
         // A series of adjacent daily fixings can cover a long-lived position.
         // Resolve each boundary individually only when revisions overlap.
-        let mut visible: Vec<_> = self
+        let visible: Vec<_> = self
             .publications(instrument)
             .filter(|v| {
                 v.available_at <= available
@@ -651,7 +714,6 @@ impl TermsBook {
                     && v.effective_to.is_none_or(|to| start < to)
             })
             .collect();
-        visible.sort_unstable_by_key(|v| v.effective_from);
 
         if visible.first().is_some_and(|v| v.effective_from <= start)
             && visible
@@ -900,6 +962,138 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn publication(
+        id: &str,
+        prior: Option<&str>,
+        start: u64,
+        end: Option<u64>,
+        available: u64,
+    ) -> DatedTerms {
+        DatedTerms {
+            id: id.into(),
+            instrument: InstrumentId::from("SBER.MOEX"),
+            effective_from: start.into(),
+            effective_to: end.map(UnixNanos::from),
+            available_at: available.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: prior.map(str::to_owned),
+            money: base(QuoteConvention::CurrencyPerUnit),
+        }
+    }
+
+    #[rstest::rstest]
+    fn revision_index_matches_ancestry_at_every_boundary() {
+        let mut versions = vec![
+            publication("original", None, 2, None, 3),
+            publication("short", Some("original"), 5, Some(8), 6),
+            publication("correction", Some("short"), 4, Some(12), 9),
+            publication("branch", Some("original"), 6, Some(10), 8),
+            publication("late", Some("correction"), 4, Some(7), 12),
+            publication("independent", None, 14, Some(16), 10),
+        ];
+        let id = versions[0].instrument;
+
+        for _ in 0..versions.len() {
+            versions.rotate_left(1);
+            let book = TermsBook::new(versions.clone()).unwrap();
+
+            for effective in 0..=17_u64 {
+                for available in 0..=17_u64 {
+                    let candidates: Vec<_> = versions
+                        .iter()
+                        .filter(|v| {
+                            v.effective_from <= effective
+                                && v.effective_to.is_none_or(|end| end > effective)
+                                && v.available_at <= available
+                        })
+                        .collect();
+                    let mut replaced = Vec::new();
+
+                    for v in &candidates {
+                        let mut prior = v.supersedes.as_ref();
+                        while let Some(parent) = prior {
+                            replaced.push(parent.as_str());
+                            prior = versions
+                                .iter()
+                                .find(|p| &p.id == parent)
+                                .unwrap()
+                                .supersedes
+                                .as_ref();
+                        }
+                    }
+                    let winners: Vec<_> = candidates
+                        .into_iter()
+                        .filter(|v| !replaced.contains(&v.id.as_str()))
+                        .collect();
+                    let result = book.resolve(id, effective.into(), available.into());
+
+                    match winners.as_slice() {
+                        [winner] => assert_eq!(result.unwrap(), *winner),
+                        [] => assert_eq!(
+                            result.unwrap_err().to_string(),
+                            "missing published terms coverage"
+                        ),
+                        _ => assert_eq!(
+                            result.unwrap_err().to_string(),
+                            "conflicting published terms"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn revision_index_rejects_cycles_or_invalid_parent_links() {
+        let root = publication("root", None, 0, None, 2);
+        let mut other = publication("other", Some("root"), 0, None, 3);
+        other.instrument = InstrumentId::from("OTHER.MOEX");
+        let mut currency = publication("currency", Some("root"), 0, None, 3);
+        currency.money.currency = Currency::USD();
+
+        for invalid in [
+            vec![publication("a", Some("a"), 0, None, 1)],
+            vec![
+                publication("a", Some("b"), 0, None, 1),
+                publication("b", Some("a"), 0, None, 1),
+            ],
+            vec![publication("missing", Some("unknown"), 0, None, 1)],
+            vec![publication("earlier", Some("root"), 0, None, 1)],
+            vec![other],
+            vec![currency],
+        ] {
+            let mut versions = vec![root.clone()];
+            versions.extend(invalid);
+            assert!(TermsBook::new(versions).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    fn recurring_fixings_resolve_across_long_reversed_revision_chain() {
+        let mut versions = Vec::new();
+
+        for i in 0..10_000_u64 {
+            let previous = i.checked_sub(1).map(|p| p.to_string());
+            versions.push(publication(
+                &i.to_string(),
+                previous.as_deref(),
+                i,
+                Some(i + 2),
+                i,
+            ));
+        }
+        let id = versions[0].instrument;
+        versions.reverse();
+        let book = TermsBook::new(versions).unwrap();
+        let coverage = book
+            .require_coverage(id, 0.into(), 10_001.into(), 10_000.into())
+            .unwrap();
+        assert_eq!(coverage.len(), 10_000);
+        assert_eq!(coverage[0].id, "0");
+        assert_eq!(coverage.last().unwrap().id, "9999");
+        assert!(book.resolve(id, 10_001.into(), 10_001.into()).is_err());
     }
 
     #[rstest::rstest]
