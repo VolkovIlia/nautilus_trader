@@ -1238,6 +1238,49 @@ pub(crate) enum OrderRequest {
     Replace,
 }
 
+/// One execution pacing interval, consumed by a single durable mutation.
+/// Reserve before claiming a command so rate-limit waits stay cancellable.
+#[derive(Debug)]
+pub(crate) struct OrderSlot {
+    pacer: crate::common::RequestPacer,
+}
+
+impl OrderSlot {
+    pub(crate) fn verify(&self, client: &TBankClient) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.pacer.shares_clock(&client.execution_pacer),
+            "foreign order pacing slot"
+        );
+        Ok(())
+    }
+
+    /// Routes a durable order intent. Production mutations are separate from the generic REST client.
+    pub(crate) async fn apply(
+        self,
+        client: &TBankClient,
+        operation: OrderRequest,
+        body: Value,
+    ) -> anyhow::Result<Value> {
+        self.verify(client)?;
+        let (service, method) = match (client.environment, operation) {
+            (Environment::Sandbox, OrderRequest::Submit) => ("SandboxService", "PostSandboxOrder"),
+            (Environment::Sandbox, OrderRequest::Cancel) => {
+                ("SandboxService", "CancelSandboxOrder")
+            }
+            (Environment::Sandbox, OrderRequest::Replace) => {
+                ("SandboxService", "ReplaceSandboxOrder")
+            }
+            (Environment::Production, OrderRequest::Submit) => ("OrdersService", "PostOrder"),
+            (Environment::Production, OrderRequest::Cancel) => ("OrdersService", "CancelOrder"),
+            (Environment::Production, OrderRequest::Replace) => ("OrdersService", "ReplaceOrder"),
+        };
+        let response = client
+            .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
+            .await?;
+        serde_json::from_slice(&response).context("invalid T-Bank order response JSON")
+    }
+}
+
 // Fail closed: only explicitly known read-only methods may be retried.
 // REST uses POST for both reads and mutations.
 fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
@@ -1335,28 +1378,11 @@ impl TBankClient {
         self.environment.account_id(account)
     }
 
-    /// Routes a durable order intent. Production mutations are separate from the generic REST client.
-    pub(crate) async fn apply_order_intent(
-        &self,
-        operation: OrderRequest,
-        body: Value,
-    ) -> anyhow::Result<Value> {
-        let (service, method) = match (self.environment, operation) {
-            (Environment::Sandbox, OrderRequest::Submit) => ("SandboxService", "PostSandboxOrder"),
-            (Environment::Sandbox, OrderRequest::Cancel) => {
-                ("SandboxService", "CancelSandboxOrder")
-            }
-            (Environment::Sandbox, OrderRequest::Replace) => {
-                ("SandboxService", "ReplaceSandboxOrder")
-            }
-            (Environment::Production, OrderRequest::Submit) => ("OrdersService", "PostOrder"),
-            (Environment::Production, OrderRequest::Cancel) => ("OrdersService", "CancelOrder"),
-            (Environment::Production, OrderRequest::Replace) => ("OrdersService", "ReplaceOrder"),
-        };
-        let response = self
-            .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
-            .await?;
-        serde_json::from_slice(&response).context("invalid T-Bank order response JSON")
+    pub(crate) async fn reserve_order(&self) -> OrderSlot {
+        self.execution_pacer.wait().await;
+        OrderSlot {
+            pacer: self.execution_pacer.clone(),
+        }
     }
 
     pub(crate) async fn order_state(&self, body: Value) -> anyhow::Result<Value> {
@@ -2097,7 +2123,10 @@ impl TBankClient {
         let mut retries = 0_u32;
 
         loop {
-            pacer.wait().await;
+            // OrderSlot already waited before the final admission checks.
+            if !order_intent {
+                pacer.wait().await;
+            }
             let response = send().await;
             let response = match response {
                 Ok(response) => response,

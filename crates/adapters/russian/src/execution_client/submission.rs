@@ -478,13 +478,27 @@ impl CashBatch {
                     self.list || self.bracket_entry || admission.release_id.is_some(),
                 )
                 .await?;
+            let slot = owner
+                .reserve_dispatch(
+                    &order,
+                    self.max_age,
+                    Some(book),
+                    Some((self.command_at, self.command_age)),
+                )
+                .await?;
             anyhow::ensure!(
                 self.health.is_current(self.financial_source),
                 "private stream generation lost during admission"
             );
             let at = get_atomic_clock_realtime().get_time_ns();
             command_time_left(self.command_at, at, self.command_age)?;
-            Ok::<_, anyhow::Error>((order, after, estimate, budget, at))
+            after
+                .positions_window
+                .validate(at, self.max_age, self.max_age)?;
+            after
+                .portfolio_window
+                .validate(at, self.max_age, self.max_age)?;
+            Ok::<_, anyhow::Error>((order, after, estimate, budget, at, slot))
         });
         let prepared = prepare_within_budget(
             self.list.then_some(self.command_at),
@@ -493,7 +507,7 @@ impl CashBatch {
             prepared,
         );
         let prepared = crate::order_list::admit(self.active.as_deref(), cmd, prepared).await;
-        let (mut order, after, estimate, budget, at) = match prepared {
+        let (mut order, after, estimate, budget, at, slot) = match prepared {
             Ok(order) => order,
             Err(e) if self.list => return Err(e),
             Err(e) => {
@@ -527,6 +541,7 @@ impl CashBatch {
             .submit_after_admission(
                 order,
                 self.max_age,
+                Some(slot),
                 Some(CashSubmissionRisk {
                     strategy: cmd.strategy_id,
                     snapshot: &after,

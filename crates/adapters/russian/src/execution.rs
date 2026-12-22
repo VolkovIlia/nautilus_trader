@@ -35,7 +35,7 @@ use crate::{
     production_bonds::BondReferences,
     production_cash::ProductionOrderPreview,
     production_risk::{PurchaseBudget, PurchaseCost},
-    tbank::{Environment, OrderRequest, TBankClient},
+    tbank::{Environment, OrderRequest, OrderSlot, TBankClient},
 };
 
 pub(crate) struct ActiveCashSnapshot {
@@ -2084,7 +2084,16 @@ impl SandboxOrderClient {
                 &HashSet::new(),
             )
             .await?;
-        self.submit(order, max_age_ns).await
+        let slot = self
+            .reserve_dispatch(
+                &order,
+                max_age_ns,
+                Some(book),
+                Some((command.ts_init, max_age_ns)),
+            )
+            .await?;
+        self.submit_after_admission(order, max_age_ns, Some(slot), None, || Ok(()))
+            .await
     }
 
     pub(crate) async fn prepare_cash_limits(
@@ -2874,7 +2883,7 @@ impl SandboxOrderClient {
         order: PreparedOrder,
         max_age_ns: u64,
     ) -> anyhow::Result<BrokerOrderObservation> {
-        self.submit_after_admission(order, max_age_ns, None, || Ok(()))
+        self.submit_after_admission(order, max_age_ns, None, None, || Ok(()))
             .await
     }
 
@@ -2935,23 +2944,58 @@ impl SandboxOrderClient {
         Ok(())
     }
 
+    pub(crate) async fn reserve_dispatch(
+        &self,
+        order: &PreparedOrder,
+        max_age_ns: u64,
+        book: Option<&TermsBook>,
+        command: Option<(UnixNanos, u64)>,
+    ) -> anyhow::Result<OrderSlot> {
+        use crate::production_risk::AdmissionDenied;
+        let remaining = |at| {
+            let wait = order
+                .dispatch_time_left(at, max_age_ns, book)
+                .context(AdmissionDenied::Stale)?;
+
+            match command {
+                Some((start, age)) => Ok::<_, anyhow::Error>(
+                    wait.min(crate::orders::command_time_left(start, at, age)?),
+                ),
+                None => Ok(wait),
+            }
+        };
+        let slot = tokio::time::timeout(remaining(now())?, self.client.reserve_order())
+            .await
+            .context(AdmissionDenied::Stale)?;
+        // A new publication may supersede an otherwise unexpired version.
+        remaining(now())?;
+        Ok(slot)
+    }
+
     // The callback may dispatch a native Submitted event only after durable
     // intent admission. Failure leaves the intent unresolved and sends no RPC.
     pub(crate) async fn submit_after_admission<F>(
         &mut self,
         order: PreparedOrder,
         max_age_ns: u64,
+        slot: Option<OrderSlot>,
         admission: Option<CashSubmissionRisk<'_>>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
         F: FnOnce() -> anyhow::Result<()> + Send,
     {
+        let slot = match slot {
+            Some(slot) => slot,
+            None => {
+                self.reserve_dispatch(&order, max_age_ns, self.class_terms.as_deref(), None)
+                    .await?
+            }
+        };
+        slot.verify(&self.client)?;
         let at = now();
-        (max_age_ns > 0
-            && order.prepared_at() <= at
-            && at.as_u64() - order.prepared_at().as_u64() <= max_age_ns)
-            .then_some(())
+        order
+            .dispatch_time_left(at, max_age_ns, self.class_terms.as_deref())
             .context(crate::production_risk::AdmissionDenied::Stale)?;
 
         if let Some(risk) = &self.derivative_risk {
@@ -2983,8 +3027,6 @@ impl SandboxOrderClient {
             }
             .context(crate::production_risk::AdmissionDenied::Risk)?;
         }
-        // An order prepared on Friday can cross midnight during admission.
-        order.instruction().check_submission_day(at)?;
         let mut body = order.request_body()?;
         self.apply_short_consent(&order, &mut body)?;
         if self.environment() == Environment::Production
@@ -2999,10 +3041,7 @@ impl SandboxOrderClient {
             self.journal.admit_submit(order.clone())?;
         }
         admitted()?;
-        let raw = self
-            .client
-            .apply_order_intent(OrderRequest::Submit, body)
-            .await;
+        let raw = slot.apply(&self.client, OrderRequest::Submit, body).await;
 
         // IOC/FOK may already be cancelled when PostOrder returns, even
         // after an ambiguous response. Query once under the same journal
@@ -3374,6 +3413,14 @@ impl SandboxOrderClient {
                 }
             }
         }
+        let slot = self
+            .reserve_dispatch(
+                &revised,
+                max_age_ns,
+                Some(book),
+                Some((command.ts_init, max_age_ns)),
+            )
+            .await?;
         let checked_at = now();
         anyhow::ensure!(
             checked_at >= at && checked_at.as_u64() - at.as_u64() <= max_age_ns,
@@ -3402,7 +3449,7 @@ impl SandboxOrderClient {
             revised.verify_reprice_age(now(), window)?;
         }
         admit()?;
-        self.dispatch_replacement(target, revised, body, reduction)
+        self.dispatch_replacement(target, revised, body, reduction, slot)
             .await
     }
 
@@ -3411,6 +3458,7 @@ impl SandboxOrderClient {
         target: UUID4,
         revised: PreparedOrder,
         cached: &OrderAny,
+        slot: OrderSlot,
     ) -> anyhow::Result<UUID4> {
         anyhow::ensure!(
             self.environment() == Environment::Sandbox
@@ -3432,7 +3480,7 @@ impl SandboxOrderClient {
             .context("missing original observation")?;
         let body = revised.replace_body(original, &observed.venue_order_id)?;
         let reduction = self.list_reduction(original, &revised, cached)?;
-        self.dispatch_replacement(target, revised, body, reduction)
+        self.dispatch_replacement(target, revised, body, reduction, slot)
             .await
     }
 
@@ -3442,7 +3490,9 @@ impl SandboxOrderClient {
         revised: PreparedOrder,
         mut body: serde_json::Value,
         reduction: Option<(OrderListId, UUID4)>,
+        slot: OrderSlot,
     ) -> anyhow::Result<UUID4> {
+        slot.verify(&self.client)?;
         self.apply_short_consent(&revised, &mut body)?;
 
         if let Some((list, init)) = reduction {
@@ -3468,10 +3518,7 @@ impl SandboxOrderClient {
         }
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
-        let reply = self
-            .client
-            .apply_order_intent(OrderRequest::Replace, body)
-            .await;
+        let reply = slot.apply(&self.client, OrderRequest::Replace, body).await;
 
         match self.reconcile_replacement().await {
             Ok(Some(confirmed)) => Ok(confirmed),
@@ -4016,7 +4063,9 @@ impl SandboxOrderClient {
         self.journal.admit_cancel(request_id, target, at)?;
         let raw = self
             .client
-            .apply_order_intent(OrderRequest::Cancel, order.cancel_body())
+            .reserve_order()
+            .await
+            .apply(&self.client, OrderRequest::Cancel, order.cancel_body())
             .await
             .context("T-Bank cancel outcome unknown; recover original request")?;
         let response: CancelResponse = serde_json::from_value(raw)?;
@@ -6394,6 +6443,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pacing_timeout_never_emits_submission_or_leaves_an_unresolved_intent() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cash.journal");
+        let mut owner = SandboxOrderClient::create(&path, "account", "fixture".into(), 10).unwrap();
+        let first = owner.client.reserve_order().await;
+        first.verify(&owner.client.clone()).unwrap();
+        let foreign = TBankClient::new(Environment::Production, "fixture".into(), 10).unwrap();
+        assert!(first.verify(&foreign).is_err());
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        let at = now();
+        verified.observed_at = at;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            crate::orders::OrderInstruction::LimitDay,
+            20.into(),
+            Some(100.into()),
+            at,
+            1_000_000_000,
+        )
+        .unwrap();
+        let error = owner
+            .submit_after_admission(order, 25_000_000, None, None, || {
+                panic!("a pacing timeout cannot publish Submitted")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::production_risk::AdmissionDenied>());
+        assert!(owner.journal().requests().is_empty());
+        drop(owner);
+        let reopened = SandboxOrderClient::reopen(&path, "account", "fixture".into(), 10).unwrap();
+        assert!(reopened.journal().requests().is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_preparation_denies_before_any_durable_submission() {
         let order = crate::orders::tests::prepared();
         let directory = tempfile::tempdir().unwrap();
@@ -6402,7 +6490,7 @@ mod tests {
             SandboxOrderClient::create(&path, order.account(), "fixture".to_owned().into(), 10)
                 .unwrap();
         let err = owner
-            .submit_after_admission(order, 1, None, || panic!("unexpected admission"))
+            .submit_after_admission(order, 1, None, None, || panic!("unexpected admission"))
             .await
             .unwrap_err();
         assert!(matches!(

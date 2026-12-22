@@ -776,6 +776,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn cancellation_during_execution_pacing_keeps_the_leg_unclaimed() {
+        let (_, _, commands) = waiting_pair(ClientId::from("TBANK"), "TEST.MOEX".parse().unwrap());
+        let active = ActiveList::default().register(&commands).unwrap();
+        let client =
+            crate::tbank::TBankClient::new(Environment::Sandbox, "fixture".into(), 10).unwrap();
+        let _first = client.reserve_order().await;
+        let waiting = admit(Some(&active), &commands[0], async {
+            Ok(client.reserve_order().await)
+        });
+        let (result, ()) = tokio::join!(biased; waiting, async { active.interrupt() });
+        assert!(result.unwrap_err().is::<ListInterrupted>());
+        assert_eq!(*active.admitted.lock().unwrap(), 0);
+        assert!(
+            active
+                .claim(&commands[0])
+                .unwrap_err()
+                .is::<ListInterrupted>()
+        );
+    }
+
+    #[tokio::test]
     async fn order_list_cancel_interrupts_only_matching_admission_reads() {
         let client = ClientId::from("TBANK");
         let instrument = "TEST.MOEX".parse().unwrap();

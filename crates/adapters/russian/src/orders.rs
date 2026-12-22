@@ -18,7 +18,7 @@ use nautilus_model::{
     data::QuoteTick,
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
     events::{OrderEventAny, OrderSubmitted},
-    financial::{DatedTerms, ExactMoney, QuoteConvention},
+    financial::{DatedTerms, ExactMoney, QuoteConvention, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
     },
@@ -539,6 +539,16 @@ impl ListingDetails {
     }
 }
 
+// These clocks constrain a new broker mutation only. A retained request
+// remains usable for reconciliation and cancellation after they expire.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DispatchWindow {
+    observed_at: UnixNanos,
+    metadata_age_ns: u64,
+    effective_to: Option<UnixNanos>,
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -563,6 +573,8 @@ pub struct PreparedOrder {
     size_precision: u8,
     price_nanos: Option<i128>,
     prepared_at: UnixNanos,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch_window: Option<Box<DispatchWindow>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     production_bond_nominal: Option<Decimal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -766,6 +778,11 @@ impl PreparedOrder {
             size_precision: verified.manifest.mapping.size_precision,
             price_nanos: nanos,
             prepared_at: at,
+            dispatch_window: Some(Box::new(DispatchWindow {
+                observed_at: verified.observed_at,
+                metadata_age_ns: max_metadata_age_ns,
+                effective_to: terms.effective_to,
+            })),
             production_bond_nominal: None,
             production_delivery_nominal: None,
             futures_tick: (family == InstrumentFamily::Future)
@@ -860,6 +877,42 @@ impl PreparedOrder {
     #[must_use]
     pub const fn family(&self) -> Option<InstrumentFamily> {
         self.family
+    }
+
+    pub(crate) fn dispatch_time_left(
+        &self,
+        at: UnixNanos,
+        max_age_ns: u64,
+        book: Option<&TermsBook>,
+    ) -> anyhow::Result<Duration> {
+        let window = self
+            .dispatch_window
+            .as_deref()
+            .context("missing order dispatch window")?;
+        let prepared = command_time_left(self.prepared_at, at, max_age_ns)?;
+        let metadata = command_time_left(
+            window.observed_at,
+            at,
+            window.metadata_age_ns.min(max_age_ns),
+        )?;
+        anyhow::ensure!(
+            window.observed_at <= self.prepared_at
+                && window.effective_to.is_none_or(|end| at < end),
+            "expired order terms"
+        );
+
+        if let Some(book) = book {
+            let current = book.resolve(self.instrument, at, at)?;
+            anyhow::ensure!(
+                current.id == self.terms_id,
+                "order terms changed before dispatch"
+            );
+        }
+        self.instruction.check_submission_day(at)?;
+        let remaining = prepared.min(metadata);
+        Ok(window.effective_to.map_or(remaining, |end| {
+            remaining.min(Duration::from_nanos(end.as_u64() - at.as_u64()))
+        }))
     }
 
     pub(crate) fn matches_listing(&self, item: &VerifiedInstrument) -> bool {
@@ -6489,6 +6542,47 @@ pub(crate) mod tests {
         );
         assert!(journal.admit_submit(intent).is_err());
         assert_eq!(std::fs::read(&production).unwrap(), before);
+    }
+
+    #[rstest::rstest]
+    fn dispatch_requires_original_metadata_and_current_terms_after_wait() {
+        let mut order = prepared();
+        let (_, initial) = fixture();
+        let mut revision = initial.clone();
+        revision.id = "revision".into();
+        revision.supersedes = Some(initial.id.clone());
+        revision.available_at = 14_u64.into();
+        let book = TermsBook::new(vec![initial, revision]).unwrap();
+
+        assert!(order.dispatch_time_left(10.into(), 5, None).is_err());
+        assert_eq!(
+            order.dispatch_time_left(13.into(), 5, Some(&book)).unwrap(),
+            Duration::from_nanos(2)
+        );
+        assert!(order.dispatch_time_left(14.into(), 5, Some(&book)).is_err());
+        order.dispatch_time_left(15.into(), 5, None).unwrap();
+        // Metadata predates preparation. A larger dispatch budget cannot extend its lifetime.
+        assert!(order.dispatch_time_left(16.into(), 50, None).is_err());
+        assert!(order.dispatch_time_left(14.into(), 3, None).is_err());
+
+        order.dispatch_window.as_mut().unwrap().effective_to = Some(13.into());
+        let serialized = serde_json::to_value(&order).unwrap();
+        let restored: PreparedOrder = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(
+            restored.dispatch_time_left(12.into(), 5, None).unwrap(),
+            Duration::from_nanos(1)
+        );
+        assert!(restored.dispatch_time_left(13.into(), 5, None).is_err());
+        let body = restored.request_body().unwrap();
+        assert!(body.get("dispatch_window").is_none());
+
+        let mut legacy = serialized;
+        legacy.as_object_mut().unwrap().remove("dispatch_window");
+        let retained: PreparedOrder = serde_json::from_value(legacy.clone()).unwrap();
+        retained.validate().unwrap();
+        assert_eq!(serde_json::to_value(&retained).unwrap(), legacy);
+        assert_eq!(retained.cancel_body(), restored.cancel_body());
+        assert!(retained.dispatch_time_left(12.into(), 5, None).is_err());
     }
 
     pub(crate) fn prepared() -> PreparedOrder {

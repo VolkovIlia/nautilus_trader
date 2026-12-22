@@ -510,11 +510,21 @@ impl Worker {
             .trading_status(&verified.manifest.mapping)
             .await?
             .require_exchange_order(revised.instruction())?;
+        let slot = owner
+            .reserve_dispatch(
+                &revised,
+                scope.max_age_ns,
+                Some(&scope.book),
+                Some((cmd.ts_init, scope.max_age_ns)),
+            )
+            .await?;
         let now = clock();
         verified.require_derivative_window(now)?;
         cut.require_fresh(now, scope.max_age_ns)?;
         command_time_left(cmd.ts_init, now, scope.max_age_ns)?;
-        let request = owner.replace_class_limit(target, revised, cached).await?;
+        let request = owner
+            .replace_class_limit(target, revised, cached, slot)
+            .await?;
         let updates = retained_replacement_updates(owner.journal(), request, cached)?;
         let [OrderEventAny::Updated(update)] = updates.as_slice() else {
             anyhow::bail!("expected one confirmed class replacement");

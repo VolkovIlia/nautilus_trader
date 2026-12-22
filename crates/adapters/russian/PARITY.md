@@ -4890,6 +4890,19 @@ already admitted through the multi-instrument queue, the queue receipt
 serves this purpose. Lists, bracket entries and emulator releases use
 their own lifecycle evidence.
 
+New submissions and replacements wait for the broker request interval
+before final admission. During this wait, a local cancellation can still
+interrupt a pending submission. After the wait the client checks the
+original metadata age, the effective interval and the current publication
+in the configured terms book. Command and account freshness checks include
+the wait. A timeout before admission creates no broker submission intent.
+An admitted mutation consumes one interval and is never retried automatically.
+
+The journal retains the metadata observation time, its original maximum
+age and the exclusive end of the effective interval. Expiration does not
+prevent cancellation or reconciliation. Older entries without these
+clocks remain readable but cannot authorize a fresh submission.
+
 On restart, keep the same journal, client ID and persistent cache.
 The execution engine applies one local denial when the receipt matches
 the initialized order and no broker intent exists. Missing or conflicting

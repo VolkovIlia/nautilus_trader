@@ -140,6 +140,10 @@ impl RequestPacer {
         }
     }
 
+    pub(crate) fn shares_clock(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.next, &other.next)
+    }
+
     /// Reserve a slot only if it is available now, without joining the queue.
     pub(crate) fn try_acquire(&self) -> bool {
         let Ok(mut next) = self.next.try_lock() else {

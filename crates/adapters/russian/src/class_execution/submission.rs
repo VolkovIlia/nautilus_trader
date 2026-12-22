@@ -766,7 +766,7 @@ impl Batch {
                 )),
             );
             let prepared = crate::order_list::admit(active.as_deref(), cmd, prepared).await;
-            let (mut order, inventory, purchase) = match prepared {
+            let (mut order, inventory, purchase, slot) = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
@@ -795,7 +795,7 @@ impl Batch {
                     });
 
             if let Err(e) = owner
-                .submit_after_admission(order, self.scope.max_age_ns, evidence, || {
+                .submit_after_admission(order, self.scope.max_age_ns, Some(slot), evidence, || {
                     send(
                         &self.sender,
                         ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
@@ -851,6 +851,7 @@ impl Batch {
         PreparedOrder,
         Option<Box<crate::accounts::AccountObservation>>,
         Option<crate::production_risk::PurchaseBudget>,
+        crate::tbank::OrderSlot,
     )> {
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -888,7 +889,16 @@ impl Batch {
                 .queue_debit(self.derivative_debit, risk.max_batch_debit_rub_nanos)?;
         }
 
+        let slot = owner
+            .reserve_dispatch(
+                &order,
+                self.scope.max_age_ns,
+                Some(&self.scope.book),
+                Some((self.command_at, self.command_age)),
+            )
+            .await?;
         let now = clock();
+        cut.require_fresh(now, self.scope.max_age_ns)?;
         verified.require_derivative_window(now)?;
         command_time_left(self.command_at, now, self.command_age)?;
         anyhow::ensure!(
@@ -905,7 +915,7 @@ impl Batch {
                     .context("missing class reduction target")?,
             ));
         }
-        Ok((order, cut.production_inventory, purchase))
+        Ok((order, cut.production_inventory, purchase, slot))
     }
 }
 
