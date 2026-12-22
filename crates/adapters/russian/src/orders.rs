@@ -348,11 +348,19 @@ impl OrderInstruction {
 
     fn wire_time_in_force(self) -> &'static str {
         match self {
-            Self::LimitDay => "TIME_IN_FORCE_DAY",
+            Self::Market | Self::LimitDay => "TIME_IN_FORCE_DAY",
             Self::LimitIoc => "TIME_IN_FORCE_FILL_AND_KILL",
             Self::LimitFok => "TIME_IN_FORCE_FILL_OR_KILL",
-            Self::Market => unreachable!(),
         }
+    }
+
+    // A missing REST field leaves the durable instruction in force. As on
+    // the private stream, an unspecified value cannot prove IOC or FOK.
+    fn matches_reported_time_in_force(self, raw: &Value) -> bool {
+        raw.get("timeInForce").is_none_or(|value| {
+            value == self.wire_time_in_force()
+                || (!self.is_immediate_limit() && value == "TIME_IN_FORCE_UNSPECIFIED")
+        })
     }
 
     pub(crate) fn from_native(kind: OrderType, tif: TimeInForce) -> anyhow::Result<Self> {
@@ -1283,13 +1291,8 @@ impl PreparedOrder {
         raw: &Value,
         environment: Environment,
     ) -> anyhow::Result<()> {
-        // GetOrderState can omit timeInForce. The request ID binds
-        // the retained instruction, but an explicit mismatch is fatal.
         anyhow::ensure!(
-            self.is_cash_immediate_limit()
-                && raw
-                    .get("timeInForce")
-                    .is_none_or(|value| value == self.instruction.wire_time_in_force()),
+            self.is_cash_immediate_limit() && self.instruction.matches_reported_time_in_force(raw),
             "broker immediate limit instruction mismatch"
         );
         let price = Self::reported_cash_price(raw)?;
@@ -2450,14 +2453,10 @@ impl BrokerOrderObservation {
         value: Value,
         observed_at: UnixNanos,
     ) -> anyhow::Result<Self> {
-        if order.instruction.is_immediate_limit() {
-            anyhow::ensure!(
-                value
-                    .get("timeInForce")
-                    .is_none_or(|value| value == order.instruction.wire_time_in_force()),
-                "broker immediate limit instruction mismatch"
-            );
-        }
+        anyhow::ensure!(
+            order.instruction.matches_reported_time_in_force(&value),
+            "broker time in force differs from retained instruction"
+        );
         let wire: WireObservation = serde_json::from_value(value)?;
         anyhow::ensure!(
             wire.order_request_id == order.request_id.to_string()
@@ -7462,6 +7461,61 @@ pub(crate) mod tests {
         assert_eq!(body["priceType"], json!(price_type));
         assert_eq!(body["price"], json!({"units": units, "nano": nano}));
         assert_eq!(body["confirmMarginTrade"], json!(false));
+    }
+
+    #[rstest::rstest]
+    #[case(OrderInstruction::Market, "TIME_IN_FORCE_DAY")]
+    #[case(OrderInstruction::LimitDay, "TIME_IN_FORCE_DAY")]
+    #[case(OrderInstruction::LimitIoc, "TIME_IN_FORCE_FILL_AND_KILL")]
+    #[case(OrderInstruction::LimitFok, "TIME_IN_FORCE_FILL_OR_KILL")]
+    fn retained_instruction_checks_reported_time_in_force(
+        #[case] instruction: OrderInstruction,
+        #[case] expected: &str,
+    ) {
+        let (verified, terms) = fixture();
+        let market = instruction == OrderInstruction::Market;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            instruction,
+            Decimal::from(20),
+            (!market).then_some(Decimal::new(10025, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let body = order.request_body().unwrap();
+        assert_eq!(
+            body.get("timeInForce").and_then(Value::as_str),
+            (!market).then_some(expected)
+        );
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":order.request_id.to_string(),
+            "instrumentUid":"uid", "executionReportStatus":"EXECUTION_REPORT_STATUS_CANCELLED",
+            "lotsRequested":"2","lotsExecuted":"0","direction":"ORDER_DIRECTION_BUY",
+            "orderType":body["orderType"],
+        });
+        let decode = |row: &Value| BrokerOrderObservation::decode(&order, row.clone(), 12.into());
+        decode(&raw).unwrap();
+
+        for field in [
+            json!("TIME_IN_FORCE_DAY"),
+            json!("TIME_IN_FORCE_FILL_AND_KILL"),
+            json!("TIME_IN_FORCE_FILL_OR_KILL"),
+            json!("TIME_IN_FORCE_UNSPECIFIED"),
+            json!("UNKNOWN"),
+            json!(1),
+            Value::Null,
+        ] {
+            let allowed = field == expected
+                || (expected == "TIME_IN_FORCE_DAY" && field == "TIME_IN_FORCE_UNSPECIFIED");
+            raw["timeInForce"] = field;
+            assert_eq!(decode(&raw).is_ok(), allowed, "{raw}");
+        }
     }
 
     #[rstest::rstest]

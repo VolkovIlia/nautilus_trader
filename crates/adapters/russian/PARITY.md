@@ -2690,6 +2690,20 @@ the bid and a lower sell at or above the ask. The journal retains the quote,
 target, other working request IDs and age check for replay. This local check cannot guarantee passive
 execution if the market moves before the broker processes the change.
 
+On 2026-12-22 a sandbox LiveNode submitted an SBER-TQBR.MOEX DAY buy
+for two lots at 250 RUB, raised the limit to 251 RUB while reducing the
+order to one lot, then canceled it. The broker confirmed two distinct
+venue IDs and no fills. The account released the entire reserve.
+After a PostgreSQL and journal restart the native order retained its
+original quantity, one update and the final canceled state. This check
+covers a standalone sandbox buy. Production acceptance is still pending.
+
+The broker omitted `timeInForce` on both order states. For a local order
+the journal binds the instruction to the request ID. REST and private
+stream observations reject a conflicting instruction. An explicit
+`TIME_IN_FORCE_UNSPECIFIED` is allowed only for a local DAY or market
+order. It cannot establish the duration of an external limit order.
+
 ## Market price age in RiskEngine
 
 Use the same age limit in live and backtest risk configurations to bound
