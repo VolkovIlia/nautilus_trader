@@ -2704,6 +2704,12 @@ stream observations reject a conflicting instruction. An explicit
 `TIME_IN_FORCE_UNSPECIFIED` is allowed only for a local DAY or market
 order. It cannot establish the duration of an external limit order.
 
+For a new, unfilled DAY order on a share or fund, the execution client
+requires the REST field `initialSecurityPrice` in RUB to match the journal
+exactly before recording the observation. This check covers the initial
+order. Replacements retain their price check across all statuses. A fill
+can have a better execution price than the initial limit.
+
 ## Market price age in RiskEngine
 
 Use the same age limit in live and backtest risk configurations to bound

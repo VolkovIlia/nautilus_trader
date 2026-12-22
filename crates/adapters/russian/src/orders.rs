@@ -2303,10 +2303,10 @@ impl PreparedOrder {
         Ok(price.amount_nanos)
     }
 
-    pub(crate) fn verify_replacement_price(&self, raw: &Value) -> anyhow::Result<()> {
+    pub(crate) fn verify_cash_limit_price(&self, raw: &Value) -> anyhow::Result<()> {
         anyhow::ensure!(
             Some(Self::reported_cash_price(raw)?) == self.cash_price_nanos()?,
-            "broker replacement price differs from durable intent"
+            "broker cash limit price differs from durable intent"
         );
         Ok(())
     }
@@ -7221,7 +7221,7 @@ pub(crate) mod tests {
                 if production {
                     assert_eq!(replacement.query_body()["priceType"], "PRICE_TYPE_CURRENCY");
                     let check = |units: &str, nano: i32| {
-                        replacement.verify_replacement_price(
+                        replacement.verify_cash_limit_price(
                     &json!({"initialSecurityPrice":{"currency":"rub","units":units,"nano":nano}}))
                     };
                     let clean = match (price, side) {

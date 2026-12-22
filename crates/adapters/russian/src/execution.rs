@@ -3761,10 +3761,10 @@ impl SandboxOrderClient {
 
         // Apply the same price proof to startup, periodic checks and explicit
         // queries before any of them can advance the durable observation.
-        if let Some(book) = &self.class_terms {
-            let status: BrokerOrderStatus =
-                serde_json::from_value(raw["executionReportStatus"].clone())?;
+        let status: BrokerOrderStatus =
+            serde_json::from_value(raw["executionReportStatus"].clone())?;
 
+        if let Some(book) = &self.class_terms {
             if order.instruction() == OrderInstruction::LimitIoc {
                 let prepared = order.prepared_at();
                 let terms = book.resolve(order.instrument(), prepared, prepared)?;
@@ -3787,8 +3787,20 @@ impl SandboxOrderClient {
             }
         } else if order.is_cash_immediate_limit() {
             order.verify_immediate_limit(&raw, self.client.environment())?;
-        } else if replacement {
-            order.verify_replacement_price(&raw)?;
+        } else if replacement
+            || (status == BrokerOrderStatus::New
+                && order.instruction() == OrderInstruction::LimitDay
+                && matches!(
+                    order.family(),
+                    Some(
+                        crate::provider::InstrumentFamily::Share
+                            | crate::provider::InstrumentFamily::Fund
+                    )
+                ))
+        {
+            // After execution the sandbox may report an improved fill price.
+            // A new, unfilled cash order must still carry the submitted limit.
+            order.verify_cash_limit_price(&raw)?;
         }
         Ok((BrokerOrderObservation::decode(order, raw, at)?, total))
     }
@@ -4124,6 +4136,63 @@ mod tests {
     use nautilus_model::enums::TimeInForce;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn new_cash_day_limit_requires_exact_broker_price(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] fund: bool,
+    ) {
+        use serde_json::json;
+
+        use crate::{
+            orders::tests::prepared_for,
+            provider::InstrumentFamily,
+            recovery::tests::{reopen_working, working_journal},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("day.jsonl");
+        let order = prepared_for(if fund {
+            InstrumentFamily::Fund
+        } else {
+            InstrumentFamily::Share
+        });
+        let id = order.request_id();
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":"ORDER_DIRECTION_BUY", "orderType":"ORDER_TYPE_LIMIT",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "lotsRequested":"2", "lotsExecuted":"0",
+            "orderDate":"1970-01-01T00:00:00.000000013Z"
+        });
+        working_journal(&path, production)
+            .admit_submit(order)
+            .unwrap();
+        let mut owner = reopen_working(&path, production, StrategyId::from("S-001"), 1);
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            owner
+                .record_order_state(id, raw.clone(), 14.into())
+                .is_err()
+        );
+
+        for price in [
+            json!({"currency":"usd","units":"100","nano":250_000_000}),
+            json!({"currency":"rub","units":"100","nano":250_000_001}),
+            json!({"currency":"rub","units":"100","nano":249_999_999}),
+        ] {
+            raw["initialSecurityPrice"] = price;
+            assert!(
+                owner
+                    .record_order_state(id, raw.clone(), 14.into())
+                    .is_err()
+            );
+        }
+        assert!(owner.journal.latest(id).is_none());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        raw["initialSecurityPrice"] = json!({"currency":"rub","units":"100","nano":250_000_000});
+        owner.record_order_state(id, raw, 15.into()).unwrap();
+    }
 
     #[rstest::rstest]
     #[case("ok")]
@@ -4519,7 +4588,7 @@ mod tests {
                 .verify_immediate_limit(&raw, Environment::Production)
                 .is_err()
         );
-        assert!(order.verify_replacement_price(&raw).is_err());
+        assert!(order.verify_cash_limit_price(&raw).is_err());
         let before = std::fs::read(&path).unwrap();
 
         for (pointer, value) in [
