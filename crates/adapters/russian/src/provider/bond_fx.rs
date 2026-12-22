@@ -545,6 +545,39 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn inventory_rechecks_current_bond_fx_after_refresh_and_expiry() {
+        let live = fx_catalog(bond(), 10, 20)
+            .with_bond_fx_refresh("private-account", 100)
+            .unwrap();
+        let reader = live.clone();
+        let manifest = &reader.manifests[0];
+        let base = live.current_book();
+        let old = manifest
+            .verify_reference(json!({"instrument": bond()}), &base, 12.into())
+            .unwrap();
+        let before = [old];
+        reader.check_inventory_terms(&before, 14.into()).unwrap();
+        let next = live
+            .revised_book(&base, &fx_catalog(bond(), 15, 25))
+            .unwrap();
+        live.publish_bond_fx(&base, next).unwrap();
+        // The original observation has not expired, but was superseded.
+        assert!(reader.check_inventory_terms(&before, 16.into()).is_err());
+        let latest = manifest
+            .verify_reference(
+                json!({"instrument": bond()}),
+                &reader.current_book(),
+                21.into(),
+            )
+            .unwrap();
+        let after = [latest];
+        assert!(reader.check_inventory_terms(&after, 20.into()).is_err());
+        reader.check_inventory_terms(&after, 24.into()).unwrap();
+        assert_eq!(reader.delivery_instruments(&after).unwrap().len(), 1);
+        assert!(reader.check_inventory_terms(&after, 25.into()).is_err());
+    }
+
+    #[rstest::rstest]
     fn fx_refresh_rejects_replaced_listings_and_regressing_windows() {
         let original = fx_catalog(bond(), 10, 20);
         let live = original

@@ -513,6 +513,7 @@ impl TBankClient {
                     && priced_at <= after.positions_window.started_at,
                 "derivative account or chronology changed"
             );
+            provider.check_inventory_terms(&verified, end)?;
             before.verify_convergence(&after, end, max_age_ns, max_age_ns)?;
             anyhow::ensure!(
                 balance == after.derivative_balance(&verified, &right, end, max_age_ns)?,

@@ -351,6 +351,7 @@ impl TBankClient {
                     && statuses.len() == requests.len(),
                 "delivery account or status scope changed during preview"
             );
+            provider.check_inventory_terms(&verified, end)?;
             let mut cash = withdrawal.verify_delivery_cash(&before, &after, end, max_age_ns)?;
             let mut previews = Vec::new();
             let mut purchases = Vec::new();

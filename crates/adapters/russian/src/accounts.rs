@@ -1861,8 +1861,11 @@ impl TBankClient {
         anyhow::ensure!(max_age_ns > 0, "missing position observation budget");
         universe.check_position_scope()?;
         let verified = universe.verify_all(self).await?;
-        self.position_snapshot(account, &verified, None, max_age_ns)
-            .await
+        let reports = self
+            .position_snapshot(account, &verified, None, max_age_ns)
+            .await?;
+        universe.check_inventory_terms(&verified, now())?;
+        Ok(reports)
     }
 
     /// Reconstruct native fills from account opening for a quiet delivery account.
@@ -1993,6 +1996,7 @@ impl TBankClient {
                     && after.portfolio_window.received_at <= last.window.started_at,
                 "delivery account access or chronology changed"
             );
+            universe.check_inventory_terms(&verified, as_of)?;
             withdrawal.verify_delivery_cash(&before, &after, as_of, max_age_ns)?;
             Ok(DeliveryHistory {
                 full_access: access.full_access,
@@ -2040,6 +2044,7 @@ impl TBankClient {
             before.wait_for_average_refresh(max_age_ns).await;
             let after = self.account_observation(account, &verified).await?;
             before.verify_convergence(&after, now(), max_age_ns, max_age_ns)?;
+            universe.check_inventory_terms(&verified, now())?;
             let mut snapshot = after.delivery_snapshot(id, &verified)?;
             after.attach_reported_averages(&before, &mut snapshot.1);
             withdrawal.verify_delivery_reservations(

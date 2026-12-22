@@ -204,6 +204,7 @@ impl TBankClient {
             let (before, after, balance, at) = self
                 .derivative_observations(account, &verified, decode, max_age_ns)
                 .await?;
+            universe.check_inventory_terms(&verified, at)?;
             let mut reports = after.security_position_reports(id, &verified, None)?;
             after.attach_reported_averages(&before, &mut reports);
             Ok((after.derivative_state(id, &verified, balance, at)?, reports))

@@ -1429,10 +1429,11 @@ impl TBankInstrumentUniverse {
         &self,
         verified: &[VerifiedInstrument],
     ) -> anyhow::Result<HashMap<InstrumentId, InstrumentAny>> {
+        let book = self.current_book();
         verified
             .iter()
             .map(|item| {
-                let instrument = live_instruments::definition(item, &self.book, None)?.instrument;
+                let instrument = live_instruments::definition(item, &book, None)?.instrument;
                 Ok((instrument.id(), instrument))
             })
             .collect()
@@ -1542,8 +1543,10 @@ impl TBankInstrumentUniverse {
         );
         let at = get_atomic_clock_realtime().get_time_ns();
 
+        let book = self.current_book();
+
         for manifest in &self.manifests {
-            let terms = self.book.resolve(manifest.mapping.instrument, at, at)?;
+            let terms = book.resolve(manifest.mapping.instrument, at, at)?;
             anyhow::ensure!(
                 terms.money.currency == Currency::RUB(),
                 "derivative snapshot requires RUB settlement"
@@ -1649,15 +1652,36 @@ impl TBankInstrumentUniverse {
         manifests: impl ExactSizeIterator<Item = &'a InstrumentManifest>,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
         self.check_fx_environment(client)?;
+        // Pin one published snapshot across broker requests. A concurrent
+        // refresh must not mix two revisions in the same inventory.
+        let book = self.current_book();
         let mut verified = Vec::with_capacity(manifests.len());
 
         for manifest in manifests {
-            let item = client.verify_instrument(manifest, &self.book).await?;
+            let item = client.verify_instrument(manifest, &book).await?;
             self.check_listing(&item)?;
             verified.push(item);
         }
+        self.check_inventory_terms(&verified, get_atomic_clock_realtime().get_time_ns())?;
         self.retain_live_details(&verified)?;
         Ok(verified)
+    }
+
+    pub(crate) fn check_inventory_terms(
+        &self,
+        verified: &[VerifiedInstrument],
+        now: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let book = self.current_book();
+
+        for item in verified {
+            let current = book.resolve(item.manifest.mapping.instrument, now, now)?;
+            anyhow::ensure!(
+                item.observed_at <= now && current.id == item.terms_id,
+                "terms changed during inventory verification"
+            );
+        }
+        Ok(())
     }
 
     /// Returns the configured native ID for an exact broker UID.
