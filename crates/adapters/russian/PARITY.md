@@ -291,6 +291,20 @@ cannot invalidate existing coverage. For offline replay, register the
 populated catalog as read-only and omit `update_catalog`. A fully covered
 interval works without a broker connection.
 
+### T-Bank REST retries
+
+An initial HTTP 500, 502 or 504 on a recognized read permits one retry.
+The default delay is two seconds. A longer broker delay applies up to
+60 seconds. Beyond that limit the read returns the error. This wait is
+local to the request. HTTP 429 and 503 still apply shared backpressure.
+The caller's observation and command deadlines continue to apply.
+
+Lot capacity and order price requests also allow one retry after a transport
+interruption or timeout. Valid responses with zero available lots remain
+binding. The client never automatically resends a trading command, payment
+or report generation request. For ambiguous trading outcomes, recover the
+original request using its journal identity.
+
 ### Historical candles and receipt times
 
 T-Bank history, live closed bars and gap recovery share the same intraday

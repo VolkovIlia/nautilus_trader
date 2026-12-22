@@ -5,7 +5,7 @@ use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook, identifiers::AccountId};
-use nautilus_network::http::{HttpClient, HttpClientError};
+use nautilus_network::http::{HttpClient, HttpClientError, HttpResponse};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1295,7 +1295,11 @@ fn retry_read_transport(
         && (class == RequestClass::Reference
             || matches!(
                 method,
-                "GetCandles" | "GetOrderPrice" | "GetSandboxOrderPrice"
+                "GetCandles"
+                    | "GetOrderPrice"
+                    | "GetSandboxOrderPrice"
+                    | "GetMaxLots"
+                    | "GetSandboxMaxLots"
             ))
         && matches!(
             error,
@@ -2002,16 +2006,6 @@ impl TBankClient {
         max_response_bytes: usize,
         order_intent: bool,
     ) -> anyhow::Result<Vec<u8>> {
-        let (class, read_only) = request_policy(service, method);
-        anyhow::ensure!(
-            self.environment != Environment::Production
-                || order_intent
-                || (read_only && service != "SandboxService"),
-            "T-Bank production transport allows only explicitly supported read operations"
-        );
-        let retryable = !order_intent
-            && read_only
-            && (method != "GetBrokerReport" || body.get("getBrokerReportRequest").is_some());
         let url = format!(
             "{}tinkoff.public.invest.api.contract.v1.{service}/{method}",
             self.environment.base()
@@ -2024,18 +2018,10 @@ impl TBankClient {
             ("content-type".to_owned(), "application/json".to_owned()),
         ]);
         // Do not propagate provider bodies or potentially sensitive transport errors.
-        let pacer = match class {
-            RequestClass::Market => &self.market_pacer,
-            RequestClass::Reference => &self.reference_pacer,
-            RequestClass::Execution => &self.execution_pacer,
-        };
         let encoded = serde_json::to_vec(&body)?;
-        let mut retries = 0_u32;
-        let response = loop {
-            pacer.wait().await;
-            let response = self
-                .http
-                .post(
+        let response = self
+            .send_with_retry(service, method, &body, order_intent, || {
+                self.http.post(
                     url.clone(),
                     None,
                     Some(headers.clone()),
@@ -2043,32 +2029,8 @@ impl TBankClient {
                     None,
                     None,
                 )
-                .await;
-            let response = match response {
-                Ok(response) => response,
-                Err(e) if retry_read_transport(service, method, order_intent, retries, &e) => {
-                    retries += 1;
-                    // Keep the execution pacer available for cancellation while this read waits.
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    continue;
-                }
-                Err(_) => anyhow::bail!("T-Bank transport failure"),
-            };
-
-            if matches!(response.status.as_u16(), 429 | 503) {
-                // Apply shared backpressure even for a non-retryable command.
-                // Never resubmit a mutation on ambiguous provider outcomes.
-                let (delay, allowed) =
-                    crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
-                pacer.defer(delay).await;
-
-                if retryable && allowed && retries < 3 {
-                    retries += 1;
-                    continue;
-                }
-            }
-            break response;
-        };
+            })
+            .await?;
 
         if !response.status.is_success() {
             let status = response.status.as_u16();
@@ -2083,6 +2045,83 @@ impl TBankClient {
             "T-Bank response exceeds byte budget"
         );
         Ok(response.body.to_vec())
+    }
+
+    async fn send_with_retry<F>(
+        &self,
+        service: &str,
+        method: &str,
+        body: &Value,
+        order_intent: bool,
+        mut send: impl FnMut() -> F,
+    ) -> anyhow::Result<HttpResponse>
+    where
+        F: Future<Output = Result<HttpResponse, HttpClientError>>,
+    {
+        let (class, read_only) = request_policy(service, method);
+        anyhow::ensure!(
+            self.environment != Environment::Production
+                || order_intent
+                || (read_only && service != "SandboxService"),
+            "T-Bank production transport allows only explicitly supported read operations"
+        );
+        let retryable = !order_intent
+            && read_only
+            && (method != "GetBrokerReport"
+                || body.as_object().is_some_and(|fields| {
+                    fields.len() == 1
+                        && fields
+                            .get("getBrokerReportRequest")
+                            .is_some_and(Value::is_object)
+                }));
+        let pacer = match class {
+            RequestClass::Market => &self.market_pacer,
+            RequestClass::Reference => &self.reference_pacer,
+            RequestClass::Execution => &self.execution_pacer,
+        };
+        let mut retries = 0_u32;
+
+        loop {
+            pacer.wait().await;
+            let response = send().await;
+            let response = match response {
+                Ok(response) => response,
+                Err(e) if retry_read_transport(service, method, order_intent, retries, &e) => {
+                    retries += 1;
+                    // Keep the execution pacer available for cancellation while this read waits.
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(_) => anyhow::bail!("T-Bank transport failure"),
+            };
+
+            let status = response.status.as_u16();
+            // A gateway failure is local to this read. Keep cancellation
+            // available and never replay a command with an unknown outcome.
+            if retryable && retries == 0 && matches!(status, 500 | 502 | 504) {
+                let (delay, allowed) =
+                    crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
+                if allowed {
+                    retries += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+            }
+
+            if matches!(status, 429 | 503) {
+                // Apply shared backpressure even for a non-retryable command.
+                // Never resubmit a mutation on ambiguous provider outcomes.
+                let (delay, allowed) =
+                    crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
+                pacer.defer(delay).await;
+
+                if retryable && allowed && retries < 3 {
+                    retries += 1;
+                    continue;
+                }
+            }
+            return Ok(response);
+        }
     }
 }
 
@@ -2144,6 +2183,10 @@ impl InstrumentKind {
 
 #[cfg(test)]
 mod tests {
+    use std::{future::ready, time::Duration};
+
+    use nautilus_network::http::HttpStatus;
+
     use super::*;
 
     #[rstest::rstest]
@@ -2704,6 +2747,8 @@ mod tests {
         for (service, method) in [
             ("MarketDataService", "GetCandles"),
             ("SandboxService", "GetSandboxOrderPrice"),
+            ("OrdersService", "GetMaxLots"),
+            ("SandboxService", "GetSandboxMaxLots"),
             ("OrdersService", "GetOrderPrice"),
             ("InstrumentsService", "BondBy"),
             ("InstrumentsService", "GetAccruedInterests"),
@@ -2801,6 +2846,132 @@ mod tests {
             request_policy("MarketDataService", "UnknownMethod"),
             (RequestClass::Market, false)
         );
+    }
+
+    fn response(status: u16) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatus::try_from(status).unwrap(),
+            headers: HashMap::new(),
+            body: "{}".into(),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("OrdersService", "GetMaxLots", 500, 200)]
+    #[case("OperationsService", "GetPositions", 502, 502)]
+    #[case("SandboxService", "GetSandboxOrderPrice", 504, 500)]
+    #[tokio::test]
+    async fn transient_http_read_retries_once(
+        #[case] service: &str,
+        #[case] method: &str,
+        #[case] first: u16,
+        #[case] second: u16,
+    ) {
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let start = tokio::time::Instant::now();
+        let mut attempts = [first, second].into_iter();
+        let result = client
+            .send_with_retry(service, method, &json!({}), false, || {
+                ready(Ok(response(attempts.next().unwrap())))
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.status.as_u16(), second);
+        assert!(attempts.next().is_none());
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn transient_read_keeps_order_lane_available_and_respects_cancellation() {
+        let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        let body = json!({});
+        let mut attempts = 0;
+        let started = tokio::sync::Notify::new();
+        {
+            let read =
+                client.send_with_retry("OrdersService", "GetOrderPrice", &body, false, || {
+                    attempts += 1;
+                    started.notify_one();
+                    let mut reply = response(500);
+                    reply
+                        .headers
+                        .insert("retry-after".to_string(), "30".to_string());
+                    ready(Ok(reply))
+                });
+            tokio::pin!(read);
+            tokio::select! {
+                () = started.notified() => {}
+                _ = &mut read => panic!("read did not wait for retry"),
+            }
+            let cancel =
+                client.send_with_retry("OrdersService", "CancelOrder", &body, true, || {
+                    ready(Ok(response(200)))
+                });
+            let result = tokio::time::timeout(Duration::from_secs(5), cancel)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.status.is_success());
+        }
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn transient_http_never_replays_commands_or_report_generation() {
+        for (service, method, intent, body) in [
+            ("OrdersService", "PostOrder", true, json!({})),
+            ("OrdersService", "ReplaceOrder", true, json!({})),
+            ("OrdersService", "CancelOrder", true, json!({})),
+            ("OrdersService", "GetOrderPrice", true, json!({})),
+            ("SandboxService", "PostSandboxOrder", true, json!({})),
+            ("SandboxService", "SandboxPayIn", false, json!({})),
+            ("SandboxService", "UnknownMethod", false, json!({})),
+            (
+                "OperationsService",
+                "GetBrokerReport",
+                false,
+                json!({"generateBrokerReportRequest": {}}),
+            ),
+            (
+                "OperationsService",
+                "GetBrokerReport",
+                false,
+                json!({"getBrokerReportRequest": {}, "generateBrokerReportRequest": {}}),
+            ),
+        ] {
+            let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+            let mut attempts = 0;
+            let result = client
+                .send_with_retry(service, method, &body, intent, || {
+                    attempts += 1;
+                    ready(Ok(response(500)))
+                })
+                .await
+                .unwrap();
+            assert_eq!(attempts, 1, "{method}");
+            assert_eq!(result.status.as_u16(), 500);
+        }
+    }
+
+    #[tokio::test]
+    async fn read_stops_on_long_retry_after_and_preserves_business_status() {
+        for (status, delay) in [(500, "61"), (400, "1"), (401, "1"), (501, "1")] {
+            let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+            let mut attempts = 0;
+            let result = client
+                .send_with_retry("OrdersService", "GetMaxLots", &json!({}), false, || {
+                    attempts += 1;
+                    let mut reply = response(status);
+                    reply
+                        .headers
+                        .insert("retry-after".to_string(), delay.to_string());
+                    ready(Ok(reply))
+                })
+                .await
+                .unwrap();
+            assert_eq!(attempts, 1);
+            assert_eq!(result.status.as_u16(), status);
+        }
     }
 
     #[tokio::test]
