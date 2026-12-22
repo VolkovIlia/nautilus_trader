@@ -4982,8 +4982,13 @@ filter restricts the orders requiring complete status fields. All trades
 still participate in the account reconciliation.
 
 For a securities opening, nonzero variation margin or collateral prevents
-recovery. Confirmed transfers, dividends and reported bond valuations travel
-with the account state.
+recovery. Before the first derivative trade, polling and restart can append
+new transfers, dividends, dividend taxes and bond coupons. A cash change
+requires two matching operation reads around a fresh check of the original
+orders. The client also verifies positions and the RUB balance. The original
+fill observation times survive these updates. Historical status queries
+perform the same checks without recording the update. Confirmed transfers,
+dividends and reported bond valuations travel with the account state.
 
 For a contract opening, the observer verifies signed futures positions and
 long option positions against custody, checks available stable entry prices

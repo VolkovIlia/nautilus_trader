@@ -7,6 +7,27 @@ use crate::{
     tbank::Environment,
 };
 
+impl ReconciledSpotHistory {
+    // Both the status query and the live observer require immutable opening
+    // trades. Only the live observer persists independently verified cash.
+    pub(crate) fn verify_observer_refresh(&self, next: &Self) -> anyhow::Result<bool> {
+        if self.contract_postings.is_some() {
+            return Ok(self.contract_cash_update(next)?.is_some());
+        }
+
+        if self.income().len() < next.income().len() {
+            self.verify_income_extension(next)?;
+            return Ok(true);
+        }
+        self.verify_replay(next)?;
+        anyhow::ensure!(
+            self.orders == next.orders,
+            "opening order identities changed"
+        );
+        Ok(false)
+    }
+}
+
 impl ClassCut {
     pub(crate) fn has_verified_opening(&self) -> bool {
         self.opening_info.is_some()
@@ -369,9 +390,7 @@ impl ClassScope {
         )?;
         cut.started_at = started_at;
         cut.require_fresh(clock(), self.max_age_ns)?;
-        owner
-            .journal()
-            .preserve_contract_opening_time(&mut cut.opening);
+        owner.journal().preserve_opening_time(&mut cut.opening);
         Ok((history, cut, reports))
     }
 
@@ -389,7 +408,8 @@ impl ClassScope {
         let before = client.audit_production_margin(account).await?;
         let access = client.account_access(account).await?;
         let mut update = None;
-        let operations = if let Some(history) = opening {
+
+        if let Some(history) = opening {
             anyhow::ensure!(
                 access.opened_at == Some(history.opened_at),
                 "mixed opening account changed"
@@ -404,34 +424,28 @@ impl ClassScope {
             )
             .await?;
 
-            if history.contract_postings.is_some() {
-                let scope = self.contract_history(account, history.opened_at)?;
-                let replay = scope.replay(through, rows)?;
-                if history.contract_postings != replay.contract_postings
-                    || history.transfers != replay.transfers
-                    || history.dividends != replay.dividends
-                    || history.bond_coupons != replay.bond_coupons
-                {
-                    // A cash change requires fresh order evidence between two
-                    // matching operation reads before checking the wallet.
-                    let (confirmed, _) = client
-                        .read_contract_history(&scope, self.max_pages, None)
-                        .await?;
-                    replay.verify_replay(&confirmed)?;
-                    history
-                        .contract_cash_update(&confirmed)?
-                        .context("missing contract cash update")?;
-                    update = Some(confirmed);
-                } else {
-                    history.verify_replay(&replay)?;
-                }
-                None
+            let scope = self.contract_history(account, history.opened_at)?;
+            let replay = scope.replay(through, rows)?;
+            if history.contract_postings != replay.contract_postings
+                || history.transfers != replay.transfers
+                || history.dividends != replay.dividends
+                || history.bond_coupons != replay.bond_coupons
+            {
+                // A cash change requires fresh order evidence between two
+                // matching operation reads before checking the wallet.
+                let (confirmed, _) = client
+                    .read_contract_history(&scope, self.max_pages, None)
+                    .await?;
+                replay.verify_replay(&confirmed)?;
+                anyhow::ensure!(
+                    history.verify_observer_refresh(&confirmed)?,
+                    "missing observer cash update"
+                );
+                update = Some(confirmed);
             } else {
-                Some((history, through, rows))
+                history.verify_replay(&replay)?;
             }
-        } else {
-            None
-        };
+        }
         let (prior, mut inventory, balance, _) = client
             .derivative_observations(
                 account,
@@ -467,23 +481,21 @@ impl ClassScope {
             self.observed_derivative_cut(audit, started_at, clock())?
         };
 
-        if let Some((history, through, rows)) = operations {
-            let current = cut
-                .production_inventory
-                .as_ref()
-                .context("missing production inventory")?;
-            let replay = history_recovery::replay_production(
-                account,
-                history.opened_at,
-                through,
-                rows,
-                current,
-                self.instruments(),
-            )?;
-            history.verify_replay(&replay)?;
-            cut.attach_securities_opening(self, history)?;
-        } else if let Some(history) = update.as_ref().or(opening) {
-            cut.attach_contract_opening(self, history)?;
+        if let Some(history) = update.as_ref().or(opening) {
+            if history.contract_postings.is_some() {
+                cut.attach_contract_opening(self, history)?;
+            } else {
+                let current = cut
+                    .production_inventory
+                    .as_ref()
+                    .context("missing production inventory")?;
+                anyhow::ensure!(
+                    current.account == history.account,
+                    "history inventory account mismatch"
+                );
+                current.recovery_cash_balance(history.cash_nanos)?;
+                cut.attach_securities_opening(self, history)?;
+            }
         }
         Ok((cut, update))
     }
@@ -1458,21 +1470,14 @@ mod tests {
                 .is_err()
         );
     }
-    fn check_securities_opening(
-        scope: &ClassScope,
-        mut cut: ClassCut,
-        account: AccountId,
-        other: InstrumentId,
-    ) {
-        use nautilus_model::{
-            enums::OrderType, financial::ReportedCashTransfers, identifiers::TradeId,
-        };
+    fn securities_history(other: InstrumentId) -> ReconciledSpotHistory {
+        use nautilus_model::{enums::OrderType, identifiers::TradeId};
 
         use crate::history_recovery::{
             DividendPosting, HistoricalSpotExecution, HistoricalSpotOrder, HistoricalSpotTrade,
         };
 
-        let mut history = ReconciledSpotHistory {
+        ReconciledSpotHistory {
             account: "account".into(),
             opened_at: 1.into(),
             as_of: 10.into(),
@@ -1509,7 +1514,93 @@ mod tests {
                 amount_nanos: 1_000_000_000,
             }],
             transfers: Some(Vec::new()),
-        };
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::dividend(2_000_000_000, false)]
+    #[case::tax(-1_000_000_000, false)]
+    #[case::deposit(2_000_000_000, true)]
+    #[case::withdrawal(-1_000_000_000, true)]
+    fn observer_securities_income_survives_restart(
+        #[case] amount_nanos: i128,
+        #[case] transfer: bool,
+    ) {
+        let (item, _) = crate::orders::tests::fixture();
+        let other = item.manifest.mapping.instrument;
+        let account = Environment::Production.account_id("account").unwrap();
+        let anchor = Some(InstrumentId::from("FUT.MOEX"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer.journal");
+        let prior = securities_history(other);
+        let mut next = prior.clone();
+        next.as_of = 14.into();
+        assert!(!prior.verify_observer_refresh(&next).unwrap());
+        if transfer {
+            next.transfers
+                .as_mut()
+                .unwrap()
+                .push(history_recovery::CashTransferPosting {
+                    operation_id: "new".into(),
+                    at: 12.into(),
+                    amount_nanos,
+                });
+        } else {
+            next.dividends.push(history_recovery::DividendPosting {
+                operation_id: "new".into(),
+                instrument_id: Some(other),
+                at: 12.into(),
+                amount_nanos,
+            });
+        }
+        next.cash_nanos += amount_nanos;
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        journal.retain_rest_spot_baseline(prior.clone()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(prior.verify_observer_refresh(&next).unwrap());
+        let mut changed = next.clone();
+        changed.orders.get_mut("order").unwrap().request_id = "other".into();
+        assert!(prior.verify_observer_refresh(&changed).is_err());
+        let mut changed = next.clone();
+        changed.executions[0].trades[0].price_nanos += 1;
+        assert!(prior.verify_observer_refresh(&changed).is_err());
+        let mut changed = next.clone();
+        changed.dividends[0].amount_nanos += 1;
+        changed.cash_nanos += 1;
+        assert!(prior.verify_observer_refresh(&changed).is_err());
+        let mut changed = next.clone();
+        changed.cash_nanos += 1;
+        assert!(prior.verify_observer_refresh(&changed).is_err());
+        assert!(journal.retain_rest_spot_baseline(changed).is_err());
+        let mut changed = next.clone();
+        changed.contract_postings = Some(BTreeMap::new());
+        assert!(prior.verify_observer_refresh(&changed).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        journal.retain_rest_spot_baseline(next.clone()).unwrap();
+        drop(journal);
+        let after = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        let history = journal.rest_spot_baseline().unwrap();
+        assert!(!history.verify_observer_refresh(&next).unwrap());
+        assert!(history.verify_observer_refresh(&prior).is_err());
+        let mut facts = history.opening_execution_facts(account, &[item]).unwrap();
+        journal.preserve_opening_time(&mut facts);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].ts_init, prior.as_of);
+        assert_eq!(facts[0].ts_event, prior.executions[0].trades[0].at);
+        journal.retain_rest_spot_baseline(next).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+    }
+
+    fn check_securities_opening(
+        scope: &ClassScope,
+        mut cut: ClassCut,
+        account: AccountId,
+        other: InstrumentId,
+    ) {
+        use nautilus_model::financial::ReportedCashTransfers;
+
+        let mut history = securities_history(other);
         history.cash_nanos += 1;
         assert!(cut.attach_securities_opening(scope, &history).is_err());
         history.cash_nanos -= 1;

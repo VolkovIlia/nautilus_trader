@@ -1373,7 +1373,9 @@ impl TBankReconciliationClient {
             &facts,
             &owner.journal().active_execution_venues()?,
         )?;
-        facts.extend(baseline.opening_execution_facts(self.account, &self.instruments)?);
+        let mut opening = baseline.opening_execution_facts(self.account, &self.instruments)?;
+        owner.journal().preserve_opening_time(&mut opening);
+        facts.extend(opening);
         crate::reports::selected_fills(cmd, self.account, facts)
     }
 
@@ -5786,7 +5788,12 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
-    fn verify_opening_order_windows(history: &ReconciledSpotHistory, expected: &FillReport) {
+    fn verify_opening_order_windows(
+        history: &ReconciledSpotHistory,
+        expected: &FillReport,
+        instruments: &[VerifiedInstrument],
+        cmd: &GenerateFillReports,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("opening-orders.jsonl");
         let mut journal = OrderJournal::create(&path, &history.account).unwrap();
@@ -5805,6 +5812,12 @@ mod tests {
         drop(journal);
         let journal = OrderJournal::reopen(&path, &history.account).unwrap();
         assert_eq!(journal.rest_spot_baseline().unwrap().as_of, credited.as_of);
+        let reports = journal
+            .retained_fill_reports_with_opening(cmd, instruments)
+            .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].ts_init, history.as_of);
+        assert_eq!(reports[0].ts_event, expected.ts_event);
         let mut batch = GenerateOrderStatusReports::new(
             UUID4::new(),
             history.as_of,
@@ -6054,7 +6067,7 @@ mod tests {
                 )
                 .is_err()
         );
-        verify_opening_order_windows(&history, &fills[0]);
+        verify_opening_order_windows(&history, &fills[0], &client.instruments, &cmd);
         verify_opening_fill_queries(&history, &client.instruments, &cmd, &fills[0]);
         let mut invalid = cmd;
         invalid.start = Some(31_u64.into());

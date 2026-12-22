@@ -2727,7 +2727,7 @@ mod tests {
         let mut facts = restored
             .opening_execution_facts(scope.account, scope.instruments)
             .unwrap();
-        journal.preserve_contract_opening_time(&mut facts);
+        journal.preserve_opening_time(&mut facts);
         assert_eq!(facts[0].ts_init, history.as_of);
         funded.as_of = UnixNanos::from(later.as_u64() + 100);
         journal.retain_rest_spot_baseline(funded).unwrap();

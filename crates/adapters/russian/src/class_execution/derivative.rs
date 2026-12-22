@@ -98,15 +98,7 @@ impl ClassScope {
                     cut.verify_evidence(state)?;
                 }
 
-                if prior.contract_postings.is_some() {
-                    prior.contract_cash_update(&current)?;
-                } else {
-                    prior.verify_replay(&current)?;
-                    anyhow::ensure!(
-                        prior.orders == current.orders,
-                        "opening order identities changed"
-                    );
-                }
+                prior.verify_observer_refresh(&current)?;
 
                 if let Some(at) = observed {
                     for report in &mut reports {

@@ -1142,12 +1142,8 @@ impl OrderJournal {
         self.rest_spot_baseline.as_deref()
     }
 
-    pub(crate) fn preserve_contract_opening_time(&self, facts: &mut [ExecutionFillFact]) {
-        if let Some(at) = self.opening_observed_at
-            && self
-                .rest_spot_baseline()
-                .is_some_and(|history| history.contract_postings.is_some())
-        {
+    pub(crate) fn preserve_opening_time(&self, facts: &mut [ExecutionFillFact]) {
+        if let Some(at) = self.opening_observed_at {
             for fact in facts {
                 fact.ts_init = at;
             }
@@ -1868,7 +1864,7 @@ impl OrderJournal {
         if let Some(history) = opening {
             let instruments = instruments.context("missing opening instruments")?;
             facts = history.opening_execution_facts(account, instruments)?;
-            self.preserve_contract_opening_time(&mut facts);
+            self.preserve_opening_time(&mut facts);
 
             if self.opening_fill_query(cmd)? {
                 return crate::reports::selected_execution_facts(cmd, account, facts);

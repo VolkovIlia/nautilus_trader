@@ -987,9 +987,7 @@ impl ClassScope {
                     owner.journal().rest_spot_baseline(),
                 )
                 .await?;
-            owner
-                .journal()
-                .preserve_contract_opening_time(&mut cut.opening);
+            owner.journal().preserve_opening_time(&mut cut.opening);
             if let Some(history) = update {
                 cut.require_fresh(clock(), self.max_age_ns)?;
                 owner.retain_observer_opening(history)?;
