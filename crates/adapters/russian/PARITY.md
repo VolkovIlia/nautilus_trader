@@ -4710,6 +4710,30 @@ post-acceptance account state with matching balances and lifecycle
 postings. A stale response, a conflicting venue order ID or a pending
 cancellation cannot restore admission.
 
+When a sandbox cash account already exists in the native cache, its
+execution client checks cached instruments against broker definitions
+and publishes any missing configured shares and funds through the data
+channel. This allows adding a listing when restarting with a persistent
+cache. Production checks the configured order scope and retained journal
+scope. A conflicting lot size, price increment, precision, currency or
+instrument type prevents startup.
+
+For standalone orders the execution client persists a receipt before
+handing the command to the asynchronous admission task. The receipt
+records the original native price, quantity, side, time in force and
+position routing, including reduce-only targets. For independent orders
+already admitted through the multi-instrument queue, the queue receipt
+serves this purpose. Lists, bracket entries and emulator releases use
+their own lifecycle evidence.
+
+On restart, keep the same journal, client ID and persistent cache.
+The execution engine applies one local denial when the receipt matches
+the initialized order and no broker intent exists. Missing or conflicting
+evidence stops recovery. A recorded submission always requires broker
+reconciliation, even if the native cache still shows an initialized order.
+The client never resends an interrupted admission. Earlier journals do
+not establish which orders were waiting for admission.
+
 If a crash interrupts a cancellation before dispatch, the native
 execution engine can restore a working order with an `OrderCancelDenied`
 event linked to the pending command. The order and its confirmed fills

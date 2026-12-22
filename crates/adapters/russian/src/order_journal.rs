@@ -13,19 +13,24 @@ use std::{
 };
 
 use anyhow::Context;
-use nautilus_common::messages::execution::{
-    GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports, SubmitOrder,
+use nautilus_common::{
+    cache::Cache,
+    messages::execution::{
+        GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports, SubmitOrder,
+    },
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderStatus},
     financial::TermsBook,
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId,
-        VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        TraderId, VenueOrderId,
     },
+    orders::Order,
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
+    types::{Price, Quantity},
 };
 use serde::{Deserialize, Serialize};
 
@@ -36,8 +41,9 @@ use crate::{
         BondCouponPosting, CashTransferPosting, ContractCashUpdate, DividendPosting,
         HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
     },
-    orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
+    orders::{BrokerFillStage, BrokerOrderObservation, OrderInstruction, PreparedOrder},
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
+    provider::InstrumentFamily,
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
 
@@ -65,6 +71,7 @@ enum Record {
     },
     QueuedIoc(QueueReceipt),
     QueuedDelivery(QueueReceipt),
+    DirectAdmission(QueueReceipt),
     Submit(PreparedOrder),
     ProductionPeerSubmit(PreparedOrder),
     Replace {
@@ -287,7 +294,130 @@ pub(crate) struct QueueReceipt {
     pub init: UUID4,
     command: UUID4,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<crate::orders::OrderInstruction>,
+    pub delivery: Option<OrderInstruction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct: Option<DirectOrder>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectOrder {
+    family: InstrumentFamily,
+    instruction: OrderInstruction,
+    side: OrderSide,
+    quantity: Quantity,
+    price: Option<Price>,
+    position: Option<PositionId>,
+    reduce_only: bool,
+}
+
+impl QueueReceipt {
+    fn new(client: ClientId, cmd: &SubmitOrder) -> Self {
+        Self {
+            client,
+            trader: cmd.trader_id,
+            strategy: cmd.strategy_id,
+            instrument: cmd.instrument_id,
+            id: cmd.client_order_id,
+            init: cmd.order_init.event_id,
+            command: cmd.command_id,
+            delivery: None,
+            direct: None,
+        }
+    }
+
+    fn instruction(&self) -> OrderInstruction {
+        self.direct
+            .map(|direct| direct.instruction)
+            .or(self.delivery)
+            .unwrap_or(OrderInstruction::LimitIoc)
+    }
+
+    pub(crate) fn verify_native(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        trader: TraderId,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<()> {
+        let order = cache.try_order_owned(&self.id)?;
+        anyhow::ensure!(
+            self.client == client
+                && self.trader == trader
+                && cache.client_id(&self.id) == Some(&client)
+                && order.init_id() == self.init
+                && order.trader_id() == self.trader
+                && order.strategy_id() == self.strategy
+                && order.instrument_id() == self.instrument
+                && (order.order_type(), order.time_in_force()) == self.instruction().native_type()
+                && order.is_reduce_only() == self.direct.is_some_and(|direct| direct.reduce_only)
+                && cache.position_id(&self.id).copied()
+                    == self.direct.and_then(|direct| direct.position)
+                && self
+                    .direct
+                    .is_none_or(|direct| order.order_side() == direct.side
+                        && order.quantity() == direct.quantity
+                        && order.price() == direct.price),
+            "queued order differs from original native order"
+        );
+
+        if order.status() != OrderStatus::Denied {
+            let item = instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == self.instrument)
+                .context("queued order outside current inventory")?;
+            let family = item.manifest.family;
+            anyhow::ensure!(
+                if let Some(direct) = self.direct {
+                    family == direct.family
+                } else if self.delivery.is_some() {
+                    family == InstrumentFamily::Currency
+                } else {
+                    matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                },
+                "queued order changed instrument family"
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_submission(&self, order: &PreparedOrder, production: bool) -> anyhow::Result<()> {
+        let delivery = self.delivery.is_some()
+            || self
+                .direct
+                .is_some_and(|direct| direct.family == InstrumentFamily::Currency);
+        anyhow::ensure!(
+            order.request_id() == self.command
+                && order.instrument() == self.instrument
+                && order.is_production_delivery() == (production && delivery)
+                && order.instruction() == self.instruction()
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.causation_id == Some(self.init)
+                        && event.trader_id == self.trader
+                        && event.strategy_id == self.strategy),
+            "submission conflicts with queued order"
+        );
+
+        if let Some(direct) = self.direct {
+            let reduction = if direct.reduce_only {
+                Some((
+                    self.strategy,
+                    direct.position.context("missing reduction target")?,
+                ))
+            } else {
+                None
+            };
+            anyhow::ensure!(
+                order.side() == direct.side
+                    && order.reduction == reduction
+                    && order.native_price() == direct.price.map(|price| price.as_decimal())
+                    && direct.quantity.as_decimal() == order.native_units(order.lots())?.into(),
+                "submission changed admitted order terms"
+            );
+        }
+        Ok(())
+    }
 }
 
 // The broker task can own the client across network awaits. Serialize only
@@ -308,7 +438,7 @@ struct JournalWriter {
 impl JournalWriter {
     fn check(&self, record: &Record) -> anyhow::Result<()> {
         match record {
-            Record::QueuedIoc(row) | Record::QueuedDelivery(row) => {
+            Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
                 anyhow::ensure!(
                     !self.queue_fenced,
                     "execution conflict requires reconciliation"
@@ -325,21 +455,7 @@ impl JournalWriter {
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
                 if let Some(row) = self.queued.get(&order.client_order_id()) {
-                    anyhow::ensure!(
-                        order.request_id() == row.command
-                            && order.instrument() == row.instrument
-                            && (!self.production || order.is_production_delivery())
-                            && order.instruction()
-                                == row
-                                    .delivery
-                                    .unwrap_or(crate::orders::OrderInstruction::LimitIoc)
-                            && order
-                                .direct_submission()
-                                .is_some_and(|event| event.causation_id == Some(row.init)
-                                    && event.trader_id == row.trader
-                                    && event.strategy_id == row.strategy),
-                        "submission conflicts with queued order"
-                    );
+                    row.verify_submission(order, self.production)?;
                 } else {
                     self.check_unreserved(order.request_id())?;
                 }
@@ -368,7 +484,7 @@ impl JournalWriter {
     fn track(&mut self, record: &Record) {
         match record {
             Record::ExecutionConflict(_) => self.queue_fenced = true,
-            Record::QueuedIoc(row) | Record::QueuedDelivery(row) => {
+            Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
                 self.queued.insert(row.id, *row);
                 self.queued_commands.insert(row.command);
                 self.queued_inits.insert(row.init);
@@ -436,16 +552,12 @@ pub(crate) enum QueueKind {
 
 impl QueueWriter {
     pub(crate) fn retain(&self, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
-        use nautilus_model::enums::{OrderType, TimeInForce};
-
-        use crate::orders::OrderInstruction;
-
-        let instruction = match (cmd.order_init.order_type, cmd.order_init.time_in_force) {
-            (OrderType::Limit, TimeInForce::Day) => OrderInstruction::LimitDay,
-            (OrderType::Limit, TimeInForce::Ioc) => OrderInstruction::LimitIoc,
-            (OrderType::Limit, TimeInForce::Fok) => OrderInstruction::LimitFok,
-            _ => anyhow::bail!("unsupported queued instruction"),
-        };
+        let instruction =
+            OrderInstruction::from_native(cmd.order_init.order_type, cmd.order_init.time_in_force)?;
+        anyhow::ensure!(
+            instruction != OrderInstruction::Market,
+            "unsupported queued instruction"
+        );
         let delivery = match self.kind {
             QueueKind::DerivativeIoc => {
                 anyhow::ensure!(
@@ -463,16 +575,8 @@ impl QueueWriter {
                 Some(instruction)
             }
         };
-        let receipt = QueueReceipt {
-            delivery,
-            client,
-            trader: cmd.trader_id,
-            strategy: cmd.strategy_id,
-            instrument: cmd.instrument_id,
-            id: cmd.client_order_id,
-            init: cmd.order_init.event_id,
-            command: cmd.command_id,
-        };
+        let mut receipt = QueueReceipt::new(client, cmd);
+        receipt.delivery = delivery;
         let record = if delivery.is_some() {
             Record::QueuedDelivery(receipt)
         } else {
@@ -3373,8 +3477,21 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::DirectAdmission(receipt) => {
+                self.require_consistent_executions()?;
+                let direct = receipt.direct.context("missing original order terms")?;
+                anyhow::ensure!(
+                    receipt.delivery.is_none()
+                        && (!direct.reduce_only || direct.position.is_some())
+                        && direct.quantity.is_positive()
+                        && (direct.instruction == OrderInstruction::Market)
+                            == direct.price.is_none(),
+                    "invalid direct order receipt"
+                );
+            }
             Record::QueuedDelivery(receipt) => {
                 self.require_consistent_executions()?;
+                anyhow::ensure!(receipt.direct.is_none(), "ambiguous delivery receipt");
                 let instruction = receipt.delivery.context("missing delivery instruction")?;
                 anyhow::ensure!(
                     instruction.is_immediate_limit()
@@ -3386,7 +3503,9 @@ impl OrderJournal {
             Record::QueuedIoc(receipt) => {
                 self.require_consistent_executions()?;
                 anyhow::ensure!(
-                    self.production_instrument.is_none() && receipt.delivery.is_none(),
+                    self.production_instrument.is_none()
+                        && receipt.delivery.is_none()
+                        && receipt.direct.is_none(),
                     "invalid sandbox derivative receipt"
                 );
             }
@@ -4182,12 +4301,21 @@ impl OrderJournal {
                 state.session,
                 (state.stream_id, state.ordinal, state.received_at),
             );
+
+            // Only a validated, durable recheck can lift the admission fence.
+            // A poisoned writer stays unavailable even after reconciliation.
+            if let Ok(mut writer) = self.writer.lock() {
+                writer.queue_fenced = false;
+            }
         }
     }
 
     fn install(&mut self, record: Record) {
         match record {
-            Record::Header { .. } | Record::QueuedIoc(_) | Record::QueuedDelivery(_) => {}
+            Record::Header { .. }
+            | Record::QueuedIoc(_)
+            | Record::QueuedDelivery(_)
+            | Record::DirectAdmission(_) => {}
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
             }
@@ -4453,6 +4581,40 @@ impl OrderJournal {
 
     fn unavailable(&self) -> bool {
         self.poisoned || self.writer.lock().map_or(true, |writer| writer.poisoned)
+    }
+
+    // Capture the original cache route, before normalization of the broker
+    // request can hide a native reduction or explicit netting target.
+    pub(crate) fn retain_admission(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        family: InstrumentFamily,
+    ) -> anyhow::Result<()> {
+        let mut receipt = QueueReceipt::new(client, cmd);
+        let order = cache.try_order_owned(&receipt.id)?;
+        anyhow::ensure!(
+            order.status() == OrderStatus::Initialized
+                && order.init_id() == receipt.init
+                && order.exec_algorithm_id().is_none()
+                && order.order_list_id().is_none()
+                && cache.client_id(&receipt.id) == Some(&client),
+            "expected original standalone order"
+        );
+        receipt.direct = Some(DirectOrder {
+            family,
+            instruction: OrderInstruction::from_native(order.order_type(), order.time_in_force())?,
+            side: order.order_side(),
+            quantity: order.quantity(),
+            price: order.price(),
+            position: cache.position_id(&receipt.id).copied(),
+            reduce_only: order.is_reduce_only(),
+        });
+        let record = Record::DirectAdmission(receipt);
+        self.validate(&record)?;
+        self.append(&record)?;
+        Ok(())
     }
 
     pub(crate) fn queue_writer(&self, kind: QueueKind) -> anyhow::Result<QueueWriter> {
@@ -4780,6 +4942,8 @@ mod tests {
         drop(journal);
 
         let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        let writer = Arc::clone(&journal.writer);
+        assert!(writer.lock().unwrap().queue_fenced);
         let mut recheck = |pair| {
             if production {
                 journal.retain_rechecked_production_acknowledgement(pair, matched.clone())
@@ -4806,10 +4970,14 @@ mod tests {
         stale.observed_at = partial.received_at;
         assert!(recheck([stale, first.clone()]).is_err());
         assert!(recheck([first.clone(), first.clone()]).is_err());
+        assert!(writer.lock().unwrap().queue_fenced);
         recheck([first, second]).unwrap();
+        assert!(!writer.lock().unwrap().queue_fenced);
+        drop(writer);
         drop(journal);
 
         let mut journal = OrderJournal::reopen_scoped(&path, "account", scope).unwrap();
+        assert!(!journal.writer.lock().unwrap().queue_fenced);
         journal.require_consistent_executions().unwrap();
         assert_eq!(journal.matched_costs(request), Some(&matched));
         assert_eq!(journal.stages(request).unwrap(), stages);

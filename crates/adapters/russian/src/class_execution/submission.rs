@@ -524,6 +524,16 @@ impl ClassExecutionClient {
             );
             (release, entry, submission_time(cmd, &order, release)?)
         };
+        let sender = try_get_exec_event_sender().context("missing execution sender")?;
+
+        if !list && !independent && release_id.is_none() {
+            self.owner()?.try_lock()?.journal().retain_admission(
+                &cache,
+                self.id,
+                cmd,
+                selected.verified.manifest.family,
+            )?;
+        }
         drop(cache);
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         let command = Arc::new(command);
@@ -556,7 +566,7 @@ impl ClassExecutionClient {
             account: self.account,
             id: self.id,
             bond_reference: Arc::clone(&self.bond_reference),
-            sender: try_get_exec_event_sender().context("missing execution sender")?,
+            sender,
             sync: self.list_sync.clone(),
         };
         let owner = Arc::clone(self.owner()?);

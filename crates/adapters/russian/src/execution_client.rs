@@ -47,7 +47,7 @@ use nautilus_model::{
     },
     financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
-    instruments::bond::BondOrderEconomics,
+    instruments::{InstrumentAny, bond::BondOrderEconomics},
     orders::{Order, OrderAny},
     reports::{
         ExecutionFeeCorrectionDraft, ExecutionFillFact, ExecutionMassStatus, FillReport,
@@ -916,23 +916,32 @@ impl TBankReconciliationClient {
         }
     }
 
-    fn publish_production_instruments(
+    fn missing_spot_instruments(
         &self,
         mode: &SandboxMode,
-        journal: &crate::order_journal::OrderJournal,
-    ) -> anyhow::Result<()> {
-        use nautilus_common::{live::runner::try_get_data_event_sender, messages::DataEvent};
-        use nautilus_model::{data::Data, instruments::Instrument, types::Currency};
+        journal: &OrderJournal,
+    ) -> anyhow::Result<Vec<InstrumentAny>> {
+        use nautilus_model::{instruments::Instrument, types::Currency};
 
-        let Some(scope) = &self.production_order_scope else {
-            return Ok(());
-        };
         let cache = mode.cache.try_borrow()?;
-        let sender = try_get_data_event_sender().context("instrument data sender unavailable")?;
+
+        if let Some(scope) = &self.production_order_scope {
+            anyhow::ensure!(
+                scope.union(journal.production_scope()).all(|id| self
+                    .instruments
+                    .iter()
+                    .any(|item| item.manifest.mapping.instrument == *id)),
+                "production order scope outside verified inventory"
+            );
+        }
+        let mut missing = Vec::new();
 
         for verified in &self.instruments {
             let id = verified.manifest.mapping.instrument;
-            if !scope.contains(&id) && !journal.production_scope().contains(&id) {
+
+            if self.production_order_scope.as_ref().is_some_and(|scope| {
+                !scope.contains(&id) && !journal.production_scope().contains(&id)
+            }) {
                 continue;
             }
             let definition = spot_instrument(verified, Currency::RUB(), Some(&mode.book))?;
@@ -944,13 +953,33 @@ impl TBankReconciliationClient {
                         && native.price_precision() == definition.price_precision()
                         && native.size_precision() == definition.size_precision()
                         && native.lot_size() == definition.lot_size(),
-                    "cached production spot instrument {id} conflicts with the broker definition"
+                    "cached spot instrument {id} conflicts with the broker definition"
                 );
             } else {
-                sender
-                    .send(DataEvent::Data(Data::Instrument(Box::new(definition))))
-                    .map_err(|_| anyhow::anyhow!("instrument data receiver closed"))?;
+                missing.push(definition);
             }
+        }
+        Ok(missing)
+    }
+
+    fn publish_missing_spot_instruments(
+        &self,
+        mode: &SandboxMode,
+        journal: &OrderJournal,
+    ) -> anyhow::Result<()> {
+        use nautilus_common::{live::runner::try_get_data_event_sender, messages::DataEvent};
+        use nautilus_model::data::Data;
+
+        // Verify all restored definitions before publishing newly configured listings.
+        let missing = self.missing_spot_instruments(mode, journal)?;
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let sender = try_get_data_event_sender().context("instrument data sender unavailable")?;
+        for definition in missing {
+            sender
+                .send(DataEvent::Data(Data::Instrument(Box::new(definition))))
+                .map_err(|_| anyhow::anyhow!("instrument data receiver closed"))?;
         }
         Ok(())
     }
@@ -1718,7 +1747,7 @@ impl ExecutionClient for TBankReconciliationClient {
                     }
                 };
                 let opening_account = if has_account {
-                    self.publish_production_instruments(mode, owner.journal())?;
+                    self.publish_missing_spot_instruments(mode, owner.journal())?;
                     // The engine must replay retained fills before comparing
                     // quantities which may have changed during the outage.
                     if history.is_some() {
@@ -2482,6 +2511,30 @@ impl ExecutionClient for TBankReconciliationClient {
         crate::recovery::retained_submission(owner.journal(), order, report)
     }
 
+    fn retained_undispatched_orders(&self) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+        let owner = self.owner()?.try_lock()?;
+        let receipts = owner.journal().undispatched_queue()?;
+        if receipts.is_empty() {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            !self.startup_verified.load(Ordering::Acquire) && self.tasks.is_empty(),
+            "standalone order recovery requires startup"
+        );
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("original execution cache required")?;
+        let cache = mode.cache.try_borrow()?;
+        let mut orders = Vec::with_capacity(receipts.len());
+
+        for row in receipts {
+            row.verify_native(&cache, self.id, mode.trader, &self.instruments)?;
+            orders.push((row.id, row.init));
+        }
+        Ok(orders)
+    }
+
     fn retained_undispatched_list_members(
         &self,
         order: &OrderAny,
@@ -2877,12 +2930,11 @@ impl ExecutionClient for TBankReconciliationClient {
                 "native opening cash differs from brokerage cash"
             );
 
-            if let Some(scope) = &self.production_order_scope {
-                anyhow::ensure!(
-                    scope.iter().all(|id| cache.instrument(id).is_some()),
-                    "production order instruments were not registered before reconciliation"
-                );
-            }
+            anyhow::ensure!(
+                self.missing_spot_instruments(mode, owner.journal())?
+                    .is_empty(),
+                "order instruments were not registered before reconciliation"
+            );
         }
         anyhow::ensure!(
             cash.total.as_decimal() == Decimal::try_from_i128_with_scale(history.cash_nanos, 9)?,
@@ -4240,6 +4292,89 @@ mod tests {
         ));
         drop(submit);
         assert!(!submission_covers_query(&pending, account, &query, &order));
+    }
+
+    #[rstest]
+    fn restored_spot_inventory_publishes_only_missing_in_scope_definitions(
+        #[values(false, true)] production: bool,
+    ) {
+        use nautilus_common::{cache::Cache, clock::VirtualClock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restore.jsonl");
+        let (share, terms) = crate::orders::tests::fixture();
+        let first = share.manifest.mapping.instrument;
+        let mut fund = share.clone();
+        let second = InstrumentId::from("FUND.MOEX");
+        fund.manifest.mapping.instrument = second;
+        fund.manifest.mapping.uid = "fund".into();
+        fund.manifest.position_uid = "fund-position".into();
+        fund.manifest.family = InstrumentFamily::Fund;
+        fund.manifest.ticker = "FUND".into();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(spot_instrument(&share, Currency::RUB(), None).unwrap())
+            .unwrap();
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![share, fund],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+        };
+        drop(OrderJournal::create_scoped(&path, "account", production.then_some(first)).unwrap());
+        let client = ClientId::from("TBANK");
+        let mut adapter = if production {
+            let owner = SandboxOrderClient::reopen_production(
+                &path,
+                "account",
+                config.reconciliation.token.clone(),
+                1,
+                first,
+                None,
+            )
+            .unwrap();
+            TBankReconciliationClient::from_owner(client, &config.reconciliation, owner).unwrap()
+        } else {
+            TBankReconciliationClient::new(client, &config.reconciliation).unwrap()
+        }
+        .with_sandbox(
+            &config,
+            TraderId::from("TESTER-001"),
+            CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        )
+        .unwrap();
+
+        let owner = Arc::clone(adapter.owner().unwrap());
+        let owner = owner.try_lock().unwrap();
+        let pending = |adapter: &TBankReconciliationClient| {
+            adapter.missing_spot_instruments(adapter.sandbox.as_ref().unwrap(), owner.journal())
+        };
+
+        if production {
+            adapter.production_order_scope = Some(HashSet::from([first]));
+            assert!(pending(&adapter).unwrap().is_empty());
+            adapter.production_order_scope = Some(HashSet::from([second]));
+        }
+        let mut missing = pending(&adapter).unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id(), second);
+        cache
+            .borrow_mut()
+            .add_instrument(missing.pop().unwrap())
+            .unwrap();
+        assert!(pending(&adapter).unwrap().is_empty());
+
+        // The journal anchor is still required when production order scope moves.
+        adapter.instruments[0].manifest.mapping.lot_size += 1;
+        assert!(pending(&adapter).is_err());
     }
 
     #[rstest]

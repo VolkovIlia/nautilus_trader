@@ -178,6 +178,15 @@ impl TBankReconciliationClient {
         let pages = self.max_pages;
         let inner = Arc::clone(self.owner()?);
         let sender = try_get_exec_event_sender().context("execution event sender unavailable")?;
+
+        if !list && !bracket_entry && admission.release_id.is_none() {
+            inner.try_lock()?.journal().retain_admission(
+                &*mode.cache.try_borrow()?,
+                self.id,
+                cmd,
+                instruments[instrument_index].manifest.family,
+            )?;
+        }
         let cancel = self.tasks.cancellation_token();
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         *self.submissions.borrow_mut() = commands.iter().map(Arc::downgrade).collect();
@@ -599,6 +608,199 @@ mod tests {
         recovery::{self, RecoveryFeeEvidence},
         tbank::Environment,
     };
+
+    #[rstest::rstest]
+    fn standalone_cash_admission_recovers_only_the_original_route(
+        #[values(
+            InstrumentFamily::Share,
+            InstrumentFamily::Fund,
+            InstrumentFamily::Bond
+        )]
+        family: InstrumentFamily,
+        #[values(false, true)] production: bool,
+        #[values(false, true)] reduction: bool,
+        #[values("original", "price", "position")] change: &str,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            identifiers::PositionId,
+            orders::OrderTestBuilder,
+        };
+
+        let (mut verified, terms) = if family == InstrumentFamily::Bond {
+            crate::orders::tests::bond_fixture()
+        } else {
+            fixture()
+        };
+        verified.manifest.family = family;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let journal = recovery::tests::working_journal(&path, production);
+        let client = ClientId::from("TBANK");
+        let id = ClientOrderId::from("admission");
+        let target = reduction.then(|| PositionId::from("TARGET"));
+        let init = UUID4::new();
+        let build = |price| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(terms.instrument)
+                .client_order_id(id)
+                .init_id(init)
+                .side(if reduction {
+                    OrderSide::Sell
+                } else {
+                    OrderSide::Buy
+                })
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(20))
+                .price(Price::from(price))
+                .reduce_only(reduction)
+                .build()
+        };
+        let order = build("100.00");
+        let trader = order.trader_id();
+        let mut cmd = SubmitOrder::from_order(
+            &order,
+            trader,
+            Some(client),
+            target,
+            UUID4::new(),
+            11.into(),
+        );
+        let mut cache = Cache::default();
+        cache.add_order(order, target, Some(client), true).unwrap();
+        cmd.position_id = None;
+        cmd.order_init.reduce_only = false;
+        journal
+            .retain_admission(&cache, client, &cmd, family)
+            .unwrap();
+        assert!(
+            journal
+                .retain_admission(&cache, client, &cmd, family)
+                .is_err()
+        );
+        assert!(journal.requests().is_empty());
+        drop(journal);
+
+        let order = build(if change == "price" {
+            "100.05"
+        } else {
+            "100.00"
+        });
+        let route = if change == "position" {
+            Some(PositionId::from("OTHER"))
+        } else {
+            target
+        };
+        let mut cache = Cache::default();
+        cache.add_order(order, route, Some(client), true).unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+        };
+        let owner = recovery::tests::reopen_working(&path, production, cmd.strategy_id, 1);
+        let adapter = TBankReconciliationClient::from_owner(client, &config.reconciliation, owner)
+            .unwrap()
+            .with_sandbox(
+                &config,
+                trader,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+            )
+            .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for _ in 0..2 {
+            let result = engine.recover_retained_order_terminal(client, &[]);
+            assert_eq!(result.is_ok(), change == "original", "{result:?}");
+            let order = cache.borrow().try_order_owned(&id).unwrap();
+            if change == "original" {
+                assert_eq!(order.status(), OrderStatus::Denied);
+                assert_eq!(order.events_ref().len(), 2);
+                let OrderEventAny::Denied(event) = order.events_ref()[1] else {
+                    panic!("expected local denial");
+                };
+                assert_eq!(event.causation_id, Some(init));
+            } else {
+                assert_eq!(order.status(), OrderStatus::Initialized);
+                assert_eq!(order.events_ref().len(), 1);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn standalone_admission_matches_original_native_economics(
+        #[values(false, true)] production: bool,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+        };
+
+        let (item, terms) = fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("intent.jsonl");
+        let mut journal = recovery::tests::working_journal(&path, production);
+        let client = ClientId::from("TBANK");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.00"))
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        let mut cache = Cache::default();
+        cache.add_order(order, None, Some(client), true).unwrap();
+        journal
+            .retain_admission(&cache, client, &cmd, item.manifest.family)
+            .unwrap();
+
+        for (price, quantity) in [("100.05", 20), ("100.00", 10), ("100.00", 20)] {
+            let mut wire = cmd.clone();
+            wire.order_init.price = Some(Price::from(price));
+            wire.order_init.quantity = Quantity::from(quantity);
+            let mut intent =
+                PreparedOrder::from_command("account", &wire, &item, &terms, 11.into(), 5).unwrap();
+            intent.initial_submission_event(
+                &wire,
+                recovery::tests::working_account(production),
+                None,
+                12.into(),
+            );
+
+            if price == "100.00" && quantity == 20 {
+                journal.admit_submit(intent).unwrap();
+            } else {
+                assert!(journal.admit_submit(intent).is_err());
+                assert!(journal.requests().is_empty());
+                assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
+            }
+        }
+        drop(journal);
+        let reopened =
+            OrderJournal::reopen_scoped(&path, "account", production.then_some(terms.instrument))
+                .unwrap();
+        assert!(reopened.undispatched_queue().unwrap().is_empty());
+        assert_eq!(reopened.pending(), vec![cmd.command_id]);
+    }
 
     #[rstest::rstest]
     fn cash_list_restores_only_dispatched_limits_after_restart(

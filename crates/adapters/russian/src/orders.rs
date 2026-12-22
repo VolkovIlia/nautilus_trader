@@ -355,6 +355,16 @@ impl OrderInstruction {
         }
     }
 
+    pub(crate) fn from_native(kind: OrderType, tif: TimeInForce) -> anyhow::Result<Self> {
+        Ok(match (kind, tif) {
+            (OrderType::Market, TimeInForce::Day) => Self::Market,
+            (OrderType::Limit, TimeInForce::Day) => Self::LimitDay,
+            (OrderType::Limit, TimeInForce::Ioc) => Self::LimitIoc,
+            (OrderType::Limit, TimeInForce::Fok) => Self::LimitFok,
+            _ => anyhow::bail!("unsupported native order type/time in force"),
+        })
+    }
+
     pub(crate) const fn native_type(self) -> (OrderType, TimeInForce) {
         match self {
             Self::Market => (OrderType::Market, TimeInForce::Day),
@@ -787,13 +797,7 @@ impl PreparedOrder {
                 && init.exec_spawn_id.is_none(),
             "unsupported native order instructions"
         );
-        let instruction = match (init.order_type, init.time_in_force) {
-            (OrderType::Market, TimeInForce::Day) => OrderInstruction::Market,
-            (OrderType::Limit, TimeInForce::Day) => OrderInstruction::LimitDay,
-            (OrderType::Limit, TimeInForce::Ioc) => OrderInstruction::LimitIoc,
-            (OrderType::Limit, TimeInForce::Fok) => OrderInstruction::LimitFok,
-            _ => anyhow::bail!("unsupported native order type/time in force"),
-        };
+        let instruction = OrderInstruction::from_native(init.order_type, init.time_in_force)?;
         Self::prepare(
             account,
             command.command_id,

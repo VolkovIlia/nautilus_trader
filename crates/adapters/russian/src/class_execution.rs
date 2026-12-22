@@ -1912,37 +1912,7 @@ impl ExecutionClient for ClassExecutionClient {
         let mut orders = Vec::new();
 
         for row in receipts {
-            let order = cache.try_order_owned(&row.id)?;
-            anyhow::ensure!(
-                row.client == self.id
-                    && row.trader == self.trader
-                    && cache.client_id(&row.id) == Some(&self.id)
-                    && order.init_id() == row.init
-                    && order.trader_id() == row.trader
-                    && order.strategy_id() == row.strategy
-                    && order.instrument_id() == row.instrument
-                    && (order.order_type(), order.time_in_force())
-                        == row
-                            .delivery
-                            .unwrap_or(OrderInstruction::LimitIoc)
-                            .native_type()
-                    && !order.is_reduce_only()
-                    && cache.position_id(&row.id).is_none(),
-                "queued order differs from original native order"
-            );
-
-            if order.status() != OrderStatus::Denied {
-                let listing = self.scope.listing(row.instrument)?;
-                anyhow::ensure!(
-                    if row.delivery.is_some() {
-                        listing.manifest.family == InstrumentFamily::Currency
-                    } else {
-                        self.client.environment() == Environment::Sandbox
-                            && self.scope.is_derivative()
-                    },
-                    "queued order outside original execution class"
-                );
-            }
+            row.verify_native(&cache, self.id, self.trader, self.scope.instruments())?;
             orders.push((row.id, row.init));
         }
         Ok(orders)
