@@ -2021,7 +2021,8 @@ impl SandboxOrderClient {
             "active recovery requires retained active orders"
         );
         anyhow::ensure!(
-            self.active_requests().await? == active,
+            crate::reconciliation::active_cash_requests(&self.client, &self.journal).await?
+                == active,
             "active broker recovery inventory differs"
         );
         self.verify_no_stops().await?;
@@ -2055,7 +2056,8 @@ impl SandboxOrderClient {
             );
         }
         anyhow::ensure!(
-            self.active_requests().await? == active,
+            crate::reconciliation::active_cash_requests(&self.client, &self.journal).await?
+                == active,
             "active broker inventory changed during recovery"
         );
         self.verify_no_stops().await?;

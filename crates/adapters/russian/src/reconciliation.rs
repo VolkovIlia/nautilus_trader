@@ -4,11 +4,12 @@
 use std::collections::HashSet;
 
 use anyhow::Context;
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    order_journal::OrderJournal,
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     provider::VerifiedInstrument,
     reports::MatchedCosts,
@@ -328,11 +329,27 @@ fn operations_rpc(environment: crate::tbank::Environment) -> (&'static str, &'st
     }
 }
 
-/// Query active orders and verify the broker's complete active inventory
-/// against retained original request IDs, before a bulk report is returned.
+/// Query active request identities, including orders awaiting acknowledgement.
 pub(crate) async fn active_requests(
     client: &TBankClient,
     account: &str,
+) -> anyhow::Result<HashSet<String>> {
+    query_active_requests(client, account, None).await
+}
+
+/// During wallet recovery each working request has already been queried
+/// individually. Check the broker list against those observations too.
+pub(crate) async fn active_cash_requests(
+    client: &TBankClient,
+    journal: &OrderJournal,
+) -> anyhow::Result<HashSet<String>> {
+    query_active_requests(client, journal.account(), Some(journal)).await
+}
+
+async fn query_active_requests(
+    client: &TBankClient,
+    account: &str,
+    journal: Option<&OrderJournal>,
 ) -> anyhow::Result<HashSet<String>> {
     let (service, method) = match client.environment() {
         crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxOrders"),
@@ -341,6 +358,14 @@ pub(crate) async fn active_requests(
     let raw = client
         .post(service, method, json!({"accountId":account}))
         .await?;
+    decode_active_requests(&raw, journal, get_atomic_clock_realtime().get_time_ns())
+}
+
+fn decode_active_requests(
+    raw: &Value,
+    journal: Option<&OrderJournal>,
+    at: UnixNanos,
+) -> anyhow::Result<HashSet<String>> {
     let rows = raw.get("orders").and_then(Value::as_array);
     // Protobuf JSON omits empty repeated fields. A non-object is not a valid empty response.
     anyhow::ensure!(
@@ -348,6 +373,7 @@ pub(crate) async fn active_requests(
         "invalid active order inventory"
     );
     let mut ids = HashSet::new();
+    let mut venues = HashSet::new();
 
     if let Some(rows) = rows {
         for row in rows {
@@ -359,6 +385,30 @@ pub(crate) async fn active_requests(
                 !id.is_empty() && ids.insert(id.to_owned()),
                 "duplicate active request"
             );
+
+            if let Some(journal) = journal {
+                let request = id
+                    .parse::<UUID4>()
+                    .map_err(|_| anyhow::anyhow!("invalid active cash request ID"))?;
+                let order = journal
+                    .order(request)
+                    .context("unknown active cash order")?;
+                let prior = journal
+                    .latest(request)
+                    .context("unconfirmed active cash order")?;
+                // Bond price and fee conventions use a dedicated recovery path.
+                if order.production_bond_nominal().is_some() {
+                    continue;
+                }
+                let listed = BrokerOrderObservation::decode(order, row.clone(), at)?;
+                anyhow::ensure!(
+                    !listed.status.is_terminal()
+                        && venues.insert(listed.venue_order_id.clone())
+                        && crate::class_recovery::same_working_order(prior, &listed),
+                    "active cash list differs from individual broker state"
+                );
+                listed.follows(prior)?;
+            }
         }
     }
     Ok(ids)
@@ -367,6 +417,69 @@ pub(crate) async fn active_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn active_cash_list_checks_both_working_orders(
+        #[values(false, true)] production: bool,
+        #[values(false, true)] fund: bool,
+    ) {
+        use crate::{
+            provider::InstrumentFamily,
+            recovery::tests::{working_journal, working_pair_for},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let mut journal = working_journal(&path, production);
+        let family = if fund {
+            InstrumentFamily::Fund
+        } else {
+            InstrumentFamily::Share
+        };
+        let pair = working_pair_for(&mut journal, true, false, family);
+        let rows: Vec<_> = pair.snapshots.iter().map(|(id, _)| {
+            let order = journal.order(*id).unwrap();
+            let obs = journal.latest(*id).unwrap();
+            json!({
+                "orderId":obs.venue_order_id, "orderRequestId":id.to_string(),
+                "instrumentUid":order.uid(), "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+                "lotsRequested":"2","lotsExecuted":"0","direction":"ORDER_DIRECTION_BUY",
+                "orderType":"ORDER_TYPE_LIMIT", "orderDate":"1970-01-01T00:00:00.000000012Z",
+                "initialSecurityPrice":{"currency":"rub","units":"100","nano":250_000_000}
+            })
+        }).collect();
+        let raw = json!({"orders":[rows[1],rows[0]]});
+        let check = |value: &Value| decode_active_requests(value, Some(&journal), 14.into());
+        assert_eq!(check(&raw).unwrap().len(), 2);
+        let before = std::fs::read(&path).unwrap();
+
+        for (field, value) in [
+            ("orderId", rows[1]["orderId"].clone()),
+            ("orderRequestId", rows[1]["orderRequestId"].clone()),
+            ("instrumentUid", rows[1]["instrumentUid"].clone()),
+            ("lotsRequested", json!("1")),
+            ("direction", json!("ORDER_DIRECTION_SELL")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_OR_KILL")),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_CANCELLED"),
+            ),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"rub","units":"100","nano":250_000_001}),
+            ),
+        ] {
+            let mut changed = raw.clone();
+            changed["orders"][1][field] = value;
+            assert!(check(&changed).is_err(), "{field}");
+        }
+        let mut partial = raw;
+        partial["orders"][1]["executionReportStatus"] =
+            json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        partial["orders"][1]["lotsExecuted"] = json!("1");
+        assert!(check(&partial).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 
     #[rstest::rstest]
     #[case("1970-01-01T00:00:00.000000001Z", false)]

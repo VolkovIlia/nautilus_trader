@@ -1631,8 +1631,14 @@ not limit broker response time. Cancellation can arrive before the account
 event that releases funds. Wait for the reported balance before reusing them.
 
 The recovery timer, native account query and restart reconciliation verify each retained request,
-its venue identity, execution facts, positions and wallet. The account
-reports a single RUB block. Its amount must cover the sum of remaining buy
+its venue identity, execution facts, positions and wallet. During cash
+recovery, both active order lists bracketing the wallet reads must agree
+with individual share and fund order states. The checks include venue ID,
+side, quantity, unfilled DAY price, executions, commission and order date.
+A discrepancy blocks admission. List rows never advance the journal or
+supply fills. Cancellation remains independently available.
+
+The account reports a single RUB block. Its amount must cover the sum of remaining buy
 limit notionals. An excess stays blocked without being assigned to an order
 or recorded as commission. Sell blocks must match retained units by security.
 A new buy requires a broker price estimate including commission within free
