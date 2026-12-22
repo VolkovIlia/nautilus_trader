@@ -5,6 +5,88 @@ use crate::execution_client::{
     TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig,
 };
 
+pub(crate) enum ObserverOrderQuery<'a> {
+    Single(&'a GenerateOrderStatusReport),
+    Batch(&'a GenerateOrderStatusReports),
+}
+
+impl ClassScope {
+    // Refresh under the same journal lock as the live client. Historical
+    // queries must never establish a baseline or advance the observer ledger.
+    pub(super) async fn observer_order_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        query: ObserverOrderQuery<'_>,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let journal = owner.journal();
+        self.check_derivative_journal(journal)?;
+        let prior = journal
+            .rest_spot_baseline()
+            .context("verified opening history missing")?;
+        let (observed, selected) = match query {
+            ObserverOrderQuery::Single(cmd) => {
+                let (execution, _) = journal
+                    .opening_order(cmd)?
+                    .context("order not in verified opening history")?;
+                (None, HashSet::from([execution.operation_id.as_str()]))
+            }
+            ObserverOrderQuery::Batch(cmd) => {
+                if let Some(id) = cmd.instrument_id {
+                    self.listing(id)?;
+                }
+                let (at, ids) = journal.opening_order_scope(cmd)?;
+                (Some(at), ids)
+            }
+        };
+
+        if selected.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (client, _) = owner.private_transport();
+        let mut scope = self.clone();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                scope.refresh_listings(&client).await?;
+                let (current, cut, mut reports) = scope
+                    .verified_observer_opening(&client, owner, &selected)
+                    .await?;
+
+                if let Some(state) = retained {
+                    cut.verify_evidence(state)?;
+                }
+
+                if prior.contract_postings.is_some() {
+                    prior.contract_cash_update(&current)?;
+                } else {
+                    prior.verify_replay(&current)?;
+                    anyhow::ensure!(
+                        prior.orders == current.orders,
+                        "opening order identities changed"
+                    );
+                }
+
+                if let Some(at) = observed {
+                    for report in &mut reports {
+                        anyhow::ensure!(
+                            report.ts_accepted <= at && at <= report.ts_init,
+                            "invalid opening observation interval"
+                        );
+                        report.ts_last = at;
+                    }
+                    reports.sort_unstable_by_key(|row| {
+                        (row.ts_accepted, row.instrument_id, row.venue_order_id)
+                    });
+                }
+                Ok(reports)
+            }),
+        )
+        .await
+        .context("observer order query timed out")?
+    }
+}
+
 impl ClassScope {
     pub(super) fn check_retained_derivative(
         &self,
@@ -209,11 +291,20 @@ impl TBankProductionExecutionConfig {
         Ok(owner)
     }
 
-    /// Establish a verified securities or contract opening for a read-only observer.
+    pub(crate) async fn observer_order_reports(
+        &self,
+        query: ObserverOrderQuery<'_>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+        scope.observer_order_reports(&owner, query, None).await
+    }
+
+    /// Establish a verified securities and contract opening for a read-only observer.
     /// The scoped journal retains the baseline for subsequent native starts.
     ///
     /// # Errors
-    /// Returns an error if trades span securities and contracts, orders are active, evidence is incomplete
+    /// Returns an error if orders are active, evidence is incomplete
     /// or the positions, cash, commissions or opening identities disagree.
     pub async fn reconcile_opening_fills(&self) -> anyhow::Result<Vec<FillReport>> {
         let mut scope = self.derivative_scope()?;
@@ -435,6 +526,38 @@ mod tests {
                 .contains("read-only")
         );
         drop(client);
+        let single = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            10.into(),
+            Some(instrument),
+            None,
+            Some(VenueOrderId::from("unknown")),
+            None,
+            None,
+        );
+        let batch = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            10.into(),
+            false,
+            Some(instrument),
+            None,
+            None,
+            None,
+            None,
+        );
+
+        for error in [
+            config
+                .opening_order_status_report(&single)
+                .await
+                .unwrap_err(),
+            config
+                .opening_order_status_reports(&batch)
+                .await
+                .unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "verified opening history missing");
+        }
         let (profile, _, _) = crate::production_risk::tests::setup();
         assert!(create(config.clone().with_risk(profile).as_ref()).is_err());
         config.reconciliation.broker_account = "other".into();

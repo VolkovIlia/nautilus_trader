@@ -238,6 +238,24 @@ impl ClassScope {
         client: &TBankClient,
         owner: &mut SandboxOrderClient,
     ) -> anyhow::Result<Vec<FillReport>> {
+        let (history, cut, _) = self
+            .verified_observer_opening(client, owner, &HashSet::new())
+            .await?;
+        let fills = cut
+            .opening
+            .into_iter()
+            .map(ExecutionFillFact::into_final_report)
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        owner.retain_observer_opening(history)?;
+        Ok(fills)
+    }
+
+    pub(crate) async fn verified_observer_opening(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        report_ids: &HashSet<&str>,
+    ) -> anyhow::Result<(ReconciledSpotHistory, ClassCut, Vec<OrderStatusReport>)> {
         let started_at = clock();
         self.check_derivative_journal(owner.journal())?;
         anyhow::ensure!(
@@ -249,7 +267,7 @@ impl ClassScope {
             owner.active_requests().await?.is_empty(),
             "active orders prevent observer opening"
         );
-        let (history, inventory) = {
+        let (history, inventory, reports) = {
             let account = owner.journal().account();
             let access = client.account_access(account).await?;
             let opened = access
@@ -259,10 +277,10 @@ impl ClassScope {
             let inventory = client
                 .account_observation(account, self.instruments())
                 .await?;
-            let (history, _) = client
-                .read_contract_history(&scope, self.max_pages, None)
+            let (history, _, reports) = client
+                .read_contract_orders(&scope, self.max_pages, None, report_ids)
                 .await?;
-            (history, inventory)
+            (history, inventory, reports)
         };
         owner.journal().verify_spot_income(&history)?;
         owner.verify_no_stops().await?;
@@ -291,13 +309,7 @@ impl ClassScope {
         owner
             .journal()
             .preserve_contract_opening_time(&mut cut.opening);
-        let fills = cut
-            .opening
-            .into_iter()
-            .map(ExecutionFillFact::into_final_report)
-            .collect::<anyhow::Result<Vec<_>>>()?;
-        owner.retain_observer_opening(history)?;
-        Ok(fills)
+        Ok((history, cut, reports))
     }
 
     pub(super) async fn production_derivative_cut(

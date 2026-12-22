@@ -4613,6 +4613,25 @@ LiveNode verifies the opening again at startup and reconstructs account-scoped
 external positions. Opening fills are available through fill queries and
 are excluded from the current mass report to avoid applying them twice.
 Subsequent observations check the retained ledger against broker operations.
+
+The read-only production client supports `generate_order_status_report` and
+`generate_order_status_reports` for executed opening orders. With the node
+stopped, use the same Rust and Python configuration methods as for cash
+accounts, `opening_order_status_report` and `opening_order_status_reports`.
+Queries require a verified opening and leave the journal unchanged.
+The batch selects the original opening observation, including both time
+bounds. A later clearing does not move that observation. An open-only
+query verifies the account is quiet and excludes terminal history.
+
+The observer checks the operation quantity, order stages, exact trade
+prices and commissions, then reconciles the wallet and positions.
+Futures limits require exchange points and option limits require RUB.
+Both must follow the contract tick. A canceled IOC retains its full
+requested quantity and actual filled quantity. A missing limit duration
+or inconsistent status fails the entire selected batch. An instrument
+filter restricts the orders requiring complete status fields. All trades
+still participate in the account reconciliation.
+
 For a securities opening, nonzero variation margin or collateral prevents
 recovery. Confirmed transfers, dividends and reported bond valuations travel
 with the account state.

@@ -3467,15 +3467,19 @@ impl TBankProductionExecutionConfig {
             .market_data_config(crate::tbank::Environment::Production, bars)
     }
 
-    /// Shares and funds in order scope. Admission still requires all risk checks.
-    #[must_use]
-    pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
-        if self.reconciliation.instruments.iter().any(|item| {
+    fn observes_derivatives(&self) -> bool {
+        self.reconciliation.instruments.iter().any(|item| {
             matches!(
                 item.manifest.family,
                 InstrumentFamily::Future | InstrumentFamily::Option
             )
-        }) {
+        })
+    }
+
+    /// Shares and funds in order scope. Admission still requires all risk checks.
+    #[must_use]
+    pub fn equity_order_scope(&self) -> Vec<InstrumentId> {
+        if self.observes_derivatives() {
             return Vec::new();
         }
         self.reconciliation
@@ -3492,6 +3496,13 @@ impl TBankProductionExecutionConfig {
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<OrderStatusReport> {
+        if self.observes_derivatives() {
+            return self
+                .observer_order_reports(crate::class_execution::ObserverOrderQuery::Single(cmd))
+                .await?
+                .pop()
+                .context("missing opening order report");
+        }
         let config = &self.reconciliation;
         let owner = SandboxOrderClient::reopen_production(
             &config.journal_path,
@@ -3514,6 +3525,11 @@ impl TBankProductionExecutionConfig {
         &self,
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        if self.observes_derivatives() {
+            return self
+                .observer_order_reports(crate::class_execution::ObserverOrderQuery::Batch(cmd))
+                .await;
+        }
         let config = &self.reconciliation;
         let owner = SandboxOrderClient::reopen_production(
             &config.journal_path,

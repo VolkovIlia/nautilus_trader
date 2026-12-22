@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::Context;
 use async_trait::async_trait;
+pub(crate) use derivative::ObserverOrderQuery;
 use nautilus_common::{
     cache::{Cache, CacheView},
     clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
@@ -2126,10 +2127,16 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        anyhow::ensure!(
-            !self.observes_production_derivative(),
-            "derivative order history unavailable"
-        );
+
+        if self.observes_production_derivative() {
+            let owner = self.owner()?.lock().await;
+            let retained = self.get_account().and_then(|account| account.last_event());
+            return Ok(self
+                .scope
+                .observer_order_reports(&owner, ObserverOrderQuery::Single(cmd), retained.as_ref())
+                .await?
+                .pop());
+        }
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
         let mut owner = self.owner()?.lock().await;
         if self.client.environment() == Environment::Production
@@ -2167,10 +2174,19 @@ impl ExecutionClient for ClassExecutionClient {
                 self.cut().await?;
                 return Ok(Vec::new());
             }
-            anyhow::ensure!(
-                !self.observes_production_derivative(),
-                "derivative order history unavailable"
-            );
+
+            if self.observes_production_derivative() {
+                let owner = self.owner()?.lock().await;
+                let retained = self.get_account().and_then(|account| account.last_event());
+                return self
+                    .scope
+                    .observer_order_reports(
+                        &owner,
+                        ObserverOrderQuery::Batch(cmd),
+                        retained.as_ref(),
+                    )
+                    .await;
+            }
             let mut owner = self.owner()?.lock().await;
             self.cut_with_owner(&mut owner).await?;
             let mut result = owner.journal().retained_order_status_reports(cmd)?;

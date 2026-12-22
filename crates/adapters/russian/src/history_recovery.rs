@@ -1363,7 +1363,13 @@ pub(crate) fn opening_order_report(
 
     if order.order_type == OrderType::Limit {
         let wire = Money::deserialize(&state["initialSecurityPrice"])?;
-        let nanos = if execution.bond_cash.is_some() {
+        let nanos = if verified.manifest.family == InstrumentFamily::Future {
+            anyhow::ensure!(
+                wire.currency.eq_ignore_ascii_case("pt."),
+                "missing futures point limit"
+            );
+            wire.value.decimal()?.mantissa()
+        } else if execution.bond_cash.is_some() {
             if wire.currency.eq_ignore_ascii_case("pt.") {
                 wire.value.decimal()?.mantissa()
             } else {
@@ -1587,6 +1593,40 @@ impl ContractHistory<'_> {
             "order predates account opening"
         );
         Ok(placed)
+    }
+
+    pub(crate) fn order_report(
+        &self,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        row: &Value,
+        state: &Value,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let item = self.listing(execution)?;
+        let units = integer(&row["quantity"])?;
+        let report = opening_order_report(
+            self.account,
+            execution,
+            order,
+            item,
+            state,
+            units,
+            observed_at,
+        )?;
+
+        if let Some(price) = report.price
+            && matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+        {
+            anyhow::ensure!(
+                price.as_decimal().checked_rem(item.min_price_increment) == Some(Decimal::ZERO),
+                "historical derivative limit off tick"
+            );
+        }
+        Ok(report)
     }
 
     pub(crate) fn reports(
@@ -2705,6 +2745,14 @@ mod tests {
         order["stages"] = json!([{"tradeId":"trade","quantity":"1","executionTime":"2026-01-02T10:00:00Z",
             "price":{"currency":currency,"units":"10"}}]);
         let placed = scope.verify(execution, &rows[1], order.clone()).unwrap();
+        check_derivative_order_report(
+            &scope,
+            execution,
+            rows[1].clone(),
+            order.clone(),
+            end,
+            currency,
+        );
         history.orders.insert("buy".into(), placed);
         let fills = scope.reports(&history).unwrap();
         assert_eq!(fills.len(), 1);
@@ -2729,6 +2777,54 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_derivative_order_report(
+        scope: &ContractHistory<'_>,
+        execution: &HistoricalSpotExecution,
+        mut row: Value,
+        mut state: Value,
+        observed: UnixNanos,
+        currency: &str,
+    ) {
+        let read = |row: &Value, state: &Value| {
+            let order = scope.verify(execution, row, state.clone())?;
+            scope.order_report(execution, &order, row, state, observed)
+        };
+        assert!(read(&row, &state).is_err());
+        state["timeInForce"] = json!("TIME_IN_FORCE_FILL_OR_KILL");
+        state["initialSecurityPrice"] = json!({"currency":currency,"units":"11"});
+        let filled = read(&row, &state).unwrap();
+        assert_eq!(filled.order_status, OrderStatus::Filled);
+        assert_eq!(filled.time_in_force, TimeInForce::Fok);
+        assert_eq!(filled.price.unwrap().as_decimal(), Decimal::from(11));
+        assert_eq!(filled.filled_qty.as_decimal(), Decimal::TEN);
+        assert_eq!(filled.filled_qty, filled.quantity);
+        assert_eq!(filled.ts_init, observed);
+        assert_eq!(filled.ts_last, observed);
+        assert_eq!(filled.account_id, scope.account);
+        assert_eq!(filled.venue_order_id.as_str(), "buy");
+        assert_eq!(filled.client_order_id.unwrap().as_str(), "request");
+        state["initialSecurityPrice"]["currency"] =
+            json!(if currency == "rub" { "pt." } else { "rub" });
+        assert!(read(&row, &state).is_err());
+        state["initialSecurityPrice"] = json!({"currency":currency,"units":"11","nano":1});
+        assert!(read(&row, &state).is_err());
+        state["initialSecurityPrice"] = json!({"currency":currency,"units":"9"});
+        assert!(read(&row, &state).is_err());
+        state["initialSecurityPrice"]["units"] = json!("10");
+        state["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        state["lotsRequested"] = json!("2");
+        assert!(read(&row, &state).is_err());
+        row["quantity"] = json!("20");
+        row["quantityRest"] = json!("10");
+        assert!(read(&row, &state).is_err());
+        state["timeInForce"] = json!("TIME_IN_FORCE_FILL_AND_KILL");
+        let partial = read(&row, &state).unwrap();
+        assert_eq!(partial.order_status, OrderStatus::Canceled);
+        assert_eq!(partial.time_in_force, TimeInForce::Ioc);
+        assert_eq!(partial.quantity.as_decimal(), Decimal::from(20));
+        assert_eq!(partial.filled_qty.as_decimal(), Decimal::TEN);
     }
 
     fn check_mixed_contract_history(

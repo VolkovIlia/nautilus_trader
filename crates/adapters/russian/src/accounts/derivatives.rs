@@ -3,7 +3,9 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_core::{Params, UUID4};
-use nautilus_model::{enums::AccountType, events::AccountState, financial::TermsBook};
+use nautilus_model::{
+    enums::AccountType, events::AccountState, financial::TermsBook, reports::OrderStatusReport,
+};
 
 use super::*;
 
@@ -317,6 +319,23 @@ impl TBankClient {
         max_pages: usize,
         selected: Option<&VerifiedInstrument>,
     ) -> anyhow::Result<(history_recovery::ReconciledSpotHistory, UnixNanos)> {
+        let (history, end, _) = self
+            .read_contract_orders(scope, max_pages, selected, &HashSet::new())
+            .await?;
+        Ok((history, end))
+    }
+
+    pub(crate) async fn read_contract_orders(
+        &self,
+        scope: &history_recovery::ContractHistory<'_>,
+        max_pages: usize,
+        selected: Option<&VerifiedInstrument>,
+        report_ids: &HashSet<&str>,
+    ) -> anyhow::Result<(
+        history_recovery::ReconciledSpotHistory,
+        UnixNanos,
+        Vec<OrderStatusReport>,
+    )> {
         let account = scope.account.get_issuers_id();
         let read = |through| async move {
             let rows =
@@ -332,13 +351,22 @@ impl TBankClient {
         let operations = read(at).await?;
         let mut history = scope.replay(at, operations.values().cloned().collect())?;
 
+        let mut reports = Vec::with_capacity(report_ids.len());
+
         for execution in &history.executions {
             let query = execution.order_query(account, self.environment())?;
             let raw = self.order_state(query).await?;
             let row = operations
                 .get(&execution.operation_id)
                 .context("missing derivative operation")?;
+            let state = report_ids
+                .contains(execution.operation_id.as_str())
+                .then(|| raw.clone());
             let order = scope.verify(execution, row, raw)?;
+
+            if let Some(state) = state {
+                reports.push(scope.order_report(execution, &order, row, &state, now())?);
+            }
             history.orders.insert(execution.operation_id.clone(), order);
         }
         let end = now();
@@ -346,7 +374,11 @@ impl TBankClient {
             at <= end && operations == read(end).await?,
             "derivative operations changed during recovery"
         );
-        Ok((history, end))
+        anyhow::ensure!(
+            reports.len() == report_ids.len(),
+            "missing selected historical order"
+        );
+        Ok((history, end, reports))
     }
 
     /// Recover futures and option fills from account opening without a local journal.
