@@ -3125,6 +3125,146 @@ mod tests {
     }
 
     #[rstest]
+    #[case::futures(true, true)]
+    #[case::options(false, false)]
+    #[case::future_option(true, false)]
+    #[case::option_future(false, true)]
+    fn derivative_settlement_batch_replays_per_contract(#[case] first: bool, #[case] second: bool) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+
+        use crate::{execution_client::TBankReconciliationConfig, orders::tests::bond_fixture};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut instruments = Vec::new();
+        let mut terms = Vec::new();
+        let mut rows = Vec::new();
+        let mut proofs = Vec::new();
+
+        for (code, future) in [("A", first), ("B", second)] {
+            let (mut item, mut dated) = bond_fixture();
+            let (currency, payment) = if future {
+                item.manifest.family = InstrumentFamily::Future;
+                dated.money.quotation = QuoteConvention::Points {
+                    tick_value: Decimal::new(25, 2),
+                };
+                ("pt.", -250_i64)
+            } else {
+                item.manifest.family = InstrumentFamily::Option;
+                dated.money.quotation = QuoteConvention::CurrencyPerUnit;
+                ("rub", -10)
+            };
+            dated.instrument = format!("{code}.MOEX").parse().unwrap();
+            item.manifest.mapping.instrument = dated.instrument;
+            item.manifest.mapping.uid = code.into();
+            item.manifest.position_uid = format!("position-{code}");
+            item.terms_id = code.into();
+            dated.id = item.terms_id.clone();
+            let request = UUID4::new();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(code),
+                &item,
+                &dated,
+                OrderSide::Buy,
+                OrderInstruction::LimitIoc,
+                Decimal::ONE,
+                Some(Decimal::from(11)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let obs = BrokerOrderObservation::decode(&order, json!({
+                "orderId":code,"orderRequestId":request.to_string(),"instrumentUid":code,
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsRequested":"1",
+                "lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "executedCommission":{"currency":"rub","units":"0"}
+            }),20.into()).unwrap();
+            journal.admit_submit(order).unwrap();
+            journal
+                .observe_with_ioc_total(obs, Some(-i128::from(payment) * 1_000_000_000))
+                .unwrap();
+            let row = json!({
+                "id":code,"brokerAccountId":"account","instrumentUid":code,"positionUid":item.manifest.position_uid,
+                "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+                "quantity":"1","quantityDone":"1","quantityRest":"0",
+                "commission":{"currency":"rub","units":"0"},"payment":{"currency":"rub","units":payment.to_string()},
+                "tradesInfo":{"trades":[{"num":"42","quantity":"1",
+                    "date":"1970-01-01T00:00:00.000000013Z","price":{"currency":currency,"units":"10"}}]}
+            });
+            proofs.push((
+                request,
+                reports::SandboxSettlementEvidence::new(&item, &dated, row.clone(), None).unwrap(),
+            ));
+            rows.push(row);
+            instruments.push(item);
+            terms.push(dated);
+        }
+        let before = std::fs::read(&path).unwrap();
+
+        for different_venue in [true, false] {
+            let mut item = instruments[1].clone();
+            let mut dated = terms[1].clone();
+
+            if different_venue {
+                dated.instrument = "B.OTHER".parse().unwrap();
+                item.manifest.mapping.instrument = dated.instrument;
+            } else {
+                item.manifest.family = InstrumentFamily::Currency;
+            }
+            let foreign =
+                reports::SandboxSettlementEvidence::new(&item, &dated, rows[1].clone(), None)
+                    .unwrap();
+            assert!(!proofs[0].1.shares_scope(&foreign));
+            assert!(!foreign.shares_scope(&proofs[0].1));
+        }
+        let mut invalid = proofs.clone();
+        let mut conflict = rows[1].clone();
+        conflict["payment"]["nano"] = json!(-1);
+        invalid[1].1 =
+            reports::SandboxSettlementEvidence::new(&instruments[1], &terms[1], conflict, None)
+                .unwrap();
+        assert!(journal.retain_sandbox_settlements(invalid).is_err());
+        drop(journal);
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments,
+            },
+            terms,
+            max_age_ns: 100,
+        };
+        rows.reverse();
+        let fills = config.replay_settled_fills(rows.clone()).unwrap();
+        assert_eq!(fills.len(), 2);
+        assert_ne!(fills[0].instrument_id, fills[1].instrument_id);
+        assert_eq!(fills[0].trade_id, fills[1].trade_id);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        journal.retain_sandbox_settlements(proofs.clone()).unwrap();
+        drop(journal);
+        let after = std::fs::read(&path).unwrap();
+        let record: Value = serde_json::from_slice(&after[before.len()..]).unwrap();
+        assert_eq!(record["SandboxSettlements"].as_array().unwrap().len(), 2);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        journal.retain_sandbox_settlements(proofs).unwrap();
+        drop(journal);
+        let replay = config.replay_settled_fills(rows).unwrap();
+        assert_eq!(replay.len(), fills.len());
+
+        for (original, recovered) in fills.iter().zip(&replay) {
+            assert!(fact(original).same_execution(&fact(recovered)));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+    }
+
+    #[rstest]
     fn sandbox_settlement_batch_is_atomic_on_conflict_and_replay() {
         use nautilus_model::identifiers::ClientOrderId;
 

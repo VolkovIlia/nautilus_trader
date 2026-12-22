@@ -2048,8 +2048,14 @@ impl OrderJournal {
         let mut requests = HashSet::new();
         let mut trades = HashSet::new();
         let mut operations = HashSet::new();
-        let mut instrument = None;
-        let delivery = rows.iter().all(|row| row.evidence.is_delivery());
+
+        if let Some((first, rest)) = rows.split_first() {
+            anyhow::ensure!(
+                rest.iter()
+                    .all(|row| first.evidence.shares_scope(&row.evidence)),
+                "invalid sandbox settlement scope"
+            );
+        }
 
         for row in rows {
             let entry = self
@@ -2060,9 +2066,6 @@ impl OrderJournal {
                 self.production_instrument.is_none()
                     && self.clients.get(&entry.order.client_order_id()) == Some(&row.request_id)
                     && requests.insert(row.request_id)
-                    && (delivery
-                        || *instrument.get_or_insert(entry.order.instrument())
-                            == entry.order.instrument())
                     && entry.settlement.is_none()
                     && entry.costs.is_none(),
                 "invalid sandbox settlement scope"

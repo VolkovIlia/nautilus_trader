@@ -469,8 +469,19 @@ impl SandboxSettlementEvidence {
         })
     }
 
-    pub(crate) fn is_delivery(&self) -> bool {
-        self.family == InstrumentFamily::Currency
+    pub(crate) fn shares_scope(&self, other: &Self) -> bool {
+        use InstrumentFamily::{Currency, Future, Option};
+
+        let instrument = self.terms.instrument;
+        let peer = other.terms.instrument;
+        if instrument == peer {
+            return self.family == other.family;
+        }
+        instrument.venue == peer.venue
+            && matches!(
+                (self.family, other.family),
+                (Currency, Currency) | (Future | Option, Future | Option)
+            )
     }
 
     // Called only after settlement() has decoded and validated every trade.

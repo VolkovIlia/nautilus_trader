@@ -4073,6 +4073,13 @@ restarts and compares it with the signed operation payment, including for
 partially filled cancellations. Futures notional remains separate from cash.
 The native order report continues to use the original limit.
 
+A sandbox restart or settled fill query can recover several previously
+unconfirmed contracts in one broker snapshot. Futures and options on the
+same venue share a settlement batch. Trade numbers are scoped to each
+instrument, while operation and fee IDs must be unique across the account.
+The journal validates the complete batch before appending any new evidence.
+A read-only fill query leaves the journal unchanged.
+
 A local cancellation before admission stops that order and the rest of the
 queue. A failed admission or unresolved dispatch also stops the queue.
 Before accepting a queued IOC the client persists its identity, contract
