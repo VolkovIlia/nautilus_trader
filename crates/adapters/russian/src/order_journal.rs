@@ -9,18 +9,22 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::Path,
+    sync::{Arc, Mutex, Weak},
 };
 
 use anyhow::Context;
 use nautilus_common::messages::execution::{
-    GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+    GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports, SubmitOrder,
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::OrderSide,
     financial::TermsBook,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId,
+        VenueOrderId,
+    },
     reports::{ExecutionFillFact, FillReport, OrderStatusReport},
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +63,7 @@ enum Record {
     ExtendProductionScope {
         instruments: Vec<InstrumentId>,
     },
+    QueuedIoc(QueuedIoc),
     Submit(PreparedOrder),
     ProductionPeerSubmit(PreparedOrder),
     Replace {
@@ -268,14 +273,176 @@ impl FinancialSource {
     }
 }
 
+// A local receipt is not a broker intent. The command can reach the
+// broker only through a matching subsequent Submit record.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueuedIoc {
+    pub client: ClientId,
+    pub trader: TraderId,
+    pub strategy: StrategyId,
+    pub instrument: InstrumentId,
+    pub id: ClientOrderId,
+    pub init: UUID4,
+    command: UUID4,
+}
+
+// The broker task can own the client across network awaits. Serialize only
+// the append and fsync here, preserving one file lock and one size budget.
+struct JournalWriter {
+    file: File,
+    bytes: u64,
+    poisoned: bool,
+    queue_fenced: bool,
+    queued: HashMap<ClientOrderId, QueuedIoc>,
+    submitted: HashSet<ClientOrderId>,
+    requests: HashSet<UUID4>,
+    queued_commands: HashSet<UUID4>,
+    queued_inits: HashSet<UUID4>,
+}
+
+impl JournalWriter {
+    fn check(&self, record: &Record) -> anyhow::Result<()> {
+        match record {
+            Record::QueuedIoc(row) => {
+                anyhow::ensure!(
+                    !self.queue_fenced,
+                    "execution conflict requires reconciliation"
+                );
+                anyhow::ensure!(
+                    !self.submitted.contains(&row.id)
+                        && !self.queued.contains_key(&row.id)
+                        && row.command != row.init
+                        && !self.requests.contains(&row.command)
+                        && !self.queued_commands.contains(&row.command)
+                        && !self.queued_inits.contains(&row.init),
+                    "duplicate queued IOC identity"
+                );
+            }
+            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+                if let Some(row) = self.queued.get(&order.client_order_id()) {
+                    anyhow::ensure!(
+                        order.request_id() == row.command
+                            && order.instrument() == row.instrument
+                            && order.instruction() == crate::orders::OrderInstruction::LimitIoc
+                            && order
+                                .direct_submission()
+                                .is_some_and(|event| event.causation_id == Some(row.init)
+                                    && event.trader_id == row.trader
+                                    && event.strategy_id == row.strategy),
+                        "submission conflicts with queued IOC"
+                    );
+                } else {
+                    self.check_unreserved(order.request_id())?;
+                }
+            }
+            Record::Cancel { request_id, .. } => self.check_unreserved(*request_id)?,
+            Record::Replace { order, .. }
+            | Record::ReduceCashListMember { order, .. }
+            | Record::ReduceBracketEntry { order, .. }
+            | Record::ReduceClassListMember { order, .. }
+            | Record::ReplaceWithPartialPeers { order, .. } => {
+                self.check_unreserved(order.request_id())?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn check_unreserved(&self, id: UUID4) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.queued_commands.contains(&id),
+            "command reserved by queued IOC"
+        );
+        Ok(())
+    }
+
+    fn track(&mut self, record: &Record) {
+        match record {
+            Record::ExecutionConflict(_) => self.queue_fenced = true,
+            Record::QueuedIoc(row) => {
+                self.queued.insert(row.id, *row);
+                self.queued_commands.insert(row.command);
+                self.queued_inits.insert(row.init);
+            }
+            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+                self.queued.remove(&order.client_order_id());
+                self.submitted.insert(order.client_order_id());
+                self.requests.insert(order.request_id());
+            }
+            Record::Cancel { request_id, .. } => {
+                self.requests.insert(*request_id);
+            }
+            Record::Replace { order, .. }
+            | Record::ReduceCashListMember { order, .. }
+            | Record::ReduceBracketEntry { order, .. }
+            | Record::ReduceClassListMember { order, .. }
+            | Record::ReplaceWithPartialPeers { order, .. } => {
+                self.requests.insert(order.request_id());
+            }
+            _ => {}
+        }
+    }
+
+    fn append(&mut self, record: &Record) -> anyhow::Result<u64> {
+        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        self.check(record)?;
+        let mut bytes = serde_json::to_vec(record)?;
+        anyhow::ensure!(
+            bytes.len() <= MAX_LINE,
+            "journal record exceeds size budget"
+        );
+        bytes.push(b'\n');
+        let next = self
+            .bytes
+            .checked_add(u64::try_from(bytes.len())?)
+            .context("journal size overflow")?;
+        anyhow::ensure!(next <= MAX_BYTES, "journal storage budget exhausted");
+
+        if let Err(e) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|()| self.file.sync_all())
+        {
+            self.poisoned = true;
+            return Err(e).context("journal durability failure; no further RPC admission");
+        }
+        self.bytes = next;
+        self.track(record);
+        Ok(next)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct IocWriter(Weak<Mutex<JournalWriter>>);
+
+impl IocWriter {
+    pub(crate) fn retain(&self, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
+        let receipt = QueuedIoc {
+            client,
+            trader: cmd.trader_id,
+            strategy: cmd.strategy_id,
+            instrument: cmd.instrument_id,
+            id: cmd.client_order_id,
+            init: cmd.order_init.event_id,
+            command: cmd.command_id,
+        };
+        let writer = self.0.upgrade().context("sandbox journal closed")?;
+        writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .append(&Record::QueuedIoc(receipt))?;
+        Ok(())
+    }
+}
+
 /// Durable intents for one explicit broker scope, locked for the owner's lifetime.
 /// The file must reside in an existing, trusted, private local directory.
 pub struct OrderJournal {
-    file: File,
+    writer: Arc<Mutex<JournalWriter>>,
     account: String,
     production_instrument: Option<InstrumentId>,
     production_scope: HashSet<InstrumentId>,
-    bytes: u64,
     order_progress: u64,
     poisoned: bool,
     execution_conflict: Option<ExecutionConflictEvidence>,
@@ -329,11 +496,20 @@ fn open_options() -> OpenOptions {
 impl OrderJournal {
     fn empty(file: File, account: &str, production_instrument: Option<InstrumentId>) -> Self {
         Self {
-            file,
+            writer: Arc::new(Mutex::new(JournalWriter {
+                file,
+                bytes: 0,
+                poisoned: false,
+                queue_fenced: false,
+                queued: HashMap::new(),
+                submitted: HashSet::new(),
+                requests: HashSet::new(),
+                queued_commands: HashSet::new(),
+                queued_inits: HashSet::new(),
+            })),
             account: account.to_owned(),
             production_instrument,
             production_scope: production_instrument.into_iter().collect(),
-            bytes: 0,
             order_progress: 0,
             poisoned: false,
             execution_conflict: None,
@@ -380,7 +556,7 @@ impl OrderJournal {
         segment(account)?;
         let file = open_options().create_new(true).open(path)?;
         file.try_lock().context("journal already owned")?;
-        let mut journal = Self::empty(file, account, production_instrument);
+        let journal = Self::empty(file, account, production_instrument);
         journal.append(&Record::Header {
             version: VERSION,
             environment: Self::scope(production_instrument),
@@ -475,11 +651,23 @@ impl OrderJournal {
                 first = false;
             } else {
                 journal.validate(&record)?;
+                {
+                    let mut writer = journal
+                        .writer
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+                    writer.check(&record)?;
+                    writer.track(&record);
+                }
                 journal.install(record);
             }
         }
         anyhow::ensure!(!first && total == size, "incomplete journal");
-        journal.bytes = size;
+        journal
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .bytes = size;
         Ok(journal)
     }
 
@@ -629,7 +817,7 @@ impl OrderJournal {
     /// # Errors
     /// Returns an error if it encounters inconsistent or missing original journal evidence.
     pub fn execution_conflict_review(&self) -> anyhow::Result<Option<ExecutionConflictReview>> {
-        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.unavailable(), "journal requires manual recovery");
         let Some(evidence) = &self.execution_conflict else {
             return Ok(None);
         };
@@ -677,7 +865,7 @@ impl OrderJournal {
     pub fn verified_fee_correction(
         &self,
     ) -> anyhow::Result<Option<crate::corrections::VerifiedFeeCorrection>> {
-        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.unavailable(), "journal requires manual recovery");
         let Some(evidence) = &self.verified_fee_correction else {
             return Ok(None);
         };
@@ -691,7 +879,7 @@ impl OrderJournal {
         &mut self,
         verified: &crate::corrections::VerifiedFeeCorrection,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.unavailable(), "journal requires manual recovery");
         let evidence = verified.journal_evidence();
 
         if let Some(prior) = &self.verified_fee_correction {
@@ -707,7 +895,7 @@ impl OrderJournal {
     /// Reject new economic admissions while contradictory execution evidence
     /// is unresolved. There is deliberately no in-place clear operation.
     pub(crate) fn require_consistent_executions(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
+        anyhow::ensure!(!self.unavailable(), "journal requires manual recovery");
         anyhow::ensure!(
             self.execution_conflict.is_none(),
             "retained execution conflict requires explicit reconciliation"
@@ -718,7 +906,9 @@ impl OrderJournal {
     /// Broker mutations are journaled before dispatch. A failed append
     /// leaves the durable outcome uncertain until the journal is reopened.
     pub(crate) fn proves_not_dispatched(&self, id: UUID4) -> bool {
-        !self.poisoned && !self.entries.contains_key(&id) && !self.cancellations.contains_key(&id)
+        !self.unavailable()
+            && !self.entries.contains_key(&id)
+            && !self.cancellations.contains_key(&id)
     }
 
     #[must_use]
@@ -2325,6 +2515,9 @@ impl OrderJournal {
         // exhaustion), fence this owner rather than continuing admission.
         if let Err(e) = self.commit(Record::ExecutionConflict(evidence)) {
             self.poisoned = true;
+            if let Ok(mut writer) = self.writer.lock() {
+                writer.poisoned = true;
+            }
             return Err(e).context("unable to retain execution conflict; manual recovery required");
         }
         anyhow::bail!("retained execution conflict requires explicit reconciliation")
@@ -2361,7 +2554,7 @@ impl OrderJournal {
         target: UUID4,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.poisoned && self.unconfirmed_replacement.is_none(),
+            !self.unavailable() && self.unconfirmed_replacement.is_none(),
             "cancellation requires journal recovery"
         );
         anyhow::ensure!(
@@ -3026,7 +3219,7 @@ impl OrderJournal {
         obs: &BrokerOrderObservation,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            !self.poisoned && self.unconfirmed_replacement.is_none(),
+            !self.unavailable() && self.unconfirmed_replacement.is_none(),
             "cancellation requires journal recovery"
         );
         let prior = self
@@ -3128,6 +3321,13 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::QueuedIoc(_) => {
+                self.require_consistent_executions()?;
+                anyhow::ensure!(
+                    self.production_instrument.is_none(),
+                    "IOC queue outside sandbox"
+                );
+            }
             Record::ExtendProductionScope { instruments } => {
                 self.require_consistent_executions()?;
                 anyhow::ensure!(
@@ -3925,7 +4125,7 @@ impl OrderJournal {
 
     fn install(&mut self, record: Record) {
         match record {
-            Record::Header { .. } => {}
+            Record::Header { .. } | Record::QueuedIoc(_) => {}
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
             }
@@ -4181,30 +4381,46 @@ impl OrderJournal {
         }
     }
 
-    fn append(&mut self, record: &Record) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.poisoned, "journal requires manual recovery");
-        let mut bytes = serde_json::to_vec(record)?;
-        anyhow::ensure!(
-            bytes.len() <= MAX_LINE,
-            "journal record exceeds size budget"
-        );
-        bytes.push(b'\n');
-        let next = self
-            .bytes
-            .checked_add(u64::try_from(bytes.len())?)
-            .context("journal size overflow")?;
-        anyhow::ensure!(next <= MAX_BYTES, "journal storage budget exhausted");
+    fn append(&self, record: &Record) -> anyhow::Result<u64> {
+        anyhow::ensure!(!self.unavailable(), "journal requires manual recovery");
+        self.writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .append(record)
+    }
 
-        if let Err(e) = self
-            .file
-            .write_all(&bytes)
-            .and_then(|()| self.file.sync_all())
-        {
-            self.poisoned = true;
-            return Err(e).context("journal durability failure; no further RPC admission");
+    fn unavailable(&self) -> bool {
+        self.poisoned || self.writer.lock().map_or(true, |writer| writer.poisoned)
+    }
+
+    pub(crate) fn ioc_writer(&self) -> anyhow::Result<IocWriter> {
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.production_instrument.is_none(),
+            "expected sandbox journal"
+        );
+        Ok(IocWriter(Arc::downgrade(&self.writer)))
+    }
+
+    pub(crate) fn undispatched_ioc(&self) -> anyhow::Result<Vec<QueuedIoc>> {
+        self.require_consistent_executions()?;
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let mut pending = Vec::new();
+
+        for receipt in writer.queued.values() {
+            anyhow::ensure!(
+                !self.entries.contains_key(&receipt.command)
+                    && !self.cancellations.contains_key(&receipt.command)
+                    && !self.clients.contains_key(&receipt.id),
+                "ambiguous queued IOC dispatch"
+            );
+            pending.push(*receipt);
         }
-        self.bytes = next;
-        Ok(())
+        pending.sort_by_key(|row| row.id);
+        Ok(pending)
     }
 
     // Process-local watermark for the recovery timer. Reopening a journal
@@ -4215,7 +4431,7 @@ impl OrderJournal {
 
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
-        self.append(&record)?;
+        let bytes = self.append(&record)?;
         let changed = match &record {
             Record::Observe(obs) => self.latest(obs.request_id).is_none_or(|prior| {
                 prior.status != obs.status
@@ -4240,7 +4456,7 @@ impl OrderJournal {
         self.install(record);
 
         if changed || self.private_trades.len() != trades {
-            self.order_progress = self.bytes;
+            self.order_progress = bytes;
         }
         Ok(())
     }

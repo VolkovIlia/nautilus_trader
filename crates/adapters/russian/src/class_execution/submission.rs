@@ -256,6 +256,7 @@ impl Registration {
 
 #[derive(Debug, Default)]
 pub(super) struct SubmissionQueue {
+    pub(super) receipts: Option<(ClientId, crate::order_journal::IocWriter)>,
     waiting: RefCell<Weak<WaitingOrders>>,
     cancellations: RefCell<HashMap<InstrumentId, Registration>>,
 }
@@ -273,6 +274,9 @@ impl SubmissionQueue {
             .or_insert_with(|| Registration::new(first))
             .cancellation
             .register(std::slice::from_ref(first))?;
+        if let Some((client, writer)) = &self.receipts {
+            writer.retain(*client, first)?;
+        }
         *self.waiting.borrow_mut() = Arc::downgrade(&waiting);
         Ok((waiting, active))
     }
@@ -330,6 +334,9 @@ impl SubmissionQueue {
             .or_insert_with(|| Registration::new(&cmd))
             .cancellation
             .register(std::slice::from_ref(&cmd))?;
+        if let Some((client, writer)) = &self.receipts {
+            writer.retain(*client, &cmd)?;
+        }
         queue.push_back((cmd, active));
         Ok(())
     }
@@ -976,6 +983,128 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn contract_queue_recovers_only_matching_native_initialization(
+        #[values(false, true)] matching: bool,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let mut cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+
+        if !matching {
+            Arc::make_mut(&mut cmd).order_init.event_id = UUID4::new();
+        }
+        let writer = adapter
+            .owner()
+            .unwrap()
+            .try_lock()
+            .unwrap()
+            .journal()
+            .ioc_writer()
+            .unwrap();
+        writer.retain(client, &cmd).unwrap();
+        assert!(writer.retain(client, &cmd).is_err());
+        drop(adapter);
+        assert!(writer.retain(client, &cmd).is_err());
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let adapter = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for _ in 0..2 {
+            let result = engine.recover_retained_order_terminal(client, &[]);
+            assert_eq!(result.is_ok(), matching, "{result:?}");
+            let cache = cache.borrow();
+            let order = cache.try_order_owned(&cmd.client_order_id).unwrap();
+            assert_eq!(
+                cache
+                    .try_order_owned(&ClientOrderId::from("first"))
+                    .unwrap()
+                    .status(),
+                OrderStatus::Initialized
+            );
+
+            if matching {
+                assert_eq!(order.status(), OrderStatus::Denied);
+                assert_eq!(order.events_ref().len(), 2);
+                let OrderEventAny::Denied(event) = order.events_ref()[1] else {
+                    panic!("expected local denial");
+                };
+                assert_eq!(event.causation_id, Some(cmd.order_init.event_id));
+            } else {
+                assert_eq!(order.status(), OrderStatus::Initialized);
+                assert_eq!(order.events_ref().len(), 1);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn contract_queue_submit_requires_original_receipt_and_survives_restart() {
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal.ioc_writer().unwrap();
+        writer.retain(client, &cmd).unwrap();
+        let mut other = cmd.as_ref().clone();
+        other.client_order_id = ClientOrderId::from("other");
+        other.order_init.event_id = UUID4::new();
+        assert!(writer.retain(client, &other).is_err());
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &config.reconciliation.instruments[0],
+            &config.terms[0],
+            OrderSide::Buy,
+            OrderInstruction::LimitIoc,
+            Decimal::ONE,
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let mut wrong = cmd.as_ref().clone();
+        wrong.order_init.event_id = UUID4::new();
+        intent.initial_submission_event(&wrong, account, None, 12.into());
+        assert!(journal.admit_submit(intent.clone()).is_err());
+        assert!(journal.requests().is_empty());
+        assert_eq!(journal.undispatched_ioc().unwrap().len(), 1);
+        intent.initial_submission_event(&cmd, account, None, 12.into());
+        journal.admit_submit(intent).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        assert!(journal.undispatched_ioc().unwrap().is_empty());
+        assert_eq!(journal.pending(), vec![cmd.command_id]);
+        assert!(journal.ioc_writer().unwrap().retain(client, &cmd).is_err());
+    }
+
+    #[rstest::rstest]
     #[tokio::test]
     async fn contract_queue_waits_for_terminal_native_state_before_next_ioc(
         #[values(false, true)] cancel_waiting: bool,
@@ -1042,8 +1171,19 @@ mod tests {
         let mut old = next.clone();
         old.ts_init = 1.into();
         assert!(adapter.submit_order(old).is_err());
+        // A broker task may hold the owner across an await. Both queue
+        // receipts must still be durable before submit_order returns.
+        let owner = adapter.owner().unwrap().try_lock().unwrap();
         adapter.submit_order(next.clone()).unwrap();
         assert!(adapter.submit_order(next).is_err());
+        let receipts = owner.journal().undispatched_ioc().unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert!(
+            receipts
+                .iter()
+                .any(|row| row.init == prior.order_init.event_id)
+        );
+        drop(owner);
         let (next, permit) = next_order(&waiting, true).unwrap().unwrap();
 
         if cancel_waiting {

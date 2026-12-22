@@ -2169,10 +2169,10 @@ impl ExecutionEngine {
         Ok(())
     }
 
-    fn plan_undispatched_list_member(
+    fn plan_undispatched_order(
         cache: &Cache,
         client: ClientId,
-        first: &OrderAny,
+        first: Option<&OrderAny>,
         id: ClientOrderId,
         init: UUID4,
         now: UnixNanos,
@@ -2181,12 +2181,12 @@ impl ExecutionEngine {
         anyhow::ensure!(
             cache.client_id(&id) == Some(&client)
                 && order.init_id() == init
-                && order.order_list_id() == first.order_list_id()
-                && order.init_event().order_list_id == first.order_list_id()
-                && order.trader_id() == first.trader_id()
-                && order.strategy_id() == first.strategy_id()
-                && order.instrument_id() == first.instrument_id()
-                && order.order_side() == first.order_side()
+                && order.order_list_id() == first.and_then(Order::order_list_id)
+                && order.init_event().order_list_id == order.order_list_id()
+                && first.is_none_or(|head| order.trader_id() == head.trader_id()
+                    && order.strategy_id() == head.strategy_id()
+                    && order.instrument_id() == head.instrument_id()
+                    && order.order_side() == head.order_side())
                 && order.contingency_type().is_none()
                 && order.parent_order_id().is_none()
                 && order.linked_order_ids().is_none_or(<[_]>::is_empty)
@@ -2195,7 +2195,7 @@ impl ExecutionEngine {
                 && order.account_id().is_none()
                 && order.venue_order_id().is_none()
                 && order.filled_qty().is_zero(),
-            "undispatched list order {id} conflicts with native identity"
+            "undispatched order {id} conflicts with native identity"
         );
 
         if order.status() == OrderStatus::Denied && order.events_ref().len() == 2 {
@@ -2205,14 +2205,19 @@ impl ExecutionEngine {
             order.status() == OrderStatus::Initialized
                 && order.events_ref().len() == 1
                 && order.ts_last() <= now,
-            "undispatched list order {id} has conflicting native events"
+            "undispatched order {id} has conflicting native events"
         );
         let mut denied = OrderDenied::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
             id,
-            "List interrupted before dispatch".into(),
+            if first.is_some() {
+                "List interrupted before dispatch"
+            } else {
+                "Queue interrupted before dispatch"
+            }
+            .into(),
             UUID4::new(),
             now,
             now,
@@ -2279,6 +2284,23 @@ impl ExecutionEngine {
             }
 
             let mut undispatched = HashSet::new();
+
+            for (id, init) in client.client.retained_undispatched_orders()? {
+                anyhow::ensure!(
+                    !by_order.contains_key(&id)
+                        && undispatched.insert(id)
+                        && cache.order(&id).is_some_and(
+                            |order| client.handles_order_venue(order.instrument_id().venue)
+                        ),
+                    "conflicting dispatch evidence for queued order {id}"
+                );
+
+                if let Some(event) =
+                    Self::plan_undispatched_order(&cache, client_id, None, id, init, ts_now)?
+                {
+                    planned.push((id, OrderStatus::Denied, event));
+                }
+            }
 
             for report in reports {
                 let id = report.client_order_id.ok_or_else(|| {
@@ -2390,8 +2412,13 @@ impl ExecutionEngine {
                             "conflicting dispatch evidence for list order {member}"
                         );
 
-                        if let Some(event) = Self::plan_undispatched_list_member(
-                            &cache, client_id, &order, member, init, ts_now,
+                        if let Some(event) = Self::plan_undispatched_order(
+                            &cache,
+                            client_id,
+                            Some(&order),
+                            member,
+                            init,
+                            ts_now,
                         )? {
                             planned.push((member, OrderStatus::Denied, event));
                         }

@@ -4030,7 +4030,13 @@ order, including any canceled remainder.
 
 A local cancellation before admission stops that order and the rest of the
 queue. A failed admission or unresolved dispatch also stops the queue.
-Queued commands have no broker intent and are never replayed on restart.
+Before accepting a queued IOC the client persists its identity in the
+sandbox journal. On restart, keep the same journal and native cache.
+For each receipt without a matching submission, ExecutionEngine verifies
+the original client, instrument, strategy and initialization event before
+denying the order locally. A second recovery leaves the denial unchanged.
+Missing or conflicting evidence stops recovery. The client never replays
+queued commands or infers a local denial from order status alone.
 Orders with explicit position targets still require exclusive submission.
 Lists, linked releases, amendments and broker cancellations remain disabled.
 

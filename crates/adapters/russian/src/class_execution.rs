@@ -624,6 +624,11 @@ impl ClassExecutionClient {
                     && limit.is_none()),
             "invalid sandbox derivative IOC policy"
         );
+
+        if derivative_ioc {
+            let writer = self.owner()?.try_lock()?.journal().ioc_writer()?;
+            self.submission_queue.receipts = Some((self.id, writer));
+        }
         self.derivative_ioc = derivative_ioc;
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
@@ -1866,6 +1871,46 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Option<OrderSubmitted>> {
         anyhow::ensure!(order.order_list_id().is_some(), "expected list member");
         crate::recovery::retained_submission(self.owner()?.try_lock()?.journal(), order, report)
+    }
+
+    fn retained_undispatched_orders(&self) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
+        use nautilus_model::enums::{OrderType, TimeInForce};
+
+        if self.client.environment() != Environment::Sandbox || !self.scope.is_derivative() {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            self.admission.state() == ClassAdmission::Offline,
+            "queued IOC recovery requires startup"
+        );
+        let _command = reserve_command(&self.commands)?;
+        let owner = self.owner()?.try_lock()?;
+        let cache = self.cache.try_borrow()?;
+        let mut orders = Vec::new();
+
+        for row in owner.journal().undispatched_ioc()? {
+            let order = cache.try_order_owned(&row.id)?;
+            anyhow::ensure!(
+                row.client == self.id
+                    && row.trader == self.trader
+                    && cache.client_id(&row.id) == Some(&self.id)
+                    && order.init_id() == row.init
+                    && order.trader_id() == row.trader
+                    && order.strategy_id() == row.strategy
+                    && order.instrument_id() == row.instrument
+                    && order.order_type() == OrderType::Limit
+                    && order.time_in_force() == TimeInForce::Ioc
+                    && !order.is_reduce_only()
+                    && cache.position_id(&row.id).is_none(),
+                "queued IOC differs from original native order"
+            );
+
+            if order.status() != OrderStatus::Denied {
+                self.scope.listing(row.instrument)?;
+            }
+            orders.push((row.id, row.init));
+        }
+        Ok(orders)
     }
 
     fn retained_undispatched_list_members(

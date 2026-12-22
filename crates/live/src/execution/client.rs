@@ -643,6 +643,12 @@ impl ExecutionClient for LiveExecutionClient {
             .retained_list_submission(order, report)
     }
 
+    fn retained_undispatched_orders(
+        &self,
+    ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+        self.client.try_borrow()?.retained_undispatched_orders()
+    }
+
     fn retained_undispatched_list_members(
         &self,
         order: &OrderAny,
@@ -922,6 +928,12 @@ mod tests {
             self.report_result(None, 1)
         }
 
+        fn retained_undispatched_orders(
+            &self,
+        ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+            self.report_result(Vec::new(), 32)
+        }
+
         fn retained_undispatched_list_members(
             &self,
             order: &OrderAny,
@@ -1167,6 +1179,8 @@ mod tests {
             .retained_original_acceptance(&order, &report)
             .unwrap();
         assert_eq!(calls.get(), 31);
+        client.retained_undispatched_orders().unwrap();
+        assert_eq!(calls.get(), 63);
     }
 
     #[rstest]

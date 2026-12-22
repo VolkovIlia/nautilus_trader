@@ -695,6 +695,17 @@ pub trait ExecutionClient {
         Ok(None)
     }
 
+    /// Returns standalone orders accepted into a durable local queue but never
+    /// sent to the venue. Only used during retained startup reconciliation.
+    ///
+    /// # Errors
+    /// Returns an error if local dispatch evidence is ambiguous or inconsistent.
+    fn retained_undispatched_orders(
+        &self,
+    ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+        Ok(Vec::new())
+    }
+
     /// Returns client order IDs and initialization event IDs for independent
     /// list members proven never dispatched by this client's durable journal.
     /// The report belongs to the submitted first member of the same list.
