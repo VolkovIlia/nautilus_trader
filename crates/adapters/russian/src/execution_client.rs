@@ -46,7 +46,7 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderSubmitted, OrderUpdated,
     },
     financial::{DatedTerms, TermsBook},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, Venue},
+    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::bond::BondOrderEconomics,
     orders::{Order, OrderAny},
     reports::{
@@ -3017,6 +3017,26 @@ pub struct TBankSandboxOrderConfig {
 pub type TBankSandboxFuturesConfig = TBankSandboxOrderConfig;
 
 impl TBankSandboxOrderConfig {
+    /// Estimate a single limit using the bound strategy profile and sandbox reserves.
+    /// Requires a stopped node, a reconciled journal and no outstanding orders.
+    /// May record verified settlements but never sends an order.
+    ///
+    /// # Errors
+    /// Returns an error if the profile is missing, observations conflict or the limit is denied.
+    pub async fn preview_derivative_order(
+        &self,
+        strategy: StrategyId,
+        request: &crate::production_cash::ProductionOrderPreviewRequest,
+    ) -> anyhow::Result<crate::provider::DerivativeOrderPreview> {
+        let risk = self
+            .derivative_risk
+            .as_ref()
+            .context("missing sandbox derivative profile")?;
+        self.base
+            .preview_profiled_derivative(strategy, request, risk, self.max_short_lots)
+            .await
+    }
+
     /// Require exchange trading and broker permission for every submission and replacement.
     #[must_use]
     pub fn with_exchange_session(mut self) -> Self {

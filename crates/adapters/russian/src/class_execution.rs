@@ -2878,6 +2878,26 @@ async fn refresh_class_peers(
     Ok(())
 }
 
+fn mark_futures_short(
+    order: &mut PreparedOrder,
+    verified: &VerifiedInstrument,
+    scope: &ClassScope,
+    cut: &ClassCut,
+    strategy: StrategyId,
+) -> anyhow::Result<()> {
+    if verified.manifest.family == InstrumentFamily::Future
+        && (cut.units < Decimal::ZERO || (cut.units.is_zero() && order.side() == OrderSide::Sell))
+    {
+        anyhow::ensure!(
+            order.side() == OrderSide::Buy || scope.max_short_lots.is_some(),
+            "short futures disabled"
+        );
+        order.short_strategy = Some(strategy);
+        order.validate()?;
+    }
+    Ok(())
+}
+
 async fn prepare(
     client: &TBankClient,
     owner: &mut SandboxOrderClient,
@@ -2931,16 +2951,7 @@ async fn prepare(
         "unsupported scoped sandbox limit instruction"
     );
 
-    if verified.manifest.family == InstrumentFamily::Future
-        && (cut.units < Decimal::ZERO || (cut.units.is_zero() && order.side() == OrderSide::Sell))
-    {
-        anyhow::ensure!(
-            order.side() == OrderSide::Buy || scope.max_short_lots.is_some(),
-            "short futures disabled"
-        );
-        order.short_strategy = Some(command.strategy_id);
-        order.validate()?;
-    }
+    mark_futures_short(&mut order, &verified, scope, cut, command.strategy_id)?;
     verify_class_peers(
         owner.journal(),
         command.trader_id,
@@ -3107,7 +3118,7 @@ async fn verify_class_funding(
     scope: &ClassScope,
     terms: &DatedTerms,
     (owner, strategy, replacing): (&SandboxOrderClient, StrategyId, Option<UUID4>),
-) -> anyhow::Result<()> {
+) -> anyhow::Result<(ClassBudget, Decimal)> {
     let journal = owner.journal();
     let mut fees = Decimal::ZERO;
 
@@ -3202,7 +3213,7 @@ async fn verify_class_funding(
             clock(),
         )?;
     }
-    Ok(())
+    Ok((budget, fees))
 }
 
 #[derive(Debug)]
@@ -3213,17 +3224,7 @@ struct ClassBudget {
 }
 
 impl ClassBudget {
-    fn check_profile(
-        &self,
-        risk: &crate::production_risk::ProductionDerivativeRisk,
-        order: &PreparedOrder,
-        tail: &[PreparedOrder],
-        held: Decimal,
-    ) -> anyhow::Result<()> {
-        let largest = tail
-            .iter()
-            .map(PreparedOrder::lots)
-            .fold(order.lots(), i64::max);
+    fn positions(&self, order: &PreparedOrder, held: Decimal) -> anyhow::Result<(i64, i64)> {
         let units = order.native_units(self.lots)?;
         anyhow::ensure!(held.is_integer(), "fractional derivative position");
         let held = i64::try_from(held)?;
@@ -3237,6 +3238,21 @@ impl ClassBudget {
                 && (projected >= 0 || order.short_strategy.is_some()),
             "derivative reversal or unmarked short position"
         );
+        Ok((held, projected))
+    }
+
+    fn check_profile(
+        &self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        tail: &[PreparedOrder],
+        held: Decimal,
+    ) -> anyhow::Result<()> {
+        let largest = tail
+            .iter()
+            .map(PreparedOrder::lots)
+            .fold(order.lots(), i64::max);
+        let (_, projected) = self.positions(order, held)?;
         risk.check_position(
             order.instrument(),
             u64::try_from(order.native_units(largest)?)?,

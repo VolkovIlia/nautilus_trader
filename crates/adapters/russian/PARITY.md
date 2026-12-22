@@ -4445,6 +4445,30 @@ confirmed same-day opening deposits from performance. Recovery and
 cancellation remain available when the profile expires. The policy
 does not enable production derivative submission.
 
+With the node stopped, call `refresh_derivative_state` to establish the
+opening journal. Then estimate one limit against that journal and the bound
+profile. The account must have no working orders or stops.
+
+```python
+estimate = await guarded.preview_derivative_order(
+    strategy_id,
+    contract_id,
+    OrderSide.BUY,
+    1,
+    price,
+)
+```
+
+Rust exposes `TBankSandboxOrderConfig::preview_derivative_order` with a
+`ProductionOrderPreviewRequest`. Both bindings return the same fields as the
+history client's derivative preview. Here `required_cash` and `remaining_cash`
+use the execution client's conservative commission allowance and collateral
+checks. The `commission` field reports the broker estimate. The client
+reconciles journal entries and checks the wallet again after pricing.
+Reconciliation can record verified settlements. The estimate reserves no
+funds and sends no order. Check `exchange_limit_orders` separately. A price
+estimate outside trading hours confers no trading permission.
+
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
 commission allowance for each leg, even when the quoted fee is smaller.

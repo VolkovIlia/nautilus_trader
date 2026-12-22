@@ -934,6 +934,14 @@ class TBankSandboxExecutionClientConfig:
     @property
     def max_age_ns(self) -> int: ...
     def with_derivative_risk(self, risk_profile_json: str) -> TBankSandboxExecutionClientConfig: ...
+    def preview_derivative_order(
+        self,
+        strategy_id: model.StrategyId,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+    ) -> typing.Awaitable[TBankDerivativeOrderPreview]: ...
     def market_data_config(
         self, bars: typing.Sequence[model.BarType], *, max_book_age_ns: int | None = None
     ) -> TBankDataClientConfig: ...

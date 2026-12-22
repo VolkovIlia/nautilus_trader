@@ -3687,6 +3687,52 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
+    /// Estimate one limit with the bound profile, reconciled journal and sandbox reserves.
+    /// Stop the node first. No order is sent and no funds are reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankDerivativeOrderPreview]", imports = ("typing",)))]
+    fn preview_derivative_order<'py>(
+        &self,
+        py: Python<'py>,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = self
+            .derivative_risk
+            .clone()
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        let item = self
+            .reconciliation
+            .instruments
+            .iter()
+            .find(|row| row.manifest.mapping.instrument == instrument_id)
+            .ok_or_else(|| to_pyvalue_err("instrument outside derivative inventory"))?;
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: item
+                .manifest
+                .family
+                .derivative_funding()
+                .map_err(to_pyvalue_err)?,
+        };
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = config
+                .preview_derivative_order(strategy_id, &request)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankDerivativeOrderPreview { inner })
+        })
+    }
+
     /// Dispatch deadline for an entire order list. None uses the observation age.
     #[getter]
     fn max_list_age_ns(&self) -> Option<u64> {

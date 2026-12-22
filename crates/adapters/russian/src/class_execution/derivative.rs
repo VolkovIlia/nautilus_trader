@@ -164,24 +164,178 @@ impl TBankSandboxExecutionConfig {
         self.derivative_state(client_id, false).await
     }
 
-    async fn derivative_state(
-        &self,
-        client_id: ClientId,
-        retained: bool,
-    ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
+    fn derivative_owner(&self) -> anyhow::Result<(ClassScope, SandboxOrderClient)> {
         let config = &self.reconciliation;
-        let mut scope = ClassScope::configured(config, &self.terms, self.max_age_ns)?;
+        let scope = ClassScope::configured(config, &self.terms, self.max_age_ns)?;
         anyhow::ensure!(
             scope.is_derivative() && scope.instruments().len() == 1,
             "expected one sandbox derivative"
         );
-        let mut owner = SandboxOrderClient::reopen_class(
+        let owner = SandboxOrderClient::reopen_class(
             &config.journal_path,
             &config.broker_account,
             config.token.clone(),
             config.timeout_secs,
             Arc::clone(&scope.book),
         )?;
+        Ok((scope, owner))
+    }
+
+    pub(crate) async fn preview_profiled_derivative(
+        &self,
+        strategy: StrategyId,
+        request: &crate::production_cash::ProductionOrderPreviewRequest,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        short_limit: Option<i64>,
+    ) -> anyhow::Result<crate::provider::DerivativeOrderPreview> {
+        let config = &self.reconciliation;
+        let account = &config.broker_account;
+        risk.validate(account, strategy, &config.instruments, clock())?;
+        let (mut scope, mut owner) = self.derivative_owner()?;
+        scope.max_short_lots = short_limit;
+        owner.derivative_risk = Some(risk.clone());
+        let journal = owner.journal();
+        journal.require_consistent_executions()?;
+        scope.check_class_journal(journal)?;
+        let opened = journal
+            .rest_spot_baseline()
+            .context("verified derivative opening required")?
+            .opened_at;
+        anyhow::ensure!(
+            journal.pending().is_empty(),
+            "working sandbox derivative orders"
+        );
+        let units = scope.verified.manifest.derivative_request_units(request)?;
+        let client = owner.private_transport().0;
+        let age = scope.max_age_ns;
+        tokio::time::timeout(
+            Duration::from_nanos(age),
+            Box::pin(async {
+                let first = owner.account_access().await?;
+                anyhow::ensure!(
+                    first.full_access && first.opened_at == Some(opened),
+                    "sandbox derivative account changed"
+                );
+                scope.refresh_reconciliation_listings(&client).await?;
+                client.require_quiet_derivative_account(account).await?;
+                let account_id = owner.account_id()?;
+                let cut = scope
+                    .reconcile(&client, &mut owner, account_id, ClassRefresh::Full)
+                    .await?;
+                let observations = cut
+                    .sandbox_risk
+                    .as_deref()
+                    .context("missing derivative risk observations")?;
+                let left = client.account_withdrawal(account).await?;
+                let balance = observations.after.derivative_balance(
+                    scope.instruments(),
+                    &left,
+                    clock(),
+                    age,
+                )?;
+                anyhow::ensure!(
+                    cut.balances.as_slice() == [balance]
+                        && cut.local_units == cut.units
+                        && owner.journal().pending().is_empty(),
+                    "sandbox derivative journal and wallet disagree"
+                );
+                let item = &scope.verified;
+                let at = clock();
+                item.require_derivative_window(at)?;
+                let terms = scope.book.resolve(request.instrument_id, at, at)?;
+                let mut order = PreparedOrder::prepare(
+                    account,
+                    UUID4::new(),
+                    ClientOrderId::from("DERIVATIVE-PREVIEW"),
+                    item,
+                    terms,
+                    request.side,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(units),
+                    Some(request.price),
+                    at,
+                    age,
+                )?;
+                mark_futures_short(&mut order, item, &scope, &cut, strategy)?;
+                let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
+                let (budget, fee) = verify_class_funding(
+                    &client,
+                    (&order, &[]),
+                    item,
+                    &cut,
+                    &scope,
+                    terms,
+                    (&owner, strategy, None),
+                )
+                .await?;
+                let (position_units, projected_units) =
+                    budget.positions(&order, cut.local_units)?;
+                let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
+                let after = client
+                    .class_observation(
+                        account,
+                        scope.instruments(),
+                        &WorkingReservations::default(),
+                    )
+                    .await?;
+                let right = client.account_withdrawal(account).await?;
+                client.require_quiet_derivative_account(account).await?;
+                let status = client.trading_status(&item.manifest.mapping).await?;
+                let last = owner.account_access().await?;
+                let end = clock();
+                first.window.validate(end, age, age)?;
+                last.window.validate(end, age, age)?;
+                cut.require_fresh(end, age)?;
+                item.require_derivative_window(end)?;
+                observations
+                    .after
+                    .verify_convergence(&after, end, age, age)?;
+                anyhow::ensure!(
+                    last.full_access
+                        && last.opened_at == Some(opened)
+                        && status.instrument == request.instrument_id
+                        && status.observed_at >= right.window.received_at
+                        && status.observed_at <= last.window.started_at
+                        && scope.book.resolve(request.instrument_id, end, end)?.id == terms.id
+                        && after.derivative_balance(scope.instruments(), &right, end, age)?
+                            == balance,
+                    "sandbox derivative account, status or terms changed"
+                );
+                risk.check_observations(
+                    &[&after],
+                    Some(&observations.deposits),
+                    crate::execution::money_nanos(commission)?,
+                    end,
+                )?;
+                Ok(crate::provider::DerivativeOrderPreview {
+                    account_id,
+                    instrument_id: request.instrument_id,
+                    side: request.side,
+                    lots: request.lots,
+                    max_lots,
+                    position_units,
+                    projected_units,
+                    commission,
+                    required_cash: Money::from_decimal_exact(budget.debit, Currency::RUB())?,
+                    remaining_cash: Money::from_decimal_exact(budget.remaining, Currency::RUB())?,
+                    exchange_limit_orders: status
+                        .require_exchange_order(OrderInstruction::LimitDay)
+                        .is_ok(),
+                    observed_at: end,
+                })
+            }),
+        )
+        .await
+        .context("sandbox derivative profile preview timed out")?
+    }
+
+    async fn derivative_state(
+        &self,
+        client_id: ClientId,
+        retained: bool,
+    ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
+        let config = &self.reconciliation;
+        let (mut scope, mut owner) = self.derivative_owner()?;
         let journal = owner.journal();
         if retained {
             scope.check_retained_derivative(journal)?;

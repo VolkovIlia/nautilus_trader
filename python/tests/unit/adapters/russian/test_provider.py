@@ -7855,7 +7855,8 @@ def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("family", ["future", "option"])
-def test_sandbox_derivative_profile_is_bound_to_the_factory(
+@pytest.mark.asyncio
+async def test_sandbox_derivative_profile_is_bound_to_the_factory(
     family: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -7928,6 +7929,26 @@ def test_sandbox_derivative_profile_is_bound_to_the_factory(
     assert not config.require_exchange_session
     with pytest.raises(ValueError, match="incompatible sandbox"):
         bound.with_derivative_risk(encoded)
+
+    preview = (
+        StrategyId("TEST-001"),
+        InstrumentId.from_str(instrument),
+        OrderSide.BUY,
+        1,
+        Price.from_str("1"),
+    )
+
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        config.preview_derivative_order(*preview)
+    with pytest.raises(ValueError, match="outside derivative inventory"):
+        bound.preview_derivative_order(
+            preview[0],
+            InstrumentId.from_str("OTHER.MOEX"),
+            *preview[2:],
+        )
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await bound.preview_derivative_order(*preview)
+    assert not path.exists()
     bound.create_journal()
     builder = LiveNode.builder("RISK", TraderId("TESTER-042"), Environment.SANDBOX)
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), bound).build()

@@ -58,6 +58,31 @@ impl TBankInstrumentUniverse {
     }
 }
 
+impl super::InstrumentManifest {
+    pub(crate) fn derivative_request_units(
+        &self,
+        request: &ProductionOrderPreviewRequest,
+    ) -> anyhow::Result<i64> {
+        anyhow::ensure!(
+            request.instrument_id == self.mapping.instrument,
+            "instrument outside derivative inventory"
+        );
+        anyhow::ensure!(
+            request.funding == self.family.derivative_funding()?,
+            "incorrect derivative funding"
+        );
+        anyhow::ensure!(
+            self.family != InstrumentFamily::Option || request.price > Decimal::ZERO,
+            "invalid option price"
+        );
+        request
+            .lots
+            .checked_mul(i64::from(self.mapping.lot_size))
+            .filter(|n| *n > 0)
+            .context("invalid derivative lot count")
+    }
+}
+
 impl InstrumentFamily {
     pub(crate) fn derivative_funding(self) -> anyhow::Result<OrderFunding> {
         match self {
@@ -203,20 +228,7 @@ impl TBankClient {
 
         for request in requests {
             let manifest = provider.manifest(&request.instrument_id)?;
-            anyhow::ensure!(
-                request.funding == provider.derivative_funding(request.instrument_id)?,
-                "incorrect derivative funding"
-            );
-            anyhow::ensure!(
-                manifest.family != InstrumentFamily::Option || request.price > Decimal::ZERO,
-                "invalid option price"
-            );
-            let units = request
-                .lots
-                .checked_mul(i64::from(manifest.mapping.lot_size))
-                .filter(|n| *n > 0)
-                .context("invalid derivative lot count")?;
-            quantities.push(units);
+            quantities.push(manifest.derivative_request_units(request)?);
             mappings.push(manifest.mapping.clone());
         }
         crate::market::validate_snapshot_batch(&mappings)?;
@@ -365,6 +377,46 @@ impl TBankClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future, OrderFunding::Margin)]
+    #[case(InstrumentFamily::Option, OrderFunding::OwnFunds)]
+    fn derivative_request_checks_identity_funding_and_native_units(
+        #[case] family: InstrumentFamily,
+        #[case] funding: OrderFunding,
+    ) {
+        let (item, _) = crate::orders::tests::fixture();
+        let mut manifest = item.manifest;
+        manifest.family = family;
+        let mut request = ProductionOrderPreviewRequest {
+            instrument_id: manifest.mapping.instrument,
+            side: OrderSide::Buy,
+            lots: 2,
+            price: Decimal::ONE,
+            funding,
+        };
+        assert_eq!(manifest.derivative_request_units(&request).unwrap(), 20);
+        for lots in [0, -1, i64::MAX] {
+            request.lots = lots;
+            assert!(manifest.derivative_request_units(&request).is_err());
+        }
+        request.lots = 1;
+        request.price = Decimal::ZERO;
+        assert_eq!(
+            manifest.derivative_request_units(&request).is_err(),
+            family == InstrumentFamily::Option
+        );
+        request.price = Decimal::ONE;
+        request.funding = if family == InstrumentFamily::Option {
+            OrderFunding::Margin
+        } else {
+            OrderFunding::OwnFunds
+        };
+        assert!(manifest.derivative_request_units(&request).is_err());
+        request.funding = funding;
+        request.instrument_id = "OTHER.MOEX".parse().unwrap();
+        assert!(manifest.derivative_request_units(&request).is_err());
+    }
 
     #[rstest::rstest]
     fn derivative_positions_require_covered_options_and_separate_reversals() {
