@@ -247,7 +247,6 @@ struct WireBook {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireLastPrice {
-    instrument_uid: String,
     price: Quotation,
     time: Timestamp,
     last_price_type: String,
@@ -257,7 +256,7 @@ struct WireLastPrice {
 #[serde(rename_all = "camelCase")]
 struct LastPrices {
     #[serde(default)]
-    last_prices: Vec<WireLastPrice>,
+    last_prices: Vec<Value>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -340,41 +339,57 @@ fn decode_statuses(
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Response {
-        trading_statuses: Vec<WireStatus>,
+        #[serde(default)]
+        trading_statuses: Vec<Value>,
     }
 
     let response: Response = serde_json::from_value(response)?;
-    ordered_rows(mappings, response.trading_statuses, |row| {
-        &row.instrument_uid
-    })?
-    .into_iter()
-    .zip(mappings)
-    .map(|(row, mapping)| row.decode(mapping, at))
-    .collect()
+    decode_snapshot_rows(mappings, response.trading_statuses, |mapping, row| {
+        let wire: WireStatus = serde_json::from_value(row).context("invalid trading status")?;
+        wire.decode(mapping, at)
+    })
 }
 
-fn ordered_rows<T>(
+// Bind rows before parsing their payloads. The broker can return a UID
+// without a price even when the listing has a trading status.
+fn decode_snapshot_rows<T>(
     mappings: &[MarketMapping],
-    rows: Vec<T>,
-    uid: impl Fn(&T) -> &str,
+    rows: Vec<Value>,
+    decode: impl Fn(&MarketMapping, Value) -> anyhow::Result<T>,
 ) -> anyhow::Result<Vec<T>> {
-    anyhow::ensure!(rows.len() == mappings.len(), "snapshot count mismatch");
     let mut by_uid = HashMap::new();
 
     for row in rows {
+        let uid = row["instrumentUid"]
+            .as_str()
+            .context("missing snapshot response UID")?;
+        let mapping = mappings
+            .iter()
+            .find(|item| item.uid == uid)
+            .context("unexpected snapshot response UID")?;
         anyhow::ensure!(
-            by_uid.insert(uid(&row).to_owned(), row).is_none(),
-            "duplicate snapshot response UID"
+            by_uid.insert(mapping.instrument, row).is_none(),
+            "duplicate snapshot response for {}",
+            mapping.instrument
         );
     }
-    mappings
-        .iter()
-        .map(|mapping| {
-            by_uid
-                .remove(&mapping.uid)
-                .context("missing snapshot response UID")
-        })
-        .collect()
+    let mut result = Vec::with_capacity(mappings.len());
+    let mut failures = Vec::new();
+
+    for mapping in mappings {
+        let id = mapping.instrument;
+        let row = by_uid.remove(&id).context("missing snapshot row");
+        match row.and_then(|row| decode(mapping, row)) {
+            Ok(value) => result.push(value),
+            Err(e) => failures.push(format!("{id}: {e}")),
+        }
+    }
+    anyhow::ensure!(
+        failures.is_empty(),
+        "invalid snapshot for {}",
+        failures.join(", ")
+    );
+    Ok(result)
 }
 
 fn timestamp(time: Timestamp, received: UnixNanos) -> anyhow::Result<UnixNanos> {
@@ -580,10 +595,9 @@ async fn decode_last_prices(
     mappings: &[MarketMapping],
 ) -> anyhow::Result<Vec<MarketLastPrice>> {
     let wire: LastPrices = serde_json::from_value(value)?;
-    let rows = ordered_rows(mappings, wire.last_prices, |row| &row.instrument_uid)?;
-    let mut prices = Vec::with_capacity(rows.len());
-
-    for (row, mapping) in rows.into_iter().zip(mappings) {
+    let prices = decode_snapshot_rows(mappings, wire.last_prices, |mapping, row| {
+        anyhow::ensure!(!row["price"].is_null(), "missing exchange price");
+        let row: WireLastPrice = serde_json::from_value(row).context("invalid last price")?;
         anyhow::ensure!(
             row.last_price_type == "LAST_PRICE_EXCHANGE",
             "last price source is not exchange"
@@ -591,8 +605,8 @@ async fn decode_last_prices(
         let price = mapping.price(&row.price)?;
         let ts_event = try_datetime_to_unix_nanos(row.time)?;
         anyhow::ensure!(ts_event.as_u64() > 0, "invalid exchange timestamp");
-        prices.push((mapping.instrument, price, ts_event));
-    }
+        Ok((mapping.instrument, price, ts_event))
+    })?;
     let latest = prices
         .iter()
         .map(|(_, _, at)| *at)
@@ -1222,6 +1236,54 @@ mod tests {
             *bad.pointer_mut(path).unwrap() = value;
             assert!(decode_last_prices(bad, &mappings).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_snapshots_identify_all_unavailable_listings_in_request_order() {
+        let mappings = [
+            mapping(),
+            MarketMapping {
+                instrument: "SR220CM7-SPBOPT.MOEX".parse().unwrap(),
+                uid: "option".into(),
+                ..mapping()
+            },
+            MarketMapping {
+                instrument: "SRH7-SPBFUT.MOEX".parse().unwrap(),
+                uid: "future".into(),
+                ..mapping()
+            },
+        ];
+        let prices = json!({"lastPrices": [
+            {"instrumentUid":"future"},
+            {"instrumentUid":"option","price":{"units":"1"},"time":"2025-02-03T07:00:00Z","lastPriceType":"LAST_PRICE_EXCHANGE"},
+        ]});
+        let error = decode_last_prices(prices, &mappings).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid snapshot for SBER.MOEX: missing snapshot row, SRH7-SPBFUT.MOEX: missing exchange price"
+        );
+
+        let statuses = json!({"tradingStatuses":[
+            {"instrumentUid":"future","tradingStatus":"SECURITY_TRADING_STATUS_NORMAL_TRADING"},
+            {"instrumentUid":"option","tradingStatus":" "},
+        ]});
+        let error = decode_statuses(&mappings, statuses, received()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid snapshot for SBER.MOEX: missing snapshot row, SR220CM7-SPBOPT.MOEX: missing trading status"
+        );
+
+        let duplicate =
+            json!({"lastPrices":[{"instrumentUid":"future"},{"instrumentUid":"future"}]});
+        let error = decode_last_prices(duplicate, &mappings).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate snapshot response for SRH7-SPBFUT.MOEX")
+        );
+        let foreign = json!({"tradingStatuses":[{"instrumentUid":"untrusted"}]});
+        let error = decode_statuses(&mappings, foreign, received()).unwrap_err();
+        assert_eq!(error.to_string(), "unexpected snapshot response UID");
     }
 
     #[tokio::test]

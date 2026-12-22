@@ -519,6 +519,9 @@ Python result contains the price, event time and receipt time in UTC
 nanoseconds. Grouped index subscriptions also use this operation for
 initial and periodic reconciliation. A missing or non-exchange price
 invalidates the batch and the subscription retries each UID separately.
+For both statuses and prices, missing rows and invalid payloads identify
+the affected instruments in request order. An unknown or duplicate UID
+invalidates the response before any payload is used.
 DFA history accepts only candles explicitly marked `CANDLE_SOURCE_EXCHANGE`.
 An empty response can coexist with a last price. Unfiltered broker prices
 with unspecified origin cannot fill gaps in exchange history.
