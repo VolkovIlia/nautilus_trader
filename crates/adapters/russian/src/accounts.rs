@@ -533,14 +533,16 @@ fn verify_class_wallets(
     verified: &[VerifiedInstrument],
     money: &[ExactMoney],
     blocked: &[ExactMoney],
+    contract_orders: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        verified.len() == 1
+        contract_orders
+            || verified.len() == 1
             || (!verified.is_empty()
                 && verified
                     .iter()
                     .all(|item| item.manifest.family == InstrumentFamily::Currency)),
-        "expected a single class instrument or a delivery portfolio"
+        "expected a single instrument, derivative purchases or a delivery portfolio"
     );
     let rub = Currency::RUB();
     let wallet = money
@@ -691,8 +693,20 @@ pub(crate) fn decode_scoped(
     let money = cash(p.money, false)?;
     let blocked_money = cash(p.blocked, true)?;
 
+    let contract_orders = class.is_some_and(|group| {
+        group.sales.is_empty()
+            && matches!(group.single, ClassReservation::Buy { .. })
+            && !verified.is_empty()
+            && verified.iter().all(|item| {
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                )
+            })
+    });
+
     if class.is_some() {
-        verify_class_wallets(&f, verified, &money, &blocked_money)?;
+        verify_class_wallets(&f, verified, &money, &blocked_money, contract_orders)?;
     }
     let read_delivery = class.is_none()
         && verified
@@ -919,6 +933,20 @@ pub(crate) fn decode_scoped(
                         .checked_add(reserve.amount_nanos)
                         .and_then(|value| Decimal::try_from_i128_with_scale(value, 9).ok())
                         == Some(quantity);
+                // In the sandbox only the order block reduces Positions.money.
+                // Keep the split provisional until WithdrawLimits confirms both parts.
+                let split = contract_orders
+                    && future_guarantee_scope
+                    && currency == Currency::RUB()
+                    && available >= 0
+                    && quantity > Decimal::try_from_i128_with_scale(available, 9)?
+                    && quantity
+                        < Decimal::try_from_i128_with_scale(
+                            available
+                                .checked_add(reserve.amount_nanos)
+                                .context("derivative wallet overflow")?,
+                            9,
+                        )?;
                 anyhow::ensure!(
                     !row.blocked
                         && !*matched
@@ -933,7 +961,9 @@ pub(crate) fn decode_scoped(
                                 lot_size,
                             )
                         }
-                        && (order_only || quantity == Decimal::try_from_i128_with_scale(total, 9)?),
+                        && (split
+                            || order_only
+                            || quantity == Decimal::try_from_i128_with_scale(total, 9)?),
                     "portfolio currency reservation differs from Positions"
                 );
                 *matched = true;
@@ -1093,7 +1123,7 @@ pub(crate) fn decode_scoped(
                 }),
             "unexplained delivery reservation"
         );
-    } else if class.is_some() && verified.len() > 1 {
+    } else if class.is_some() && verified.len() > 1 && !contract_orders {
         observation.delivery_positions(verified)?;
         let locked = observation
             .blocked_money

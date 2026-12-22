@@ -632,9 +632,11 @@ impl ClassScope {
 
             if matches!(reservations.single, ClassReservation::Buy { .. }) {
                 client.account_no_stops(account).await?;
-            } else {
-                client.require_quiet_derivative_account(account).await?;
+                return client
+                    .class_observation(account, self.instruments(), reservations)
+                    .await;
             }
+            client.require_quiet_derivative_account(account).await?;
             client
                 .account_observation(account, self.instruments())
                 .await
@@ -786,11 +788,16 @@ impl ClassScope {
         let price = order.native_price().context("missing class limit")?;
         let minimum_nanos = match self.verified.manifest.family {
             InstrumentFamily::Future => {
-                // WithdrawLimits reports a single guarantee for filled exposure
-                // and working lots. Neither component can cover the other.
+                // Multi-contract recovery independently verifies the filled
+                // guarantee. Only the remainder needs an order reserve.
+                let lots = if self.multiple_contracts() {
+                    remaining
+                } else {
+                    order.lots()
+                };
                 let amount = margin
                     .context("missing futures collateral")?
-                    .checked_mul(Decimal::from(order.lots()))
+                    .checked_mul(Decimal::from(lots))
                     .context("futures collateral overflow")?;
                 let mut nanos = amount;
                 nanos.rescale(9);
@@ -900,9 +907,11 @@ impl ClassScope {
                 anyhow::ensure!(
                     order.side() == OrderSide::Buy
                         && order.short_strategy.is_none()
-                        && initial.lots_executed == 0
-                        && initial.status == BrokerOrderStatus::New,
-                    "expected an unfilled derivative opening purchase"
+                        && matches!(
+                            (initial.status, initial.lots_executed),
+                            (BrokerOrderStatus::New, 0) | (BrokerOrderStatus::Partial, 1..)
+                        ),
+                    "expected a working derivative opening purchase"
                 );
                 let per_lot = if selected.verified.manifest.family == InstrumentFamily::Future {
                     Some(
@@ -959,8 +968,8 @@ impl ClassScope {
         Ok((reservation, observed))
     }
 
-    // A flat sandbox account can reserve price-specific margin below
-    // GetFuturesMargin. Only accept that split when every unfilled order
+    // A sandbox account can reserve price-specific margin below
+    // GetFuturesMargin. Only accept that split when every remaining lot
     // independently prices to the exact block, including commissions.
     async fn confirm_order_block(
         &self,
@@ -977,17 +986,22 @@ impl ClassScope {
             return Ok(());
         };
 
-        if !self.is_derivative() || block.amount_nanos >= *minimum_nanos {
+        if !self.is_derivative() {
+            return Ok(());
+        }
+        let orders = inventory.derivative_order_block()?;
+        // A single-contract account can report the entire block as guarantee.
+        let reserved = if orders == 0 && !self.multiple_contracts() {
+            block.amount_nanos
+        } else {
+            orders
+        };
+
+        if reserved >= *minimum_nanos {
             return Ok(());
         }
         anyhow::ensure!(
-            client.environment() == crate::tbank::Environment::Sandbox
-                && block.currency == Currency::RUB()
-                && block.amount_nanos > 0
-                && inventory
-                    .holdings
-                    .iter()
-                    .all(|row| row.quantity == 0 && row.blocked == 0),
+            client.environment() == crate::tbank::Environment::Sandbox && orders > 0,
             "unverified derivative order wallet"
         );
         let mut priced = 0_i128;
@@ -996,13 +1010,16 @@ impl ClassScope {
         for (&request, observation) in working {
             let order = journal.order(request).context("missing working contract")?;
             anyhow::ensure!(
-                observation.status == BrokerOrderStatus::New
-                    && observation.lots_executed == 0
+                matches!(
+                    (observation.status, observation.lots_executed),
+                    (BrokerOrderStatus::New, 0) | (BrokerOrderStatus::Partial, 1..)
+                ) && observation.lots_executed < order.lots()
                     && order.side() == OrderSide::Buy
                     && order.short_strategy.is_none()
                     && order.instruction() == OrderInstruction::LimitDay,
-                "unexpected derivative order in flat wallet"
+                "unexpected working derivative order"
             );
+            let remaining = order.lots() - observation.lots_executed;
             let item = self.listing(order.instrument())?;
             let at = order.prepared_at();
             let terms = self.book.resolve(order.instrument(), at, at)?;
@@ -1013,13 +1030,13 @@ impl ClassScope {
                         .await?
                         .0;
                     let quote = client
-                        .estimate_futures_margin(order, order.lots(), terms, reference)
+                        .estimate_futures_margin(order, remaining, terms, reference)
                         .await?;
                     (quote.order_margin, quote.commission)
                 }
                 InstrumentFamily::Option => {
                     let quote = client
-                        .estimate_option_premium(order, order.lots(), item, terms)
+                        .estimate_option_premium(order, remaining, item, terms)
                         .await?;
                     (quote.broker_premium, quote.commission)
                 }
@@ -1032,7 +1049,7 @@ impl ClassScope {
                 .context("derivative order block overflow")?;
         }
         anyhow::ensure!(future, "expected working futures collateral");
-        reservation.confirm_priced_block(block.amount_nanos, priced)
+        reservation.confirm_priced_block(orders, priced)
     }
 
     // The opening ledger and wallets must come from the same broker sweep.
@@ -1207,6 +1224,10 @@ impl ClassScope {
             &mut reservation.single,
         )
         .await?;
+        let split_purchase = !multiple
+            && self.verified.manifest.family == InstrumentFamily::Future
+            && matches!(reservation.single, ClassReservation::Buy { .. })
+            && before.derivative_order_block()? > 0;
         let contract_balance =
             |inventory: &AccountObservation,
              withdrawal: &crate::accounts::WithdrawalObservation| {
@@ -1215,6 +1236,7 @@ impl ClassScope {
                         inventory.derivative_balance(verified, withdrawal, clock(), self.max_age_ns)
                     }
                     ClassReservation::Buy { minimum_nanos } => inventory.derivative_order_balance(
+                        verified,
                         withdrawal,
                         minimum_nanos,
                         clock(),
@@ -1223,7 +1245,7 @@ impl ClassScope {
                     _ => anyhow::bail!("unsupported multi-contract reservation"),
                 }
             };
-        let first_balance = if multiple {
+        let first_balance = if multiple || split_purchase {
             let withdrawal = owner.withdrawal_observation().await?;
             Some(contract_balance(&before, &withdrawal)?)
         } else {
@@ -1562,7 +1584,10 @@ impl ClassScope {
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
 
-        let guarantee = if !multiple && self.verified.manifest.family == InstrumentFamily::Future {
+        let guarantee = if !multiple
+            && !split_purchase
+            && self.verified.manifest.family == InstrumentFamily::Future
+        {
             Some(
                 owner
                     .withdrawal_observation()
@@ -1601,7 +1626,10 @@ impl ClassScope {
         // List recovery verifies the complete report against that exact read.
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        let balances = if multiple {
+        let balances = if multiple || split_purchase {
+            if split_purchase {
+                totals.insert(self.instrument(), units);
+            }
             let withdrawal = owner.withdrawal_observation().await?;
             after.verify_positions(&totals)?;
             let balance = contract_balance(&after, &withdrawal)?;
@@ -2241,6 +2269,19 @@ mod tests {
             let selected = scope.select(id).unwrap();
             let margin =
                 (item.manifest.family == InstrumentFamily::Future).then_some(Decimal::from(100));
+            let ClassReservation::Buy { minimum_nanos } =
+                selected.reservation(&order, 1, margin).unwrap()
+            else {
+                panic!("expected remaining purchase");
+            };
+            assert_eq!(
+                minimum_nanos,
+                if margin.is_some() {
+                    100_000_000_000
+                } else {
+                    12_500_000_000
+                }
+            );
             reservations
                 .add(selected.reservation(&order, 0, margin).unwrap(), None)
                 .unwrap();

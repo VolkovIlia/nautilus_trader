@@ -540,17 +540,9 @@ impl AccountObservation {
         ))))
     }
 
-    // Before any contract fills, Positions reports the free wallet, while
-    // WithdrawLimits and Portfolio report total RUB. A position guarantee
-    // cannot also serve as collateral for these outstanding purchases.
-    pub(crate) fn derivative_order_balance(
-        &self,
-        withdrawal: &WithdrawalObservation,
-        minimum_nanos: i128,
-        at: UnixNanos,
-        max_age_ns: u64,
-    ) -> anyhow::Result<AccountBalance> {
-        let guarantee = withdrawal.verify_futures_guarantee(self, at, max_age_ns)?;
+    // Positions.money includes the guarantee on held futures, but excludes
+    // working purchases. The portfolio reports the full settlement wallet.
+    pub(crate) fn derivative_order_block(&self) -> anyhow::Result<i128> {
         let ([wallet], [block], [row]) = (
             self.money.as_slice(),
             self.blocked_money.as_slice(),
@@ -558,25 +550,72 @@ impl AccountObservation {
         ) else {
             anyhow::bail!("missing derivative order wallet or block");
         };
-        let locked = block.amount_nanos;
-        let total = wallet
-            .amount_nanos
-            .checked_add(locked)
+        let total = row.quantity;
+        let orders = total
+            .mantissa()
+            .checked_sub(wallet.amount_nanos)
             .context("derivative order wallet overflow")?;
         anyhow::ensure!(
-            guarantee == 0
-                && minimum_nanos > 0
-                && locked >= minimum_nanos
+            total.scale() == 9
+                && wallet.currency == Currency::RUB()
+                && block.currency == Currency::RUB()
                 && wallet.amount_nanos >= 0
-                && self
-                    .holdings
-                    .iter()
-                    .all(|h| h.quantity == 0 && h.blocked == 0)
-                && row.quantity == Decimal::try_from_i128_with_scale(total, 9)?
+                && orders >= 0
+                && orders <= block.amount_nanos
                 && self
                     .portfolio_rub
                     .as_ref()
-                    .is_some_and(|(uid, amount)| *uid == row.uid && *amount == locked),
+                    .is_some_and(|(uid, amount)| *uid == row.uid && *amount == block.amount_nanos),
+            "unverified derivative order wallet"
+        );
+        Ok(orders)
+    }
+
+    pub(crate) fn derivative_order_balance(
+        &self,
+        verified: &[VerifiedInstrument],
+        withdrawal: &WithdrawalObservation,
+        minimum_nanos: i128,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<AccountBalance> {
+        let orders = self.derivative_order_block()?;
+        withdrawal.window.validate(at, max_age_ns, max_age_ns)?;
+        let locked = self.blocked_money[0].amount_nanos;
+        let total = self.currency_rows[0].quantity.mantissa();
+        let guarantee = locked - orders;
+        let mut held_futures = false;
+
+        for holding in &self.holdings {
+            let item = verified
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == holding.instrument)
+                .context("unmapped derivative position")?;
+            anyhow::ensure!(
+                holding.blocked == 0
+                    && holding.quantity >= 0
+                    && matches!(
+                        item.manifest.family,
+                        InstrumentFamily::Future | InstrumentFamily::Option
+                    ),
+                "unsupported derivative position with active purchases"
+            );
+            held_futures |=
+                holding.quantity > 0 && item.manifest.family == InstrumentFamily::Future;
+        }
+        anyhow::ensure!(
+            self.portfolio_window.received_at <= withdrawal.window.started_at
+                && minimum_nanos > 0
+                && orders >= minimum_nanos
+                && total >= locked
+                && held_futures == (guarantee > 0)
+                && withdrawal.blocked == self.blocked_money
+                && matches!(withdrawal.money.as_slice(), [value] if value.currency == Currency::RUB() && value.amount_nanos == total)
+                && match withdrawal.guarantee.as_slice() {
+                    [] => guarantee == 0,
+                    [value] => value.currency == Currency::RUB() && value.amount_nanos == guarantee,
+                    _ => false,
+                },
             "unverified derivative order collateral"
         );
         let money = |nanos| -> anyhow::Result<Money> {
@@ -588,7 +627,7 @@ impl AccountObservation {
         Ok(AccountBalance::new_checked(
             money(total)?,
             money(locked)?,
-            money(wallet.amount_nanos)?,
+            money(total - locked)?,
         )?)
     }
 
@@ -671,7 +710,7 @@ mod tests {
         let withdrawal = WithdrawalObservation::decode(raw.clone(), window(3, 4)).unwrap();
         let minimum = 250_100_000_000;
         let balance = inventory
-            .derivative_order_balance(&withdrawal, minimum, 5.into(), 10)
+            .derivative_order_balance(&items, &withdrawal, minimum, 5.into(), 10)
             .unwrap();
         assert_eq!(balance.total.as_decimal(), Decimal::from(1000));
         assert_eq!(balance.locked.as_decimal(), Decimal::new(2501, 1));
@@ -685,13 +724,13 @@ mod tests {
         for invalid in [0, minimum + 1] {
             assert!(
                 inventory
-                    .derivative_order_balance(&withdrawal, invalid, 5.into(), 10)
+                    .derivative_order_balance(&items, &withdrawal, invalid, 5.into(), 10)
                     .is_err()
             );
         }
         assert!(
             inventory
-                .derivative_order_balance(&withdrawal, minimum, 15.into(), 10)
+                .derivative_order_balance(&items, &withdrawal, minimum, 15.into(), 10)
                 .is_err()
         );
 
@@ -701,10 +740,85 @@ mod tests {
             let wrong = WithdrawalObservation::decode(changed, window(3, 4)).unwrap();
             assert!(
                 inventory
-                    .derivative_order_balance(&wrong, minimum, 5.into(), 10)
+                    .derivative_order_balance(&items, &wrong, minimum, 5.into(), 10)
                     .is_err()
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn working_purchase_cannot_spend_held_futures_guarantee(#[case] mixed: bool) {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut items = vec![future.clone()];
+        if mixed {
+            let mut option = future;
+            option.manifest.family = InstrumentFamily::Option;
+            option.manifest.mapping.instrument = "OPT.MOEX".parse().unwrap();
+            option.manifest.mapping.uid = "opt".into();
+            option.manifest.position_uid = "opt-pos".into();
+            items.insert(0, option);
+        }
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"900"}],
+            "blocked":[{"currency":"rub","units":"350","nano":100_000_000}],
+            "futures":[{"instrumentUid":"uid","positionUid":"pos","balance":"1"}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "quantity":{"units":"1000"},"blockedLots":{"units":"350","nano":100_000_000}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"futures","quantity":{"units":"1"}}
+        ]});
+        let windows = (window(1, 2), window(2, 3));
+        assert!(decode("a", positions.clone(), portfolio.clone(), &items, windows).is_err());
+        let minimum_nanos = 100_000_000_000;
+        let reservation = ClassReservation::Buy { minimum_nanos };
+
+        if mixed {
+            let mut conflict = portfolio.clone();
+            conflict["positions"][0]["instrumentUid"] = json!("opt");
+            assert!(
+                decode_scoped(
+                    "a",
+                    positions.clone(),
+                    conflict,
+                    &items,
+                    windows,
+                    Some(&reservation.into())
+                )
+                .is_err()
+            );
+        }
+        let inventory = decode_scoped(
+            "a",
+            positions,
+            portfolio,
+            &items,
+            windows,
+            Some(&reservation.into()),
+        )
+        .unwrap();
+        assert_eq!(inventory.derivative_order_block().unwrap(), minimum_nanos);
+        let raw = json!({"money":[{"currency":"rub","units":"1000"}],
+            "blocked":[{"currency":"rub","units":"350","nano":100_000_000}],
+            "blockedGuarantee":[{"currency":"rub","units":"250","nano":100_000_000}]});
+        let verify = |value, minimum| {
+            let withdrawal = WithdrawalObservation::decode(value, window(3, 4)).unwrap();
+            inventory.derivative_order_balance(&items, &withdrawal, minimum, 5.into(), 10)
+        };
+        let balance = verify(raw.clone(), minimum_nanos).unwrap();
+        assert_eq!(balance.total.as_decimal(), Decimal::from(1000));
+        assert_eq!(balance.free.as_decimal(), Decimal::new(6499, 1));
+        assert_eq!(balance.locked.as_decimal(), Decimal::new(3501, 1));
+        assert!(verify(raw.clone(), minimum_nanos + 1).is_err());
+        for key in ["money", "blocked", "blockedGuarantee"] {
+            let mut changed = raw.clone();
+            changed[key][0]["nano"] = json!(100_000_001);
+            assert!(verify(changed, minimum_nanos).is_err());
+        }
+        let mut missing = raw;
+        missing["blockedGuarantee"] = json!([]);
+        assert!(verify(missing, minimum_nanos).is_err());
     }
 
     #[rstest::rstest]

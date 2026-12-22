@@ -4261,31 +4261,34 @@ state, status = await contracts.refresh_derivative_state(
 ```
 
 LiveNode defaults to read-only for this scope. With the original journal
-and no risk profile, a flat account can recover independent unfilled DAY
-purchases. The client matches every active request with its retained
+and no admission profile, an account can recover independent DAY purchases
+alongside long derivative positions. The client matches every active request with its retained
 contract and price. Both active-order lists must agree with the individual
 order states on venue identity, side, requested and filled lots, fees and
 order date. The list can quote a future in RUB while its individual
 report uses points. Both the limit and any trade prices must convert
 exactly on the retained tick grid.
-For a partially filled single-contract order, any trades in
+For a partially filled order, any trades in
 either list must also match the executions confirmed by Operations.
 The client then adds the required futures collateral and option
-premiums. Positions must report free RUB and both Portfolio and
-WithdrawLimits must confirm the total and the order block. If the broker
-locks less than the reference futures margin on a flat account, the client
+premiums. Both Portfolio and
+WithdrawLimits must confirm the total and the combined block. With held
+futures, Positions includes the position guarantee and excludes only the
+working order reserve. WithdrawLimits must independently confirm the
+guarantee. Subtracting it from the block gives the reserve available to
+cover outstanding orders. If this is below reference margin, the client
 requires the exact sum of order-specific margin, premiums and fees from
 fresh price requests. New order admission still budgets the higher of
 reference and order-specific margin. An unknown
-order, a stop or a position guarantee prevents this recovery.
+order, a stop or a guarantee inconsistent with holdings prevents this recovery.
 
 The client reconciles
 one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
 Each position and entry price uses only that contract's fills. Expiration,
-working sales, partial fills on active orders and recovery of working
-orders alongside positions still require a single-contract scope.
+working sales and working orders alongside short positions still require
+a single-contract scope.
 
 For a new order estimate, call `with_derivative_risk` on this configuration,
 then `preview_derivative_order` for one of the selected contracts.
