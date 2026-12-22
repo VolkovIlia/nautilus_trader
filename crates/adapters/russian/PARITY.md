@@ -4019,9 +4019,22 @@ execution = guarded.with_derivative_ioc()
 builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), execution)
 ```
 
-Rust exposes `TBankSandboxOrderConfig::with_derivative_ioc`. Submit one
-order at a time across the account. Lists, linked releases, amendments
-and cancellations are disabled. After a lost reply, reopen the same
+Rust exposes `TBankSandboxOrderConfig::with_derivative_ioc`. One strategy
+can submit independent IOC limits for distinct contracts in the same
+callback. The client queues them locally and dispatches one at a time.
+Each queued order retains its own original deadline. Before the next
+dispatch the client waits for the prior terminal order in the native cache,
+reconciles all holdings and the wallet, and checks current broker limits.
+The batch debit cap counts the full estimated cost of each dispatched
+order, including any canceled remainder.
+
+A local cancellation before admission stops that order and the rest of the
+queue. A failed admission or unresolved dispatch also stops the queue.
+Queued commands have no broker intent and are never replayed on restart.
+Orders with explicit position targets still require exclusive submission.
+Lists, linked releases, amendments and broker cancellations remain disabled.
+
+After a lost reply, reopen the same
 journal and native cache. The client looks up the pending IOC by request
 ID and requires terminal status and reconciled fills before resuming.
 It never resubmits the pending request. This mode is sandbox-only.

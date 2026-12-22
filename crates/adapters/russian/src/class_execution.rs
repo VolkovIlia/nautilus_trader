@@ -126,7 +126,7 @@ pub(crate) struct ClassExecutionClient {
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
-    delivery_queue: submission::DeliveryQueue,
+    submission_queue: submission::SubmissionQueue,
     active_list: crate::order_list::ActiveList,
     list_age_ns: Option<u64>,
     list_sync: submission::ListSync,
@@ -564,7 +564,7 @@ impl ClassExecutionClient {
             commands: Arc::default(),
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
-            delivery_queue: submission::DeliveryQueue::default(),
+            submission_queue: submission::SubmissionQueue::default(),
             active_list: crate::order_list::ActiveList::default(),
             list_age_ns: None,
             list_sync: submission::ListSync::default(),
@@ -2492,7 +2492,7 @@ impl ExecutionClient for ClassExecutionClient {
         {
             let cache = self.cache.try_borrow()?;
             self.active_list.interrupt_all(&cache, self.id, &cmd)?;
-            self.delivery_queue.interrupt_all(&cache, self.id, &cmd)?;
+            self.submission_queue.interrupt_all(&cache, self.id, &cmd)?;
         }
 
         if commands.is_empty() {
@@ -2609,7 +2609,9 @@ impl ClassExecutionClient {
             if let [cmd] = commands {
                 let cache = scope.cache.try_borrow()?;
                 if self.active_list.interrupt_local(&cache, self.id, cmd)?
-                    || self.delivery_queue.interrupt_local(&cache, self.id, cmd)?
+                    || self
+                        .submission_queue
+                        .interrupt_local(&cache, self.id, cmd)?
                 {
                     return Ok(());
                 }
@@ -2972,6 +2974,7 @@ async fn prepare(
     PreparedOrder,
     VerifiedInstrument,
     Option<crate::production_risk::PurchaseBudget>,
+    Option<ClassBudget>,
 )> {
     let mut command = remaining
         .first()
@@ -3026,6 +3029,7 @@ async fn prepare(
     )?;
 
     let mut purchase = None;
+    let mut funding = None;
 
     if client.environment() == Environment::Production {
         anyhow::ensure!(
@@ -3089,7 +3093,7 @@ async fn prepare(
             tail.push(pending);
         }
 
-        verify_class_funding(
+        let (budget, _) = verify_class_funding(
             client,
             (&order, &tail),
             &verified,
@@ -3099,6 +3103,7 @@ async fn prepare(
             (owner, command.strategy_id, None),
         )
         .await?;
+        funding = Some(budget);
     }
 
     if !peers.is_empty() {
@@ -3127,7 +3132,7 @@ async fn prepare(
         "broker inventory changed before class submission"
     );
     cut.require_fresh(clock(), scope.max_age_ns)?;
-    Ok((order, verified, purchase))
+    Ok((order, verified, purchase, funding))
 }
 
 struct ClassFunding<'a> {
