@@ -58,7 +58,7 @@ use crate::{
     command_outcomes::{CommandScope, Dispatch, Dispatches, Request},
     execution::SandboxOrderClient,
     execution_client::{
-        TBankSandboxExecutionConfig, cancel_all_targets, project_replacement,
+        DerivativeMode, TBankSandboxExecutionConfig, cancel_all_targets, project_replacement,
         retained_replacement_updates, submission_covers_query, submission_owns_order,
         validate_cancel_batch, validate_cancel_targets,
     },
@@ -138,6 +138,7 @@ pub(crate) struct ClassExecutionClient {
     cancellations: ClassCancellations,
     connected: bool,
     derivative_ioc: bool,
+    derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
     delivery_enabled: bool,
     interrupted_releases: crate::recovery::InterruptedReleases,
@@ -598,6 +599,7 @@ impl ClassExecutionClient {
             cancellations: ClassCancellations::default(),
             connected: false,
             derivative_ioc: false,
+            derivative_cancel_profile: None,
             derivative_recovery,
             delivery_enabled: false,
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
@@ -612,7 +614,7 @@ impl ClassExecutionClient {
             .context("class execution client disposed")
     }
 
-    fn read_only(&self) -> bool {
+    fn submission_disabled(&self) -> bool {
         self.derivative_recovery
             || self.scope.multiple_contracts() && !self.derivative_ioc
             || self.client.environment() == Environment::Production && !self.delivery_enabled
@@ -644,22 +646,22 @@ impl ClassExecutionClient {
         mut self,
         limit: Option<i64>,
         derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
-        derivative_ioc: bool,
+        derivative_mode: DerivativeMode,
         require_exchange_session: bool,
         list_age_ns: Option<u64>,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !derivative_ioc
+            derivative_mode == DerivativeMode::Standard
                 || (self.client.environment() == Environment::Sandbox
                     && self.scope.multiple_contracts()
                     && derivative_risk.is_some()
                     && require_exchange_session
                     && list_age_ns.is_none()
                     && limit.is_none()),
-            "invalid sandbox derivative IOC policy"
+            "invalid sandbox derivative order policy"
         );
 
-        if derivative_ioc {
+        if derivative_mode == DerivativeMode::Ioc {
             let writer = self
                 .owner()?
                 .try_lock()?
@@ -667,13 +669,20 @@ impl ClassExecutionClient {
                 .queue_writer(QueueKind::DerivativeIoc, self.scope.instruments())?;
             self.submission_queue.receipts = Some((self.id, writer));
         }
-        self.derivative_ioc = derivative_ioc;
+        self.derivative_ioc = derivative_mode == DerivativeMode::Ioc;
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
+        // A cancellation profile scopes commands without enabling new exposure.
+        let admission = if derivative_mode == DerivativeMode::CancelOnly {
+            self.derivative_cancel_profile = derivative_risk.map(|risk| risk.profile);
+            None
+        } else {
+            derivative_risk
+        };
         {
             let mut owner = self.owner()?.try_lock()?;
             owner.require_exchange_session = require_exchange_session;
-            owner.derivative_risk = derivative_risk;
+            owner.derivative_risk = admission;
         }
         Ok(self)
     }
@@ -1798,7 +1807,7 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn deferred_cash_fill_instrument(&self) -> Option<InstrumentId> {
         (self.scope.listings.is_empty()
-            && !self.read_only()
+            && !self.submission_disabled()
             && matches!(
                 self.scope.verified.manifest.family,
                 InstrumentFamily::Currency | InstrumentFamily::Bond | InstrumentFamily::Option
@@ -1807,13 +1816,13 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
         self.deferred_cash_fill_instrument() == Some(instrument)
-            || (!self.read_only()
+            || (!self.submission_disabled()
                 && !self.scope.multiple_contracts()
                 && !self.scope.listings.is_empty()
                 && self.scope.listing(instrument).is_ok())
     }
     fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
-        (!self.read_only()
+        (!self.submission_disabled()
             && !self.scope.multiple_contracts()
             && self.scope.verified.manifest.family == InstrumentFamily::Future)
             .then_some(self.scope.instrument())
@@ -2041,7 +2050,7 @@ impl ExecutionClient for ClassExecutionClient {
         let mut owner = lane.lock().await;
         let access = owner.account_access().await?;
         anyhow::ensure!(
-            self.client.environment() == Environment::Production && self.read_only()
+            self.client.environment() == Environment::Production && self.submission_disabled()
                 || access.full_access,
             "class account lacks full access"
         );
@@ -2701,7 +2710,11 @@ impl ClassQuery {
 
 enum ClassOrderAction {
     Query(Arc<ClassQuery>, Box<OrderAny>),
-    Cancel(Vec<CancelOrder>, Dispatch),
+    Cancel(
+        Vec<CancelOrder>,
+        Dispatch,
+        Option<HashMap<ClientOrderId, OrderAny>>,
+    ),
 }
 
 impl ClassExecutionClient {
@@ -2739,17 +2752,23 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
+        let cancel_only = self.derivative_cancel_profile.is_some();
         anyhow::ensure!(
-            !self.read_only() && !self.derivative_ioc && !self.delivery_enabled,
+            (cancel_only || !self.submission_disabled())
+                && !self.derivative_ioc
+                && !self.delivery_enabled,
             "class cancellation unavailable"
         );
 
+        if let Some(profile) = &self.derivative_cancel_profile {
+            Self::check_cancel_profile(profile, &commands)?;
+        }
         let instrument = commands
             .first()
             .context("missing cancel target")?
             .instrument_id;
         self.scope.listing(instrument)?;
-        validate_cancel_targets(
+        let snapshots = validate_cancel_targets(
             &self.cache,
             self.id,
             self.account,
@@ -2761,7 +2780,11 @@ impl ClassExecutionClient {
             let cache = self.cache.try_borrow()?;
             self.active_list.matching(&cache, &commands)
         };
-        self.schedule_order(ClassOrderAction::Cancel(commands, dispatch))?;
+        self.schedule_order(ClassOrderAction::Cancel(
+            commands,
+            dispatch,
+            cancel_only.then_some(snapshots),
+        ))?;
 
         if let Some(list) = list {
             list.interrupt();
@@ -2777,7 +2800,7 @@ impl ClassExecutionClient {
         // Queries wait for the full group of cancellations to finish.
         let (reservation, wait_for) = match &action {
             ClassOrderAction::Query(..) => (None, Some(Arc::clone(&self.commands))),
-            ClassOrderAction::Cancel(commands, _) => (
+            ClassOrderAction::Cancel(commands, ..) => (
                 Some(self.cancellations.reserve(
                     &self.commands,
                     commands.iter().map(|cmd| cmd.client_order_id),
@@ -2817,12 +2840,20 @@ impl ClassExecutionClient {
                         );
                         vec![ClassPublication::Query(request, cached)]
                     }
-                    ClassOrderAction::Cancel(commands, dispatch) => dispatch
-                        .cancel_orders(&mut owner, commands, &sender)
-                        .await?
-                        .into_iter()
-                        .map(ClassPublication::Cancel)
-                        .collect(),
+                    ClassOrderAction::Cancel(commands, dispatch, snapshots) => {
+                        if let Some(snapshots) = snapshots
+                            && let Err(e) = scope.validate_derivative_cancels(&owner, &snapshots)
+                        {
+                            dispatch.deny(owner.journal(), None, &sender)?;
+                            return Err(e);
+                        }
+                        dispatch
+                            .cancel_orders(&mut owner, commands, &sender)
+                            .await?
+                            .into_iter()
+                            .map(ClassPublication::Cancel)
+                            .collect()
+                    }
                 };
 
                 for publication in requests {

@@ -3293,11 +3293,18 @@ impl ClientConfig for TBankSandboxExecutionConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DerivativeMode {
+    Standard,
+    Ioc,
+    CancelOnly,
+}
+
 /// Optional order controls for the sandbox execution factory.
 #[derive(Clone, Debug)]
 pub struct TBankSandboxOrderConfig {
     base: TBankSandboxExecutionConfig,
-    derivative_ioc: bool,
+    derivative_mode: DerivativeMode,
     derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     pub(crate) max_short_lots: Option<i64>,
     require_exchange_session: bool,
@@ -3328,7 +3335,28 @@ impl TBankSandboxOrderConfig {
             self.derivative_risk.is_some() && self.base.reconciliation.instruments.len() > 1,
             "sandbox IOC requires multiple contracts and a derivative profile"
         );
-        self.derivative_ioc = true;
+        anyhow::ensure!(
+            self.derivative_mode != DerivativeMode::CancelOnly,
+            "incompatible sandbox cancellation policy"
+        );
+        self.derivative_mode = DerivativeMode::Ioc;
+        Ok(self)
+    }
+
+    /// Allow only cancellation of the profiled strategy's retained standalone DAY orders.
+    ///
+    /// # Errors
+    /// Returns an error if IOC is enabled or the multi-contract profile is missing.
+    pub fn with_derivative_cancellation(mut self) -> anyhow::Result<Self> {
+        self.derivative_risk
+            .as_ref()
+            .context("missing sandbox derivative profile")?;
+        anyhow::ensure!(
+            self.base.reconciliation.instruments.len() > 1
+                && self.derivative_mode != DerivativeMode::Ioc,
+            "sandbox cancellation requires multiple contracts without IOC"
+        );
+        self.derivative_mode = DerivativeMode::CancelOnly;
         Ok(self)
     }
 
@@ -3431,7 +3459,7 @@ impl TBankSandboxExecutionConfig {
     pub fn with_exchange_session(self) -> TBankSandboxOrderConfig {
         TBankSandboxOrderConfig {
             base: self,
-            derivative_ioc: false,
+            derivative_mode: DerivativeMode::Standard,
             derivative_risk: None,
             max_short_lots: None,
             require_exchange_session: true,
@@ -3496,7 +3524,7 @@ impl TBankSandboxExecutionConfig {
         validate_short_limit(&self.reconciliation, max_short_lots)?;
         Ok(TBankSandboxOrderConfig {
             base: self,
-            derivative_ioc: false,
+            derivative_mode: DerivativeMode::Standard,
             derivative_risk: None,
             max_short_lots: Some(max_short_lots),
             require_exchange_session: false,
@@ -3620,7 +3648,7 @@ pub fn with_order_list_age(
         base.is::<TBankSandboxExecutionConfig>()
             || base
                 .downcast_ref::<TBankSandboxOrderConfig>()
-                .is_some_and(|policy| !policy.derivative_ioc)
+                .is_some_and(|policy| policy.derivative_mode == DerivativeMode::Standard)
             || base
                 .downcast_ref::<ProfiledProductionConfig>()
                 .is_some_and(|p| p.risk.allow_order_lists),
@@ -3688,7 +3716,7 @@ impl ExecutionClientFactory for TBankSandboxExecutionFactory {
             return Ok(Box::new(client.with_order_policy(
                 policy.and_then(|p| p.max_short_lots),
                 policy.and_then(|p| p.derivative_risk.clone()),
-                policy.is_some_and(|p| p.derivative_ioc),
+                policy.map_or(DerivativeMode::Standard, |p| p.derivative_mode),
                 require_exchange_session,
                 list_age_ns,
             )?));

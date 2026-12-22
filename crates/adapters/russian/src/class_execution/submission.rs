@@ -427,7 +427,7 @@ impl ClassExecutionClient {
         mut commands: Vec<SubmitOrder>,
         list: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.read_only(), "class recovery is read-only");
+        anyhow::ensure!(!self.submission_disabled(), "class recovery is read-only");
         anyhow::ensure!(
             !self.delivery_enabled || !list && commands.len() == 1,
             "production delivery lists disabled"
@@ -1616,7 +1616,7 @@ mod tests {
             ClassMode::Sandbox(&config),
         )
         .unwrap()
-        .with_order_policy(None, Some(risk), true, true, None)
+        .with_order_policy(None, Some(risk), DerivativeMode::Ioc, true, None)
         .unwrap();
         assert!(
             adapter
@@ -1844,7 +1844,7 @@ mod tests {
 
         let reopened = open();
         if production {
-            assert!(reopened.read_only());
+            assert!(reopened.submission_disabled());
         }
         let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
         engine.register_client(Box::new(reopened)).unwrap();

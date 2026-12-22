@@ -8097,7 +8097,14 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     guarded = config.with_derivative_risk(json.dumps(limits))
     with pytest.raises(ValueError, match="derivative profile"):
         config.with_derivative_ioc()
+    with pytest.raises(ValueError, match="derivative profile"):
+        config.with_derivative_cancellation()
+    cancellation = guarded.with_derivative_cancellation()
+    with pytest.raises(ValueError, match="cancellation policy"):
+        cancellation.with_derivative_ioc()
     trading = guarded.with_derivative_ioc()
+    with pytest.raises(ValueError, match="without IOC"):
+        trading.with_derivative_cancellation()
     assert trading.require_exchange_session
     assert guarded.max_short_lots is None
     with pytest.raises(ValueError, match="position limits"):
@@ -8196,6 +8203,10 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), guarded).build()
     node.dispose()
     del node
+    builder = LiveNode.builder("CANCEL", TraderId("TESTER-042"), Environment.SANDBOX)
+    node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), cancellation).build()
+    node.dispose()
+    del node
     builder = LiveNode.builder("IOC", TraderId("TESTER-042"), Environment.SANDBOX)
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), trading).build()
     node.dispose()
@@ -8276,6 +8287,8 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
     bound = config.with_derivative_risk(encoded)
     with pytest.raises(ValueError, match="multiple contracts"):
         bound.with_derivative_ioc()
+    with pytest.raises(ValueError, match="multiple contracts"):
+        bound.with_derivative_cancellation()
     assert bound.require_exchange_session
     assert bound.max_short_lots == (2 if family == "future" else None)
     assert config.max_short_lots is None

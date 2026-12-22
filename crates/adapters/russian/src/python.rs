@@ -49,9 +49,9 @@ use crate::{
         TBankProviderDataConfig,
     },
     execution_client::{
-        TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
-        TBankSandboxDerivativeRecoveryConfig, TBankSandboxExecutionConfig,
-        TBankSandboxExecutionFactory, validate_production_scope,
+        DerivativeMode, TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+        TBankReconciliationConfig, TBankSandboxDerivativeRecoveryConfig,
+        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, validate_production_scope,
     },
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
@@ -3937,7 +3937,7 @@ fn derivative_requests(
     from_py_object
 )]
 pub struct TBankSandboxExecutionClientConfig {
-    derivative_ioc: bool,
+    derivative_mode: DerivativeMode,
     derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     max_list_age_ns: Option<u64>,
     derivative_recovery: bool,
@@ -3969,7 +3969,7 @@ impl TBankSandboxExecutionClientConfig {
         let config = Self {
             max_list_age_ns,
             derivative_recovery: false,
-            derivative_ioc: false,
+            derivative_mode: DerivativeMode::Standard,
             derivative_risk: None,
             require_exchange_session: require_exchange_session || max_reprice_book_age_ns.is_some(),
             max_reprice_book_age_ns,
@@ -4069,7 +4069,29 @@ impl TBankSandboxExecutionClientConfig {
             ));
         }
         let mut config = self.clone();
-        config.derivative_ioc = true;
+
+        if self.derivative_mode == DerivativeMode::CancelOnly {
+            return Err(to_pyvalue_err("incompatible sandbox cancellation policy"));
+        }
+        config.derivative_mode = DerivativeMode::Ioc;
+        Ok(config)
+    }
+
+    /// Allow only cancellation of the profiled strategy's retained standalone DAY orders.
+    fn with_derivative_cancellation(&self) -> PyResult<Self> {
+        self.derivative_risk
+            .as_ref()
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        if self.max_list_age_ns.is_some()
+            || self.reconciliation.instruments.len() < 2
+            || self.derivative_mode == DerivativeMode::Ioc
+        {
+            return Err(to_pyvalue_err(
+                "sandbox cancellation requires multiple contracts without IOC or list deadline",
+            ));
+        }
+        let mut config = self.clone();
+        config.derivative_mode = DerivativeMode::CancelOnly;
         Ok(config)
     }
 
@@ -4376,7 +4398,7 @@ impl TBankSandboxExecutionClientConfig {
         .0;
         Ok(Self {
             derivative_recovery: true,
-            derivative_ioc: false,
+            derivative_mode: DerivativeMode::Standard,
             derivative_risk: None,
             max_list_age_ns: None,
             require_exchange_session: false,
@@ -5715,10 +5737,14 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                     Box::new(TBankSandboxDerivativeRecoveryConfig(base))
                 } else if let Some(risk) = config.derivative_risk {
                     let policy = base.with_derivative_risk(risk).map_err(to_pyvalue_err)?;
-                    Box::new(if config.derivative_ioc {
-                        policy.with_derivative_ioc().map_err(to_pyvalue_err)?
-                    } else {
-                        policy
+                    Box::new(match config.derivative_mode {
+                        DerivativeMode::Standard => policy,
+                        DerivativeMode::Ioc => {
+                            policy.with_derivative_ioc().map_err(to_pyvalue_err)?
+                        }
+                        DerivativeMode::CancelOnly => policy
+                            .with_derivative_cancellation()
+                            .map_err(to_pyvalue_err)?,
                     })
                 } else if let Some(limit) = config.max_short_lots {
                     let policy = base

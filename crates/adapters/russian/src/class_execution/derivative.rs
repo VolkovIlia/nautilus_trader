@@ -13,7 +13,47 @@ pub(crate) enum ObserverOrderQuery<'a> {
     Batch(&'a GenerateOrderStatusReports),
 }
 
+impl ClassExecutionClient {
+    pub(super) fn check_cancel_profile(
+        profile: &crate::production_risk::ProductionCashRisk,
+        commands: &[CancelOrder],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            commands
+                .iter()
+                .all(|cmd| cmd.strategy_id == profile.strategy_id
+                    && profile.limits.contains_key(&cmd.instrument_id)
+                    && cmd.venue_order_id.is_some()),
+            "sandbox cancellation requires an authorized contract, strategy and venue"
+        );
+        Ok(())
+    }
+}
+
 impl ClassScope {
+    pub(super) fn validate_derivative_cancels(
+        &self,
+        owner: &SandboxOrderClient,
+        snapshots: &HashMap<ClientOrderId, OrderAny>,
+    ) -> anyhow::Result<()> {
+        for (&client, cached) in snapshots {
+            let request = owner.retained_request(Some(client), cached.venue_order_id())?;
+            let order = owner
+                .journal()
+                .order(request)
+                .context("missing retained derivative order")?;
+            anyhow::ensure!(
+                order.instrument() == cached.instrument_id()
+                    && order.matches_listing(self.listing(cached.instrument_id())?)
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && order.direct_submission().is_some()
+                    && order.retained_event(cached)?.is_some(),
+                "sandbox cancellation requires the original standalone DAY order"
+            );
+        }
+        Ok(())
+    }
+
     // Pricing precedes the full broker history read. Never promote a closed
     // session to tradable or give an earlier quote a newer timestamp.
     fn confirm_preview(
@@ -925,6 +965,36 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn derivative_cancel_checks_every_contract_strategy_and_venue() {
+        let (profile, _, _) = crate::production_risk::tests::setup();
+        let cmd = CancelOrder::new(
+            TraderId::from("TESTER-001"),
+            None,
+            profile.strategy_id,
+            InstrumentId::from("TEST.MOEX"),
+            ClientOrderId::from("O-001"),
+            Some(VenueOrderId::from("V-001")),
+            UUID4::new(),
+            clock(),
+            None,
+            None,
+        );
+        let check = |commands: &[CancelOrder]| {
+            ClassExecutionClient::check_cancel_profile(&profile, commands)
+        };
+        check(std::slice::from_ref(&cmd)).unwrap();
+        let mut other = cmd.clone();
+        other.instrument_id = InstrumentId::from("OPTION.MOEX");
+        assert!(check(&[cmd.clone(), other]).is_err());
+        let mut other = cmd.clone();
+        other.strategy_id = StrategyId::from("OTHER-001");
+        assert!(check(&[other]).is_err());
+        let mut missing = cmd;
+        missing.venue_order_id = None;
+        assert!(check(&[missing]).is_err());
+    }
+
+    #[rstest::rstest]
     #[case(false)]
     #[case(true)]
     #[tokio::test]
@@ -990,7 +1060,7 @@ mod tests {
             ClassMode::Sandbox(&config),
         )
         .unwrap();
-        assert!(client.read_only());
+        assert!(client.submission_disabled());
         assert_eq!(client.scope.account_type(), AccountType::Margin);
         assert!(client.scope.multiple_contracts());
 
@@ -1008,19 +1078,50 @@ mod tests {
             max_batch_debit_rub_nanos: 100,
             min_free_rub_nanos: 0,
         };
-        let policy = config
-            .clone()
-            .with_derivative_risk(risk.clone())
-            .unwrap()
-            .with_derivative_ioc()
+        let guarded = config.clone().with_derivative_risk(risk.clone()).unwrap();
+        let cancellation = guarded.clone().with_derivative_cancellation().unwrap();
+        assert!(cancellation.clone().with_derivative_ioc().is_err());
+        assert!(
+            crate::execution_client::with_order_list_age(Box::new(cancellation), 1_000_000_000)
+                .is_err()
+        );
+        let client = client
+            .with_order_policy(
+                None,
+                Some(risk.clone()),
+                DerivativeMode::CancelOnly,
+                true,
+                None,
+            )
             .unwrap();
+        assert!(client.submission_disabled());
+        assert!(
+            client
+                .owner()
+                .unwrap()
+                .try_lock()
+                .unwrap()
+                .derivative_risk
+                .is_none()
+        );
+        drop(client);
+        let client = ClassExecutionClient::new(
+            id,
+            TraderId::from("TESTER-001"),
+            CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let policy = guarded.with_derivative_ioc().unwrap();
+        assert!(policy.clone().with_derivative_cancellation().is_err());
         assert!(
             crate::execution_client::with_order_list_age(Box::new(policy), 1_000_000_000).is_err()
         );
         let client = client
-            .with_order_policy(None, Some(risk.clone()), true, true, None)
+            .with_order_policy(None, Some(risk.clone()), DerivativeMode::Ioc, true, None)
             .unwrap();
-        assert!(!client.read_only());
+        assert!(!client.submission_disabled());
         assert!(client.deferred_futures_fill_instrument().is_none());
 
         for (tif, list) in [

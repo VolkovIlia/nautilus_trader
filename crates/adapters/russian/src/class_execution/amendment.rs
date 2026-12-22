@@ -210,7 +210,7 @@ impl ClassExecutionClient {
         anyhow::ensure!(
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
-                && !self.read_only()
+                && !self.submission_disabled()
                 && !self.derivative_ioc
                 && !self.delivery_enabled
                 && cmd.trader_id == self.trader

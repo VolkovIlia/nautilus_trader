@@ -4292,6 +4292,19 @@ then `preview_derivative_order` for one of the selected contracts.
 The daily limit and cash budget use the shared account. Short limits apply
 only to the specified future. A preview never enables multi-contract trading.
 
+For cancellation after restart, register
+`contracts.with_derivative_risk(json.dumps(derivative_risk)).with_derivative_cancellation()`
+in Python or call `TBankSandboxOrderConfig::with_derivative_cancellation`
+in Rust. If the persistent cache only contains the original contract,
+register a TBankDataClient with an instrument provider for the added
+contracts before startup. The sandbox client accepts standard cancellation
+commands only for the bound strategy and contracts in its profile.
+A local refusal emits `OrderCancelDenied`. Each target must match the original standalone DAY
+submission in the journal and the order in the persistent cache, including
+its venue ID. All targets must pass before dispatch. The trading day limit
+does not prevent cancellation. This configuration cannot submit or amend
+orders and cannot be combined with IOC admission.
+
 To submit standalone IOC limits in the sandbox, enable them explicitly
 on the profiled configuration before registering the execution client.
 
