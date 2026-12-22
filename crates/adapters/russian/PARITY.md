@@ -4877,26 +4877,30 @@ Repeated sandbox checks of settled IOC fills update the receipt time in
 memory. An unchanged response adds no journal record. A newly reported
 trade stage still requires verification and durable storage.
 
-To price the same independent IOC limits that a strategy constructs, pass
+To price independent DAY or IOC limits from a strategy, pass
 their native initialization events. Each order carries the strategy ID,
 client order ID, quantity in native units and limit price. The adapter
-converts whole lots and prepares each IOC again against the refreshed
+converts whole lots and prepares each order again against the refreshed
 listing. Stop the node before either call so the journal is available.
 
 ```python
 events = [future_limit.init_event, option_limit.init_event]
-sandbox_estimates = await guarded.preview_derivative_ioc(events)
-production_estimates = await production.preview_derivative_ioc(events, risk_profile_json)
+sandbox_estimates = await guarded.preview_derivative_day(events)
+production_estimates = await production.preview_derivative_day(events, risk_profile_json)
 ```
 
-Rust accepts a slice of `OrderInitialized` events in
-`TBankSandboxOrderConfig::preview_derivative_ioc` and
-`TBankProductionExecutionConfig::preview_derivative_ioc`. The latter
+Use `preview_derivative_ioc` for IOC events. Both methods reject mixed
+time in force and preserve the original instruction through pricing.
+Rust accepts a slice of `OrderInitialized` events on
+`TBankSandboxOrderConfig` and `TBankProductionExecutionConfig`. The latter
 also takes a reference to `ProductionDerivativeRisk`. Both require one
 trader and strategy and reject repeated contracts, duplicate identities,
-non-IOC orders and unsupported instructions. The production estimate uses
+and unsupported instructions. The production estimate uses
 the observer journal and grants no trading authority. Neither call
-reserves order IDs or sends orders.
+reserves order IDs or sends orders. Sandbox reconciliation can append
+verified evidence for earlier fills. Check each estimate's
+`exchange_limit_orders` flag separately. The broker may price an order
+before its contract starts trading.
 
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing

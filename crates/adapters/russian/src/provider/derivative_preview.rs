@@ -59,6 +59,7 @@ struct Estimate {
 pub(crate) struct DerivativeBatch<'a> {
     pub(crate) requests: Cow<'a, [ProductionOrderPreviewRequest]>,
     commands: Vec<SubmitOrder>,
+    instruction: OrderInstruction,
 }
 
 impl<'a> DerivativeBatch<'a> {
@@ -66,14 +67,23 @@ impl<'a> DerivativeBatch<'a> {
         Self {
             requests: Cow::Borrowed(requests),
             commands: Vec::new(),
+            instruction: OrderInstruction::LimitDay,
         }
     }
 
-    pub(crate) fn native_ioc(
+    pub(crate) fn native_limits(
+        instruction: OrderInstruction,
         orders: &[OrderInitialized],
         listings: &[VerifiedInstrument],
     ) -> anyhow::Result<(StrategyId, Self)> {
-        let first = orders.first().context("empty derivative IOC batch")?;
+        let tif = match instruction {
+            OrderInstruction::LimitDay => "DAY",
+            OrderInstruction::LimitIoc => "IOC",
+            _ => anyhow::bail!("unsupported derivative preview instruction"),
+        };
+        let first = orders
+            .first()
+            .with_context(|| format!("empty derivative {tif} batch"))?;
         let mut clients = HashSet::new();
         let mut events = HashSet::new();
         let mut instruments = HashSet::new();
@@ -97,7 +107,7 @@ impl<'a> DerivativeBatch<'a> {
                     ))
                     && events.insert(init.event_id)
                     && instruments.insert(id),
-                "duplicate, future-dated or misrouted derivative IOC"
+                "duplicate, future-dated or misrouted derivative {tif}"
             );
             let command = SubmitOrder::new(
                 init.trader_id,
@@ -114,8 +124,8 @@ impl<'a> DerivativeBatch<'a> {
                 None,
             );
             anyhow::ensure!(
-                PreparedOrder::check_command(&command, id, now)? == OrderInstruction::LimitIoc,
-                "expected independent derivative IOC limit"
+                PreparedOrder::check_command(&command, id, now)? == instruction,
+                "expected independent derivative {tif} limit"
             );
             let quantity = init.quantity.as_decimal();
             let lot = Decimal::from(item.manifest.mapping.lot_size);
@@ -131,10 +141,7 @@ impl<'a> DerivativeBatch<'a> {
                         .checked_div(lot)
                         .context("invalid derivative lot size")?,
                 )?,
-                price: init
-                    .price
-                    .context("missing derivative IOC limit")?
-                    .as_decimal(),
+                price: init.price.context("missing derivative limit")?.as_decimal(),
                 funding: item.manifest.family.derivative_funding()?,
             };
             item.manifest.derivative_request_units(&request)?;
@@ -146,6 +153,7 @@ impl<'a> DerivativeBatch<'a> {
             Self {
                 requests: Cow::Owned(requests),
                 commands,
+                instruction,
             },
         ))
     }
@@ -160,12 +168,8 @@ impl<'a> DerivativeBatch<'a> {
         Ok(())
     }
 
-    pub(crate) fn instruction(&self) -> OrderInstruction {
-        if self.commands.is_empty() {
-            OrderInstruction::LimitDay
-        } else {
-            OrderInstruction::LimitIoc
-        }
+    pub(crate) const fn instruction(&self) -> OrderInstruction {
+        self.instruction
     }
 
     pub(crate) fn prepare(
@@ -537,7 +541,9 @@ mod tests {
     #[rstest::rstest]
     #[case(InstrumentFamily::Future, "-1.25")]
     #[case(InstrumentFamily::Option, "1.25")]
-    fn native_ioc_preview_preserves_units_limit_and_identity(
+    fn native_limit_preview_preserves_units_limit_and_identity(
+        #[values(OrderInstruction::LimitIoc, OrderInstruction::LimitDay)]
+        instruction: OrderInstruction,
         #[case] family: InstrumentFamily,
         #[case] limit: &str,
     ) {
@@ -557,18 +563,31 @@ mod tests {
                 tick_value: Decimal::new(25, 2),
             };
         }
+        let (tif, other, wire) = match instruction {
+            OrderInstruction::LimitIoc => (
+                TimeInForce::Ioc,
+                TimeInForce::Day,
+                "TIME_IN_FORCE_FILL_AND_KILL",
+            ),
+            OrderInstruction::LimitDay => (TimeInForce::Day, TimeInForce::Ioc, "TIME_IN_FORCE_DAY"),
+            _ => unreachable!(),
+        };
         let init = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(terms.instrument)
             .client_order_id(ClientOrderId::from("native-ioc"))
             .side(OrderSide::Buy)
             .quantity(Quantity::from(20))
             .price(Price::from(limit))
-            .time_in_force(TimeInForce::Ioc)
+            .time_in_force(tif)
             .build()
             .init_event()
             .clone();
         let build = |init: &OrderInitialized| {
-            DerivativeBatch::native_ioc(std::slice::from_ref(init), std::slice::from_ref(&item))
+            DerivativeBatch::native_limits(
+                instruction,
+                std::slice::from_ref(init),
+                std::slice::from_ref(&item),
+            )
         };
         let (strategy, batch) = build(&init).unwrap();
         assert_eq!(strategy, init.strategy_id);
@@ -583,7 +602,8 @@ mod tests {
         assert_eq!(order.native_price(), init.price.map(|px| px.as_decimal()));
         assert_eq!(order.native_units(order.lots()).unwrap(), 20);
         let body = order.request_body().unwrap();
-        assert_eq!(body["timeInForce"], "TIME_IN_FORCE_FILL_AND_KILL");
+        assert_eq!(order.instruction(), instruction);
+        assert_eq!(body["timeInForce"], wire);
         assert_eq!(body["quantity"], "2");
         assert_eq!(body["confirmMarginTrade"], false);
         let dir = tempfile::tempdir().unwrap();
@@ -609,7 +629,7 @@ mod tests {
         invalid.quantity = Quantity::from(11);
         assert!(build(&invalid).is_err());
         invalid = init.clone();
-        invalid.time_in_force = TimeInForce::Day;
+        invalid.time_in_force = other;
         assert!(build(&invalid).is_err());
         invalid = init;
         invalid.reduce_only = true;

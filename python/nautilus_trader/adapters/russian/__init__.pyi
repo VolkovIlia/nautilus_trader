@@ -935,6 +935,9 @@ class TBankProductionExecutionClientConfig:
     def preview_derivative_ioc(
         self, orders: typing.Sequence[model.OrderInitialized], risk_profile_json: str
     ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...
+    def preview_derivative_day(
+        self, orders: typing.Sequence[model.OrderInitialized], risk_profile_json: str
+    ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...
     def preview_derivative_orders(
         self,
         strategy_id: model.StrategyId,
@@ -1036,6 +1039,9 @@ class TBankSandboxExecutionClientConfig:
     def with_derivative_risk(self, risk_profile_json: str) -> TBankSandboxExecutionClientConfig: ...
     def with_derivative_ioc(self) -> TBankSandboxExecutionClientConfig: ...
     def preview_derivative_ioc(
+        self, orders: typing.Sequence[model.OrderInitialized]
+    ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...
+    def preview_derivative_day(
         self, orders: typing.Sequence[model.OrderInitialized]
     ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...
     def preview_derivative_orders(

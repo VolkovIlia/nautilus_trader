@@ -4002,6 +4002,32 @@ impl TBankSandboxExecutionClientConfig {
             max_age_ns: self.max_age_ns,
         }
     }
+
+    fn preview_native_derivatives<'py>(
+        &self,
+        instruction: crate::orders::OrderInstruction,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = self
+            .derivative_risk
+            .clone()
+            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
+        let config = self
+            .settlement_config()
+            .with_derivative_risk(risk)
+            .map_err(to_pyvalue_err)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_native_derivatives(instruction, &orders)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -4055,24 +4081,18 @@ impl TBankSandboxExecutionClientConfig {
         py: Python<'py>,
         orders: Vec<OrderInitialized>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let risk = self
-            .derivative_risk
-            .clone()
-            .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
-        let config = self
-            .settlement_config()
-            .with_derivative_risk(risk)
-            .map_err(to_pyvalue_err)?;
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let previews = config
-                .preview_derivative_ioc(&orders)
-                .await
-                .map_err(to_pyruntime_err)?;
-            Ok(previews
-                .into_iter()
-                .map(|inner| PyTBankDerivativeOrderPreview { inner })
-                .collect::<Vec<_>>())
-        })
+        self.preview_native_derivatives(crate::orders::OrderInstruction::LimitIoc, py, orders)
+    }
+
+    /// Estimate independent DAY limit orders from native initialization events in native units.
+    /// Requires a stopped node. No broker order is submitted or reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_day<'py>(
+        &self,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.preview_native_derivatives(crate::orders::OrderInstruction::LimitDay, py, orders)
     }
 
     /// Estimate distinct limits together using one sandbox wallet and the bound profile.
@@ -4903,6 +4923,30 @@ impl PyTBankProductionExecutionClientConfig {
             })
         })
     }
+
+    fn preview_native_derivatives<'py>(
+        &self,
+        instruction: crate::orders::OrderInstruction,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+        risk_profile_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(to_pyvalue_err)?;
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = config
+                .preview_native_derivatives(instruction, &orders, &risk)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -5298,21 +5342,29 @@ impl PyTBankProductionExecutionClientConfig {
         orders: Vec<OrderInitialized>,
         risk_profile_json: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+        self.preview_native_derivatives(
+            crate::orders::OrderInstruction::LimitIoc,
+            py,
+            orders,
             risk_profile_json,
         )
-        .map_err(to_pyvalue_err)?;
-        let config = self.execution.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let previews = config
-                .preview_derivative_ioc(&orders, &risk)
-                .await
-                .map_err(to_pyruntime_err)?;
-            Ok(previews
-                .into_iter()
-                .map(|inner| PyTBankDerivativeOrderPreview { inner })
-                .collect::<Vec<_>>())
-        })
+    }
+
+    /// Estimate independent DAY limit orders from native initialization events in native units.
+    /// Requires a stopped node. No broker order is submitted or reserved.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_day<'py>(
+        &self,
+        py: Python<'py>,
+        orders: Vec<OrderInitialized>,
+        risk_profile_json: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.preview_native_derivatives(
+            crate::orders::OrderInstruction::LimitDay,
+            py,
+            orders,
+            risk_profile_json,
+        )
     }
 
     /// Check a derivative batch against an explicit daily profile and the opening journal.

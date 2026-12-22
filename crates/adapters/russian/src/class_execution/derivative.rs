@@ -19,12 +19,13 @@ impl ClassScope {
     fn confirm_preview(
         &self,
         preview: &mut crate::provider::DerivativeOrderPreview,
+        instruction: OrderInstruction,
         status: &crate::market::TradingStatus,
         access: &crate::accounts::AccountAccess,
         opened: UnixNanos,
-        cut_at: UnixNanos,
-        end: UnixNanos,
+        confirmation: crate::accounts::ObservationWindow,
     ) -> anyhow::Result<()> {
+        let end = confirmation.received_at;
         let id = preview.instrument_id;
         let item = self.listing(id)?;
         access
@@ -35,8 +36,8 @@ impl ClassScope {
             access.full_access
                 && access.opened_at == Some(opened)
                 && Environment::Production.account_id(&access.account)? == preview.account_id
-                && preview.observed_at <= cut_at
-                && cut_at <= status.observed_at
+                && preview.observed_at <= confirmation.started_at
+                && confirmation.started_at <= status.observed_at
                 && status.observed_at <= access.window.started_at
                 && status.instrument == id
                 && self
@@ -47,9 +48,7 @@ impl ClassScope {
                 && self.book.resolve(id, end, end)?.id == item.terms_id,
             "derivative preview account, status or terms changed during reconciliation"
         );
-        preview.exchange_limit_orders &= status
-            .require_exchange_order(OrderInstruction::LimitIoc)
-            .is_ok();
+        preview.exchange_limit_orders &= status.require_exchange_order(instruction).is_ok();
         Ok(())
     }
 
@@ -564,8 +563,32 @@ impl TBankProductionExecutionConfig {
         orders: &[OrderInitialized],
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        self.preview_native_derivatives(OrderInstruction::LimitIoc, orders, risk)
+            .await
+    }
+
+    /// Check native DAY limits from one strategy against the production opening and daily profile.
+    /// Requires a stopped node. No order is sent and no capital is reserved.
+    ///
+    /// # Errors
+    /// Returns an error if instructions are unsupported, identities repeat, risk limits fail or broker evidence conflicts.
+    pub async fn preview_derivative_day(
+        &self,
+        orders: &[OrderInitialized],
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        self.preview_native_derivatives(OrderInstruction::LimitDay, orders, risk)
+            .await
+    }
+
+    pub(crate) async fn preview_native_derivatives(
+        &self,
+        instruction: OrderInstruction,
+        orders: &[OrderInitialized],
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let (strategy, batch) =
-            DerivativeBatch::native_ioc(orders, &self.reconciliation.instruments)?;
+            DerivativeBatch::native_limits(instruction, orders, &self.reconciliation.instruments)?;
         self.preview_batch(strategy, &batch, risk).await
     }
 
@@ -651,11 +674,14 @@ impl TBankProductionExecutionConfig {
                 for (preview, status) in previews.iter_mut().zip(&statuses) {
                     scope.confirm_preview(
                         preview,
+                        batch.instruction(),
                         status,
                         &access,
                         history.opened_at,
-                        cut.at,
-                        end,
+                        crate::accounts::ObservationWindow {
+                            started_at: cut.at,
+                            received_at: end,
+                        },
                     )?;
                 }
                 risk.check_portfolio(
@@ -836,11 +862,14 @@ mod tests {
         let end = if change == "last_trade" { 20 } else { 19 };
         let result = scope.confirm_preview(
             &mut preview,
+            OrderInstruction::LimitIoc,
             &status,
             &access,
             1.into(),
-            13.into(),
-            end.into(),
+            ObservationWindow {
+                started_at: 13.into(),
+                received_at: end.into(),
+            },
         );
         assert_eq!(
             result.ok().map(|()| preview.exchange_limit_orders),

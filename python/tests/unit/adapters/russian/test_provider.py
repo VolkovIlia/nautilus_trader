@@ -8129,7 +8129,12 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_orders(strategy, requests)
 
-    def native_ioc(key: str, name: str, owner: StrategyId = strategy) -> OrderInitialized:
+    def native_limit(
+        key: str,
+        name: str,
+        owner: StrategyId = strategy,
+        tif: TimeInForce = TimeInForce.IOC,
+    ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
             strategy_id=owner,
@@ -8138,7 +8143,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             order_side=OrderSide.BUY,
             quantity=Quantity.from_int(1),
             price=Price.from_str("1"),
-            time_in_force=TimeInForce.IOC,
+            time_in_force=tif,
             post_only=False,
             reduce_only=False,
             quote_quantity=False,
@@ -8146,20 +8151,35 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             ts_init=1,
         ).init_event
 
-    future = native_ioc("future", "future-buy")
-    option = native_ioc("option", "option-buy")
+    future = native_limit("future", "future-buy")
+    option = native_limit("option", "option-buy")
     with pytest.raises(ValueError, match="missing sandbox derivative profile"):
         await config.preview_derivative_ioc([future])
     with pytest.raises(RuntimeError, match="empty derivative IOC batch"):
         await trading.preview_derivative_ioc([])
     with pytest.raises(RuntimeError, match="duplicate"):
-        await trading.preview_derivative_ioc([future, native_ioc("option", "future-buy")])
+        await trading.preview_derivative_ioc([future, native_limit("option", "future-buy")])
     with pytest.raises(RuntimeError, match="misrouted"):
         await trading.preview_derivative_ioc(
-            [future, native_ioc("option", "other", StrategyId("OTHER-001"))],
+            [future, native_limit("option", "other", StrategyId("OTHER-001"))],
         )
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_ioc([option, future])
+
+    future_day = native_limit("future", "future-day", tif=TimeInForce.DAY)
+    option_day = native_limit("option", "option-day", tif=TimeInForce.DAY)
+    with pytest.raises(ValueError, match="missing sandbox derivative profile"):
+        await config.preview_derivative_day([future_day])
+    with pytest.raises(RuntimeError, match="empty derivative DAY batch"):
+        await trading.preview_derivative_day([])
+    with pytest.raises(RuntimeError, match="expected independent derivative DAY limit"):
+        await trading.preview_derivative_day([future_day, option])
+    with pytest.raises(RuntimeError, match="expected independent derivative IOC limit"):
+        await trading.preview_derivative_ioc([option, future_day])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await trading.preview_derivative_day([future_day, future_day])
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await trading.preview_derivative_day([future_day, option_day])
     assert not path.exists()
     guarded.create_journal()
     builder = LiveNode.builder("OBSERVE", TraderId("TESTER-042"), Environment.SANDBOX)

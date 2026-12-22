@@ -3381,11 +3381,34 @@ impl TBankSandboxOrderConfig {
         &self,
         orders: &[OrderInitialized],
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        self.preview_native_derivatives(crate::orders::OrderInstruction::LimitIoc, orders)
+            .await
+    }
+
+    /// Estimate independent native DAY limits using the bound sandbox profile.
+    /// Requires a stopped node. No order is sent and no capital is reserved.
+    ///
+    /// # Errors
+    /// Returns an error if native limits are invalid, the profile is absent or broker evidence conflicts.
+    pub async fn preview_derivative_day(
+        &self,
+        orders: &[OrderInitialized],
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
+        self.preview_native_derivatives(crate::orders::OrderInstruction::LimitDay, orders)
+            .await
+    }
+
+    pub(crate) async fn preview_native_derivatives(
+        &self,
+        instruction: crate::orders::OrderInstruction,
+        orders: &[OrderInitialized],
+    ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
         let risk = self
             .derivative_risk
             .as_ref()
             .context("missing sandbox derivative profile")?;
-        let (strategy, batch) = crate::provider::DerivativeBatch::native_ioc(
+        let (strategy, batch) = crate::provider::DerivativeBatch::native_limits(
+            instruction,
             orders,
             &self.base.reconciliation.instruments,
         )?;
