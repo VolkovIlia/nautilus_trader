@@ -1263,7 +1263,7 @@ impl SandboxOrderClient {
         let mut reports = Vec::with_capacity(selected.len());
         let after = self.account_observation(verified).await?;
         verify_spot_interval(before, cut, &after, now(), max_age_ns)?;
-        let delivery = self.environment() == Environment::Production
+        let delivery = (self.environment() == Environment::Production || !selected.is_empty())
             && !verified.is_empty()
             && verified
                 .iter()
@@ -1424,6 +1424,33 @@ impl SandboxOrderClient {
             .journal
             .rest_spot_baseline()
             .context("missing delivery opening history")?;
+        let facts = match self.environment() {
+            Environment::Sandbox => self
+                .journal
+                .settled_delivery_facts(&history.orders, instruments)?,
+            Environment::Production => {
+                self.production_delivery_facts(prior, history, instruments)?
+            }
+        };
+
+        if facts.is_empty() {
+            prior.verify_replay(history)?;
+            anyhow::ensure!(
+                prior.orders == history.orders,
+                "delivery opening order changed"
+            );
+        } else {
+            prior.verify_delivery_extension(history, &facts, instruments, self.environment())?;
+        }
+        Ok(facts)
+    }
+
+    fn production_delivery_facts(
+        &self,
+        prior: &crate::history_recovery::ReconciledSpotHistory,
+        history: &crate::history_recovery::ReconciledSpotHistory,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         let mut facts = Vec::new();
         let account = self.account_id()?;
 
@@ -1485,15 +1512,6 @@ impl SandboxOrderClient {
             );
         }
 
-        if facts.is_empty() {
-            prior.verify_replay(history)?;
-            anyhow::ensure!(
-                prior.orders == history.orders,
-                "delivery opening order changed"
-            );
-        } else {
-            prior.verify_delivery_extension(history, &facts, instruments)?;
-        }
         Ok(facts)
     }
 

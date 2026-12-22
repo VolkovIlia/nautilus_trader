@@ -3820,6 +3820,14 @@ for periodic open-order checks. Opening reports require `open_only=false`
 and exclude external orders without executions. An inconsistency in any
 selected order or execution fails the entire query.
 
+Sandbox currency and metal accounts support the same single and batch
+opening queries. The delivery client accepts `include_opening=true` and
+sorts the combined reports by acceptance time, instrument and venue order.
+The account must have no working orders or active stops during an opening
+refresh. Each subsequent local execution needs its final settlement.
+The sandbox may omit the duration of a historical limit order. In that
+case the order query fails and the verified fills remain available.
+
 For the batch, `ts_last` records when the journal first observed the opening
 account snapshot. Both time bounds are inclusive on that timestamp, which
 stays fixed across later income postings. It does not identify the exact

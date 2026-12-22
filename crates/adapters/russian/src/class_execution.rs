@@ -2290,7 +2290,8 @@ impl ExecutionClient for ClassExecutionClient {
         }
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
         let mut owner = self.owner()?.lock().await;
-        if self.client.environment() == Environment::Production
+        if (self.client.environment() == Environment::Production
+            || self.scope.verified.manifest.family == InstrumentFamily::Currency)
             && owner.journal().opening_order(cmd)?.is_some()
         {
             return owner
@@ -2356,12 +2357,43 @@ impl ExecutionClient for ClassExecutionClient {
             });
             return Ok(result);
         }
-        let reports = self
-            .owner()?
-            .lock()
-            .await
-            .query_order_status_reports(self.account, cmd)
-            .await?;
+        let mut owner = self.owner()?.lock().await;
+        let mut local = cmd.clone();
+        let include_opening = if let Some(params) = local.params.take() {
+            anyhow::ensure!(
+                params.len() == 1
+                    && self.scope.verified.manifest.family == InstrumentFamily::Currency,
+                "invalid delivery order query"
+            );
+            params
+                .get_bool("include_opening")
+                .context("invalid delivery order query")?
+        } else {
+            false
+        };
+        let mut reports = if include_opening && !local.open_only {
+            owner
+                .opening_order_reports(
+                    &local,
+                    self.scope.instruments(),
+                    self.scope.max_pages,
+                    self.scope.max_age_ns,
+                )
+                .await?
+        } else {
+            Vec::new()
+        };
+        reports.extend(
+            owner
+                .query_order_status_reports(self.account, &local)
+                .await?,
+        );
+
+        if include_opening {
+            reports.sort_unstable_by_key(|row| {
+                (row.ts_accepted, row.instrument_id, row.venue_order_id)
+            });
+        }
         anyhow::ensure!(
             reports
                 .iter()
@@ -7461,6 +7493,7 @@ mod tests {
     #[tokio::test]
     async fn delivery_basket_routes_each_wallet_and_replays_shared_trade_numbers() {
         use nautilus_common::clock::VirtualClock;
+        use nautilus_model::enums::OrderType;
 
         use crate::{
             execution_client::TBankReconciliationConfig, order_journal::OrderJournal,
@@ -7474,6 +7507,7 @@ mod tests {
         let mut terms = Vec::new();
         let mut operations = Vec::new();
         let mut settlements = Vec::new();
+        let mut orders = std::collections::HashMap::new();
 
         for (symbol, code, lots) in [
             ("GLDRUB_TOM-CETS.MOEX", "xau", 1_u32),
@@ -7501,6 +7535,15 @@ mod tests {
                 "lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
                 "executedCommission":{"currency":"rub","units":"0"}
             }),20.into()).unwrap();
+            orders.insert(
+                code.to_owned(),
+                crate::history_recovery::HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from(code),
+                    request_id: request.to_string(),
+                    order_type: OrderType::Limit,
+                    placed_at: 12.into(),
+                },
+            );
             journal.admit_submit(order).unwrap();
             journal.observe(obs).unwrap();
             let row = json!({
@@ -7519,7 +7562,30 @@ mod tests {
             instruments.push(item);
             terms.push(dated);
         }
+        assert!(
+            journal
+                .settled_delivery_facts(&orders, &instruments)
+                .is_err()
+        );
         journal.retain_sandbox_settlements(settlements).unwrap();
+        assert_eq!(
+            journal
+                .settled_delivery_facts(&orders, &instruments)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            journal
+                .settled_delivery_facts(&orders, &instruments[..1])
+                .is_err()
+        );
+        orders.get_mut("xau").unwrap().request_id = UUID4::new().to_string();
+        assert!(
+            journal
+                .settled_delivery_facts(&orders, &instruments)
+                .is_err()
+        );
         drop(journal);
         let mut config = TBankSandboxExecutionConfig {
             reconciliation: TBankReconciliationConfig {

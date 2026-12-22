@@ -489,17 +489,20 @@ impl ReconciledSpotHistory {
         next: &Self,
         facts: &[ExecutionFillFact],
         instruments: &[VerifiedInstrument],
+        environment: Environment,
     ) -> anyhow::Result<()> {
+        let account = environment.account_id(&self.account)?;
         anyhow::ensure!(
-            self.transfers.is_some()
+            self.transfers.is_some() == (environment == Environment::Production)
                 && self.transfers == next.transfers
+                && facts.iter().all(|fact| account == fact.account_id)
                 && self.dividends == next.dividends
                 && self.bond_coupons == next.bond_coupons
                 && !instruments.is_empty()
                 && instruments
                     .iter()
                     .all(|item| item.manifest.family == InstrumentFamily::Currency),
-            "production delivery funding or scope changed"
+            "delivery funding or scope changed"
         );
         self.verify_extension_prices(next, facts, &HashSet::new(), instruments)
     }
@@ -3779,25 +3782,44 @@ mod tests {
         opening.cash_nanos = 1_000_000_000_000;
         let scope = &instruments[1..];
         opening
-            .verify_delivery_extension(&live, &live_facts, scope)
+            .verify_delivery_extension(&live, &live_facts, scope, Environment::Production)
             .unwrap();
         assert!(
             opening
-                .verify_delivery_extension(&live, &[], scope)
+                .verify_delivery_extension(&live, &[], scope, Environment::Production)
                 .is_err()
         );
         let mut revised = live.clone();
         revised.transfers = None;
         assert!(
             opening
-                .verify_delivery_extension(&revised, &live_facts, scope)
+                .verify_delivery_extension(&revised, &live_facts, scope, Environment::Production)
+                .is_err()
+        );
+        let mut sandbox = opening.clone();
+        sandbox.transfers = None;
+        let mut settled = live_facts.clone();
+        for fact in &mut settled {
+            fact.account_id = id;
+        }
+        sandbox
+            .verify_delivery_extension(&revised, &settled, scope, Environment::Sandbox)
+            .unwrap();
+        assert!(
+            sandbox
+                .verify_delivery_extension(&revised, &live_facts, scope, Environment::Sandbox)
+                .is_err()
+        );
+        assert!(
+            sandbox
+                .verify_delivery_extension(&live, &settled, scope, Environment::Sandbox)
                 .is_err()
         );
         let mut wrong = live_facts;
         wrong[0].last_px = "999.99".parse().unwrap();
         assert!(
             opening
-                .verify_delivery_extension(&live, &wrong, scope)
+                .verify_delivery_extension(&live, &wrong, scope, Environment::Production)
                 .is_err()
         );
         verify_delivery_prefix(&baseline, id, prefix.clone(), &instruments[1..]).unwrap();

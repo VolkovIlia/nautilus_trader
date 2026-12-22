@@ -1851,6 +1851,61 @@ impl OrderJournal {
         )
     }
 
+    pub(crate) fn settled_delivery_facts(
+        &self,
+        orders: &HashMap<String, HistoricalSpotOrder>,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        anyhow::ensure!(
+            self.production_instrument.is_none(),
+            "expected sandbox journal"
+        );
+        self.require_consistent_executions()?;
+        let account = self.report_account()?;
+        let mut facts = Vec::new();
+
+        for id in self.requests() {
+            let entry = &self.entries[&id];
+            let obs = entry
+                .latest
+                .as_ref()
+                .context("missing delivery observation")?;
+            anyhow::ensure!(
+                obs.status.is_terminal()
+                    && instruments
+                        .iter()
+                        .any(|item| entry.order.matches_listing(item)),
+                "working or out-of-scope delivery order"
+            );
+
+            if obs.lots_executed == 0 {
+                continue;
+            }
+            let evidence = entry
+                .settlement
+                .as_ref()
+                .context("missing delivery settlement")?;
+            let operation = evidence
+                .operation_ids()
+                .next()
+                .context("missing delivery operation")?;
+            let order = orders
+                .get(operation)
+                .context("missing settled delivery order")?;
+            anyhow::ensure!(
+                order.request_id == id.to_string()
+                    && order.order_type == entry.order.instruction().native_type().0
+                    && order.venue_order_id.as_str() == obs.venue_order_id
+                    && obs.order_date.is_none_or(|at| at == order.placed_at),
+                "delivery order identity changed"
+            );
+            let settlement =
+                evidence.settlement(account, &entry.order, &self.settlement_observation(id)?)?;
+            facts.extend(settlement.fills.iter().map(crate::class_recovery::fact));
+        }
+        Ok(facts)
+    }
+
     pub(crate) fn class_execution_facts(
         &self,
         id: UUID4,
