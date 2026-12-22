@@ -116,6 +116,70 @@ impl TBankClient {
     }
 }
 
+// Production snaps the 100 RUB probe up to a clean percentage tick.
+// Principal is the rounded dirty value less separately rounded accrued
+// interest. Keep both in fractional kopecks until the final rounding.
+fn rounded_principal(
+    row: &Value,
+    reference: &WireInstrument,
+    preview: &Value,
+    rate: Decimal,
+) -> anyhow::Result<Decimal> {
+    let nominal = reference.nominal.as_ref().context("missing bond nominal")?;
+    let accrued = live_instruments::money(
+        &row["aciValue"],
+        nominal.currency.to_ascii_uppercase().parse()?,
+    )?
+    .normalize();
+    let face = nominal.value.decimal()?.normalize();
+    let tick = reference.min_price_increment.decimal()?.normalize();
+    let rate = rate.normalize();
+    anyhow::ensure!(
+        reference.lot > 0
+            && face > Decimal::ZERO
+            && tick > Decimal::ZERO
+            && rate > Decimal::ZERO
+            && accrued >= Decimal::ZERO,
+        "invalid production bond FX grid"
+    );
+
+    // One percent of a ruble is one kopeck.
+    let tick_scale = face.scale() + tick.scale();
+    let scale = tick_scale.max(accrued.scale());
+    let unit = 10_i128.pow(scale + rate.scale());
+    let step = face
+        .mantissa()
+        .checked_mul(tick.mantissa())
+        .and_then(|v| v.checked_mul(rate.mantissa()))
+        .and_then(|v| v.checked_mul(10_i128.pow(scale - tick_scale)))
+        .context("bond FX tick overflow")?;
+    let lot = i128::from(reference.lot);
+    let interest = accrued
+        .mantissa()
+        .checked_mul(rate.mantissa())
+        .and_then(|v| v.checked_mul(10_i128.pow(2 + scale - accrued.scale())))
+        .and_then(|v| v.checked_mul(lot))
+        .context("bond FX interest overflow")?;
+    let target = 10_000 * unit;
+    let ticks = target / step + i128::from(target % step != 0);
+    let dirty = ticks
+        .checked_mul(step)
+        .and_then(|v| v.checked_mul(lot))
+        .and_then(|v| v.checked_add(interest))
+        .context("bond FX dirty value overflow")?;
+    let round = |value: i128| value / unit + i128::from(2 * (value % unit) >= unit);
+    let rounded_interest = round(interest);
+    anyhow::ensure!(
+        live_instruments::money(&preview["extraBond"]["aciValue"], Currency::RUB())?
+            == Decimal::try_from_i128_with_scale(rounded_interest, 2)?,
+        "inconsistent broker bond FX accrued interest"
+    );
+    Ok(Decimal::try_from_i128_with_scale(
+        round(dirty) - rounded_interest,
+        2,
+    )?)
+}
+
 fn observation(
     instrument: InstrumentId,
     row: &Value,
@@ -132,12 +196,16 @@ fn observation(
         serde_json::from_value(preview["extraBond"]["nominalConversionRate"].clone())?;
     let rate = conversion.decimal()?;
     anyhow::ensure!(
-        integer(&preview["lotsRequested"])? == 1
-            && live_instruments::money(&preview["initialOrderAmount"], currency)?
-                == Decimal::from(100) * lot_size
-            && rate > Decimal::ZERO,
+        integer(&preview["lotsRequested"])? == 1 && rate > Decimal::ZERO,
         "invalid broker bond FX preview"
     );
+    let principal = live_instruments::money(&preview["initialOrderAmount"], currency)?;
+    let expected = if environment == Environment::Production && row.get("aciValue").is_some() {
+        rounded_principal(row, reference, preview, rate)?
+    } else {
+        Decimal::from(100) * lot_size
+    };
+    anyhow::ensure!(principal == expected, "invalid broker bond FX preview");
     let digest = evidence_digest(&serde_json::to_vec(&(environment, row, preview))?);
     Ok(DatedTerms {
         id: format!("bond-fx-{observed}-{digest}"),
@@ -369,6 +437,81 @@ mod tests {
                 .to_string()
                 .contains("environment mismatch")
         );
+    }
+
+    #[rstest::rstest]
+    #[case(16_726, 1_489_776, 10_689)]
+    #[case(10_171, 905_926, 10_688)]
+    fn production_bond_fx_rounds_dirty_and_accrued_separately(
+        #[case] foreign_accrued: i64,
+        #[case] rub_accrued: i64,
+        #[case] principal: i64,
+    ) {
+        let money = |currency: &str, cents: i64| {
+            json!({
+                "currency": currency, "units":(cents / 100).to_string(),
+                "nano":(cents % 100) * 10_000_000
+            })
+        };
+        let mut row = bond();
+        row["lot"] = json!(1);
+        row["minPriceIncrement"] = json!({"units":"0","nano":100_000});
+        row["nominal"] = money("eur", 10_000_000);
+        row["aciValue"] = money("eur", foreign_accrued);
+        let mut response = preview();
+        response["extraBond"]["nominalConversionRate"] = json!({"units":"89","nano":69_500_000});
+        response["extraBond"]["aciValue"] = money("rub", rub_accrued);
+        response["initialOrderAmount"] = money("rub", principal);
+        let terms = decode(&row, &response, Environment::Production).unwrap();
+        assert_eq!(terms.money.price_increment, Decimal::new(1, 4));
+        assert!(decode(&row, &response, Environment::Sandbox).is_err());
+        for amount in [principal - 1, principal + 1, 10_000] {
+            response["initialOrderAmount"] = money("rub", amount);
+            assert!(decode(&row, &response, Environment::Production).is_err());
+        }
+        response["initialOrderAmount"] = money("rub", principal);
+        response["extraBond"]["aciValue"] = money("rub", rub_accrued + 1);
+        assert!(decode(&row, &response, Environment::Production).is_err());
+        response["extraBond"]["aciValue"] = money("rub", rub_accrued);
+        row["aciValue"] = money("usd", foreign_accrued);
+        assert!(decode(&row, &response, Environment::Production).is_err());
+        row["aciValue"] = money("eur", foreign_accrued);
+        row["minPriceIncrement"] = json!({"units":"0","nano":0});
+        assert!(decode(&row, &response, Environment::Production).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(100, 100, 0, 2_690_000_000, 2_238_387, 1_000_034)]
+    #[case(1_000, 0, 35_000_000, 605_200, 5_036, 10_000_000)]
+    fn production_bond_fx_applies_lot_before_rounding(
+        #[case] lot: i64,
+        #[case] face: i64,
+        #[case] nano: i64,
+        #[case] accrued: i64,
+        #[case] rub_accrued: i64,
+        #[case] principal: i64,
+    ) {
+        let rub = |cents: i64| {
+            json!({
+                "currency":"rub","units":(cents / 100).to_string(),"nano":(cents % 100) * 10_000_000
+            })
+        };
+        let mut row = bond();
+        row["lot"] = json!(lot);
+        row["minPriceIncrement"] = json!({"units":"0","nano":100_000});
+        row["nominal"] = json!({"currency":"usd","units":face.to_string(),"nano":nano});
+        row["aciValue"] = json!({
+            "currency":"usd","units":(accrued / 1_000_000_000).to_string(),
+            "nano":accrued % 1_000_000_000
+        });
+        let mut response = preview();
+        response["extraBond"]["nominalConversionRate"] = json!({"units":"83","nano":211_400_000});
+        response["extraBond"]["aciValue"] = rub(rub_accrued);
+        response["initialOrderAmount"] = rub(principal);
+        let terms = decode(&row, &response, Environment::Production).unwrap();
+        assert_eq!(terms.money.lot_size, Decimal::from(lot));
+        response["initialOrderAmount"] = rub(principal + 1);
+        assert!(decode(&row, &response, Environment::Production).is_err());
     }
 
     #[rstest::rstest]

@@ -2352,6 +2352,8 @@ static TBANK_CLIENT_ID: std::sync::LazyLock<ClientId> =
     std::sync::LazyLock::new(|| ClientId::from(TBANK));
 static TBANK_VENUE: std::sync::LazyLock<Venue> = std::sync::LazyLock::new(|| Venue::from("MOEX"));
 
+type PyCatalogSelection = (Py<PyTBankInstrumentProvider>, Option<Vec<InstrumentId>>);
+
 /// Load a configured set of MOEX instruments using published terms and broker UIDs.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -2397,6 +2399,24 @@ impl PyTBankInstrumentProvider {
         )
         .map_err(to_pyvalue_err)?;
         Ok(Self { universe })
+    }
+
+    /// Combine ordered (catalog, instrument IDs or None) pairs without refreshing listings.
+    /// Preserve original publication times and any broker FX environment restriction.
+    #[staticmethod]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    fn from_catalogs(catalogs: Vec<PyCatalogSelection>) -> PyResult<Self> {
+        let selections = catalogs
+            .iter()
+            .map(|(provider, ids)| (&provider.get().universe, ids.as_deref()))
+            .collect::<Vec<_>>();
+        Ok(Self {
+            universe: TBankInstrumentUniverse::from_catalogs(&selections)
+                .map_err(to_pyvalue_err)?,
+        })
     }
 
     /// Export the ordered selection, contract identities and original dated publications.

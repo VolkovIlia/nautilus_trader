@@ -94,6 +94,24 @@ common time after verification. Configure risk limits on the combined scope.
 
 A new catalog snapshot establishes terms only from its observation time.
 
+To share one inventory between data and execution clients, combine catalog
+observations with `TBankInstrumentUniverse::from_catalogs` in Rust or the
+following Python factory. Each pair selects instrument IDs in order, with
+`None` selecting the entire catalog.
+
+```python
+provider = TBankInstrumentProvider.from_catalogs(
+    [(retained_catalog, None), (new_listings, [option_id])]
+)
+```
+
+This offline operation preserves original listing times, FIGIs and all dated
+revisions for each selected instrument. It rejects overlapping instruments
+and explicit manifests without catalog observations. The combined provider
+inherits any broker FX environment restriction from its sources. Sandbox and
+production FX observations cannot be combined. Keep the complete inventory
+needed for reconciliation and configure order permissions separately.
+
 Save the provider before the first order. Keep the original snapshot with
 the journal and native cache. Use a new path for each independent selection.
 
@@ -735,8 +753,13 @@ and checks the exchange and native identity. It reads `extraBond.nominalConversi
 [GetSandboxOrderPrice](https://developer.tbank.ru/invest/api/sandbox-service-get-sandbox-order-price)
 or [GetOrderPrice](https://developer.tbank.ru/invest/services/orders/methods)
 for each foreign-nominal bond. A one-lot, 100 RUB per security reference
-price checks the response currency and total clean amount. The provider
-submits no order. The age budget starts before catalog discovery and
+price checks the response currency and total clean amount. For production
+listings with accrued interest, the provider converts the percentage tick to RUB and
+rounds the probe up to that grid before applying the lot size. It checks the clean principal as the
+difference between the dirty value and accrued interest, rounding each
+to kopecks separately. Both the principal and accrued interest must match
+the estimate exactly. Sandbox previews and listings without accrued interest
+still require the unadjusted reference amount. The provider submits no order. The age budget starts before catalog discovery and
 cannot exceed 120 seconds. Each observation becomes visible on receipt.
 Refresh the selection when it expires. Broker observations are bound to
 the selected environment and grant no historical or execution authority.

@@ -27,6 +27,55 @@ struct Archive {
 }
 
 impl TBankInstrumentUniverse {
+    /// Compose an ordered catalog from independently observed listings.
+    /// Each selection retains its original identity, observation time and all
+    /// dated publications. Use `None` to include a complete catalog.
+    ///
+    /// The result inherits any broker FX environment restriction, even when
+    /// selecting only part of a catalog. Explicit manifests lack catalog evidence.
+    ///
+    /// # Errors
+    /// Returns an error if selections are empty or overlap, catalog evidence is
+    /// missing, FX environments conflict or terms are invalid.
+    pub fn from_catalogs(catalogs: &[(&Self, Option<&[InstrumentId]>)]) -> anyhow::Result<Self> {
+        let mut manifests = Vec::new();
+        let mut details = HashMap::new();
+        let mut terms = Vec::new();
+        let mut environment = None;
+
+        for &(catalog, ids) in catalogs {
+            let selected = catalog.select(ids, None)?;
+            anyhow::ensure!(!selected.is_empty(), "empty catalog selection");
+
+            if let Some(env) = catalog.broker_fx_environment {
+                anyhow::ensure!(
+                    environment.is_none_or(|previous| previous == env),
+                    "conflicting broker FX environments"
+                );
+                environment = Some(env);
+            }
+
+            for manifest in selected {
+                let id = manifest.mapping.instrument;
+                let listing = catalog
+                    .listing_details
+                    .get(&id)
+                    .context("catalog observation required")?;
+                anyhow::ensure!(
+                    details.insert(id, listing.clone()).is_none(),
+                    "overlapping catalog selections for {id}"
+                );
+                terms.extend(catalog.book.publications(id).cloned());
+                manifests.push(manifest.clone());
+            }
+        }
+
+        let book = Arc::new(TermsBook::new(terms)?);
+        let mut universe = Self::from_selection(manifests, book, details)?;
+        universe.broker_fx_environment = environment;
+        Ok(universe)
+    }
+
     /// Save a credential-free selection with the original terms and broker identity checks.
     /// Keep this snapshot alongside the matching order journal and native cache.
     ///
@@ -105,5 +154,64 @@ impl TBankInstrumentUniverse {
         universe.live_details = Arc::new(Mutex::new(pins));
         universe.broker_fx_environment = selection.broker_fx_environment;
         Ok(universe)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::provider::tests::listing;
+
+    #[rstest::rstest]
+    fn catalog_selection_preserves_revisions_and_restricts_fx_origin() {
+        let (mut original, _) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 10.into()).unwrap();
+        let mut versions = original.book.ordered_versions();
+        let mut update = versions[0].clone();
+        let id = update.instrument;
+        update.supersedes = Some(update.id.clone());
+        update.id = "corrected".into();
+        update.available_at = 15.into();
+        update.source_sha256 = "b".repeat(64);
+        versions.push(update);
+        original.book = Arc::new(TermsBook::new(versions).unwrap());
+        original.broker_fx_environment = Some(Environment::Sandbox);
+        let mut other = listing();
+        other["ticker"] = json!("OTHER");
+        other["uid"] = json!("second");
+        other["positionUid"] = json!("position-two");
+        let (mut later, _) = TBankInstrumentUniverse::from_shares(vec![other], 20.into()).unwrap();
+        let second = later.manifests[0].mapping.instrument;
+        let combined =
+            TBankInstrumentUniverse::from_catalogs(&[(&later, None), (&original, Some(&[id]))])
+                .unwrap();
+        let saved = combined.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        assert_eq!(restored.broker_fx_environment, Some(Environment::Sandbox));
+        assert_eq!(restored.book.publications(id).count(), 2);
+        assert_ne!(
+            restored.book.resolve(id, 12.into(), 12.into()).unwrap().id,
+            "corrected"
+        );
+        assert_eq!(
+            restored.book.resolve(id, 15.into(), 15.into()).unwrap().id,
+            "corrected"
+        );
+        assert!(restored.book.resolve(second, 19.into(), 19.into()).is_err());
+        let subset =
+            TBankInstrumentUniverse::from_catalogs(&[(&restored, Some(&[second]))]).unwrap();
+        assert_eq!(subset.broker_fx_environment, Some(Environment::Sandbox));
+        assert_eq!(subset.book.publications(id).count(), 0);
+        later.broker_fx_environment = Some(Environment::Production);
+        let error = TBankInstrumentUniverse::from_catalogs(&[(&original, None), (&later, None)])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicting broker FX environments")
+        );
     }
 }

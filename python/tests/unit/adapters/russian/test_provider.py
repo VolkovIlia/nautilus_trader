@@ -3880,6 +3880,74 @@ def test_provider_resolves_selected_broker_identities() -> None:
         other.figi(b.id)
 
 
+def test_combined_catalog_keeps_order_board_and_original_publications() -> None:
+    """
+    Retain the source observations across selection, composition and restart.
+    """
+    first = SHARE | {"figi": "BBG004730N88"}
+    other = first | {"uid": "other", "classCode": "TQTF"}
+    old, (a, b) = TBankInstrumentProvider.from_shares(json.dumps([first, other]), 100)
+    later, _ = TBankInstrumentProvider.from_shares(json.dumps([other]), 200)
+    saved = old.snapshot_json()
+    joined = TBankInstrumentProvider.from_catalogs([(later, None), (old, [a.id])])
+    restored = TBankInstrumentProvider.from_snapshot_json(joined.snapshot_json())
+    assert restored.mappings == [later.mappings[0], old.mappings[0]]
+    assert restored.id_by_figi("BBG004730N88", board="TQTF") == b.id
+    assert restored.id_by_uid("share-uid") == a.id
+    assert restored.load_reference(a.id, json.dumps({"instrument": first}), 100).id == a.id
+    assert restored.load_reference(b.id, json.dumps({"instrument": other}), 200).id == b.id
+    with pytest.raises(ValueError, match="terms coverage"):
+        restored.load_reference(b.id, json.dumps({"instrument": other}), 199)
+    with pytest.raises(ValueError, match="catalog listing"):
+        restored.load_reference(a.id, json.dumps({"instrument": SHARE}), 201)
+    reordered = TBankInstrumentProvider.from_catalogs([(restored, [a.id, b.id])])
+    assert reordered.mappings == old.mappings
+    assert old.snapshot_json() == saved
+
+
+def test_combined_catalog_keeps_execution_scope_separate(tmp_path: Path) -> None:
+    """
+    Two data listings can refer to one position and cannot both enter reconciliation.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    first, (a,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    second, (b,) = TBankInstrumentProvider.from_shares(json.dumps([other]), 200)
+    joined = TBankInstrumentProvider.from_catalogs([(first, None), (second, None)])
+    assert joined.id_by_uid("other") == b.id
+    path = tmp_path / "observer.journal"
+    with pytest.raises(ValueError, match="ambiguous position UID"):
+        TBankProductionExecutionClientConfig.from_provider(
+            "account",
+            "test-token",
+            path,
+            joined,
+            [a.id],
+            max_age_ns=0,
+        )
+    assert not path.exists()
+
+
+def test_combined_catalog_rejects_missing_or_ambiguous_evidence() -> None:
+    """
+    Reject duplicate identities and implicit changes to listing provenance.
+    """
+    old, (a,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    later, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 200)
+    combine = TBankInstrumentProvider.from_catalogs
+    with pytest.raises(ValueError, match="empty"):
+        combine([])
+    with pytest.raises(ValueError, match="empty catalog selection"):
+        combine([(old, None), (later, [])])
+    with pytest.raises(ValueError, match="overlapping catalog selections"):
+        combine([(old, None), (later, [a.id])])
+    with pytest.raises(ValueError, match="unconfigured"):
+        combine([(old, [InstrumentId.from_str("OTHER-TQBR.MOEX")])])
+    with pytest.raises(ValueError, match="catalog observation required"):
+        combine([(_dated_share_provider(200), None)])
+
+
 def test_provider_snapshot_preserves_catalog_and_rejects_changed_publications() -> None:
     """
     Preserve listing identities and publication times across restarts.
