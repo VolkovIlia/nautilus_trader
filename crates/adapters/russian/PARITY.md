@@ -888,9 +888,17 @@ It returns clean, accrued and dirty settlement amounts in nanounits.
 The clean amount uses the settlement publication visible at trade time.
 Accrued interest per security is already in settlement currency.
 
-For historical replay, supply consecutive, bounded `DatedTerms` in the
-strategy replay configuration. A new FX fixing has its own ID, no
-`supersedes` link and unchanged non-FX economics. The projection checks
+For historical replay, supply bounded `DatedTerms` in the strategy replay
+configuration. Independent fixings meet at a boundary without a `supersedes`
+link. Overlapping observations from `provider.bond_terms_json` retain their
+original validity windows. A refresh must name the immediately preceding
+fixing, become effective when published, and expire no earlier than that
+fixing. Both observations must start at their own publication times.
+A new rate can change only the conversion factor. A future observation
+cannot supply the settlement terms for an earlier trade. Recorded estimates
+support simulated valuation and do not establish actual broker payments.
+
+The projection checks
 all intervening terms for order reservations, fills and settlement. Both
 [isolated](../../portfolio/src/bond.rs) and [mixed](../../portfolio/src/mixed.rs)
 portfolio marks use that history. FX changes revalue open title while

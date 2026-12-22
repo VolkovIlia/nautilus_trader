@@ -2273,10 +2273,33 @@ mod model_tests {
     }
 
     #[rstest]
-    #[case::domestic(false, "100000000000", "105000000000", "1121000000000", "121000000000")]
-    #[case::foreign(true, "125000000000", "130000000000", "1146000000000", "146000000000")]
+    #[case::domestic(
+        false,
+        false,
+        "100000000000",
+        "105000000000",
+        "1121000000000",
+        "121000000000"
+    )]
+    #[case::foreign(
+        true,
+        false,
+        "125000000000",
+        "130000000000",
+        "1146000000000",
+        "146000000000"
+    )]
+    #[case::overlapping_fx(
+        true,
+        true,
+        "125000000000",
+        "130000000000",
+        "1146000000000",
+        "146000000000"
+    )]
     fn moex_mixed_python_strategy_four_asset_classes(
         #[case] foreign: bool,
+        #[case] overlapping: bool,
         #[case] clean: &str,
         #[case] dirty: &str,
         #[case] equity_nanos: &str,
@@ -2350,7 +2373,7 @@ mod model_tests {
         };
         let mut bond_terms = term("bond", bond_id, bond_quote(100_u32), MarginRates::default());
         let mark_terms = if foreign {
-            bond_terms.effective_to = Some(9_u64.into());
+            bond_terms.effective_to = Some(if overlapping { 11_u64 } else { 9_u64 }.into());
             "bond-fixing"
         } else {
             "bond"
@@ -2390,6 +2413,7 @@ mod model_tests {
                 effective_to: Some(12_u64.into()),
                 available_at: 9_u64.into(),
                 source_sha256: "f".repeat(64),
+                supersedes: overlapping.then(|| "bond".to_owned()),
                 ..term(
                     mark_terms,
                     bond_id,

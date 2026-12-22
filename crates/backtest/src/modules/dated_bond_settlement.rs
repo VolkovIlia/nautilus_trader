@@ -2358,7 +2358,9 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn foreign_bond_rolls_fixings_before_coupon_and_principal_without_rebasing() {
+    fn foreign_bond_rolls_fixings_before_coupon_and_principal_without_rebasing(
+        #[values(false, true)] overlapping: bool,
+    ) {
         let (opening, mut terms, execution, mut coupon, mut principals) = lifecycle_fixture();
         let quotation = |nominal: u32, rate: u32| QuoteConvention::CleanPercent {
             nominal: Decimal::from(nominal),
@@ -2377,13 +2379,18 @@ mod tests {
             },
             ..prior.clone()
         };
-        let attached = fixing(&terms[0], "attached-fx", 5, 101);
-        let ex = fixing(&terms[1], "ex-fx", 9, 104);
+        let mut attached = fixing(&terms[0], "attached-fx", 5, 101);
+        let mut ex = fixing(&terms[1], "ex-fx", 9, 104);
         terms[0].money.quotation = quotation(8, 100);
-        terms[0].effective_to = Some(attached.effective_from);
+        if overlapping {
+            attached.supersedes = Some(terms[0].id.clone());
+            ex.supersedes = Some(terms[1].id.clone());
+        } else {
+            terms[0].effective_to = Some(attached.effective_from);
+            terms[1].effective_to = Some(ex.effective_from);
+        }
         terms[1].supersedes = Some(attached.id.clone());
         terms[1].money.quotation = quotation(8, 102);
-        terms[1].effective_to = Some(ex.effective_from);
         terms[2].supersedes = Some(ex.id.clone());
         terms[2].money.quotation = quotation(6, 105);
         terms[3].money.quotation = quotation(0, 110);

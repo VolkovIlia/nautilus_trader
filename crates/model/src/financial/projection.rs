@@ -414,11 +414,23 @@ impl PositionRecord {
                 anyhow::bail!("bond terms changed instrument family");
             };
             *nominal_fx = fixing;
+            // Independent fixings meet at a boundary. A continuing feed can
+            // replace a still valid fixing at publication time, but must not
+            // shorten coverage or permit a temporary revision to revert.
+            // An adjacent explicit successor remains a lifecycle transition.
+            let adjacent =
+                prior.effective_to == Some(next.effective_from) && next.supersedes.is_none();
+            let refresh = next.supersedes.as_ref() == Some(&prior.id)
+                && prior.effective_from == prior.available_at
+                && next.effective_from == next.available_at
+                && prior.effective_from < next.effective_from
+                && prior.effective_to.is_some_and(|end| {
+                    next.effective_from < end && next.effective_to.is_some_and(|until| end <= until)
+                });
             anyhow::ensure!(
                 *nominal_currency != prior.money.currency
-                    && prior.effective_to == Some(next.effective_from)
                     && next.effective_to.is_some()
-                    && next.supersedes.is_none()
+                    && (adjacent || refresh)
                     && expected == next.money,
                 "apply bond lifecycle transitions before changing terms"
             );

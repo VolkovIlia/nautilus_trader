@@ -451,6 +451,64 @@ mod tests {
                 expires_at: None,
             },
         );
+        let live_first = DatedTerms {
+            effective_to: Some(8_u64.into()),
+            ..first.clone()
+        };
+        let live_middle = DatedTerms {
+            effective_to: Some(9_u64.into()),
+            supersedes: Some(first.id.clone()),
+            ..middle.clone()
+        };
+        let live_last = DatedTerms {
+            supersedes: Some(middle.id.clone()),
+            ..last.clone()
+        };
+        let refreshed = |revision| {
+            TermsBook::new(vec![live_last.clone(), revision, live_first.clone()]).unwrap()
+        };
+        let live = refreshed(live_middle.clone());
+        assert_eq!(value(&live).unwrap().equity_nanos, snapshot.equity_nanos);
+        assert_eq!(
+            live.resolve(instrument, 7.into(), 4.into()).unwrap().id,
+            first.id
+        );
+        assert_eq!(
+            live.resolve(instrument, 7.into(), 6.into()).unwrap().id,
+            middle.id
+        );
+        let mut staged = projection.clone();
+        staged.apply(&live, order.clone()).unwrap();
+        assert_eq!(
+            staged.position("p").unwrap().clean_basis(),
+            money(900).amount_nanos
+        );
+        let mut changed = live_middle.clone();
+        changed.money.lot_size = Decimal::TEN;
+
+        for invalid in [
+            changed,
+            DatedTerms {
+                available_at: 6.into(),
+                ..live_middle.clone()
+            },
+            DatedTerms {
+                available_at: 4.into(),
+                ..live_middle.clone()
+            },
+            DatedTerms {
+                effective_to: Some(7.into()),
+                ..live_middle.clone()
+            },
+            DatedTerms {
+                supersedes: None,
+                ..live_middle
+            },
+        ] {
+            let broken = refreshed(invalid);
+            assert!(value(&broken).is_err());
+            assert!(projection.clone().apply(&broken, order.clone()).is_err());
+        }
         let mut amortization = middle.clone();
         amortization.money.quotation = QuoteConvention::CleanPercent {
             nominal: Decimal::from(9),
