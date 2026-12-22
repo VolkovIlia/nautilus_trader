@@ -4065,6 +4065,14 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
+For sandbox derivative IOC orders the client queries the original request
+after submission. A terminal response can echo an improved execution price
+instead of the submitted limit. The echo must match the executed RUB total
+under the dated contract terms. The journal preserves that total across
+restarts and compares it with the signed operation payment, including for
+partially filled cancellations. Futures notional remains separate from cash.
+The native order report continues to use the original limit.
+
 A local cancellation before admission stops that order and the rest of the
 queue. A failed admission or unresolved dispatch also stops the queue.
 Before accepting a queued IOC the client persists its identity, contract

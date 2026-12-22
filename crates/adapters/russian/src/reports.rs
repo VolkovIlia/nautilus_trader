@@ -608,6 +608,7 @@ impl SandboxSettlementEvidence {
             account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
                 && observation.status.is_terminal()
                 && observation.lots_executed > 0
+                && order.family().is_none_or(|family| family == self.family)
                 && order.terms_id() == terms.id
                 && terms.instrument == order.instrument()
                 && terms.money.lot_size == Decimal::from(order.native_units(1)?),

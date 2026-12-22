@@ -115,6 +115,10 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    SandboxIocExecution {
+        observation: BrokerOrderObservation,
+        executed_nanos: i128,
+    },
     PrivateTrades(PrivateTradeBatch),
     PrivateState(PrivateOrderState),
     PrivateFinancial(FinancialObservation),
@@ -221,9 +225,26 @@ struct Entry {
     // Rebuilt from the journal. Repeated polls must not move terminal
     // orders into a more recent reconciliation window.
     terminal_at: Option<UnixNanos>,
+    ioc_total: Option<i128>,
     stages: HashMap<String, BrokerFillStage>,
     costs: Option<MatchedCosts>,
     settlement: Option<Box<SandboxSettlementEvidence>>,
+}
+
+impl Entry {
+    fn verify_ioc_payment(&self, total: Option<i128>, payment: i128) -> anyhow::Result<()> {
+        if let Some(total) = total {
+            let expected = match self.order.side() {
+                OrderSide::Buy => total.checked_neg(),
+                OrderSide::Sell => Some(total),
+            };
+            anyhow::ensure!(
+                expected == Some(payment),
+                "derivative IOC total disagrees with operation"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2046,11 +2067,12 @@ impl OrderJournal {
                     && entry.costs.is_none(),
                 "invalid sandbox settlement scope"
             );
-            row.evidence.settlement(
+            let settlement = row.evidence.settlement(
                 account,
                 &entry.order,
                 &self.settlement_observation(row.request_id)?,
             )?;
+            entry.verify_ioc_payment(entry.ioc_total, settlement.reported_payment.amount_nanos)?;
 
             for trade in row.evidence.validated_trade_ids() {
                 let key = (entry.order.instrument(), trade.to_owned());
@@ -3644,10 +3666,14 @@ impl OrderJournal {
             !prior.status.is_terminal() && obs.observed_at > prior.observed_at,
             "cancel requires a fresh observation of a working order"
         );
-        self.validate_observation(obs)
+        self.validate_observation(obs, None)
     }
 
-    fn validate_observation(&self, obs: &BrokerOrderObservation) -> anyhow::Result<()> {
+    fn validate_observation(
+        &self,
+        obs: &BrokerOrderObservation,
+        total: Option<i128>,
+    ) -> anyhow::Result<()> {
         let entry = self
             .entries
             .get(&obs.request_id)
@@ -3662,9 +3688,29 @@ impl OrderJournal {
             "venue order already belongs to opening history"
         );
 
+        if let Some(amount) = total {
+            anyhow::ensure!(
+                self.production_instrument.is_none()
+                    && entry.order.instruction() == OrderInstruction::LimitIoc
+                    && (entry.order.family().is_none() || entry.order.is_derivative_ioc())
+                    && obs.status.is_terminal()
+                    && obs.lots_executed > 0
+                    && entry.ioc_total.is_none_or(|prior| prior == amount),
+                "invalid or changed sandbox derivative IOC execution"
+            );
+        }
+
+        if let Some(amount) = total.or(entry.ioc_total) {
+            entry.order.verify_ioc_execution(obs, amount)?;
+        }
+
         if let Some(evidence) = &entry.settlement {
             // A later poll may add stages to an originally sparse response.
-            evidence.settlement(self.report_account()?, &entry.order, obs)?;
+            let settlement = evidence.settlement(self.report_account()?, &entry.order, obs)?;
+            entry.verify_ioc_payment(
+                total.or(entry.ioc_total),
+                settlement.reported_payment.amount_nanos,
+            )?;
         }
 
         if entry.costs.is_some() {
@@ -4134,7 +4180,14 @@ impl OrderJournal {
             }
             Record::Observe(obs) => {
                 self.require_consistent_executions()?;
-                self.validate_observation(obs)?;
+                self.validate_observation(obs, None)?;
+            }
+            Record::SandboxIocExecution {
+                observation,
+                executed_nanos,
+            } => {
+                self.require_consistent_executions()?;
+                self.validate_observation(observation, Some(*executed_nanos))?;
             }
             Record::ExecutionConflict(evidence) => {
                 self.validate_execution_conflict(evidence)?;
@@ -4576,6 +4629,34 @@ impl OrderJournal {
         }
     }
 
+    fn install_observation(&mut self, mut obs: BrokerOrderObservation, total: Option<i128>) {
+        self.aliases
+            .insert(obs.venue_order_id.clone(), obs.request_id);
+        let entry = self
+            .entries
+            .get_mut(&obs.request_id)
+            .expect("validated observation");
+
+        if let Some(amount) = total {
+            entry.ioc_total = Some(amount);
+        }
+
+        for stage in &obs.stages {
+            entry.stages.insert(stage.trade_id.clone(), stage.clone());
+        }
+
+        if obs.status.is_terminal() {
+            entry.terminal_at.get_or_insert(obs.observed_at);
+        }
+        // The date belongs to the validated request and venue alias.
+        // Keep sparse wire records intact on disk and restore the same
+        // accepted time during replay. Fees remain observation-specific.
+        if obs.order_date.is_none() {
+            obs.order_date = entry.latest.as_ref().and_then(|prior| prior.order_date);
+        }
+        entry.latest = Some(obs);
+    }
+
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. }
@@ -4628,6 +4709,7 @@ impl OrderJournal {
                         order,
                         latest: None,
                         terminal_at: None,
+                        ioc_total: None,
                         stages: HashMap::new(),
                         costs: None,
                         settlement: None,
@@ -4648,6 +4730,7 @@ impl OrderJournal {
                         order,
                         latest: None,
                         terminal_at: None,
+                        ioc_total: None,
                         stages: HashMap::new(),
                         costs: None,
                         settlement: None,
@@ -4667,29 +4750,11 @@ impl OrderJournal {
                 self.abandoned_replacements.insert(request_id);
                 self.unconfirmed_replacement = None;
             }
-            Record::Observe(mut obs) => {
-                self.aliases
-                    .insert(obs.venue_order_id.clone(), obs.request_id);
-                let entry = self
-                    .entries
-                    .get_mut(&obs.request_id)
-                    .expect("validated observation");
-
-                for stage in &obs.stages {
-                    entry.stages.insert(stage.trade_id.clone(), stage.clone());
-                }
-
-                if obs.status.is_terminal() {
-                    entry.terminal_at.get_or_insert(obs.observed_at);
-                }
-                // The date belongs to the validated request and venue alias.
-                // Keep sparse wire records intact on disk and restore the same
-                // accepted time during replay. Fees remain observation-specific.
-                if obs.order_date.is_none() {
-                    obs.order_date = entry.latest.as_ref().and_then(|prior| prior.order_date);
-                }
-                entry.latest = Some(obs);
-            }
+            Record::SandboxIocExecution {
+                observation,
+                executed_nanos,
+            } => self.install_observation(observation, Some(executed_nanos)),
+            Record::Observe(obs) => self.install_observation(obs, None),
             Record::SandboxSettlement(row) => self.install_settlement(row),
             Record::SandboxSettlements(rows) => {
                 for row in rows {
@@ -5046,7 +5111,10 @@ impl OrderJournal {
         self.validate(&record)?;
         let bytes = self.append(&record)?;
         let changed = match &record {
-            Record::Observe(obs) => self.latest(obs.request_id).is_none_or(|prior| {
+            Record::Observe(obs)
+            | Record::SandboxIocExecution {
+                observation: obs, ..
+            } => self.latest(obs.request_id).is_none_or(|prior| {
                 prior.status != obs.status
                     || prior.lots_executed != obs.lots_executed
                     || prior.actual_commission != obs.actual_commission
@@ -5094,6 +5162,14 @@ impl OrderJournal {
     /// # Errors
     /// Returns an error if it encounters inconsistent observations and storage failures.
     pub fn observe(&mut self, observation: BrokerOrderObservation) -> anyhow::Result<()> {
+        self.observe_with_ioc_total(observation, None)
+    }
+
+    pub(crate) fn observe_with_ioc_total(
+        &mut self,
+        observation: BrokerOrderObservation,
+        total: Option<i128>,
+    ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
 
         if self.contradicts_execution(&observation)? {
@@ -5101,7 +5177,13 @@ impl OrderJournal {
                 observation,
             ));
         }
-        self.commit(Record::Observe(observation))
+        self.commit(match total {
+            Some(executed_nanos) => Record::SandboxIocExecution {
+                observation,
+                executed_nanos,
+            },
+            None => Record::Observe(observation),
+        })
     }
 
     pub(crate) fn admit_cancel(

@@ -1953,6 +1953,142 @@ impl PreparedOrder {
         }))
     }
 
+    pub(crate) fn is_derivative_ioc(&self) -> bool {
+        self.instruction == OrderInstruction::LimitIoc
+            && matches!(
+                self.family,
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            )
+    }
+
+    pub(crate) fn verify_ioc_execution(
+        &self,
+        obs: &BrokerOrderObservation,
+        total: i128,
+    ) -> anyhow::Result<()> {
+        let limit = self.native_price.context("missing derivative limit")?;
+        let unit = if let Some(tick) = &self.futures_tick {
+            tick.notional(limit)?.amount_nanos
+        } else {
+            anyhow::ensure!(
+                total > 0 && self.price_unit == PriceUnit::Currency,
+                "invalid option IOC amount"
+            );
+            ratio(limit, Decimal::ONE, 9)?
+        };
+        let bound = unit
+            .checked_mul(i128::from(self.native_units(obs.lots_executed)?))
+            .context("derivative IOC limit overflow")?;
+        anyhow::ensure!(
+            match self.side {
+                OrderSide::Buy => total <= bound,
+                OrderSide::Sell => total >= bound,
+            },
+            "derivative IOC total outside submitted limit"
+        );
+        let mut gross = 0_i128;
+
+        for stage in &obs.stages {
+            let price = stage.price.amount_nanos;
+            anyhow::ensure!(
+                stage.price.currency == Currency::RUB()
+                    && (self.has_futures_tick() || price > 0)
+                    && match self.side {
+                        OrderSide::Buy => price <= unit,
+                        OrderSide::Sell => price >= unit,
+                    },
+                "derivative IOC stage outside submitted limit"
+            );
+            gross = price
+                .checked_mul(i128::from(self.native_units(stage.lots)?))
+                .and_then(|amount| gross.checked_add(amount))
+                .context("derivative IOC stage overflow")?;
+        }
+        anyhow::ensure!(
+            !obs.stages_complete() || total == gross,
+            "derivative IOC stages disagree with total"
+        );
+        Ok(())
+    }
+
+    // GetSandboxOrderState may echo the execution price in the limit field.
+    // The durable limit remains authoritative. Never use an echo to create fills.
+    pub(crate) fn sandbox_derivative_ioc_total(
+        &self,
+        raw: &Value,
+        terms: &DatedTerms,
+        status: BrokerOrderStatus,
+    ) -> anyhow::Result<Option<i128>> {
+        use nautilus_model::financial::QuantityUnit;
+
+        let future = self.has_futures_tick();
+        let expected = if future {
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitIoc
+                && self.instrument == terms.instrument
+                && self.terms_id == terms.id
+                && terms.money.currency == Currency::RUB()
+                && terms.money.lot_size == Decimal::from(self.lot_size)
+                && self.family.is_none_or(|family| family == expected),
+            "invalid sandbox derivative IOC scope"
+        );
+
+        if future {
+            self.verify_futures_tick(terms)?;
+        } else {
+            anyhow::ensure!(
+                matches!(terms.money.quotation, QuoteConvention::CurrencyPerUnit),
+                "invalid option quotation"
+            );
+        }
+        let wire: WireMoney = serde_json::from_value(raw["initialSecurityPrice"].clone())?;
+        let price = wire.value.decimal()?;
+        let limit = self.native_price.context("missing derivative limit")?;
+        let executed = integer(&raw["lotsExecuted"])?;
+        let filled = status.is_terminal() && executed > 0;
+        anyhow::ensure!(
+            wire.currency
+                .eq_ignore_ascii_case(if future { "pt." } else { "rub" })
+                && (future || price > Decimal::ZERO)
+                && (price == limit
+                    || filled
+                        && match self.side {
+                            OrderSide::Buy => price < limit,
+                            OrderSide::Sell => price > limit,
+                        }),
+            "sandbox derivative IOC price differs from durable intent"
+        );
+
+        if !filled {
+            return Ok(None);
+        }
+        let total: WireMoney = serde_json::from_value(raw["executedOrderPrice"].clone())?;
+        let total = total.exact()?;
+        let amount = terms.money.consideration(
+            price,
+            Decimal::from(self.native_units(executed)?),
+            QuantityUnit::Native,
+        )?;
+        anyhow::ensure!(
+            total.currency == Currency::RUB()
+                && (if price == limit {
+                    match self.side {
+                        OrderSide::Buy => total.amount_nanos <= amount.amount_nanos,
+                        OrderSide::Sell => total.amount_nanos >= amount.amount_nanos,
+                    }
+                } else {
+                    total == amount
+                })
+                && (future || total.amount_nanos > 0),
+            "sandbox derivative IOC execution total mismatch"
+        );
+        Ok(Some(total.amount_nanos))
+    }
+
     pub(crate) fn verify_class_limit(&self, raw: &Value, terms: &DatedTerms) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.instrument == terms.instrument
