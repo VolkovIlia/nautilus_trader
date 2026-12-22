@@ -242,6 +242,8 @@ impl ClassScope {
             journal.production_scope().len() == 1
                 && journal.production_scope().contains(&instrument)
                 && journal.requests().is_empty()
+                && journal.undispatched_queue()?.is_empty()
+                && !journal.has_pending_list_members()?
                 && journal
                     .rest_spot_baseline()
                     .is_none_or(|history| history.transfers.is_some()),

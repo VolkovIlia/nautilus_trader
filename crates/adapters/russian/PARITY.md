@@ -4520,6 +4520,12 @@ estimates = await execution.preview_derivative_orders(
 ```
 
 The Rust method is `TBankProductionExecutionConfig::preview_derivative_orders`.
+After reconciling history, the client checks for active orders and stops
+again, confirms full access to the same account and verifies that the
+contract is still trading under the same dated terms. The estimate keeps
+its original timestamp. Its exchange limit flag requires permission at
+both observations, even if the session opened during reconciliation.
+
 Its final argument is a `ProductionDerivativeRisk` reference. Python accepts
 the following fields in the JSON object. All four fields are required.
 
@@ -4881,7 +4887,8 @@ state, mass = await execution.refresh_derivative_state(
 
 Rust exposes `TBankProductionExecutionConfig::refresh_derivative_state`.
 Create the scoped journal once before the first read. The observer journal
-must contain no local order intents. Both paths refresh all contracts and
+must contain no local order intents or undispatched receipts, including
+list members. Both paths refresh all contracts and
 require consistent cash, withdrawal limits and custody quantities. They
 check active orders and stops twice and compare margin availability
 before and after the account reads. Both contract-only and mixed portfolios use the same collateral

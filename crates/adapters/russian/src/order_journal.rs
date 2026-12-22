@@ -5251,6 +5251,53 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn production_observer_rejects_receipts_without_broker_intents(
+        #[values(false, true)] list: bool,
+    ) {
+        use crate::class_recovery::ClassScope;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer.jsonl");
+        let client = ClientId::from("TBANK");
+        let instrument = prepared().instrument();
+        let anchor = Some(instrument);
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        ClassScope::check_observer_journal(&journal, instrument).unwrap();
+        let (cache, pair) = crate::order_list::tests::cash_pair(client, instrument);
+        let legs = crate::order_list::list_commands(
+            &cache,
+            crate::tbank::Environment::Sandbox,
+            client,
+            pair.trader_id,
+            instrument,
+            &pair,
+        )
+        .unwrap();
+
+        if list {
+            journal
+                .retain_list_admission(&cache, client, &legs, InstrumentFamily::Share)
+                .unwrap();
+        } else {
+            let mut receipt = QueueReceipt::new(client, &legs[0]);
+            receipt.list = None;
+            receipt.delivery = Some(OrderInstruction::LimitIoc);
+            let record = Record::QueuedDelivery(receipt);
+            journal.validate(&record).unwrap();
+            journal.append(&record).unwrap();
+        }
+        let bytes = std::fs::read(&path).unwrap();
+
+        for _ in 0..2 {
+            assert!(journal.requests().is_empty());
+            assert!(ClassScope::check_observer_journal(&journal, instrument).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        }
+    }
+
+    #[rstest::rstest]
     fn opening_request_conflicts_with_queue_in_either_append_order(
         #[values(false, true)] opening_first: bool,
         #[values("client", "command", "parent")] collision: &str,

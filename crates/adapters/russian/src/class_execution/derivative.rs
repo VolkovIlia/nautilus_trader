@@ -13,6 +13,45 @@ pub(crate) enum ObserverOrderQuery<'a> {
 }
 
 impl ClassScope {
+    // Pricing precedes the full broker history read. Never promote a closed
+    // session to tradable or give an earlier quote a newer timestamp.
+    fn confirm_preview(
+        &self,
+        preview: &mut crate::provider::DerivativeOrderPreview,
+        status: &crate::market::TradingStatus,
+        access: &crate::accounts::AccountAccess,
+        opened: UnixNanos,
+        cut_at: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let id = preview.instrument_id;
+        let item = self.listing(id)?;
+        access
+            .window
+            .validate(end, self.max_age_ns, self.max_age_ns)?;
+        item.require_derivative_window(end)?;
+        anyhow::ensure!(
+            access.full_access
+                && access.opened_at == Some(opened)
+                && Environment::Production.account_id(&access.account)? == preview.account_id
+                && preview.observed_at <= cut_at
+                && cut_at <= status.observed_at
+                && status.observed_at <= access.window.started_at
+                && status.instrument == id
+                && self
+                    .book
+                    .resolve(id, preview.observed_at, preview.observed_at)?
+                    .id
+                    == item.terms_id
+                && self.book.resolve(id, end, end)?.id == item.terms_id,
+            "derivative preview account, status or terms changed during reconciliation"
+        );
+        preview.exchange_limit_orders &= status
+            .require_exchange_order(OrderInstruction::LimitIoc)
+            .is_ok();
+        Ok(())
+    }
+
     // Refresh under the same journal lock as the live client. Historical
     // queries must never establish a baseline or advance the observer ledger.
     pub(super) async fn observer_order_reports(
@@ -559,7 +598,7 @@ impl TBankProductionExecutionConfig {
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
-                let (previews, before, after) = client
+                let (mut previews, before, after) = client
                     .derivative_preview_cut(account, &provider, requests, self.max_age_ns)
                     .await?;
                 let fees = risk.check_batch(&previews)?;
@@ -576,6 +615,17 @@ impl TBankProductionExecutionConfig {
                     .production_inventory
                     .as_deref()
                     .context("missing production derivative inventory")?;
+                client.require_quiet_derivative_account(account).await?;
+                let mappings = previews
+                    .iter()
+                    .map(|row| Ok(scope.listing(row.instrument_id)?.manifest.mapping.clone()))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                let statuses = if let [mapping] = mappings.as_slice() {
+                    vec![client.trading_status(mapping).await?]
+                } else {
+                    client.trading_statuses(&mappings).await?
+                };
+                let access = client.account_access(account).await?;
                 let end = clock();
                 anyhow::ensure!(
                     started <= before.positions_window.started_at
@@ -586,6 +636,21 @@ impl TBankProductionExecutionConfig {
                     "stale derivative profile preview"
                 );
                 after.verify_convergence(current, end, self.max_age_ns, self.max_age_ns)?;
+                anyhow::ensure!(
+                    statuses.len() == previews.len(),
+                    "incomplete derivative statuses"
+                );
+
+                for (preview, status) in previews.iter_mut().zip(&statuses) {
+                    scope.confirm_preview(
+                        preview,
+                        status,
+                        &access,
+                        history.opened_at,
+                        cut.at,
+                        end,
+                    )?;
+                }
                 risk.check_portfolio(
                     scope.instruments(),
                     &[&before, &after, current],
@@ -671,6 +736,117 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    #[case("stable", Some(true))]
+    #[case("closed", Some(false))]
+    #[case("reopened", Some(false))]
+    #[case("dealer", Some(false))]
+    #[case("stale", None)]
+    #[case("future", None)]
+    #[case("permission", None)]
+    #[case("account", None)]
+    #[case("opening", None)]
+    #[case("listing", None)]
+    #[case("terms", None)]
+    #[case("last_trade", None)]
+    fn derivative_preview_rechecks_after_history(
+        #[case] change: &str,
+        #[case] expected: Option<bool>,
+    ) {
+        use crate::{
+            accounts::{AccountAccess, ObservationWindow},
+            market::TradingStatus,
+            provider::DerivativeOrderPreview,
+        };
+
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        verified.manifest.family = InstrumentFamily::Option;
+        verified.source = serde_json::json!({"instrument":{
+            "firstTradeDate":"1970-01-01T00:00:00.000000001Z",
+            "lastTradeDate":"1970-01-01T00:00:00.000000020Z",
+            "expirationDate":"1970-01-01T00:00:00.000000030Z"
+        }});
+
+        if change == "terms" {
+            verified.terms_id = "revised".into();
+        }
+        let id = verified.manifest.mapping.instrument;
+        let scope = ClassScope {
+            verified,
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            listings: Arc::default(),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 1,
+        };
+        let zero = Money::zero(Currency::RUB());
+        let mut preview = DerivativeOrderPreview {
+            account_id: Environment::Production.account_id("account").unwrap(),
+            instrument_id: id,
+            side: OrderSide::Buy,
+            lots: 1,
+            max_lots: 2,
+            position_units: 0,
+            projected_units: 10,
+            required_cash: zero,
+            remaining_cash: zero,
+            commission: zero,
+            exchange_limit_orders: change != "reopened",
+            observed_at: 10.into(),
+        };
+        let status = TradingStatus {
+            instrument: if change == "listing" {
+                InstrumentId::from("OTHER.MOEX")
+            } else {
+                id
+            },
+            source_status: if change == "dealer" {
+                "SECURITY_TRADING_STATUS_DEALER_NORMAL_TRADING"
+            } else {
+                "SECURITY_TRADING_STATUS_NORMAL_TRADING"
+            }
+            .into(),
+            limit_orders: change != "closed",
+            market_orders: false,
+            api_trading: true,
+            observed_at: match change {
+                "stale" => 12,
+                "future" => 16,
+                _ => 14,
+            }
+            .into(),
+        };
+        let access = AccountAccess {
+            account: if change == "account" {
+                "other"
+            } else {
+                "account"
+            }
+            .into(),
+            full_access: change != "permission",
+            opened_at: Some(if change == "opening" { 2 } else { 1 }.into()),
+            window: ObservationWindow {
+                started_at: 15.into(),
+                received_at: 17.into(),
+            },
+        };
+        let end = if change == "last_trade" { 20 } else { 19 };
+        let result = scope.confirm_preview(
+            &mut preview,
+            &status,
+            &access,
+            1.into(),
+            13.into(),
+            end.into(),
+        );
+        assert_eq!(
+            result.ok().map(|()| preview.exchange_limit_orders),
+            expected
+        );
+        assert_eq!(preview.observed_at, UnixNanos::from(10));
+    }
 
     #[rstest::rstest]
     fn sandbox_preview_carries_collateral_and_prior_debits(#[values(false, true)] reverse: bool) {
