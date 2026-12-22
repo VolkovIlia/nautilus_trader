@@ -52,7 +52,7 @@ impl ReportedDividendIncome {
     ) -> anyhow::Result<Value> {
         let currency = event.base_currency.context("missing dividend currency")?;
         anyhow::ensure!(
-            super::reports_cash_inventory(event),
+            super::reports_security_cash(event),
             "dividends require reported cash"
         );
         let mut amounts = BTreeMap::<String, i128>::new();
@@ -94,7 +94,7 @@ impl ReportedDividendIncome {
 
     fn decode(event: &AccountState, value: &Value, now: UnixNanos) -> Option<Self> {
         let currency = event.base_currency?;
-        if !super::reports_cash_inventory(event)
+        if !super::reports_security_cash(event)
             || value["account"] != event.account_id.to_string()
             || value["currency"] != currency.code.as_str()
             || value["observed_at"].as_u64()? > event.ts_event.as_u64()

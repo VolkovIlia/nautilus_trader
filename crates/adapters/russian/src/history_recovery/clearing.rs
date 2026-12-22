@@ -61,6 +61,10 @@ pub(crate) struct ContractCashUpdate {
     cash_nanos: i128,
     postings: BTreeMap<String, Value>,
     transfers: Vec<CashTransferPosting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dividends: Vec<DividendPosting>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    coupons: Vec<BondCouponPosting>,
 }
 
 impl ReconciledSpotHistory {
@@ -75,8 +79,14 @@ impl ReconciledSpotHistory {
             .context("missing contract funding")?;
         anyhow::ensure!(
             !self.executions.is_empty()
-                && self.dividends.is_empty()
-                && self.bond_coupons.is_empty()
+                && self
+                    .dividends
+                    .iter()
+                    .all(|row| !rows.contains_key(&row.operation_id))
+                && self
+                    .bond_coupons
+                    .iter()
+                    .all(|row| !rows.contains_key(&row.operation_id))
                 && transfers
                     .iter()
                     .all(|transfer| !rows.contains_key(&transfer.operation_id))
@@ -119,15 +129,13 @@ impl ReconciledSpotHistory {
                 && self.positions == next.positions
                 && self.executions == next.executions
                 && self.orders == next.orders
-                && self.bond_coupons == next.bond_coupons
-                && self.dividends == next.dividends
                 && prior.iter().all(|(id, row)| current.get(id) == Some(row)),
             "retained derivative executions or clearing evidence changed"
         );
         self.income()
             .verify_extension(next.income(), self.cash_nanos)?;
 
-        if prior.len() == current.len() && transfers.len() == incoming.len() {
+        if prior.len() == current.len() && self.income().len() == next.income().len() {
             anyhow::ensure!(
                 self.cash_nanos == next.cash_nanos,
                 "unexplained contract cash change"
@@ -143,6 +151,26 @@ impl ReconciledSpotHistory {
                 .iter()
                 .filter(|(id, _)| !prior.contains_key(*id))
                 .map(|(id, row)| (id.clone(), row.clone()))
+                .collect(),
+            dividends: next
+                .dividends
+                .iter()
+                .filter(|row| {
+                    self.dividends
+                        .binary_search_by(|prior| prior.operation_id.cmp(&row.operation_id))
+                        .is_err()
+                })
+                .cloned()
+                .collect(),
+            coupons: next
+                .bond_coupons
+                .iter()
+                .filter(|row| {
+                    self.bond_coupons
+                        .binary_search_by(|prior| prior.operation_id.cmp(&row.operation_id))
+                        .is_err()
+                })
+                .cloned()
                 .collect(),
             transfers: incoming
                 .iter()
@@ -174,30 +202,47 @@ impl ContractCashUpdate {
                 && self.from == prior.as_of
                 && self.from < self.as_of
                 && !prior.executions.is_empty()
-                && prior.dividends.is_empty()
-                && prior.bond_coupons.is_empty()
-                && (!self.postings.is_empty() || !self.transfers.is_empty()),
+                && (!self.postings.is_empty()
+                    || !self.transfers.is_empty()
+                    || !self.dividends.is_empty()
+                    || !self.coupons.is_empty()),
             "invalid contract cash update scope"
         );
         let mut seen: HashSet<_> = prior
             .orders
             .keys()
             .chain(postings.keys())
+            .chain(prior.dividends.iter().map(|row| &row.operation_id))
+            .chain(prior.bond_coupons.iter().map(|row| &row.operation_id))
             .chain(transfers.iter().map(|row| &row.operation_id))
             .collect();
-        let mut cash = prior.cash_nanos;
+        let mut cash = IncomeCut {
+            at: self.from,
+            transfers: Some(&[]),
+            dividends: &[],
+            coupons: &[],
+        }
+        .verify_extension(
+            IncomeCut {
+                at: self.as_of,
+                transfers: Some(&self.transfers),
+                dividends: &self.dividends,
+                coupons: &self.coupons,
+            },
+            prior.cash_nanos,
+        )?;
 
-        for transfer in &self.transfers {
+        for id in self
+            .transfers
+            .iter()
+            .map(|row| &row.operation_id)
+            .chain(self.dividends.iter().map(|row| &row.operation_id))
+            .chain(self.coupons.iter().map(|row| &row.operation_id))
+        {
             anyhow::ensure!(
-                !transfer.operation_id.trim().is_empty()
-                    && seen.insert(&transfer.operation_id)
-                    && (self.from..=self.as_of).contains(&transfer.at)
-                    && transfer.amount_nanos != 0,
-                "invalid contract transfer"
+                !id.trim().is_empty() && seen.insert(id),
+                "duplicate contract cash operation"
             );
-            cash = cash
-                .checked_add(transfer.amount_nanos)
-                .context("transfer cash overflow")?;
         }
 
         for (id, row) in &self.postings {
@@ -227,6 +272,14 @@ impl ContractCashUpdate {
             .expect("verified contract funding");
         transfers.extend(self.transfers);
         transfers.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        history.dividends.extend(self.dividends);
+        history
+            .dividends
+            .sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        history.bond_coupons.extend(self.coupons);
+        history
+            .bond_coupons
+            .sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
         history.as_of = self.as_of;
         history.cash_nanos = self.cash_nanos;
     }

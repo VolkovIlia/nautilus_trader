@@ -132,7 +132,7 @@ impl ReportedBondValuation {
             Some(value) => Some(value.as_str()?.parse::<i128>().ok()?),
         };
 
-        if !super::reports_cash_inventory(event)
+        if !super::reports_security_cash(event)
             || event.account_id != position.account_id
             || position.instrument_class != InstrumentClass::Bond
             || v["account"] != event.account_id.to_string()

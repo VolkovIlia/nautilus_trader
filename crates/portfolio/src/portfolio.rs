@@ -6876,6 +6876,62 @@ mod tests {
         (bond, fill)
     }
 
+    #[rstest::rstest]
+    fn reported_bond_with_collateral_requires_matching_wallet_statement() {
+        use nautilus_core::Params;
+        use nautilus_model::financial::ReportedCashTransfers;
+
+        let (bond, fill) = reported_bond_fixture();
+        let cash = Money::from("2000 RUB");
+        let valuation = ReportedBondValuation {
+            account: fill.account_id,
+            instrument: fill.instrument_id,
+            currency: fill.currency,
+            quantity: Decimal::from(3),
+            last_trade: fill.trade_id,
+            last_fill_at: fill.ts_event,
+            observed_at: 20.into(),
+            valid_until: 30.into(),
+            remaining_dirty_basis: 2_382_000_000_000,
+            realized_net: -748_830_000,
+            dirty_mark: Some(2_381_940_000_000),
+            accrued_mark: Some(5_940_000_000),
+        };
+        let mut event = AccountState::new(
+            fill.account_id,
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                cash,
+                Money::from("200 RUB"),
+                Money::from("1800 RUB"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            20.into(),
+            20.into(),
+            Some(cash.currency),
+        );
+        let position = Position::from_reported_bond_fill(&bond, fill).unwrap();
+        let mut info =
+            IndexMap::from([(ReportedBondValuation::KEY.to_owned(), valuation.to_value())]);
+        event.info = Some(Params::new(info.clone()));
+        assert!(ReportedBondValuation::resolve(&event, &position, 20.into()).is_none());
+        let transfers = ReportedCashTransfers::encode(&event, 5_000_000_000_000).unwrap();
+        info.insert(ReportedCashTransfers::KEY.to_owned(), transfers);
+        event.info = Some(Params::new(info));
+        let result = ReportedBondValuation::resolve(&event, &position, 20.into()).unwrap();
+        assert_eq!(result.dirty_mark, valuation.dirty_mark);
+        let expired = ReportedBondValuation::resolve(&event, &position, 31.into()).unwrap();
+        assert_eq!(expired.dirty_mark, None);
+        assert_eq!(expired.accrued_mark, None);
+        assert_eq!(
+            expired.remaining_dirty_basis,
+            valuation.remaining_dirty_basis
+        );
+        assert_eq!(expired.realized_net, valuation.realized_net);
+    }
+
     #[rstest]
     fn reported_bond_uses_dirty_mark_and_reconciled_net_result() {
         use nautilus_core::Params;

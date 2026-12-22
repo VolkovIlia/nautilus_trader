@@ -80,6 +80,14 @@ fn reports_cash_inventory(event: &AccountState) -> bool {
                 && wallet.locked.is_zero() && wallet.total==wallet.free)))
 }
 
+// A broker can reserve derivatives collateral in the same wallet that
+// receives securities income. For that case require a matching external
+// capital statement, which also verifies the complete wallet breakdown.
+fn reports_security_cash(event: &AccountState) -> bool {
+    reports_cash_inventory(event)
+        || matches!(ReportedCashTransfers::resolve(event), Ok(Some(statement)) if statement.observed_at == event.ts_event)
+}
+
 #[cfg(test)]
 mod tests {
     use nautilus_core::UUID4;
@@ -89,6 +97,40 @@ mod tests {
         identifiers::AccountId,
         types::{AccountBalance, MarginBalance, Money},
     };
+
+    #[rstest::rstest]
+    fn reported_security_cash_requires_current_funding_when_collateral_is_locked() {
+        let cash = Money::from("12 RUB");
+        let zero = Money::zero(cash.currency);
+        let wallet = AccountBalance::new_checked(cash, cash, zero).unwrap();
+        let mut event = AccountState::new(
+            AccountId::from("TEST-1"),
+            AccountType::Margin,
+            vec![wallet],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(cash.currency),
+        );
+        assert!(!reports_security_cash(&event));
+        let value = ReportedCashTransfers::encode(&event, 12_000_000_000).unwrap();
+        event.info = Some(nautilus_core::Params::new(
+            [(ReportedCashTransfers::KEY.to_owned(), value)].into(),
+        ));
+        assert!(reports_security_cash(&event));
+        event.ts_event = 2.into();
+        assert!(!reports_security_cash(&event));
+        event.ts_event = 1.into();
+        event.balances.push(wallet);
+        assert!(!reports_security_cash(&event));
+        event.balances.pop();
+        event
+            .margins
+            .push(MarginBalance::new_checked(cash, zero, None).unwrap());
+        assert!(!reports_security_cash(&event));
+    }
 
     #[rstest::rstest]
     fn reported_margin_cash_requires_one_free_base_wallet() {

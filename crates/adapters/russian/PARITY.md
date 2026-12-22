@@ -4593,10 +4593,11 @@ The mass report covers the observation time only. LiveNode requires the
 original cache for open positions unless the journal contains an independently
 verified opening. For a quiet RUB account that has traded only shares, funds
 or bonds, include the complete history selection above and an untraded
-option or future. For a derivatives-only account, restore the original
+option or future. For accounts with derivative trades, restore the original
 provider with dated terms for every traded contract, including closed
-positions. Include only futures and options in that scope. With the node
-stopped, call the following once.
+positions. Include all traded shares, funds and bonds in the same scope.
+Keep a future or option first as the journal anchor. With the node stopped,
+call the following once.
 
 ```python
 fills = await execution.reconcile_opening_fills()
@@ -4633,8 +4634,16 @@ Results are ordered by operation ID. Amounts are signed RUB nanounits.
 An account-wide posting has no instrument ID. A missing contract history
 raises an error, while a verified history without postings returns an empty list.
 
-The observer cannot combine historical securities and derivative trades
-in a single opening, import short options, submit, modify or cancel broker
+A mixed opening settles securities at their cash consideration, including
+bond accrued interest, and options at their premium. Futures notional is
+checked against order evidence and excluded from wallet movements.
+Collateral remains part of total cash. When collateral is locked, reported
+dividends and bond values require a matching external capital statement
+for that observation and one reconciled base wallet. Incremental reconciliation
+can also retain new dividends, dividend tax and coupon credits after
+the full history and wallet checks.
+
+The observer cannot import short options, submit, modify or cancel broker
 orders or settle expirations. The sandbox derivative lifecycle remains
 separate from production observation.
 

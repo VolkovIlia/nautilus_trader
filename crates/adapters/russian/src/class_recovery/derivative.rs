@@ -42,6 +42,14 @@ impl ClassCut {
             .context("missing contract ledger")?;
         let mut state = self.account_state(account, scope);
         history.attach_cash_postings(&mut state)?;
+        history.attach_bond_values(
+            &mut state,
+            scope.instruments(),
+            inventory,
+            scope.max_age_ns,
+            &[],
+        )?;
+
         if !evidence.is_empty() {
             let mut info = state.info.as_ref().map_or_default(Params::to_shared_map);
             info.insert(ACCOUNT_EVIDENCE.to_owned(), json!(evidence).into());
@@ -191,7 +199,7 @@ impl ClassScope {
         Self::check_observer_journal(journal, self.instrument())?;
         if let Some(history) = journal.rest_spot_baseline() {
             anyhow::ensure!(
-                self.contracts_only() == history.contract_postings.is_some(),
+                !self.contracts_only() || history.contract_postings.is_some(),
                 "derivative journal opening scope changed"
             );
             history.opening_execution_facts(
@@ -241,7 +249,7 @@ impl ClassScope {
             owner.active_requests().await?.is_empty(),
             "active orders prevent observer opening"
         );
-        let (history, inventory) = if self.contracts_only() {
+        let (history, inventory) = {
             let account = owner.journal().account();
             let access = client.account_access(account).await?;
             let opened = access
@@ -255,11 +263,13 @@ impl ClassScope {
                 .read_contract_history(&scope, self.max_pages, None)
                 .await?;
             (history, inventory)
-        } else {
-            owner
-                .reconcile_spot_snapshot(self.instruments(), self.max_pages, self.max_age_ns)
-                .await?
         };
+        owner.journal().verify_spot_income(&history)?;
+        owner.verify_no_stops().await?;
+        anyhow::ensure!(
+            owner.active_requests().await?.is_empty(),
+            "active orders during observer opening"
+        );
         anyhow::ensure!(
             !history.executions.is_empty(),
             "no verified observer executions"
@@ -319,11 +329,13 @@ impl ClassScope {
             )
             .await?;
 
-            if self.contracts_only() {
+            if history.contract_postings.is_some() {
                 let scope = self.contract_history(account, history.opened_at)?;
                 let replay = scope.replay(through, rows)?;
                 if history.contract_postings != replay.contract_postings
                     || history.transfers != replay.transfers
+                    || history.dividends != replay.dividends
+                    || history.bond_coupons != replay.bond_coupons
                 {
                     // A cash change requires fresh order evidence between two
                     // matching operation reads before checking the wallet.
@@ -835,6 +847,115 @@ mod tests {
             cut.evidence.clear();
             assert!(cut.verify_evidence(&state).is_err());
         }
+        check_mixed_opening(scope, cut, account, history);
+    }
+
+    fn check_mixed_opening(
+        scope: &ClassScope,
+        cut: &mut ClassCut,
+        account: AccountId,
+        mut history: ReconciledSpotHistory,
+    ) {
+        let mut mixed = scope.clone();
+        let other = InstrumentId::from("SECOND.MOEX");
+        let mut share = scope.verified.clone();
+        share.manifest.family = InstrumentFamily::Share;
+        share.manifest.mapping.instrument = other;
+        share.manifest.mapping.uid = "other".into();
+        share.manifest.position_uid = "other-position".into();
+        share.manifest.expected_expiry = None;
+        share.manifest.expected_activation = None;
+        mixed.listings = Arc::from([scope.verified.clone(), share]);
+        let mut trade = history.executions[0].clone();
+        trade.instrument_id = other;
+        trade.operation_id = "second".into();
+        trade.side = OrderSide::Buy;
+        trade.trades[0].units = 7;
+        history.executions.push(trade);
+        let mut order = history.orders["order"].clone();
+        order.request_id = "second-request".into();
+        order.venue_order_id = VenueOrderId::from("second");
+        history.orders.insert("second".into(), order);
+        history.positions.insert(other, Decimal::from(7));
+        history.dividends.push(history_recovery::DividendPosting {
+            operation_id: "income".into(),
+            instrument_id: Some(other),
+            at: 8.into(),
+            amount_nanos: 1_000_000_000,
+        });
+        assert!(cut.attach_contract_opening(&mixed, &history).is_err());
+        let inventory = cut.production_inventory.as_mut().unwrap();
+        inventory.holdings.push(crate::accounts::Holding {
+            instrument: other,
+            uid: "other".into(),
+            position_uid: "other-position".into(),
+            terms_id: "other-terms".into(),
+            unblocked: 7,
+            blocked: 0,
+            quantity: 7,
+        });
+        inventory
+            .reported_averages
+            .insert(other, Decimal::new(125, 1));
+        cut.attach_contract_opening(&mixed, &history).unwrap();
+        assert_eq!(cut.opening.len(), 2);
+        let state = cut.account_state(account, &mixed);
+        let info = state.info.as_ref().unwrap();
+        assert!(info.contains_key(history_recovery::DIVIDEND_INFO));
+        assert!(info.contains_key("tbank.futures_margin.v1"));
+        assert_eq!(
+            info.contains_key(ACCOUNT_EVIDENCE),
+            scope.verified.manifest.family == InstrumentFamily::Future
+        );
+        cut.verify_evidence(&state).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.journal");
+        let mut journal =
+            OrderJournal::create_scoped(&path, "account", Some(scope.instrument())).unwrap();
+        journal.retain_rest_spot_baseline(history).unwrap();
+        drop(journal);
+        let journal =
+            OrderJournal::reopen_scoped(&path, "account", Some(scope.instrument())).unwrap();
+        mixed.check_derivative_journal(&journal).unwrap();
+        assert!(scope.check_derivative_journal(&journal).is_err());
+        let mut next = journal.rest_spot_baseline().unwrap().clone();
+        drop(journal);
+        let mut journal =
+            OrderJournal::reopen_scoped(&path, "account", Some(scope.instrument())).unwrap();
+        next.as_of = 14.into();
+        let dividend = history_recovery::DividendPosting {
+            operation_id: "income-2".into(),
+            instrument_id: Some(other),
+            at: 11.into(),
+            amount_nanos: 20_000_000_000,
+        };
+        next.dividends.push(dividend);
+        next.dividends.push(history_recovery::DividendPosting {
+            operation_id: "tax".into(),
+            instrument_id: None,
+            at: 12.into(),
+            amount_nanos: -3_000_000_000,
+        });
+        next.cash_nanos += 17_000_000_000;
+        let mut changed = next.clone();
+        changed.dividends[0].amount_nanos += 1;
+        changed.dividends[1].amount_nanos -= 1;
+        assert!(journal.retain_rest_spot_baseline(changed).is_err());
+        let mut backdated = next.clone();
+        backdated.dividends[1].at = 9.into();
+        assert!(journal.retain_rest_spot_baseline(backdated).is_err());
+        journal.retain_rest_spot_baseline(next.clone()).unwrap();
+        drop(journal);
+        let rows =
+            OrderJournal::read_dividend_postings(&path, "account", scope.instrument()).unwrap();
+        assert_eq!(rows, next.dividends);
+        let journal =
+            OrderJournal::reopen_scoped(&path, "account", Some(scope.instrument())).unwrap();
+        journal
+            .rest_spot_baseline()
+            .unwrap()
+            .verify_replay(&next)
+            .unwrap();
     }
 
     #[rstest::rstest]

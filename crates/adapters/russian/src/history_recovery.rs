@@ -373,8 +373,10 @@ impl ReconciledSpotHistory {
                 })
             })
             .collect();
+        let mut statement = event.clone();
+        statement.info = Some(Params::from_shared(info.clone()));
         let income = ReportedDividendIncome::encode(
-            event,
+            &statement,
             Venue::from("MOEX"),
             self.dividends
                 .iter()
@@ -820,12 +822,26 @@ impl ReconciledSpotHistory {
             anyhow::ensure!(
                 Environment::Production.account_id(&self.account)? == account
                     && self.transfers.is_some()
-                    && self.dividends.is_empty()
-                    && self.bond_coupons.is_empty()
                     && instruments.iter().all(|item| matches!(
                         item.manifest.family,
-                        InstrumentFamily::Future | InstrumentFamily::Option
-                    )),
+                        InstrumentFamily::Future
+                            | InstrumentFamily::Option
+                            | InstrumentFamily::Share
+                            | InstrumentFamily::Fund
+                            | InstrumentFamily::Bond
+                    ))
+                    && self
+                        .executions
+                        .iter()
+                        .any(|execution| instruments.iter().any(|item| item
+                            .manifest
+                            .mapping
+                            .instrument
+                            == execution.instrument_id
+                            && matches!(
+                                item.manifest.family,
+                                InstrumentFamily::Future | InstrumentFamily::Option
+                            ))),
                 "invalid contract opening inventory"
             );
             let facts = self.opening_facts(account, |execution| {
@@ -833,6 +849,13 @@ impl ReconciledSpotHistory {
                     .iter()
                     .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
                     .context("missing historical derivative")?;
+
+                if !matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ) {
+                    return execution.opening_precision(item);
+                }
                 anyhow::ensure!(
                     execution.bond_cash.is_none(),
                     "bond cash on derivative fill"
@@ -933,16 +956,12 @@ impl ReconciledSpotHistory {
             let currency = instrument.quote_currency();
             anyhow::ensure!(
                 instrument.id() == id
-                    && if self.contract_postings.is_some() {
-                        matches!(
-                            instrument,
-                            InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_)
-                        ) && execution.bond_cash.is_none()
-                    } else {
-                        matches!(instrument, InstrumentAny::Equity(_))
-                            && execution.bond_cash.is_none()
-                            || matches!(instrument, InstrumentAny::Bond(_))
-                                && execution.bond_cash.is_some()
+                    && match instrument {
+                        InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_) =>
+                            self.contract_postings.is_some() && execution.bond_cash.is_none(),
+                        InstrumentAny::Equity(_) => execution.bond_cash.is_none(),
+                        InstrumentAny::Bond(_) => execution.bond_cash.is_some(),
+                        _ => false,
                     }
                     && currency.code.as_str() == "RUB",
                 "invalid native historical instrument definition"
@@ -1504,14 +1523,20 @@ impl ContractHistory<'_> {
         at: UnixNanos,
         rows: Vec<Value>,
     ) -> anyhow::Result<ReconciledSpotHistory> {
+        let production = self.environment == Environment::Production;
         anyhow::ensure!(
             self.environment.account_id(self.account.get_issuers_id())? == self.account
-                && !self.instruments.is_empty()
-                && self.instruments.iter().all(|v| matches!(
+                && self.instruments.iter().any(|v| matches!(
                     v.manifest.family,
                     InstrumentFamily::Future | InstrumentFamily::Option
-                )),
-            "expected a derivative-only account"
+                ))
+                && self.instruments.iter().all(|v| match v.manifest.family {
+                    InstrumentFamily::Future | InstrumentFamily::Option => true,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond =>
+                        production,
+                    _ => false,
+                }),
+            "invalid contract history scope"
         );
         spot_ledger(
             self.account.get_issuers_id(),
@@ -1537,12 +1562,17 @@ impl ContractHistory<'_> {
         raw: Value,
     ) -> anyhow::Result<HistoricalSpotOrder> {
         let item = self.listing(execution)?;
+
+        let contract = matches!(
+            item.manifest.family,
+            InstrumentFamily::Future | InstrumentFamily::Option
+        );
         anyhow::ensure!(
             row["id"] == execution.operation_id
                 && integer(&raw["lotsRequested"])?
                     .checked_mul(i64::from(item.manifest.mapping.lot_size))
                     == Some(integer(&row["quantity"])?),
-            "derivative requested quantity mismatch"
+            "historical requested quantity mismatch"
         );
         let placed = verify_order_totals(
             execution,
@@ -1550,7 +1580,7 @@ impl ContractHistory<'_> {
             raw,
             self.environment == Environment::Production,
             false,
-            Some(self.book),
+            contract.then_some(self.book),
         )?;
         anyhow::ensure!(
             placed.placed_at >= self.opened,
@@ -1668,6 +1698,13 @@ fn spot_ledger(
         ReplayScope::Derivatives(book, _) => Some(book),
         _ => None,
     };
+    let securities = instruments.iter().any(|item| {
+        matches!(
+            item.manifest.family,
+            InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+        )
+    });
+    let mut traded_contract = false;
     let mut margin = Vec::new();
     let mut operation_ids = HashSet::new();
     let mut trade_ids = HashSet::new();
@@ -1712,8 +1749,8 @@ fn spot_ledger(
             operation.kind.as_str(),
             "OPERATION_TYPE_BUY" | "OPERATION_TYPE_SELL"
         );
-        // Contract notional verifies the order. Only option premiums settle as principal.
-        if !(trade && contracts.is_some()) {
+        // Settle each trade after resolving its instrument family below.
+        if !trade {
             cash_nanos = cash_nanos
                 .checked_add(payment)
                 .context("history cash overflow")?;
@@ -1745,7 +1782,7 @@ fn spot_ledger(
                 continue;
             }
             "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX"
-                if production && contracts.is_none() =>
+                if production && (contracts.is_none() || securities) =>
             {
                 let credit = operation.kind == "OPERATION_TYPE_DIVIDEND";
                 anyhow::ensure!(
@@ -1834,6 +1871,13 @@ fn spot_ledger(
         let verified = instruments
             .get(operation.instrument_uid.as_deref().unwrap_or_default())
             .context("unverified historical trade instrument")?;
+        let contract = contracts.filter(|_| {
+            matches!(
+                verified.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+        });
+        traded_contract |= contract.is_some();
         let bond_nominal = if production && verified.manifest.family == InstrumentFamily::Bond {
             Some(verified.production_bond_nominal()?)
         } else {
@@ -1845,11 +1889,7 @@ fn spot_ledger(
                 InstrumentFamily::Share | InstrumentFamily::Fund
             ) || bond_nominal.is_some()
                 || delivery && verified.manifest.family == InstrumentFamily::Currency
-                || contracts.is_some()
-                    && matches!(
-                        verified.manifest.family,
-                        InstrumentFamily::Future | InstrumentFamily::Option
-                    ),
+                || contract.is_some(),
             "unsupported historical cash instrument"
         );
         anyhow::ensure!(
@@ -1887,7 +1927,7 @@ fn spot_ledger(
             units = units
                 .checked_add(qty)
                 .context("historical quantity overflow")?;
-            let amount = if let Some(book) = contracts {
+            let amount = if let Some(book) = contract {
                 contract_amount(verified, book, at, price, qty, production)?
             } else {
                 i128::from(qty)
@@ -1951,10 +1991,11 @@ fn spot_ledger(
             "historical trade totals disagree with broker operation"
         );
 
-        if contracts.is_some() && verified.manifest.family == InstrumentFamily::Option {
+        // Futures notional verifies the order but never enters the cash wallet.
+        if verified.manifest.family != InstrumentFamily::Future {
             cash_nanos = cash_nanos
                 .checked_add(payment)
-                .context("option premium overflow")?;
+                .context("trade settlement overflow")?;
         }
         let aggregate_fee = match operation.commission {
             Some(commission) => commission.rub_nanos(true)?,
@@ -2039,7 +2080,8 @@ fn spot_ledger(
         executions,
         orders: HashMap::new(),
         bond_coupons,
-        contract_postings: contracts.map(|_| postings),
+        contract_postings: (traded_contract || contracts.is_some() && !securities)
+            .then_some(postings),
         dividends,
         transfers: production.then_some(transfers),
     })
@@ -2670,6 +2712,7 @@ mod tests {
         assert_eq!(fills[0].last_px.as_decimal(), Decimal::TEN);
         assert_eq!(fills[0].last_qty.as_decimal(), Decimal::TEN);
         assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
+        check_mixed_contract_history(&scope, end, rows.clone(), &history, order.clone());
         order["stages"][0]["tradeId"] = json!("other");
         assert!(scope.verify(execution, &rows[1], order).is_err());
         let mut bad = rows.clone();
@@ -2686,6 +2729,81 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_mixed_contract_history(
+        scope: &ContractHistory<'_>,
+        end: UnixNanos,
+        mut rows: Vec<Value>,
+        history: &ReconciledSpotHistory,
+        mut order: Value,
+    ) {
+        let (_, _, mut share, _, mut trades) = spot_fixture();
+        let id = InstrumentId::from("SECOND.MOEX");
+        share.manifest.mapping.instrument = id;
+        share.manifest.mapping.uid = "second".into();
+        share.manifest.position_uid = "second-position".into();
+        let (mut issue, _) = crate::orders::tests::bond_fixture();
+        let bond = InstrumentId::from("BOND.MOEX");
+        issue.manifest.mapping.instrument = bond;
+        issue.manifest.mapping.uid = "bond".into();
+        issue.manifest.position_uid = "bond-position".into();
+        let items = [scope.instruments[0].clone(), share, issue];
+        let mixed = ContractHistory {
+            instruments: &items,
+            ..*scope
+        };
+        trades[1]["id"] = json!("stock");
+        trades[1]["instrumentUid"] = json!("second");
+        trades[1]["positionUid"] = json!("second-position");
+        trades[2]["id"] = json!("stock-fee");
+        trades[2]["parentOperationId"] = json!("stock");
+        let unmixed = mixed.replay(end, trades.clone()).unwrap();
+        assert_eq!(unmixed.cash_nanos, 897_000_000_000);
+        assert!(unmixed.contract_postings.is_none());
+        rows.extend(trades[1..].iter().cloned());
+        let mut opening = mixed.replay(end, rows.clone()).unwrap();
+        assert_eq!(opening.cash_nanos, history.cash_nanos - 103_000_000_000);
+        assert_eq!(opening.positions[&id], Decimal::TEN);
+        assert!(opening.contract_postings.is_some());
+        order["orderId"] = json!("stock");
+        order["orderRequestId"] = json!("stock-req");
+        order["instrumentUid"] = json!("second");
+        order["executedOrderPrice"]["units"] = json!("100");
+        order["stages"][0]["price"]["currency"] = json!("rub");
+        let placed = mixed
+            .verify(&opening.executions[1], &rows[4], order)
+            .unwrap();
+        opening.orders.clone_from(&history.orders);
+        opening.orders.insert("stock".into(), placed);
+        let facts = opening
+            .opening_execution_facts(scope.account, &items)
+            .unwrap();
+        assert_eq!(facts.len(), 2);
+        assert!(scope.replay(end, rows.clone()).is_err());
+        let later = try_datetime_to_unix_nanos("2026-01-03T02:00:00Z".parse().unwrap()).unwrap();
+        let mut credited = rows.clone();
+        credited.push(json!({
+            "id":"coupon","brokerAccountId":"account","instrumentUid":"bond",
+            "positionUid":"bond-position","date":"2026-01-03T01:00:00Z",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_COUPON",
+            "payment":{"currency":"rub","units":"5"}
+        }));
+        let mut confirmed = mixed.replay(later, credited).unwrap();
+        confirmed.orders.clone_from(&opening.orders);
+        let update = opening.contract_cash_update(&confirmed).unwrap().unwrap();
+        update.install(&mut opening);
+        opening.verify_replay(&confirmed).unwrap();
+        assert_eq!(opening.bond_income(bond).unwrap(), 5_000_000_000);
+        confirmed.bond_coupons[0].amount_nanos += 1;
+        confirmed.cash_nanos += 1;
+        assert!(opening.contract_cash_update(&confirmed).is_err());
+        let sandbox = ContractHistory {
+            environment: Environment::Sandbox,
+            account: Environment::Sandbox.account_id("account").unwrap(),
+            ..mixed
+        };
+        assert!(sandbox.replay(end, rows).is_err());
     }
 
     #[rstest::rstest]
