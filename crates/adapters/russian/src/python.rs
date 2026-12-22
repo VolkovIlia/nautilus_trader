@@ -72,6 +72,16 @@ use crate::{
     },
 };
 
+fn parse_broker_tasks(tasks: Vec<String>) -> PyResult<Vec<BrokerReportTask>> {
+    tasks
+        .into_iter()
+        .map(|task| {
+            serde_json::from_str::<BrokerReportTask>(&task)
+                .map_err(|_| to_pyvalue_err("invalid broker report task descriptor"))
+        })
+        .collect()
+}
+
 fn opening_order_query(
     venue_order_id: Option<VenueOrderId>,
     client_order_id: Option<ClientOrderId>,
@@ -1328,13 +1338,7 @@ impl PyTBankHistoryClient {
         max_age_ns: u64,
         max_pages: usize,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let tasks = tasks
-            .into_iter()
-            .map(|task| {
-                serde_json::from_str::<BrokerReportTask>(&task)
-                    .map_err(|_| to_pyvalue_err("invalid broker report task descriptor"))
-            })
-            .collect::<PyResult<Vec<_>>>()?;
+        let tasks = parse_broker_tasks(tasks)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let (audit, inner) = provider
@@ -5030,6 +5034,25 @@ impl PyTBankProductionExecutionClientConfig {
             end_ns,
             include_opening,
         )
+    }
+
+    /// Check every retained cash fill against production operations and saved broker reports.
+    /// Stop the node first. The journal remains read-only throughout the audit.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankBrokerReportCoverage]", imports = ("typing",)))]
+    fn audit_retained_broker_reports<'py>(
+        &self,
+        py: Python<'py>,
+        tasks: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = parse_broker_tasks(tasks)?;
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = config
+                .audit_retained_broker_reports(&tasks)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankBrokerReportCoverage { inner })
+        })
     }
 
     /// Verify and retain securities or derivative executions for a production observer.

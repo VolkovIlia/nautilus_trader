@@ -501,6 +501,25 @@ and accrued amounts separately.
 Coverage measures the supplied reports against the full cash history.
 Missing trades can require additional reporting periods.
 
+For a stopped production node, compare the same tasks with all native
+`FillReport` records in the execution journal, including opening trades.
+
+```python
+coverage = await execution_config.audit_retained_broker_reports(saved_tasks)
+if not coverage.is_complete:
+    print(coverage.pending_reports, coverage.missing_trades)
+```
+
+Rust callers use `TBankProductionExecutionConfig::audit_retained_broker_reports`.
+The audit holds the journal lock while reading the broker's cash history.
+It requires a quiet account and the original journal anchor. It compares
+the account, listing, order and trade IDs, side, quantity, price, execution
+time and aggregate fee with operations. Every available report row must
+also agree with the fee on its individual fill. A different allocation
+across fills fails even if the order total agrees. The audit never adjusts
+commissions or writes to the journal. Resolve differences before resuming
+trading.
+
 Set `inspect_margin` to `true` to check the account with `GetMarginAttributes`.
 The audit reports liquid portfolio value, initial and maintenance margin,
 margin including active orders, and the reported funds shortfall in exact RUB.

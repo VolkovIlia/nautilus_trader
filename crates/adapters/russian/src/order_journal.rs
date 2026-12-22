@@ -1088,7 +1088,7 @@ impl OrderJournal {
 
     // Offline queries use exactly the writer's validation and lock, but
     // require only read access and never create or append to the file.
-    fn read_scoped(
+    pub(crate) fn read_scoped(
         path: &Path,
         account: &str,
         production_instrument: Option<InstrumentId>,

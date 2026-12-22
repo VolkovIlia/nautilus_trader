@@ -910,6 +910,9 @@ class TBankProductionExecutionClientConfig:
         *,
         include_opening: bool = False,
     ) -> list[model.FillReport]: ...
+    def audit_retained_broker_reports(
+        self, tasks: typing.Sequence[str]
+    ) -> typing.Awaitable[TBankBrokerReportCoverage]: ...
     def reconcile_opening_fills(self) -> typing.Awaitable[list[model.FillReport]]: ...
     def preview_derivative_ioc(
         self, orders: typing.Sequence[model.OrderInitialized], risk_profile_json: str

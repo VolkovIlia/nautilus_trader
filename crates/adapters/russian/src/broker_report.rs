@@ -19,18 +19,25 @@ use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
 use anyhow::Context;
 use jiff::Timestamp;
+use nautilus_common::messages::execution::GenerateFillReports;
+use nautilus_core::{UUID4, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
+    financial::TermsBook,
     identifiers::{TradeId, VenueOrderId},
+    reports::FillReport,
     types::Currency,
 };
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
     accounts::WireMoney,
     common::segment,
+    execution_client::TBankProductionExecutionConfig,
     history_recovery::ReconciledSpotHistory,
+    order_journal::OrderJournal,
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::BondTradeCash,
     tbank::{
@@ -316,7 +323,17 @@ impl TBankClient {
         history: &ReconciledSpotHistory,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<BrokerReportCoverage> {
-        validate_tasks(self.environment(), &history.account, tasks)?;
+        let (mut coverage, mut rows) = self.load_broker_reports(&history.account, tasks).await?;
+        verify_coverage(history, instruments, &mut rows, &mut coverage)?;
+        Ok(coverage)
+    }
+
+    async fn load_broker_reports(
+        &self,
+        account: &str,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(BrokerReportCoverage, ReportRows)> {
+        validate_tasks(self.environment(), account, tasks)?;
         let mut rows = HashMap::new();
         let mut coverage = BrokerReportCoverage::default();
 
@@ -338,11 +355,150 @@ impl TBankClient {
             }
             coverage.ready_reports += 1;
         }
-        let digest = report_digest(&history.account, &rows)?;
-        verify_coverage(history, instruments, &mut rows, &mut coverage)?;
-        coverage.matched_evidence_sha256 = digest;
+        coverage.matched_evidence_sha256 = report_digest(account, &rows)?;
+        Ok((coverage, rows))
+    }
+}
+
+impl TBankProductionExecutionConfig {
+    /// Compare all retained cash fills, including opening trades, with operations and reports.
+    /// Requires a quiet account and exclusive read access to the stopped node's journal.
+    /// Missing report rows leave coverage incomplete. No journal records are written.
+    ///
+    /// # Errors
+    /// Returns an error if the journal, broker inventory, order identities or fill economics disagree.
+    pub async fn audit_retained_broker_reports(
+        &self,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<BrokerReportCoverage> {
+        let config = &self.reconciliation;
+        let account = &config.broker_account;
+        validate_tasks(Environment::Production, account, tasks)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&self.max_age_ns)
+                && (1..=100).contains(&config.max_operation_pages),
+            "invalid cash audit limits"
+        );
+        let client = TBankClient::new(
+            Environment::Production,
+            config.token.clone(),
+            config.timeout_secs,
+        )?;
+        let book = TermsBook::new(self.terms.clone())?;
+        let manifests: Vec<_> = config
+            .instruments
+            .iter()
+            .map(|item| item.manifest.clone())
+            .collect();
+        crate::execution_client::reconciliation_ids(manifests.iter())?;
+        let journal =
+            OrderJournal::read_scoped(&config.journal_path, account, Some(self.instrument))?;
+        journal.verify_private_inventory()?;
+        anyhow::ensure!(
+            journal.active_execution_venues()?.is_empty(),
+            "working orders in retained journal"
+        );
+        let query = GenerateFillReports::new(
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let fills = journal.retained_fill_reports_with_opening(&query, &config.instruments)?;
+        let (_, history, verified) = client
+            .production_cash_history(
+                account,
+                &manifests,
+                &book,
+                self.max_age_ns,
+                config.max_operation_pages,
+            )
+            .await?;
+
+        for (original, current) in config.instruments.iter().zip(&verified) {
+            original.check_execution_refresh(current)?;
+        }
+        let (mut coverage, mut rows) = client.load_broker_reports(account, tasks).await?;
+        verify_retained(&history, &verified, &rows, &fills)?;
+        verify_coverage(&history, &verified, &mut rows, &mut coverage)?;
         Ok(coverage)
     }
+}
+
+fn verify_retained(
+    history: &ReconciledSpotHistory,
+    instruments: &[VerifiedInstrument],
+    rows: &ReportRows,
+    fills: &[FillReport],
+) -> anyhow::Result<()> {
+    let account = Environment::Production.account_id(&history.account)?;
+    let mut retained = HashMap::new();
+
+    for fill in fills {
+        anyhow::ensure!(
+            fill.account_id == account
+                && retained
+                    .insert((fill.instrument_id, fill.trade_id), fill)
+                    .is_none(),
+            "foreign account or duplicate retained trade"
+        );
+    }
+
+    for execution in &history.executions {
+        let instrument = instruments
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+            .context("missing retained trade instrument")?;
+        let figi = instrument.source["instrument"]["figi"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .context("missing retained trade FIGI")?;
+        let mut commission = Decimal::ZERO;
+
+        for trade in &execution.trades {
+            let fill = retained
+                .remove(&(execution.instrument_id, trade.id))
+                .context("broker trade missing from retained fills")?;
+            anyhow::ensure!(
+                fill.venue_order_id.as_str() == execution.operation_id
+                    && fill.order_side == execution.side
+                    && fill.last_qty.as_decimal() == Decimal::from(trade.units)
+                    && fill.last_px.as_decimal()
+                        == Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?
+                    && crate::orders::operation_trade_time_matches(trade.at, fill.ts_event, true),
+                "retained fill disagrees with broker operation"
+            );
+            let fee = fill.commission.as_decimal();
+            anyhow::ensure!(
+                fill.commission.currency == Currency::RUB() && fee >= Decimal::ZERO,
+                "invalid retained commission"
+            );
+            commission = commission
+                .checked_add(fee)
+                .context("retained commission overflow")?;
+
+            if let Some(row) = rows.get(&(trade.id, figi.to_owned())) {
+                anyhow::ensure!(
+                    row.order_id == fill.venue_order_id
+                        && fee == Decimal::try_from_i128_with_scale(row.commission_nanos, 9)?,
+                    "retained fill order or commission disagrees with broker report"
+                );
+            }
+        }
+        anyhow::ensure!(
+            commission == Decimal::try_from_i128_with_scale(execution.commission_nanos, 9)?,
+            "retained commissions disagree with operation"
+        );
+    }
+    anyhow::ensure!(
+        retained.is_empty(),
+        "retained fill absent from broker operations"
+    );
+    Ok(())
 }
 
 pub(crate) fn validate_tasks(
@@ -550,7 +706,6 @@ fn verify_coverage(
 #[cfg(test)]
 mod tests {
     use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
-    use rust_decimal::Decimal;
 
     use super::*;
     use crate::{
@@ -676,6 +831,113 @@ mod tests {
             orders: HashMap::new(),
         };
         (history, instrument)
+    }
+
+    #[rstest::rstest]
+    #[case("valid", true)]
+    #[case("pending", true)]
+    #[case("partial report", true)]
+    #[case("misallocated", false)]
+    #[case("partial misallocated", false)]
+    #[case("wrong aggregate", false)]
+    #[case("wrong venue", false)]
+    #[case("wrong report order", false)]
+    #[case("wrong account", false)]
+    #[case("wrong time", false)]
+    #[case("missing", false)]
+    #[case("duplicate", false)]
+    #[case("extra", false)]
+    fn retained_fill_fees_match_each_broker_trade(#[case] change: &str, #[case] valid: bool) {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            types::{Money, Price, Quantity},
+        };
+
+        let (mut history, instrument) = report_history();
+        let execution = &mut history.executions[0];
+        execution.operation_id = "order-1".to_owned();
+        let mut other = execution.trades[0].clone();
+        other.id = TradeId::new("trade-2");
+        execution.trades.push(other);
+        let mut fills: Vec<_> = execution
+            .trades
+            .iter()
+            .zip(["1 RUB", "1.50 RUB"])
+            .map(|(trade, fee)| {
+                FillReport::new(
+                    Environment::Production
+                        .account_id(&history.account)
+                        .unwrap(),
+                    execution.instrument_id,
+                    VenueOrderId::new("order-1"),
+                    trade.id,
+                    execution.side,
+                    Quantity::from(10),
+                    Price::from("300.00"),
+                    Money::from(fee),
+                    LiquiditySide::NoLiquiditySide,
+                    None,
+                    None,
+                    trade.at,
+                    trade.at,
+                    None,
+                )
+            })
+            .collect();
+        let mut first = report_trade();
+        first["brokerCommission"] = json!({"currency":"rub","units":"1"});
+        let mut second = report_trade();
+        second["tradeId"] = json!("trade-2");
+        second["brokerCommission"]["units"] = json!("1");
+        let mut rows = ReportRows::new();
+        add_page(
+            &task(),
+            1,
+            report_page(&[first, second]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+
+        if change.starts_with("partial") {
+            rows.retain(|(trade, _), _| trade.as_str() == "trade-1");
+        }
+
+        match change {
+            "valid" | "partial report" => {}
+            "pending" => rows.clear(),
+            "misallocated" | "partial misallocated" => {
+                fills[0].commission = Money::from("1.50 RUB");
+                fills[1].commission = Money::from("1 RUB");
+            }
+            "wrong aggregate" => {
+                rows.clear();
+                fills[0].commission = Money::from("2 RUB");
+            }
+            "wrong venue" => fills[0].venue_order_id = VenueOrderId::new("other"),
+            "wrong report order" => {
+                rows.values_mut().next().unwrap().order_id = VenueOrderId::new("other");
+            }
+            "wrong account" => {
+                fills[0].account_id = Environment::Sandbox.account_id(&history.account).unwrap();
+            }
+            "wrong time" => fills[0].ts_event = UnixNanos::default(),
+            "missing" => {
+                fills.pop();
+            }
+            "duplicate" => fills.push(fills[0].clone()),
+            "extra" => {
+                let mut extra = fills[0].clone();
+                extra.trade_id = TradeId::new("extra");
+                fills.push(extra);
+            }
+            _ => unreachable!(),
+        }
+        fills.reverse();
+        assert_eq!(
+            verify_retained(&history, &[instrument], &rows, &fills).is_ok(),
+            valid
+        );
     }
 
     #[rstest::rstest]
