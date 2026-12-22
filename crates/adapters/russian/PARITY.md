@@ -764,6 +764,24 @@ cannot exceed 120 seconds. Each observation becomes visible on receipt.
 Refresh the selection when it expires. Broker observations are bound to
 the selected environment and grant no historical or execution authority.
 
+For live data, opt in before constructing the provider-backed data client.
+Use the same account and environment as the original FX discovery.
+
+```python
+live_provider = provider.with_bond_fx_refresh(account_id, 120_000_000_000)
+data = TBankDataClientConfig([], "production", token, 30, provider=live_provider)
+```
+
+Rust exposes `TBankInstrumentUniverse::with_bond_fx_refresh`. Initial loads
+and native definition subscriptions request fresh estimates for selected
+broker FX bonds. Subscribe to instrument definitions for periodic updates.
+Allow for the 60-second polling interval plus broker latency. Missing updates
+leave gaps when a rate expires. Failed batches and conflicting listings do
+not replace published terms. Clones share successful updates. Read
+`live_provider.bond_terms_json` after refresh and retain `snapshot_json()`
+for replay. The snapshot contains the dated observations and excludes the
+account and refresh policy. Opt in again after restoration.
+
 Keep accrued interest separate. In sandbox observations on 2026-12-13,
 `BondBy` for RU000A10C3M0 reported 11.84 USD per bond while
 `GetSandboxOrderPrice` returned 11.84 labeled RUB for one bond. For

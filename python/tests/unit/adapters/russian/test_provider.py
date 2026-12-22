@@ -247,6 +247,23 @@ def test_broker_fx_requires_explicit_account_age_and_single_source() -> None:
         )
 
 
+def test_bond_fx_refresh_requires_broker_observations_and_a_bounded_window() -> None:
+    """
+    Reject invalid live refresh policies before any connection or account access.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    saved = provider.snapshot_json()
+
+    for window in (0, 120_000_000_001):
+        with pytest.raises(ValueError, match="invalid bond FX age budget"):
+            provider.with_bond_fx_refresh("account", window)
+    with pytest.raises(ValueError, match="invalid instrument or path identifier"):
+        provider.with_bond_fx_refresh("../account", 120_000_000_000)
+    with pytest.raises(ValueError, match="broker FX bond catalog required"):
+        provider.with_bond_fx_refresh("account", 120_000_000_000)
+    assert provider.snapshot_json() == saved
+
+
 def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> None:
     """
     Reject stale FX, future accruals and requests before catalog observation.
@@ -296,6 +313,8 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
                 bond_terms_json=json.dumps([publication | invalid]),
             )
     provider = TBankInstrumentProvider.from_listings(listings, 100, bond_terms_json=terms)
+    with pytest.raises(ValueError, match="broker FX bond catalog required"):
+        provider.with_bond_fx_refresh("account", 120_000_000_000)
     retained = json.loads(provider.bond_terms_json)
     assert len(retained) == 1
     assert retained[0]["id"] == "fx-v1"

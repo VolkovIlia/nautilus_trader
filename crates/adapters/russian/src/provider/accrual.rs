@@ -63,7 +63,9 @@ impl TBankClient {
         anyhow::ensure!(manifest.family == InstrumentFamily::Bond, "bond required");
         let clock = get_atomic_clock_realtime();
         let started_at = clock.get_time_ns();
-        let verified = self.verify_instrument(manifest, &provider.book).await?;
+        let verified = self
+            .verify_instrument(manifest, &provider.current_book())
+            .await?;
         provider.check_listing(&verified)?;
         let date = day(verified.observed_at)?;
         let uid = manifest.mapping.uid.clone();
@@ -124,9 +126,10 @@ impl TBankInstrumentUniverse {
                 "bond session close predates catalog observation"
             );
         }
-        let original = self.book.resolve(id, close.ts_event, close.ts_event)?;
+        let book = self.current_book();
+        let original = book.resolve(id, close.ts_event, close.ts_event)?;
         anyhow::ensure!(
-            original == self.book.resolve(id, at, at)?,
+            original == book.resolve(id, at, at)?,
             "bond terms changed since session close"
         );
         let (bond, quote) = self.bond_mark(id, snapshot, close.close_price.as_decimal())?;
@@ -135,7 +138,7 @@ impl TBankInstrumentUniverse {
                 .is_none_or(|start| start <= close.ts_event),
             "session close predates bond activation"
         );
-        let value = bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?;
+        let value = bond.consideration(&book, &quote, quantity, QuantityUnit::Native)?;
         value.dirty()?;
         Ok(value)
     }
@@ -170,17 +173,18 @@ impl TBankInstrumentUniverse {
                     .is_none_or(|env| env == snapshot.environment),
             "bond accrual identity mismatch"
         );
+        let book = self.current_book();
         let verified = self.archived_reference(
             instrument,
             snapshot.reference.clone(),
             snapshot.reference_at,
         )?;
         let InstrumentAny::Bond(bond) =
-            live_instruments::definition(&verified, &self.book, None)?.instrument
+            live_instruments::definition(&verified, &book, None)?.instrument
         else {
             anyhow::bail!("bond definition required");
         };
-        let terms = self.book.resolve(instrument, at, at)?;
+        let terms = book.resolve(instrument, at, at)?;
         let QuoteConvention::CleanPercent {
             nominal,
             nominal_currency,
@@ -242,12 +246,7 @@ impl TBankInstrumentUniverse {
             clean_percent,
             accrued_per_bond,
         };
-        bond.consideration(
-            &self.book,
-            &quote,
-            terms.money.lot_size,
-            QuantityUnit::Native,
-        )?;
+        bond.consideration(&book, &quote, terms.money.lot_size, QuantityUnit::Native)?;
         Ok((bond, quote))
     }
 }

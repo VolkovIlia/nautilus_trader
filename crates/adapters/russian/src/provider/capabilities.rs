@@ -126,9 +126,8 @@ impl Observation {
                 && self.status.observed_at <= self.last.window.started_at,
             "capability observation clock regressed"
         );
-        let terms = provider
-            .book
-            .resolve(instrument_id, received_at, received_at)?;
+        let book = provider.current_book();
+        let terms = book.resolve(instrument_id, received_at, received_at)?;
         anyhow::ensure!(
             self.status.instrument == instrument_id && terms.id == item.terms_id,
             "capability status or terms mismatch"
@@ -142,7 +141,7 @@ impl Observation {
             InstrumentFamily::Future => "future",
             InstrumentFamily::Option => "option",
             InstrumentFamily::Currency => {
-                match live_instruments::definition(&item, &provider.book, None)?.instrument {
+                match live_instruments::definition(&item, &book, None)?.instrument {
                     InstrumentAny::Commodity(_) => "metal",
                     InstrumentAny::CurrencyPair(_) => "currency",
                     _ => anyhow::bail!("unexpected delivery instrument"),
@@ -408,7 +407,9 @@ impl TBankClient {
         manifest: &super::InstrumentManifest,
         account: &str,
     ) -> anyhow::Result<(VerifiedInstrument, Value, UnixNanos)> {
-        let reference = self.verify_instrument(manifest, &provider.book).await?;
+        let reference = self
+            .verify_instrument(manifest, &provider.current_book())
+            .await?;
         provider.check_listing(&reference)?;
         let limits = self
             .max_lots(json!({

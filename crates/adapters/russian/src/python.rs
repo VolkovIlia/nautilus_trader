@@ -2419,6 +2419,18 @@ impl PyTBankInstrumentProvider {
         })
     }
 
+    /// Reprice broker FX bonds on instrument loads and live definition refreshes.
+    /// The account and refresh policy are excluded from snapshots.
+    fn with_bond_fx_refresh(&self, account: &str, max_age_ns: u64) -> PyResult<Self> {
+        Ok(Self {
+            universe: self
+                .universe
+                .clone()
+                .with_bond_fx_refresh(account, max_age_ns)
+                .map_err(to_pyvalue_err)?,
+        })
+    }
+
     /// Export the ordered selection, contract identities and original dated publications.
     fn snapshot_json(&self) -> PyResult<String> {
         self.universe.snapshot_json().map_err(to_pyvalue_err)

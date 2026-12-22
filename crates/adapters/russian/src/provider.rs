@@ -123,7 +123,7 @@ impl InstrumentFamily {
 
 /// Manifest binding from an external, sourced native instrument definition.
 /// Identity, board, lot size and economics must agree with the broker response.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InstrumentManifest {
     pub mapping: MarketMapping,
@@ -1077,6 +1077,7 @@ pub struct TBankInstrumentUniverse {
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
     live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
     broker_fx_environment: Option<Environment>,
+    fx_refresh: Option<Arc<bond_fx::BondFxRefresh>>,
 }
 
 impl TBankInstrumentUniverse {
@@ -1175,6 +1176,7 @@ impl TBankInstrumentUniverse {
             listing_details: HashMap::new(),
             live_details: Arc::default(),
             broker_fx_environment: None,
+            fx_refresh: None,
         })
     }
 
@@ -1449,7 +1451,7 @@ impl TBankInstrumentUniverse {
         observed_at: UnixNanos,
     ) -> anyhow::Result<InstrumentAny> {
         let verified = self.archived_reference(id, source, observed_at)?;
-        Ok(live_instruments::definition(&verified, &self.book, None)?.instrument)
+        Ok(live_instruments::definition(&verified, &self.current_book(), None)?.instrument)
     }
 
     /// Rebuild a future using the retained listing margins and contemporaneous bid.
@@ -1473,7 +1475,7 @@ impl TBankInstrumentUniverse {
         observed_at: UnixNanos,
     ) -> anyhow::Result<VerifiedInstrument> {
         let manifest = self.manifest(&id)?;
-        let verified = manifest.verify_reference(source, &self.book, observed_at)?;
+        let verified = manifest.verify_reference(source, &self.current_book(), observed_at)?;
         self.check_listing(&verified)?;
         Ok(verified)
     }
@@ -1977,18 +1979,20 @@ impl TBankInstrumentProvider {
     ) -> anyhow::Result<()> {
         self.universe.check_fx_environment(&self.client)?;
         let manifests = self.universe.select(ids, filters)?;
+        let previous = self.universe.current_book();
+        let book = self
+            .universe
+            .refresh_bond_fx(&self.client, &manifests, &previous)
+            .await?;
         let mut staged = Vec::with_capacity(manifests.len());
 
         for manifest in manifests {
-            let verified = self
-                .client
-                .verify_instrument(manifest, &self.universe.book)
-                .await?;
+            let verified = self.client.verify_instrument(manifest, &book).await?;
             self.universe.check_listing(&verified)?;
             let definition = live_instruments::current_definition(
                 &self.client,
                 &verified,
-                &self.universe.book,
+                &book,
                 live_instruments::DefinitionPurpose::Data,
             )
             .await?;
@@ -1997,12 +2001,13 @@ impl TBankInstrumentProvider {
         let now = get_atomic_clock_realtime().get_time_ns();
 
         for (verified, item) in &mut staged {
-            prepare_publication(verified, item, &self.universe.book, now)?;
+            prepare_publication(verified, item, &book, now)?;
         }
 
         validate_refresh(&self.store, staged.iter().map(|(_, item)| item))?;
         self.universe
             .retain_live_details(staged.iter().map(|(verified, _)| verified))?;
+        self.universe.publish_bond_fx(&previous, book)?;
 
         if ids.is_none() {
             self.store.clear();

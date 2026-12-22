@@ -1,16 +1,20 @@
 //! Read-only bond conversion observations from the broker's limit price estimator.
 
+use std::sync::Arc;
+
 use anyhow::Context;
-use nautilus_core::{DurationNanos, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    DurationNanos, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
+};
 use nautilus_model::{
-    financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention},
+    financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention, TermsBook},
     identifiers::InstrumentId,
     types::Currency,
 };
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 
-use super::{InstrumentFamily, TBankInstrumentUniverse, WireInstrument};
+use super::{InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, WireInstrument};
 use crate::{
     common::segment,
     live_instruments,
@@ -230,11 +234,186 @@ fn observation(
     })
 }
 
+#[derive(Debug)]
+pub(super) struct BondFxRefresh {
+    account: SecretString,
+    max_age_ns: u64,
+    book: tokio::sync::watch::Sender<Arc<TermsBook>>,
+}
+
+fn latest_fx(book: &TermsBook, id: InstrumentId) -> Option<&DatedTerms> {
+    book.publications(id)
+        .max_by_key(|terms| terms.available_at)
+        .filter(|terms| {
+            terms.id.starts_with("bond-fx-")
+                && terms.effective_to.is_some()
+                && matches!(
+                    terms.money.quotation,
+                    QuoteConvention::CleanPercent {
+                        nominal_fx: Some(_),
+                        ..
+                    }
+                )
+        })
+}
+
+impl TBankInstrumentUniverse {
+    /// Enable read-only FX estimates during native instrument loads and subscriptions.
+    /// Clones share successful publications. Snapshots omit the account and refresh policy.
+    ///
+    /// # Errors
+    /// Returns an error if no broker FX bonds are configured, or the account or age is invalid.
+    pub fn with_bond_fx_refresh(mut self, account: &str, max_age_ns: u64) -> anyhow::Result<Self> {
+        segment(account)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid bond FX age budget"
+        );
+        let book = self.current_book();
+        anyhow::ensure!(
+            self.broker_fx_environment.is_some()
+                && self
+                    .manifests
+                    .iter()
+                    .any(|m| m.family == InstrumentFamily::Bond
+                        && latest_fx(&book, m.mapping.instrument).is_some()),
+            "broker FX bond catalog required"
+        );
+        self.fx_refresh = Some(Arc::new(BondFxRefresh {
+            account: account.into(),
+            max_age_ns,
+            book: tokio::sync::watch::Sender::new(book),
+        }));
+        Ok(self)
+    }
+
+    pub(super) fn current_book(&self) -> Arc<TermsBook> {
+        self.fx_refresh.as_ref().map_or_else(
+            || Arc::clone(&self.book),
+            |policy| Arc::clone(&policy.book.borrow()),
+        )
+    }
+
+    pub(super) async fn refresh_bond_fx(
+        &self,
+        client: &TBankClient,
+        manifests: &[&InstrumentManifest],
+        previous: &Arc<TermsBook>,
+    ) -> anyhow::Result<Arc<TermsBook>> {
+        let Some(policy) = &self.fx_refresh else {
+            return Ok(Arc::clone(previous));
+        };
+        let selection = manifests
+            .iter()
+            .filter(|m| {
+                m.family == InstrumentFamily::Bond
+                    && latest_fx(previous, m.mapping.instrument).is_some()
+            })
+            .map(|m| (m.family, m.mapping.instrument))
+            .collect::<Vec<_>>();
+
+        if selection.is_empty() {
+            return Ok(Arc::clone(previous));
+        }
+        let fresh = client
+            .moex_instruments_with_broker_fx(
+                &selection,
+                policy.account.expose_secret(),
+                policy.max_age_ns,
+            )
+            .await?;
+        self.revised_book(previous, &fresh)
+    }
+
+    fn revised_book(&self, previous: &TermsBook, fresh: &Self) -> anyhow::Result<Arc<TermsBook>> {
+        anyhow::ensure!(
+            self.broker_fx_environment.is_some()
+                && self.broker_fx_environment == fresh.broker_fx_environment,
+            "broker FX environment mismatch"
+        );
+        let mut versions = previous.ordered_versions();
+
+        for manifest in &fresh.manifests {
+            let id = manifest.mapping.instrument;
+            let (at, details) = self
+                .listing_details
+                .get(&id)
+                .context("missing original bond listing")?;
+            let (observed, updated) = fresh
+                .listing_details
+                .get(&id)
+                .context("missing refreshed bond listing")?;
+            anyhow::ensure!(
+                manifest.family == InstrumentFamily::Bond
+                    && self.manifest(&id)? == manifest
+                    && details == updated
+                    && observed > at,
+                "bond listing changed during FX refresh"
+            );
+            let prior =
+                latest_fx(previous, id).context("missing previous broker FX observation")?;
+            let mut next = latest_fx(&fresh.book, id)
+                .context("missing new broker FX observation")?
+                .clone();
+            let mut comparable = next.money;
+            let QuoteConvention::CleanPercent {
+                nominal_fx: old_rate,
+                ..
+            } = prior.money.quotation
+            else {
+                anyhow::bail!("missing original bond quotation");
+            };
+
+            if let QuoteConvention::CleanPercent { nominal_fx, .. } = &mut comparable.quotation {
+                *nominal_fx = old_rate;
+            }
+            anyhow::ensure!(
+                comparable == prior.money
+                    && next.available_at > prior.available_at
+                    && next.effective_from == next.available_at
+                    && next.effective_to >= prior.effective_to,
+                "bond terms changed or FX window regressed"
+            );
+
+            if prior
+                .effective_to
+                .is_some_and(|end| next.effective_from < end)
+            {
+                next.supersedes = Some(prior.id.clone());
+            }
+            versions.push(next);
+        }
+        Ok(Arc::new(TermsBook::new(versions)?))
+    }
+
+    // Publish only after every requested definition has passed validation.
+    // Concurrent loads must never overwrite a newer set of observations.
+    pub(super) fn publish_bond_fx(
+        &self,
+        previous: &Arc<TermsBook>,
+        next: Arc<TermsBook>,
+    ) -> anyhow::Result<()> {
+        if let Some(policy) = &self.fx_refresh
+            && !Arc::ptr_eq(previous, &next)
+        {
+            let committed = policy.book.send_if_modified(|current| {
+                if !Arc::ptr_eq(previous, current) {
+                    return false;
+                }
+                *current = next;
+                true
+            });
+            anyhow::ensure!(committed, "concurrent bond FX refresh");
+        }
+        Ok(())
+    }
+}
+
 impl TBankInstrumentUniverse {
     /// Returns the selected bond publications in deterministic archive order.
     #[must_use]
     pub fn bond_terms(&self) -> Vec<DatedTerms> {
-        self.book
+        self.current_book()
             .ordered_versions()
             .into_iter()
             .filter(|terms| {
@@ -296,6 +475,107 @@ mod tests {
             10_u64.into(),
             20_u64.into(),
         )
+    }
+
+    fn fx_catalog(row: Value, at: u64, end: u64) -> TBankInstrumentUniverse {
+        let mut response = preview();
+        response["extraBond"]["nominalConversionRate"]["units"] = json!(at.to_string());
+        let terms = observation(
+            InstrumentId::from("SBER-TQBR.MOEX"),
+            &row,
+            &serde_json::from_value(row.clone()).unwrap(),
+            &response,
+            Environment::Sandbox,
+            at.into(),
+            end.into(),
+        )
+        .unwrap();
+        let mut catalog = TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &[(InstrumentFamily::Bond, row)],
+            (at + 1).into(),
+            vec![terms],
+        )
+        .unwrap();
+        catalog.broker_fx_environment = Some(Environment::Sandbox);
+        catalog
+    }
+
+    #[rstest::rstest]
+    fn fx_refresh_retains_original_publications_and_preserves_gaps() {
+        let original = fx_catalog(bond(), 10, 20);
+        let id = original.manifests[0].mapping.instrument;
+        let live = original
+            .clone()
+            .with_bond_fx_refresh("private-account", 100)
+            .unwrap();
+        let reader = live.clone();
+        let base = live.current_book();
+        let update = live
+            .revised_book(&base, &fx_catalog(bond(), 15, 25))
+            .unwrap();
+        let competing = live
+            .revised_book(&base, &fx_catalog(bond(), 16, 26))
+            .unwrap();
+        assert_eq!(reader.bond_terms().len(), 1);
+        live.publish_bond_fx(&base, update).unwrap();
+        assert!(live.publish_bond_fx(&base, competing).is_err());
+        assert_eq!(original.bond_terms().len(), 1);
+        assert_eq!(reader.bond_terms().len(), 2);
+        let current = reader.current_book();
+        let later = live
+            .revised_book(&current, &fx_catalog(bond(), 30, 40))
+            .unwrap();
+        live.publish_bond_fx(&current, later).unwrap();
+        let saved = reader.snapshot_json().unwrap();
+        assert!(!saved.contains("private-account"));
+        assert!(!format!("{reader:?}").contains("private-account"));
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert!(restored.fx_refresh.is_none());
+        assert_eq!(restored.bond_terms().len(), 3);
+        let first = restored.book.resolve(id, 14.into(), 35.into()).unwrap();
+        let second = restored.book.resolve(id, 16.into(), 16.into()).unwrap();
+        assert_eq!(second.supersedes.as_ref(), Some(&first.id));
+        assert_eq!(
+            restored.book.resolve(id, 16.into(), 14.into()).unwrap(),
+            first
+        );
+        assert!(restored.book.resolve(id, 25.into(), 35.into()).is_err());
+        assert!(restored.book.resolve(id, 30.into(), 30.into()).is_ok());
+        assert!(restored.book.resolve(id, 40.into(), 40.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn fx_refresh_rejects_replaced_listings_and_regressing_windows() {
+        let original = fx_catalog(bond(), 10, 20);
+        let live = original
+            .clone()
+            .with_bond_fx_refresh("account", 100)
+            .unwrap();
+        let book = live.current_book();
+
+        for (field, value) in [
+            ("uid", json!("changed")),
+            ("figi", json!("changed")),
+            ("nominal", json!({"currency":"usd","units":"90"})),
+        ] {
+            let mut row = bond();
+            row[field] = value;
+            assert!(live.revised_book(&book, &fx_catalog(row, 15, 25)).is_err());
+        }
+        let mut wrong = fx_catalog(bond(), 15, 25);
+        wrong.broker_fx_environment = Some(Environment::Production);
+        assert!(live.revised_book(&book, &wrong).is_err());
+        assert!(
+            live.revised_book(&book, &fx_catalog(bond(), 15, 19))
+                .is_err()
+        );
+        assert!(live.revised_book(&book, &original).is_err());
+        assert_eq!(
+            live.snapshot_json().unwrap(),
+            original.snapshot_json().unwrap()
+        );
+        assert!(original.clone().with_bond_fx_refresh("account", 0).is_err());
+        assert!(original.with_bond_fx_refresh("", 100).is_err());
     }
 
     #[rstest::rstest]

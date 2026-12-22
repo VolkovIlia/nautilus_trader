@@ -45,6 +45,7 @@ impl TBankInstrumentUniverse {
 
         for &(catalog, ids) in catalogs {
             let selected = catalog.select(ids, None)?;
+            let book = catalog.current_book();
             anyhow::ensure!(!selected.is_empty(), "empty catalog selection");
 
             if let Some(env) = catalog.broker_fx_environment {
@@ -65,7 +66,7 @@ impl TBankInstrumentUniverse {
                     details.insert(id, listing.clone()).is_none(),
                     "overlapping catalog selections for {id}"
                 );
-                terms.extend(catalog.book.publications(id).cloned());
+                terms.extend(book.publications(id).cloned());
                 manifests.push(manifest.clone());
             }
         }
@@ -102,7 +103,7 @@ impl TBankInstrumentUniverse {
         let selection = Snapshot {
             version: 1,
             entries,
-            terms: self.book.ordered_versions(),
+            terms: self.current_book().ordered_versions(),
             broker_fx_environment: self.broker_fx_environment,
         };
         let sha256 = evidence_digest(&serde_json::to_vec(&selection)?);
