@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use anyhow::Context;
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_model::identifiers::ClientOrderId;
+use nautilus_model::{financial::TermsBook, identifiers::ClientOrderId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -500,14 +500,78 @@ async fn query_active_requests(
     account: &str,
     journal: Option<&OrderJournal>,
 ) -> anyhow::Result<HashSet<String>> {
+    let raw = read_active_orders(client, account).await?;
+    decode_active_requests(&raw, journal, get_atomic_clock_realtime().get_time_ns())
+}
+
+async fn read_active_orders(client: &TBankClient, account: &str) -> anyhow::Result<Value> {
     let (service, method) = match client.environment() {
         crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxOrders"),
         crate::tbank::Environment::Production => ("OrdersService", "GetOrders"),
     };
-    let raw = client
+    client
         .post(service, method, json!({"accountId":account}))
-        .await?;
-    decode_active_requests(&raw, journal, get_atomic_clock_realtime().get_time_ns())
+        .await
+}
+
+// The first list can precede the first individual acknowledgement. Keep
+// both observations until the order states and operation proofs are known.
+pub(crate) async fn active_derivative_orders(
+    client: &TBankClient,
+    journal: &OrderJournal,
+    book: &TermsBook,
+) -> anyhow::Result<Vec<BrokerOrderObservation>> {
+    let raw = read_active_orders(client, journal.account()).await?;
+    decode_derivative_orders(
+        &raw,
+        journal,
+        book,
+        get_atomic_clock_realtime().get_time_ns(),
+    )
+}
+
+fn decode_derivative_orders(
+    raw: &Value,
+    journal: &OrderJournal,
+    book: &TermsBook,
+    at: UnixNanos,
+) -> anyhow::Result<Vec<BrokerOrderObservation>> {
+    let mut requests = HashSet::new();
+    let mut venues = HashSet::new();
+    let mut result = Vec::new();
+
+    for row in active_rows(raw)? {
+        let request = row["orderRequestId"]
+            .as_str()
+            .context("missing derivative request")?
+            .parse::<UUID4>()
+            .map_err(|_| anyhow::anyhow!("invalid derivative request"))?;
+        let order = journal
+            .order(request)
+            .context("unknown active derivative order")?;
+        let prepared = order.prepared_at();
+        let terms = book.resolve(order.instrument(), prepared, prepared)?;
+        let listed =
+            BrokerOrderObservation::decode_listed_derivative(order, row.clone(), terms, at)?;
+        anyhow::ensure!(
+            order.instruction() == crate::orders::OrderInstruction::LimitDay
+                && !listed.status.is_terminal()
+                && requests.insert(request)
+                && venues.insert(listed.venue_order_id.clone()),
+            "unexpected or duplicate active derivative order"
+        );
+        result.push(listed);
+    }
+    Ok(result)
+}
+
+fn active_rows(raw: &Value) -> anyhow::Result<&[Value]> {
+    anyhow::ensure!(raw.is_object(), "invalid active order inventory");
+    match raw.get("orders") {
+        None => Ok(&[]),
+        Some(Value::Array(rows)) => Ok(rows),
+        _ => anyhow::bail!("invalid active order inventory"),
+    }
 }
 
 fn decode_active_requests(
@@ -515,54 +579,46 @@ fn decode_active_requests(
     journal: Option<&OrderJournal>,
     at: UnixNanos,
 ) -> anyhow::Result<HashSet<String>> {
-    let rows = raw.get("orders").and_then(Value::as_array);
-    // Protobuf JSON omits empty repeated fields. A non-object is not a valid empty response.
-    anyhow::ensure!(
-        raw.is_object() && (rows.is_some() || raw.get("orders").is_none()),
-        "invalid active order inventory"
-    );
     let mut ids = HashSet::new();
     let mut venues = HashSet::new();
 
-    if let Some(rows) = rows {
-        for row in rows {
-            let id = row
-                .get("orderRequestId")
-                .and_then(Value::as_str)
-                .context("active order lacks request identity")?;
-            anyhow::ensure!(
-                !id.is_empty() && ids.insert(id.to_owned()),
-                "duplicate active request"
-            );
+    for row in active_rows(raw)? {
+        let id = row
+            .get("orderRequestId")
+            .and_then(Value::as_str)
+            .context("active order lacks request identity")?;
+        anyhow::ensure!(
+            !id.is_empty() && ids.insert(id.to_owned()),
+            "duplicate active request"
+        );
 
-            if let Some(journal) = journal {
-                let request = id
-                    .parse::<UUID4>()
-                    .map_err(|_| anyhow::anyhow!("invalid active cash request ID"))?;
-                let order = journal
-                    .order(request)
-                    .context("unknown active cash order")?;
-                let prior = journal
-                    .latest(request)
-                    .context("unconfirmed active cash order")?;
-                // Bond price and fee conventions use a dedicated recovery path.
-                if order.production_bond_nominal().is_some() {
-                    continue;
-                }
-                let listed = BrokerOrderObservation::decode(order, row.clone(), at)?;
-                anyhow::ensure!(
-                    !listed.status.is_terminal()
-                        && venues.insert(listed.venue_order_id.clone())
-                        && crate::class_recovery::same_working_order(prior, &listed),
-                    "active cash list differs from individual broker state"
-                );
-                listed.follows(prior)?;
-                if listed.lots_executed > 0 {
-                    // GetOrderState may no longer include earlier trades. Check
-                    // the list against the durable prefix, never merge it.
-                    let stages = journal.complete_execution_prefix(request)?;
-                    crate::reports::verify_execution_prefix(order, &listed, &stages)?;
-                }
+        if let Some(journal) = journal {
+            let request = id
+                .parse::<UUID4>()
+                .map_err(|_| anyhow::anyhow!("invalid active cash request ID"))?;
+            let order = journal
+                .order(request)
+                .context("unknown active cash order")?;
+            let prior = journal
+                .latest(request)
+                .context("unconfirmed active cash order")?;
+            // Bond price and fee conventions use a dedicated recovery path.
+            if order.production_bond_nominal().is_some() {
+                continue;
+            }
+            let listed = BrokerOrderObservation::decode(order, row.clone(), at)?;
+            anyhow::ensure!(
+                !listed.status.is_terminal()
+                    && venues.insert(listed.venue_order_id.clone())
+                    && crate::class_recovery::same_working_order(prior, &listed),
+                "active cash list differs from individual broker state"
+            );
+            listed.follows(prior)?;
+            if listed.lots_executed > 0 {
+                // GetOrderState may no longer include earlier trades. Check
+                // the list against the durable prefix, never merge it.
+                let stages = journal.complete_execution_prefix(request)?;
+                crate::reports::verify_execution_prefix(order, &listed, &stages)?;
             }
         }
     }
@@ -572,6 +628,132 @@ fn decode_active_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn derivative_inventory_checks_limit_units_and_both_order_identities() {
+        use nautilus_model::{enums::OrderSide, financial::QuoteConvention};
+        use rust_decimal::Decimal;
+
+        use crate::{orders::OrderInstruction, provider::InstrumentFamily};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.journal");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut terms = Vec::new();
+        let mut rows = Vec::new();
+
+        for (symbol, family, currency) in [
+            ("FUT", InstrumentFamily::Future, "pt."),
+            ("OPT", InstrumentFamily::Option, "rub"),
+        ] {
+            let (mut item, mut dated) = crate::orders::tests::fixture();
+            item.manifest.family = family;
+            item.manifest.mapping.instrument = format!("{symbol}.MOEX").parse().unwrap();
+            item.manifest.mapping.uid = symbol.into();
+            item.manifest.position_uid = format!("pos-{symbol}");
+            item.terms_id = format!("terms-{symbol}");
+            dated.id = item.terms_id.clone();
+            dated.instrument = item.manifest.mapping.instrument;
+            if family == InstrumentFamily::Future {
+                dated.money.quotation = QuoteConvention::Points {
+                    tick_value: Decimal::new(25, 2),
+                };
+            }
+            let request = UUID4::new();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(symbol),
+                &item,
+                &dated,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(20),
+                Some(Decimal::new(125, 2)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            journal.admit_submit(order).unwrap();
+            rows.push(json!({
+                "orderId":format!("venue-{symbol}"),"orderRequestId":request.to_string(),"instrumentUid":symbol,
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW","lotsRequested":"2","lotsExecuted":"0",
+                "direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "initialSecurityPrice":{"currency":currency,"units":"1","nano":250_000_000}
+            }));
+            terms.push(dated);
+        }
+        let book = TermsBook::new(terms).unwrap();
+        let check = |raw: &Value| decode_derivative_orders(raw, &journal, &book, 14.into());
+        let before = std::fs::read(&path).unwrap();
+        let raw = json!({"orders":[rows[1],rows[0]]});
+        assert_eq!(check(&raw).unwrap().len(), 2);
+        // The native increment is 0.01 points worth 0.25 RUB, so
+        // the price for one contract at 1.25 points is 31.25 RUB.
+        let mut monetary = raw.clone();
+        let future = &mut monetary["orders"][1];
+        future["initialSecurityPrice"] = json!({"currency":"rub","units":"31","nano":250_000_000});
+        future["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        future["lotsExecuted"] = json!("1");
+        future["stages"] = json!([{"tradeId":"one","quantity":"1","executionTime":"1970-01-01T00:00:00.000000012Z",
+            "price":{"currency":"rub","units":"31"}}]);
+        let listed = check(&monetary).unwrap();
+        assert_eq!(listed[1].stages[0].price.amount_nanos, 31_000_000_000);
+        let order = journal.order(listed[1].request_id).unwrap();
+        assert!(
+            BrokerOrderObservation::decode(order, monetary["orders"][1].clone(), 14.into())
+                .is_err()
+        );
+        assert_eq!(
+            order.native_stage_quote(listed[1].stages[0].price).unwrap(),
+            Decimal::new(124, 2)
+        );
+
+        for key in ["initialSecurityPrice", "stages"] {
+            let mut off_grid = monetary.clone();
+            let price = if key == "stages" {
+                &mut off_grid["orders"][1]["stages"][0]["price"]
+            } else {
+                &mut off_grid["orders"][1][key]
+            };
+            price["nano"] = json!(1);
+            assert!(check(&off_grid).is_err());
+        }
+
+        assert!(check(&json!({})).unwrap().is_empty());
+        for malformed in [
+            json!({"orders":null}),
+            json!(false),
+            json!({"orders":[rows[0],rows[0]]}),
+        ] {
+            assert!(check(&malformed).is_err());
+        }
+
+        for (field, change) in [
+            ("orderId", rows[1]["orderId"].clone()),
+            ("orderRequestId", json!(UUID4::new().to_string())),
+            ("instrumentUid", json!("OPT")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+            ("lotsRequested", json!("1")),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_CANCELLED"),
+            ),
+            (
+                "initialSecurityPrice",
+                rows[1]["initialSecurityPrice"].clone(),
+            ),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"pt.","units":"1","nano":250_000_001}),
+            ),
+        ] {
+            let mut changed = raw.clone();
+            changed["orders"][1][field] = change;
+            assert!(check(&changed).is_err(), "{field}");
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 
     #[rstest::rstest]
     fn active_cash_list_checks_both_working_orders(

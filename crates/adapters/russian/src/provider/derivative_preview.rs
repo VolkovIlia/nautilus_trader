@@ -62,6 +62,25 @@ pub(crate) struct DerivativeBatch<'a> {
     instruction: OrderInstruction,
 }
 
+// Decimal conversion alone would accept surplus trailing zeroes that
+// the native RiskEngine rejects on the same OrderInitialized event.
+fn check_native_precision(
+    init: &OrderInitialized,
+    item: &VerifiedInstrument,
+) -> anyhow::Result<()> {
+    let mapping = &item.manifest.mapping;
+    anyhow::ensure!(
+        init.quantity.precision <= mapping.size_precision,
+        "derivative quantity precision exceeds instrument precision"
+    );
+    anyhow::ensure!(
+        init.price
+            .is_some_and(|price| price.precision <= mapping.price_precision),
+        "derivative limit precision exceeds instrument precision"
+    );
+    Ok(())
+}
+
 impl<'a> DerivativeBatch<'a> {
     pub(crate) fn limits(requests: &'a [ProductionOrderPreviewRequest]) -> Self {
         Self {
@@ -127,6 +146,7 @@ impl<'a> DerivativeBatch<'a> {
                 PreparedOrder::check_command(&command, id, now)? == instruction,
                 "expected independent derivative {tif} limit"
             );
+            check_native_precision(init, item)?;
             let quantity = init.quantity.as_decimal();
             let lot = Decimal::from(item.manifest.mapping.lot_size);
             anyhow::ensure!(
@@ -206,6 +226,7 @@ impl<'a> DerivativeBatch<'a> {
             .commands
             .get(index)
             .context("missing native derivative command")?;
+        check_native_precision(&command.order_init, item)?;
         let order = PreparedOrder::from_command(account, command, item, terms, at, age)?;
         anyhow::ensure!(
             order.instruction() == self.instruction()
@@ -626,6 +647,12 @@ mod tests {
         );
 
         let mut invalid = init.clone();
+        invalid.quantity = Quantity::from("20.0");
+        assert!(build(&invalid).is_err());
+        invalid = init.clone();
+        invalid.price = Some(Price::from(format!("{limit}0").as_str()));
+        assert!(build(&invalid).is_err());
+        invalid = init.clone();
         invalid.quantity = Quantity::from(11);
         assert!(build(&invalid).is_err());
         invalid = init.clone();

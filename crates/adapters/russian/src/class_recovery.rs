@@ -853,6 +853,21 @@ impl ClassScope {
         Ok(requests)
     }
 
+    async fn active_inventory(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+    ) -> anyhow::Result<(HashSet<String>, Vec<crate::orders::BrokerOrderObservation>)> {
+        if !self.is_derivative() {
+            return Ok((owner.active_requests().await?, Vec::new()));
+        }
+        let rows =
+            crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
+                .await?;
+        let ids = rows.iter().map(|row| row.request_id.to_string()).collect();
+        Ok((ids, rows))
+    }
+
     async fn working_reservation(
         &self,
         client: &TBankClient,
@@ -1174,7 +1189,7 @@ impl ClassScope {
             // Resolve them before summing reservations.
             owner.reconcile_replacement().await?;
         }
-        let active = owner.active_requests().await?;
+        let (active, initial_orders) = self.active_inventory(client, owner).await?;
         anyhow::ensure!(
             !multiple || active.is_empty() || owner.derivative_risk.is_none(),
             "working derivative orders require unprofiled recovery"
@@ -1558,8 +1573,9 @@ impl ClassScope {
             None
         };
         owner.verify_no_stops().await?;
+        let (remaining, final_orders) = self.active_inventory(client, owner).await?;
         anyhow::ensure!(
-            owner.active_requests().await? == active,
+            remaining == active,
             "broker order inventory changed during reconciliation"
         );
 
@@ -1576,6 +1592,10 @@ impl ClassScope {
                 same_working_order(&reserved_orders[&request], &confirmed),
                 "working order changed during class reconciliation"
             );
+        }
+
+        for listed in initial_orders.iter().chain(&final_orders) {
+            verify_listed_derivative(owner.journal(), listed, &working_stages)?;
         }
         // A final working-order read advances the journal receipt time.
         // List recovery verifies the complete report against that exact read.
@@ -1889,6 +1909,36 @@ impl ClassScope {
         }
         Ok(balances)
     }
+}
+
+fn verify_listed_derivative(
+    journal: &OrderJournal,
+    listed: &crate::orders::BrokerOrderObservation,
+    working_stages: &[(UUID4, Vec<crate::orders::BrokerFillStage>)],
+) -> anyhow::Result<()> {
+    let id = listed.request_id;
+    let confirmed = journal
+        .latest(id)
+        .context("unconfirmed active derivative")?;
+    anyhow::ensure!(
+        same_working_order(listed, confirmed),
+        "active derivative list differs from individual state"
+    );
+    confirmed.follows(listed)?;
+    if listed.lots_executed > 0 {
+        // The individual RPC may omit trades already established by
+        // Operations. Compare both lists before committing those stages.
+        let (_, stages) = working_stages
+            .iter()
+            .find(|(request, _)| *request == id)
+            .context("missing active derivative execution prefix")?;
+        crate::reports::verify_execution_prefix(
+            journal.order(id).context("missing derivative intent")?,
+            listed,
+            stages,
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn same_working_order(
@@ -2382,6 +2432,17 @@ mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         journal.admit_submit(order.clone()).unwrap();
         journal.observe(partial.clone()).unwrap();
+        let mut listed = partial.clone();
+        listed.stages = retained.clone();
+        let prefix = [(request, retained.clone())];
+        verify_listed_derivative(&journal, &listed, &prefix).unwrap();
+        assert!(verify_listed_derivative(&journal, &listed, &[]).is_err());
+        listed.stages[0].trade_id = "foreign".into();
+        assert!(verify_listed_derivative(&journal, &listed, &prefix).is_err());
+        listed.stages.clear();
+        verify_listed_derivative(&journal, &listed, &prefix).unwrap();
+        listed.venue_order_id = "changed".into();
+        assert!(verify_listed_derivative(&journal, &listed, &prefix).is_err());
         drop(journal);
         let book = Arc::new(TermsBook::new(vec![terms.clone()]).unwrap());
         let mut owner = SandboxOrderClient::reopen_class(

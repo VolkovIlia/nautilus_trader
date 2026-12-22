@@ -8134,6 +8134,8 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         name: str,
         owner: StrategyId = strategy,
         tif: TimeInForce = TimeInForce.IOC,
+        price: str = "1",
+        quantity: str = "1",
     ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
@@ -8141,8 +8143,8 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             instrument_id=InstrumentId.from_str(ids[key]),
             client_order_id=ClientOrderId(name),
             order_side=OrderSide.BUY,
-            quantity=Quantity.from_int(1),
-            price=Price.from_str("1"),
+            quantity=Quantity.from_str(quantity),
+            price=Price.from_str(price),
             time_in_force=tif,
             post_only=False,
             reduce_only=False,
@@ -8180,6 +8182,14 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         await trading.preview_derivative_day([future_day, future_day])
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_day([future_day, option_day])
+    with pytest.raises(RuntimeError, match="derivative limit precision"):
+        await trading.preview_derivative_day(
+            [native_limit("future", "precision-day", tif=TimeInForce.DAY, price="1.000000000")],
+        )
+    with pytest.raises(RuntimeError, match="derivative quantity precision"):
+        await trading.preview_derivative_ioc(
+            [native_limit("option", "precision-ioc", quantity="1.0")],
+        )
     assert not path.exists()
     guarded.create_journal()
     builder = LiveNode.builder("OBSERVE", TraderId("TESTER-042"), Environment.SANDBOX)

@@ -4263,7 +4263,14 @@ state, status = await contracts.refresh_derivative_state(
 LiveNode defaults to read-only for this scope. With the original journal
 and no risk profile, a flat account can recover independent unfilled DAY
 purchases. The client matches every active request with its retained
-contract and price, then adds the required futures collateral and option
+contract and price. Both active-order lists must agree with the individual
+order states on venue identity, side, requested and filled lots, fees and
+order date. The list can quote a future in RUB while its individual
+report uses points. Both the limit and any trade prices must convert
+exactly on the retained tick grid.
+For a partially filled single-contract order, any trades in
+either list must also match the executions confirmed by Operations.
+The client then adds the required futures collateral and option
 premiums. Positions must report free RUB and both Portfolio and
 WithdrawLimits must confirm the total and the order block. If the broker
 locks less than the reference futures margin on a flat account, the client
@@ -4892,7 +4899,9 @@ trade stage still requires verification and durable storage.
 To price independent DAY or IOC limits from a strategy, pass
 their native initialization events. Each order carries the strategy ID,
 client order ID, quantity in native units and limit price. The adapter
-converts whole lots and prepares each order again against the refreshed
+checks the declared price and quantity precision before converting to
+whole lots. As in RiskEngine, extra decimal places count even for trailing
+zeros. The adapter checks precision again and prepares the order against the refreshed
 listing. Stop the node before either call so the journal is available.
 
 ```python

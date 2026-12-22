@@ -441,6 +441,23 @@ impl FuturesTick {
         })
     }
 
+    // GetOrders has no priceType selector. Convert the monetary form
+    // only for that endpoint, retaining strict point checks on order RPCs.
+    fn normalize_list_price(&self, value: &mut Value) -> anyhow::Result<()> {
+        let wire: WireMoney = serde_json::from_value(value.clone())?;
+        if wire.currency.eq_ignore_ascii_case("pt.") {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            wire.currency.eq_ignore_ascii_case("rub"),
+            "unexpected futures list currency"
+        );
+        let points = self.points(wire.exact()?)?;
+        *value = wire_price(ratio(points, Decimal::ONE, 9)?)?;
+        value["currency"] = json!("pt.");
+        Ok(())
+    }
+
     fn points(&self, notional: ExactMoney) -> anyhow::Result<Decimal> {
         anyhow::ensure!(
             notional.currency == self.value.currency,
@@ -2468,6 +2485,33 @@ impl BrokerOrderObservation {
             order.verify_cash_limit_price(&value)?;
         }
         Self::decode_fields(order, value, observed_at)
+    }
+
+    pub(crate) fn decode_listed_derivative(
+        order: &PreparedOrder,
+        mut row: Value,
+        terms: &DatedTerms,
+        at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        if let Some(tick) = &order.futures_tick {
+            order.verify_futures_tick(terms)?;
+            tick.normalize_list_price(
+                row.get_mut("initialSecurityPrice")
+                    .context("missing listed limit price")?,
+            )?;
+
+            if let Some(stages) = row.get_mut("stages").and_then(Value::as_array_mut) {
+                for stage in stages {
+                    tick.normalize_list_price(
+                        stage
+                            .get_mut("price")
+                            .context("missing listed stage price")?,
+                    )?;
+                }
+            }
+        }
+        order.verify_class_limit(&row, terms)?;
+        Self::decode(order, row, at)
     }
 
     pub(crate) fn confirm_unpriced_acknowledgement(
