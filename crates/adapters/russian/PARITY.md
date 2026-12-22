@@ -3614,10 +3614,14 @@ before accepting it into the queue. On restart, use the same journal,
 native cache, client ID and listings. The execution engine denies only
 orders with a receipt and no corresponding submission. It verifies
 the original initialization event and time in force before applying any
-denials. A production delivery client can recover these orders even when
+denials. New queue receipts also bind the listing family, lot size, side,
+native quantity and limit price. A changed lot size blocks recovery of a
+waiting order. Dispatch must match the admitted quantity in native units
+and the original units per lot. A production delivery client can recover these orders even when
 restarted in read-only mode. Recovery never sends a waiting command or
-grants trading permission. Older journals lack receipts for waiting
-delivery orders. An initialized order alone cannot prove non-dispatch.
+grants trading permission. Earlier receipts identify the command and instruction
+without its price, quantity or lot size. The oldest journals contain no
+receipts for waiting delivery orders. An initialized order alone cannot prove non-dispatch.
 
 For a native sandbox order list on one instrument, the class execution
 client checks the remaining list before each dispatch. This includes
@@ -4063,8 +4067,10 @@ order, including any canceled remainder.
 
 A local cancellation before admission stops that order and the rest of the
 queue. A failed admission or unresolved dispatch also stops the queue.
-Before accepting a queued IOC the client persists its identity in the
-sandbox journal. On restart, keep the same journal and native cache.
+Before accepting a queued IOC the client persists its identity, contract
+family, lot size, side, native quantity and limit price in the sandbox
+journal. Dispatch and restart check these terms when present. Earlier
+identity-only receipts remain readable. On restart, keep the same journal and native cache.
 For each receipt without a matching submission, ExecutionEngine verifies
 the original client, instrument, strategy and initialization event before
 denying the order locally. A second recovery leaves the denial unchanged.

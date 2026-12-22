@@ -1026,7 +1026,7 @@ mod tests {
             .try_lock()
             .unwrap()
             .journal()
-            .queue_writer(QueueKind::DerivativeIoc)
+            .queue_writer(QueueKind::DerivativeIoc, &config.reconciliation.instruments)
             .unwrap();
         writer.retain(client, &cmd).unwrap();
         assert!(writer.retain(client, &cmd).is_err());
@@ -1073,6 +1073,226 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn queued_limit_rechecks_native_terms_after_restart(
+        #[values(
+            InstrumentFamily::Future,
+            InstrumentFamily::Option,
+            InstrumentFamily::Currency
+        )]
+        family: InstrumentFamily,
+        #[values("original", "price", "side", "quantity", "lot", "family")] change: &str,
+    ) {
+        let (_dir, adapter, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let listings = &mut config.reconciliation.instruments;
+        listings[0].manifest.family = family;
+        let kind = if family == InstrumentFamily::Currency {
+            QueueKind::SandboxDelivery
+        } else {
+            QueueKind::DerivativeIoc
+        };
+        let mut cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal.queue_writer(kind, listings).unwrap();
+        let init = &mut Arc::make_mut(&mut cmd).order_init;
+        match change {
+            "price" => init.price = Some(Price::from("100.01")),
+            "quantity" => init.quantity = Quantity::from(2),
+            "side" => init.order_side = OrderSide::Sell,
+            _ => {}
+        }
+        writer.retain(client, &cmd).unwrap();
+        drop(journal);
+
+        if change == "lot" {
+            listings[0].manifest.mapping.lot_size = 2;
+        }
+
+        if change == "family" {
+            listings[0].manifest.family = if family == InstrumentFamily::Future {
+                InstrumentFamily::Option
+            } else {
+                InstrumentFamily::Future
+            };
+        }
+
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let receipts = journal.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 1);
+        let result = receipts[0].verify_native(&cache.borrow(), client, cmd.trader_id, listings);
+        assert_eq!(result.is_ok(), change == "original", "{result:?}");
+        assert!(journal.requests().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn queued_limit_rejects_changed_dispatch_terms(
+        #[values("price", "quantity", "side", "lot", "contract")] change: &str,
+    ) {
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+        let listings = &config.reconciliation.instruments;
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal
+            .queue_writer(QueueKind::DerivativeIoc, listings)
+            .unwrap();
+        let mut original = cmd.as_ref().clone();
+        let mut listing = listings[0].clone();
+        let mut terms = config.terms[0].clone();
+
+        match change {
+            "price" => original.order_init.price = Some(Price::from("100.01")),
+            "quantity" => original.order_init.quantity = Quantity::from(2),
+            "side" => original.order_init.order_side = OrderSide::Sell,
+            "contract" => {
+                listing.manifest.family = InstrumentFamily::Option;
+                terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+            }
+            "lot" => {
+                original.order_init.quantity = Quantity::from(2);
+                listing.manifest.mapping.lot_size = 2;
+                terms.money.lot_size = Decimal::from(2);
+            }
+            _ => unreachable!(),
+        }
+        writer.retain(client, &original).unwrap();
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &listing,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitIoc,
+            if change == "lot" {
+                Decimal::from(2)
+            } else {
+                Decimal::ONE
+            },
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        intent.initial_submission_event(&cmd, account, None, 12.into());
+        let e = journal.admit_submit(intent).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("submission changed admitted order terms")
+        );
+        assert!(journal.requests().is_empty());
+        assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
+    }
+
+    #[rstest::rstest]
+    fn queued_limit_preserves_signed_futures_prices_only(
+        #[values(
+            InstrumentFamily::Future,
+            InstrumentFamily::Option,
+            InstrumentFamily::Currency
+        )]
+        family: InstrumentFamily,
+        #[values("-1.00", "0.00")] price: &str,
+    ) {
+        let (_dir, adapter, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let listings = &mut config.reconciliation.instruments;
+        listings[0].manifest.family = family;
+        let kind = if family == InstrumentFamily::Currency {
+            QueueKind::SandboxDelivery
+        } else {
+            QueueKind::DerivativeIoc
+        };
+        let mut cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+        let price = Price::from(price);
+        Arc::make_mut(&mut cmd).order_init.price = Some(price);
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal.queue_writer(kind, listings).unwrap();
+        let result = writer.retain(client, &cmd);
+
+        if family != InstrumentFamily::Future {
+            assert!(result.is_err());
+            assert!(journal.undispatched_queue().unwrap().is_empty());
+            return;
+        }
+        result.unwrap();
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &listings[0],
+            &config.terms[0],
+            OrderSide::Buy,
+            OrderInstruction::LimitIoc,
+            Decimal::ONE,
+            Some(price.as_decimal()),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        intent.initial_submission_event(&cmd, account, None, 12.into());
+        journal.admit_submit(intent).unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(path, "account").unwrap();
+        assert_eq!(
+            reopened.order(cmd.command_id).unwrap().native_price(),
+            Some(price.as_decimal())
+        );
+    }
+
+    #[rstest::rstest]
+    fn queued_limit_rejects_invalid_lots_before_reserving_command() {
+        let (_dir, adapter, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let listings = &mut config.reconciliation.instruments;
+        listings[0].manifest.mapping.lot_size = 2;
+        let mut cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Ioc,
+            OrderSide::Buy,
+        );
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal
+            .queue_writer(QueueKind::DerivativeIoc, listings)
+            .unwrap();
+        assert!(writer.retain(client, &cmd).is_err());
+        assert!(journal.undispatched_queue().unwrap().is_empty());
+        Arc::make_mut(&mut cmd).order_init.quantity = Quantity::from(2);
+        writer.retain(client, &cmd).unwrap();
+        assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
+    }
+
+    #[rstest::rstest]
     fn contract_queue_submit_requires_original_receipt_and_survives_restart() {
         let (_dir, adapter, cache, _, config) =
             fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
@@ -1087,7 +1307,9 @@ mod tests {
             OrderSide::Buy,
         );
         let mut journal = OrderJournal::reopen(path, "account").unwrap();
-        let writer = journal.queue_writer(QueueKind::DerivativeIoc).unwrap();
+        let writer = journal
+            .queue_writer(QueueKind::DerivativeIoc, &config.reconciliation.instruments)
+            .unwrap();
         writer.retain(client, &cmd).unwrap();
         let mut other = cmd.as_ref().clone();
         other.client_order_id = ClientOrderId::from("other");
@@ -1122,7 +1344,7 @@ mod tests {
         assert_eq!(journal.pending(), vec![cmd.command_id]);
         assert!(
             journal
-                .queue_writer(QueueKind::DerivativeIoc)
+                .queue_writer(QueueKind::DerivativeIoc, &config.reconciliation.instruments)
                 .unwrap()
                 .retain(client, &cmd)
                 .is_err()
@@ -1143,6 +1365,9 @@ mod tests {
         let id = InstrumentId::from("OPT.MOEX");
         option.manifest.family = InstrumentFamily::Option;
         option.manifest.mapping.instrument = id;
+        // The queued order below is for one contract.
+        option.manifest.mapping.lot_size = 1;
+        dated.money.lot_size = Decimal::ONE;
         option.manifest.mapping.uid = "option".into();
         option.manifest.position_uid = "option-position".into();
         option.terms_id = "option-terms".into();

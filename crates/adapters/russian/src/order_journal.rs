@@ -70,8 +70,10 @@ enum Record {
     ExtendProductionScope {
         instruments: Vec<InstrumentId>,
     },
+    // Earlier queues recorded routing and instruction only.
     QueuedIoc(QueueReceipt),
     QueuedDelivery(QueueReceipt),
+    QueuedLimit(QueueReceipt),
     DirectAdmission(QueueReceipt),
     ListAdmission {
         command: UUID4,
@@ -304,6 +306,8 @@ pub(crate) struct QueueReceipt {
     direct: Option<DirectOrder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     list: Option<OrderListId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lot_size: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -331,7 +335,39 @@ impl QueueReceipt {
             delivery: None,
             direct: None,
             list: cmd.order_init.order_list_id,
+            lot_size: None,
         }
+    }
+
+    fn check_queued_limit(&self, production: bool) -> anyhow::Result<()> {
+        let terms = self.direct.context("missing queued limit terms")?;
+        let lot = self.lot_size.context("missing queued lot size")?;
+        let supported = match terms.family {
+            InstrumentFamily::Future | InstrumentFamily::Option => {
+                !production && terms.instruction == OrderInstruction::LimitIoc
+            }
+            InstrumentFamily::Currency => {
+                terms.instruction.is_immediate_limit()
+                    || !production && terms.instruction == OrderInstruction::LimitDay
+            }
+            _ => false,
+        };
+        anyhow::ensure!(
+            supported
+                && self.delivery.is_none()
+                && self.list.is_none()
+                && terms.position.is_none()
+                && !terms.reduce_only
+                && matches!(terms.side, OrderSide::Buy | OrderSide::Sell)
+                && terms.price.is_some_and(
+                    |price| price.is_positive() || terms.family == InstrumentFamily::Future
+                )
+                && lot > 0
+                && terms.quantity.is_positive()
+                && (terms.quantity.as_decimal() % rust_decimal::Decimal::from(lot)).is_zero(),
+            "invalid queued limit terms"
+        );
+        Ok(())
     }
 
     fn instruction(&self) -> OrderInstruction {
@@ -355,6 +391,7 @@ impl QueueReceipt {
                 && cache.client_id(&self.id) == Some(&client)
                 && order.init_id() == self.init
                 && order.order_list_id() == self.list
+                && (self.lot_size.is_none() || !order.is_post_only() && !order.is_quote_quantity())
                 && order.trader_id() == self.trader
                 && order.strategy_id() == self.strategy
                 && order.instrument_id() == self.instrument
@@ -376,6 +413,11 @@ impl QueueReceipt {
                 .find(|item| item.manifest.mapping.instrument == self.instrument)
                 .context("queued order outside current inventory")?;
             let family = item.manifest.family;
+            anyhow::ensure!(
+                self.lot_size
+                    .is_none_or(|lot| lot == item.manifest.mapping.lot_size),
+                "queued lot size differs from current inventory"
+            );
             anyhow::ensure!(
                 if let Some(direct) = self.direct {
                     family == direct.family
@@ -425,6 +467,12 @@ impl QueueReceipt {
             };
             anyhow::ensure!(
                 order.side() == direct.side
+                    && self.lot_size.is_none_or(|lot| {
+                        order.has_futures_tick() == (direct.family == InstrumentFamily::Future)
+                            && order
+                                .native_units(1)
+                                .is_ok_and(|units| units == i64::from(lot))
+                    })
                     && order.reduction == reduction
                     && order.native_price() == direct.price.map(|price| price.as_decimal())
                     && direct.quantity.as_decimal() == order.native_units(order.lots())?.into(),
@@ -498,6 +546,7 @@ impl JournalWriter {
                     && row.strategy == first.strategy
                     && row.instrument == first.instrument
                     && row.delivery.is_none()
+                    && row.lot_size.is_none()
                     && direct.family == terms.family
                     && direct.side == terms.side
                     && direct.instruction == OrderInstruction::LimitDay
@@ -517,8 +566,15 @@ impl JournalWriter {
     fn check(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::ListAdmission { command, members } => self.check_list(*command, members)?,
+            Record::QueuedLimit(row) => {
+                row.check_queued_limit(self.production)?;
+                self.check_receipt(row)?;
+            }
             Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
-                anyhow::ensure!(row.list.is_none(), "unexpected list on standalone receipt");
+                anyhow::ensure!(
+                    row.list.is_none() && row.lot_size.is_none(),
+                    "unexpected standalone receipt metadata"
+                );
                 self.check_receipt(row)?;
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
@@ -591,7 +647,10 @@ impl JournalWriter {
     fn track(&mut self, record: &Record) {
         match record {
             Record::ExecutionConflict(_) => self.queue_fenced = true,
-            Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
+            Record::QueuedLimit(row)
+            | Record::QueuedIoc(row)
+            | Record::QueuedDelivery(row)
+            | Record::DirectAdmission(row) => {
                 self.track_receipt(row);
             }
             Record::ListAdmission { command, members } => {
@@ -668,6 +727,7 @@ impl JournalWriter {
 pub(crate) struct QueueWriter {
     writer: Weak<Mutex<JournalWriter>>,
     kind: QueueKind,
+    listings: HashMap<InstrumentId, (InstrumentFamily, u32)>,
 }
 
 #[derive(Debug)]
@@ -681,34 +741,44 @@ impl QueueWriter {
     pub(crate) fn retain(&self, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
         let instruction =
             OrderInstruction::from_native(cmd.order_init.order_type, cmd.order_init.time_in_force)?;
+        let &(family, lot) = self
+            .listings
+            .get(&cmd.instrument_id)
+            .context("order outside queue inventory")?;
+        let init = &cmd.order_init;
         anyhow::ensure!(
-            instruction != OrderInstruction::Market,
-            "unsupported queued instruction"
+            cmd.client_id.is_none_or(|id| id == client)
+                && cmd.client_order_id == init.client_order_id
+                && cmd.instrument_id == init.instrument_id
+                && cmd.strategy_id == init.strategy_id
+                && cmd.trader_id == init.trader_id
+                && cmd.position_id.is_none()
+                && !init.post_only
+                && !init.quote_quantity,
+            "queued command differs from native initialization"
         );
-        let delivery = match self.kind {
+        let permitted = match self.kind {
             QueueKind::DerivativeIoc => {
-                anyhow::ensure!(
-                    instruction == OrderInstruction::LimitIoc,
-                    "expected derivative IOC"
-                );
-                None
+                matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
             }
-            QueueKind::SandboxDelivery => Some(instruction),
+            QueueKind::SandboxDelivery => family == InstrumentFamily::Currency,
             QueueKind::ProductionDelivery(policy) => {
-                anyhow::ensure!(
-                    policy.permits(instruction),
-                    "delivery instruction outside policy"
-                );
-                Some(instruction)
+                family == InstrumentFamily::Currency && policy.permits(instruction)
             }
         };
+        anyhow::ensure!(permitted, "order outside queue policy");
         let mut receipt = QueueReceipt::new(client, cmd);
-        receipt.delivery = delivery;
-        let record = if delivery.is_some() {
-            Record::QueuedDelivery(receipt)
-        } else {
-            Record::QueuedIoc(receipt)
-        };
+        receipt.lot_size = Some(lot);
+        receipt.direct = Some(DirectOrder {
+            family,
+            instruction,
+            side: init.order_side,
+            quantity: init.quantity,
+            price: init.price,
+            position: None,
+            reduce_only: init.reduce_only,
+        });
+        let record = Record::QueuedLimit(receipt);
         let writer = self.writer.upgrade().context("order journal closed")?;
         writer
             .lock()
@@ -3605,7 +3675,9 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
-            Record::ListAdmission { .. } => self.require_consistent_executions()?,
+            Record::QueuedLimit(_) | Record::ListAdmission { .. } => {
+                self.require_consistent_executions()?;
+            }
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
                 let direct = receipt.direct.context("missing original order terms")?;
@@ -4442,6 +4514,7 @@ impl OrderJournal {
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. }
+            | Record::QueuedLimit(_)
             | Record::QueuedIoc(_)
             | Record::QueuedDelivery(_)
             | Record::DirectAdmission(_)
@@ -4796,14 +4869,30 @@ impl OrderJournal {
         Ok(())
     }
 
-    pub(crate) fn queue_writer(&self, kind: QueueKind) -> anyhow::Result<QueueWriter> {
+    pub(crate) fn queue_writer(
+        &self,
+        kind: QueueKind,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<QueueWriter> {
         self.require_consistent_executions()?;
         anyhow::ensure!(
             self.production_instrument.is_some()
                 == matches!(kind, QueueKind::ProductionDelivery(_)),
             "queue environment differs from order journal"
         );
+        let mut listings = HashMap::new();
+
+        for item in instruments {
+            let mapping = &item.manifest.mapping;
+            anyhow::ensure!(
+                listings
+                    .insert(mapping.instrument, (item.manifest.family, mapping.lot_size))
+                    .is_none(),
+                "duplicate queue instrument"
+            );
+        }
         Ok(QueueWriter {
+            listings,
             writer: Arc::downgrade(&self.writer),
             kind,
         })

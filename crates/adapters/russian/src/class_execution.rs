@@ -553,7 +553,9 @@ impl ClassExecutionClient {
         {
             submission_queue.receipts = Some((
                 id,
-                owner.journal().queue_writer(QueueKind::SandboxDelivery)?,
+                owner
+                    .journal()
+                    .queue_writer(QueueKind::SandboxDelivery, scope.instruments())?,
             ));
         }
         let account = owner.account_id()?;
@@ -616,11 +618,10 @@ impl ClassExecutionClient {
                 .set_delivery_policy(risk, policy)?;
 
             if !self.scope.listings.is_empty() {
-                let writer = self
-                    .owner()?
-                    .try_lock()?
-                    .journal()
-                    .queue_writer(QueueKind::ProductionDelivery(policy))?;
+                let writer = self.owner()?.try_lock()?.journal().queue_writer(
+                    QueueKind::ProductionDelivery(policy),
+                    self.scope.instruments(),
+                )?;
                 self.submission_queue.receipts = Some((self.id, writer));
             }
             self.delivery_enabled = true;
@@ -652,7 +653,7 @@ impl ClassExecutionClient {
                 .owner()?
                 .try_lock()?
                 .journal()
-                .queue_writer(QueueKind::DerivativeIoc)?;
+                .queue_writer(QueueKind::DerivativeIoc, self.scope.instruments())?;
             self.submission_queue.receipts = Some((self.id, writer));
         }
         self.derivative_ioc = derivative_ioc;
