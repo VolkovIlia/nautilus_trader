@@ -189,10 +189,6 @@ fn class_limit_requests(
     order: &PreparedOrder,
     terms: &DatedTerms,
 ) -> anyhow::Result<(OrderFunding, Vec<Value>)> {
-    anyhow::ensure!(
-        order.side() == OrderSide::Buy || order.opens_short(),
-        "expected funded class limit"
-    );
     let price = order.class_unit_limit(terms)?;
     let request = |price: &Value| json!({"accountId":order.account(),"instrumentId":order.uid(),"price":price});
     let mut requests = vec![request(&price)];
@@ -225,15 +221,30 @@ pub(crate) async fn check_class_capacity(
         client.environment() == crate::tbank::Environment::Sandbox,
         "expected sandbox class account"
     );
+    anyhow::ensure!(
+        order.side() == OrderSide::Buy || order.opens_short(),
+        "expected funded class limit"
+    );
+    priced_capacity(client, order, terms).await.map(|_| ())
+}
+
+pub(crate) async fn priced_capacity(
+    client: &TBankClient,
+    order: &PreparedOrder,
+    terms: &DatedTerms,
+) -> anyhow::Result<i64> {
     let (funding, requests) = class_limit_requests(order, terms)?;
+    let mut limits = Vec::new();
 
     for body in requests {
-        let limits = client
-            .post("SandboxService", "GetSandboxMaxLots", body)
-            .await?;
-        verify(order, limits, Currency::RUB(), funding)?;
+        limits.push(verify(
+            order,
+            client.max_lots(body).await?,
+            Currency::RUB(),
+            funding,
+        )?);
     }
-    Ok(())
+    limits.into_iter().min().context("missing priced lot limit")
 }
 
 impl TBankClient {

@@ -2114,6 +2114,39 @@ def test_option_premium_terms_value_open_position_and_close_in_engine_and_node(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_derivative_preview_validates_batch_before_io(environment: str) -> None:
+    """
+    Reject malformed batch requests before reading the account.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    option = _premium_option_listing()
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    instrument_id = provider.mappings[0][0]
+    price = Price.from_str("1.00")
+    request = (instrument_id, OrderSide.BUY, 1, price)
+    preview = client.preview_derivative_orders
+
+    with pytest.raises(RuntimeError, match="empty derivative preview"):
+        await preview(provider, "account", [])
+    with pytest.raises(RuntimeError, match="duplicate snapshot instrument"):
+        await preview(provider, "account", [request, request])
+    with pytest.raises(RuntimeError, match="1 to 16"):
+        await preview(provider, "account", [request] * 17)
+    with pytest.raises(RuntimeError, match="invalid derivative lot count"):
+        await preview(provider, "account", [(instrument_id, OrderSide.BUY, 0, price)])
+    with pytest.raises(RuntimeError, match="invalid option price"):
+        await preview(provider, "account", [(instrument_id, OrderSide.BUY, 1, Price.from_str("0"))])
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="invalid derivative preview age"):
+            await preview(provider, "account", [request], max_age_ns=age)
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    with pytest.raises(RuntimeError, match="expected a future or option"):
+        await preview(shares, "account", [(shares.mappings[0][0], OrderSide.BUY, 1, price)])
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

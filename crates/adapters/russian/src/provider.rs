@@ -6,6 +6,7 @@
 mod accrual;
 mod bond_fx;
 mod capabilities;
+mod derivative_preview;
 mod derivative_price;
 mod execution;
 mod futures;
@@ -22,6 +23,7 @@ pub use accrual::BondAccrualSnapshot;
 use anyhow::Context;
 use async_trait::async_trait;
 pub use capabilities::{InstrumentCapabilities, ReadVerification};
+pub use derivative_preview::DerivativeOrderPreview;
 pub use futures::FuturesOrderMargin;
 use jiff::Timestamp;
 use nautilus_common::providers::{InstrumentProvider, InstrumentStore};

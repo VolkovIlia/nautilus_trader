@@ -159,7 +159,7 @@ fn excess_commission(notional: Decimal, commission: Decimal) -> anyhow::Result<D
         .context("futures fee difference overflow")
 }
 
-fn checked_amounts(
+pub(super) fn checked_amounts(
     environment: Environment,
     order: &PreparedOrder,
     lots: i64,

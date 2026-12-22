@@ -38,6 +38,7 @@ __all__ = [
     "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
+    "TBankDerivativeOrderPreview",
     "TBankDfa",
     "TBankDividendPosting",
     "TBankFuturesOrderMargin",

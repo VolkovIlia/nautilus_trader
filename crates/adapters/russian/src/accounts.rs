@@ -1436,7 +1436,7 @@ impl AccountObservation {
 /// interchangeable with tradable cash when any encumbrance exists.
 #[derive(Clone, Debug)]
 pub(crate) struct WithdrawalObservation {
-    window: ObservationWindow,
+    pub(crate) window: ObservationWindow,
     money: Vec<ExactMoney>,
     blocked: Vec<ExactMoney>,
     guarantee: Vec<ExactMoney>,

@@ -916,6 +916,81 @@ fn snapshot_mappings(
     Ok(mappings)
 }
 
+/// One limit estimate with signed native positions and remaining RUB.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankDerivativeOrderPreview",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankDerivativeOrderPreview {
+    inner: crate::provider::DerivativeOrderPreview,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankDerivativeOrderPreview {
+    #[getter]
+    fn account_id(&self) -> AccountId {
+        self.inner.account_id
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn side(&self) -> OrderSide {
+        self.inner.side
+    }
+
+    #[getter]
+    fn lots(&self) -> i64 {
+        self.inner.lots
+    }
+
+    #[getter]
+    fn max_lots(&self) -> i64 {
+        self.inner.max_lots
+    }
+
+    #[getter]
+    fn position_units(&self) -> i64 {
+        self.inner.position_units
+    }
+
+    #[getter]
+    fn projected_units(&self) -> i64 {
+        self.inner.projected_units
+    }
+
+    #[getter]
+    fn required_cash(&self) -> Money {
+        self.inner.required_cash
+    }
+
+    #[getter]
+    fn remaining_cash(&self) -> Money {
+        self.inner.remaining_cash
+    }
+
+    #[getter]
+    fn commission(&self) -> Money {
+        self.inner.commission
+    }
+
+    #[getter]
+    fn exchange_limit_orders(&self) -> bool {
+        self.inner.exchange_limit_orders
+    }
+
+    #[getter]
+    fn observed_at_ns(&self) -> u64 {
+        self.inner.observed_at.as_u64()
+    }
+}
+
 /// Futures collateral and commission in RUB for the full order quantity.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -1329,6 +1404,46 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankOrderPreview { inner })
+        })
+    }
+
+    /// Estimate distinct futures and option limits against one free RUB balance.
+    /// Sale proceeds and collateral releases are excluded. This does not reserve funds.
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
+    fn preview_derivative_orders<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = &provider.get().universe;
+            let requests = requests
+                .into_iter()
+                .map(|(instrument_id, side, lots, price)| {
+                    Ok(ProductionOrderPreviewRequest {
+                        instrument_id,
+                        side,
+                        lots,
+                        price: price.as_decimal(),
+                        funding: universe
+                            .derivative_funding(instrument_id)
+                            .map_err(to_pyruntime_err)?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let previews = client
+                .preview_derivative_orders(&account, universe, &requests, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankDerivativeOrderPreview { inner })
+                .collect::<Vec<_>>())
         })
     }
 
@@ -4646,6 +4761,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
     m.add_class::<PyTBankTradingStatus>()?;
+    m.add_class::<PyTBankDerivativeOrderPreview>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
     m.add_class::<PyTBankOptionOrderPremium>()?;
     m.add_class::<PyTBankOrderPreview>()?;

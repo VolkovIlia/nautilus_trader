@@ -27,6 +27,7 @@ __all__ = [
     "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
+    "TBankDerivativeOrderPreview",
     "TBankDfa",
     "TBankDividendPosting",
     "TBankFuturesOrderMargin",
@@ -294,6 +295,33 @@ class TBankDataClientFactory:
     def name(self) -> str: ...
 
 @typing.final
+class TBankDerivativeOrderPreview:
+    @property
+    def account_id(self) -> model.AccountId: ...
+    @property
+    def instrument_id(self) -> model.InstrumentId: ...
+    @property
+    def side(self) -> model.OrderSide: ...
+    @property
+    def lots(self) -> int: ...
+    @property
+    def max_lots(self) -> int: ...
+    @property
+    def position_units(self) -> int: ...
+    @property
+    def projected_units(self) -> int: ...
+    @property
+    def required_cash(self) -> model.Money: ...
+    @property
+    def remaining_cash(self) -> model.Money: ...
+    @property
+    def commission(self) -> model.Money: ...
+    @property
+    def exchange_limit_orders(self) -> bool: ...
+    @property
+    def observed_at_ns(self) -> int: ...
+
+@typing.final
 class TBankDfa:
     @property
     def instrument_id(self) -> model.InstrumentId: ...
@@ -413,6 +441,14 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[TBankOrderPreview]: ...
+    def preview_derivative_orders(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        requests: typing.Sequence[tuple[model.InstrumentId, model.OrderSide, int, model.Price]],
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[list[TBankDerivativeOrderPreview]]: ...
     def preview_delivery_orders(
         self,
         provider: TBankInstrumentProvider,

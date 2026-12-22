@@ -4348,6 +4348,37 @@ from the broker price estimate. `required_cash` adds `commission` to the
 larger guarantee. This estimate does not reserve funds, check the wallet
 or establish permission to open a long or short position.
 
+Use `TBankClient::preview_derivative_orders` to check up to 16 distinct
+contracts against the same free RUB balance. Supply `OrderFunding::Margin`
+for futures and `OrderFunding::OwnFunds` for options. Python infers funding
+from the provider. Include all existing holdings in the provider.
+
+```python
+estimates = await client.preview_derivative_orders(
+    provider,
+    account,
+    [
+        (future_id, OrderSide.BUY, 1, futures_price),
+        (option_id, OrderSide.BUY, 1, option_price),
+    ],
+)
+remaining = estimates[-1].remaining_cash
+```
+
+The account must have no working orders or stops. The client checks
+inventory and collateral before and after pricing. Each result reports
+signed native units before and after the proposed trade, the independent
+broker lot limit and the remaining budget in request order. Opening or
+adding to a position costs the larger futures guarantee or the broker's
+option premium plus the quoted commission. Reductions cost the commission
+alone. The estimate excludes sale proceeds and released collateral.
+A reversal, uncovered option sale or insufficient budget fails the batch.
+
+These read-only estimates in production and sandbox do not authorize
+execution or predict fills. Check `exchange_limit_orders` separately for
+each listing. The sandbox execution client can require additional cash
+for its commission allowance.
+
 For sandbox openings and replacements, the execution client checks each
 proposed leg at its own price and size. It reserves at least the existing
 commission allowance for each leg, even when the quoted fee is smaller.

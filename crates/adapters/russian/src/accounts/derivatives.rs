@@ -486,7 +486,10 @@ impl TBankClient {
         Ok((before, after, balance, at))
     }
 
-    async fn require_quiet_derivative_account(&self, account: &str) -> anyhow::Result<()> {
+    pub(crate) async fn require_quiet_derivative_account(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<()> {
         self.account_no_stops(account).await?;
         anyhow::ensure!(
             reconciliation::active_requests(self, account)
@@ -534,7 +537,7 @@ impl AccountObservation {
         ))))
     }
 
-    fn derivative_balance(
+    pub(crate) fn derivative_balance(
         &self,
         verified: &[VerifiedInstrument],
         withdrawal: &WithdrawalObservation,
