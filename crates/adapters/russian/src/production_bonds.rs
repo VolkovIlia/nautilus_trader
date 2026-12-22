@@ -183,8 +183,7 @@ pub(crate) fn verify_accrued(
         .accrued_interest
         .context("missing quoted accrued interest")?;
     anyhow::ensure!(
-        order.instrument() == instrument.manifest.mapping.instrument
-            && order.uid() == instrument.manifest.mapping.uid
+        order.matches_listing(instrument)
             && order.production_bond_nominal() == Some(instrument.production_bond_nominal()?)
             && accrued >= Decimal::ZERO
             && quoted.currency == Currency::RUB()

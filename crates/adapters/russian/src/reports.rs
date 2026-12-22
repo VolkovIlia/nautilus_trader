@@ -1185,8 +1185,7 @@ fn verify_spot_operation(
             InstrumentFamily::Share | InstrumentFamily::Fund
         ) || bond
             || delivery)
-            && verified.manifest.mapping.instrument == order.instrument()
-            && verified.manifest.mapping.uid == order.uid(),
+            && order.matches_listing(verified),
         "spot instrument authority required"
     );
     anyhow::ensure!(
@@ -1427,8 +1426,7 @@ pub fn verify_private_spot(
             InstrumentFamily::Share | InstrumentFamily::Fund
         ) || verified.manifest.family == InstrumentFamily::Bond
             && order.production_bond_nominal().is_some())
-            && verified.manifest.mapping.instrument == order.instrument()
-            && verified.manifest.mapping.uid == order.uid(),
+            && order.matches_listing(verified),
         "private spot comparison requires verified spot identity"
     );
     anyhow::ensure!(
@@ -1499,8 +1497,7 @@ pub fn execution_fill_facts(
         ) || delivery
             || verified.manifest.family == InstrumentFamily::Bond
                 && order.production_bond_nominal().is_some())
-            && verified.manifest.mapping.instrument == order.instrument()
-            && verified.manifest.mapping.uid == order.uid(),
+            && order.matches_listing(verified),
         "spot execution identity mismatch"
     );
     let mut final_fees = HashMap::new();
@@ -1554,8 +1551,7 @@ pub(crate) fn sandbox_class_facts(
                     | InstrumentFamily::Option
                     | InstrumentFamily::Future
             )
-            && mapping.instrument == order.instrument()
-            && mapping.uid == order.uid()
+            && order.matches_listing(verified)
             && i64::from(mapping.lot_size) == order.native_units(1)?
             && terms.instrument == mapping.instrument
             && terms.id == order.terms_id()
@@ -2157,7 +2153,7 @@ mod tests {
     fn production_fund_zero_commission_needs_independent_order_evidence() {
         use serde_json::json;
 
-        let order = crate::orders::tests::prepared();
+        let order = crate::orders::tests::prepared_for(InstrumentFamily::Fund);
         let (mut verified, _) = crate::orders::tests::fixture();
         verified.manifest.family = InstrumentFamily::Fund;
         let zero = json!({"currency": "rub", "units": "0", "nano": 0});
@@ -2182,7 +2178,7 @@ mod tests {
             }]}
         });
         verify_production_fund_commission_waiver(&state).unwrap();
-        let mut pending = state;
+        let mut pending = state.clone();
         pending["initialCommission"]["nano"] = json!(160_000_000);
         assert!(verify_production_fund_commission_waiver(&pending).is_err());
         pending.as_object_mut().unwrap().remove("serviceCommission");
@@ -2217,6 +2213,22 @@ mod tests {
                 &order,
                 &obs,
                 &obs.stages,
+                &verified,
+                operation.clone(),
+                true,
+                true,
+            )
+            .is_err()
+        );
+        let share = crate::orders::tests::prepared();
+        let mut share_state = state;
+        share_state["orderRequestId"] = json!(share.request_id().to_string());
+        let share_obs = BrokerOrderObservation::decode(&share, share_state, 20_u64.into()).unwrap();
+        assert!(
+            match_terminal_costs_at_precision(
+                &share,
+                &share_obs,
+                &share_obs.stages,
                 &verified,
                 operation,
                 true,

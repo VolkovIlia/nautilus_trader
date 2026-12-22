@@ -525,6 +525,9 @@ pub struct PreparedOrder {
     instruction: OrderInstruction,
     lots: i64,
     lot_size: u32,
+    // Older journals stored only the quote convention, shared by several families.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    family: Option<InstrumentFamily>,
     price_unit: PriceUnit,
     native_price: Option<Decimal>,
     price_precision: u8,
@@ -726,6 +729,7 @@ impl PreparedOrder {
             instruction,
             lots,
             lot_size: verified.manifest.mapping.lot_size,
+            family: Some(family),
             price_unit: unit,
             native_price: price,
             price_precision: verified.manifest.mapping.price_precision,
@@ -813,8 +817,39 @@ impl PreparedOrder {
         )
     }
 
+    /// Broker instrument family, absent for requests from earlier journals.
+    #[must_use]
+    pub const fn family(&self) -> Option<InstrumentFamily> {
+        self.family
+    }
+
+    pub(crate) fn matches_listing(&self, item: &VerifiedInstrument) -> bool {
+        let mapping = &item.manifest.mapping;
+        self.instrument == mapping.instrument
+            && self.uid == mapping.uid
+            && self
+                .family
+                .is_none_or(|family| family == item.manifest.family)
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         segment(&self.account)?;
+
+        if let Some(family) = self.family {
+            let points = matches!(family, InstrumentFamily::Future | InstrumentFamily::Bond);
+            anyhow::ensure!(
+                points == (self.price_unit == PriceUnit::Points)
+                    && self.has_futures_tick() == (family == InstrumentFamily::Future)
+                    && (self.production_bond_nominal.is_none() || family == InstrumentFamily::Bond)
+                    && (self.production_delivery_nominal.is_none()
+                        || family == InstrumentFamily::Currency)
+                    && (self.instruction != OrderInstruction::Market
+                        || matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund))
+                    && (self.instruction != OrderInstruction::LimitFok
+                        || !matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)),
+                "retained order family conflicts with quotation or instruction"
+            );
+        }
         segment(&self.uid)?;
         anyhow::ensure!(
             !self.terms_id.is_empty() && self.lots > 0 && self.lot_size > 0,
@@ -1132,6 +1167,7 @@ impl PreparedOrder {
         (self.instruction == OrderInstruction::LimitDay || self.instruction.is_immediate_limit())
             && (self.direct_submission.is_some() != self.release_submission.is_some())
             && self.price_unit == PriceUnit::Currency
+            && self.family != Some(InstrumentFamily::Option)
             && self.production_bond_nominal.is_none()
             && self.short_strategy.is_none()
     }
@@ -1434,8 +1470,7 @@ impl PreparedOrder {
             "unsupported active buy instrument"
         );
         anyhow::ensure!(
-            verified.manifest.mapping.instrument == self.instrument
-                && verified.manifest.mapping.uid == self.uid
+            self.matches_listing(verified)
                 && verified.manifest.mapping.lot_size == self.lot_size
                 && verified.terms_id == self.terms_id,
             "active spot buy reservation instrument identity mismatch"
@@ -1546,6 +1581,11 @@ impl PreparedOrder {
                 "derivative replacement requires an independent sandbox DAY limit"
             );
         }
+
+        anyhow::ensure!(
+            self.matches_listing(verified),
+            "replacement listing changed"
+        );
 
         match (verified.manifest.family, self.production_bond_nominal) {
             (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
@@ -1809,6 +1849,9 @@ impl PreparedOrder {
                 && self.client_order_id == original.client_order_id
                 && self.instrument == original.instrument
                 && self.uid == original.uid
+                && original
+                    .family
+                    .is_none_or(|family| self.family == Some(family))
                 && self.side == original.side
                 && self.short_strategy == original.short_strategy
                 && self.reduction == original.reduction
@@ -6119,8 +6162,134 @@ pub(crate) mod tests {
         );
     }
 
+    #[rstest::rstest]
+    fn retained_family_survives_replacement_and_legacy_replay(
+        #[values(
+            InstrumentFamily::Share,
+            InstrumentFamily::Fund,
+            InstrumentFamily::Option
+        )]
+        family: InstrumentFamily,
+    ) {
+        let original = prepared_for(family);
+        let mut row = serde_json::to_value(&original).unwrap();
+        let restored: PreparedOrder = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(restored.family(), Some(family));
+        assert_eq!(
+            original.request_body().unwrap(),
+            restored.request_body().unwrap()
+        );
+        assert!(original.request_body().unwrap().get("family").is_none());
+        let next = prepared_for(family);
+        next.validate_replacement_scope(&restored).unwrap();
+        let other = if family == InstrumentFamily::Option {
+            InstrumentFamily::Share
+        } else {
+            InstrumentFamily::Option
+        };
+        assert!(
+            prepared_for(other)
+                .validate_replacement_scope(&restored)
+                .is_err()
+        );
+        row["family"] = json!("future");
+        let wrong: PreparedOrder = serde_json::from_value(row.clone()).unwrap();
+        assert!(wrong.validate().is_err());
+        row.as_object_mut().unwrap().remove("family");
+        let legacy: PreparedOrder = serde_json::from_value(row.clone()).unwrap();
+        legacy.validate().unwrap();
+        assert!(legacy.family().is_none());
+        assert_eq!(serde_json::to_value(&legacy).unwrap(), row);
+        assert!(legacy.validate_replacement_scope(&next).is_err());
+        next.validate_replacement_scope(&legacy).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn option_admission_cannot_be_replayed_as_cash(
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+        #[values(
+            InstrumentFamily::Fund,
+            InstrumentFamily::Share,
+            InstrumentFamily::Option
+        )]
+        admitted: InstrumentFamily,
+    ) {
+        let (mut verified, terms) = fixture();
+        verified.manifest.family = InstrumentFamily::Option;
+        let client = ClientId::from("TBANK");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .time_in_force(tif)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        let mut cache = Cache::default();
+        cache.add_order(order, None, Some(client), true).unwrap();
+        let mut intent =
+            PreparedOrder::from_command("account", &cmd, &verified, &terms, 11.into(), 5).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("option.jsonl");
+        let journal = OrderJournal::create(&path, "account").unwrap();
+        journal
+            .retain_admission(&cache, client, &cmd, admitted)
+            .unwrap();
+        drop(journal);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        intent.initial_submission_event(
+            &cmd,
+            Environment::Sandbox.account_id("account").unwrap(),
+            None,
+            12.into(),
+        );
+        assert!(!intent.is_cash_limit_submission());
+        let result = journal.admit_submit(intent.clone());
+        if admitted == InstrumentFamily::Option {
+            result.unwrap();
+            drop(journal);
+            let restored = OrderJournal::reopen(&path, "account").unwrap();
+            assert_eq!(
+                restored.order(cmd.command_id).unwrap().family(),
+                Some(admitted)
+            );
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("changed admitted order terms")
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        let production = dir.path().join("production.jsonl");
+        let mut journal = crate::recovery::tests::working_journal(&production, true);
+        let before = std::fs::read(&production).unwrap();
+        intent.initial_submission_event(
+            &cmd,
+            Environment::Production.account_id("account").unwrap(),
+            None,
+            12.into(),
+        );
+        assert!(journal.admit_submit(intent).is_err());
+        assert_eq!(std::fs::read(&production).unwrap(), before);
+    }
+
     pub(crate) fn prepared() -> PreparedOrder {
-        let (v, t) = fixture();
+        prepared_for(InstrumentFamily::Share)
+    }
+
+    pub(crate) fn prepared_for(family: InstrumentFamily) -> PreparedOrder {
+        let (mut v, t) = fixture();
+        v.manifest.family = family;
         PreparedOrder::prepare(
             "account",
             UUID4::new(),

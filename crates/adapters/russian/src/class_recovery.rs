@@ -151,7 +151,7 @@ impl<'a> SettlementQuery<'a> {
                 .find(|item| item.manifest.mapping.instrument == order.instrument())
                 .context("sandbox journal outside instrument scope")?;
             anyhow::ensure!(
-                order.uid() == verified.manifest.mapping.uid
+                order.matches_listing(verified)
                     && order.price_precision() == verified.manifest.mapping.price_precision
                     && order.size_precision() == verified.manifest.mapping.size_precision
                     && order.terms_id() == verified.terms_id,
@@ -711,8 +711,7 @@ impl ClassScope {
                 .resolve(self.instrument(), order.prepared_at(), order.prepared_at())?;
         anyhow::ensure!(
             order.instruction() == OrderInstruction::LimitDay
-                && order.instrument() == self.instrument()
-                && order.uid() == mapping.uid
+                && order.matches_listing(&self.verified)
                 && order.native_units(1)? == i64::from(mapping.lot_size)
                 && order.terms_id() == terms.id
                 && self.verified.terms_id == terms.id,
@@ -1148,7 +1147,7 @@ impl ClassScope {
                 .context("missing scoped order intent")?;
             let listing = self.listing(order.instrument())?;
             anyhow::ensure!(
-                listing.manifest.mapping.uid == order.uid()
+                order.matches_listing(listing)
                     && (order.instruction() != OrderInstruction::LimitFok
                         || matches!(
                             self.verified.manifest.family,

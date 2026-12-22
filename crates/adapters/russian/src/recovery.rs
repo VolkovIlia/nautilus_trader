@@ -1095,10 +1095,7 @@ impl RecoveryFeeEvidence {
                 let report = order_report(account_id, intent, obs)?;
                 let instrument = verified
                     .iter()
-                    .find(|v| {
-                        v.manifest.mapping.instrument == intent.instrument()
-                            && v.manifest.mapping.uid == intent.uid()
-                    })
+                    .find(|v| intent.matches_listing(v))
                     .context("unverified active native instrument")?;
                 let facts = owner.retained_execution_facts(id, instrument)?;
                 anyhow::ensure!(
@@ -1922,18 +1919,35 @@ pub(crate) mod tests {
         acknowledged: bool,
         same: bool,
     ) -> WorkingPair {
+        working_pair_for(
+            journal,
+            acknowledged,
+            same,
+            crate::provider::InstrumentFamily::Share,
+        )
+    }
+
+    pub(crate) fn working_pair_for(
+        journal: &mut OrderJournal,
+        acknowledged: bool,
+        same: bool,
+        family: crate::provider::InstrumentFamily,
+    ) -> WorkingPair {
         use nautilus_model::orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs};
         use rust_decimal::Decimal;
 
         use crate::orders::{
             BrokerOrderObservation, BrokerOrderStatus, OrderInstruction, PreparedOrder,
-            tests::{fixture, prepared},
+            tests::{fixture, prepared_for},
         };
 
         let account = working_account(journal.production_instrument().is_some());
         let trader = TraderId::from("TRADER-001");
-        let (first, _) = fixture();
+        let (mut first, _) = fixture();
+        first.manifest.family = family;
         let (mut second, mut terms) = fixture();
+        second.manifest.family = family;
+
         if !same {
             terms.instrument = "SECOND.MOEX".parse().unwrap();
             second.manifest.mapping.instrument = terms.instrument;
@@ -1959,7 +1973,7 @@ pub(crate) mod tests {
         let mut cache = Cache::default();
         let client = ClientId::from("TBANK");
 
-        for (index, intent) in [prepared(), other].into_iter().enumerate() {
+        for (index, intent) in [prepared_for(family), other].into_iter().enumerate() {
             let id = intent.request_id();
             let venue = format!("V{index}");
             let mut native = OrderTestBuilder::new(OrderType::Limit)

@@ -451,6 +451,14 @@ impl QueueReceipt {
                 && order.instrument() == self.instrument
                 && order.is_production_delivery() == (production && delivery)
                 && order.instruction() == self.instruction()
+                && order.family().is_none_or(|family| {
+                    self.direct.is_some()
+                        || if delivery {
+                            family == InstrumentFamily::Currency
+                        } else {
+                            matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                        }
+                })
                 && event.is_some_and(|event| event.causation_id == Some(self.init)
                     && event.trader_id == self.trader
                     && event.strategy_id == self.strategy),
@@ -468,6 +476,7 @@ impl QueueReceipt {
             };
             anyhow::ensure!(
                 order.side() == direct.side
+                    && order.family().is_none_or(|family| family == direct.family)
                     && self.lot_size.is_none_or(|lot| {
                         order.has_futures_tick() == (direct.family == InstrumentFamily::Future)
                             && order
@@ -1829,8 +1838,8 @@ impl OrderJournal {
                     .get(&order.instrument())
                     .context("local fill outside verified inventory")?;
                 anyhow::ensure!(
-                    verified.manifest.mapping.uid == order.uid(),
-                    "local execution instrument UID mismatch"
+                    order.matches_listing(verified),
+                    "local execution instrument UID or family mismatch"
                 );
             }
         }
@@ -3885,6 +3894,10 @@ impl OrderJournal {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
                             && self.production_scope.contains(&order.instrument())
+                            && !matches!(
+                                order.family(),
+                                Some(InstrumentFamily::Option | InstrumentFamily::Future)
+                            )
                             && (order.instruction() == crate::orders::OrderInstruction::LimitDay
                                 || order.is_cash_immediate_limit() && self.pending().is_empty()),
                         "production order falls outside the verified journal scope"

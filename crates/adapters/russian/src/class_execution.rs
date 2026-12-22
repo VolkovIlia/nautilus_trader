@@ -285,7 +285,7 @@ impl ClassScope {
                 self.book
                     .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
             anyhow::ensure!(
-                mapping.uid == order.uid()
+                order.matches_listing(listing)
                     && order.native_units(1)? == i64::from(mapping.lot_size)
                     && mapping.price_precision == order.price_precision()
                     && mapping.size_precision == order.size_precision()

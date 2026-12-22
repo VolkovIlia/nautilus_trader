@@ -154,8 +154,7 @@ impl ClassScope {
                 .latest(request)
                 .context("missing derivative order state")?;
             anyhow::ensure!(
-                order.instrument() == verified.manifest.mapping.instrument
-                    && order.uid() == verified.manifest.mapping.uid
+                order.matches_listing(verified)
                     && order.terms_id() == verified.terms_id
                     && book
                         .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?
@@ -1117,13 +1116,33 @@ mod tests {
     async fn current_derivative_rejects_foreign_or_unanchored_journal_before_io(
         #[case] family: InstrumentFamily,
     ) {
-        let (mut item, dated) = crate::orders::tests::fixture();
+        let (mut item, mut dated) = crate::orders::tests::fixture();
         item.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            dated.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sandbox.jsonl");
         let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
         journal
-            .admit_submit(crate::orders::tests::prepared())
+            .admit_submit(
+                PreparedOrder::prepare(
+                    "account",
+                    UUID4::new(),
+                    ClientOrderId::from("client"),
+                    &item,
+                    &dated,
+                    OrderSide::Buy,
+                    OrderInstruction::LimitDay,
+                    Decimal::from(20),
+                    Some(Decimal::new(10025, 2)),
+                    11.into(),
+                    5,
+                )
+                .unwrap(),
+            )
             .unwrap();
         drop(journal);
         let original = std::fs::read(&path).unwrap();
@@ -1142,6 +1161,19 @@ mod tests {
         let client = ClientId::from("TBANK_SANDBOX_EXECUTION");
         let error = config.refresh_derivative_state(client).await.unwrap_err();
         assert!(error.to_string().contains("missing opening class baseline"));
+        config.reconciliation.instruments[0].manifest.family = if family == InstrumentFamily::Future
+        {
+            InstrumentFamily::Option
+        } else {
+            InstrumentFamily::Future
+        };
+        let error = config.refresh_derivative_state(client).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("class journal outside configured instrument scope")
+        );
+        config.reconciliation.instruments[0].manifest.family = family;
         config.reconciliation.instruments[0].manifest.mapping.uid = "other".into();
         let error = config.refresh_derivative_state(client).await.unwrap_err();
         assert!(

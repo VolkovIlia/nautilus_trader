@@ -594,10 +594,7 @@ impl SandboxOrderClient {
         let order = &review.original_order;
         let instrument = instruments
             .iter()
-            .find(|i| {
-                i.manifest.mapping.instrument == order.instrument()
-                    && i.manifest.mapping.uid == order.uid()
-            })
+            .find(|i| order.matches_listing(i))
             .context("missing verified sandbox execution instrument")?;
         let read = || async {
             let raw = self.client.order_state(order.query_body()).await?;
@@ -636,10 +633,7 @@ impl SandboxOrderClient {
         let order = &review.original_order;
         let verified = instruments
             .iter()
-            .find(|row| {
-                row.manifest.mapping.instrument == order.instrument()
-                    && row.manifest.mapping.uid == order.uid()
-            })
+            .find(|row| order.matches_listing(row))
             .context("missing verified execution instrument")?;
         let order_date = review
             .retained_observation
@@ -1922,10 +1916,7 @@ impl SandboxOrderClient {
             }
             let instrument = verified
                 .iter()
-                .find(|v| {
-                    v.manifest.mapping.instrument == order.instrument()
-                        && v.manifest.mapping.uid == order.uid()
-                })
+                .find(|v| order.matches_listing(v))
                 .context("unverified active instrument")?;
             anyhow::ensure!(
                 matches!(
@@ -3168,8 +3159,7 @@ impl SandboxOrderClient {
             .context("unknown replacement target")?
             .clone();
         anyhow::ensure!(
-            original.instrument() == manifest.mapping.instrument
-                && original.uid() == manifest.mapping.uid,
+            original.matches_listing(reference),
             "replacement instrument mismatch"
         );
         let verified = reference.refreshed(&self.client, book).await?;

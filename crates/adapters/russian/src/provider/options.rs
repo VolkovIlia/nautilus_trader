@@ -139,8 +139,7 @@ fn checked_premium(
     anyhow::ensure!(
         (1..=order.lots()).contains(&lots)
             && manifest.family == InstrumentFamily::Option
-            && order.instrument() == manifest.mapping.instrument
-            && order.uid() == manifest.mapping.uid
+            && order.matches_listing(item)
             && order.instrument() == terms.instrument
             && order.terms_id() == terms.id
             && item.terms_id == terms.id

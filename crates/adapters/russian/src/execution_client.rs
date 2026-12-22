@@ -2366,10 +2366,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let verified = self
             .instruments
             .iter()
-            .find(|v| {
-                v.manifest.mapping.instrument == review.original_order.instrument()
-                    && v.manifest.mapping.uid == review.original_order.uid()
-            })
+            .find(|v| review.original_order.matches_listing(v))
             .context("missing verified correction instrument")?;
         let proof = owner
             .refresh_verified_fee_correction(verified, self.max_pages)

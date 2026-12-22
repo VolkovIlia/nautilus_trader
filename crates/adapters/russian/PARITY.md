@@ -4762,6 +4762,12 @@ cache. Production checks the configured order scope and retained journal
 scope. A conflicting lot size, price increment, precision, currency or
 instrument type prevents startup.
 
+New broker intents retain the verified instrument family alongside the
+instrument ID and broker UID. A shared currency quotation does not make
+an option interchangeable with a share or fund. Queue admission, replacement
+and fill recovery check the retained family. Older intents without this
+field remain readable under the existing identity and terms checks.
+
 For standalone orders the execution client persists a receipt before
 handing the command to the asynchronous admission task. The receipt
 records the original native price, quantity, side, time in force and

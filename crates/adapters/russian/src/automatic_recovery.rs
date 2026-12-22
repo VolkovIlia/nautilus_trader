@@ -910,7 +910,7 @@ mod tests {
                 RecoveryFeeEvidence, WorkingAction,
                 tests::{
                     reopen_with_limits, retain_cash_baseline, working_account, working_journal,
-                    working_pair_on,
+                    working_pair_for,
                 },
             },
         };
@@ -923,10 +923,12 @@ mod tests {
         if !production {
             retain_cash_baseline(&mut journal);
         }
-        let mut pair = working_pair_on(&mut journal, true, true);
-        if fund {
-            pair.instruments[0].manifest.family = InstrumentFamily::Fund;
-        }
+        let family = if fund {
+            InstrumentFamily::Fund
+        } else {
+            InstrumentFamily::Share
+        };
+        let mut pair = working_pair_for(&mut journal, true, true, family);
         let trader = pair.snapshots[0].1.trader_id();
         let strategy = pair.snapshots[0].1.strategy_id();
         let mut changes = Vec::new();
