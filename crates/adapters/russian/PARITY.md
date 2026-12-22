@@ -2187,8 +2187,18 @@ connection deadline. Authentication and protocol failures stop startup.
 This retry never submits orders or repeats reconciliation.
 
 Once initial financial reads begin, a failed reader aborts startup without
-waiting for its peer. An acknowledged stream sending only heartbeats
-remains subject to the existing snapshot and REST reconciliation rules.
+waiting for its peer. If both subscriptions are acknowledged but only
+one of two required snapshots arrives while the other stream sends
+heartbeats, the client can use the same single retry to reopen all four
+streams. Both financial snapshots must then come from
+the replacement group. Another incomplete pair stops startup, even if
+both streams now send only heartbeats. The node connection deadline
+still applies.
+
+On the first successful handshake, two acknowledged streams with
+heartbeats and no snapshots can still use repeated REST reconciliation.
+A production order scope can also reconcile a positions snapshot with
+REST when only the portfolio snapshot is missing.
 Connection errors identify the affected stream and stage without
 including provider messages or credentials.
 

@@ -106,22 +106,65 @@ async fn initial_snapshot<T>(
     }
 }
 
-// Only the read-only subscription handshake may be repeated. Drop the
-// entire failed group before waiting, even if some readers were confirmed.
-async fn private_handshake<T, F>(mut open: impl FnMut() -> F) -> anyhow::Result<T>
+enum InitialFinancial<T> {
+    Pair(T, T),
+    Rest(Option<T>),
+}
+
+fn initial_financial<T>(
+    positions: Option<T>,
+    portfolio: Option<T>,
+    production_scope: bool,
+    require_pair: bool,
+) -> anyhow::Result<InitialFinancial<T>> {
+    match (positions, portfolio) {
+        (Some(positions), Some(portfolio)) => Ok(InitialFinancial::Pair(positions, portfolio)),
+        (None, None) if !require_pair => Ok(InitialFinancial::Rest(None)),
+        (Some(positions), None) if production_scope && !require_pair => {
+            Ok(InitialFinancial::Rest(Some(positions)))
+        }
+        (None, _) => Err(private_failure(
+            PrivateStreamStage::InitialPositions,
+            MissingInitialSnapshot.into(),
+        )),
+        (Some(_), None) => Err(private_failure(
+            PrivateStreamStage::InitialPortfolio,
+            MissingInitialSnapshot.into(),
+        )),
+    }
+}
+
+// Drop the whole read-only group before retrying. An asymmetric snapshot
+// must be replaced by a complete pair, never by a weaker REST fallback.
+async fn private_handshake<T, F>(mut open: impl FnMut(bool) -> F) -> anyhow::Result<T>
 where
     F: Future<Output = anyhow::Result<T>>,
 {
-    match open().await {
-        Err(e) if e.is::<crate::grpc::Interrupted>() => {
-            if let Some(issue) = e.downcast_ref::<ClientConnectionIssue>() {
-                log::warn!("{issue}, reopening private streams once");
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            open().await
-        }
-        result => result,
-    }
+    let e = match open(false).await {
+        Ok(group) => return Ok(group),
+        Err(e) => e,
+    };
+    let Some(issue) = e.downcast_ref::<ClientConnectionIssue>() else {
+        return Err(e);
+    };
+    let require_pair = match issue {
+        ClientConnectionIssue::MissingPrivateSnapshot(
+            PrivateStreamStage::InitialPositions | PrivateStreamStage::InitialPortfolio,
+        ) => true,
+        ClientConnectionIssue::PrivateStreamInterrupted(
+            PrivateStreamStage::OpenOrders
+            | PrivateStreamStage::OpenTrades
+            | PrivateStreamStage::OpenPositions
+            | PrivateStreamStage::OpenPortfolio
+            | PrivateStreamStage::ConfirmOrders
+            | PrivateStreamStage::ConfirmTrades,
+        ) => false,
+        _ => return Err(e),
+    };
+
+    log::warn!("{issue}, reopening private streams once");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    open(require_pair).await
 }
 
 /// Publish journal-backed execution facts independently of terminal fee
@@ -1569,49 +1612,54 @@ impl ExecutionClient for TBankReconciliationClient {
                 self.private_tasks.is_empty(),
                 "previous private generation still active"
             );
-            let (trades, orders, mut positions, mut portfolio) = private_handshake(|| {
-                Box::pin(async {
-                    let (mut trades, mut orders, positions, portfolio) = {
-                        let owner = lane.lock().await;
-                        tokio::try_join!(
-                            open_reader(PrivateStreamStage::OpenTrades, owner.private_stream()),
-                            open_reader(
-                                PrivateStreamStage::OpenOrders,
-                                owner.private_order_stream()
+            let production_scope = self.production_order_scope.is_some();
+            let lane_ref = &lane;
+            let (trades, orders, positions, portfolio, snapshots) =
+                private_handshake(|require_pair| {
+                    Box::pin(async move {
+                        let (mut trades, mut orders, mut positions, mut portfolio) = {
+                            let owner = lane_ref.lock().await;
+                            tokio::try_join!(
+                                open_reader(PrivateStreamStage::OpenTrades, owner.private_stream()),
+                                open_reader(
+                                    PrivateStreamStage::OpenOrders,
+                                    owner.private_order_stream()
+                                ),
+                                open_reader(
+                                    PrivateStreamStage::OpenPositions,
+                                    owner.financial_stream(true)
+                                ),
+                                open_reader(
+                                    PrivateStreamStage::OpenPortfolio,
+                                    owner.financial_stream(false)
+                                )
+                            )?
+                        };
+                        open_reader(PrivateStreamStage::ConfirmOrders, orders.acknowledge())
+                            .await?;
+                        open_reader(
+                            PrivateStreamStage::ConfirmTrades,
+                            trades.acknowledge(&orders),
+                        )
+                        .await?;
+                        let (left, right) = tokio::try_join!(
+                            initial_snapshot(
+                                PrivateStreamStage::InitialPositions,
+                                positions.next_observation()
                             ),
-                            open_reader(
-                                PrivateStreamStage::OpenPositions,
-                                owner.financial_stream(true)
+                            initial_snapshot(
+                                PrivateStreamStage::InitialPortfolio,
+                                portfolio.next_observation()
                             ),
-                            open_reader(
-                                PrivateStreamStage::OpenPortfolio,
-                                owner.financial_stream(false)
-                            )
-                        )?
-                    };
-                    open_reader(PrivateStreamStage::ConfirmOrders, orders.acknowledge()).await?;
-                    open_reader(
-                        PrivateStreamStage::ConfirmTrades,
-                        trades.acknowledge(&orders),
-                    )
-                    .await?;
-                    Ok((trades, orders, positions, portfolio))
+                        )?;
+                        let snapshots =
+                            initial_financial(left, right, production_scope, require_pair)?;
+                        Ok((trades, orders, positions, portfolio, snapshots))
+                    })
                 })
-            })
-            .await?;
-
-            let snapshots = tokio::try_join!(
-                initial_snapshot(
-                    PrivateStreamStage::InitialPositions,
-                    positions.next_observation()
-                ),
-                initial_snapshot(
-                    PrivateStreamStage::InitialPortfolio,
-                    portfolio.next_observation()
-                ),
-            )?;
+                .await?;
             let (financial_source, financial_streams, production_positions) = match snapshots {
-                (Some(initial_positions), Some(initial_portfolio)) => {
+                InitialFinancial::Pair(initial_positions, initial_portfolio) => {
                     let mut owner = lane.lock().await;
                     owner.retain_financial(initial_positions)?;
                     owner.retain_financial(initial_portfolio)?;
@@ -1621,28 +1669,17 @@ impl ExecutionClient for TBankReconciliationClient {
                         None,
                     )
                 }
-                (None, None) => {
-                    log::warn!(
-                        "T-Bank financial streams sent no initial snapshots, reconciling REST inventory"
-                    );
-                    (FinancialSource::Rest(orders.session()), None, None)
-                }
-                (Some(positions), None) if self.production_order_scope.is_some() => (
-                    FinancialSource::Rest(orders.session()),
-                    None,
-                    Some(positions),
-                ),
-                (None, Some(_)) => {
-                    return Err(private_failure(
-                        PrivateStreamStage::InitialPositions,
-                        MissingInitialSnapshot.into(),
-                    ));
-                }
-                (Some(_), None) => {
-                    return Err(private_failure(
-                        PrivateStreamStage::InitialPortfolio,
-                        MissingInitialSnapshot.into(),
-                    ));
+                InitialFinancial::Rest(initial_positions) => {
+                    if initial_positions.is_none() {
+                        log::warn!(
+                            "T-Bank financial streams sent no initial snapshots, reconciling REST inventory"
+                        );
+                    }
+                    (
+                        FinancialSource::Rest(orders.session()),
+                        None,
+                        initial_positions,
+                    )
                 }
             };
             // Do not reuse health across generations: a delayed old task drop
@@ -4165,7 +4202,8 @@ mod tests {
         #[case] expected: usize,
     ) {
         let mut attempts = 0;
-        let error = private_handshake(|| {
+        let error = private_handshake(|require_pair| {
+            assert!(!require_pair);
             attempts += 1;
             open_reader(PrivateStreamStage::ConfirmOrders, async {
                 let status = tonic::Status::new(code, "secret");
@@ -4185,7 +4223,8 @@ mod tests {
     #[tokio::test]
     async fn private_handshake_replaces_interrupted_group() {
         let mut attempts = 0;
-        let group = private_handshake(|| {
+        let group = private_handshake(|require_pair| {
+            assert!(!require_pair);
             attempts += 1;
             let generation = attempts;
             async move {
@@ -4201,6 +4240,130 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(group, 2);
+    }
+
+    #[rstest]
+    #[case(None, Some(1), false)]
+    #[case(None, Some(1), true)]
+    #[case(Some(1), None, false)]
+    #[tokio::test]
+    async fn private_handshake_replaces_incomplete_financial_group(
+        #[case] positions: Option<u8>,
+        #[case] portfolio: Option<u8>,
+        #[case] production: bool,
+    ) {
+        let mut attempts = 0;
+        let result = private_handshake(|require_pair| {
+            attempts += 1;
+            assert_eq!(require_pair, attempts == 2);
+            let (left, right) = if attempts == 1 {
+                (positions, portfolio)
+            } else {
+                (Some(2), Some(3))
+            };
+            std::future::ready(initial_financial(left, right, production, require_pair))
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(matches!(result, InitialFinancial::Pair(2, 3)));
+    }
+
+    #[rstest]
+    #[case(None, None, PrivateStreamStage::InitialPositions)]
+    #[case(None, Some(2), PrivateStreamStage::InitialPositions)]
+    #[case(Some(2), None, PrivateStreamStage::InitialPortfolio)]
+    #[tokio::test]
+    async fn private_handshake_never_combines_generations_or_downgrades(
+        #[case] positions: Option<u8>,
+        #[case] portfolio: Option<u8>,
+        #[case] missing: PrivateStreamStage,
+        #[values(false, true)] production: bool,
+    ) {
+        let mut attempts = 0;
+        let result = private_handshake(|require_pair| {
+            attempts += 1;
+            let (left, right) = if attempts == 1 {
+                (None, Some(1))
+            } else {
+                (positions, portfolio)
+            };
+            std::future::ready(initial_financial(left, right, production, require_pair))
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        let Err(e) = result else {
+            panic!("accepted incomplete replacement snapshots");
+        };
+        assert_eq!(
+            e.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::MissingPrivateSnapshot(missing))
+        );
+    }
+
+    #[rstest]
+    #[case(None, false)]
+    #[case(None, true)]
+    #[case(Some(1), true)]
+    #[tokio::test]
+    async fn private_handshake_preserves_permitted_rest_evidence(
+        #[case] positions: Option<u8>,
+        #[case] production: bool,
+    ) {
+        let mut attempts = 0;
+        let result = private_handshake(|require_pair| {
+            attempts += 1;
+            std::future::ready(initial_financial(positions, None, production, require_pair))
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(matches!(result, InitialFinancial::Rest(value) if value == positions));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn private_handshake_shares_one_retry_across_open_and_snapshot() {
+        let mut attempts = 0;
+        let result = private_handshake(|require_pair| {
+            attempts += 1;
+            std::future::ready(if attempts == 1 {
+                Err(private_failure(
+                    PrivateStreamStage::OpenOrders,
+                    anyhow::anyhow!("timeout").context(crate::grpc::Interrupted),
+                ))
+            } else {
+                initial_financial(None, Some(1), false, require_pair)
+            })
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(attempts, 2);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn private_handshake_does_not_retry_failed_snapshot_reads(
+        #[values(
+            PrivateStreamStage::InitialPositions,
+            PrivateStreamStage::InitialPortfolio
+        )]
+        stage: PrivateStreamStage,
+    ) {
+        let mut attempts = 0;
+        let error = private_handshake(|_| {
+            attempts += 1;
+            initial_snapshot(stage, async {
+                Err::<(), _>(anyhow::anyhow!("timeout").context(crate::grpc::Interrupted))
+            })
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 1);
+        assert_eq!(
+            error.downcast_ref::<ClientConnectionIssue>(),
+            Some(&ClientConnectionIssue::PrivateStreamInterrupted(stage))
+        );
     }
 
     #[rstest]
