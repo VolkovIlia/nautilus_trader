@@ -540,6 +540,58 @@ impl AccountObservation {
         ))))
     }
 
+    // Before any contract fills, Positions reports the free wallet, while
+    // WithdrawLimits and Portfolio report total RUB. A position guarantee
+    // cannot also serve as collateral for these outstanding purchases.
+    pub(crate) fn derivative_order_balance(
+        &self,
+        withdrawal: &WithdrawalObservation,
+        minimum_nanos: i128,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<AccountBalance> {
+        let guarantee = withdrawal.verify_futures_guarantee(self, at, max_age_ns)?;
+        let ([wallet], [block], [row]) = (
+            self.money.as_slice(),
+            self.blocked_money.as_slice(),
+            self.currency_rows.as_slice(),
+        ) else {
+            anyhow::bail!("missing derivative order wallet or block");
+        };
+        let locked = block.amount_nanos;
+        let total = wallet
+            .amount_nanos
+            .checked_add(locked)
+            .context("derivative order wallet overflow")?;
+        anyhow::ensure!(
+            guarantee == 0
+                && minimum_nanos > 0
+                && locked >= minimum_nanos
+                && wallet.amount_nanos >= 0
+                && self
+                    .holdings
+                    .iter()
+                    .all(|h| h.quantity == 0 && h.blocked == 0)
+                && row.quantity == Decimal::try_from_i128_with_scale(total, 9)?
+                && self
+                    .portfolio_rub
+                    .as_ref()
+                    .is_some_and(|(uid, amount)| *uid == row.uid && *amount == locked),
+            "unverified derivative order collateral"
+        );
+        let money = |nanos| -> anyhow::Result<Money> {
+            Ok(Money::from_decimal_exact(
+                Decimal::try_from_i128_with_scale(nanos, 9)?,
+                Currency::RUB(),
+            )?)
+        };
+        Ok(AccountBalance::new_checked(
+            money(total)?,
+            money(locked)?,
+            money(wallet.amount_nanos)?,
+        )?)
+    }
+
     pub(crate) fn derivative_balance(
         &self,
         verified: &[VerifiedInstrument],
@@ -589,6 +641,71 @@ impl AccountObservation {
 mod tests {
     use super::*;
     use crate::accounts::tests::window;
+
+    #[rstest::rstest]
+    fn flat_contract_order_block_requires_matching_wallets_and_no_position_guarantee() {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut option = future.clone();
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = "OPT.MOEX".parse().unwrap();
+        option.manifest.mapping.uid = "opt".into();
+        option.manifest.position_uid = "opt-pos".into();
+        let items = [future, option];
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"749","nano":900_000_000}],
+            "blocked":[{"currency":"rub","units":"250","nano":100_000_000}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "quantity":{"units":"1000"},"blockedLots":{"units":"250","nano":100_000_000}}
+        ]});
+        let inventory = decode(
+            "a",
+            positions.clone(),
+            portfolio,
+            &items,
+            (window(1, 2), window(2, 3)),
+        )
+        .unwrap();
+        let raw =
+            json!({"money":[{"currency":"rub","units":"1000"}],"blocked":positions["blocked"]});
+        let withdrawal = WithdrawalObservation::decode(raw.clone(), window(3, 4)).unwrap();
+        let minimum = 250_100_000_000;
+        let balance = inventory
+            .derivative_order_balance(&withdrawal, minimum, 5.into(), 10)
+            .unwrap();
+        assert_eq!(balance.total.as_decimal(), Decimal::from(1000));
+        assert_eq!(balance.locked.as_decimal(), Decimal::new(2501, 1));
+        assert_eq!(balance.free.as_decimal(), Decimal::new(7499, 1));
+        assert!(
+            inventory
+                .derivative_balance(&items, &withdrawal, 5.into(), 10)
+                .is_err()
+        );
+
+        for invalid in [0, minimum + 1] {
+            assert!(
+                inventory
+                    .derivative_order_balance(&withdrawal, invalid, 5.into(), 10)
+                    .is_err()
+            );
+        }
+        assert!(
+            inventory
+                .derivative_order_balance(&withdrawal, minimum, 15.into(), 10)
+                .is_err()
+        );
+
+        for field in ["blocked", "money", "blockedGuarantee"] {
+            let mut changed = raw.clone();
+            changed[field] = json!([{"currency":"rub","units":"250","nano":100_000_001}]);
+            let wrong = WithdrawalObservation::decode(changed, window(3, 4)).unwrap();
+            assert!(
+                inventory
+                    .derivative_order_balance(&wrong, minimum, 5.into(), 10)
+                    .is_err()
+            );
+        }
+    }
 
     #[rstest::rstest]
     fn archived_derivative_fills_require_both_ids_and_preserve_related_debits() {

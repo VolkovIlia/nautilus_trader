@@ -201,8 +201,8 @@ impl TBankSandboxExecutionConfig {
     /// Reconcile current sandbox futures and options with the node stopped.
     ///
     /// An empty journal requires a flat, funded account without orders or stops.
-    /// Only a single-contract journal may include working orders. Recovery can append verified
-    /// observations and settlements but never sends a trading command.
+    /// Multi-contract recovery accepts independent, unfilled DAY buys on flat accounts.
+    /// Recovery can append verified observations and settlements but never sends a trading command.
     ///
     /// # Errors
     /// Returns an error if the listing, account, journal or broker evidence conflicts.

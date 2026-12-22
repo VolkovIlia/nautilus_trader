@@ -413,6 +413,18 @@ impl QueueReceipt {
         }
     }
 
+    fn check_direct(&self) -> anyhow::Result<()> {
+        let direct = self.direct.context("missing original order terms")?;
+        anyhow::ensure!(
+            self.delivery.is_none()
+                && (!direct.reduce_only || direct.position.is_some())
+                && direct.quantity.is_positive()
+                && (direct.instruction == OrderInstruction::Market) == direct.price.is_none(),
+            "invalid direct order receipt"
+        );
+        Ok(())
+    }
+
     fn check_queued_limit(&self, production: bool) -> anyhow::Result<()> {
         let terms = self.direct.context("missing queued limit terms")?;
         let lot = self.lot_size.context("missing queued lot size")?;
@@ -875,6 +887,107 @@ impl JournalWriter {
         self.bytes = next;
         self.track(record);
         Ok(next)
+    }
+}
+
+// A lifecycle read can hold the broker owner across several network
+// requests. Admission needs only the shared, fenced journal writer.
+// The worker still acquires the owner and reconciles before dispatch.
+#[derive(Debug)]
+pub(crate) struct AdmissionWriter(Weak<Mutex<JournalWriter>>);
+
+impl AdmissionWriter {
+    fn append(&self, record: &Record) -> anyhow::Result<()> {
+        let writer = self.0.upgrade().context("order journal closed")?;
+        writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .append(record)?;
+        Ok(())
+    }
+
+    // The full independent list must be durable before its worker starts.
+    pub(crate) fn retain_list_admission(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        commands: &[SubmitOrder],
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<()> {
+        let command = commands
+            .first()
+            .and_then(|cmd| cmd.causation_id)
+            .context("missing parent list command")?;
+        let list = commands
+            .first()
+            .and_then(|cmd| cmd.order_init.order_list_id)
+            .context("missing list identity")?;
+        let stored = cache.try_order_list(&list)?;
+        anyhow::ensure!(
+            stored
+                .client_order_ids
+                .iter()
+                .copied()
+                .eq(commands.iter().map(|cmd| cmd.client_order_id)),
+            "admission differs from cached list"
+        );
+        let mut members = Vec::with_capacity(commands.len());
+
+        for cmd in commands {
+            anyhow::ensure!(
+                cmd.causation_id == Some(command),
+                "mixed list command identities"
+            );
+            crate::order_list::check_leg(cache, client, cmd)?;
+            let mut receipt = QueueReceipt::new(client, cmd);
+            receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
+            receipt.direct = Some(DirectOrder {
+                family: item.manifest.family,
+                instruction: OrderInstruction::LimitDay,
+                side: cmd.order_init.order_side,
+                quantity: cmd.order_init.quantity,
+                price: cmd.order_init.price,
+                position: None,
+                reduce_only: false,
+            });
+            members.push(receipt);
+        }
+        let record = Record::ListAdmission { command, members };
+        self.append(&record)?;
+        Ok(())
+    }
+
+    pub(crate) fn retain_admission(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        cmd: &SubmitOrder,
+        item: &VerifiedInstrument,
+    ) -> anyhow::Result<()> {
+        let mut receipt = QueueReceipt::new(client, cmd);
+        let order = cache.try_order_owned(&receipt.id)?;
+        anyhow::ensure!(
+            order.status() == OrderStatus::Initialized
+                && order.init_id() == receipt.init
+                && order.exec_algorithm_id().is_none()
+                && order.order_list_id().is_none()
+                && cache.client_id(&receipt.id) == Some(&client),
+            "expected original standalone order"
+        );
+        receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
+        receipt.direct = Some(DirectOrder {
+            family: item.manifest.family,
+            instruction: OrderInstruction::from_native(order.order_type(), order.time_in_force())?,
+            side: order.order_side(),
+            quantity: order.quantity(),
+            price: order.price(),
+            position: cache.position_id(&receipt.id).copied(),
+            reduce_only: order.is_reduce_only(),
+        });
+        receipt.check_direct()?;
+        let record = Record::DirectAdmission(receipt);
+        self.append(&record)?;
+        Ok(())
     }
 }
 
@@ -4059,15 +4172,7 @@ impl OrderJournal {
             }
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
-                let direct = receipt.direct.context("missing original order terms")?;
-                anyhow::ensure!(
-                    receipt.delivery.is_none()
-                        && (!direct.reduce_only || direct.position.is_some())
-                        && direct.quantity.is_positive()
-                        && (direct.instruction == OrderInstruction::Market)
-                            == direct.price.is_none(),
-                    "invalid direct order receipt"
-                );
+                receipt.check_direct()?;
             }
             Record::QueuedDelivery(receipt) => {
                 self.require_consistent_executions()?;
@@ -5195,7 +5300,10 @@ impl OrderJournal {
         self.poisoned || self.writer.lock().map_or(true, |writer| writer.poisoned)
     }
 
-    // The full independent list must be durable before its worker starts.
+    pub(crate) fn admission_writer(&self) -> AdmissionWriter {
+        AdmissionWriter(Arc::downgrade(&self.writer))
+    }
+
     pub(crate) fn retain_list_admission(
         &self,
         cache: &Cache,
@@ -5203,48 +5311,9 @@ impl OrderJournal {
         commands: &[SubmitOrder],
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
-        let command = commands
-            .first()
-            .and_then(|cmd| cmd.causation_id)
-            .context("missing parent list command")?;
-        let list = commands
-            .first()
-            .and_then(|cmd| cmd.order_init.order_list_id)
-            .context("missing list identity")?;
-        let stored = cache.try_order_list(&list)?;
-        anyhow::ensure!(
-            stored
-                .client_order_ids
-                .iter()
-                .copied()
-                .eq(commands.iter().map(|cmd| cmd.client_order_id)),
-            "admission differs from cached list"
-        );
-        let mut members = Vec::with_capacity(commands.len());
-
-        for cmd in commands {
-            anyhow::ensure!(
-                cmd.causation_id == Some(command),
-                "mixed list command identities"
-            );
-            crate::order_list::check_leg(cache, client, cmd)?;
-            let mut receipt = QueueReceipt::new(client, cmd);
-            receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
-            receipt.direct = Some(DirectOrder {
-                family: item.manifest.family,
-                instruction: OrderInstruction::LimitDay,
-                side: cmd.order_init.order_side,
-                quantity: cmd.order_init.quantity,
-                price: cmd.order_init.price,
-                position: None,
-                reduce_only: false,
-            });
-            members.push(receipt);
-        }
-        let record = Record::ListAdmission { command, members };
-        self.validate(&record)?;
-        self.append(&record)?;
-        Ok(())
+        self.require_consistent_executions()?;
+        self.admission_writer()
+            .retain_list_admission(cache, client, commands, item)
     }
 
     pub(crate) fn retain_admission(
@@ -5254,30 +5323,9 @@ impl OrderJournal {
         cmd: &SubmitOrder,
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
-        let mut receipt = QueueReceipt::new(client, cmd);
-        let order = cache.try_order_owned(&receipt.id)?;
-        anyhow::ensure!(
-            order.status() == OrderStatus::Initialized
-                && order.init_id() == receipt.init
-                && order.exec_algorithm_id().is_none()
-                && order.order_list_id().is_none()
-                && cache.client_id(&receipt.id) == Some(&client),
-            "expected original standalone order"
-        );
-        receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
-        receipt.direct = Some(DirectOrder {
-            family: item.manifest.family,
-            instruction: OrderInstruction::from_native(order.order_type(), order.time_in_force())?,
-            side: order.order_side(),
-            quantity: order.quantity(),
-            price: order.price(),
-            position: cache.position_id(&receipt.id).copied(),
-            reduce_only: order.is_reduce_only(),
-        });
-        let record = Record::DirectAdmission(receipt);
-        self.validate(&record)?;
-        self.append(&record)?;
-        Ok(())
+        self.require_consistent_executions()?;
+        self.admission_writer()
+            .retain_admission(cache, client, cmd, item)
     }
 
     pub(crate) fn queue_writer(

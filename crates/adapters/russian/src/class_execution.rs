@@ -129,6 +129,7 @@ pub(crate) struct ClassExecutionClient {
     commands: Arc<tokio::sync::Mutex<()>>,
     queries: ClassQueries,
     submissions: RefCell<Vec<Weak<SubmitOrder>>>,
+    admission_writer: crate::order_journal::AdmissionWriter,
     submission_queue: submission::SubmissionQueue,
     active_list: crate::order_list::ActiveList,
     list_age_ns: Option<u64>,
@@ -243,16 +244,25 @@ impl ClassScope {
     ) -> anyhow::Result<()> {
         if self.multiple_contracts() {
             let pending = journal.pending();
-            anyhow::ensure!(
-                pending.is_empty()
-                    || (pending.len() == 1
-                        && journal.order(pending[0]).is_some_and(|order| {
-                            order.instruction() == OrderInstruction::LimitIoc
-                                && order.list_submission().is_none()
-                                && self.listing(order.instrument()).is_ok()
-                        })),
-                "working orders require single-contract recovery"
-            );
+            for id in &pending {
+                let order = journal.order(*id).context("missing pending derivative")?;
+                let item = self.listing(order.instrument())?;
+                let supported = match order.instruction() {
+                    OrderInstruction::LimitIoc => pending.len() == 1,
+                    OrderInstruction::LimitDay => {
+                        order.family() == Some(item.manifest.family) && order.matches_listing(item)
+                    }
+                    _ => false,
+                };
+                anyhow::ensure!(
+                    supported
+                        && journal.unconfirmed_replacement().is_none()
+                        && order.list_submission().is_none()
+                        && order.release_submission().is_none()
+                        && order.reduction.is_none(),
+                    "working orders require single-contract recovery"
+                );
+            }
         }
         Ok(())
     }
@@ -570,6 +580,7 @@ impl ClassExecutionClient {
             cache,
             node_clock,
             client,
+            admission_writer: owner.journal().admission_writer(),
             owner: Some(Arc::new(tokio::sync::Mutex::new(owner))),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
             scope,

@@ -4260,13 +4260,25 @@ state, status = await contracts.refresh_derivative_state(
 )
 ```
 
-LiveNode defaults to read-only for this scope. Reconciliation requires a quiet
-account with no active broker orders or stops. The client reconciles
+LiveNode defaults to read-only for this scope. With the original journal
+and no risk profile, a flat account can recover independent unfilled DAY
+purchases. The client matches every active request with its retained
+contract and price, then adds the required futures collateral and option
+premiums. Positions must report free RUB and both Portfolio and
+WithdrawLimits must confirm the total and the order block. If the broker
+locks less than the reference futures margin on a flat account, the client
+requires the exact sum of order-specific margin, premiums and fees from
+fresh price requests. New order admission still budgets the higher of
+reference and order-specific margin. An unknown
+order, a stop or a position guarantee prevents this recovery.
+
+The client reconciles
 one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
-Each position and entry price uses only that contract's fills. Expiration
-and active order recovery still require a single-contract scope.
+Each position and entry price uses only that contract's fills. Expiration,
+working sales, partial fills on active orders and recovery of working
+orders alongside positions still require a single-contract scope.
 
 For a new order estimate, call `with_derivative_risk` on this configuration,
 then `preview_derivative_order` for one of the selected contracts.

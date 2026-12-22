@@ -447,6 +447,18 @@ pub(crate) enum ClassReservation {
 }
 
 impl ClassReservation {
+    fn confirm_priced_block(&mut self, locked: i128, priced: i128) -> anyhow::Result<()> {
+        let Self::Buy { minimum_nanos } = self else {
+            anyhow::bail!("expected an opening purchase");
+        };
+        anyhow::ensure!(
+            locked > 0 && locked == priced && locked < *minimum_nanos,
+            "derivative order prices disagree with blocked cash"
+        );
+        *minimum_nanos = priced;
+        Ok(())
+    }
+
     fn combine(self, other: Self) -> anyhow::Result<Self> {
         match (self, other) {
             (Self::None, next) => Ok(next),
@@ -604,8 +616,8 @@ impl ClassScope {
         self.is_derivative() && !self.listings.is_empty()
     }
 
-    // A multi-contract sandbox sweep has no working reservations. Use the
-    // broker's complete derivative inventory and verify collateral separately.
+    // With working orders the reconciliation sweep checks the full request
+    // set on both sides of the inventory reads. Other callers require quiet.
     pub(crate) async fn sandbox_inventory(
         &self,
         client: &TBankClient,
@@ -617,7 +629,12 @@ impl ClassScope {
                 client.environment() == crate::tbank::Environment::Sandbox,
                 "expected sandbox inventory"
             );
-            client.require_quiet_derivative_account(account).await?;
+
+            if matches!(reservations.single, ClassReservation::Buy { .. }) {
+                client.account_no_stops(account).await?;
+            } else {
+                client.require_quiet_derivative_account(account).await?;
+            }
             client
                 .account_observation(account, self.instruments())
                 .await
@@ -862,6 +879,33 @@ impl ClassScope {
                 "working class order closed during reservation"
             );
 
+            if self.multiple_contracts() {
+                owner.journal().verify_class_peer(request)?;
+                let selected = self.select(order.instrument())?;
+                anyhow::ensure!(
+                    order.side() == OrderSide::Buy
+                        && order.short_strategy.is_none()
+                        && initial.lots_executed == 0
+                        && initial.status == BrokerOrderStatus::New,
+                    "expected an unfilled derivative opening purchase"
+                );
+                let per_lot = if selected.verified.manifest.family == InstrumentFamily::Future {
+                    Some(
+                        crate::live_instruments::futures_margin(client, &selected.verified)
+                            .await?
+                            .0,
+                    )
+                } else {
+                    None
+                };
+                reservation.add(
+                    selected.reservation(order, initial.lots_executed, per_lot)?,
+                    None,
+                )?;
+                observed.insert(request, initial);
+                continue;
+            }
+
             if observed.is_empty() && order.opens_short() {
                 margin = Some(
                     crate::live_instruments::futures_margin(client, &self.verified)
@@ -898,6 +942,82 @@ impl ClassScope {
             observed.insert(request, initial);
         }
         Ok((reservation, observed))
+    }
+
+    // A flat sandbox account can reserve price-specific margin below
+    // GetFuturesMargin. Only accept that split when every unfilled order
+    // independently prices to the exact block, including commissions.
+    async fn confirm_order_block(
+        &self,
+        client: &TBankClient,
+        journal: &OrderJournal,
+        working: &HashMap<UUID4, crate::orders::BrokerOrderObservation>,
+        inventory: &AccountObservation,
+        reservation: &mut ClassReservation,
+    ) -> anyhow::Result<()> {
+        let ClassReservation::Buy { minimum_nanos } = reservation else {
+            return Ok(());
+        };
+        let [block] = inventory.blocked_money.as_slice() else {
+            return Ok(());
+        };
+
+        if !self.is_derivative() || block.amount_nanos >= *minimum_nanos {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            client.environment() == crate::tbank::Environment::Sandbox
+                && block.currency == Currency::RUB()
+                && block.amount_nanos > 0
+                && inventory
+                    .holdings
+                    .iter()
+                    .all(|row| row.quantity == 0 && row.blocked == 0),
+            "unverified derivative order wallet"
+        );
+        let mut priced = 0_i128;
+        let mut future = false;
+
+        for (&request, observation) in working {
+            let order = journal.order(request).context("missing working contract")?;
+            anyhow::ensure!(
+                observation.status == BrokerOrderStatus::New
+                    && observation.lots_executed == 0
+                    && order.side() == OrderSide::Buy
+                    && order.short_strategy.is_none()
+                    && order.instruction() == OrderInstruction::LimitDay,
+                "unexpected derivative order in flat wallet"
+            );
+            let item = self.listing(order.instrument())?;
+            let at = order.prepared_at();
+            let terms = self.book.resolve(order.instrument(), at, at)?;
+            let (amount, fee) = match item.manifest.family {
+                InstrumentFamily::Future => {
+                    future = true;
+                    let reference = crate::live_instruments::futures_margin(client, item)
+                        .await?
+                        .0;
+                    let quote = client
+                        .estimate_futures_margin(order, order.lots(), terms, reference)
+                        .await?;
+                    (quote.order_margin, quote.commission)
+                }
+                InstrumentFamily::Option => {
+                    let quote = client
+                        .estimate_option_premium(order, order.lots(), item, terms)
+                        .await?;
+                    (quote.broker_premium, quote.commission)
+                }
+                _ => anyhow::bail!("unexpected non-derivative reservation"),
+            };
+            let fee = crate::execution::money_nanos(fee)?;
+            priced = priced
+                .checked_add(crate::execution::money_nanos(amount)?)
+                .and_then(|total| total.checked_add(fee))
+                .context("derivative order block overflow")?;
+        }
+        anyhow::ensure!(future, "expected working futures collateral");
+        reservation.confirm_priced_block(block.amount_nanos, priced)
     }
 
     // The opening ledger and wallets must come from the same broker sweep.
@@ -1044,24 +1164,53 @@ impl ClassScope {
         }
         let verified = self.instruments();
         let multiple = self.multiple_contracts();
-        let active = if multiple {
+        if multiple {
             self.check_contract_pending(owner.journal())?;
-            HashSet::new()
-        } else {
-            owner.verify_no_stops().await?;
+        }
+        owner.verify_no_stops().await?;
+
+        if !multiple {
             // A crash can leave two pending identities for one logical order.
             // Resolve them before summing reservations.
             owner.reconcile_replacement().await?;
-            owner.active_requests().await?
-        };
-        let (reservation, reserved_orders) =
+        }
+        let active = owner.active_requests().await?;
+        anyhow::ensure!(
+            !multiple || active.is_empty() || owner.derivative_risk.is_none(),
+            "working derivative orders require unprofiled recovery"
+        );
+        let (mut reservation, reserved_orders) =
             self.working_reservation(client, owner, &active).await?;
         let before = self
             .sandbox_inventory(client, owner.journal().account(), &reservation)
             .await?;
+        self.confirm_order_block(
+            client,
+            owner.journal(),
+            &reserved_orders,
+            &before,
+            &mut reservation.single,
+        )
+        .await?;
+        let contract_balance =
+            |inventory: &AccountObservation,
+             withdrawal: &crate::accounts::WithdrawalObservation| {
+                match reservation.single {
+                    ClassReservation::None => {
+                        inventory.derivative_balance(verified, withdrawal, clock(), self.max_age_ns)
+                    }
+                    ClassReservation::Buy { minimum_nanos } => inventory.derivative_order_balance(
+                        withdrawal,
+                        minimum_nanos,
+                        clock(),
+                        self.max_age_ns,
+                    ),
+                    _ => anyhow::bail!("unsupported multi-contract reservation"),
+                }
+            };
         let first_balance = if multiple {
             let withdrawal = owner.withdrawal_observation().await?;
-            Some(before.derivative_balance(verified, &withdrawal, clock(), self.max_age_ns)?)
+            Some(contract_balance(&before, &withdrawal)?)
         } else {
             None
         };
@@ -1435,8 +1584,7 @@ impl ClassScope {
         let balances = if multiple {
             let withdrawal = owner.withdrawal_observation().await?;
             after.verify_positions(&totals)?;
-            let balance =
-                after.derivative_balance(verified, &withdrawal, clock(), self.max_age_ns)?;
+            let balance = contract_balance(&after, &withdrawal)?;
             anyhow::ensure!(
                 Some(balance) == first_balance
                     && crate::execution::money_nanos(balance.total)? == cash,
@@ -1960,6 +2108,125 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn lower_futures_block_requires_exact_pricing_including_fees() {
+        let locked = 90_045_000_000;
+        let reference = 100_000_000_000;
+        let mut reserve = ClassReservation::Buy {
+            minimum_nanos: reference,
+        };
+
+        for wrong in [0, 90_000_000_000, locked - 1, locked + 1] {
+            assert!(reserve.confirm_priced_block(locked, wrong).is_err());
+            assert!(
+                matches!(reserve,ClassReservation::Buy{minimum_nanos} if minimum_nanos==reference)
+            );
+        }
+        assert!(reserve.confirm_priced_block(0, 0).is_err());
+        assert!(
+            ClassReservation::None
+                .confirm_priced_block(locked, locked)
+                .is_err()
+        );
+        reserve.confirm_priced_block(locked, locked).unwrap();
+        assert!(matches!(reserve,ClassReservation::Buy{minimum_nanos} if minimum_nanos==locked));
+    }
+
+    #[rstest]
+    fn mixed_day_recovery_prices_each_contract_against_its_own_terms(
+        #[values(false, true)] reverse: bool,
+    ) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+
+        let (mut future, mut points) = crate::orders::tests::fixture();
+        let (mut option, mut premium) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        points.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::new(25, 2),
+        };
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = "OPT.MOEX".parse().unwrap();
+        option.manifest.mapping.uid = "opt".into();
+        option.manifest.position_uid = "opt-pos".into();
+        option.terms_id = "premium".into();
+        premium.instrument = option.manifest.mapping.instrument;
+        premium.id = option.terms_id.clone();
+        let mut listings = vec![future, option];
+        if reverse {
+            listings.reverse();
+        }
+        let scope = ClassScope {
+            verified: listings[0].clone(),
+            listings: listings.into(),
+            max_short_lots: None,
+            book: Arc::new(TermsBook::new(vec![points, premium]).unwrap()),
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.journal");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut active = HashSet::new();
+        let mut reservations = WorkingReservations::default();
+
+        for item in scope.instruments() {
+            let id = item.manifest.mapping.instrument;
+            let terms = scope.book.resolve(id, 11.into(), 11.into()).unwrap();
+            let order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(item.manifest.mapping.uid.as_str()),
+                item,
+                terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(20),
+                Some(Decimal::new(125, 2)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let selected = scope.select(id).unwrap();
+            let margin =
+                (item.manifest.family == InstrumentFamily::Future).then_some(Decimal::from(100));
+            reservations
+                .add(selected.reservation(&order, 0, margin).unwrap(), None)
+                .unwrap();
+            assert!(
+                scope
+                    .instruments()
+                    .iter()
+                    .filter(|other| other.manifest.mapping.instrument != id)
+                    .all(|other| scope
+                        .select(other.manifest.mapping.instrument)
+                        .unwrap()
+                        .reservation(&order, 0, margin)
+                        .is_err())
+            );
+            active.insert(order.request_id().to_string());
+            journal.admit_submit(order).unwrap();
+        }
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        scope.check_contract_pending(&journal).unwrap();
+        assert_eq!(
+            ClassScope::working_requests(&journal, &active)
+                .unwrap()
+                .len(),
+            2
+        );
+        // Two futures lots at 100 RUB plus twenty premium units at 1.25 RUB.
+        assert!(matches!(
+            reservations.single,
+            ClassReservation::Buy {
+                minimum_nanos: 225_000_000_000
+            }
+        ));
+        active.insert(UUID4::new().to_string());
+        assert!(ClassScope::working_requests(&journal, &active).is_err());
+    }
 
     #[rstest]
     #[case::positive(99, OrderSide::Buy)]

@@ -539,16 +539,12 @@ impl ClassExecutionClient {
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
 
         if !list && !independent && release_id.is_none() {
-            self.owner()?.try_lock()?.journal().retain_admission(
-                &cache,
-                self.id,
-                cmd,
-                &selected.verified,
-            )?;
+            self.admission_writer
+                .retain_admission(&cache, self.id, cmd, &selected.verified)?;
         }
 
         if list {
-            self.owner()?.try_lock()?.journal().retain_list_admission(
+            self.admission_writer.retain_list_admission(
                 &cache,
                 self.id,
                 &commands,
@@ -1024,6 +1020,49 @@ mod tests {
         );
         assert!(budget.queue_debit(spent, limit - 1).is_err());
         assert!(budget.queue_debit(Decimal::MAX, limit).is_err());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn standalone_admission_survives_busy_lifecycle_read_and_reopen(
+        #[values(false, true)] bond: bool,
+    ) {
+        let (_dir, adapter, cache, _, config) =
+            fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
+        let cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Day,
+            OrderSide::Buy,
+        );
+        let client = adapter.id;
+        let item = &config.reconciliation.instruments[0];
+        let owner = adapter.owner().unwrap().lock().await;
+        assert!(adapter.owner().unwrap().try_lock().is_err());
+        let writer = owner.journal().admission_writer();
+        adapter
+            .admission_writer
+            .retain_admission(&cache.borrow(), client, &cmd, item)
+            .unwrap();
+        assert!(
+            writer
+                .retain_admission(&cache.borrow(), client, &cmd, item)
+                .is_err()
+        );
+        assert!(owner.journal().pending().is_empty());
+        drop(owner);
+        drop(adapter);
+        assert!(
+            writer
+                .retain_admission(&cache.borrow(), client, &cmd, item)
+                .is_err()
+        );
+        let reopened =
+            OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
+        let receipts = reopened.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].id, cmd.client_order_id);
+        assert!(reopened.pending().is_empty());
     }
 
     #[rstest::rstest]
