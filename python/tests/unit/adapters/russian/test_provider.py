@@ -4087,6 +4087,11 @@ def test_production_provider_separates_inventory_and_order_scope(tmp_path: Path)
         configure(*args, [second], profile, max_age_ns=0)
     with pytest.raises(ValueError, match="invalid production reconciliation budget"):
         configure(*args, [first], profile, max_age_ns=0)
+
+    for fields in [{"strategy_id": "EXTERNAL"}, {"day_start_secs": 0}, {"day_start_secs": 75601}]:
+        invalid = json.dumps(json.loads(profile) | fields)
+        with pytest.raises(ValueError, match="invalid production cash risk scope"):
+            configure(*args, [first], invalid, max_age_ns=0)
     with pytest.raises(ValueError, match="timeout outside"):
         configure(*args, [second], timeout_secs=0)
     with pytest.raises(ValueError, match="invalid API token"):
@@ -8154,6 +8159,10 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
             json.dumps(limits | {"profile": profile | {"broker_account": "other"}}),
         )
 
+    for fields in [{"strategy_id": "EXTERNAL"}, {"day_start_secs": 0}]:
+        with pytest.raises(ValueError, match="routing"):
+            config.with_derivative_risk(json.dumps(limits | {"profile": profile | fields}))
+
     if family == "option":
         with pytest.raises(ValueError, match="position limits"):
             config.with_derivative_risk(json.dumps(limits | {"max_short_units": {instrument: lot}}))
@@ -8859,6 +8868,10 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     original = path.read_bytes()
     with pytest.raises(RuntimeError, match="verified opening history missing"):
         config.retained_order_status_reports(include_opening=True)
+    with pytest.raises(RuntimeError, match="verified opening history missing"):
+        config.retained_opening_order_coverage()
+    with pytest.raises(RuntimeError, match="invalid retained order query"):
+        config.retained_opening_order_coverage(start_ns=20, end_ns=10)
     assert config.retained_order_status_reports(open_only=True, include_opening=True) == []
     assert config.retained_order_status_reports() == []
     assert config.retained_fill_reports() == []

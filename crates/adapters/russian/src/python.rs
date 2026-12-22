@@ -56,7 +56,7 @@ use crate::{
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
-    order_journal::OrderJournal,
+    order_journal::{OpeningOrderCoverage, OrderJournal},
     production_cash::{
         OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
         ProductionOrderPreviewRequest,
@@ -3267,6 +3267,42 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
+/// Native opening reports and venue identifiers with missing limit terms.
+/// Orders missing both terms appear in both identifier lists.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOpeningOrderCoverage",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub struct PyTBankOpeningOrderCoverage {
+    inner: OpeningOrderCoverage,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOpeningOrderCoverage {
+    #[getter]
+    fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    #[getter]
+    fn reports(&self) -> Vec<OrderStatusReport> {
+        self.inner.reports.clone()
+    }
+
+    #[getter]
+    fn missing_time_in_force(&self) -> Vec<VenueOrderId> {
+        self.inner.missing_time_in_force.clone()
+    }
+
+    #[getter]
+    fn missing_limit_price(&self) -> Vec<VenueOrderId> {
+        self.inner.missing_limit_price.clone()
+    }
+}
+
 /// Independent trade and fee evidence for a production cash history.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -4425,6 +4461,31 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
+    /// Inspect opening history without broker I/O. Inclusive bounds select the
+    /// first durable observation. Local submissions are excluded.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None))]
+    fn retained_opening_order_coverage(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<PyTBankOpeningOrderCoverage> {
+        let config = &self.reconciliation;
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        py.detach(|| {
+            OrderJournal::read_opening_order_coverage(
+                &config.journal_path,
+                &config.broker_account,
+                None,
+                &cmd,
+                &config.instruments,
+            )
+            .map(|inner| PyTBankOpeningOrderCoverage { inner })
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read the last durable status of each local order and optionally verified opening orders.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false, *, include_opening=false))]
@@ -4960,6 +5021,31 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Inspect opening history without broker I/O. Inclusive bounds select the
+    /// first durable observation. Local submissions are excluded.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None))]
+    fn retained_opening_order_coverage(
+        &self,
+        py: Python<'_>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<PyTBankOpeningOrderCoverage> {
+        let config = &self.execution.reconciliation;
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        py.detach(|| {
+            OrderJournal::read_opening_order_coverage(
+                &config.journal_path,
+                &config.broker_account,
+                Some(self.execution.instrument),
+                &cmd,
+                &config.instruments,
+            )
+            .map(|inner| PyTBankOpeningOrderCoverage { inner })
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read the last durable status of each local order and optionally verified opening orders.
     /// No broker refresh. Inclusive bounds filter first terminal observations only.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false, *, include_opening=false))]
@@ -5259,6 +5345,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankOpeningOrderCoverage>()?;
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;

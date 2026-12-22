@@ -45,6 +45,7 @@ __all__ = [
     "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
+    "TBankOpeningOrderCoverage",
     "TBankOptionOrderPremium",
     "TBankOrderJournal",
     "TBankOrderPreview",

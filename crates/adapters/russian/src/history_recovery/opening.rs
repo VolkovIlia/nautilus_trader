@@ -152,6 +152,10 @@ impl OpeningTerms {
             },
             "inconsistent terminal opening order status"
         );
+        anyhow::ensure!(
+            state["timeInForce"].is_null() || state["timeInForce"].is_string(),
+            "invalid opening time in force type"
+        );
         let time_in_force = match (
             order.order_type,
             state.get("timeInForce").and_then(Value::as_str),
@@ -205,6 +209,24 @@ impl OpeningTerms {
         verified: &VerifiedInstrument,
         observed_at: UnixNanos,
     ) -> anyhow::Result<OrderStatusReport> {
+        match self.report_evidence(account, execution, order, verified, observed_at)? {
+            OpeningOrderEvidence::Complete(report) => Ok(*report),
+            OpeningOrderEvidence::Incomplete {
+                missing_time_in_force: true,
+                ..
+            } => anyhow::bail!("opening order time in force unavailable or inconsistent"),
+            OpeningOrderEvidence::Incomplete { .. } => anyhow::bail!("opening limit unavailable"),
+        }
+    }
+
+    pub(crate) fn report_evidence(
+        &self,
+        account: AccountId,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        verified: &VerifiedInstrument,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<OpeningOrderEvidence> {
         self.validate(execution, order)?;
         let mapping = &verified.manifest.mapping;
         anyhow::ensure!(
@@ -220,9 +242,6 @@ impl OpeningTerms {
             .confirmed
             .as_ref()
             .context("opening order terms unavailable")?;
-        let tif = state
-            .time_in_force
-            .context("opening order time in force unavailable or inconsistent")?;
         let requested_units = self.requested_units;
         let filled = Self::filled(execution)?;
         let status = if filled == requested_units {
@@ -230,25 +249,11 @@ impl OpeningTerms {
         } else {
             OrderStatus::Canceled
         };
-        let mut report = OrderStatusReport::new(
-            account,
-            mapping.instrument,
-            Some(ClientOrderId::new_checked(&order.request_id)?),
-            order.venue_order_id,
-            Some(execution.side),
-            order.order_type,
-            tif,
-            status,
-            Quantity::from_decimal_dp(Decimal::from(requested_units), mapping.size_precision)?,
-            Quantity::from_decimal_dp(Decimal::from(filled), mapping.size_precision)?,
-            order.placed_at,
-            observed_at,
-            observed_at,
-            None,
-        );
-
-        if order.order_type == OrderType::Limit {
-            let nanos = state.limit_nanos.context("opening limit unavailable")?;
+        let client = ClientOrderId::new_checked(&order.request_id)?;
+        let quantity =
+            Quantity::from_decimal_dp(Decimal::from(requested_units), mapping.size_precision)?;
+        let filled_qty = Quantity::from_decimal_dp(Decimal::from(filled), mapping.size_precision)?;
+        let limit = if let Some(nanos) = state.limit_nanos {
             let quote_nanos = if verified.manifest.family == InstrumentFamily::Currency {
                 let asset = crate::accounts::delivery_asset(verified)?;
                 let nominal = crate::live_instruments::money(
@@ -273,8 +278,46 @@ impl OpeningTerms {
                     "historical derivative limit off tick"
                 );
             }
-            report.price = Some(price);
-        }
-        Ok(report)
+            Some(price)
+        } else {
+            None
+        };
+        let missing_limit_price = order.order_type == OrderType::Limit && limit.is_none();
+        let tif = match state.time_in_force {
+            Some(tif) if !missing_limit_price => tif,
+            _ => {
+                return Ok(OpeningOrderEvidence::Incomplete {
+                    missing_time_in_force: state.time_in_force.is_none(),
+                    missing_limit_price,
+                });
+            }
+        };
+        let mut report = OrderStatusReport::new(
+            account,
+            mapping.instrument,
+            Some(client),
+            order.venue_order_id,
+            Some(execution.side),
+            order.order_type,
+            tif,
+            status,
+            quantity,
+            filled_qty,
+            order.placed_at,
+            observed_at,
+            observed_at,
+            None,
+        );
+
+        report.price = limit;
+        Ok(OpeningOrderEvidence::Complete(Box::new(report)))
     }
+}
+
+pub(crate) enum OpeningOrderEvidence {
+    Complete(Box<OrderStatusReport>),
+    Incomplete {
+        missing_time_in_force: bool,
+        missing_limit_price: bool,
+    },
 }

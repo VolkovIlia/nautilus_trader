@@ -3755,6 +3755,14 @@ terms, including a legacy record, fails the entire offline query. Use
 `opening_order_status_reports` for fresh broker verification. Open-only
 queries exclude opening orders.
 
+For diagnostic reads, `OrderJournal::read_opening_order_coverage` and
+`OrderJournal::retained_opening_order_coverage` separate complete native
+reports from venue IDs missing a time in force or limit price. The Python
+execution configs expose `retained_opening_order_coverage()`. This uses the
+same listing, quantity, price and identity checks as the strict query and
+covers only the selected opening history. Missing fields never authorize
+a new order or change the journal.
+
 ```python
 from nautilus_trader.live import LiveExecutionEngineConfig
 

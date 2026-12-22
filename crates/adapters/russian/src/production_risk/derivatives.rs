@@ -49,11 +49,8 @@ impl ProductionDerivativeRisk {
     ) -> anyhow::Result<()> {
         let profile = &self.profile;
         anyhow::ensure!(
-            account == profile.broker_account
+            profile.valid_scope(account)
                 && strategy == profile.strategy_id
-                && !profile.limits.is_empty()
-                && profile.opening_equity_rub_nanos > profile.max_daily_loss_rub_nanos
-                && profile.max_daily_loss_rub_nanos > 0
                 && self.max_batch_debit_rub_nanos > 0
                 && self.min_free_rub_nanos >= 0
                 && self

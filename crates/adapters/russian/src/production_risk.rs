@@ -263,6 +263,21 @@ impl ProductionAdmissionRisk {
 }
 
 impl ProductionCashRisk {
+    // A profile may be prepared in advance. Check the actual clock at admission.
+    fn valid_day_start(&self) -> bool {
+        self.day_start_secs % 86_400 == 21 * 3600
+            && self.day_start_secs.checked_mul(1_000_000_000).is_some()
+    }
+
+    pub(crate) fn valid_scope(&self, account: &str) -> bool {
+        self.broker_account == account
+            && !self.strategy_id.is_external()
+            && self.valid_day_start()
+            && self.max_daily_loss_rub_nanos > 0
+            && self.opening_equity_rub_nanos > self.max_daily_loss_rub_nanos
+            && !self.limits.is_empty()
+    }
+
     // Keep spendable cash, marks and the original broker observation unchanged.
     // Only the daily drawdown calculation excludes external capital movements.
     pub(crate) fn performance_snapshot<'a>(
@@ -328,7 +343,7 @@ impl ProductionCashRisk {
     pub(crate) fn check_day(&self, at: UnixNanos) -> anyhow::Result<()> {
         let start = self.day_start_secs;
         anyhow::ensure!(
-            start % 86_400 == 21 * 3600
+            self.valid_day_start()
                 && (at.as_u64() / 1_000_000_000)
                     .checked_sub(start)
                     .is_some_and(|elapsed| elapsed < 86_400),
@@ -349,7 +364,7 @@ impl ProductionCashRisk {
         self.check_day(now)?;
         anyhow::ensure!(
             self.strategy_id == strategy
-                && self.broker_account == order.account()
+                && self.valid_scope(order.account())
                 && snapshot.account == self.broker_account,
             "production risk profile routing mismatch"
         );

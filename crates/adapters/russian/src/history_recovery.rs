@@ -26,6 +26,7 @@ use nautilus_model::{
     reports::{ExecutionFillFact, FillCommission, FillReport, OrderStatusReport},
     types::{Currency, Money as NativeMoney, Price, Quantity},
 };
+pub(crate) use opening::OpeningOrderEvidence;
 use opening::OpeningTerms;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -2423,6 +2424,13 @@ mod tests {
         state["orderType"] = json!("ORDER_TYPE_LIMIT");
         state["initialSecurityPrice"] = money(11);
         assert!(read(&state, 20).is_err());
+        state["timeInForce"] = json!(false);
+        assert!(
+            read(&state, 20)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid opening time in force type")
+        );
         state["timeInForce"] = json!("TIME_IN_FORCE_FILL_OR_KILL");
         assert!(read(&state, 20).is_err());
         state["timeInForce"] = json!("TIME_IN_FORCE_FILL_AND_KILL");
@@ -2918,6 +2926,93 @@ mod tests {
         assert!(scope.replay(end, rows).is_err());
     }
 
+    fn check_missing_opening_terms(
+        scope: &ContractHistory<'_>,
+        state: &Value,
+        end: UnixNanos,
+        capture: impl Fn(&Value) -> ReconciledSpotHistory,
+    ) {
+        use nautilus_common::messages::execution::GenerateOrderStatusReports;
+
+        use crate::order_journal::OrderJournal;
+
+        let id = scope.instruments[0].manifest.mapping.instrument;
+
+        for (missing_tif, missing_price) in
+            [(true, false), (false, true), (true, true), (false, false)]
+        {
+            let mut partial = state.clone();
+            if missing_tif {
+                partial["timeInForce"] = json!("TIME_IN_FORCE_UNSPECIFIED");
+            }
+
+            if missing_price {
+                partial
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("initialSecurityPrice");
+            }
+            let history = capture(&partial);
+            let venue = history.orders["buy"].venue_order_id;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("opening.journal");
+            let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+            journal.retain_rest_spot_baseline(history).unwrap();
+            drop(journal);
+            let original = std::fs::read(&path).unwrap();
+            let mut query = GenerateOrderStatusReports::new(
+                UUID4::new(),
+                end,
+                false,
+                Some(id),
+                Some(end),
+                Some(end),
+                None,
+                None,
+            );
+            let read = |cmd: &GenerateOrderStatusReports, items: &[VerifiedInstrument]| {
+                OrderJournal::read_opening_order_coverage(&path, "account", Some(id), cmd, items)
+            };
+            let coverage = read(&query, scope.instruments).unwrap();
+            let complete = !missing_tif && !missing_price;
+            assert_eq!(coverage.is_complete(), complete);
+            assert_eq!(coverage.reports.len(), usize::from(complete));
+            assert_eq!(
+                coverage.missing_time_in_force,
+                vec![venue; usize::from(missing_tif)]
+            );
+            assert_eq!(
+                coverage.missing_limit_price,
+                vec![venue; usize::from(missing_price)]
+            );
+            assert_eq!(
+                OrderJournal::read_order_status_reports_with_opening(
+                    &path,
+                    "account",
+                    Some(id),
+                    &query,
+                    scope.instruments
+                )
+                .is_ok(),
+                complete
+            );
+            let mut wrong = scope.instruments[0].clone();
+            wrong.manifest.mapping.uid.push('2');
+            assert!(read(&query, &[wrong]).is_err());
+
+            if !missing_price {
+                let mut off_tick = scope.instruments[0].clone();
+                off_tick.min_price_increment = Decimal::from(3);
+                assert!(read(&query, &[off_tick]).is_err());
+            }
+            query.start = None;
+            query.end = Some((end.as_u64() - 1).into());
+            let excluded = read(&query, scope.instruments).unwrap();
+            assert!(excluded.is_complete() && excluded.reports.is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
     fn check_opening_status_restart(
         scope: &ContractHistory<'_>,
         rows: &[Value],
@@ -2947,6 +3042,7 @@ mod tests {
             history
         };
         let history = capture(&state);
+        check_missing_opening_terms(scope, &state, end, capture);
         let mut inconsistent = history.clone();
         inconsistent.executions[0]
             .opening

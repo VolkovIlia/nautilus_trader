@@ -3649,10 +3649,7 @@ fn validate_cash_profile(
     risk: &ProductionCashRisk,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
-        account == risk.broker_account
-            && risk.max_daily_loss_rub_nanos > 0
-            && risk.opening_equity_rub_nanos > risk.max_daily_loss_rub_nanos
-            && !risk.limits.is_empty()
+        risk.valid_scope(account)
             && risk.limits.iter().all(|(id, limit)| allowed.contains(id)
                 && limit.max_order_units > 0
                 && limit.max_position_units > 0),
@@ -5577,6 +5574,20 @@ mod tests {
             .into(),
         };
         validate_production_scope(&inventory, "account", &[id], Some(&profile)).unwrap();
+        for day in [
+            0,
+            75601,
+            (u64::MAX / 1_000_000_000 / 86_400 + 1) * 86_400 + 75600,
+        ] {
+            let mut invalid = profile.clone();
+            invalid.day_start_secs = day;
+            assert!(
+                validate_production_scope(&inventory, "account", &[id], Some(&invalid)).is_err()
+            );
+        }
+        let mut external = profile.clone();
+        external.strategy_id = StrategyId::from("EXTERNAL");
+        assert!(validate_production_scope(&inventory, "account", &[id], Some(&external)).is_err());
         let mut delivery = inventory.clone();
         delivery[0].family = InstrumentFamily::Currency;
         validate_production_scope(&delivery, "account", &[id], None).unwrap();

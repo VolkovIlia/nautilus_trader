@@ -527,6 +527,24 @@ a default. Use `opening_order_status_report(venue_order_id)` for a specific
 order or filter `retained_order_status_reports` by instrument. Fill queries
 remain available across the whole account.
 
+After the node releases its journal, inspect the verified opening orders
+on either a sandbox or production configuration without a broker request.
+
+```python
+coverage = execution_config.retained_opening_order_coverage()
+for report in coverage.reports:
+    print(report.venue_order_id, report.order_status)
+if not coverage.is_complete:
+    print("Missing time in force", coverage.missing_time_in_force)
+    print("Missing limit price", coverage.missing_limit_price)
+```
+
+Each list contains venue order IDs. An order can lack both fields. The
+optional `instrument_id`, `start_ns` and `end_ns` arguments restrict the
+result to one listing or an inclusive window around the first durable
+observation. An empty selection is complete. Local submissions are excluded.
+Conflicting evidence and unverified legacy records still raise errors.
+
 For a stopped production node, compare the same tasks with all native
 `FillReport` records in the execution journal, including opening trades.
 

@@ -40,8 +40,8 @@ use crate::{
     financial_stream::{FinancialObservation, FinancialPayload},
     history_recovery::{
         BondCouponPosting, CashTransferPosting, ContractCashUpdate, DividendPosting,
-        HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
-        opening_request_key,
+        HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, OpeningOrderEvidence,
+        ReconciledSpotHistory, opening_request_key,
     },
     market::MarketMapping,
     orders::{
@@ -51,6 +51,23 @@ use crate::{
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
+
+/// Terminal orders from the verified opening history, excluding local submissions.
+/// A limit order missing both terms appears in both lists and never in reports.
+#[derive(Debug, Default)]
+pub struct OpeningOrderCoverage {
+    pub reports: Vec<OrderStatusReport>,
+    pub missing_time_in_force: Vec<VenueOrderId>,
+    pub missing_limit_price: Vec<VenueOrderId>,
+}
+
+impl OpeningOrderCoverage {
+    /// Whether all orders in the selected scope have complete native reports.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.missing_time_in_force.is_empty() && self.missing_limit_price.is_empty()
+    }
+}
 
 const VERSION: u32 = 2;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -1591,6 +1608,47 @@ impl OrderJournal {
         if cmd.open_only {
             return Ok(reports);
         }
+        let coverage = self.retained_opening_order_coverage(cmd, instruments)?;
+        anyhow::ensure!(
+            coverage.missing_time_in_force.is_empty(),
+            "opening order time in force unavailable or inconsistent"
+        );
+        anyhow::ensure!(
+            coverage.missing_limit_price.is_empty(),
+            "opening limit unavailable"
+        );
+        reports.extend(coverage.reports);
+        reports
+            .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
+        Ok(reports)
+    }
+
+    /// Reopen the scoped journal and inspect terminal opening orders without broker I/O.
+    ///
+    /// # Errors
+    /// Returns an error if journal ownership, inventory, query or evidence is invalid.
+    pub fn read_opening_order_coverage(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateOrderStatusReports,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<OpeningOrderCoverage> {
+        Self::read_scoped(path, account, production_instrument)?
+            .retained_opening_order_coverage(cmd, instruments)
+    }
+
+    /// Inspect opening orders at their first durable observation. Only missing
+    /// limit terms can be separated from the complete native reports.
+    ///
+    /// # Errors
+    /// Returns an error if the query is unsupported or evidence is legacy or conflicting.
+    pub fn retained_opening_order_coverage(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<OpeningOrderCoverage> {
+        let mut coverage = OpeningOrderCoverage::default();
         let (at, selected) = self.opening_order_scope(cmd)?;
         let ids = crate::execution_client::reconciliation_ids(
             instruments.iter().map(|item| &item.manifest),
@@ -1620,11 +1678,29 @@ impl OrderJournal {
                 .orders
                 .get(&execution.operation_id)
                 .context("missing opening order")?;
-            reports.push(terms.report(account, execution, order, item, at)?);
+
+            match terms.report_evidence(account, execution, order, item, at)? {
+                OpeningOrderEvidence::Complete(report) => coverage.reports.push(*report),
+                OpeningOrderEvidence::Incomplete {
+                    missing_time_in_force,
+                    missing_limit_price,
+                } => {
+                    if missing_time_in_force {
+                        coverage.missing_time_in_force.push(order.venue_order_id);
+                    }
+
+                    if missing_limit_price {
+                        coverage.missing_limit_price.push(order.venue_order_id);
+                    }
+                }
+            }
         }
-        reports
+        coverage
+            .reports
             .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
-        Ok(reports)
+        coverage.missing_time_in_force.sort_unstable();
+        coverage.missing_limit_price.sort_unstable();
+        Ok(coverage)
     }
 
     /// Reads locally reconciled fills without a broker connection.

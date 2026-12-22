@@ -34,6 +34,7 @@ __all__ = [
     "TBankFuturesOrderMargin",
     "TBankHistoryClient",
     "TBankInstrumentProvider",
+    "TBankOpeningOrderCoverage",
     "TBankOptionOrderPremium",
     "TBankOrderJournal",
     "TBankOrderPreview",
@@ -743,6 +744,17 @@ class TBankInstrumentProvider:
     ]: ...
 
 @typing.final
+class TBankOpeningOrderCoverage:
+    @property
+    def is_complete(self) -> bool: ...
+    @property
+    def reports(self) -> list[model.OrderStatusReport]: ...
+    @property
+    def missing_time_in_force(self) -> list[model.VenueOrderId]: ...
+    @property
+    def missing_limit_price(self) -> list[model.VenueOrderId]: ...
+
+@typing.final
 class TBankOptionOrderPremium:
     @property
     def contract_premium(self) -> model.Money: ...
@@ -883,6 +895,12 @@ class TBankProductionExecutionClientConfig:
         start_ns: int | None = None,
         end_ns: int | None = None,
     ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
+    def retained_opening_order_coverage(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> TBankOpeningOrderCoverage: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
@@ -1090,6 +1108,12 @@ class TBankSandboxExecutionClientConfig:
         start_ns: int | None = None,
         end_ns: int | None = None,
     ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
+    def retained_opening_order_coverage(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> TBankOpeningOrderCoverage: ...
     def retained_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
