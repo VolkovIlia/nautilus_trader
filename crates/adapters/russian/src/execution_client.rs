@@ -19,7 +19,7 @@ use nautilus_common::{
     cache::{CacheView, ExecutionStreamCheck, OrderReleaseCheck},
     clients::{
         ClientConnectionIssue, ExecutionClient, ExecutionStartupAccount, PrivateStreamStage,
-        RetainedExecutionRecovery,
+        RetainedExecutionRecovery, UndispatchedOrderList,
     },
     clock::Clock,
     factories::{ClientConfig, ExecutionClientFactory},
@@ -2533,6 +2533,27 @@ impl ExecutionClient for TBankReconciliationClient {
             orders.push((row.id, row.init));
         }
         Ok(orders)
+    }
+
+    fn retained_undispatched_lists(&self) -> anyhow::Result<Vec<UndispatchedOrderList>> {
+        let owner = self.owner()?.try_lock()?;
+        if !owner.journal().has_pending_list_members()? {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            !self.startup_verified.load(Ordering::Acquire) && self.tasks.is_empty(),
+            "list recovery requires startup"
+        );
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("original execution cache required")?;
+        owner.journal().undispatched_lists(
+            &*mode.cache.try_borrow()?,
+            self.id,
+            mode.trader,
+            &self.instruments,
+        )
     }
 
     fn retained_undispatched_list_members(

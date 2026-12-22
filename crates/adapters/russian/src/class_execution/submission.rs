@@ -534,6 +534,15 @@ impl ClassExecutionClient {
                 selected.verified.manifest.family,
             )?;
         }
+
+        if list {
+            self.owner()?.try_lock()?.journal().retain_list_admission(
+                &cache,
+                self.id,
+                &commands,
+                selected.verified.manifest.family,
+            )?;
+        }
         drop(cache);
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         let command = Arc::new(command);
@@ -2235,6 +2244,111 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[rstest::rstest]
+    fn class_list_admission_rejects_reordering_and_incomplete_tail(
+        #[values(false, true)] bond: bool,
+        #[values(false, true)] dispatch_head: bool,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::orders::{BrokerOrderObservation, BrokerOrderStatus};
+
+        let (_dir, adapter, cache, cmd, config) =
+            fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let legs = adapter.list_commands(&cmd).unwrap();
+        drop(adapter);
+        let mut item = config.reconciliation.instruments[0].clone();
+        item.observed_at = 10.into();
+        let mut journal =
+            OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
+        journal
+            .retain_list_admission(&cache.borrow(), client, &legs, item.manifest.family)
+            .unwrap();
+        let prepare = |leg: &SubmitOrder| {
+            let mut intent = PreparedOrder::prepare(
+                "account",
+                leg.command_id,
+                leg.client_order_id,
+                &item,
+                &config.terms[0],
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                Decimal::from(2),
+                Some(Decimal::from(100)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            intent.initial_submission_event(leg, account, None, 12.into());
+            intent
+        };
+        assert!(journal.admit_submit(prepare(&legs[1])).is_err());
+        let mut intent = prepare(&legs[0]);
+        assert!(journal.admit_submit(intent.clone()).is_err());
+        assert!(journal.requests().is_empty());
+        let mut reports = Vec::new();
+
+        if dispatch_head {
+            let tail = &legs[1];
+            intent.list_tail.push((
+                tail.client_order_id,
+                tail.order_init.event_id,
+                tail.command_id,
+            ));
+            let observation = BrokerOrderObservation {
+                request_id: intent.request_id(),
+                venue_order_id: "venue-first".into(),
+                status: BrokerOrderStatus::New,
+                lots_requested: 2,
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(13.into()),
+            };
+            reports.push(reports::order_report(account, &intent, &observation).unwrap());
+            journal.admit_submit(intent).unwrap();
+            journal.observe(observation).unwrap();
+        }
+        drop(journal);
+        let mut clock = VirtualClock::new();
+        clock.advance_time(15.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let adapter = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, &[])
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+            let cache = cache.borrow();
+            let first = cache.try_order_owned(&legs[0].client_order_id).unwrap();
+            let second = cache.try_order_owned(&legs[1].client_order_id).unwrap();
+            assert_eq!(
+                first.status(),
+                if dispatch_head {
+                    OrderStatus::Accepted
+                } else {
+                    OrderStatus::Denied
+                }
+            );
+            assert_eq!(second.status(), OrderStatus::Denied);
+            assert_eq!(second.events_ref().len(), 2);
+        }
     }
 
     #[rstest::rstest]

@@ -15,6 +15,7 @@ use std::{
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
+    clients::UndispatchedOrderList,
     messages::execution::{
         GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports, SubmitOrder,
     },
@@ -72,6 +73,10 @@ enum Record {
     QueuedIoc(QueueReceipt),
     QueuedDelivery(QueueReceipt),
     DirectAdmission(QueueReceipt),
+    ListAdmission {
+        command: UUID4,
+        members: Vec<QueueReceipt>,
+    },
     Submit(PreparedOrder),
     ProductionPeerSubmit(PreparedOrder),
     Replace {
@@ -297,6 +302,8 @@ pub(crate) struct QueueReceipt {
     pub delivery: Option<OrderInstruction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     direct: Option<DirectOrder>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    list: Option<OrderListId>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -323,6 +330,7 @@ impl QueueReceipt {
             command: cmd.command_id,
             delivery: None,
             direct: None,
+            list: cmd.order_init.order_list_id,
         }
     }
 
@@ -346,6 +354,7 @@ impl QueueReceipt {
                 && self.trader == trader
                 && cache.client_id(&self.id) == Some(&client)
                 && order.init_id() == self.init
+                && order.order_list_id() == self.list
                 && order.trader_id() == self.trader
                 && order.strategy_id() == self.strategy
                 && order.instrument_id() == self.instrument
@@ -386,16 +395,22 @@ impl QueueReceipt {
             || self
                 .direct
                 .is_some_and(|direct| direct.family == InstrumentFamily::Currency);
+        let event = if let Some(list) = self.list {
+            order
+                .list_submission()
+                .filter(|(id, _)| *id == list)
+                .map(|(_, event)| event)
+        } else {
+            order.direct_submission()
+        };
         anyhow::ensure!(
             order.request_id() == self.command
                 && order.instrument() == self.instrument
                 && order.is_production_delivery() == (production && delivery)
                 && order.instruction() == self.instruction()
-                && order
-                    .direct_submission()
-                    .is_some_and(|event| event.causation_id == Some(self.init)
-                        && event.trader_id == self.trader
-                        && event.strategy_id == self.strategy),
+                && event.is_some_and(|event| event.causation_id == Some(self.init)
+                    && event.trader_id == self.trader
+                    && event.strategy_id == self.strategy),
             "submission conflicts with queued order"
         );
 
@@ -420,6 +435,13 @@ impl QueueReceipt {
     }
 }
 
+// Keep the full admission until every member has an intent. After the
+// first intent, the retained head also proves the undelivered suffix.
+struct AdmittedList {
+    ids: Vec<ClientOrderId>,
+    dispatched: usize,
+}
+
 // The broker task can own the client across network awaits. Serialize only
 // the append and fsync here, preserving one file lock and one size budget.
 struct JournalWriter {
@@ -428,6 +450,7 @@ struct JournalWriter {
     bytes: u64,
     poisoned: bool,
     queue_fenced: bool,
+    lists: HashMap<OrderListId, AdmittedList>,
     queued: HashMap<ClientOrderId, QueueReceipt>,
     submitted: HashSet<ClientOrderId>,
     requests: HashSet<UUID4>,
@@ -436,27 +459,105 @@ struct JournalWriter {
 }
 
 impl JournalWriter {
+    fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.queue_fenced,
+            "execution conflict requires reconciliation"
+        );
+        anyhow::ensure!(
+            !self.submitted.contains(&row.id)
+                && !self.queued.contains_key(&row.id)
+                && row.command != row.init
+                && !self.requests.contains(&row.command)
+                && !self.queued_commands.contains(&row.command)
+                && !self.queued_inits.contains(&row.init),
+            "duplicate queued order identity"
+        );
+        Ok(())
+    }
+
+    fn check_list(&self, command: UUID4, members: &[QueueReceipt]) -> anyhow::Result<()> {
+        let first = members.first().context("empty list admission")?;
+        let list = first.list.context("missing admitted list identity")?;
+        let terms = first.direct.context("missing admitted list terms")?;
+        self.check_unreserved(command)?;
+        anyhow::ensure!(
+            !self.lists.contains_key(&list) && !self.requests.contains(&command),
+            "duplicate list admission"
+        );
+        let mut ids = HashSet::new();
+        let mut events = HashSet::from([command]);
+
+        for row in members {
+            self.check_receipt(row)?;
+            let direct = row.direct.context("missing list member terms")?;
+            anyhow::ensure!(
+                row.list == Some(list)
+                    && row.client == first.client
+                    && row.trader == first.trader
+                    && row.strategy == first.strategy
+                    && row.instrument == first.instrument
+                    && row.delivery.is_none()
+                    && direct.family == terms.family
+                    && direct.side == terms.side
+                    && direct.instruction == OrderInstruction::LimitDay
+                    && direct.position.is_none()
+                    && !direct.reduce_only
+                    && direct.quantity.is_positive()
+                    && direct.price.is_some()
+                    && ids.insert(row.id)
+                    && events.insert(row.init)
+                    && events.insert(row.command),
+                "inconsistent admitted list member"
+            );
+        }
+        Ok(())
+    }
+
     fn check(&self, record: &Record) -> anyhow::Result<()> {
         match record {
+            Record::ListAdmission { command, members } => self.check_list(*command, members)?,
             Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
-                anyhow::ensure!(
-                    !self.queue_fenced,
-                    "execution conflict requires reconciliation"
-                );
-                anyhow::ensure!(
-                    !self.submitted.contains(&row.id)
-                        && !self.queued.contains_key(&row.id)
-                        && row.command != row.init
-                        && !self.requests.contains(&row.command)
-                        && !self.queued_commands.contains(&row.command)
-                        && !self.queued_inits.contains(&row.init),
-                    "duplicate queued order identity"
-                );
+                anyhow::ensure!(row.list.is_none(), "unexpected list on standalone receipt");
+                self.check_receipt(row)?;
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
                 if let Some(row) = self.queued.get(&order.client_order_id()) {
                     row.verify_submission(order, self.production)?;
+                    if let Some(list) = row.list {
+                        let group = self.lists.get(&list).context("missing list admission")?;
+                        anyhow::ensure!(
+                            group.ids.get(group.dispatched) == Some(&row.id),
+                            "out-of-order list dispatch"
+                        );
+
+                        if group.dispatched == 0 {
+                            anyhow::ensure!(
+                                group.ids.len() == order.list_tail.len() + 1
+                                    && group.ids.iter().skip(1).zip(&order.list_tail).all(
+                                        |(id, retained)| {
+                                            self.queued.get(id).is_some_and(|member| {
+                                                *retained
+                                                    == (member.id, member.init, member.command)
+                                            })
+                                        }
+                                    ),
+                                "list submission differs from admitted tail"
+                            );
+                        } else {
+                            anyhow::ensure!(
+                                order.list_tail.is_empty(),
+                                "unexpected nested list tail"
+                            );
+                        }
+                    }
                 } else {
+                    anyhow::ensure!(
+                        order
+                            .list_submission()
+                            .is_none_or(|(id, _)| !self.lists.contains_key(&id)),
+                        "order outside admitted list"
+                    );
                     self.check_unreserved(order.request_id())?;
                 }
             }
@@ -481,16 +582,42 @@ impl JournalWriter {
         Ok(())
     }
 
+    fn track_receipt(&mut self, row: &QueueReceipt) {
+        self.queued.insert(row.id, *row);
+        self.queued_commands.insert(row.command);
+        self.queued_inits.insert(row.init);
+    }
+
     fn track(&mut self, record: &Record) {
         match record {
             Record::ExecutionConflict(_) => self.queue_fenced = true,
             Record::QueuedIoc(row) | Record::QueuedDelivery(row) | Record::DirectAdmission(row) => {
-                self.queued.insert(row.id, *row);
-                self.queued_commands.insert(row.command);
-                self.queued_inits.insert(row.init);
+                self.track_receipt(row);
+            }
+            Record::ListAdmission { command, members } => {
+                self.queued_commands.insert(*command);
+                let list = members[0].list.expect("validated list admission");
+                self.lists.insert(
+                    list,
+                    AdmittedList {
+                        ids: members.iter().map(|row| row.id).collect(),
+                        dispatched: 0,
+                    },
+                );
+
+                for member in members {
+                    self.track_receipt(member);
+                }
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
-                self.queued.remove(&order.client_order_id());
+                if let Some(list) = self
+                    .queued
+                    .remove(&order.client_order_id())
+                    .and_then(|row| row.list)
+                {
+                    let group = self.lists.get_mut(&list).expect("validated list dispatch");
+                    group.dispatched += 1;
+                }
                 self.submitted.insert(order.client_order_id());
                 self.requests.insert(order.request_id());
             }
@@ -657,6 +784,7 @@ impl OrderJournal {
                 bytes: 0,
                 poisoned: false,
                 queue_fenced: false,
+                lists: HashMap::new(),
                 queued: HashMap::new(),
                 submitted: HashSet::new(),
                 requests: HashSet::new(),
@@ -3477,6 +3605,7 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
+            Record::ListAdmission { .. } => self.require_consistent_executions()?,
             Record::DirectAdmission(receipt) => {
                 self.require_consistent_executions()?;
                 let direct = receipt.direct.context("missing original order terms")?;
@@ -4315,7 +4444,8 @@ impl OrderJournal {
             Record::Header { .. }
             | Record::QueuedIoc(_)
             | Record::QueuedDelivery(_)
-            | Record::DirectAdmission(_) => {}
+            | Record::DirectAdmission(_)
+            | Record::ListAdmission { .. } => {}
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
             }
@@ -4583,8 +4713,57 @@ impl OrderJournal {
         self.poisoned || self.writer.lock().map_or(true, |writer| writer.poisoned)
     }
 
-    // Capture the original cache route, before normalization of the broker
-    // request can hide a native reduction or explicit netting target.
+    // The full independent list must be durable before its worker starts.
+    pub(crate) fn retain_list_admission(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        commands: &[SubmitOrder],
+        family: InstrumentFamily,
+    ) -> anyhow::Result<()> {
+        let command = commands
+            .first()
+            .and_then(|cmd| cmd.causation_id)
+            .context("missing parent list command")?;
+        let list = commands
+            .first()
+            .and_then(|cmd| cmd.order_init.order_list_id)
+            .context("missing list identity")?;
+        let stored = cache.try_order_list(&list)?;
+        anyhow::ensure!(
+            stored
+                .client_order_ids
+                .iter()
+                .copied()
+                .eq(commands.iter().map(|cmd| cmd.client_order_id)),
+            "admission differs from cached list"
+        );
+        let mut members = Vec::with_capacity(commands.len());
+
+        for cmd in commands {
+            anyhow::ensure!(
+                cmd.causation_id == Some(command),
+                "mixed list command identities"
+            );
+            crate::order_list::check_leg(cache, client, cmd)?;
+            let mut receipt = QueueReceipt::new(client, cmd);
+            receipt.direct = Some(DirectOrder {
+                family,
+                instruction: OrderInstruction::LimitDay,
+                side: cmd.order_init.order_side,
+                quantity: cmd.order_init.quantity,
+                price: cmd.order_init.price,
+                position: None,
+                reduce_only: false,
+            });
+            members.push(receipt);
+        }
+        let record = Record::ListAdmission { command, members };
+        self.validate(&record)?;
+        self.append(&record)?;
+        Ok(())
+    }
+
     pub(crate) fn retain_admission(
         &self,
         cache: &Cache,
@@ -4645,9 +4824,61 @@ impl OrderJournal {
                     && !self.clients.contains_key(&receipt.id),
                 "ambiguous queued order dispatch"
             );
-            pending.push(*receipt);
+
+            if receipt.list.is_none() {
+                pending.push(*receipt);
+            }
         }
         pending.sort_by_key(|row| row.id);
+        Ok(pending)
+    }
+
+    pub(crate) fn has_pending_list_members(&self) -> anyhow::Result<bool> {
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        Ok(writer
+            .lists
+            .values()
+            .any(|group| group.dispatched < group.ids.len()))
+    }
+
+    pub(crate) fn undispatched_lists(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        trader: TraderId,
+        instruments: &[crate::provider::VerifiedInstrument],
+    ) -> anyhow::Result<Vec<UndispatchedOrderList>> {
+        self.require_consistent_executions()?;
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let mut pending = Vec::new();
+
+        for (&id, group) in &writer.lists {
+            if group.dispatched == group.ids.len() {
+                continue;
+            }
+            let mut members = Vec::new();
+
+            for key in &group.ids[group.dispatched..] {
+                let row = writer
+                    .queued
+                    .get(key)
+                    .context("missing admitted list member")?;
+                row.verify_native(cache, client, trader, instruments)?;
+                members.push((row.id, row.init));
+            }
+
+            // After the first dispatch its broker report drives tail recovery.
+            if group.dispatched == 0 {
+                pending.push(UndispatchedOrderList { id, members });
+            }
+        }
+        pending.sort_by_key(|list| list.id);
         Ok(pending)
     }
 

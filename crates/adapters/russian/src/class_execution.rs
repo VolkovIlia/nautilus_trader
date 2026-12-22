@@ -13,7 +13,9 @@ use async_trait::async_trait;
 pub(crate) use derivative::ObserverOrderQuery;
 use nautilus_common::{
     cache::{Cache, CacheView},
-    clients::{ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery},
+    clients::{
+        ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery, UndispatchedOrderList,
+    },
     clock::Clock,
     live::{runner::try_get_exec_event_sender, sender::EventSender},
     messages::{
@@ -1916,6 +1918,24 @@ impl ExecutionClient for ClassExecutionClient {
             orders.push((row.id, row.init));
         }
         Ok(orders)
+    }
+
+    fn retained_undispatched_lists(&self) -> anyhow::Result<Vec<UndispatchedOrderList>> {
+        let owner = self.owner()?.try_lock()?;
+        if !owner.journal().has_pending_list_members()? {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            self.admission.state() == ClassAdmission::Offline,
+            "list recovery requires startup"
+        );
+        let _command = reserve_command(&self.commands)?;
+        owner.journal().undispatched_lists(
+            &*self.cache.try_borrow()?,
+            self.id,
+            self.trader,
+            self.scope.instruments(),
+        )
     }
 
     fn retained_undispatched_list_members(

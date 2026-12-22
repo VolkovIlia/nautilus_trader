@@ -187,6 +187,15 @@ impl TBankReconciliationClient {
                 instruments[instrument_index].manifest.family,
             )?;
         }
+
+        if list {
+            inner.try_lock()?.journal().retain_list_admission(
+                &*mode.cache.try_borrow()?,
+                self.id,
+                &commands,
+                instruments[instrument_index].manifest.family,
+            )?;
+        }
         let cancel = self.tasks.cancellation_token();
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         *self.submissions.borrow_mut() = commands.iter().map(Arc::downgrade).collect();
@@ -800,6 +809,151 @@ mod tests {
                 .unwrap();
         assert!(reopened.undispatched_queue().unwrap().is_empty());
         assert_eq!(reopened.pending(), vec![cmd.command_id]);
+    }
+
+    #[rstest::rstest]
+    fn list_admission_recovery_preflights_every_member(
+        #[values(false, true)] production: bool,
+        #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
+        #[values("complete", "events", "missing", "changed", "extra")] scenario: &str,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+        };
+
+        let (mut verified, terms) = fixture();
+        verified.manifest.family = family;
+        let client = ClientId::from("TBANK");
+        let (original, cmd) = crate::order_list::tests::cash_pair(client, terms.instrument);
+        let legs = crate::order_list::list_commands(
+            &original,
+            Environment::Sandbox,
+            client,
+            cmd.trader_id,
+            terms.instrument,
+            &cmd,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.jsonl");
+        let journal = recovery::tests::working_journal(&path, production);
+        let mut reversed = legs.clone();
+        reversed.reverse();
+        for invalid in [&legs[..1], reversed.as_slice()] {
+            assert!(
+                journal
+                    .retain_list_admission(&original, client, invalid, family)
+                    .is_err()
+            );
+        }
+        let mut mixed = legs.clone();
+        mixed[1].causation_id = Some(UUID4::new());
+        assert!(
+            journal
+                .retain_list_admission(&original, client, &mixed, family)
+                .is_err()
+        );
+        assert!(!journal.has_pending_list_members().unwrap());
+        journal
+            .retain_list_admission(&original, client, &legs, family)
+            .unwrap();
+        assert!(
+            journal
+                .retain_list_admission(&original, client, &legs, family)
+                .is_err()
+        );
+        assert!(journal.requests().is_empty());
+        assert!(journal.undispatched_queue().unwrap().is_empty());
+        drop(journal);
+
+        let mut cache = Cache::default();
+
+        for (index, leg) in legs.iter().enumerate() {
+            if index == 1 && scenario == "missing" {
+                continue;
+            }
+            let order = if index == 1 && scenario == "changed" {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(terms.instrument)
+                    .trader_id(leg.trader_id)
+                    .client_order_id(leg.client_order_id)
+                    .init_id(leg.order_init.event_id)
+                    .order_list_id(cmd.order_list.id)
+                    .side(OrderSide::Buy)
+                    .time_in_force(TimeInForce::Day)
+                    .quantity(Quantity::from(20))
+                    .price(Price::from("100.30"))
+                    .build()
+            } else {
+                original.try_order_owned(&leg.client_order_id).unwrap()
+            };
+            cache.add_order(order, None, Some(client), true).unwrap();
+        }
+
+        if scenario == "complete" {
+            cache.add_order_list(cmd.order_list.clone()).unwrap();
+        }
+
+        if scenario == "extra" {
+            let extra = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(terms.instrument)
+                .trader_id(cmd.trader_id)
+                .client_order_id(ClientOrderId::from("extra"))
+                .order_list_id(cmd.order_list.id)
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.25"))
+                .build();
+            cache.add_order(extra, None, Some(client), true).unwrap();
+        }
+        let cache = Rc::new(RefCell::new(cache));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![verified],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+        };
+        let owner =
+            recovery::tests::reopen_with_limits(&path, production, cmd.strategy_id, 3, 3, 60);
+        let adapter = TBankReconciliationClient::from_owner(client, &config.reconciliation, owner)
+            .unwrap()
+            .with_sandbox(
+                &config,
+                cmd.trader_id,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+            )
+            .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+        let valid = matches!(scenario, "complete" | "events");
+
+        for _ in 0..2 {
+            let result = engine.recover_retained_order_terminal(client, &[]);
+            assert_eq!(result.is_ok(), valid, "{result:?}");
+            for order in cache.borrow().orders(None, None, None, None, None) {
+                if valid {
+                    assert_eq!(order.status(), OrderStatus::Denied);
+                    assert_eq!(order.events_ref().len(), 2);
+                    let OrderEventAny::Denied(event) = order.events_ref()[1] else {
+                        panic!("expected local denial");
+                    };
+                    assert_eq!(event.causation_id, Some(order.init_id()));
+                } else {
+                    assert_eq!(order.status(), OrderStatus::Initialized);
+                    assert_eq!(order.events_ref().len(), 1);
+                }
+            }
+        }
     }
 
     #[rstest::rstest]

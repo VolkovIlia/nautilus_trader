@@ -2302,6 +2302,72 @@ impl ExecutionEngine {
                 }
             }
 
+            let mut local_lists = HashSet::new();
+
+            for list in client.client.retained_undispatched_lists()? {
+                let (head, _) = list
+                    .members
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("empty retained order list {}", list.id))?;
+                let first = cache.try_order_owned(head)?;
+                anyhow::ensure!(
+                    local_lists.insert(list.id)
+                        && first.order_list_id() == Some(list.id)
+                        && client.handles_order_venue(first.instrument_id().venue),
+                    "conflicting retained list identity {}",
+                    list.id
+                );
+
+                // A persistent cache can restore the individual initialization
+                // events without a separate OrderList object.
+                if let Some(stored) = cache.order_list(&list.id) {
+                    anyhow::ensure!(
+                        stored.instrument_id == first.instrument_id()
+                            && stored.strategy_id == first.strategy_id()
+                            && stored
+                                .client_order_ids
+                                .iter()
+                                .copied()
+                                .eq(list.members.iter().map(|(id, _)| *id)),
+                        "native list {} differs from retained membership",
+                        list.id
+                    );
+                }
+
+                for (id, init) in list.members {
+                    anyhow::ensure!(
+                        !by_order.contains_key(&id) && undispatched.insert(id),
+                        "conflicting dispatch evidence for list order {id}"
+                    );
+
+                    if let Some(event) = Self::plan_undispatched_order(
+                        &cache,
+                        client_id,
+                        Some(&first),
+                        id,
+                        init,
+                        ts_now,
+                    )? {
+                        planned.push((id, OrderStatus::Denied, event));
+                    }
+                }
+            }
+
+            if !local_lists.is_empty() {
+                for order in cache.orders(None, None, None, None, None) {
+                    if order
+                        .order_list_id()
+                        .is_some_and(|id| local_lists.contains(&id))
+                        && cache.client_id(&order.client_order_id()) == Some(&client_id)
+                    {
+                        anyhow::ensure!(
+                            undispatched.contains(&order.client_order_id()),
+                            "native order missing from retained list"
+                        );
+                    }
+                }
+            }
+
             for report in reports {
                 let id = report.client_order_id.ok_or_else(|| {
                     anyhow::anyhow!("retained lifecycle report missing client identity")

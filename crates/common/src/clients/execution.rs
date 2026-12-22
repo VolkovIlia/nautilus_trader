@@ -26,7 +26,8 @@ use nautilus_model::{
     enums::{LiquiditySide, OmsType},
     events::{AccountState, OrderAccepted, OrderSubmitted, OrderUpdated},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Venue,
+        VenueOrderId,
     },
     instruments::{InstrumentAny, bond::BondOrderEconomics},
     orders::OrderAny,
@@ -57,6 +58,14 @@ pub struct ExecutionStartupAccount {
     pub account: AccountAny,
     pub instruments: Vec<InstrumentAny>,
     pub positions: Vec<Position>,
+}
+
+/// Complete independent order list accepted locally before any member was dispatched.
+#[derive(Clone, Debug)]
+pub struct UndispatchedOrderList {
+    pub id: OrderListId,
+    /// Original ordered client order IDs and their initialization event IDs.
+    pub members: Vec<(ClientOrderId, nautilus_core::UUID4)>,
 }
 
 /// Journal-scoped recovery from one broker observation pass. It never asserts
@@ -703,6 +712,14 @@ pub trait ExecutionClient {
     fn retained_undispatched_orders(
         &self,
     ) -> anyhow::Result<Vec<(ClientOrderId, nautilus_core::UUID4)>> {
+        Ok(Vec::new())
+    }
+
+    /// Returns complete independent lists proven never dispatched, including the first member.
+    ///
+    /// # Errors
+    /// Returns an error if list membership or dispatch evidence is inconsistent.
+    fn retained_undispatched_lists(&self) -> anyhow::Result<Vec<UndispatchedOrderList>> {
         Ok(Vec::new())
     }
 

@@ -41,6 +41,7 @@ use nautilus_common::{
     cache::{ExecutionStreamCheck, OrderReleaseCheck},
     clients::{
         ExecutionClient, ExecutionReportTask, ExecutionStartupAccount, RetainedExecutionRecovery,
+        UndispatchedOrderList,
     },
     live::dst::task::JoinHandle,
     messages::execution::{
@@ -649,6 +650,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.try_borrow()?.retained_undispatched_orders()
     }
 
+    fn retained_undispatched_lists(&self) -> anyhow::Result<Vec<UndispatchedOrderList>> {
+        self.client.try_borrow()?.retained_undispatched_lists()
+    }
+
     fn retained_undispatched_list_members(
         &self,
         order: &OrderAny,
@@ -934,6 +939,10 @@ mod tests {
             self.report_result(Vec::new(), 32)
         }
 
+        fn retained_undispatched_lists(&self) -> anyhow::Result<Vec<UndispatchedOrderList>> {
+            self.report_result(Vec::new(), 64)
+        }
+
         fn retained_undispatched_list_members(
             &self,
             order: &OrderAny,
@@ -1181,6 +1190,8 @@ mod tests {
         assert_eq!(calls.get(), 31);
         client.retained_undispatched_orders().unwrap();
         assert_eq!(calls.get(), 63);
+        client.retained_undispatched_lists().unwrap();
+        assert_eq!(calls.get(), 127);
     }
 
     #[rstest]

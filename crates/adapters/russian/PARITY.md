@@ -1756,6 +1756,20 @@ where applicable. For covered sales, the proposed quantity and remaining lots
 of other orders must fit the verified holdings. Free RUB must cover the
 fees for all outstanding sales.
 
+Before handing an independent DAY list to the submission worker, the
+client records its parent command and every member in one durable journal
+record. If startup finds no submission for the first member, ExecutionEngine
+checks all initialization events and any cached list before issuing local
+denials. A conflict in one member stops recovery before the first denial.
+A database that restores only the individual order events can use the
+journal to recover the original membership.
+
+Once dispatch starts, the first broker intent must identify the exact
+remaining members in order. The client reconciles dispatched orders with
+the broker and denies only the undispatched suffix. No list is resent.
+Older journals lack evidence for lists interrupted before the first
+submission.
+
 For independent DAY limits sent with `Strategy.submit_order_list`, use
 `Strategy.modify_order` to reduce an unfilled member in whole lots.
 This applies to shares and funds, and in the sandbox also to bonds,
