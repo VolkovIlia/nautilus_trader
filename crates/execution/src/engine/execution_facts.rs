@@ -439,15 +439,12 @@ impl ExecutionFactIndex {
             );
 
             if let Some((source, prior)) = self.facts.get(&key) {
-                anyhow::ensure!(
-                    *source == batch.client_id && same_execution(prior, fact),
-                    "retained execution identity or source changed"
-                );
-                let upgrade = advances(prior.commission, fact.commission)?;
-                anyhow::ensure!(
-                    !upgrade || fact.ts_init >= prior.ts_init,
-                    "stale execution commission transition"
-                );
+                let upgrade = nautilus_common::cache::execution_fact_advances(
+                    *source,
+                    prior,
+                    batch.client_id,
+                    fact,
+                )?;
 
                 if upgrade {
                     delta.push(fact.clone());

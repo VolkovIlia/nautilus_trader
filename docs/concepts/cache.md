@@ -664,6 +664,29 @@ buy_orders_count = self.cache.orders_open_count(side=OrderSide.BUY)
 venue_orders_count = self.cache.orders_total_count(venue=venue)
 ```
 
+#### Execution observations
+
+When an execution client publishes confirmed trades before the broker finalizes fees,
+use the account, instrument and trade IDs from an `OrderFilled` event to read the latest
+retained observation. Python strategies can query the cache while the client is running.
+
+```python
+fact = self.cache.execution_fact(event.account_id, event.instrument_id, event.trade_id)
+if fact is not None and fact.commission_state == "final":
+    self.log.info(f"Final commission for {fact.trade_id} is {fact.commission}")
+```
+
+The Python method returns an owned snapshot or `None` if no observation exists.
+Read it again to see later updates. A client that only publishes ordinary order
+events may have no retained observation. An `unknown` commission has no amount.
+A `provisional` amount may change, and a `final` commission can be zero.
+Account and position updates are separate from recording the trade.
+
+Rust strategies use `self.cache().execution_fact(account_id, instrument_id, trade_id)?`
+and match `ExecutionFillFact.commission` on `FillCommission`. Both APIs reject
+inconsistent stored data. The general cache writer reserves `execution.fact_index.v1`
+and keys starting with `execution.fact_index.v2:` for execution observations.
+
 #### Positions
 
 The `Cache` keeps positions until they are purged or reset and provides several ways to query them.

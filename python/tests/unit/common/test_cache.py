@@ -72,6 +72,7 @@ POSITION_SIDE = PositionSide.LONG
 
 CACHE_NONE_CASES = [
     ("account", (ACCOUNT_ID,)),
+    ("execution_fact", (ACCOUNT_ID, INSTRUMENT_ID, TradeId("trade"))),
     ("account_for_venue", (VENUE,)),
     ("account_id", (VENUE,)),
     ("bar", (BAR_TYPE, 1)),
@@ -324,6 +325,19 @@ def test_cache_empty_methods_return_zero(method_name: str, args: tuple[object, .
     result = getattr(cache, method_name)(*args)
 
     assert result == 0
+
+
+@pytest.mark.parametrize("key", ["execution.fact_index.v1", "execution.fact_index.v2:trade"])
+def test_cache_rejects_raw_execution_observations(key: str) -> None:
+    """
+    Keep the execution client's retained trade records separate from strategy data.
+    """
+    cache = Cache()
+
+    with pytest.raises(ValueError, match="execution observations"):
+        cache.add(key, [1])
+
+    assert cache.get(key) is None
 
 
 def test_cache_add_get_reset_and_dispose() -> None:

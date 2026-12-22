@@ -1664,8 +1664,11 @@ trades already present in the journal. Every trade it does report must
 match a retained trade on the same order, including execution time,
 price and quantity. A list alone cannot supply missing executions or
 establish final fees. Offline restart tests cover concurrent partial
-fills in both environments. Broker acceptance under concurrent partial
-fills remains outstanding.
+fills in both environments. A separate sandbox run recovered an open
+SBER order alongside a filled SBMX order, its two-unit position and
+commission. The [T-Bank sandbox](https://developer.tbank.ru/invest/intro/developer/sandbox)
+can fill an entire limit order at submission when even one opposing lot
+is available. A full sandbox fill leaves concurrent partial fills unverified.
 
 ### Changing a working limit
 
@@ -3972,6 +3975,16 @@ refreshes journal-scoped trades for cash and single-instrument sandbox
 accounts. The class client holds the journal lock through broker and cache
 checks. A conflict fails the request. Use `generate_retained_execution_recovery`
 to obtain the associated order reports and option deliveries as well.
+
+A running Rust or Python strategy can read an individual retained trade through
+[`Cache.execution_fact`](../../../docs/concepts/cache.md#execution-observations)
+using the account, instrument and trade IDs. The call reads the native cache
+without locking the broker journal or contacting the broker.
+For updates, subscribe to `EXECUTION_FACT_TOPIC` in Rust or the exact
+[`ExecutionFactBatch.topic()`](../../../docs/concepts/message_bus.md#python-topic-messaging)
+in Python. The engine publishes newly admitted trades and commission changes
+before applying them to native orders and positions. The topic covers all
+clients on the bus.
 
 Use `retained_execution_facts` on either execution config to inspect
 confirmed trades while a commission is still pending. The method reads

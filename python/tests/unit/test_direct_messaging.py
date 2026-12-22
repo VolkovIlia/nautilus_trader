@@ -26,6 +26,7 @@ import pytest
 
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.common import DataActor
+from nautilus_trader.common import ExecutionFactBatch
 from nautilus_trader.config import BacktestEngineConfig
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
@@ -176,6 +177,23 @@ def test_data_callback_publishes_original_objects_to_all_components(engine) -> N
             actual is expected
             for actual, expected in zip(component.received, actor.published, strict=True)
         )
+
+
+def test_execution_subscription_ignores_application_messages(components) -> None:
+    """
+    Keep execution observations separate from Python application payloads.
+    """
+    actor, strategy, algorithm = components
+    topic = ExecutionFactBatch.topic()
+    assert topic == "events.execution.fill_facts"
+    strategy.subscribe_topic(topic, strategy.receive)
+    algorithm.subscribe_topic("events.execution.*", algorithm.receive)
+    payload = {"commission_state": "final"}
+
+    actor.publish_message(topic, payload)
+
+    assert strategy.received == []
+    assert algorithm.received == [payload]
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])

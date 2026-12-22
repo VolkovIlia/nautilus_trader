@@ -30,7 +30,7 @@ use nautilus_model::{
     enums::{AggregationSource, OmsType, OrderSide, PositionSide, PriceType},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
-        PositionId, StrategyId, Venue, VenueOrderId,
+        PositionId, StrategyId, TradeId, Venue, VenueOrderId,
     },
     instruments::SyntheticInstrument,
     orderbook::{OrderBook, own::OwnOrderBook},
@@ -41,6 +41,7 @@ use nautilus_model::{
         instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
         orders::{order_any_to_pyobject, pyobject_to_order_any},
     },
+    reports::ExecutionFillFact,
     types::{Currency, Money, Price, Quantity},
 };
 use pyo3::prelude::*;
@@ -268,6 +269,19 @@ impl PyCache {
         self.0
             .borrow_mut()
             .purge_account_events(ts_now.into(), lookback_secs, purge_from_database)
+            .map_err(to_pyvalue_err)
+    }
+
+    /// Returns the retained trade and its current commission authority, if available.
+    #[pyo3(name = "execution_fact")]
+    fn py_execution_fact(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> PyResult<Option<ExecutionFillFact>> {
+        CacheApi::new(&self.0)
+            .execution_fact(account_id, instrument_id, trade_id)
             .map_err(to_pyvalue_err)
     }
 
@@ -3437,6 +3451,24 @@ impl Cache {
             .into_iter()
             .map(|p| Ok(p.into_pyobject(py)?.into()))
             .collect()
+    }
+
+    /// Returns the retained execution observation for one account, instrument and trade.
+    ///
+    /// The commission may still be unknown or provisional. The observation
+    /// does not establish that the account or position has applied the fee.
+    ///
+    /// # Errors
+    /// Returns an error if records are malformed or execution evidence conflicts.
+    #[pyo3(name = "execution_fact")]
+    fn py_execution_fact(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> PyResult<Option<ExecutionFillFact>> {
+        self.execution_fact(account_id, instrument_id, trade_id)
+            .map_err(to_pyvalue_err)
     }
 
     /// Returns a borrow of the account for the `account_id` (if found).

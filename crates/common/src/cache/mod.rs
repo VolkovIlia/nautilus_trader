@@ -152,6 +152,38 @@ fn execution_fact_storage_key(fact: &ExecutionFillFact) -> String {
     execution_fact_storage_key_for(fact.account_id, fact.instrument_id, fact.trade_id)
 }
 
+/// Checks whether an observation advances an existing execution's commission.
+///
+/// # Errors
+/// Returns an error if identity or source changes, or the fee update is stale or conflicting.
+pub fn execution_fact_advances(
+    source: ClientId,
+    prior: &ExecutionFillFact,
+    client: ClientId,
+    current: &ExecutionFillFact,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        source == client && prior.same_execution(current),
+        "retained execution identity or source changed"
+    );
+    let upgrade = prior.commission.advances_to(current.commission)?;
+    anyhow::ensure!(
+        !upgrade || current.ts_init >= prior.ts_init,
+        "stale execution commission transition"
+    );
+    Ok(upgrade)
+}
+
+fn decode_execution_fact(key: &str, bytes: &[u8]) -> anyhow::Result<(ClientId, ExecutionFillFact)> {
+    let (client, fact): (ClientId, ExecutionFillFact) = serde_json::from_slice(bytes)?;
+    fact.validate()?;
+    anyhow::ensure!(
+        execution_fact_storage_key(&fact) == key,
+        "execution observation storage identity mismatch"
+    );
+    Ok((client, fact))
+}
+
 /// Replayable native order mirror and its explicit cache routing indexes.
 /// Financial positions and account balances belong to a separate owner.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -3045,7 +3077,7 @@ impl Cache {
     /// Adds a raw bytes `value` to the cache under the `key`.
     ///
     /// The cache stores only raw bytes; interpretation is the caller's responsibility.
-    /// The `position_oms:` key prefix is reserved for position OMS metadata.
+    /// Position OMS metadata, execution observations and fee corrections use reserved keys.
     ///
     /// Persistence failures are logged without failing the operation.
     ///
@@ -3054,6 +3086,14 @@ impl Cache {
     /// Returns an error if the key is invalid or reserved, the value is empty, or the backing
     /// reports a DeFi currency integrity conflict.
     pub fn add(&mut self, key: &str, value: Bytes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            key != "execution.fact_index.v1" && !key.starts_with("execution.fact_index.v2:"),
+            "execution observations require the dedicated cache path"
+        );
+        self.add_general(key, value)
+    }
+
+    fn add_general(&mut self, key: &str, value: Bytes) -> anyhow::Result<()> {
         // Keys are opaque and may embed exchange symbols, which need not be ASCII
         check_valid_string_utf8(key, stringify!(key))?;
         check_predicate_false(value.is_empty(), stringify!(value))?;
@@ -3091,7 +3131,7 @@ impl Cache {
         &mut self,
         rows: &[(ClientId, ExecutionFillFact)],
     ) -> anyhow::Result<()> {
-        self.add(
+        self.add_general(
             "execution.fact_index.v1",
             Bytes::from(serde_json::to_vec(rows)?),
         )
@@ -3140,6 +3180,54 @@ impl Cache {
         Ok(())
     }
 
+    /// Returns the retained execution observation for one account, instrument and trade.
+    ///
+    /// The commission may still be unknown or provisional. The observation
+    /// does not establish that the account or position has applied the fee.
+    ///
+    /// # Errors
+    /// Returns an error if records are malformed or execution evidence conflicts.
+    pub fn execution_fact(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> anyhow::Result<Option<ExecutionFillFact>> {
+        let key = execution_fact_storage_key_for(account_id, instrument_id, trade_id);
+        let delta = self
+            .general
+            .get(&key)
+            .map(|bytes| decode_execution_fact(&key, bytes))
+            .transpose()?;
+        // Legacy checkpoints may coexist with incremental records. Keep
+        // the same identity and commission precedence as engine recovery.
+        let mut previous = None;
+
+        if let Some(rows) = self.load_execution_fact_checkpoint()? {
+            for (client, fact) in rows {
+                if (fact.account_id, fact.instrument_id, fact.trade_id)
+                    == (account_id, instrument_id, trade_id)
+                {
+                    fact.validate()?;
+                    anyhow::ensure!(previous.is_none(), "duplicate checkpoint execution");
+                    previous = Some((client, fact));
+                }
+            }
+        }
+        let Some((source, prior)) = previous else {
+            return Ok(delta.map(|(_, fact)| fact));
+        };
+        let Some((client, current)) = delta else {
+            return Ok(Some(prior));
+        };
+
+        if execution_fact_advances(source, &prior, client, &current)? {
+            Ok(Some(current))
+        } else {
+            Ok(Some(prior))
+        }
+    }
+
     /// Read incremental observation records, checking their storage identity.
     ///
     /// # Errors
@@ -3151,12 +3239,7 @@ impl Cache {
             if !key.starts_with("execution.fact_index.v2:") {
                 continue;
             }
-            let row: (ClientId, ExecutionFillFact) = serde_json::from_slice(value)?;
-            anyhow::ensure!(
-                execution_fact_storage_key(&row.1) == *key,
-                "execution observation storage identity mismatch"
-            );
-            rows.push(row);
+            rows.push(decode_execution_fact(key, value)?);
         }
         Ok(rows)
     }

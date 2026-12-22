@@ -22,6 +22,7 @@ __all__ = [
     "DataActorConfig",
     "DataResponse",
     "Environment",
+    "ExecutionFactBatch",
     "FifoCache",
     "FileWriterConfig",
     "GreeksCalculator",
@@ -105,6 +106,12 @@ class Cache:
     def purge_account_events(
         self, ts_now: int, lookback_secs: int = 0, purge_from_database: bool = False
     ) -> None: ...
+    def execution_fact(
+        self,
+        account_id: model.AccountId,
+        instrument_id: model.InstrumentId,
+        trade_id: model.TradeId,
+    ) -> model.ExecutionFillFact | None: ...
     def get(self, key: str) -> list[int] | None: ...
     def add(self, key: str, value: typing.Sequence[int]) -> None: ...
     def add_instrument_close(self, close: model.InstrumentClose) -> None: ...
@@ -1125,6 +1132,15 @@ class DataResponse:
     def ts_init(self) -> int | None: ...
     @property
     def data(self) -> typing.Any: ...
+
+@typing.final
+class ExecutionFactBatch:
+    @property
+    def client_id(self) -> model.ClientId: ...
+    @property
+    def facts(self) -> list[model.ExecutionFillFact]: ...
+    @staticmethod
+    def topic() -> str: ...
 
 @typing.final
 class FifoCache:

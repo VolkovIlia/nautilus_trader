@@ -494,6 +494,103 @@ fn test_reset_preserves_external_order_claims(mut cache: Cache) {
 }
 
 #[rstest]
+fn test_cache_api_execution_fact_tracks_fee_authority(#[values(false, true)] legacy: bool) {
+    use nautilus_model::reports::{ExecutionFillFact, FillCommission};
+
+    use crate::messages::execution::ExecutionFactBatch;
+
+    let cell = RefCell::new(Cache::default());
+    let api = CacheApi::new(&cell);
+    let account = AccountId::from("SIM-001");
+    let instrument = InstrumentId::from("AUD/USD.SIM");
+    let trade = TradeId::from("trade");
+    let client = ClientId::from("SIM");
+    let read = || api.execution_fact(account, instrument, trade);
+    assert!(read().unwrap().is_none());
+    let mut fact = ExecutionFillFact {
+        account_id: account,
+        instrument_id: instrument,
+        trade_id: trade,
+        venue_order_id: VenueOrderId::from("order"),
+        order_side: OrderSide::Buy,
+        last_qty: Quantity::from("10"),
+        last_px: Price::from("1.01"),
+        commission: FillCommission::Unknown,
+        liquidity_side: LiquiditySide::Taker,
+        client_order_id: None,
+        venue_position_id: None,
+        ts_event: 10.into(),
+        ts_init: 11.into(),
+    };
+    let save = |fact: &ExecutionFillFact| {
+        cell.borrow_mut()
+            .save_execution_fact_delta(&ExecutionFactBatch {
+                client_id: client,
+                facts: vec![fact.clone()],
+            })
+            .unwrap();
+    };
+
+    if legacy {
+        cell.borrow_mut()
+            .save_execution_fact_checkpoint(&[(client, fact.clone())])
+            .unwrap();
+    } else {
+        save(&fact);
+    }
+    let initial = read().unwrap().unwrap();
+    assert_eq!(initial, fact);
+    assert!(
+        api.execution_fact(AccountId::from("SIM-002"), instrument, trade)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        api.execution_fact(account, InstrumentId::from("EUR/USD.SIM"), trade)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        api.execution_fact(account, instrument, TradeId::from("other"))
+            .unwrap()
+            .is_none()
+    );
+
+    for fee in [
+        FillCommission::Provisional(Money::from("0.12 USD")),
+        FillCommission::Final(Money::from("0.00 USD")),
+    ] {
+        fact.commission = fee;
+        fact.ts_init = (fact.ts_init.as_u64() + 1).into();
+        save(&fact);
+        assert_eq!(read().unwrap().as_ref(), Some(&fact));
+    }
+    assert_eq!(initial.commission, FillCommission::Unknown);
+    let mut cache = cell.borrow_mut();
+    assert!(read().is_err());
+    let key = super::execution_fact_storage_key(&fact);
+    assert!(cache.add(&key, Bytes::from_static(b"bad")).is_err());
+    assert!(
+        cache
+            .add("execution.fact_index.v1", Bytes::from_static(b"[]"))
+            .is_err()
+    );
+    assert_eq!(
+        cache
+            .execution_fact(account, instrument, trade)
+            .unwrap()
+            .as_ref(),
+        Some(&fact)
+    );
+    fact.trade_id = TradeId::from("foreign");
+    cache.general.insert(
+        key,
+        Bytes::from(serde_json::to_vec(&(client, fact)).unwrap()),
+    );
+    assert!(cache.execution_fact(account, instrument, trade).is_err());
+}
+
+#[rstest]
 fn test_cache_api_empty_read_surface_returns_empty(cache: Cache) {
     let cell = RefCell::new(cache);
     let api = CacheApi::new(&cell);

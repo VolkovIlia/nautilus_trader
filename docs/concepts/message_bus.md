@@ -100,9 +100,33 @@ Handlers receive the original object without copying, string conversion, or seri
 [message integrity](#message-integrity): treat published objects as immutable. Use application-owned topics
 such as `app.risk.limit`. System data and event topics carry their own payload types.
 
-These callbacks receive objects published through `publish_message`, not typed market data or signals. Use the
+Callbacks receive application objects, with one explicit subscription for native execution batches. Use the
 corresponding typed subscription methods for those payloads. Patterns that also match signals or custom data
 log an error for each incompatible payload instead of invoking the Python callback.
+
+Subscribe to the exact `ExecutionFactBatch.topic()` to observe new trades and commission
+updates from execution clients that report them. This subscription accepts only native batches.
+A wildcard subscription continues to receive application objects. The topic spans all clients
+on the bus. Filter by account and instrument before using a trade.
+
+```python
+from nautilus_trader.common import ExecutionFactBatch
+
+
+def on_start(self) -> None:
+    self.subscribe_topic(ExecutionFactBatch.topic(), self.on_executions)
+
+
+def on_executions(self, batch: ExecutionFactBatch) -> None:
+    for fact in batch.facts:
+        if fact.account_id == self.account_id and fact.instrument_id == self.instrument_id:
+            self.log.info(f"{batch.client_id} {fact.trade_id} fee status {fact.commission_state}")
+```
+
+Delivery is synchronous after the cache records the observation. Order and position processing
+may still be in progress. Keep this handler observational. Use the usual order and position
+callbacks for trading decisions. Subscriptions do not replay history. Read
+[retained observations](cache.md#execution-observations) for earlier trades.
 
 Python object publication does not send the object to external message-bus storage or transport.
 

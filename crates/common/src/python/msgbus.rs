@@ -31,12 +31,16 @@ use nautilus_core::{
     UUID4,
     python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err},
 };
-use nautilus_model::identifiers::TraderId;
+use nautilus_model::{
+    identifiers::{ClientId, TraderId},
+    reports::ExecutionFillFact,
+};
 use pyo3::{Py, Python, prelude::*, types::PyBytes};
 use ustr::Ustr;
 
 use crate::{
     enums::SerializationEncoding,
+    messages::execution::{EXECUTION_FACT_TOPIC, ExecutionFactBatch},
     msgbus::{
         self as msgbus_api, BusMessage, MessageBus, MessageBusBackingFactory, MessageBusConfig,
         core::Subscription,
@@ -295,11 +299,12 @@ impl Debug for PyMessage {
 
 /// Adapts a Python callable as a [`ShareableMessageHandler`].
 ///
-/// Expects messages to be [`PyMessage`] instances. Acquires the GIL and calls
-/// the Python callable with the inner Python object.
+/// Delivers Python objects by default. Only exact execution observation
+/// subscriptions receive native batches instead of application messages.
 pub struct PyCallableHandler {
     id: Ustr,
     callable: Py<PyAny>,
+    execution_facts: bool,
 }
 
 impl Debug for PyCallableHandler {
@@ -322,7 +327,40 @@ impl PyCallableHandler {
     }
 
     pub(crate) fn with_id(id: Ustr, callable: Py<PyAny>) -> Self {
-        Self { id, callable }
+        Self {
+            id,
+            callable,
+            execution_facts: false,
+        }
+    }
+
+    fn for_topic(mut self, topic: &str) -> Self {
+        self.execution_facts = topic == EXECUTION_FACT_TOPIC;
+        self
+    }
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl ExecutionFactBatch {
+    /// Topic for newly observed executions and commission updates.
+    #[staticmethod]
+    #[pyo3(name = "topic")]
+    const fn py_topic() -> &'static str {
+        EXECUTION_FACT_TOPIC
+    }
+
+    #[getter]
+    #[pyo3(name = "client_id")]
+    const fn py_client_id(&self) -> ClientId {
+        self.client_id
+    }
+
+    /// Returns an owned snapshot in the order admitted by the execution engine.
+    #[getter]
+    #[pyo3(name = "facts")]
+    fn py_facts(&self) -> Vec<ExecutionFillFact> {
+        self.facts.clone()
     }
 }
 
@@ -332,17 +370,30 @@ impl Handler<dyn Any> for PyCallableHandler {
     }
 
     fn handle(&self, message: &dyn Any) {
-        if let Some(py_msg) = message.downcast_ref::<PyMessage>() {
-            Python::attach(|py| {
-                if let Err(e) = self.callable.call1(py, (&py_msg.0,)) {
-                    log::error!("Python handler {id} failed: {e}", id = self.id);
-                }
-            });
+        let result = if self.execution_facts {
+            let Some(batch) = message.downcast_ref::<ExecutionFactBatch>() else {
+                log::error!(
+                    "Python handler {id} expected an execution fact batch",
+                    id = self.id
+                );
+                return;
+            };
+            Python::attach(|py| self.callable.call1(py, (batch.clone(),)).map(drop))
+        } else if let Some(py_msg) = message.downcast_ref::<PyMessage>() {
+            Python::attach(|py| self.callable.call1(py, (&py_msg.0,)).map(drop))
+        } else if message.is::<ExecutionFactBatch>() {
+            // Wildcards subscribe to application messages only.
+            return;
         } else {
             log::error!(
                 "Python handler {id} received non-PyMessage type",
                 id = self.id
             );
+            return;
+        };
+
+        if let Err(e) = result {
+            log::error!("Python handler {id} failed: {e}", id = self.id);
         }
     }
 }
@@ -675,7 +726,8 @@ impl PyMessageBus {
         priority: u32,
     ) -> PyResult<()> {
         let pattern = parse_pattern(topic)?;
-        let handler = make_handler(py, handler)?;
+        let handler = PyCallableHandler::new(py, handler)?.for_topic(topic);
+        let handler = TypedHandler(Rc::new(handler) as Rc<dyn Handler<dyn Any>>);
         msgbus_api::subscribe_any(pattern, handler, Some(priority));
         Ok(())
     }
@@ -882,7 +934,8 @@ impl PyMessageBusScope {
 
         let id = format!("python-component:{}", UUID4::new()).into();
         let handler = TypedHandler(
-            Rc::new(PyCallableHandler::with_id(id, handler)) as Rc<dyn Handler<dyn Any>>
+            Rc::new(PyCallableHandler::with_id(id, handler).for_topic(topic))
+                as Rc<dyn Handler<dyn Any>>,
         );
         msgbus_api::subscribe_any(pattern, handler.clone(), Some(priority));
 
@@ -1183,6 +1236,90 @@ mod tests {
             let results = globals.get_item("results").unwrap().unwrap();
             let len: usize = results.len().unwrap();
             assert_eq!(len, 1);
+        });
+    }
+
+    #[rstest]
+    fn test_py_message_bus_scope_receives_native_execution_updates() {
+        use nautilus_model::{
+            enums::{LiquiditySide, OrderSide},
+            identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+            reports::FillCommission,
+            types::Money,
+        };
+
+        Python::initialize();
+        Python::attach(|py| {
+            set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+            let actor = registered_actor(py, "MESSAGE-EXECUTION");
+            let locals = PyDict::new(py);
+            locals.set_item("actor", &actor).unwrap();
+            locals
+                .set_item("Batch", py.get_type::<ExecutionFactBatch>())
+                .unwrap();
+            py.run(
+                c_str!(
+                    r#"
+seen = []
+handler = seen.append
+actor.subscribe_topic(Batch.topic(), handler)
+actor.subscribe_topic("events.execution.*", handler)
+actor.publish_message(Batch.topic(), None)
+assert seen == [None]
+seen.clear()
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            let mut batch = ExecutionFactBatch {
+                client_id: ClientId::from("SIM"),
+                facts: vec![ExecutionFillFact {
+                    account_id: AccountId::from("SIM-001"),
+                    instrument_id: InstrumentId::from("AUD/USD.SIM"),
+                    venue_order_id: VenueOrderId::from("order"),
+                    trade_id: TradeId::from("trade"),
+                    order_side: OrderSide::Buy,
+                    last_qty: Quantity::from("10"),
+                    last_px: Price::from("1.01"),
+                    commission: FillCommission::Unknown,
+                    liquidity_side: LiquiditySide::Taker,
+                    client_order_id: None,
+                    venue_position_id: None,
+                    ts_event: 10.into(),
+                    ts_init: 11.into(),
+                }],
+            };
+            msgbus_api::publish_any(EXECUTION_FACT_TOPIC.into(), &batch);
+            batch.facts[0].commission = FillCommission::Final(Money::from("0.12 USD"));
+            batch.facts[0].ts_init = 12.into();
+            msgbus_api::publish_any(EXECUTION_FACT_TOPIC.into(), &batch);
+            py.run(
+                c_str!(
+                    r#"
+initial, updated = seen
+assert type(initial) is type(updated) is Batch
+assert str(initial.client_id) == "SIM"
+assert initial.facts[0].trade_id == updated.facts[0].trade_id
+assert initial.facts[0].commission_state == "unknown"
+assert initial.facts[0].commission is None
+updated.facts.clear()
+assert updated.facts[0].commission_state == "final"
+assert str(updated.facts[0].commission) == "0.12 USD"
+actor.unsubscribe_topic(Batch.topic(), handler)
+seen.clear()
+"#
+                ),
+                Some(&locals),
+                None,
+            )
+            .unwrap();
+            msgbus_api::publish_any(EXECUTION_FACT_TOPIC.into(), &batch);
+            assert_eq!(locals.get_item("seen").unwrap().unwrap().len().unwrap(), 0);
+            actor.call_method0("dispose").unwrap();
+            locals.clear();
+            release_actor("MESSAGE-EXECUTION");
         });
     }
 

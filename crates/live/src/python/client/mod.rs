@@ -103,7 +103,9 @@ use nautilus_model::{
         instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
         orders::{order_any_to_pyobject, pyobject_to_order_any},
     },
-    reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
+    reports::{
+        ExecutionFillFact, ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport,
+    },
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use parking_lot::Mutex;
@@ -165,6 +167,18 @@ impl PyClientCache {
             .map_err(to_pyruntime_err)?
             .quote_at_index(&instrument_id, index)
             .copied())
+    }
+
+    /// Returns the retained trade and its current commission authority, if available.
+    #[pyo3(name = "execution_fact")]
+    fn py_execution_fact(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> PyResult<Option<ExecutionFillFact>> {
+        self.read(|cache| cache.execution_fact(account_id, instrument_id, trade_id))?
+            .map_err(to_pyruntime_err)
     }
 
     #[pyo3(name = "get")]

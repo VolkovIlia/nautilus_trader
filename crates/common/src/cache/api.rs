@@ -35,12 +35,13 @@ use nautilus_model::{
     enums::{AggregationSource, InstrumentClass, OmsType, OrderSide, PositionSide, PriceType},
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
-        StrategyId, Venue, VenueOrderId,
+        StrategyId, TradeId, Venue, VenueOrderId,
     },
     instruments::{InstrumentAny, SyntheticInstrument},
     orderbook::{OrderBook, own::OwnOrderBook},
     orders::{OrderAny, OrderList},
     position::Position,
+    reports::ExecutionFillFact,
     types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
@@ -1221,6 +1222,20 @@ impl<'a> CacheApi<'a> {
     #[must_use]
     pub fn strategy_id_for_position(&self, position_id: &PositionId) -> Option<StrategyId> {
         self.cache().strategy_id_for_position(position_id).copied()
+    }
+
+    /// Returns a snapshot of a retained trade, including its commission authority.
+    ///
+    /// # Errors
+    /// Returns an error if evidence conflicts or the cache is mutably borrowed.
+    pub fn execution_fact(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        trade_id: TradeId,
+    ) -> anyhow::Result<Option<ExecutionFillFact>> {
+        self.try_cache("execution_fact")?
+            .execution_fact(account_id, instrument_id, trade_id)
     }
 
     /// Returns the general cache value for the `key` (if found).

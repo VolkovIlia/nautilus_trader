@@ -10137,6 +10137,27 @@ mod tests {
             ts_event: at,
             ts_init: at,
         };
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let received = Rc::clone(&updates);
+        let cache = Rc::clone(&engine.cache);
+        msgbus::subscribe_any(
+            EXECUTION_FACT_TOPIC.into(),
+            TypedHandler::from_typed::<ExecutionFactBatch, _>(move |batch| {
+                assert_eq!(batch.client_id, client_id);
+                assert_eq!(batch.facts.len(), 1);
+                let update = &batch.facts[0];
+                assert_eq!(
+                    cache
+                        .borrow()
+                        .execution_fact(account_id, update.instrument_id, update.trade_id)
+                        .unwrap()
+                        .as_ref(),
+                    Some(update)
+                );
+                received.borrow_mut().push(update.commission);
+            }),
+            None,
+        );
         let observe = |engine: &mut ExecutionEngine, fact: &ExecutionFillFact| {
             engine
                 .observe_execution_facts(&ExecutionFactBatch {
@@ -10144,10 +10165,20 @@ mod tests {
                     facts: vec![fact.clone()],
                 })
                 .unwrap();
+            assert_eq!(
+                engine
+                    .cache
+                    .borrow()
+                    .execution_fact(fact.account_id, fact.instrument_id, fact.trade_id)
+                    .unwrap()
+                    .as_ref(),
+                Some(fact)
+            );
             engine.execution_fact_application_state(client_id, fact)
         };
         let state = observe(&mut engine, &fact);
 
+        assert_eq!(*updates.borrow(), [FillCommission::Unknown]);
         if !applied {
             assert_eq!(state, ExecutionFactApplicationState::Pending);
             assert!(
@@ -10210,6 +10241,10 @@ mod tests {
                 Money::from("1000000 USD")
             );
         }
+        assert_eq!(
+            *updates.borrow(),
+            [FillCommission::Unknown, fact.commission]
+        );
     }
 
     #[rstest]
