@@ -1208,8 +1208,11 @@ impl ClassScope {
         }
         let (active, initial_orders) = self.active_inventory(client, owner).await?;
         anyhow::ensure!(
-            !multiple || active.is_empty() || owner.derivative_risk.is_none(),
-            "working derivative orders require unprofiled recovery"
+            !multiple
+                || active.is_empty()
+                || owner.derivative_risk.is_none()
+                || owner.derivative_day,
+            "working derivative orders require recovery or DAY mode"
         );
         let (mut reservation, reserved_orders) =
             self.working_reservation(client, owner, &active).await?;

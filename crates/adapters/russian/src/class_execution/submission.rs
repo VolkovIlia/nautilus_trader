@@ -433,7 +433,7 @@ impl ClassExecutionClient {
             "production delivery lists disabled"
         );
 
-        if self.derivative_ioc {
+        if self.derivative_mode == DerivativeMode::Ioc {
             use nautilus_model::enums::OrderType;
             anyhow::ensure!(
                 !list
@@ -442,6 +442,16 @@ impl ClassExecutionClient {
                     && commands[0].order_init.time_in_force == TimeInForce::Ioc
                     && commands[0].order_init.order_list_id.is_none(),
                 "multiple contracts require a standalone IOC limit"
+            );
+        }
+
+        if self.derivative_mode == DerivativeMode::Day {
+            anyhow::ensure!(
+                !list
+                    && commands.len() == 1
+                    && commands[0].order_init.order_side == OrderSide::Buy
+                    && commands[0].order_init.time_in_force == TimeInForce::Day,
+                "multiple contracts require a standalone DAY purchase"
             );
         }
         let command = reserve_command(&self.commands);
@@ -468,12 +478,20 @@ impl ClassExecutionClient {
             && cmd.order_init.exec_algorithm_id.is_none()
             && cmd.order_init.trigger_instrument_id.is_none()
             && check_waiting(&cache, self.id, cmd).is_ok();
+
+        if self.derivative_mode == DerivativeMode::Day {
+            anyhow::ensure!(
+                independent,
+                "sandbox DAY requires an independent unlinked purchase"
+            );
+        }
+
         if command.is_err() && independent {
             command_time_left(cmd.ts_init, clock(), self.scope.max_age_ns)?;
             let cmd = Arc::new(cmd.clone());
             let mut submissions = self.submissions.borrow_mut();
 
-            if self.derivative_ioc {
+            if self.derivative_mode == DerivativeMode::Ioc {
                 self.submission_queue
                     .enqueue_derivative(self.client.environment(), Arc::clone(&cmd))?;
             } else {
@@ -516,7 +534,7 @@ impl ClassExecutionClient {
             )?;
 
             anyhow::ensure!(
-                !self.derivative_ioc || release.is_none(),
+                !self.scope.multiple_contracts() || release.is_none(),
                 "linked derivative IOC disabled"
             );
 
@@ -1179,6 +1197,7 @@ mod tests {
     #[rstest::rstest]
     fn contract_queue_recovers_only_matching_native_initialization(
         #[values(false, true)] matching: bool,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
         use nautilus_execution::engine::ExecutionEngine;
 
@@ -1188,7 +1207,7 @@ mod tests {
         let mut cmd = delivery_order(
             &mut cache.borrow_mut(),
             &config.terms[0].instrument.to_string(),
-            TimeInForce::Ioc,
+            tif,
             OrderSide::Buy,
         );
 
@@ -1201,7 +1220,14 @@ mod tests {
             .try_lock()
             .unwrap()
             .journal()
-            .queue_writer(QueueKind::DerivativeIoc, &config.reconciliation.instruments)
+            .queue_writer(
+                if tif == TimeInForce::Day {
+                    QueueKind::DerivativeDay
+                } else {
+                    QueueKind::DerivativeIoc
+                },
+                &config.reconciliation.instruments,
+            )
             .unwrap();
         writer.retain(client, &cmd).unwrap();
         assert!(writer.retain(client, &cmd).is_err());

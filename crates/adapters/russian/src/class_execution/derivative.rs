@@ -13,6 +13,261 @@ pub(crate) enum ObserverOrderQuery<'a> {
     Batch(&'a GenerateOrderStatusReports),
 }
 
+// Keep the debit of the new leg separate from working orders. A burst
+// charges each command once, even if a previous command is still working.
+#[derive(Default)]
+struct DayFunding {
+    projected: HashMap<InstrumentId, (i64, i64)>,
+    working: Decimal,
+    fees: Decimal,
+}
+
+impl DayFunding {
+    fn add(
+        &mut self,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        held: Decimal,
+        executed: i64,
+        debit: Decimal,
+        fee: Decimal,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            order.instruction() == OrderInstruction::LimitDay
+                && order.side() == OrderSide::Buy
+                && order.short_strategy.is_none()
+                && order.reduction.is_none()
+                && (0..order.lots()).contains(&executed)
+                && held.is_integer()
+                && held >= Decimal::ZERO
+                && debit >= fee
+                && fee >= Decimal::ZERO,
+            "invalid sandbox derivative DAY purchase"
+        );
+        let held = i64::try_from(held)?;
+        let position = self
+            .projected
+            .entry(order.instrument())
+            .or_insert((held, held));
+        anyhow::ensure!(position.0 == held, "derivative position changed");
+        position.1 = position
+            .1
+            .checked_add(order.native_units(order.lots() - executed)?)
+            .context("derivative DAY position overflow")?;
+        risk.check_position(
+            order.instrument(),
+            u64::try_from(order.native_units(order.lots())?)?,
+            position.1,
+        )?;
+        self.fees = self
+            .fees
+            .checked_add(fee)
+            .context("derivative DAY fee overflow")?;
+        self.working = self
+            .working
+            .checked_add(debit)
+            .context("derivative DAY debit overflow")?;
+        Ok(())
+    }
+
+    fn budget(
+        &self,
+        wallet: &AccountBalance,
+        held_margin: Decimal,
+        proposed: Decimal,
+        lots: i64,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<ClassBudget> {
+        let free = wallet
+            .free
+            .as_decimal()
+            .checked_sub(proposed)
+            .context("derivative DAY cash overflow")?;
+        let remaining = wallet
+            .total
+            .as_decimal()
+            .checked_sub(held_margin)
+            .and_then(|cash| cash.checked_sub(self.working))
+            .context("derivative DAY aggregate overflow")?
+            .min(free);
+        anyhow::ensure!(
+            wallet.currency == Currency::RUB()
+                && held_margin >= Decimal::ZERO
+                && proposed > Decimal::ZERO
+                && self.working >= proposed
+                && self.working
+                    <= Decimal::try_from_i128_with_scale(risk.max_batch_debit_rub_nanos, 9)?
+                && remaining >= Decimal::try_from_i128_with_scale(risk.min_free_rub_nanos, 9)?,
+            "insufficient sandbox derivative DAY budget"
+        );
+        Ok(ClassBudget {
+            lots,
+            debit: proposed,
+            remaining,
+        })
+    }
+}
+
+impl ClassScope {
+    pub(super) async fn day_funding(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        proposed: &PreparedOrder,
+        cut: &ClassCut,
+        strategy: StrategyId,
+    ) -> anyhow::Result<(ClassBudget, Decimal)> {
+        let risk = owner
+            .derivative_risk
+            .as_ref()
+            .context("missing derivative DAY profile")?;
+        let observations = cut
+            .sandbox_risk
+            .as_deref()
+            .context("missing derivative risk observations")?;
+        let [wallet] = cut.balances.as_slice() else {
+            anyhow::bail!("expected one sandbox derivative wallet");
+        };
+        let mut held_margin = Decimal::ZERO;
+        let mut margins = HashMap::new();
+        let mut funding = DayFunding::default();
+        let mut purchases = Vec::new();
+
+        for request in owner.journal().pending() {
+            owner.journal().verify_class_peer(request)?;
+            let order = owner
+                .journal()
+                .order(request)
+                .context("missing working contract")?;
+            let filled = owner
+                .journal()
+                .latest(request)
+                .context("missing working contract state")?
+                .lots_executed;
+            anyhow::ensure!(
+                order
+                    .direct_submission()
+                    .is_some_and(|event| event.strategy_id == strategy),
+                "working derivative belongs to another strategy"
+            );
+            purchases.push((order, filled));
+        }
+        let reserved = if purchases.is_empty() {
+            Decimal::ZERO
+        } else {
+            Decimal::try_from_i128_with_scale(observations.after.derivative_order_block()?, 9)?
+        };
+        let guarantee = wallet
+            .locked
+            .as_decimal()
+            .checked_sub(reserved)
+            .filter(|value| *value >= Decimal::ZERO)
+            .context("invalid derivative DAY split")?;
+        purchases.push((proposed, 0));
+
+        for item in self.instruments() {
+            let id = item.manifest.mapping.instrument;
+            let held = scoped_units(self, cut, item)?;
+            anyhow::ensure!(
+                held >= Decimal::ZERO,
+                "working purchases require long or flat positions"
+            );
+
+            if item.manifest.family == InstrumentFamily::Future
+                && (!held.is_zero() || purchases.iter().any(|(order, _)| order.instrument() == id))
+            {
+                let per_lot = live_instruments::futures_margin(client, item).await?.0;
+                let lot = Decimal::from(item.manifest.mapping.lot_size);
+                anyhow::ensure!(
+                    held.checked_rem(lot) == Some(Decimal::ZERO) && per_lot > Decimal::ZERO,
+                    "invalid held futures margin"
+                );
+                held_margin = held
+                    .checked_div(lot)
+                    .and_then(|lots| lots.checked_mul(per_lot))
+                    .and_then(|amount| held_margin.checked_add(amount))
+                    .context("held derivative margin overflow")?;
+                margins.insert(id, per_lot);
+            }
+        }
+
+        let mut proposed_debit = Decimal::ZERO;
+
+        for (order, executed) in purchases {
+            let item = self.listing(order.instrument())?;
+            let at = clock();
+            let terms = self.book.resolve(order.instrument(), at, at)?;
+            anyhow::ensure!(
+                order.matches_listing(item)
+                    && order.terms_id() == terms.id
+                    && (0..order.lots()).contains(&executed),
+                "working derivative terms changed"
+            );
+            let lots = order.lots() - executed;
+            let margin = margins.get(&order.instrument()).copied();
+            let base = remaining_cash_requirement(order, item, terms, executed, margin)?;
+            let (debit, fee) = match item.manifest.family {
+                InstrumentFamily::Future => {
+                    let (extra, fee) = client
+                        .sandbox_futures_surcharge(order, lots, terms, margin)
+                        .await?;
+                    (
+                        base.checked_add(extra)
+                            .context("derivative margin overflow")?,
+                        fee,
+                    )
+                }
+                InstrumentFamily::Option => {
+                    let quote = client
+                        .estimate_option_premium(order, lots, item, terms)
+                        .await?;
+                    let fee = quote.commission.as_decimal();
+                    anyhow::ensure!(
+                        fee <= crate::risk::sandbox_commission_allowance(
+                            quote.broker_premium.as_decimal()
+                        )?,
+                        "option commission exceeds sandbox allowance"
+                    );
+                    (base, fee)
+                }
+                _ => anyhow::bail!("non-derivative DAY purchase"),
+            };
+            funding.add(
+                risk,
+                order,
+                scoped_units(self, cut, item)?,
+                executed,
+                debit,
+                fee,
+            )?;
+
+            if order.request_id() == proposed.request_id() {
+                proposed_debit = debit;
+            }
+        }
+        let budget = funding.budget(
+            wallet,
+            held_margin.max(guarantee),
+            proposed_debit,
+            proposed.lots(),
+            risk,
+        )?;
+        let fees = Money::from_decimal_exact(funding.fees, Currency::RUB())?;
+        risk.check_portfolio(
+            self.instruments(),
+            &[&observations.before, &observations.after],
+            funding
+                .projected
+                .into_iter()
+                .map(|(id, (held, projected))| (id, held, projected)),
+            Some(&observations.deposits),
+            crate::execution::money_nanos(fees)?,
+            clock(),
+        )?;
+        Ok((budget, funding.fees))
+    }
+}
+
 impl ClassExecutionClient {
     pub(super) fn check_cancel_profile(
         profile: &crate::production_risk::ProductionCashRisk,
@@ -965,6 +1220,56 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn derivative_day_counts_remaining_units_and_reserves_cash_once() {
+        let (profile, _, _) = crate::production_risk::tests::setup();
+        let mut risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 60_000_000_000,
+            min_free_rub_nanos: 10_000_000_000,
+        };
+        let order = crate::orders::tests::prepared_for(InstrumentFamily::Option);
+        let mut funding = DayFunding::default();
+        for _ in 0..2 {
+            funding
+                .add(
+                    &risk,
+                    &order,
+                    Decimal::ZERO,
+                    1,
+                    Decimal::from(30),
+                    Decimal::ONE,
+                )
+                .unwrap();
+        }
+        assert_eq!(funding.projected[&order.instrument()], (0, 20));
+        assert_eq!(funding.fees, Decimal::TWO);
+        let wallet = AccountBalance::new_checked(
+            Money::from("100 RUB"),
+            Money::from("60 RUB"),
+            Money::from("40 RUB"),
+        )
+        .unwrap();
+        let budget = |risk: &crate::production_risk::ProductionDerivativeRisk, margin| {
+            funding.budget(&wallet, margin, Decimal::from(30), 1, risk)
+        };
+        let leg = budget(&risk, Decimal::from(30)).unwrap();
+        assert_eq!(leg.debit, Decimal::from(30));
+        assert_eq!(leg.remaining, Decimal::from(10));
+        assert!(budget(&risk, Decimal::new(30_000_000_001, 9)).is_err());
+        risk.min_free_rub_nanos += 1;
+        assert!(budget(&risk, Decimal::ZERO).is_err());
+        risk.min_free_rub_nanos = 0;
+        risk.max_batch_debit_rub_nanos -= 1;
+        assert!(budget(&risk, Decimal::ZERO).is_err());
+        assert!(
+            funding
+                .add(&risk, &order, Decimal::ZERO, 1, Decimal::ONE, Decimal::ZERO)
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     fn derivative_cancel_checks_every_contract_strategy_and_venue() {
         let (profile, _, _) = crate::production_risk::tests::setup();
         let cmd = CancelOrder::new(
@@ -1079,7 +1384,14 @@ mod tests {
             min_free_rub_nanos: 0,
         };
         let guarded = config.clone().with_derivative_risk(risk.clone()).unwrap();
+        let day = guarded.clone().with_derivative_day().unwrap();
+        assert!(day.clone().with_derivative_ioc().is_err());
+        assert!(day.clone().with_derivative_cancellation().is_err());
+        assert!(
+            crate::execution_client::with_order_list_age(Box::new(day), 1_000_000_000).is_err()
+        );
         let cancellation = guarded.clone().with_derivative_cancellation().unwrap();
+        assert!(cancellation.clone().with_derivative_day().is_err());
         assert!(cancellation.clone().with_derivative_ioc().is_err());
         assert!(
             crate::execution_client::with_order_list_age(Box::new(cancellation), 1_000_000_000)

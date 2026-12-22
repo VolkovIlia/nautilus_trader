@@ -133,6 +133,7 @@ fn opening_quantities(
 /// A local durable owner and sandbox transport. Never falls back to production.
 #[derive(Debug)]
 pub struct SandboxOrderClient {
+    pub(crate) derivative_day: bool,
     pub(crate) derivative_risk: Option<crate::production_risk::ProductionDerivativeRisk>,
     delivery_policy: DeliveryPolicy,
     pub(crate) require_exchange_session: bool,
@@ -371,6 +372,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            derivative_day: false,
             derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
@@ -395,6 +397,7 @@ impl SandboxOrderClient {
             client,
             risk: None,
             bonds: None,
+            derivative_day: false,
             derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,
@@ -430,6 +433,7 @@ impl SandboxOrderClient {
             client,
             risk,
             bonds: None,
+            derivative_day: false,
             derivative_risk: None,
             delivery_policy: DeliveryPolicy::default(),
             require_exchange_session: false,

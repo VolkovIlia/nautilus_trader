@@ -3297,6 +3297,7 @@ impl ClientConfig for TBankSandboxExecutionConfig {
 pub(crate) enum DerivativeMode {
     Standard,
     Ioc,
+    Day,
     CancelOnly,
 }
 
@@ -3336,10 +3337,31 @@ impl TBankSandboxOrderConfig {
             "sandbox IOC requires multiple contracts and a derivative profile"
         );
         anyhow::ensure!(
-            self.derivative_mode != DerivativeMode::CancelOnly,
-            "incompatible sandbox cancellation policy"
+            matches!(
+                self.derivative_mode,
+                DerivativeMode::Standard | DerivativeMode::Ioc
+            ),
+            "incompatible sandbox cancellation policy or DAY mode"
         );
         self.derivative_mode = DerivativeMode::Ioc;
+        Ok(self)
+    }
+
+    /// Enable standalone DAY purchases and cancellation across sandbox contracts.
+    ///
+    /// # Errors
+    /// Returns an error if the multi-contract profile is missing or another mode is active.
+    pub fn with_derivative_day(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.derivative_risk.is_some()
+                && self.base.reconciliation.instruments.len() > 1
+                && matches!(
+                    self.derivative_mode,
+                    DerivativeMode::Standard | DerivativeMode::Day
+                ),
+            "sandbox DAY requires multiple contracts, a derivative profile and no other mode"
+        );
+        self.derivative_mode = DerivativeMode::Day;
         Ok(self)
     }
 
@@ -3353,8 +3375,11 @@ impl TBankSandboxOrderConfig {
             .context("missing sandbox derivative profile")?;
         anyhow::ensure!(
             self.base.reconciliation.instruments.len() > 1
-                && self.derivative_mode != DerivativeMode::Ioc,
-            "sandbox cancellation requires multiple contracts without IOC"
+                && matches!(
+                    self.derivative_mode,
+                    DerivativeMode::Standard | DerivativeMode::CancelOnly
+                ),
+            "sandbox cancellation requires multiple contracts without IOC or DAY mode"
         );
         self.derivative_mode = DerivativeMode::CancelOnly;
         Ok(self)

@@ -137,7 +137,7 @@ pub(crate) struct ClassExecutionClient {
     amendment_sync: amendment::AmendmentSync,
     cancellations: ClassCancellations,
     connected: bool,
-    derivative_ioc: bool,
+    derivative_mode: DerivativeMode,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
     delivery_enabled: bool,
@@ -598,7 +598,7 @@ impl ClassExecutionClient {
             amendment_sync: amendment::AmendmentSync::default(),
             cancellations: ClassCancellations::default(),
             connected: false,
-            derivative_ioc: false,
+            derivative_mode: DerivativeMode::Standard,
             derivative_cancel_profile: None,
             derivative_recovery,
             delivery_enabled: false,
@@ -616,7 +616,11 @@ impl ClassExecutionClient {
 
     fn submission_disabled(&self) -> bool {
         self.derivative_recovery
-            || self.scope.multiple_contracts() && !self.derivative_ioc
+            || self.scope.multiple_contracts()
+                && !matches!(
+                    self.derivative_mode,
+                    DerivativeMode::Ioc | DerivativeMode::Day
+                )
             || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
 
@@ -661,28 +665,36 @@ impl ClassExecutionClient {
             "invalid sandbox derivative order policy"
         );
 
-        if derivative_mode == DerivativeMode::Ioc {
+        if matches!(derivative_mode, DerivativeMode::Ioc | DerivativeMode::Day) {
+            let kind = if derivative_mode == DerivativeMode::Day {
+                QueueKind::DerivativeDay
+            } else {
+                QueueKind::DerivativeIoc
+            };
             let writer = self
                 .owner()?
                 .try_lock()?
                 .journal()
-                .queue_writer(QueueKind::DerivativeIoc, self.scope.instruments())?;
+                .queue_writer(kind, self.scope.instruments())?;
             self.submission_queue.receipts = Some((self.id, writer));
         }
-        self.derivative_ioc = derivative_mode == DerivativeMode::Ioc;
+        self.derivative_mode = derivative_mode;
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
         // A cancellation profile scopes commands without enabling new exposure.
-        let admission = if derivative_mode == DerivativeMode::CancelOnly {
-            self.derivative_cancel_profile = derivative_risk.map(|risk| risk.profile);
-            None
-        } else {
-            derivative_risk
-        };
+        if matches!(
+            derivative_mode,
+            DerivativeMode::CancelOnly | DerivativeMode::Day
+        ) {
+            self.derivative_cancel_profile =
+                derivative_risk.as_ref().map(|risk| risk.profile.clone());
+        }
         {
             let mut owner = self.owner()?.try_lock()?;
             owner.require_exchange_session = require_exchange_session;
-            owner.derivative_risk = admission;
+            owner.derivative_day = derivative_mode == DerivativeMode::Day;
+            owner.derivative_risk =
+                derivative_risk.filter(|_| derivative_mode != DerivativeMode::CancelOnly);
         }
         Ok(self)
     }
@@ -2752,10 +2764,10 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
-        let cancel_only = self.derivative_cancel_profile.is_some();
+        let scoped_cancel = self.derivative_cancel_profile.is_some();
         anyhow::ensure!(
-            (cancel_only || !self.submission_disabled())
-                && !self.derivative_ioc
+            (scoped_cancel || !self.submission_disabled())
+                && self.derivative_mode != DerivativeMode::Ioc
                 && !self.delivery_enabled,
             "class cancellation unavailable"
         );
@@ -2783,7 +2795,7 @@ impl ClassExecutionClient {
         self.schedule_order(ClassOrderAction::Cancel(
             commands,
             dispatch,
-            cancel_only.then_some(snapshots),
+            scoped_cancel.then_some(snapshots),
         ))?;
 
         if let Some(list) = list {
@@ -2991,7 +3003,16 @@ fn verify_class_peers(
             .order(request)
             .context("missing working class peer")?;
 
-        if prior.instrument() != order.instrument() {
+        if let Some(scope) = delivery_scope.filter(|scope| scope.multiple_contracts()) {
+            anyhow::ensure!(
+                prior.matches_listing(scope.listing(prior.instrument())?)
+                    && prior.side() == OrderSide::Buy
+                    && order.side() == OrderSide::Buy
+                    && prior.direct_submission().is_some()
+                    && prior.retained_event(peer)?.is_some(),
+                "invalid working derivative peer"
+            );
+        } else if prior.instrument() != order.instrument() {
             delivery_peer(delivery_scope, order, prior)?;
         }
         anyhow::ensure!(
@@ -3336,6 +3357,17 @@ async fn verify_class_funding(
 
     if let Some(risk) = &owner.derivative_risk {
         risk.validate(order.account(), strategy, scope.instruments(), clock())?;
+    }
+
+    if owner.derivative_day {
+        anyhow::ensure!(
+            client.environment() == Environment::Sandbox
+                && scope.multiple_contracts()
+                && tail.is_empty()
+                && replacing.is_none(),
+            "invalid derivative DAY admission"
+        );
+        return scope.day_funding(client, owner, order, cut, strategy).await;
     }
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)

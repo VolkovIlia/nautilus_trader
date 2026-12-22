@@ -430,7 +430,10 @@ impl QueueReceipt {
         let lot = self.lot_size.context("missing queued lot size")?;
         let supported = match terms.family {
             InstrumentFamily::Future | InstrumentFamily::Option => {
-                !production && terms.instruction == OrderInstruction::LimitIoc
+                !production
+                    && (terms.instruction == OrderInstruction::LimitIoc
+                        || terms.instruction == OrderInstruction::LimitDay
+                            && terms.side == OrderSide::Buy)
             }
             InstrumentFamily::Currency => {
                 terms.instruction.is_immediate_limit()
@@ -1001,6 +1004,7 @@ pub(crate) struct QueueWriter {
 #[derive(Debug)]
 pub(crate) enum QueueKind {
     DerivativeIoc,
+    DerivativeDay,
     SandboxDelivery,
     ProductionDelivery(crate::execution_client::DeliveryPolicy),
 }
@@ -1027,7 +1031,13 @@ impl QueueWriter {
         );
         let permitted = match self.kind {
             QueueKind::DerivativeIoc => {
-                matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                instruction == OrderInstruction::LimitIoc
+                    && matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+            }
+            QueueKind::DerivativeDay => {
+                instruction == OrderInstruction::LimitDay
+                    && init.order_side == OrderSide::Buy
+                    && matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
             }
             QueueKind::SandboxDelivery => family == InstrumentFamily::Currency,
             QueueKind::ProductionDelivery(policy) => {

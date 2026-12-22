@@ -4070,10 +4070,34 @@ impl TBankSandboxExecutionClientConfig {
         }
         let mut config = self.clone();
 
-        if self.derivative_mode == DerivativeMode::CancelOnly {
-            return Err(to_pyvalue_err("incompatible sandbox cancellation policy"));
+        if matches!(
+            self.derivative_mode,
+            DerivativeMode::CancelOnly | DerivativeMode::Day
+        ) {
+            return Err(to_pyvalue_err(
+                "incompatible sandbox cancellation policy or DAY mode",
+            ));
         }
         config.derivative_mode = DerivativeMode::Ioc;
+        Ok(config)
+    }
+
+    /// Enable standalone DAY purchases and cancellation across sandbox contracts.
+    fn with_derivative_day(&self) -> PyResult<Self> {
+        if self.max_list_age_ns.is_some()
+            || self.derivative_risk.is_none()
+            || self.reconciliation.instruments.len() < 2
+            || !matches!(
+                self.derivative_mode,
+                DerivativeMode::Standard | DerivativeMode::Day
+            )
+        {
+            return Err(to_pyvalue_err(
+                "sandbox DAY requires multiple contracts, a derivative profile and no other mode or list deadline",
+            ));
+        }
+        let mut config = self.clone();
+        config.derivative_mode = DerivativeMode::Day;
         Ok(config)
     }
 
@@ -4084,10 +4108,13 @@ impl TBankSandboxExecutionClientConfig {
             .ok_or_else(|| to_pyvalue_err("missing sandbox derivative profile"))?;
         if self.max_list_age_ns.is_some()
             || self.reconciliation.instruments.len() < 2
-            || self.derivative_mode == DerivativeMode::Ioc
+            || matches!(
+                self.derivative_mode,
+                DerivativeMode::Ioc | DerivativeMode::Day
+            )
         {
             return Err(to_pyvalue_err(
-                "sandbox cancellation requires multiple contracts without IOC or list deadline",
+                "sandbox cancellation requires multiple contracts without IOC, DAY mode or list deadline",
             ));
         }
         let mut config = self.clone();
@@ -5741,6 +5768,9 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                         DerivativeMode::Standard => policy,
                         DerivativeMode::Ioc => {
                             policy.with_derivative_ioc().map_err(to_pyvalue_err)?
+                        }
+                        DerivativeMode::Day => {
+                            policy.with_derivative_day().map_err(to_pyvalue_err)?
                         }
                         DerivativeMode::CancelOnly => policy
                             .with_derivative_cancellation()
