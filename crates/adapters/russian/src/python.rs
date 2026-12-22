@@ -38,6 +38,7 @@ use rust_decimal::Decimal;
 pub use self::{PyMoexSecurity as PySecurity, PyRussianBarMapping as PyBarMapping};
 use crate::{
     BarMapping,
+    broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
     catalog::dfa::DfaListing,
     data::{
@@ -1286,6 +1287,66 @@ impl PyTBankHistoryClient {
             }
             .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
+    /// Request a production report and return its private JSON task descriptor for reuse.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
+    fn request_broker_report<'py>(
+        &self,
+        py: Python<'py>,
+        account: String,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let task = client
+                .request_broker_report(
+                    &account,
+                    BrokerReportPeriod {
+                        from: start,
+                        to: end,
+                    },
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            serde_json::to_string(&task).map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Reconcile production inventory and compare saved broker reports with cash operations.
+    /// Pending reports and missing trades yield incomplete coverage.
+    #[pyo3(signature = (provider, account, tasks, *, max_age_ns=30_000_000_000, max_pages=10))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankCashHistoryAudit, TBankBrokerReportCoverage]]", imports = ("typing",)))]
+    fn audit_production_broker_reports<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        tasks: Vec<String>,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let tasks = tasks
+            .into_iter()
+            .map(|task| {
+                serde_json::from_str::<BrokerReportTask>(&task)
+                    .map_err(|_| to_pyvalue_err("invalid broker report task descriptor"))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (audit, inner) = provider
+                .get()
+                .universe
+                .audit_production_broker_reports(&client, &account, max_age_ns, max_pages, &tasks)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((
+                PyTBankCashHistoryAudit::from(audit),
+                PyTBankBrokerReportCoverage { inner },
+            ))
         })
     }
 
@@ -3200,6 +3261,56 @@ fn verify_tbank_sandbox_instrument<'py>(
             .map_err(to_pyruntime_err)?;
         Ok(PyTBankVerifiedInstrument { inner })
     })
+}
+
+/// Independent trade and fee evidence for a production cash history.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankBrokerReportCoverage",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub struct PyTBankBrokerReportCoverage {
+    inner: BrokerReportCoverage,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankBrokerReportCoverage {
+    #[getter]
+    fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    #[getter]
+    fn ready_reports(&self) -> usize {
+        self.inner.ready_reports
+    }
+
+    #[getter]
+    fn pending_reports(&self) -> usize {
+        self.inner.pending_reports
+    }
+
+    #[getter]
+    fn matched_trades(&self) -> usize {
+        self.inner.matched_trades
+    }
+
+    #[getter]
+    fn missing_trades(&self) -> usize {
+        self.inner.missing_trades
+    }
+
+    #[getter]
+    fn matched_orders(&self) -> usize {
+        self.inner.matched_orders
+    }
+
+    #[getter]
+    fn matched_evidence_sha256(&self) -> &str {
+        &self.inner.matched_evidence_sha256
+    }
 }
 
 /// Read-only cash history verified against current broker inventory.
@@ -5125,6 +5236,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankInstrumentProvider>()?;
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
+    m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;

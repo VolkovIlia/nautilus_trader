@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 pub use crate::risk::LotLimits;
 use crate::{
     BarMapping,
+    broker_report::{BrokerReportCoverage, BrokerReportTask},
     catalog::{CatalogIdentity, InstrumentCatalog},
     common::segment,
     live_instruments,
@@ -1569,6 +1570,45 @@ impl TBankInstrumentUniverse {
         max_age_ns: u64,
         max_pages: usize,
     ) -> anyhow::Result<ProductionCashHistoryAudit> {
+        let (audit, _, _) = self
+            .checked_cash_history(client, account, max_age_ns, max_pages)
+            .await?;
+        Ok(audit)
+    }
+
+    /// Compare production cash operations with saved report tasks for this inventory.
+    ///
+    /// # Errors
+    /// Returns an error if task scope, listing identity, holdings or trade evidence conflict.
+    pub async fn audit_production_broker_reports(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+        tasks: &[BrokerReportTask],
+    ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
+        crate::broker_report::validate_tasks(client.environment(), account, tasks)?;
+        let (audit, history, verified) = self
+            .checked_cash_history(client, account, max_age_ns, max_pages)
+            .await?;
+        let coverage = client
+            .verify_broker_reports(tasks, &history, &verified)
+            .await?;
+        Ok((audit, coverage))
+    }
+
+    async fn checked_cash_history(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        max_age_ns: u64,
+        max_pages: usize,
+    ) -> anyhow::Result<(
+        ProductionCashHistoryAudit,
+        crate::history_recovery::ReconciledSpotHistory,
+        Vec<VerifiedInstrument>,
+    )> {
         anyhow::ensure!(
             client.environment() == Environment::Production,
             "production endpoint required"
@@ -1580,14 +1620,14 @@ impl TBankInstrumentUniverse {
         );
         self.check_position_scope()?;
         self.check_fx_environment(client)?;
-        let (audit, _, verified) = client
+        let (audit, history, verified) = client
             .production_cash_history(account, &self.manifests, &self.book, max_age_ns, max_pages)
             .await?;
 
         for listing in &verified {
             self.check_listing(listing)?;
         }
-        Ok(audit)
+        Ok((audit, history, verified))
     }
 
     /// Reverify every configured manifest against the selected broker environment.

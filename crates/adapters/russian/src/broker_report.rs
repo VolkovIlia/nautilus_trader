@@ -31,8 +31,12 @@ use crate::{
     accounts::WireMoney,
     common::segment,
     history_recovery::ReconciledSpotHistory,
-    provider::VerifiedInstrument,
-    tbank::{BusinessError, Environment, TBankClient, TBankHttpStatus, evidence_digest, integer},
+    provider::{InstrumentFamily, VerifiedInstrument},
+    reports::BondTradeCash,
+    tbank::{
+        BusinessError, Environment, Quotation, TBankClient, TBankHttpStatus, evidence_digest,
+        integer,
+    },
 };
 
 const MAX_TASKS: usize = 24;
@@ -125,8 +129,19 @@ struct ReportTrade {
     trade_datetime: Timestamp,
     direction: String,
     quantity: Value,
-    price: WireMoney,
+    price: ReportPrice,
+    order_amount: Option<WireMoney>,
+    aci_value: Option<Quotation>,
+    total_order_amount: Option<WireMoney>,
     broker_commission: WireMoney,
+}
+
+// A bond quote carries "%" in the wire currency field.
+#[derive(Deserialize)]
+struct ReportPrice {
+    currency: String,
+    #[serde(flatten)]
+    value: Quotation,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -140,6 +155,8 @@ struct VerifiedReportTrade {
     units: i64,
     price_nanos: i128,
     commission_nanos: i128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bond_cash: Option<BondTradeCash>,
 }
 
 impl ReportTrade {
@@ -155,12 +172,42 @@ impl ReportTrade {
             _ => anyhow::bail!("unsupported broker report trade direction"),
         };
         let units = integer(&self.quantity)?;
-        let price = self.price.exact()?;
+        let price_nanos = self.price.value.decimal()?.mantissa();
+        let bond_cash = if self.price.currency == "%" {
+            let clean = self
+                .order_amount
+                .context("missing clean bond amount")?
+                .exact()?;
+            let accrued = self
+                .aci_value
+                .context("missing bond accrued interest")?
+                .decimal()?;
+            let total = self
+                .total_order_amount
+                .context("missing total bond amount")?
+                .exact()?;
+            let cash = BondTradeCash {
+                clean_nanos: clean.amount_nanos,
+                accrued_nanos: accrued.mantissa(),
+            };
+            anyhow::ensure!(
+                clean.currency == Currency::RUB()
+                    && total.currency == Currency::RUB()
+                    && cash.dirty()? == total.amount_nanos,
+                "invalid broker report bond amounts"
+            );
+            Some(cash)
+        } else {
+            anyhow::ensure!(
+                self.price.currency.eq_ignore_ascii_case("rub"),
+                "unsupported broker report price currency"
+            );
+            None
+        };
         let commission = self.broker_commission.exact()?;
         anyhow::ensure!(
             units > 0
-                && price.currency == Currency::RUB()
-                && price.amount_nanos > 0
+                && price_nanos > 0
                 && commission.currency == Currency::RUB()
                 && commission.amount_nanos >= 0,
             "invalid broker report trade price, quantity, or commission"
@@ -173,7 +220,8 @@ impl ReportTrade {
             at_seconds: u64::try_from(timestamp)?,
             side,
             units,
-            price_nanos: price.amount_nanos,
+            price_nanos,
+            bond_cash,
             commission_nanos: commission.amount_nanos,
         })
     }
@@ -268,25 +316,11 @@ impl TBankClient {
         history: &ReconciledSpotHistory,
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<BrokerReportCoverage> {
-        anyhow::ensure!(
-            self.environment() == Environment::Production,
-            "production endpoint required"
-        );
-        anyhow::ensure!(
-            (1..=MAX_TASKS).contains(&tasks.len()),
-            "invalid broker report task count"
-        );
-        let mut seen_tasks = HashSet::new();
+        validate_tasks(self.environment(), &history.account, tasks)?;
         let mut rows = HashMap::new();
         let mut coverage = BrokerReportCoverage::default();
 
         for task in tasks {
-            segment(&task.task_id)?;
-            task.period.validate()?;
-            anyhow::ensure!(
-                task.account == history.account && seen_tasks.insert(&task.task_id),
-                "invalid broker report task scope"
-            );
             let Some(first) = self.get_broker_report_page(task, 0).await? else {
                 coverage.pending_reports += 1;
                 continue;
@@ -304,20 +338,64 @@ impl TBankClient {
             }
             coverage.ready_reports += 1;
         }
-        let ordered: BTreeMap<_, _> = rows.iter().collect();
-        let evidence = serde_json::to_vec(&(1, &history.account, ordered))?;
+        let digest = report_digest(&history.account, &rows)?;
         verify_coverage(history, instruments, &mut rows, &mut coverage)?;
-        coverage.matched_evidence_sha256 = evidence_digest(&evidence);
+        coverage.matched_evidence_sha256 = digest;
         Ok(coverage)
     }
+}
+
+pub(crate) fn validate_tasks(
+    environment: Environment,
+    account: &str,
+    tasks: &[BrokerReportTask],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        environment == Environment::Production,
+        "production endpoint required"
+    );
+    environment.account_id(account)?;
+    anyhow::ensure!(
+        (1..=MAX_TASKS).contains(&tasks.len()),
+        "invalid broker report task count"
+    );
+    let mut seen = HashSet::new();
+
+    for task in tasks {
+        segment(&task.task_id)?;
+        task.period.validate()?;
+        anyhow::ensure!(
+            task.account == account && seen.insert(&task.task_id),
+            "invalid broker report task scope"
+        );
+    }
+    Ok(())
+}
+
+// The operations ledger scopes trade numbers by instrument. Report pages carry
+// FIGI instead of the native ID. Check the listing board and ticker at the join.
+type ReportKey = (TradeId, String);
+type ReportRows = HashMap<ReportKey, VerifiedReportTrade>;
+
+fn report_digest(account: &str, rows: &ReportRows) -> anyhow::Result<String> {
+    let ordered: BTreeMap<_, _> = rows.iter().map(|((id, _), row)| (id, row)).collect();
+    // Preserve stored digests for every previously representable report.
+    let evidence = if ordered.len() == rows.len() {
+        serde_json::to_vec(&(1, account, ordered))?
+    } else {
+        let mut trades: Vec<_> = rows.iter().collect();
+        trades.sort_unstable_by_key(|(key, _)| *key);
+        serde_json::to_vec(&(2, account, trades))?
+    };
+    Ok(evidence_digest(&evidence))
 }
 
 fn add_page(
     task: &BrokerReportTask,
     pages: usize,
     page: ReportPage,
-    task_trades: &mut HashSet<TradeId>,
-    rows: &mut HashMap<TradeId, VerifiedReportTrade>,
+    task_trades: &mut HashSet<ReportKey>,
+    rows: &mut ReportRows,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         page.task_id == task.task_id
@@ -332,9 +410,9 @@ fn add_page(
     );
 
     for row in page.broker_report {
-        let id = TradeId::new_checked(&row.trade_id)?;
+        let id = (TradeId::new_checked(&row.trade_id)?, row.figi.clone());
         anyhow::ensure!(
-            task_trades.insert(id),
+            task_trades.insert(id.clone()),
             "duplicate trade within broker report"
         );
         let verified = row.verify(task.period)?;
@@ -355,10 +433,41 @@ fn add_page(
     Ok(())
 }
 
+fn reconcile_bond_trade(
+    instrument: &VerifiedInstrument,
+    row: &VerifiedReportTrade,
+    remaining: &mut Option<BondTradeCash>,
+) -> anyhow::Result<()> {
+    match (instrument.manifest.family, row.bond_cash, remaining) {
+        (InstrumentFamily::Bond, Some(cash), Some(balance)) => {
+            let units = i128::from(row.units);
+            let nominal = instrument.production_bond_nominal()?;
+            anyhow::ensure!(
+                cash.clean_nanos % units == 0
+                    && crate::history_recovery::clean_bond_quote(
+                        cash.clean_nanos / units,
+                        nominal
+                    )? == row.price_nanos,
+                "broker report clean amount disagrees with bond quote"
+            );
+            anyhow::ensure!(
+                cash.clean_nanos <= balance.clean_nanos
+                    && cash.accrued_nanos <= balance.accrued_nanos,
+                "broker report exceeds bond payment"
+            );
+            balance.clean_nanos -= cash.clean_nanos;
+            balance.accrued_nanos -= cash.accrued_nanos;
+        }
+        (InstrumentFamily::Share | InstrumentFamily::Fund, None, None) => {}
+        _ => anyhow::bail!("broker report quote convention conflicts with instrument"),
+    }
+    Ok(())
+}
+
 fn verify_coverage(
     history: &ReconciledSpotHistory,
     instruments: &[VerifiedInstrument],
-    rows: &mut HashMap<TradeId, VerifiedReportTrade>,
+    rows: &mut ReportRows,
     coverage: &mut BrokerReportCoverage,
 ) -> anyhow::Result<()> {
     let instruments: HashMap<_, _> = instruments
@@ -366,6 +475,7 @@ fn verify_coverage(
         .map(|instrument| (instrument.manifest.mapping.instrument, instrument))
         .collect();
     let mut matched_orders = HashSet::new();
+    let mut order_scopes = HashMap::new();
 
     for execution in &history.executions {
         let instrument = instruments
@@ -374,9 +484,13 @@ fn verify_coverage(
         let mut order = None;
         let mut fee_nanos = 0_i128;
         let mut matched = 0;
+        let mut remaining = execution.bond_cash;
 
         for trade in &execution.trades {
-            let Some(row) = rows.remove(&trade.id) else {
+            let Some(figi) = instrument.source["instrument"]["figi"].as_str() else {
+                continue;
+            };
+            let Some(row) = rows.remove(&(trade.id, figi.to_owned())) else {
                 continue;
             };
             anyhow::ensure!(
@@ -397,6 +511,12 @@ fn verify_coverage(
                 *order.get_or_insert(row.order_id) == row.order_id,
                 "broker report has multiple orders for an operation"
             );
+            reconcile_bond_trade(instrument, &row, &mut remaining)?;
+            let scope = (execution.instrument_id, execution.side);
+            anyhow::ensure!(
+                *order_scopes.entry(row.order_id).or_insert(scope) == scope,
+                "broker report order spans multiple instruments or sides"
+            );
             fee_nanos = fee_nanos
                 .checked_add(row.commission_nanos)
                 .context("broker report fee overflow")?;
@@ -410,6 +530,10 @@ fn verify_coverage(
         );
 
         if missing == 0 {
+            anyhow::ensure!(
+                remaining.is_none_or(|cash| cash.clean_nanos == 0 && cash.accrued_nanos == 0),
+                "broker report does not cover bond payment"
+            );
             matched_orders.insert(order.context("broker report order missing")?);
         }
         coverage.matched_trades += matched;
@@ -506,16 +630,7 @@ mod tests {
         );
     }
 
-    #[rstest::rstest]
-    #[case(None, false)]
-    #[case(Some(("figi", json!("BBG111111111"))), true)]
-    #[case(Some(("quantity", json!("11"))), true)]
-    #[case(Some(("brokerCommission", json!({"currency": "rub", "units": "2", "nano": 0}))), true)]
-    fn checks_exact_report_against_operation_and_instrument(
-        #[case] change: Option<(&str, Value)>,
-        #[case] rejects: bool,
-    ) {
-        let task = task();
+    fn report_history() -> (ReconciledSpotHistory, VerifiedInstrument) {
         let at = try_datetime_to_unix_nanos("2026-01-02T10:00:00.427Z".parse().unwrap()).unwrap();
         let instrument = VerifiedInstrument {
             manifest: serde_json::from_value::<InstrumentManifest>(json!({
@@ -538,7 +653,7 @@ mod tests {
             bond_coupons: vec![],
             dividends: vec![],
             transfers: None,
-            account: task.account.clone(),
+            account: task().account,
             opened_at: UnixNanos::default(),
             as_of: at,
             cash_nanos: 0,
@@ -560,6 +675,193 @@ mod tests {
             }],
             orders: HashMap::new(),
         };
+        (history, instrument)
+    }
+
+    #[rstest::rstest]
+    #[case("valid", true)]
+    #[case("wrong nominal", false)]
+    #[case("wrong price unit", false)]
+    #[case("missing accrued", false)]
+    #[case("wrong clean", false)]
+    #[case("wrong accrued", false)]
+    #[case("wrong total", false)]
+    #[case("wrong currency", false)]
+    #[case("wrong family", false)]
+    fn report_bond_quote_requires_clean_accrued_and_dirty_cash(
+        #[case] change: &str,
+        #[case] valid: bool,
+    ) {
+        let (mut history, mut instrument) = report_history();
+        instrument.manifest.family = InstrumentFamily::Bond;
+        instrument.manifest.mapping.lot_size = 1;
+        let reference = &mut instrument.source["instrument"];
+        reference["nominal"] = json!({"currency": "rub", "units": "1000"});
+        reference["initialNominal"] = reference["nominal"].clone();
+        for field in ["floatingCouponFlag", "perpetualFlag", "amortizationFlag"] {
+            reference[field] = json!(false);
+        }
+        let execution = &mut history.executions[0];
+        execution.trades[0].price_nanos = 95_125_000_000;
+        execution.bond_cash = Some(BondTradeCash {
+            clean_nanos: 9_512_500_000_000,
+            accrued_nanos: 20_000_000_000,
+        });
+        let mut row = report_trade();
+        row["price"] = json!({"currency":"%", "units":"95","nano":125_000_000});
+        row["orderAmount"] = json!({"currency":"rub","units":"9512","nano":500_000_000});
+        row["aciValue"] = json!({"units":"20"});
+        row["totalOrderAmount"] = json!({"currency":"rub","units":"9532","nano":500_000_000});
+
+        match change {
+            "valid" => {}
+            "wrong nominal" => {
+                reference["nominal"]["units"] = json!("500");
+                reference["initialNominal"]["units"] = json!("500");
+            }
+            "wrong price unit" => row["price"]["currency"] = json!("rub"),
+            "missing accrued" => row["aciValue"] = Value::Null,
+            "wrong clean" => {
+                row["orderAmount"]["units"] = json!("9511");
+                row["totalOrderAmount"]["units"] = json!("9531");
+            }
+            "wrong accrued" => {
+                row["aciValue"]["units"] = json!("19");
+                row["totalOrderAmount"]["units"] = json!("9531");
+            }
+            "wrong total" => row["totalOrderAmount"]["units"] = json!("9531"),
+            "wrong currency" => row["totalOrderAmount"]["currency"] = json!("usd"),
+            "wrong family" => instrument.manifest.family = InstrumentFamily::Share,
+            _ => unreachable!(),
+        }
+        let mut rows = ReportRows::new();
+        let result = add_page(
+            &task(),
+            1,
+            report_page(&[row]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .and_then(|()| {
+            verify_coverage(
+                &history,
+                &[instrument],
+                &mut rows,
+                &mut BrokerReportCoverage::default(),
+            )
+        });
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+
+    #[rstest::rstest]
+    #[case("order-2", false)]
+    #[case("order-1", true)]
+    fn report_trade_numbers_are_scoped_to_the_instrument(
+        #[case] order_id: &str,
+        #[case] rejects: bool,
+    ) {
+        let task = task();
+        let (mut history, first) = report_history();
+        let mut second = first.clone();
+        second.manifest.mapping.instrument = "OTHER.MOEX".parse().unwrap();
+        second.manifest.mapping.uid = "other-uid".into();
+        second.manifest.position_uid = "other-position".into();
+        second.manifest.ticker = "OTHER".into();
+        second.source["instrument"]["figi"] = json!("BBG111111111");
+        let mut execution = history.executions[0].clone();
+        execution.operation_id = "operation-2".into();
+        execution.instrument_id = second.manifest.mapping.instrument;
+        history.executions.push(execution);
+
+        let mut other = report_trade();
+        other["orderId"] = json!(order_id);
+        other["ticker"] = json!("OTHER");
+        other["figi"] = json!("BBG111111111");
+        let mut rows = ReportRows::new();
+        add_page(
+            &task,
+            1,
+            report_page(&[report_trade(), other.clone()]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let digest = report_digest(&task.account, &rows).unwrap();
+        let mut reverse = ReportRows::new();
+        add_page(
+            &task,
+            1,
+            report_page(&[other.clone(), report_trade()]),
+            &mut HashSet::new(),
+            &mut reverse,
+        )
+        .unwrap();
+        assert_eq!(report_digest(&task.account, &reverse).unwrap(), digest);
+        add_page(
+            &task,
+            1,
+            report_page(&[other.clone()]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        other["quantity"] = json!("12");
+        assert!(
+            add_page(
+                &task,
+                1,
+                report_page(&[other]),
+                &mut HashSet::new(),
+                &mut reverse
+            )
+            .is_err()
+        );
+        let mut coverage = BrokerReportCoverage {
+            ready_reports: 2,
+            ..Default::default()
+        };
+        let result = verify_coverage(&history, &[first, second], &mut rows, &mut coverage);
+        assert_eq!(result.is_err(), rejects);
+        if !rejects {
+            assert!(coverage.is_complete());
+            assert_eq!(coverage.matched_trades, 2);
+            assert_eq!(coverage.matched_orders, 2);
+        }
+    }
+
+    #[rstest::rstest]
+    fn report_digest_preserves_single_instrument_evidence() {
+        let task = task();
+        let mut rows = ReportRows::new();
+        add_page(
+            &task,
+            1,
+            report_page(&[report_trade()]),
+            &mut HashSet::new(),
+            &mut rows,
+        )
+        .unwrap();
+        let trade = rows.values().next().unwrap();
+        let prior = BTreeMap::from([(TradeId::new("trade-1"), trade)]);
+        let evidence = serde_json::to_vec(&(1, &task.account, prior)).unwrap();
+        assert_eq!(
+            report_digest(&task.account, &rows).unwrap(),
+            evidence_digest(&evidence)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(None, false)]
+    #[case(Some(("figi", json!("BBG111111111"))), true)]
+    #[case(Some(("quantity", json!("11"))), true)]
+    #[case(Some(("brokerCommission", json!({"currency": "rub", "units": "2", "nano": 0}))), true)]
+    fn checks_exact_report_against_operation_and_instrument(
+        #[case] change: Option<(&str, Value)>,
+        #[case] rejects: bool,
+    ) {
+        let task = task();
+        let (history, instrument) = report_history();
         let mut row = report_trade();
         if let Some((field, value)) = change {
             row[field] = value;

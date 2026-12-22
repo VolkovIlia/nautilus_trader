@@ -2760,6 +2760,54 @@ async def test_trade_history_keeps_original_receipts_and_event_time_limits(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_broker_report_tasks_require_valid_production_scope_before_io() -> None:
+    """
+    Reject invalid report tasks before any broker request.
+    """
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    sandbox = TBankHistoryClient("sandbox", "test-token")
+    client = TBankHistoryClient("production", "test-token")
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = datetime(2026, 1, 2, tzinfo=UTC)
+
+    task = {
+        "account": "account",
+        "period": {"from": start.isoformat(), "to": end.isoformat()},
+        "task_id": "report-1",
+    }
+
+    saved = json.dumps(task)
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.request_broker_report("account", start, end)
+
+    with pytest.raises(RuntimeError, match="production endpoint required"):
+        await sandbox.audit_production_broker_reports(provider, "account", [saved])
+
+    with pytest.raises(RuntimeError, match="invalid T-Bank report period"):
+        await client.request_broker_report("account", end, start)
+
+    with pytest.raises(ValueError, match="invalid broker report task descriptor"):
+        await client.audit_production_broker_reports(provider, "account", ["{}"])
+
+    for tasks, error in [
+        ([], "task count"),
+        ([saved] * 25, "task count"),
+        ([saved, saved], "task scope"),
+        ([saved, json.dumps(dict(task, account="other", task_id="other"))], "task scope"),
+        ([json.dumps(dict(task, task_id="../report"))], "invalid instrument or path identifier"),
+        (
+            [json.dumps(dict(task, period={"from": end.isoformat(), "to": start.isoformat()}))],
+            "invalid T-Bank report period",
+        ),
+    ]:
+        with pytest.raises(RuntimeError, match=error):
+            await client.audit_production_broker_reports(provider, "account", tasks)
+
+    with pytest.raises(RuntimeError, match="invalid cash audit limits"):
+        await client.audit_production_broker_reports(provider, "account", [saved], max_pages=0)
+
+
+@pytest.mark.asyncio
 async def test_production_cash_history_audit_checks_scope_before_io() -> None:
     """
     Reject invalid scope before contacting the broker.

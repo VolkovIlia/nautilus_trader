@@ -461,6 +461,46 @@ reconciled operations. A pending report or missing trade produces a nonzero
 exit status. Rerunning the same descriptors compares the same report scopes.
 The audit prints counts and a digest of the matched evidence.
 
+The public Python API supports the same workflow. Use a production
+`TBankHistoryClient` and timezone-aware UTC datetimes. Request each period
+once and store the returned JSON string privately. It contains the broker
+account and task identifiers.
+
+```python
+task = await client.request_broker_report(account, start, end)
+```
+
+Pass a sequence of saved descriptors after restart. Include closed positions
+when loading the provider. The cash audit requires a quiet account with no
+active orders or stops.
+
+```python
+provider = await client.moex_account_instruments(account, history_max_pages=25)
+audit, coverage = await client.audit_production_broker_reports(
+    provider,
+    account,
+    saved_tasks,
+    max_pages=25,
+)
+if not coverage.is_complete:
+    print(coverage.pending_reports, coverage.missing_trades)
+```
+
+In Rust use `TBankInstrumentUniverse::audit_production_broker_reports` with
+the same client and saved `BrokerReportTask` values. Both APIs check all
+task scopes before loading the account. A completed report must agree with
+operations for each reported trade. The join uses FIGI and trade number,
+then checks the listing board and ticker. Identical rows across overlapping
+reports count once. Conflicting rows or one order spanning different
+instruments or sides fail reconciliation. The evidence digest is independent
+of task order and preserves earlier values for globally unique trade numbers.
+For fixed RUB bonds the report price must be a percentage of the verified
+nominal. Each trade must reconcile the clean amount, accrued interest and
+total payment. A complete order must also exhaust the operation's clean
+and accrued amounts separately.
+Coverage measures the supplied reports against the full cash history.
+Missing trades can require additional reporting periods.
+
 Set `inspect_margin` to `true` to check the account with `GetMarginAttributes`.
 The audit reports liquid portfolio value, initial and maintenance margin,
 margin including active orders, and the reported funds shortfall in exact RUB.

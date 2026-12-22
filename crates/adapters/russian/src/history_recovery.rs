@@ -1660,7 +1660,7 @@ impl ContractHistory<'_> {
     }
 }
 
-fn clean_bond_quote(cash_nanos: i128, nominal: Decimal) -> anyhow::Result<i128> {
+pub(crate) fn clean_bond_quote(cash_nanos: i128, nominal: Decimal) -> anyhow::Result<i128> {
     let mut quote = Decimal::try_from_i128_with_scale(cash_nanos, 9)?
         .checked_mul(Decimal::from(100))
         .and_then(|value| value.checked_div(nominal))

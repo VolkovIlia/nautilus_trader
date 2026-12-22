@@ -22,6 +22,7 @@ __all__ = [
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",
+    "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
     "TBankCashTransferPosting",
@@ -197,6 +198,23 @@ class RussianTradingCalendar:
         end_ns: int,
         as_of_ns: int,
     ) -> RussianBarCoverage: ...
+
+@typing.final
+class TBankBrokerReportCoverage:
+    @property
+    def is_complete(self) -> bool: ...
+    @property
+    def ready_reports(self) -> int: ...
+    @property
+    def pending_reports(self) -> int: ...
+    @property
+    def matched_trades(self) -> int: ...
+    @property
+    def missing_trades(self) -> int: ...
+    @property
+    def matched_orders(self) -> int: ...
+    @property
+    def matched_evidence_sha256(self) -> str: ...
 
 @typing.final
 class TBankCandleHistory:
@@ -403,6 +421,18 @@ class TBankHistoryClient:
         broker_fx_account: str | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def request_broker_report(
+        self, account: str, start: datetime.datetime, end: datetime.datetime
+    ) -> typing.Awaitable[str]: ...
+    def audit_production_broker_reports(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        tasks: typing.Sequence[str],
+        *,
+        max_age_ns: int = ...,
+        max_pages: int = 10,
+    ) -> typing.Awaitable[tuple[TBankCashHistoryAudit, TBankBrokerReportCoverage]]: ...
     def audit_production_cash_history(
         self,
         provider: TBankInstrumentProvider,

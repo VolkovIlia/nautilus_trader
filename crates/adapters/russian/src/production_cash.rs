@@ -488,6 +488,7 @@ impl TBankClient {
         max_pages: usize,
         tasks: &[BrokerReportTask],
     ) -> anyhow::Result<(ProductionCashHistoryAudit, BrokerReportCoverage)> {
+        crate::broker_report::validate_tasks(self.environment(), account, tasks)?;
         let (audit, history, instruments) = self
             .production_cash_history(account, manifests, book, max_age_ns, max_pages)
             .await?;
