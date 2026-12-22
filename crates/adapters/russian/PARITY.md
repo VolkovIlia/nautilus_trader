@@ -2943,6 +2943,16 @@ reconciliation. Unsent orders receive an `OrderDenied` with the reason
 `VALIDATION_FAILED: T-Bank list interrupted by cancellation`. This does
 not confirm that the broker canceled the targeted order.
 
+For standalone orders, `cancel_order` and scoped `cancel_all_orders` can
+interrupt the client's read-only checks before submission. This includes
+market orders and position reductions. The client matches the original
+initialization and position route before any broker normalization. The
+strategy receives an `OrderDenied` linked to the initialization with
+`VALIDATION_FAILED: T-Bank submission interrupted by cancellation`.
+Once the worker claims the order, cancellation cannot interrupt dispatch
+or settlement. Reconcile the venue state before retrying. This local
+cancellation path excludes bracket entries and emulator releases.
+
 A strategy can also call `cancel_order` for a member still in
 `INITIALIZED` while the list is active. The client verifies the original
 initialization and route and checks whether the worker has admitted the

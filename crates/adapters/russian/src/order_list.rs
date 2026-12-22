@@ -105,7 +105,7 @@ impl ActiveList {
             return Ok(false);
         };
 
-        if check_waiting(cache, client, &active.members[index]).is_err() {
+        if check_unsubmitted(cache, client, &active.members[index]).is_err() {
             return Ok(false);
         }
         let admitted = active
@@ -274,6 +274,9 @@ impl ListStop {
 
     pub(crate) fn denial(self, cmd: &SubmitOrder, at: UnixNanos) -> OrderDenied {
         let reason = match self {
+            Self::Interrupted if cmd.order_init.order_list_id.is_none() => {
+                "T-Bank submission interrupted by cancellation"
+            }
             Self::Interrupted => "T-Bank list interrupted by cancellation",
             Self::Expired => "T-Bank list command expired",
             Self::Future => "T-Bank list command timestamp in the future",
@@ -364,11 +367,9 @@ pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> a
     check_waiting(cache, client, cmd)
 }
 
-pub(crate) fn check_waiting(
-    cache: &Cache,
-    client: ClientId,
-    cmd: &SubmitOrder,
-) -> anyhow::Result<()> {
+// A cancellation can also target a standalone market order or a position
+// reduction. Keep list and queue eligibility stricter than identity checks.
+fn check_unsubmitted(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
     let order = cache.try_order_owned(&cmd.client_order_id)?;
     let init = &cmd.order_init;
     anyhow::ensure!(
@@ -385,7 +386,21 @@ pub(crate) fn check_waiting(
             && order.filled_qty().is_zero()
             && order.events_ref().len() == 1
             && cache.client_id(&cmd.client_order_id) == Some(&client)
-            && cache.position_id(&cmd.client_order_id).is_none()
+            && cache.position_id(&cmd.client_order_id).copied() == cmd.position_id,
+        "waiting order differs from native initialization"
+    );
+    Ok(())
+}
+
+pub(crate) fn check_waiting(
+    cache: &Cache,
+    client: ClientId,
+    cmd: &SubmitOrder,
+) -> anyhow::Result<()> {
+    check_unsubmitted(cache, client, cmd)?;
+    let init = &cmd.order_init;
+    anyhow::ensure!(
+        cmd.position_id.is_none()
             && init.order_type == OrderType::Limit
             && (init.time_in_force == TimeInForce::Day
                 || init.order_list_id.is_none()
@@ -580,6 +595,118 @@ pub(crate) mod tests {
         }
         assert!(!stop(&cancel));
         assert!(!complete.stop.is_cancelled());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn standalone_cancellation_uses_native_identity_before_dispatch(
+        #[values(OrderType::Market, OrderType::Limit)] kind: OrderType,
+        #[values(false, true)] reduction: bool,
+        #[values(false, true)] all: bool,
+    ) {
+        use nautilus_model::identifiers::PositionId;
+
+        let client = ClientId::from("TBANK");
+        let target = reduction.then(|| PositionId::from("TARGET"));
+        let mut builder = OrderTestBuilder::new(kind);
+        builder
+            .instrument_id("TEST.MOEX".parse().unwrap())
+            .side(if reduction {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            })
+            .quantity(Quantity::from(20))
+            .reduce_only(reduction);
+
+        if kind == OrderType::Limit {
+            builder.price(Price::from("100.25"));
+        }
+        let order = builder.build();
+        let original = Arc::new(SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            target,
+            UUID4::new(),
+            11.into(),
+        ));
+        let mut prepared = (*original).clone();
+        prepared.position_id = None;
+        prepared.order_init.reduce_only = false;
+        let mut cache = Cache::default();
+        cache
+            .add_order(order.clone(), target, Some(client), true)
+            .unwrap();
+        let mut wrong = Cache::default();
+        wrong
+            .add_order(order, Some(PositionId::from("OTHER")), Some(client), true)
+            .unwrap();
+        let slot = ActiveList::default();
+        let active = slot.register(std::slice::from_ref(&original)).unwrap();
+        let stop = |cache: &Cache, ts| {
+            if all {
+                slot.interrupt_all(
+                    cache,
+                    client,
+                    &CancelAllOrders::new(
+                        prepared.trader_id,
+                        Some(client),
+                        prepared.strategy_id,
+                        prepared.instrument_id,
+                        Some(prepared.order_init.order_side),
+                        UUID4::new(),
+                        ts,
+                        None,
+                        None,
+                    ),
+                )
+                .unwrap()
+            } else {
+                slot.interrupt_local(
+                    cache,
+                    client,
+                    &CancelOrder::new(
+                        prepared.trader_id,
+                        Some(client),
+                        prepared.strategy_id,
+                        prepared.instrument_id,
+                        prepared.client_order_id,
+                        None,
+                        UUID4::new(),
+                        ts,
+                        None,
+                        None,
+                    ),
+                )
+                .unwrap()
+            }
+        };
+        assert!(!stop(&wrong, 12.into()));
+        assert!(!stop(&cache, 10.into()));
+        let read = admit(
+            Some(&active),
+            &prepared,
+            std::future::pending::<anyhow::Result<()>>(),
+        );
+        let (result, canceled) = tokio::join!(biased; read, async { stop(&cache, 12.into()) });
+        assert!(canceled);
+        let reason = ListStop::classify(&result.unwrap_err(), ListStop::Admission);
+        let denial = reason.denial(&prepared, 13.into());
+        assert_eq!(denial.causation_id, Some(original.order_init.event_id));
+        assert!(
+            denial
+                .reason
+                .contains("submission interrupted by cancellation")
+        );
+        drop(active);
+
+        let admitted = slot.register(&[original]).unwrap();
+        admit(Some(&admitted), &prepared, async { Ok(()) })
+            .await
+            .unwrap();
+        assert!(!stop(&cache, 14.into()));
+        assert!(!admitted.stop.is_cancelled());
     }
 
     #[tokio::test]

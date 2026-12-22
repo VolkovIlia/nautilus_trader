@@ -47,6 +47,9 @@ impl TBankReconciliationClient {
             side: cmd.order_init.order_side,
         };
         let bracket_entry = cmd.order_init.contingency_type == Some(ContingencyType::Oto);
+        // Position routing and reduce-only flags can be normalized for the
+        // broker. Match cancellation against the original native command.
+        let original = (!list && !bracket_entry).then(|| Arc::new(cmd.clone()));
         let (
             local_positions,
             prior_orders,
@@ -208,9 +211,13 @@ impl TBankReconciliationClient {
             working,
         };
         let batch = CashBatch {
-            active: list
-                .then(|| self.active_list.register(&commands))
-                .transpose()?,
+            active: if list {
+                Some(self.active_list.register(&commands)?)
+            } else if let Some(original) = original.filter(|_| admission.release_id.is_none()) {
+                Some(self.active_list.register(&[original])?)
+            } else {
+                None
+            },
             list,
             command_age: crate::order_list::submission_age(list, max_age, self.list_age_ns),
             command_at,
@@ -491,16 +498,19 @@ impl CashBatch {
             Err(e) if self.list => return Err(e),
             Err(e) => {
                 let at = get_atomic_clock_realtime().get_time_ns();
-                let event = OrderDenied::new(
-                    cmd.trader_id,
-                    cmd.strategy_id,
-                    cmd.instrument_id,
-                    cmd.client_order_id,
-                    "VALIDATION_FAILED: T-Bank admission refused".into(),
-                    UUID4::new(),
-                    at,
-                    at,
-                );
+                let event = match ListStop::classify(&e, ListStop::Admission) {
+                    ListStop::Interrupted => ListStop::Interrupted.denial(cmd, at),
+                    _ => OrderDenied::new(
+                        cmd.trader_id,
+                        cmd.strategy_id,
+                        cmd.instrument_id,
+                        cmd.client_order_id,
+                        "VALIDATION_FAILED: T-Bank admission refused".into(),
+                        UUID4::new(),
+                        at,
+                        at,
+                    ),
+                };
                 self.sender
                     .send(ExecutionEvent::Order(OrderEventAny::Denied(event)))
                     .map_err(|_| anyhow::anyhow!("execution receiver closed"))?;

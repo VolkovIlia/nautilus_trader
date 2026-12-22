@@ -484,6 +484,7 @@ impl ClassExecutionClient {
             return Ok(());
         }
         let command = command?;
+        let original = (!list && !independent).then(|| Arc::new(cmd.clone()));
         let snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
         let (release_id, entry, command_at) = if list {
             (None, None, cmd.ts_init)
@@ -564,11 +565,14 @@ impl ClassExecutionClient {
             let (waiting, active) = self.submission_queue.start(&commands[0])?;
             (Some(waiting), Some(active))
         } else {
-            (
-                None,
-                list.then(|| self.active_list.register(&commands))
-                    .transpose()?,
-            )
+            let active = if list {
+                Some(self.active_list.register(&commands)?)
+            } else if let Some(original) = original.filter(|_| release_id.is_none()) {
+                Some(self.active_list.register(&[original])?)
+            } else {
+                None
+            };
+            (None, active)
         };
         let mut batch = Batch {
             active,
@@ -642,7 +646,7 @@ impl Batch {
     fn deny(&self, commands: &[Arc<SubmitOrder>], reason: ListStop) {
         for cmd in commands {
             let at = clock();
-            let event = if self.list {
+            let event = if self.list || matches!(reason, ListStop::Interrupted) {
                 reason.denial(cmd, at)
             } else {
                 OrderDenied::new(
