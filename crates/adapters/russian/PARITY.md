@@ -3638,6 +3638,15 @@ grants trading permission. Earlier receipts identify the command and instruction
 without its price, quantity or lot size. The oldest journals contain no
 receipts for waiting delivery orders. An initialized order alone cannot prove non-dispatch.
 
+For standalone commands, queued limits and independent lists, new journal
+entries bind the broker instrument UID, position UID, lot size, price and
+quantity precision, minimum price increment and dated terms ID before
+dispatch. A mismatch prevents submission or recovery of an initialized
+order. A replacement must preserve the original custody identity and
+price grid. Denied orders can still be replayed after a listing leaves
+the inventory. Older entries retain the checks supported by their recorded
+fields. Reopening a journal never adds today's listing to an older entry.
+
 For a native sandbox order list on one instrument, the class execution
 client checks the remaining list before each dispatch. This includes
 currency, metal and option limits. It checks aggregate cash, fees and

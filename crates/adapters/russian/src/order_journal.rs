@@ -43,9 +43,12 @@ use crate::{
         HistoricalSpotExecution, HistoricalSpotOrder, IncomeCut, ReconciledSpotHistory,
         opening_request_key,
     },
-    orders::{BrokerFillStage, BrokerOrderObservation, OrderInstruction, PreparedOrder},
+    market::MarketMapping,
+    orders::{
+        BrokerFillStage, BrokerOrderObservation, ListingDetails, OrderInstruction, PreparedOrder,
+    },
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
-    provider::InstrumentFamily,
+    provider::{InstrumentFamily, VerifiedInstrument},
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
 
@@ -312,7 +315,7 @@ impl FinancialSource {
 
 // A local receipt is not a broker intent. The command can reach the
 // broker only through a matching subsequent Submit record.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QueueReceipt {
     pub client: ClientId,
@@ -330,6 +333,37 @@ pub(crate) struct QueueReceipt {
     list: Option<OrderListId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lot_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    listing: Option<Box<AdmissionListing>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionListing {
+    mapping: MarketMapping,
+    details: ListingDetails,
+    terms_id: String,
+}
+
+impl AdmissionListing {
+    fn capture(item: &VerifiedInstrument) -> Self {
+        Self {
+            mapping: item.manifest.mapping.clone(),
+            details: ListingDetails::capture(item),
+            terms_id: item.terms_id.clone(),
+        }
+    }
+
+    fn matches(&self, order: &PreparedOrder) -> bool {
+        order.uid() == self.mapping.uid
+            && order.terms_id() == self.terms_id
+            && order.price_precision() == self.mapping.price_precision
+            && order.size_precision() == self.mapping.size_precision
+            && order
+                .native_units(1)
+                .is_ok_and(|units| units == i64::from(self.mapping.lot_size))
+            && order.listing.as_deref() == Some(&self.details)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -358,6 +392,7 @@ impl QueueReceipt {
             direct: None,
             list: cmd.order_init.order_list_id,
             lot_size: None,
+            listing: None,
         }
     }
 
@@ -436,6 +471,12 @@ impl QueueReceipt {
                 .context("queued order outside current inventory")?;
             let family = item.manifest.family;
             anyhow::ensure!(
+                self.listing
+                    .as_deref()
+                    .is_none_or(|listing| *listing == AdmissionListing::capture(item)),
+                "admitted listing changed before recovery"
+            );
+            anyhow::ensure!(
                 self.lot_size
                     .is_none_or(|lot| lot == item.manifest.mapping.lot_size),
                 "queued lot size differs from current inventory"
@@ -497,6 +538,11 @@ impl QueueReceipt {
             };
             anyhow::ensure!(
                 order.side() == direct.side
+                    && self
+                        .listing
+                        .as_deref()
+                        .is_none_or(|listing| listing.matches(order)
+                            && order.family() == Some(direct.family))
                     && order.family().is_none_or(|family| family == direct.family)
                     && self.lot_size.is_none_or(|lot| {
                         order.has_futures_tick() == (direct.family == InstrumentFamily::Future)
@@ -551,6 +597,19 @@ impl JournalWriter {
     }
 
     fn check_receipt(&self, row: &QueueReceipt) -> anyhow::Result<()> {
+        if let Some(listing) = &row.listing {
+            listing.mapping.validate()?;
+            listing.details.validate()?;
+            anyhow::ensure!(
+                row.direct.is_some()
+                    && row.instrument == listing.mapping.instrument
+                    && !listing.terms_id.is_empty()
+                    && row
+                        .lot_size
+                        .is_none_or(|lot| lot == listing.mapping.lot_size),
+                "invalid admission listing"
+            );
+        }
         self.check_identity(row.id, row.command, row.init)
     }
 
@@ -593,6 +652,7 @@ impl JournalWriter {
                     && row.trader == first.trader
                     && row.strategy == first.strategy
                     && row.instrument == first.instrument
+                    && row.listing == first.listing
                     && row.delivery.is_none()
                     && row.lot_size.is_none()
                     && direct.family == terms.family
@@ -710,7 +770,7 @@ impl JournalWriter {
     }
 
     fn track_receipt(&mut self, row: &QueueReceipt) {
-        self.queued.insert(row.id, *row);
+        self.queued.insert(row.id, row.clone());
         self.queued_commands.insert(row.command);
         self.queued_inits.insert(row.init);
     }
@@ -805,7 +865,7 @@ impl JournalWriter {
 pub(crate) struct QueueWriter {
     writer: Weak<Mutex<JournalWriter>>,
     kind: QueueKind,
-    listings: HashMap<InstrumentId, (InstrumentFamily, u32)>,
+    listings: HashMap<InstrumentId, (InstrumentFamily, AdmissionListing)>,
 }
 
 #[derive(Debug)]
@@ -819,7 +879,7 @@ impl QueueWriter {
     pub(crate) fn retain(&self, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
         let instruction =
             OrderInstruction::from_native(cmd.order_init.order_type, cmd.order_init.time_in_force)?;
-        let &(family, lot) = self
+        let &(family, ref listing) = self
             .listings
             .get(&cmd.instrument_id)
             .context("order outside queue inventory")?;
@@ -846,7 +906,8 @@ impl QueueWriter {
         };
         anyhow::ensure!(permitted, "order outside queue policy");
         let mut receipt = QueueReceipt::new(client, cmd);
-        receipt.lot_size = Some(lot);
+        receipt.lot_size = Some(listing.mapping.lot_size);
+        receipt.listing = Some(Box::new(listing.clone()));
         receipt.direct = Some(DirectOrder {
             family,
             instruction,
@@ -5058,7 +5119,7 @@ impl OrderJournal {
         cache: &Cache,
         client: ClientId,
         commands: &[SubmitOrder],
-        family: InstrumentFamily,
+        item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
         let command = commands
             .first()
@@ -5086,8 +5147,9 @@ impl OrderJournal {
             );
             crate::order_list::check_leg(cache, client, cmd)?;
             let mut receipt = QueueReceipt::new(client, cmd);
+            receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
             receipt.direct = Some(DirectOrder {
-                family,
+                family: item.manifest.family,
                 instruction: OrderInstruction::LimitDay,
                 side: cmd.order_init.order_side,
                 quantity: cmd.order_init.quantity,
@@ -5108,7 +5170,7 @@ impl OrderJournal {
         cache: &Cache,
         client: ClientId,
         cmd: &SubmitOrder,
-        family: InstrumentFamily,
+        item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
         let mut receipt = QueueReceipt::new(client, cmd);
         let order = cache.try_order_owned(&receipt.id)?;
@@ -5120,8 +5182,9 @@ impl OrderJournal {
                 && cache.client_id(&receipt.id) == Some(&client),
             "expected original standalone order"
         );
+        receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
         receipt.direct = Some(DirectOrder {
-            family,
+            family: item.manifest.family,
             instruction: OrderInstruction::from_native(order.order_type(), order.time_in_force())?,
             side: order.order_side(),
             quantity: order.quantity(),
@@ -5152,7 +5215,10 @@ impl OrderJournal {
             let mapping = &item.manifest.mapping;
             anyhow::ensure!(
                 listings
-                    .insert(mapping.instrument, (item.manifest.family, mapping.lot_size))
+                    .insert(
+                        mapping.instrument,
+                        (item.manifest.family, AdmissionListing::capture(item))
+                    )
                     .is_none(),
                 "duplicate queue instrument"
             );
@@ -5181,7 +5247,7 @@ impl OrderJournal {
             );
 
             if receipt.list.is_none() {
-                pending.push(*receipt);
+                pending.push(receipt.clone());
             }
         }
         pending.sort_by_key(|row| row.id);
@@ -5528,7 +5594,7 @@ mod tests {
 
         if list {
             journal
-                .retain_list_admission(&cache, client, &legs, InstrumentFamily::Share)
+                .retain_list_admission(&cache, client, &legs, &crate::orders::tests::fixture().0)
                 .unwrap();
         } else {
             let mut receipt = QueueReceipt::new(client, &legs[0]);
@@ -5577,7 +5643,7 @@ mod tests {
         };
         let history = opening_history(&external);
         let retain = |journal: &OrderJournal| {
-            journal.retain_list_admission(&cache, client, &legs, InstrumentFamily::Share)
+            journal.retain_list_admission(&cache, client, &legs, &crate::orders::tests::fixture().0)
         };
 
         if opening_first {

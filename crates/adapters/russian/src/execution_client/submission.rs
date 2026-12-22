@@ -187,7 +187,7 @@ impl TBankReconciliationClient {
                 &*mode.cache.try_borrow()?,
                 self.id,
                 cmd,
-                instruments[instrument_index].manifest.family,
+                &instruments[instrument_index],
             )?;
         }
 
@@ -196,7 +196,7 @@ impl TBankReconciliationClient {
                 &*mode.cache.try_borrow()?,
                 self.id,
                 &commands,
-                instruments[instrument_index].manifest.family,
+                &instruments[instrument_index],
             )?;
         }
         let cancel = self.tasks.cancellation_token();
@@ -690,11 +690,11 @@ mod tests {
         cmd.position_id = None;
         cmd.order_init.reduce_only = false;
         journal
-            .retain_admission(&cache, client, &cmd, family)
+            .retain_admission(&cache, client, &cmd, &verified)
             .unwrap();
         assert!(
             journal
-                .retain_admission(&cache, client, &cmd, family)
+                .retain_admission(&cache, client, &cmd, &verified)
                 .is_err()
         );
         assert!(journal.requests().is_empty());
@@ -769,7 +769,7 @@ mod tests {
         let (item, terms) = fixture();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("intent.jsonl");
-        let mut journal = recovery::tests::working_journal(&path, production);
+        let journal = recovery::tests::working_journal(&path, production);
         let client = ClientId::from("TBANK");
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(terms.instrument)
@@ -789,8 +789,62 @@ mod tests {
         let mut cache = Cache::default();
         cache.add_order(order, None, Some(client), true).unwrap();
         journal
-            .retain_admission(&cache, client, &cmd, item.manifest.family)
+            .retain_admission(&cache, client, &cmd, &item)
             .unwrap();
+
+        drop(journal);
+        let before = std::fs::read(&path).unwrap();
+        let mut journal =
+            OrderJournal::reopen_scoped(&path, "account", production.then_some(terms.instrument))
+                .unwrap();
+        let receipts = journal.undispatched_queue().unwrap();
+        let [receipt] = receipts.as_slice() else {
+            panic!("expected a standalone receipt");
+        };
+
+        for change in ["uid", "position", "terms", "lot", "tick"] {
+            let mut changed = item.clone();
+            let mut revised = terms.clone();
+
+            match change {
+                "uid" => changed.manifest.mapping.uid.push('2'),
+                "position" => changed.manifest.position_uid.push('2'),
+                "terms" => {
+                    changed.terms_id.push('2');
+                    revised.id.clone_from(&changed.terms_id);
+                }
+                "lot" => {
+                    changed.manifest.mapping.lot_size = 5;
+                    revised.money.lot_size = Decimal::from(5);
+                }
+                _ => {
+                    changed.min_price_increment *= Decimal::TWO;
+                    revised.money.price_increment = changed.min_price_increment;
+                }
+            }
+            assert!(
+                receipt
+                    .verify_native(
+                        &cache,
+                        client,
+                        cmd.trader_id,
+                        std::slice::from_ref(&changed)
+                    )
+                    .is_err()
+            );
+            let mut intent =
+                PreparedOrder::from_command("account", &cmd, &changed, &revised, 11.into(), 5)
+                    .unwrap();
+            intent.initial_submission_event(
+                &cmd,
+                recovery::tests::working_account(production),
+                None,
+                12.into(),
+            );
+            assert!(journal.admit_submit(intent).is_err());
+            assert!(journal.requests().is_empty());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
 
         for (price, quantity) in [("100.05", 20), ("100.00", 10), ("100.00", 20)] {
             let mut wire = cmd.clone();
@@ -825,7 +879,16 @@ mod tests {
     fn list_admission_recovery_preflights_every_member(
         #[values(false, true)] production: bool,
         #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
-        #[values("complete", "events", "missing", "changed", "extra")] scenario: &str,
+        #[values(
+            "complete",
+            "events",
+            "missing",
+            "changed",
+            "extra",
+            "uid",
+            "position_uid"
+        )]
+        scenario: &str,
     ) {
         use nautilus_model::{
             enums::{OrderType, TimeInForce},
@@ -853,7 +916,7 @@ mod tests {
         for invalid in [&legs[..1], reversed.as_slice()] {
             assert!(
                 journal
-                    .retain_list_admission(&original, client, invalid, family)
+                    .retain_list_admission(&original, client, invalid, &verified)
                     .is_err()
             );
         }
@@ -861,16 +924,16 @@ mod tests {
         mixed[1].causation_id = Some(UUID4::new());
         assert!(
             journal
-                .retain_list_admission(&original, client, &mixed, family)
+                .retain_list_admission(&original, client, &mixed, &verified)
                 .is_err()
         );
         assert!(!journal.has_pending_list_members().unwrap());
         journal
-            .retain_list_admission(&original, client, &legs, family)
+            .retain_list_admission(&original, client, &legs, &verified)
             .unwrap();
         assert!(
             journal
-                .retain_list_admission(&original, client, &legs, family)
+                .retain_list_admission(&original, client, &legs, &verified)
                 .is_err()
         );
         assert!(journal.requests().is_empty());
@@ -899,6 +962,14 @@ mod tests {
                 original.try_order_owned(&leg.client_order_id).unwrap()
             };
             cache.add_order(order, None, Some(client), true).unwrap();
+        }
+
+        if scenario == "uid" {
+            verified.manifest.mapping.uid.push('2');
+        }
+
+        if scenario == "position_uid" {
+            verified.manifest.position_uid.push('2');
         }
 
         if scenario == "complete" {

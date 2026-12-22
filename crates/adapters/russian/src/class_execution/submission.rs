@@ -543,7 +543,7 @@ impl ClassExecutionClient {
                 &cache,
                 self.id,
                 cmd,
-                selected.verified.manifest.family,
+                &selected.verified,
             )?;
         }
 
@@ -552,7 +552,7 @@ impl ClassExecutionClient {
                 &cache,
                 self.id,
                 &commands,
-                selected.verified.manifest.family,
+                &selected.verified,
             )?;
         }
         drop(cache);
@@ -1017,6 +1017,117 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[tokio::test]
+    async fn standalone_cancel_survives_restart_before_denial_publication(
+        #[values(false, true)] all: bool,
+        #[values(false, true)] bond: bool,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        let (_dir, mut adapter, cache, _, config) =
+            fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
+        adapter.connected = true;
+        let client = adapter.id;
+        let cmd = delivery_order(
+            &mut cache.borrow_mut(),
+            &config.terms[0].instrument.to_string(),
+            TimeInForce::Day,
+            OrderSide::Buy,
+        );
+        let path = &config.reconciliation.journal_path;
+        {
+            // Hold the real journal lock just as the submission worker does.
+            let owner = adapter.owner().unwrap().lock().await;
+            owner
+                .journal()
+                .retain_admission(
+                    &cache.borrow(),
+                    client,
+                    &cmd,
+                    &config.reconciliation.instruments[0],
+                )
+                .unwrap();
+            let active = adapter
+                .active_list
+                .register(std::slice::from_ref(&cmd))
+                .unwrap();
+            let cancel = async {
+                if all {
+                    adapter.cancel_all_orders(CancelAllOrders::new(
+                        cmd.trader_id,
+                        Some(client),
+                        cmd.strategy_id,
+                        cmd.instrument_id,
+                        Some(OrderSide::Buy),
+                        UUID4::new(),
+                        12.into(),
+                        None,
+                        None,
+                    ))
+                } else {
+                    adapter.cancel_order(CancelOrder::new(
+                        cmd.trader_id,
+                        Some(client),
+                        cmd.strategy_id,
+                        cmd.instrument_id,
+                        cmd.client_order_id,
+                        None,
+                        UUID4::new(),
+                        12.into(),
+                        None,
+                        None,
+                    ))
+                }
+            };
+            let prepare = crate::order_list::admit(
+                Some(&active),
+                &cmd,
+                std::future::pending::<anyhow::Result<()>>(),
+            );
+            let (result, canceled) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(biased; prepare, cancel)
+            })
+            .await
+            .unwrap();
+            canceled.unwrap();
+            assert!(matches!(
+                ListStop::classify(&result.unwrap_err(), ListStop::Admission),
+                ListStop::Interrupted
+            ));
+            assert!(owner.journal().requests().is_empty());
+        }
+        let bytes = std::fs::read(path).unwrap();
+        drop(adapter);
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let adapter = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for _ in 0..2 {
+            engine.recover_retained_order_terminal(client, &[]).unwrap();
+            let order = cache
+                .borrow()
+                .try_order_owned(&cmd.client_order_id)
+                .unwrap();
+            assert_eq!(order.status(), OrderStatus::Denied);
+            assert_eq!(order.events_ref().len(), 2);
+            let OrderEventAny::Denied(denial) = order.events_ref()[1] else {
+                panic!("expected terminal denial");
+            };
+            assert_eq!(denial.causation_id, Some(cmd.order_init.event_id));
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[rstest::rstest]
     fn contract_queue_recovers_only_matching_native_initialization(
         #[values(false, true)] matching: bool,
     ) {
@@ -1095,7 +1206,20 @@ mod tests {
             InstrumentFamily::Currency
         )]
         family: InstrumentFamily,
-        #[values("original", "price", "side", "quantity", "lot", "family")] change: &str,
+        #[values(
+            "original",
+            "price",
+            "side",
+            "quantity",
+            "lot",
+            "family",
+            "uid",
+            "position",
+            "terms",
+            "tick",
+            "precision"
+        )]
+        change: &str,
     ) {
         let (_dir, adapter, cache, _, mut config) =
             fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
@@ -1127,8 +1251,14 @@ mod tests {
         writer.retain(client, &cmd).unwrap();
         drop(journal);
 
-        if change == "lot" {
-            listings[0].manifest.mapping.lot_size = 2;
+        match change {
+            "lot" => listings[0].manifest.mapping.lot_size = 2,
+            "uid" => listings[0].manifest.mapping.uid.push('2'),
+            "position" => listings[0].manifest.position_uid.push('2'),
+            "terms" => listings[0].terms_id.push('2'),
+            "tick" => listings[0].min_price_increment *= Decimal::TWO,
+            "precision" => listings[0].manifest.mapping.price_precision += 1,
+            _ => {}
         }
 
         if change == "family" {
@@ -1149,7 +1279,10 @@ mod tests {
 
     #[rstest::rstest]
     fn queued_limit_rejects_changed_dispatch_terms(
-        #[values("price", "quantity", "side", "lot", "contract")] change: &str,
+        #[values(
+            "price", "quantity", "side", "lot", "contract", "uid", "position", "terms", "tick"
+        )]
+        change: &str,
     ) {
         let (_dir, adapter, cache, _, config) =
             fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
@@ -1176,6 +1309,16 @@ mod tests {
             "price" => original.order_init.price = Some(Price::from("100.01")),
             "quantity" => original.order_init.quantity = Quantity::from(2),
             "side" => original.order_init.order_side = OrderSide::Sell,
+            "uid" => listing.manifest.mapping.uid.push('2'),
+            "position" => listing.manifest.position_uid.push('2'),
+            "terms" => {
+                listing.terms_id.push('2');
+                terms.id.clone_from(&listing.terms_id);
+            }
+            "tick" => {
+                listing.min_price_increment *= Decimal::TWO;
+                terms.money.price_increment = listing.min_price_increment;
+            }
             "contract" => {
                 listing.manifest.family = InstrumentFamily::Option;
                 terms.money.quotation = QuoteConvention::CurrencyPerUnit;
@@ -2623,7 +2766,7 @@ mod tests {
         let mut journal =
             OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
         journal
-            .retain_list_admission(&cache.borrow(), client, &legs, item.manifest.family)
+            .retain_list_admission(&cache.borrow(), client, &legs, &item)
             .unwrap();
         let prepare = |leg: &SubmitOrder| {
             let mut intent = PreparedOrder::prepare(

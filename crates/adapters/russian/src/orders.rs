@@ -512,6 +512,33 @@ struct RepriceBook {
     max_age_ns: u64,
 }
 
+// Keep the custody identity and the price grid even when the symbol and
+// published terms identifier survive a broker listing change.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListingDetails {
+    position_uid: String,
+    increment: Decimal,
+}
+
+impl ListingDetails {
+    pub(crate) fn capture(item: &VerifiedInstrument) -> Self {
+        Self {
+            position_uid: item.manifest.position_uid.clone(),
+            increment: item.min_price_increment,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        segment(&self.position_uid)?;
+        anyhow::ensure!(
+            self.increment > Decimal::ZERO,
+            "invalid retained price grid"
+        );
+        Ok(())
+    }
+}
+
 /// Immutable prepared request. Native units are distinct from broker lots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedOrder {
@@ -521,6 +548,8 @@ pub struct PreparedOrder {
     instrument: InstrumentId,
     uid: String,
     terms_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) listing: Option<Box<ListingDetails>>,
     side: OrderSide,
     instruction: OrderInstruction,
     lots: i64,
@@ -725,6 +754,7 @@ impl PreparedOrder {
             instrument: terms.instrument,
             uid: verified.manifest.mapping.uid.clone(),
             terms_id: terms.id.clone(),
+            listing: Some(Box::new(ListingDetails::capture(verified))),
             side,
             instruction,
             lots,
@@ -836,6 +866,13 @@ impl PreparedOrder {
         let mapping = &item.manifest.mapping;
         self.instrument == mapping.instrument
             && self.uid == mapping.uid
+            && self.listing.as_ref().is_none_or(|details| {
+                details.position_uid == item.manifest.position_uid
+                    && details.increment == item.min_price_increment
+                    && self.lot_size == mapping.lot_size
+                    && self.price_precision == mapping.price_precision
+                    && self.size_precision == mapping.size_precision
+            })
             && self
                 .family
                 .is_none_or(|family| family == item.manifest.family)
@@ -843,6 +880,13 @@ impl PreparedOrder {
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         segment(&self.account)?;
+
+        if let Some(details) = &self.listing {
+            details.validate()?;
+            if let Some(price) = self.native_price {
+                ratio(price, details.increment, 0)?;
+            }
+        }
 
         if let Some(family) = self.family {
             let points = matches!(family, InstrumentFamily::Future | InstrumentFamily::Bond);
@@ -1858,6 +1902,10 @@ impl PreparedOrder {
                 && self.client_order_id == original.client_order_id
                 && self.instrument == original.instrument
                 && self.uid == original.uid
+                && original
+                    .listing
+                    .as_ref()
+                    .is_none_or(|prior| self.listing.as_ref() == Some(prior))
                 && original
                     .family
                     .is_none_or(|family| self.family == Some(family))
@@ -6327,6 +6375,19 @@ pub(crate) mod tests {
         assert!(original.request_body().unwrap().get("family").is_none());
         let next = prepared_for(family);
         next.validate_replacement_scope(&restored).unwrap();
+        assert!(original.request_body().unwrap().get("listing").is_none());
+        let mut changed = next.clone();
+        changed.listing.as_mut().unwrap().position_uid.push('2');
+        assert!(changed.validate_replacement_scope(&restored).is_err());
+        let mut changed = next.clone();
+        changed.listing.as_mut().unwrap().increment = Decimal::new(5, 2);
+        changed.validate().unwrap();
+        assert!(changed.validate_replacement_scope(&restored).is_err());
+        row.as_object_mut().unwrap().remove("listing");
+        let prior: PreparedOrder = serde_json::from_value(row.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&prior).unwrap(), row);
+        next.validate_replacement_scope(&prior).unwrap();
+        assert!(prior.validate_replacement_scope(&next).is_err());
         let other = if family == InstrumentFamily::Option {
             InstrumentFamily::Share
         } else {
@@ -6384,8 +6445,10 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("option.jsonl");
         let journal = OrderJournal::create(&path, "account").unwrap();
+        let mut original = verified;
+        original.manifest.family = admitted;
         journal
-            .retain_admission(&cache, client, &cmd, admitted)
+            .retain_admission(&cache, client, &cmd, &original)
             .unwrap();
         drop(journal);
         let bytes = std::fs::read(&path).unwrap();
