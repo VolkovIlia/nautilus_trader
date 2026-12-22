@@ -219,8 +219,8 @@ impl ClientConfig for TBankProviderDataConfig {
     }
 }
 
-/// Opt-in historical terms for T-Bank. The fixed base mappings still own
-/// live subscriptions; dated publications apply only to historical requests.
+/// Opt-in terms for T-Bank history, live candles and reconnect repairs.
+/// Base mappings identify each stream and set its minimum precision.
 #[derive(Clone, Debug)]
 pub struct TBankDatedDataConfig {
     pub base: TBankDataConfig,
@@ -1365,6 +1365,7 @@ impl DataClient for RussianHistoryDataClient {
                 match self.streams.subscribe_trade_batch(
                     client.clone(),
                     group.to_vec(),
+                    self.historical_terms.clone(),
                     self.sender.clone(),
                 ) {
                     Ok(()) => accepted.extend(group.iter().map(|mapping| mapping.instrument)),
@@ -1379,8 +1380,12 @@ impl DataClient for RussianHistoryDataClient {
         }
         execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
             let mapping = self.market_mapping(id)?;
-            self.streams
-                .subscribe_trades(client.clone(), mapping, self.sender.clone())
+            self.streams.subscribe_trades(
+                client.clone(),
+                mapping,
+                self.historical_terms.clone(),
+                self.sender.clone(),
+            )
         })
     }
 
@@ -1749,7 +1754,7 @@ impl DataClientFactory for TBankDataClientFactory {
             config.token.clone(),
             config.timeout_secs,
         )?;
-        let client = match policy {
+        let mut client = match policy {
             Some(policy) => client.with_max_book_age_ns(policy.max_book_age_ns),
             None => client,
         };
@@ -1758,6 +1763,7 @@ impl DataClientFactory for TBankDataClientFactory {
             .and_then(TBankInstrumentUniverse::historical_terms)
             .or(terms);
         let instruments = universe.map(|u| TBankInstrumentProvider::new(client.clone(), u));
+        client.book_terms = terms.clone();
         let provider = Provider::TBank(client);
         let selections = config
             .instruments

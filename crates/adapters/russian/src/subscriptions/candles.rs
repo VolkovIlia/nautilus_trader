@@ -236,6 +236,38 @@ impl Window {
 }
 
 impl Recovery {
+    fn check_live_session(&self, mapping: BarMapping, bar: &Bar) -> anyhow::Result<()> {
+        if self.scheduled_days.is_none() {
+            return Ok(());
+        }
+        let schedule = self
+            .calendar
+            .as_ref()
+            .context("missing live candle calendar")?;
+        let step = u64::try_from(mapping.minutes()?)?
+            .checked_mul(60_000_000_000)
+            .context("candle interval overflow")?;
+        let open = bar
+            .ts_event
+            .as_u64()
+            .checked_sub(step)
+            .context("invalid candle close")?;
+        // resume_start validated this immutable schedule before subscription.
+        let index = schedule
+            .sessions
+            .partition_point(|s| s.close.as_u64() <= open);
+        anyhow::ensure!(
+            schedule.instrument == mapping.bar_type.instrument_id()
+                && schedule.sessions.get(index).is_some_and(|session| {
+                    session.open.as_u64() <= open
+                        && bar.ts_event <= session.close
+                        && session.available_at <= bar.ts_init
+                }),
+            "live candle outside published trading session"
+        );
+        Ok(())
+    }
+
     pub(super) async fn reconcile(
         &self,
         client: &TBankClient,
@@ -245,6 +277,7 @@ impl Recovery {
         current: &mut Bar,
         reconnect: bool,
     ) -> anyhow::Result<Vec<Bar>> {
+        self.check_live_session(mapping, current)?;
         let Some(window) = Window::plan(
             mapping,
             self.start,
@@ -313,6 +346,39 @@ mod tests {
                 (STEP * slot + 1).into(),
             )
             .unwrap()
+    }
+
+    #[rstest::rstest]
+    fn scheduled_live_candle_requires_a_complete_published_slot() {
+        let session = |open: u64, close: u64| TradingSession {
+            open: open.into(),
+            close: close.into(),
+            available_at: 1_u64.into(),
+            source_sha256: "b".repeat(64),
+        };
+        let mut recovery = Recovery {
+            scheduled_days: Some(1),
+            calendar: Some(HistoricalCalendar {
+                instrument: mapping().bar_type.instrument_id(),
+                board: "TQBR".into(),
+                from: STEP.into(),
+                to: (8 * STEP).into(),
+                sessions: vec![session(STEP, 3 * STEP), session(4 * STEP + 1, 7 * STEP - 1)],
+            }),
+            ..Default::default()
+        };
+
+        for slot in [2, 3, 6] {
+            recovery.check_live_session(mapping(), &bar(slot)).unwrap();
+        }
+
+        for slot in [1, 4, 5, 7, 8, 9] {
+            assert!(recovery.check_live_session(mapping(), &bar(slot)).is_err());
+        }
+        recovery.calendar.as_mut().unwrap().sessions[0].available_at = (3 * STEP).into();
+        assert!(recovery.check_live_session(mapping(), &bar(2)).is_err());
+        recovery.scheduled_days = None;
+        recovery.check_live_session(mapping(), &bar(9)).unwrap();
     }
 
     fn resume_start(

@@ -509,6 +509,7 @@ impl CandleHistory {
 
 #[derive(Clone, Debug)]
 pub struct TBankClient {
+    pub(crate) book_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
     http: HttpClient,
     environment: Environment,
@@ -792,6 +793,28 @@ pub struct DatedCandleWindow {
     pub price_increment: Decimal,
 }
 
+impl DatedCandleWindow {
+    pub(crate) fn live(
+        mapping: BarMapping,
+        book: &TermsBook,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> anyhow::Result<Self> {
+        // The exchange start defines the grid for non-epoch-aligned bars.
+        dated_windows_on_grid(mapping, book, from, to, 1, from)?
+            .pop()
+            .context("missing live candle terms")
+    }
+
+    pub(crate) fn on_price_grid(&self, bar: &Bar) -> bool {
+        [bar.open, bar.high, bar.low, bar.close]
+            .into_iter()
+            .all(|price| {
+                price.as_decimal().checked_rem(self.price_increment) == Some(Decimal::ZERO)
+            })
+    }
+}
+
 /// Resolve historical lot sizes and tick precision before issuing any network
 /// requests. A terms change inside a candle is rejected rather than silently
 /// normalizing the entire candle using the wrong specification.
@@ -826,11 +849,7 @@ fn dated_windows_on_grid(
     let step = i128::try_from(mapping.minutes()?)? * 60_000_000_000;
     let mut boundaries = vec![start, end];
 
-    for terms in book
-        .ordered_versions()
-        .into_iter()
-        .filter(|terms| terms.instrument == instrument)
-    {
+    for terms in book.publications(instrument) {
         for clock in [
             Some(terms.effective_from),
             terms.effective_to,
@@ -1362,6 +1381,7 @@ impl TBankClient {
         Ok(Self {
             http: transport(timeout_secs)?,
             max_book_age_ns: None,
+            book_terms: None,
             environment,
             token,
             timeout_secs,
@@ -1403,6 +1423,7 @@ impl TBankClient {
         )
         .await?;
         stream.set_max_book_age_ns(self.max_book_age_ns);
+        stream.set_terms(self.book_terms.clone());
         Ok(stream)
     }
 
@@ -1794,13 +1815,10 @@ impl TBankClient {
                     "dated T-Bank bars overlap"
                 );
 
-                for price in [bar.open, bar.high, bar.low, bar.close] {
-                    anyhow::ensure!(
-                        price.as_decimal().checked_rem(window.price_increment)
-                            == Some(Decimal::ZERO),
-                        "historical T-Bank price is off published tick grid"
-                    );
-                }
+                anyhow::ensure!(
+                    window.on_price_grid(bar),
+                    "historical T-Bank price is off published tick grid"
+                );
                 previous = Some(bar.ts_event);
             }
             result.push((window, history));
@@ -1925,13 +1943,10 @@ impl TBankClient {
                     "cached dated T-Bank bars overlap"
                 );
 
-                for price in [bar.open, bar.high, bar.low, bar.close] {
-                    anyhow::ensure!(
-                        price.as_decimal().checked_rem(window.price_increment)
-                            == Some(Decimal::ZERO),
-                        "cached T-Bank price is off published tick grid"
-                    );
-                }
+                anyhow::ensure!(
+                    window.on_price_grid(bar),
+                    "cached T-Bank price is off published tick grid"
+                );
                 previous = Some(bar.ts_event);
             }
             result.push((window, history));

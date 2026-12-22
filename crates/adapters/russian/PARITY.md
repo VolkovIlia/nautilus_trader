@@ -2438,7 +2438,33 @@ To change them, unsubscribe all consumers of that stream before subscribing
 with the new parameters.
 
 An explicit limit requires a published schedule covering the cursor
-through subscription time. Keep prior schedules for historical coverage.
+through subscription time. With `recovery_days`, each incoming bar must
+fit entirely inside one published session, including the first bar and
+the first close after reconnect. Renew the schedule before it expires.
+Keep prior schedules for historical coverage.
+
+For explicit UID mappings, pass `terms_json` to Python
+`TBankDataClientConfig` or use Rust `TBankDatedDataConfig`. The JSON
+array must contain dated publications for every mapped instrument.
+Use this mode with separate instrument definitions or offline archives.
+To load definitions through the same client, supply a dated
+`TBankInstrumentProvider` instead. A current listing alone does not
+establish past terms.
+
+When the data client has a historical terms book, live and repaired
+bars use the lot size and price increment known at the exchange open
+of each bar. A change inside a bar, missing terms or any off-tick OHLC
+price stops publication. Single and batched trade subscriptions resolve
+terms at each trade's exchange timestamp, just like trade history. An
+unresolved instrument or off-tick price stops the affected stream,
+including other instruments sharing that batch.
+
+For quotes, depth and L2 deltas, the data client resolves one set of
+terms at each book image's exchange timestamp. All bid and ask levels
+must match the published tick. Explicit REST snapshots, idle comparisons
+and the gRPC stream use the same conversion. Without dated terms, the
+fixed mapping still applies.
+
 The entire repair, including the overlap, must fit inside the schedule
 and the selected limit. Each scheduled repair allows two historical
 calls per configured day plus two extra calls for dated term changes.
@@ -2456,9 +2482,8 @@ retries and triggers a status check every 30 seconds. On reopening, the
 client still verifies the overlap. Transport failures, failed status checks
 and silence during open trading consume the bounded retry budget. A maximum
 of three retries applies until the next validated close. Protocol errors
-and excessive clock skew stop publication. Recovered bars keep their original exchange
-close and historical receipt time. The pending live bar becomes available
-only after validation. Each bar follows the standard live callback path.
+and excessive clock skew stop publication. Each validated bar follows
+the standard live callback path.
 
 Use `request_trades` with an explicit UTC start and an optional end. The
 client requests whole minutes, then keeps only trades in the inclusive

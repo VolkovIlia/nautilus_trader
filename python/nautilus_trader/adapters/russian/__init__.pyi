@@ -262,6 +262,8 @@ class TBankDataClientConfig:
     @property
     def max_book_age_ns(self) -> int | None: ...
     @property
+    def terms_json(self) -> str | None: ...
+    @property
     def provider(self) -> TBankInstrumentProvider | None: ...
     @property
     def instruments(self) -> list[tuple[RussianBarMapping, str]]: ...
@@ -287,6 +289,7 @@ class TBankDataClientConfig:
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
         max_book_age_ns: int | None = None,
+        terms_json: str | None = None,
     ) -> TBankDataClientConfig: ...
 
 @typing.final

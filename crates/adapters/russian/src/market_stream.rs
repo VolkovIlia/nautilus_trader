@@ -5,6 +5,7 @@
 use std::{
     collections::HashMap,
     fmt::{Debug, Display},
+    sync::Arc,
     time::Duration,
 };
 
@@ -14,6 +15,7 @@ use nautilus_core::{UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     data::{Bar, TradeTick},
     enums::AggressorSide,
+    financial::TermsBook,
     identifiers::TradeId,
 };
 use rust_decimal::Decimal;
@@ -273,6 +275,7 @@ pub enum MarketObservation {
 }
 #[derive(Debug)]
 struct Gate {
+    terms: Option<Arc<TermsBook>>,
     selection: Selection,
     identity: Option<SubscriptionIdentity>,
     last: Option<UnixNanos>,
@@ -293,6 +296,7 @@ impl Gate {
     fn new(selection: Selection) -> Self {
         Self {
             selection,
+            terms: None,
             identity: None,
             last: None,
             failed: false,
@@ -391,6 +395,16 @@ impl Gate {
                         && end <= received.as_u64(),
                     "unfinished or inconsistent candle"
                 );
+                let close = Timestamp::from_nanosecond(i128::from(end))?;
+                let window = self
+                    .terms
+                    .as_deref()
+                    .map(|book| {
+                        let open = Timestamp::from_nanosecond(i128::from(start.as_u64()))?;
+                        crate::tbank::DatedCandleWindow::live(*mapping, book, open, close)
+                    })
+                    .transpose()?;
+                let mapping = window.as_ref().map_or(*mapping, |w| w.mapping);
                 let bar = mapping.convert(
                     [
                         decimal(c.open)?,
@@ -399,9 +413,13 @@ impl Gate {
                         decimal(c.close)?,
                     ],
                     Decimal::from(c.volume),
-                    Timestamp::from_nanosecond(i128::from(end))?,
+                    close,
                     received,
                 )?;
+                anyhow::ensure!(
+                    window.is_none_or(|w| w.on_price_grid(&bar)),
+                    "live T-Bank price is off published tick grid"
+                );
                 anyhow::ensure!(
                     self.last.is_none_or(|last| bar.ts_event > last),
                     "duplicate or regressed candle"
@@ -448,10 +466,16 @@ impl Gate {
                     2 => Some(TradeDirection::Sell),
                     _ => anyhow::bail!("unknown trade direction"),
                 };
+                let (price, quantity) = mapping.trade_values(
+                    decimal(trade.price)?,
+                    trade.quantity,
+                    ts_event,
+                    self.terms.as_deref(),
+                )?;
                 let observation = AnonymousTrade {
                     instrument: mapping.instrument,
-                    price: mapping.price_decimal(decimal(trade.price)?)?,
-                    quantity: mapping.quantity_lots(trade.quantity)?,
+                    price,
+                    quantity,
                     direction,
                     ts_event,
                     ts_init: received,
@@ -469,6 +493,12 @@ struct TradeRoutes {
 }
 
 impl TradeRoutes {
+    fn set_terms(&mut self, terms: &Arc<TermsBook>) {
+        for gate in self.gates.values_mut() {
+            gate.terms = Some(Arc::clone(terms));
+        }
+    }
+
     fn new(mappings: Vec<MarketMapping>) -> anyhow::Result<(Self, wire::Request)> {
         let mut gates = HashMap::new();
         let mut instruments = Vec::new();
@@ -589,6 +619,10 @@ pub(crate) struct BatchTradeStream {
 }
 
 impl BatchTradeStream {
+    pub(crate) fn set_terms(&mut self, terms: &Arc<TermsBook>) {
+        self.routes.set_terms(terms);
+    }
+
     pub(crate) async fn connect(
         environment: Environment,
         token: SecretString,
@@ -740,6 +774,10 @@ impl Debug for MarketStream {
     }
 }
 impl MarketStream {
+    pub(crate) fn set_terms(&mut self, terms: Option<Arc<TermsBook>>) {
+        self.gate.terms = terms;
+    }
+
     async fn connect(
         environment: Environment,
         token: SecretString,
@@ -878,6 +916,7 @@ mod tests {
     use prost::Message;
 
     use super::*;
+    use crate::market::tests::share_terms;
     fn mapping() -> MarketMapping {
         MarketMapping {
             instrument: "SBER.MOEX".parse().unwrap(),
@@ -1073,6 +1112,89 @@ mod tests {
             assert_eq!(value.quantity.as_decimal(), Decimal::from(30));
         }
     }
+    #[rstest::rstest]
+    #[case::fractional(Decimal::new(15, 1))]
+    #[case::overflow(Decimal::from(u64::from(u32::MAX) + 1))]
+    fn dated_trade_rejects_unrepresentable_lots(#[case] lot: Decimal) {
+        let terms = share_terms(10, 10);
+        let mut revision = terms.get("revised").unwrap().clone();
+        revision.money.lot_size = lot;
+        revision.money.quantity_increment = Decimal::new(5, 1);
+        let book = TermsBook::new(vec![revision]).unwrap();
+        let event = 10_000_000_000_u64.into();
+        let error = mapping()
+            .trade_values(Decimal::from(100), 1, event, Some(&book))
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid dated trade lot size"));
+    }
+
+    #[rstest::rstest]
+    fn live_trades_resolve_terms_at_exchange_time_across_batch_members() {
+        let terms = share_terms(10, 10);
+        let received = 11_000_000_000_u64.into();
+        let mut gate = Gate::new(Selection::Trades(mapping()));
+        gate.terms = Some(terms.clone());
+        gate.accept(trade_ack(), received).unwrap();
+        let mut prior = trade();
+        prior.trade.as_mut().unwrap().time.as_mut().unwrap().seconds = 9;
+        let MarketObservation::Trade(old) = gate.accept(prior, received).unwrap().unwrap() else {
+            panic!("trade expected")
+        };
+        assert_eq!(old.quantity.as_decimal(), Decimal::from(30));
+        let (mut routes, ack) = batch_routes();
+        routes.set_terms(&terms);
+        routes.accept(ack, received).unwrap();
+        let mut frame = trade();
+        frame.trade.as_mut().unwrap().price.as_mut().unwrap().nano = 5_000_000;
+        let tick = routes.accept(frame.clone(), received).unwrap().unwrap();
+        assert_eq!(tick.size.as_decimal(), Decimal::from(3));
+        assert_eq!(tick.price.as_decimal(), Decimal::new(100_005, 3));
+        frame.trade.as_mut().unwrap().price.as_mut().unwrap().nano = 6_000_000;
+        assert!(gate.accept(frame, received).is_err());
+        assert!(gate.identity.is_none());
+        let mut missing = trade();
+        missing.trade.as_mut().unwrap().uid = "second".into();
+        assert!(routes.accept(missing, received).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::at_open(60, 60, 5_000_000, true)]
+    #[case::at_close(120, 120, 0, true)]
+    #[case::mid_bar(90, 90, 0, false)]
+    #[case::not_yet_published(60, 61, 0, false)]
+    #[case::off_tick(60, 60, 6_000_000, false)]
+    fn live_candle_uses_published_terms(
+        #[case] change: u64,
+        #[case] published: u64,
+        #[case] nano: i32,
+        #[case] accepted: bool,
+    ) {
+        let at = |seconds: u64| UnixNanos::from(seconds * 1_000_000_000);
+        let mut gate = Gate::new(Selection::Candles(bar_mapping(), "uid".into()));
+        gate.terms = Some(share_terms(change, published));
+        gate.accept(candle_ack(), at(59)).unwrap();
+        let mut frame = candle();
+        frame.candle.as_mut().unwrap().high.as_mut().unwrap().nano = nano;
+        let result = gate.accept(frame, at(121));
+        if !accepted {
+            assert!(result.is_err());
+            assert!(gate.identity.is_none());
+            assert!(gate.last.is_none());
+            return;
+        }
+        let MarketObservation::Candle(bar) = result.unwrap().unwrap() else {
+            panic!("bar expected")
+        };
+        assert_eq!(
+            bar.volume.as_decimal(),
+            Decimal::from(if change == 60 { 3 } else { 30 })
+        );
+        assert_eq!(
+            bar.high.as_decimal(),
+            Decimal::from(100) + Decimal::new(i64::from(nano), 9)
+        );
+    }
+
     #[rstest::rstest]
     fn candle_close_timestamp_volume_and_duplicate_rejection() {
         let mut gate = Gate::new(Selection::Candles(bar_mapping(), "uid".into()));

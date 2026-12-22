@@ -3544,6 +3544,53 @@ def _dated_candle_archives() -> tuple[TBankCandleHistory, TBankCandleHistory]:
 
 @pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
 @pytest.mark.asyncio
+async def test_dated_tbank_mapping_without_provider_uses_native_cache(tmp_path: Path) -> None:
+    """
+    Replay dated candles through the data factory without a definition refresh.
+    """
+    first, second = _dated_candle_archives()
+    for page in (first, second):
+        page.publish_to_cache(tmp_path)
+
+    provider = _dated_share_provider(int(first.end.timestamp()) * 10**9, "0.001")
+    terms = json.loads(provider.snapshot_json())["selection"]["terms"]
+    args = ([(first.mapping, first.instrument_id)], "sandbox", "test-token")
+
+    config = TBankDataClientConfig(
+        *args,
+        terms_json=json.dumps(terms),
+        cache_directory=tmp_path,
+        offline=True,
+    )
+
+    assert config.provider is None
+    assert json.loads(config.terms_json) == terms
+    received, failure = await _request_cached_bars(config, first.start, second.end, None)
+    assert failure is None
+    assert received == first.replay() + second.replay()
+    assert [bar.volume.as_decimal() for bar in received] == [30, 3]
+
+
+def test_dated_tbank_mapping_rejects_missing_or_competing_sources() -> None:
+    """
+    Require one unambiguous source for all selected symbols.
+    """
+    first, _ = _dated_candle_archives()
+    provider = _dated_share_provider(int(first.end.timestamp()) * 10**9)
+    terms = json.loads(provider.snapshot_json())["selection"]["terms"]
+    args = ([(first.mapping, first.instrument_id)], "sandbox", "test-token")
+    assert TBankDataClientConfig(*args).terms_json is None
+    with pytest.raises(ValueError, match="either provider or terms_json"):
+        TBankDataClientConfig(*args, provider=provider, terms_json=json.dumps(terms))
+
+    for term in terms:
+        term["instrument"] = "GAZP-TQBR.MOEX"
+    with pytest.raises(ValueError, match="terms for every instrument"):
+        TBankDataClientConfig(*args, terms_json=json.dumps(terms))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="T-Bank disk cache requires Unix")
+@pytest.mark.asyncio
 async def test_dated_tbank_cache_rechecks_price_grid_after_revision(tmp_path: Path) -> None:
     """
     Reject a cached price off the revised tick grid at unchanged precision.

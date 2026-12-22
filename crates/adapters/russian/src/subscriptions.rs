@@ -26,6 +26,7 @@ use nautilus_live::{
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, Data, InstrumentStatus},
     enums::MarketStatusAction,
+    financial::TermsBook,
     identifiers::{ClientId, InstrumentId},
 };
 use nautilus_network::{SocketState, SocketStateSink};
@@ -574,6 +575,7 @@ impl Subscriptions {
         &mut self,
         client: TBankClient,
         mappings: Vec<MarketMapping>,
+        terms: Option<Arc<TermsBook>>,
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         self.ensure_capacity()?;
@@ -590,7 +592,14 @@ impl Subscriptions {
 
         let task = self.tasks.spawn_named(
             "tbank-trade-batch",
-            run_trade_batch(client, mappings, sender, cancel.clone(), publications),
+            run_trade_batch(
+                client,
+                mappings,
+                terms,
+                sender,
+                cancel.clone(),
+                publications,
+            ),
         )?;
 
         for (id, control, publication) in members {
@@ -624,13 +633,17 @@ impl Subscriptions {
         &mut self,
         client: TBankClient,
         mapping: MarketMapping,
+        terms: Option<Arc<TermsBook>>,
         sender: EventSender<DataEvent>,
     ) -> anyhow::Result<()> {
         mapping.validate()?;
         self.subscribe_feed(
             client,
             Selection::Trades(mapping),
-            candles::Recovery::default(),
+            candles::Recovery {
+                terms,
+                ..Default::default()
+            },
             sender,
         )
     }
@@ -793,12 +806,16 @@ async fn candle_pause(
 async fn run_trade_batch(
     client: TBankClient,
     mappings: Vec<MarketMapping>,
+    terms: Option<Arc<TermsBook>>,
     sender: EventSender<DataEvent>,
     cancel: CancellationToken,
     publications: HashMap<InstrumentId, Arc<Mutex<Publication>>>,
 ) {
     let run = async {
         let mut stream = client.batch_trade_stream(mappings).await?;
+        if let Some(book) = &terms {
+            stream.set_terms(book);
+        }
         let _sessions: Vec<_> = publications.values().filter_map(Session::open).collect();
 
         loop {
@@ -870,6 +887,7 @@ async fn run_feed(
                 Err(e) => return Err(e),
             };
 
+            stream.set_terms(recovery.terms.clone());
             let Some(session) = Session::open(&publication) else {
                 return Ok(());
             };

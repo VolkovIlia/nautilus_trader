@@ -43,8 +43,9 @@ use crate::{
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
-        SessionDataConfig, TBankBookDataConfig, TBankCachedMarketDataConfig,
-        TBankDataClientFactory, TBankDataConfig, TBankProviderDataConfig,
+        SessionDataConfig, TBankBookDataConfig, TBankCachedDataConfig, TBankCachedMarketDataConfig,
+        TBankCalendarDataConfig, TBankDataClientFactory, TBankDataConfig, TBankDatedDataConfig,
+        TBankProviderDataConfig,
     },
     execution_client::{
         TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
@@ -2745,6 +2746,7 @@ fn with_calendars(
     from_py_object
 )]
 pub struct TBankDataClientConfig {
+    dated: Option<std::sync::Arc<TermsBook>>,
     max_book_age_ns: Option<NonZeroU64>,
     history: Option<HistoricalCachePolicy>,
     calendars: Option<Vec<PyRussianTradingCalendar>>,
@@ -2766,6 +2768,7 @@ fn checked_book_age(value: Option<u64>) -> PyResult<Option<NonZeroU64>> {
 impl From<TBankDataConfig> for TBankDataClientConfig {
     fn from(config: TBankDataConfig) -> Self {
         Self {
+            dated: None,
             max_book_age_ns: None,
             history: None,
             provider: None,
@@ -2791,7 +2794,7 @@ impl TBankDataClientConfig {
 #[pymethods]
 impl TBankDataClientConfig {
     #[new]
-    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None, cache_directory=None, offline=false, max_book_age_ns=None))]
+    #[pyo3(signature = (instruments, environment, token, timeout_secs=30, provider=None, *, calendars=None, cache_directory=None, offline=false, max_book_age_ns=None, terms_json=None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "independent market, session and cache settings"
@@ -2806,11 +2809,33 @@ impl TBankDataClientConfig {
         cache_directory: Option<PathBuf>,
         offline: bool,
         max_book_age_ns: Option<u64>,
+        terms_json: Option<&str>,
     ) -> PyResult<Self> {
         let instruments: Vec<_> = instruments
             .into_iter()
             .map(|(mapping, uid)| (mapping.inner, uid))
             .collect();
+
+        let dated = if let Some(json) = terms_json {
+            if provider.is_some() {
+                return Err(to_pyvalue_err("choose either provider or terms_json"));
+            }
+            let book = TermsBook::new(parse_terms(json)?).map_err(to_pyvalue_err)?;
+            if instruments.is_empty()
+                || instruments.iter().any(|(mapping, _)| {
+                    book.publications(mapping.bar_type.instrument_id())
+                        .next()
+                        .is_none()
+                })
+            {
+                return Err(to_pyvalue_err(
+                    "dated T-Bank mappings require terms for every instrument",
+                ));
+            }
+            Some(std::sync::Arc::new(book))
+        } else {
+            None
+        };
 
         if offline && let Some(source) = &provider {
             source
@@ -2820,6 +2845,7 @@ impl TBankDataClientConfig {
         }
         Ok(Self {
             max_book_age_ns: checked_book_age(max_book_age_ns)?,
+            dated,
             history: history_cache_policy("T-Bank", cache_directory, offline)?,
             calendars: checked_calendars(calendars)?,
             provider,
@@ -2833,6 +2859,14 @@ impl TBankDataClientConfig {
     #[getter]
     fn max_book_age_ns(&self) -> Option<u64> {
         self.max_book_age_ns.map(NonZeroU64::get)
+    }
+
+    #[getter]
+    fn terms_json(&self) -> PyResult<Option<String>> {
+        self.dated
+            .as_ref()
+            .map(|book| serde_json::to_string(&book.ordered_versions()).map_err(to_pyruntime_err))
+            .transpose()
     }
 
     #[getter]
@@ -5144,7 +5178,21 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 timeout_secs: config.timeout_secs,
             };
 
-            let source: Box<dyn ClientConfig> = if let Some(history) = config.history {
+            let source: Box<dyn ClientConfig> = if let Some(terms) = config.dated {
+                let dated = TBankDatedDataConfig { base, terms };
+
+                if let Some(history) = config.history {
+                    Box::new(TBankCachedDataConfig {
+                        base: TBankCalendarDataConfig {
+                            base: dated,
+                            calendars: HashMap::new(),
+                        },
+                        history,
+                    })
+                } else {
+                    Box::new(dated)
+                }
+            } else if let Some(history) = config.history {
                 Box::new(TBankCachedMarketDataConfig {
                     base,
                     universe: config.provider.map(|provider| provider.universe),

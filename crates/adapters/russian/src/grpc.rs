@@ -10,12 +10,13 @@
 use std::{
     fmt::{Debug, Display},
     num::NonZeroU64,
+    sync::Arc,
     time::Duration,
 };
 
 use anyhow::Context;
 use nautilus_core::{UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime};
-use nautilus_model::{data::BookOrder, enums::OrderSide};
+use nautilus_model::{data::BookOrder, enums::OrderSide, financial::TermsBook};
 use rust_decimal::Decimal;
 use tonic::{
     Request, Streaming,
@@ -206,17 +207,15 @@ pub(crate) async fn stream_init_time(
 }
 
 fn orders(
-    mapping: &MarketMapping,
+    units: crate::market::MarketUnits,
     levels: Vec<wire::Level>,
     side: OrderSide,
 ) -> anyhow::Result<Vec<BookOrder>> {
     levels
         .into_iter()
         .map(|level| {
-            let price =
-                mapping.price_decimal(decimal(level.price.context("missing level price")?)?)?;
-            let quantity = mapping.quantity_lots(level.quantity)?;
-            Ok(BookOrder::new(side, price, quantity, 0))
+            let price = decimal(level.price.context("missing level price")?)?;
+            units.level(side, price, level.quantity)
         })
         .collect()
 }
@@ -230,6 +229,7 @@ pub struct SubscriptionIdentity {
 
 #[derive(Debug)]
 struct Gate {
+    terms: Option<Arc<TermsBook>>,
     max_book_age_ns: Option<NonZeroU64>,
     mapping: MarketMapping,
     depth: usize,
@@ -245,6 +245,7 @@ impl Gate {
             mapping,
             depth,
             max_book_age_ns: None,
+            terms: None,
             identity: None,
             last_event: None,
             last_ping: None,
@@ -339,8 +340,9 @@ impl Gate {
                 "inconsistent or mismatched exchange book"
             );
             let event = timestamp(book.time.context("missing snapshot time")?)?;
-            let bids = orders(&self.mapping, book.bids, OrderSide::Buy)?;
-            let asks = orders(&self.mapping, book.asks, OrderSide::Sell)?;
+            let units = self.mapping.units_at(event, self.terms.as_deref())?;
+            let bids = orders(units, book.bids, OrderSide::Buy)?;
+            let asks = orders(units, book.asks, OrderSide::Sell)?;
             let snapshot = native_snapshot(&self.mapping, bids, asks, self.depth, event, received)?;
             snapshot.check_age(self.max_book_age_ns)?;
             // Only a valid, age-checked image can identify an isolated clock regression.
@@ -517,6 +519,10 @@ impl Debug for BookStream {
 }
 
 impl BookStream {
+    pub(crate) fn set_terms(&mut self, terms: Option<Arc<TermsBook>>) {
+        self.gate.terms = terms;
+    }
+
     pub(crate) fn set_max_book_age_ns(&mut self, limit: Option<NonZeroU64>) {
         self.gate.max_book_age_ns = limit;
     }
@@ -824,6 +830,47 @@ mod tests {
             next.accept(fresh, later).unwrap().unwrap().depth.ts_event,
             now
         );
+    }
+
+    #[rstest::rstest]
+    fn dated_stream_book_uses_exchange_clock_and_invalidates_off_tick_depth() {
+        let received = 11_000_000_000_u64.into();
+        let mut gate = Gate::new(mapping(), 1);
+        gate.terms = Some(crate::market::tests::share_terms(10, 10));
+        gate.accept(ack(), received).unwrap();
+        let mut prior = book();
+        prior.book.as_mut().unwrap().time.as_mut().unwrap().seconds = 9;
+        let quote = gate
+            .accept(prior, received)
+            .unwrap()
+            .unwrap()
+            .quote
+            .unwrap();
+        assert_eq!(quote.bid_size.as_decimal(), Decimal::from(30));
+        let mut current = book();
+        current.book.as_mut().unwrap().bids[0]
+            .price
+            .as_mut()
+            .unwrap()
+            .nano = 255_000_000;
+        let quote = gate
+            .accept(current, received)
+            .unwrap()
+            .unwrap()
+            .quote
+            .unwrap();
+        assert_eq!(quote.bid_price.as_decimal(), Decimal::new(100_255, 3));
+        assert_eq!(quote.bid_size.as_decimal(), Decimal::from(3));
+        assert_eq!(quote.ask_size.as_decimal(), Decimal::from(2));
+        let mut bad = book();
+        bad.book.as_mut().unwrap().asks[0]
+            .price
+            .as_mut()
+            .unwrap()
+            .nano = 1_000_000;
+        assert!(gate.accept(bad, received).is_err());
+        assert!(gate.identity.is_none());
+        assert!(gate.accept(book(), received).is_err());
     }
 
     #[rstest::rstest]

@@ -565,7 +565,9 @@ impl TermsBook {
         })
     }
 
-    fn publications(&self, instrument: InstrumentId) -> impl Iterator<Item = &DatedTerms> {
+    /// Iterates all publications for an instrument, including superseded and future versions.
+    /// Use [`Self::resolve`] to select the version known at a particular instant.
+    pub fn publications(&self, instrument: InstrumentId) -> impl Iterator<Item = &DatedTerms> {
         self.by_instrument
             .get(&instrument)
             .into_iter()

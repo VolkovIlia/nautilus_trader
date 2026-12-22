@@ -82,12 +82,60 @@ impl MarketMapping {
         Ok(())
     }
 
+    pub(crate) fn trade_values(
+        &self,
+        price: Decimal,
+        lots: i64,
+        event: UnixNanos,
+        terms: Option<&TermsBook>,
+    ) -> anyhow::Result<(Price, Quantity)> {
+        let units = self.units_at(event, terms)?;
+        anyhow::ensure!(
+            units.on_grid(price),
+            "trade price is off published tick grid"
+        );
+        units.convert(price, lots)
+    }
+
+    pub(crate) fn units_at(
+        &self,
+        event: UnixNanos,
+        terms: Option<&TermsBook>,
+    ) -> anyhow::Result<MarketUnits> {
+        let mut units = MarketUnits {
+            lot_size: self.lot_size,
+            price_precision: self.price_precision,
+            size_precision: self.size_precision,
+            tick: None,
+        };
+
+        if let Some(book) = terms {
+            let money = book.resolve(self.instrument, event, event)?.money;
+            let lot = money.lot_size.normalize();
+            anyhow::ensure!(lot.scale() == 0, "invalid dated trade lot size");
+            units.lot_size =
+                u32::try_from(lot.mantissa()).context("invalid dated trade lot size")?;
+            units.price_precision = self
+                .price_precision
+                .max(u8::try_from(money.price_increment.normalize().scale())?);
+            units.size_precision = self
+                .size_precision
+                .max(u8::try_from(money.quantity_increment.normalize().scale())?);
+            units.tick = Some(money.price_increment);
+        }
+        Ok(units)
+    }
+
     fn price(&self, value: &Quotation) -> anyhow::Result<Price> {
         self.price_decimal(value.decimal()?)
     }
 
     pub(crate) fn price_decimal(&self, decimal: Decimal) -> anyhow::Result<Price> {
-        let price = Price::from_decimal_dp(decimal, self.price_precision)?;
+        Self::checked_price(decimal, self.price_precision)
+    }
+
+    fn checked_price(decimal: Decimal, precision: u8) -> anyhow::Result<Price> {
+        let price = Price::from_decimal_dp(decimal, precision)?;
         anyhow::ensure!(
             price.as_decimal() == decimal,
             "price precision would lose information"
@@ -95,23 +143,53 @@ impl MarketMapping {
         Ok(price)
     }
 
-    fn quantity(&self, lots: &Value) -> anyhow::Result<Quantity> {
-        self.quantity_lots(integer(lots)?)
-    }
-
-    pub(crate) fn quantity_lots(&self, lots: i64) -> anyhow::Result<Quantity> {
+    fn checked_quantity(lots: i64, lot_size: u32, precision: u8) -> anyhow::Result<Quantity> {
         let lots = u64::try_from(lots).context("negative market quantity")?;
         anyhow::ensure!(lots > 0, "market level or trade has zero quantity");
         let units = lots
-            .checked_mul(u64::from(self.lot_size))
+            .checked_mul(u64::from(lot_size))
             .context("market quantity overflow")?;
         let value = Decimal::from(units);
-        let quantity = Quantity::from_decimal_dp(value, self.size_precision)?;
+        let quantity = Quantity::from_decimal_dp(value, precision)?;
         anyhow::ensure!(
             quantity.as_decimal() == value,
             "quantity precision would lose information"
         );
         Ok(quantity)
+    }
+}
+
+// Resolve once for the complete image, including an empty book.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MarketUnits {
+    lot_size: u32,
+    price_precision: u8,
+    size_precision: u8,
+    tick: Option<Decimal>,
+}
+
+impl MarketUnits {
+    fn on_grid(self, price: Decimal) -> bool {
+        self.tick
+            .is_none_or(|tick| price.checked_rem(tick) == Some(Decimal::ZERO))
+    }
+
+    fn convert(self, price: Decimal, lots: i64) -> anyhow::Result<(Price, Quantity)> {
+        Ok((
+            MarketMapping::checked_price(price, self.price_precision)?,
+            MarketMapping::checked_quantity(lots, self.lot_size, self.size_precision)?,
+        ))
+    }
+
+    pub(crate) fn level(
+        self,
+        side: OrderSide,
+        price: Decimal,
+        lots: i64,
+    ) -> anyhow::Result<BookOrder> {
+        anyhow::ensure!(self.on_grid(price), "book price is off published tick grid");
+        let (price, size) = self.convert(price, lots)?;
+        Ok(BookOrder::new(side, price, size, 0))
     }
 }
 
@@ -401,15 +479,11 @@ fn timestamp(time: Timestamp, received: UnixNanos) -> anyhow::Result<UnixNanos> 
     Ok(event)
 }
 
-fn levels(
-    mapping: &MarketMapping,
-    rows: Vec<Level>,
-    side: OrderSide,
-) -> anyhow::Result<Vec<BookOrder>> {
+fn levels(units: MarketUnits, rows: Vec<Level>, side: OrderSide) -> anyhow::Result<Vec<BookOrder>> {
     let mut result: Vec<BookOrder> = Vec::with_capacity(rows.len());
     for row in rows {
-        let price = mapping.price(&row.price)?;
-        let size = mapping.quantity(&row.quantity)?;
+        let level = units.level(side, row.price.decimal()?, integer(&row.quantity)?)?;
+        let price = level.price;
 
         if let Some(previous) = result.last() {
             anyhow::ensure!(
@@ -421,7 +495,7 @@ fn levels(
                 "duplicate or unsorted market level"
             );
         }
-        result.push(BookOrder::new(side, price, size, 0));
+        result.push(level);
     }
     Ok(result)
 }
@@ -484,6 +558,16 @@ fn decode_book(
     depth: usize,
     received: UnixNanos,
 ) -> anyhow::Result<MarketSnapshot> {
+    decode_book_at(value, mapping, depth, received, None)
+}
+
+fn decode_book_at(
+    value: Value,
+    mapping: &MarketMapping,
+    depth: usize,
+    received: UnixNanos,
+    terms: Option<&TermsBook>,
+) -> anyhow::Result<MarketSnapshot> {
     let wire: WireBook = serde_json::from_value(value)?;
     mapping.identity(&wire.instrument_uid)?;
     anyhow::ensure!(
@@ -491,8 +575,9 @@ fn decode_book(
         "book depth does not match request"
     );
     let event = timestamp(wire.orderbook_ts, received)?;
-    let bids = levels(mapping, wire.bids, OrderSide::Buy)?;
-    let asks = levels(mapping, wire.asks, OrderSide::Sell)?;
+    let units = mapping.units_at(event, terms)?;
+    let bids = levels(units, wire.bids, OrderSide::Buy)?;
+    let asks = levels(units, wire.asks, OrderSide::Sell)?;
     native_snapshot(mapping, bids, asks, depth, event, received)
 }
 
@@ -658,34 +743,12 @@ fn decode_trades(
         if !requested.contains(&row.time) {
             continue;
         }
-        let mut dated;
-        let binding = if let Some(book) = terms {
-            let money = book.resolve(mapping.instrument, event, event)?.money;
-            anyhow::ensure!(
-                row.price.decimal()?.checked_rem(money.price_increment) == Some(Decimal::ZERO),
-                "trade price is off published tick grid"
-            );
-            dated = mapping.clone();
-            dated.lot_size = money
-                .lot_size
-                .normalize()
-                .to_string()
-                .parse()
-                .context("invalid dated trade lot size")?;
-            dated.price_precision = dated
-                .price_precision
-                .max(u8::try_from(money.price_increment.normalize().scale())?);
-            dated.size_precision = dated
-                .size_precision
-                .max(u8::try_from(money.quantity_increment.normalize().scale())?);
-            &dated
-        } else {
-            mapping
-        };
+        let (price, quantity) =
+            mapping.trade_values(row.price.decimal()?, integer(&row.quantity)?, event, terms)?;
         result.push(AnonymousTrade {
             instrument: mapping.instrument,
-            price: binding.price(&row.price)?,
-            quantity: binding.quantity(&row.quantity)?,
+            price,
+            quantity,
             direction: row.direction,
             ts_event: event,
             ts_init: received,
@@ -809,7 +872,7 @@ impl TBankClient {
     ) -> anyhow::Result<MarketSnapshot> {
         let value = self.book_response(mapping, depth).await?;
         let received = book_receipt_time(&value).await?;
-        decode_book(value, mapping, depth, received)
+        decode_book_at(value, mapping, depth, received, self.book_terms.as_deref())
     }
 
     pub(crate) async fn futures_mark(
@@ -1022,7 +1085,7 @@ impl TBankClient {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn mapping() -> MarketMapping {
@@ -1033,6 +1096,41 @@ mod tests {
             size_precision: 0,
             lot_size: 10,
         }
+    }
+
+    pub(crate) fn share_terms(change: u64, published: u64) -> std::sync::Arc<TermsBook> {
+        use nautilus_model::financial::{DatedTerms, MarginRates, MoneyTerms, QuoteConvention};
+        let at = |seconds: u64| UnixNanos::from(seconds * 1_000_000_000);
+        let old = DatedTerms {
+            id: "original".into(),
+            instrument: mapping().instrument,
+            effective_from: at(1),
+            effective_to: Some(at(change)),
+            available_at: at(1),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency: "RUB".parse().unwrap(),
+                lot_size: Decimal::TEN,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::new(1, 2),
+                quotation: QuoteConvention::CurrencyPerUnit,
+                margin: MarginRates::default(),
+            },
+        };
+        let new = DatedTerms {
+            id: "revised".into(),
+            effective_from: at(change),
+            effective_to: None,
+            available_at: at(published),
+            money: MoneyTerms {
+                lot_size: Decimal::ONE,
+                price_increment: Decimal::new(5, 3),
+                ..old.money
+            },
+            ..old.clone()
+        };
+        std::sync::Arc::new(TermsBook::new(vec![old, new]).unwrap())
     }
 
     fn received() -> UnixNanos {
@@ -1197,6 +1295,21 @@ mod tests {
             "bids": [{"price":{"units":"100","nano":250_000_000},"quantity":"3"},
                 {"price":{"units":"100"},"quantity":"1"}],
             "asks": [{"price":{"units":"101"},"quantity":"2"}]})
+    }
+
+    #[rstest::rstest]
+    fn dated_rest_book_checks_all_levels_against_one_publication() {
+        let terms = share_terms(10, 10);
+        let mut row = book();
+        row["bids"][0]["price"]["nano"] = json!(255_000_000);
+        let snapshot =
+            decode_book_at(row.clone(), &mapping(), 2, received(), Some(&terms)).unwrap();
+        let quote = snapshot.quote.unwrap();
+        assert_eq!(quote.bid_price.as_decimal(), Decimal::new(100_255, 3));
+        assert_eq!(quote.bid_size.as_decimal(), Decimal::from(3));
+        assert_eq!(quote.ask_size.as_decimal(), Decimal::from(2));
+        row["bids"][1]["price"]["nano"] = json!(1_000_000);
+        assert!(decode_book_at(row, &mapping(), 2, received(), Some(&terms)).is_err());
     }
 
     #[tokio::test]
