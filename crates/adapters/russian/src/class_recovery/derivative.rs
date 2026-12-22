@@ -187,6 +187,44 @@ impl ClassCut {
 }
 
 impl ClassScope {
+    pub(super) fn contract_ledger(
+        &self,
+        initial: i128,
+        executions: Vec<SandboxSettlement>,
+    ) -> anyhow::Result<ClassLedger> {
+        fold_ledger(initial, executions, |id| {
+            Ok(self.listing(id)?.manifest.family)
+        })
+    }
+
+    // Account-wide variation requires a preceding futures execution. A
+    // premium trade cannot establish futures exposure for a clearing debit.
+    pub(super) fn posting_scope(
+        &self,
+        row: &Value,
+        executions: &[SandboxSettlement],
+    ) -> anyhow::Result<(&VerifiedInstrument, Option<UnixNanos>)> {
+        let uid = row["instrumentUid"]
+            .as_str()
+            .context("missing derivative posting UID")?;
+        let mut first = None;
+
+        for fill in executions.iter().flat_map(|settlement| &settlement.fills) {
+            let item = self.listing(fill.instrument_id)?;
+            let matches = if uid.is_empty() {
+                item.manifest.family == InstrumentFamily::Future
+            } else {
+                item.manifest.mapping.uid == uid
+            };
+
+            if matches && first.is_none_or(|(_, at)| fill.ts_event < at) {
+                first = Some((item, fill.ts_event));
+            }
+        }
+        let (item, at) = first.context("derivative posting without matching execution")?;
+        Ok((item, Some(at)))
+    }
+
     pub(crate) fn is_derivative(&self) -> bool {
         matches!(
             self.verified.manifest.family,
@@ -517,6 +555,7 @@ impl ClassScope {
             );
         }
         let cut = ClassCut {
+            sandbox_contracts: None,
             sandbox_risk: None,
             opening_info: None,
             futures_margin: audit.inventory.futures_margin.clone(),
@@ -596,6 +635,102 @@ mod tests {
 
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    fn mixed_contract_ledger_scopes_principal_positions_and_clearing(#[case] reverse: bool) {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            financial::ExactMoney,
+            identifiers::TradeId,
+            types::{Money, Price, Quantity},
+        };
+        let (mut future, terms) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let future_id = future.manifest.mapping.instrument;
+        let option_id = InstrumentId::from("OPTION.MOEX");
+        let mut option = future.clone();
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = option_id;
+        option.manifest.mapping.uid = "option".into();
+        option.manifest.position_uid = "option-position".into();
+        let mut items = vec![future, option];
+        if reverse {
+            items.reverse();
+        }
+        let scope = ClassScope {
+            max_short_lots: None,
+            verified: items[0].clone(),
+            listings: items.into(),
+            book: Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            asset_wallet: None,
+            max_age_ns: 10,
+            max_pages: 1,
+        };
+        let payment = ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: -2_000_000_000,
+        };
+        let flow = |id, side, at: u64| SandboxSettlement {
+            fills: vec![FillReport::new(
+                AccountId::from("TBANK_SANDBOX-account"),
+                id,
+                VenueOrderId::from(at.to_string().as_str()),
+                TradeId::from("same"),
+                side,
+                Quantity::from(1_u64),
+                Price::from("2.00"),
+                Money::from("1 RUB"),
+                LiquiditySide::NoLiquiditySide,
+                None,
+                None,
+                at.into(),
+                at.into(),
+                None,
+            )],
+            reported_payment: payment,
+            cash_principal: (id == option_id).then_some(payment),
+            accrued_interest: None,
+        };
+        let premium = flow(option_id, OrderSide::Buy, 2);
+        let short = flow(future_id, OrderSide::Sell, 5);
+        let portfolio = vec![short.clone(), premium.clone()];
+        let account = json!({"instrumentUid":""});
+        assert!(
+            scope
+                .posting_scope(&account, std::slice::from_ref(&premium))
+                .is_err()
+        );
+        let (item, first) = scope.posting_scope(&account, &portfolio).unwrap();
+        assert_eq!(item.manifest.mapping.instrument, future_id);
+        assert_eq!(first, Some(5.into()));
+        assert!(
+            scope
+                .posting_scope(&json!({"instrumentUid":"other"}), &portfolio)
+                .is_err()
+        );
+        let (_, first) = scope
+            .posting_scope(&json!({"instrumentUid":"option"}), &portfolio)
+            .unwrap();
+        assert_eq!(first, Some(2.into()));
+        let ledger = scope.contract_ledger(10_000_000_000, portfolio).unwrap();
+        assert_eq!(ledger.cash, 6_000_000_000);
+        assert_eq!(ledger.quantities[&future_id], -Decimal::ONE);
+        assert_eq!(ledger.quantities[&option_id], Decimal::ONE);
+        assert_eq!(ledger.fills[0].instrument_id, option_id);
+        let mut incorrect = short;
+        incorrect.cash_principal = Some(payment);
+        assert!(scope.contract_ledger(0, vec![incorrect]).is_err());
+        let mut missing = premium;
+        missing.cash_principal = None;
+        assert!(scope.contract_ledger(0, vec![missing]).is_err());
+        assert!(
+            scope
+                .contract_ledger(0, vec![flow(option_id, OrderSide::Sell, 3)])
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     #[case(OrderSide::Buy, OrderSide::Sell, 1)]

@@ -7854,6 +7854,92 @@ def test_sandbox_exchange_session_is_opt_in(tmp_path: Path) -> None:
     ).require_exchange_session
 
 
+@pytest.mark.parametrize("first", ["future", "option"])
+@pytest.mark.asyncio
+async def test_sandbox_derivative_portfolio_preserves_contract_scope(
+    first: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Build a mixed observer with distinct identities and one contract-specific short cap.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_reference_cycle.py"))
+    path = tmp_path / "observer.journal"
+    instruments = []
+    terms = []
+    ids = {}
+
+    for family in [first, "future" if first == "option" else "option"]:
+        row = (
+            _future_listing("TYPE_SECURITY", "SBER")
+            if family == "future"
+            else _premium_option_listing()
+        )
+        row["uid"] = f"{family}-uid"
+        row["positionUid"] = f"{family}-position"
+        row["firstTradeDate"] = "1970-01-01T00:00:01Z"
+        row["lastTradeDate"] = "1970-12-30T00:00:00Z"
+        source = json.dumps(row).encode()
+        manifest, dated = cycle["native_metadata"](source, family)
+        dated["available_at"] = dated["effective_from"] = 2_000_000_000
+        retained = TBankSandboxExecutionClientConfig.for_derivative_recovery(
+            "demo-42",
+            "test-token",
+            path,
+            json.dumps(manifest),
+            json.dumps([dated]),
+            source,
+        )
+        instruments.extend(retained.instruments)
+        terms.append(dated)
+        ids[family] = manifest["mapping"]["instrument"]
+
+    config = TBankSandboxExecutionClientConfig(
+        "demo-42",
+        "test-token",
+        path,
+        instruments,
+        json.dumps(terms),
+    )
+
+    limits = {
+        "profile": {
+            "broker_account": "demo-42",
+            "strategy_id": "TEST-001",
+            "day_start_secs": 75600,
+            "opening_equity_rub_nanos": 1000,
+            "max_daily_loss_rub_nanos": 100,
+            "limits": {
+                key: {"max_order_units": 1, "max_position_units": 2} for key in ids.values()
+            },
+        },
+        "max_short_units": {ids["future"]: 1},
+        "max_batch_debit_rub_nanos": 500,
+        "min_free_rub_nanos": 0,
+    }
+
+    guarded = config.with_derivative_risk(json.dumps(limits))
+    assert guarded.max_short_lots is None
+    with pytest.raises(ValueError, match="position limits"):
+        config.with_derivative_risk(json.dumps(limits | {"max_short_units": {ids["option"]: 1}}))
+
+    for key in ids.values():
+        with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+            await guarded.preview_derivative_order(
+                StrategyId("TEST-001"),
+                InstrumentId.from_str(key),
+                OrderSide.BUY,
+                1,
+                Price.from_str("1"),
+            )
+    guarded.create_journal()
+    builder = LiveNode.builder("OBSERVE", TraderId("TESTER-042"), Environment.SANDBOX)
+    node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), guarded).build()
+    node.dispose()
+
+
 @pytest.mark.parametrize("family", ["future", "option"])
 @pytest.mark.asyncio
 async def test_sandbox_derivative_profile_is_bound_to_the_factory(

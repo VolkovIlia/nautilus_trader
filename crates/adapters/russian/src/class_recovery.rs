@@ -131,7 +131,7 @@ impl<'a> SettlementQuery<'a> {
         instruments: &'a [VerifiedInstrument],
         terms: Vec<DatedTerms>,
     ) -> anyhow::Result<Self> {
-        let verified = ClassScope::validate_instruments(instruments)?;
+        let verified = ClassScope::validate_sandbox_scope(instruments)?;
         anyhow::ensure!(
             matches!(
                 verified.manifest.family,
@@ -319,6 +319,7 @@ pub(crate) struct SandboxRiskCut {
 }
 
 pub(crate) struct ClassCut {
+    pub sandbox_contracts: Option<HashMap<InstrumentId, Decimal>>,
     pub sandbox_risk: Option<Box<SandboxRiskCut>>,
     pub production_inventory: Option<Box<AccountObservation>>,
     pub opening: Vec<ExecutionFillFact>,
@@ -572,6 +573,61 @@ impl WorkingReservations {
 }
 
 impl ClassScope {
+    pub(crate) fn validate_sandbox_scope(
+        instruments: &[VerifiedInstrument],
+    ) -> anyhow::Result<&VerifiedInstrument> {
+        if instruments.len() > 1
+            && instruments.iter().all(|item| {
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                )
+            })
+        {
+            let first = &instruments[0];
+            crate::execution_client::reconciliation_ids(
+                instruments.iter().map(|item| &item.manifest),
+            )?;
+            anyhow::ensure!(
+                instruments
+                    .iter()
+                    .all(|item| item.manifest.mapping.instrument.venue
+                        == first.manifest.mapping.instrument.venue),
+                "derivative inventory crosses venues"
+            );
+            return Ok(first);
+        }
+        Self::validate_instruments(instruments)
+    }
+
+    pub(crate) fn multiple_contracts(&self) -> bool {
+        self.is_derivative() && !self.listings.is_empty()
+    }
+
+    // A multi-contract sandbox sweep has no working reservations. Use the
+    // broker's complete derivative inventory and verify collateral separately.
+    pub(crate) async fn sandbox_inventory(
+        &self,
+        client: &TBankClient,
+        account: &str,
+        reservations: &WorkingReservations,
+    ) -> anyhow::Result<AccountObservation> {
+        if self.multiple_contracts() {
+            anyhow::ensure!(
+                client.environment() == crate::tbank::Environment::Sandbox,
+                "expected sandbox inventory"
+            );
+            client.require_quiet_derivative_account(account).await?;
+            client
+                .account_observation(account, self.instruments())
+                .await
+        } else {
+            client
+                .class_observation(account, self.instruments(), reservations)
+                .await
+        }
+    }
+
     pub(crate) fn validate_instruments(
         instruments: &[VerifiedInstrument],
     ) -> anyhow::Result<&VerifiedInstrument> {
@@ -884,6 +940,7 @@ impl ClassScope {
             "invalid delivery opening observation"
         );
         Ok(ClassCut {
+            sandbox_contracts: None,
             sandbox_risk: None,
             production_inventory: None,
             opening: baseline.opening_execution_facts(account, instruments)?,
@@ -987,16 +1044,31 @@ impl ClassScope {
             return Ok(cut);
         }
         let verified = self.instruments();
-        owner.verify_no_stops().await?;
-        // A crash can leave two pending identities for one logical order.
-        // Resolve them before summing reservations.
-        owner.reconcile_replacement().await?;
-        let active = owner.active_requests().await?;
+        let multiple = self.multiple_contracts();
+        let active = if multiple {
+            anyhow::ensure!(
+                owner.journal().pending().is_empty(),
+                "working orders require single-contract recovery"
+            );
+            HashSet::new()
+        } else {
+            owner.verify_no_stops().await?;
+            // A crash can leave two pending identities for one logical order.
+            // Resolve them before summing reservations.
+            owner.reconcile_replacement().await?;
+            owner.active_requests().await?
+        };
         let (reservation, reserved_orders) =
             self.working_reservation(client, owner, &active).await?;
-        let before = client
-            .class_observation(owner.journal().account(), verified, &reservation)
+        let before = self
+            .sandbox_inventory(client, owner.journal().account(), &reservation)
             .await?;
+        let first_balance = if multiple {
+            let withdrawal = owner.withdrawal_observation().await?;
+            Some(before.derivative_balance(verified, &withdrawal, clock(), self.max_age_ns)?)
+        } else {
+            None
+        };
         let baseline = owner
             .journal()
             .rest_spot_baseline()
@@ -1171,8 +1243,13 @@ impl ClassScope {
                     .checked_add(amount)
                     .context("class deposit overflow")?;
             } else {
+                let (listing, first_fill) = if multiple {
+                    self.posting_scope(row, &executions)?
+                } else {
+                    (&self.verified, first_fill)
+                };
                 let posting = lifecycle::posting(
-                    &self.verified,
+                    listing,
                     row,
                     owner.journal().account(),
                     baseline_at,
@@ -1184,6 +1261,10 @@ impl ClassScope {
                     .context("lifecycle cash overflow")?;
 
                 if let Some(expiration) = posting.delivery {
+                    anyhow::ensure!(
+                        !multiple,
+                        "option expiration requires single-contract recovery"
+                    );
                     anyhow::ensure!(
                         delivery.replace(expiration).is_none(),
                         "multiple option expiration postings"
@@ -1228,16 +1309,27 @@ impl ClassScope {
         } else {
             None
         };
-        let after = client
-            .class_observation(owner.journal().account(), verified, &reservation)
+        let after = self
+            .sandbox_inventory(client, owner.journal().account(), &reservation)
             .await?;
         let basis = (self.verified.manifest.family == InstrumentFamily::Bond
             && !executions.is_empty())
         .then(|| bond_basis(&executions, &self.book, posted_cash))
         .transpose()?;
-        let ledger = exact_ledger(initial_cash, executions, self.verified.manifest.family)?;
+        let ledger = if multiple {
+            self.contract_ledger(initial_cash, executions)?
+        } else {
+            exact_ledger(initial_cash, executions, self.verified.manifest.family)?
+        };
         let mut totals = HashMap::new();
-        let (mut cash, mut units, fills) = if self.listings.is_empty() {
+        let (mut cash, mut units, fills) = if multiple {
+            totals = ledger.quantities;
+            (
+                ledger.cash,
+                totals.get(&self.instrument()).copied().unwrap_or_default(),
+                ledger.fills,
+            )
+        } else if self.listings.is_empty() {
             if let Some(asset) = self.asset_wallet {
                 ledger.verify_delivery_sale(self.instrument(), asset, reservation.single)?;
             }
@@ -1310,7 +1402,7 @@ impl ClassScope {
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
 
-        let guarantee = if self.verified.manifest.family == InstrumentFamily::Future {
+        let guarantee = if !multiple && self.verified.manifest.family == InstrumentFamily::Future {
             Some(
                 owner
                     .withdrawal_observation()
@@ -1344,7 +1436,18 @@ impl ClassScope {
         // List recovery verifies the complete report against that exact read.
         let orders = Self::order_reports(owner.journal(), account, &requests)?;
         before.verify_convergence(&after, clock(), self.max_age_ns, self.max_age_ns)?;
-        let balances = if self.listings.is_empty() {
+        let balances = if multiple {
+            let withdrawal = owner.withdrawal_observation().await?;
+            after.verify_positions(&totals)?;
+            let balance =
+                after.derivative_balance(verified, &withdrawal, clock(), self.max_age_ns)?;
+            anyhow::ensure!(
+                Some(balance) == first_balance
+                    && crate::execution::money_nanos(balance.total)? == cash,
+                ClientConnectionIssue::ExecutionBalanceMismatch
+            );
+            vec![balance]
+        } else if self.listings.is_empty() {
             self.verify_inventory(&after, cash, units, guarantee, reservation.single)?
         } else {
             let (balances, positions) = after.delivery_snapshot(account, verified)?;
@@ -1431,6 +1534,7 @@ impl ClassScope {
             })
         });
         Ok(ClassCut {
+            sandbox_contracts: multiple.then_some(totals),
             sandbox_risk,
             production_inventory: None,
             opening,
@@ -1721,6 +1825,14 @@ fn exact_ledger(
     executions: Vec<SandboxSettlement>,
     family: InstrumentFamily,
 ) -> anyhow::Result<ClassLedger> {
+    fold_ledger(initial, executions, |_| Ok(family))
+}
+
+fn fold_ledger(
+    initial: i128,
+    executions: Vec<SandboxSettlement>,
+    family: impl Fn(InstrumentId) -> anyhow::Result<InstrumentFamily>,
+) -> anyhow::Result<ClassLedger> {
     let mut cash = initial;
     let mut quantities = HashMap::new();
     let mut seen = HashSet::new();
@@ -1738,7 +1850,8 @@ fn exact_ledger(
                 .all(|fill| fill.instrument_id == first.instrument_id
                     && fill.account_id == first.account_id
                     && fill.venue_order_id == first.venue_order_id)
-                && settlement.cash_principal.is_some() == (family != InstrumentFamily::Future),
+                && settlement.cash_principal.is_some()
+                    == (family(first.instrument_id)? != InstrumentFamily::Future),
             "inconsistent settlement order or principal"
         );
 
@@ -1778,7 +1891,7 @@ fn exact_ledger(
             })
             .context("class position overflow")?;
         anyhow::ensure!(
-            family == InstrumentFamily::Future || *quantity >= Decimal::ZERO,
+            family(fill.instrument_id)? == InstrumentFamily::Future || *quantity >= Decimal::ZERO,
             "class inventory became short"
         );
         let mut fee = fill.commission.as_decimal();
@@ -3608,6 +3721,7 @@ mod tests {
         let credit =
             json!({"amount_nanos": "1000000000", "type": "OPERATION_TYPE_ACCRUING_VARMARGIN"});
         let mut cut = ClassCut {
+            sandbox_contracts: None,
             sandbox_risk: None,
             production_inventory: None,
             opening: Vec::new(),

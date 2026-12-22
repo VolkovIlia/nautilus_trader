@@ -197,7 +197,7 @@ impl ClassScope {
         terms: &[DatedTerms],
         max_age_ns: u64,
     ) -> anyhow::Result<Self> {
-        Self::validate_instruments(&rc.instruments)?;
+        Self::validate_sandbox_scope(&rc.instruments)?;
         Self::from_validated(rc, terms, max_age_ns)
     }
 
@@ -238,6 +238,11 @@ impl ClassScope {
         &self,
         journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.multiple_contracts() || journal.pending().is_empty(),
+            "working orders require single-contract recovery"
+        );
+
         if let Some(baseline) = journal.rest_spot_baseline() {
             anyhow::ensure!(
                 !self.is_derivative()
@@ -285,10 +290,10 @@ impl ClassScope {
             "missing opening class baseline"
         );
         owner.verify_no_stops().await?;
-        let inventory = client
-            .class_observation(
+        let inventory = self
+            .sandbox_inventory(
+                client,
                 owner.journal().account(),
-                verified,
                 &WorkingReservations::default(),
             )
             .await?;
@@ -397,7 +402,21 @@ impl ClassScope {
                         report.avg_px_open = Some(*price);
                         report.avg_px_open_reconciliation = AvgPxReconciliation::OpeningOnly;
                     }
-                } else if self.is_derivative() && !cut.units.is_zero() {
+                } else if self.multiple_contracts() && !report.is_flat() {
+                    let facts = cut
+                        .facts
+                        .iter()
+                        .filter(|fact| fact.instrument_id == mapping.instrument)
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    report.avg_px_open = ClassCut::derivative_entry(
+                        &facts,
+                        account,
+                        mapping.instrument,
+                        report.signed_decimal_qty,
+                    )?;
+                } else if self.is_derivative() && !self.multiple_contracts() && !cut.units.is_zero()
+                {
                     report.avg_px_open = ClassCut::derivative_entry(
                         &cut.facts,
                         account,
@@ -549,6 +568,7 @@ impl ClassExecutionClient {
 
     fn read_only(&self) -> bool {
         self.derivative_recovery
+            || self.scope.multiple_contracts()
             || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
 
@@ -1141,6 +1161,13 @@ fn scoped_units(
 ) -> anyhow::Result<Decimal> {
     if scope.listings.is_empty() {
         return Ok(cut.units);
+    }
+
+    if let Some(contracts) = &cut.sandbox_contracts {
+        return Ok(contracts
+            .get(&item.manifest.mapping.instrument)
+            .copied()
+            .unwrap_or_default());
     }
 
     if scope.is_derivative() {

@@ -3074,7 +3074,7 @@ impl TBankSandboxExecutionConfig {
         Ok(policy)
     }
 
-    /// Enforce daily strategy limits on one sandbox future or premium option.
+    /// Apply daily limits to derivative previews and single-contract sandbox trading.
     /// Requires exchange trading. Expired profiles still permit recovery and cancellation.
     ///
     /// # Errors
@@ -3084,9 +3084,14 @@ impl TBankSandboxExecutionConfig {
         risk: crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<TBankSandboxOrderConfig> {
         let config = &self.reconciliation;
-        let [item] = config.instruments.as_slice() else {
-            anyhow::bail!("derivative profile requires one sandbox contract");
-        };
+        let item = crate::class_recovery::ClassScope::validate_sandbox_scope(&config.instruments)?;
+        anyhow::ensure!(
+            config.instruments.iter().all(|v| matches!(
+                v.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )),
+            "expected sandbox derivative inventory"
+        );
         risk.validate_scope(
             &config.broker_account,
             risk.profile.strategy_id,
@@ -3098,7 +3103,7 @@ impl TBankSandboxExecutionConfig {
             .filter(|units| **units > 0)
             .map(|units| units / i64::from(item.manifest.mapping.lot_size));
         let mut policy = self.with_exchange_session();
-        policy.max_short_lots = limit;
+        policy.max_short_lots = limit.filter(|_| policy.base.reconciliation.instruments.len() == 1);
         policy.derivative_risk = Some(risk);
         Ok(policy)
     }

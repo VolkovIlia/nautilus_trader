@@ -149,10 +149,10 @@ impl TBankSandboxDerivativeRecoveryConfig {
 }
 
 impl TBankSandboxExecutionConfig {
-    /// Reconcile one current sandbox future or option with the node stopped.
+    /// Reconcile current sandbox futures and options with the node stopped.
     ///
     /// An empty journal requires a flat, funded account without orders or stops.
-    /// Existing journals may include working orders. Recovery can append verified
+    /// Only a single-contract journal may include working orders. Recovery can append verified
     /// observations and settlements but never sends a trading command.
     ///
     /// # Errors
@@ -168,8 +168,8 @@ impl TBankSandboxExecutionConfig {
         let config = &self.reconciliation;
         let scope = ClassScope::configured(config, &self.terms, self.max_age_ns)?;
         anyhow::ensure!(
-            scope.is_derivative() && scope.instruments().len() == 1,
-            "expected one sandbox derivative"
+            scope.is_derivative(),
+            "expected one sandbox derivative or a portfolio of contracts"
         );
         let owner = SandboxOrderClient::reopen_class(
             &config.journal_path,
@@ -205,7 +205,16 @@ impl TBankSandboxExecutionConfig {
             journal.pending().is_empty(),
             "working sandbox derivative orders"
         );
-        let units = scope.verified.manifest.derivative_request_units(request)?;
+        let listing = scope.listing(request.instrument_id)?;
+        let units = listing.manifest.derivative_request_units(request)?;
+
+        if scope.multiple_contracts() {
+            scope.max_short_lots = risk
+                .max_short_units
+                .get(&request.instrument_id)
+                .filter(|v| **v > 0)
+                .map(|v| v / i64::from(listing.manifest.mapping.lot_size));
+        }
         let client = owner.private_transport().0;
         let age = scope.max_age_ns;
         tokio::time::timeout(
@@ -219,9 +228,14 @@ impl TBankSandboxExecutionConfig {
                 scope.refresh_reconciliation_listings(&client).await?;
                 client.require_quiet_derivative_account(account).await?;
                 let account_id = owner.account_id()?;
-                let cut = scope
+                let mut cut = scope
                     .reconcile(&client, &mut owner, account_id, ClassRefresh::Full)
                     .await?;
+                let item = scope.listing(request.instrument_id)?;
+                if scope.multiple_contracts() {
+                    cut.units = scoped_units(&scope, &cut, item)?;
+                    cut.local_units = cut.units;
+                }
                 let observations = cut
                     .sandbox_risk
                     .as_deref()
@@ -239,7 +253,6 @@ impl TBankSandboxExecutionConfig {
                         && owner.journal().pending().is_empty(),
                     "sandbox derivative journal and wallet disagree"
                 );
-                let item = &scope.verified;
                 let at = clock();
                 item.require_derivative_window(at)?;
                 let terms = scope.book.resolve(request.instrument_id, at, at)?;
@@ -271,12 +284,8 @@ impl TBankSandboxExecutionConfig {
                 let (position_units, projected_units) =
                     budget.positions(&order, cut.local_units)?;
                 let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
-                let after = client
-                    .class_observation(
-                        account,
-                        scope.instruments(),
-                        &WorkingReservations::default(),
-                    )
+                let after = scope
+                    .sandbox_inventory(&client, account, &WorkingReservations::default())
                     .await?;
                 let right = client.account_withdrawal(account).await?;
                 client.require_quiet_derivative_account(account).await?;
@@ -604,6 +613,81 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn mixed_sandbox_contracts_are_read_only_and_require_unique_identities(
+        #[case] reverse: bool,
+    ) {
+        let (mut future, dated) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut option = future.clone();
+        let other = InstrumentId::from("OPTION.MOEX");
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = other;
+        option.manifest.mapping.uid = "option".into();
+        option.manifest.position_uid = "option-position".into();
+        option.terms_id = "option-terms".into();
+        let mut premium = dated.clone();
+        premium.instrument = other;
+        premium.id = option.terms_id.clone();
+        let mut instruments = vec![future, option];
+        if reverse {
+            instruments.reverse();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.journal");
+        let mut journal = crate::order_journal::OrderJournal::create(&path, "account").unwrap();
+        journal
+            .admit_submit(crate::orders::tests::prepared())
+            .unwrap();
+        drop(journal);
+        let mut config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments,
+            },
+            terms: vec![dated, premium],
+            max_age_ns: 100,
+        };
+        let id = ClientId::from("TBANK_SANDBOX_EXECUTION");
+        let error = config.refresh_derivative_state(id).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("working orders require single-contract recovery")
+        );
+        let empty = dir.path().join("empty.journal");
+        crate::order_journal::OrderJournal::create(&empty, "account").unwrap();
+        config.reconciliation.journal_path = empty;
+        let client = ClassExecutionClient::new(
+            id,
+            TraderId::from("TESTER-001"),
+            CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        assert!(client.read_only());
+        assert_eq!(client.scope.account_type(), AccountType::Margin);
+        assert!(client.scope.multiple_contracts());
+
+        for item in &config.reconciliation.instruments {
+            let id = item.manifest.mapping.instrument;
+            assert!(client.provides_bulk_position_coverage(id));
+            assert!(!client.supports_deferred_cash_fill(id));
+        }
+        assert!(client.deferred_futures_fill_instrument().is_none());
+        let listings = &mut config.reconciliation.instruments;
+        listings[1].manifest.position_uid = listings[0].manifest.position_uid.clone();
+        assert!(ClassScope::validate_sandbox_scope(listings).is_err());
+    }
 
     #[rstest::rstest]
     #[case(InstrumentFamily::Future)]

@@ -4011,7 +4011,7 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
-    /// Reconcile one current sandbox derivative with the node stopped.
+    /// Reconcile current sandbox contracts with the node stopped. Multiple contracts require a quiet account.
     /// After delisting, use `for_derivative_recovery` with the original terminal journal.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
     fn refresh_derivative_state<'py>(

@@ -3964,6 +3964,40 @@ temporary definitions never enter the execution cache. LiveNode and the
 profiled production order preview still require a fresh bid.
 Keep the original native cache for resuming a strategy with local orders.
 
+### Several sandbox contracts on one account
+
+For multiple listed futures and premium options, pass all the journal's
+contract IDs and any additional contract to the execution configuration.
+The provider must retain the original dated terms for all previous fills.
+
+```python
+contracts = await TBankSandboxExecutionClientConfig.from_provider(
+    broker_account,
+    token,
+    journal_path,
+    provider,
+    [future_id, option_id],
+)
+state, status = await contracts.refresh_derivative_state(
+    ClientId("TBANK_SANDBOX_EXECUTION"),
+)
+```
+
+This scope is read-only in LiveNode. It requires a quiet account with no
+pending journal requests, broker orders or stops. The client reconciles
+one RUB balance against both inventory and withdrawal observations.
+It applies premium payments to cash, excludes futures notional, deducts
+commissions once and matches variation margin to prior futures executions.
+Each position and entry price uses only that contract's fills. Expiration
+and active order recovery still require a single-contract scope.
+
+For a new order estimate, call `with_derivative_risk` on this configuration,
+then `preview_derivative_order` for one of the selected contracts.
+The daily limit and cash budget use the shared account. Short limits apply
+only to the specified future. A preview never enables multi-contract trading.
+
+### Delisted sandbox contracts
+
 For a current account reconciliation after delisting, stop the node and
 open its original sandbox derivative journal. Use the same publication
 as the original contract. The journal must already contain a verified

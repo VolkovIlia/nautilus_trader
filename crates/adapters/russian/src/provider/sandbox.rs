@@ -52,6 +52,10 @@ impl TBankSandboxExecutionConfig {
         anyhow::ensure!(
             equities
                 || manifests.len() == 1
+                || manifests.iter().all(|m| matches!(
+                    m.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ))
                 || manifests
                     .iter()
                     .all(|m| m.family == InstrumentFamily::Currency),
@@ -63,7 +67,7 @@ impl TBankSandboxExecutionConfig {
             .await?;
 
         if !equities {
-            ClassScope::validate_instruments(&instruments)?;
+            ClassScope::validate_sandbox_scope(&instruments)?;
         }
 
         if first.family == InstrumentFamily::Currency {
