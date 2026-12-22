@@ -61,6 +61,7 @@ use crate::{
         validate_cancel_batch, validate_cancel_targets,
     },
     live_instruments,
+    order_journal::QueueKind,
     orders::{OrderInstruction, PreparedOrder},
     provider::{InstrumentFamily, VerifiedInstrument},
     reports,
@@ -543,6 +544,16 @@ impl ClassExecutionClient {
         {
             scope.check_class_journal(owner.journal())?;
         }
+        let mut submission_queue = submission::SubmissionQueue::default();
+        if matches!(mode, ClassMode::Sandbox(_))
+            && verified.manifest.family == InstrumentFamily::Currency
+            && !scope.listings.is_empty()
+        {
+            submission_queue.receipts = Some((
+                id,
+                owner.journal().queue_writer(QueueKind::SandboxDelivery)?,
+            ));
+        }
         let account = owner.account_id()?;
         if derivative_recovery {
             scope.check_retained_derivative(owner.journal())?;
@@ -564,7 +575,7 @@ impl ClassExecutionClient {
             commands: Arc::default(),
             queries: ClassQueries::default(),
             submissions: RefCell::default(),
-            submission_queue: submission::SubmissionQueue::default(),
+            submission_queue,
             active_list: crate::order_list::ActiveList::default(),
             list_age_ns: None,
             list_sync: submission::ListSync::default(),
@@ -601,6 +612,15 @@ impl ClassExecutionClient {
             self.owner()?
                 .try_lock()?
                 .set_delivery_policy(risk, policy)?;
+
+            if !self.scope.listings.is_empty() {
+                let writer = self
+                    .owner()?
+                    .try_lock()?
+                    .journal()
+                    .queue_writer(QueueKind::ProductionDelivery(policy))?;
+                self.submission_queue.receipts = Some((self.id, writer));
+            }
             self.delivery_enabled = true;
         }
         Ok(self)
@@ -626,7 +646,11 @@ impl ClassExecutionClient {
         );
 
         if derivative_ioc {
-            let writer = self.owner()?.try_lock()?.journal().ioc_writer()?;
+            let writer = self
+                .owner()?
+                .try_lock()?
+                .journal()
+                .queue_writer(QueueKind::DerivativeIoc)?;
             self.submission_queue.receipts = Some((self.id, writer));
         }
         self.derivative_ioc = derivative_ioc;
@@ -1874,21 +1898,20 @@ impl ExecutionClient for ClassExecutionClient {
     }
 
     fn retained_undispatched_orders(&self) -> anyhow::Result<Vec<(ClientOrderId, UUID4)>> {
-        use nautilus_model::enums::{OrderType, TimeInForce};
-
-        if self.client.environment() != Environment::Sandbox || !self.scope.is_derivative() {
+        let owner = self.owner()?.try_lock()?;
+        let receipts = owner.journal().undispatched_queue()?;
+        if receipts.is_empty() {
             return Ok(Vec::new());
         }
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Offline,
-            "queued IOC recovery requires startup"
+            "queue recovery requires startup"
         );
         let _command = reserve_command(&self.commands)?;
-        let owner = self.owner()?.try_lock()?;
         let cache = self.cache.try_borrow()?;
         let mut orders = Vec::new();
 
-        for row in owner.journal().undispatched_ioc()? {
+        for row in receipts {
             let order = cache.try_order_owned(&row.id)?;
             anyhow::ensure!(
                 row.client == self.id
@@ -1898,15 +1921,27 @@ impl ExecutionClient for ClassExecutionClient {
                     && order.trader_id() == row.trader
                     && order.strategy_id() == row.strategy
                     && order.instrument_id() == row.instrument
-                    && order.order_type() == OrderType::Limit
-                    && order.time_in_force() == TimeInForce::Ioc
+                    && (order.order_type(), order.time_in_force())
+                        == row
+                            .delivery
+                            .unwrap_or(OrderInstruction::LimitIoc)
+                            .native_type()
                     && !order.is_reduce_only()
                     && cache.position_id(&row.id).is_none(),
-                "queued IOC differs from original native order"
+                "queued order differs from original native order"
             );
 
             if order.status() != OrderStatus::Denied {
-                self.scope.listing(row.instrument)?;
+                let listing = self.scope.listing(row.instrument)?;
+                anyhow::ensure!(
+                    if row.delivery.is_some() {
+                        listing.manifest.family == InstrumentFamily::Currency
+                    } else {
+                        self.client.environment() == Environment::Sandbox
+                            && self.scope.is_derivative()
+                    },
+                    "queued order outside original execution class"
+                );
             }
             orders.push((row.id, row.init));
         }
@@ -7292,7 +7327,7 @@ mod tests {
         assert!(reopened.order(revised.request_id()).is_some());
     }
 
-    fn delivery_listing(
+    pub(super) fn delivery_listing(
         symbol: &str,
         code: &str,
         lots: u32,

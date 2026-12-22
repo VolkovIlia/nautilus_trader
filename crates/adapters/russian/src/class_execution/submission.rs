@@ -256,7 +256,7 @@ impl Registration {
 
 #[derive(Debug, Default)]
 pub(super) struct SubmissionQueue {
-    pub(super) receipts: Option<(ClientId, crate::order_journal::IocWriter)>,
+    pub(super) receipts: Option<(ClientId, crate::order_journal::QueueWriter)>,
     waiting: RefCell<Weak<WaitingOrders>>,
     cancellations: RefCell<HashMap<InstrumentId, Registration>>,
 }
@@ -329,14 +329,14 @@ impl SubmissionQueue {
                         && prior.command != cmd.command_id),
             "duplicate class listing or incompatible submission"
         );
-        let active = cancellations
-            .entry(cmd.instrument_id)
-            .or_insert_with(|| Registration::new(&cmd))
+        let registration = Registration::new(&cmd);
+        let active = registration
             .cancellation
             .register(std::slice::from_ref(&cmd))?;
         if let Some((client, writer)) = &self.receipts {
             writer.retain(*client, &cmd)?;
         }
+        cancellations.insert(cmd.instrument_id, registration);
         queue.push_back((cmd, active));
         Ok(())
     }
@@ -1007,7 +1007,7 @@ mod tests {
             .try_lock()
             .unwrap()
             .journal()
-            .ioc_writer()
+            .queue_writer(QueueKind::DerivativeIoc)
             .unwrap();
         writer.retain(client, &cmd).unwrap();
         assert!(writer.retain(client, &cmd).is_err());
@@ -1068,7 +1068,7 @@ mod tests {
             OrderSide::Buy,
         );
         let mut journal = OrderJournal::reopen(path, "account").unwrap();
-        let writer = journal.ioc_writer().unwrap();
+        let writer = journal.queue_writer(QueueKind::DerivativeIoc).unwrap();
         writer.retain(client, &cmd).unwrap();
         let mut other = cmd.as_ref().clone();
         other.client_order_id = ClientOrderId::from("other");
@@ -1093,15 +1093,21 @@ mod tests {
         intent.initial_submission_event(&wrong, account, None, 12.into());
         assert!(journal.admit_submit(intent.clone()).is_err());
         assert!(journal.requests().is_empty());
-        assert_eq!(journal.undispatched_ioc().unwrap().len(), 1);
+        assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
         intent.initial_submission_event(&cmd, account, None, 12.into());
         journal.admit_submit(intent).unwrap();
         drop(journal);
 
         let journal = OrderJournal::reopen(path, "account").unwrap();
-        assert!(journal.undispatched_ioc().unwrap().is_empty());
+        assert!(journal.undispatched_queue().unwrap().is_empty());
         assert_eq!(journal.pending(), vec![cmd.command_id]);
-        assert!(journal.ioc_writer().unwrap().retain(client, &cmd).is_err());
+        assert!(
+            journal
+                .queue_writer(QueueKind::DerivativeIoc)
+                .unwrap()
+                .retain(client, &cmd)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]
@@ -1176,7 +1182,7 @@ mod tests {
         let owner = adapter.owner().unwrap().try_lock().unwrap();
         adapter.submit_order(next.clone()).unwrap();
         assert!(adapter.submit_order(next).is_err());
-        let receipts = owner.journal().undispatched_ioc().unwrap();
+        let receipts = owner.journal().undispatched_queue().unwrap();
         assert_eq!(receipts.len(), 2);
         assert!(
             receipts
@@ -1263,6 +1269,147 @@ mod tests {
                 .requests()
                 .is_empty()
         );
+    }
+
+    #[rstest::rstest]
+    #[case(false, TimeInForce::Day)]
+    #[case(false, TimeInForce::Ioc)]
+    #[case(false, TimeInForce::Fok)]
+    #[case(true, TimeInForce::Ioc)]
+    #[case(true, TimeInForce::Fok)]
+    fn delivery_queue_restart_with_read_only_client(
+        #[case] production: bool,
+        #[case] tif: TimeInForce,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::{
+            class_execution::tests::delivery_listing,
+            execution_client::{DeliveryPolicy, TBankProductionExecutionConfig},
+            production_risk::{CashExposureLimits, ProductionAdmissionRisk},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delivery.jsonl");
+        let (gold, gold_terms) = delivery_listing("GLDRUB_TOM-CETS.MOEX", "xau", 1);
+        let (yuan, yuan_terms) = delivery_listing("CNYRUB_TOM-CETS.MOEX", "cny", 1);
+        let first = gold_terms.instrument;
+        let second = yuan_terms.instrument;
+        let sandbox = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![gold, yuan],
+            },
+            terms: vec![gold_terms, yuan_terms],
+            max_age_ns: 100,
+        };
+        let live = TBankProductionExecutionConfig {
+            reconciliation: sandbox.reconciliation.clone(),
+            terms: sandbox.terms.clone(),
+            max_age_ns: 100,
+            instrument: first,
+            additional_instruments: vec![second],
+        };
+
+        if production {
+            live.create_journal().unwrap();
+        } else {
+            drop(OrderJournal::create(&path, "account").unwrap());
+        }
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let client = ClientId::from("TBANK");
+        let prior = delivery_order(
+            &mut cache.borrow_mut(),
+            &first.to_string(),
+            tif,
+            OrderSide::Buy,
+        );
+        let next = delivery_order(
+            &mut cache.borrow_mut(),
+            &second.to_string(),
+            tif,
+            OrderSide::Buy,
+        );
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let open = || {
+            ClassExecutionClient::new(
+                client,
+                prior.trader_id,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+                if production {
+                    ClassMode::ProductionDelivery(&live)
+                } else {
+                    ClassMode::Sandbox(&sandbox)
+                },
+            )
+            .unwrap()
+        };
+        let mut adapter = open();
+        let environment = adapter.client.environment();
+
+        if production {
+            let (mut profile, _, _) = crate::production_risk::tests::setup();
+            profile.strategy_id = prior.strategy_id;
+            profile.broker_account = "account".into();
+            let limit = profile.limits.into_values().next().unwrap();
+            profile.limits = [(first, limit.clone()), (second, limit)].into();
+            let risk = ProductionAdmissionRisk {
+                profile,
+                exposure: Some(CashExposureLimits {
+                    max_purchase_rub_nanos: 100,
+                    max_gross_exposure_rub_nanos: 200,
+                }),
+                allow_order_lists: false,
+                allow_immediate_limits: true,
+                max_working_orders: 1,
+                max_working_orders_per_instrument: 1,
+            };
+            let policy = DeliveryPolicy {
+                fok: tif == TimeInForce::Fok,
+                ioc: tif == TimeInForce::Ioc,
+            };
+            adapter = adapter.with_delivery_policy(Some(risk), policy).unwrap();
+        }
+        let queue = &adapter.submission_queue;
+        let (waiting, _active) = queue.start(&prior).unwrap();
+
+        if production {
+            for other in [TimeInForce::Day, TimeInForce::Ioc, TimeInForce::Fok] {
+                if other != tif {
+                    let mut wrong = next.as_ref().clone();
+                    wrong.order_init.time_in_force = other;
+                    assert!(queue.enqueue(environment, Arc::new(wrong)).is_err());
+                }
+            }
+        }
+        queue.enqueue(environment, next.clone()).unwrap();
+        assert_eq!(waiting.lock().unwrap().as_ref().unwrap().len(), 1);
+        drop(adapter);
+
+        let reopened = open();
+        if production {
+            assert!(reopened.read_only());
+        }
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(reopened)).unwrap();
+        for _ in 0..2 {
+            engine.recover_retained_order_terminal(client, &[]).unwrap();
+
+            for cmd in [&prior, &next] {
+                let order = cache
+                    .borrow()
+                    .try_order_owned(&cmd.client_order_id)
+                    .unwrap();
+                assert_eq!(order.status(), OrderStatus::Denied);
+                assert_eq!(order.events_ref().len(), 2);
+                assert_eq!(order.time_in_force(), tif);
+            }
+        }
     }
 
     #[rstest::rstest]

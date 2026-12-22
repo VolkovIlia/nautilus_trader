@@ -63,7 +63,8 @@ enum Record {
     ExtendProductionScope {
         instruments: Vec<InstrumentId>,
     },
-    QueuedIoc(QueuedIoc),
+    QueuedIoc(QueueReceipt),
+    QueuedDelivery(QueueReceipt),
     Submit(PreparedOrder),
     ProductionPeerSubmit(PreparedOrder),
     Replace {
@@ -277,7 +278,7 @@ impl FinancialSource {
 // broker only through a matching subsequent Submit record.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct QueuedIoc {
+pub(crate) struct QueueReceipt {
     pub client: ClientId,
     pub trader: TraderId,
     pub strategy: StrategyId,
@@ -285,16 +286,19 @@ pub(crate) struct QueuedIoc {
     pub id: ClientOrderId,
     pub init: UUID4,
     command: UUID4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::orders::OrderInstruction>,
 }
 
 // The broker task can own the client across network awaits. Serialize only
 // the append and fsync here, preserving one file lock and one size budget.
 struct JournalWriter {
     file: File,
+    production: bool,
     bytes: u64,
     poisoned: bool,
     queue_fenced: bool,
-    queued: HashMap<ClientOrderId, QueuedIoc>,
+    queued: HashMap<ClientOrderId, QueueReceipt>,
     submitted: HashSet<ClientOrderId>,
     requests: HashSet<UUID4>,
     queued_commands: HashSet<UUID4>,
@@ -304,7 +308,7 @@ struct JournalWriter {
 impl JournalWriter {
     fn check(&self, record: &Record) -> anyhow::Result<()> {
         match record {
-            Record::QueuedIoc(row) => {
+            Record::QueuedIoc(row) | Record::QueuedDelivery(row) => {
                 anyhow::ensure!(
                     !self.queue_fenced,
                     "execution conflict requires reconciliation"
@@ -316,7 +320,7 @@ impl JournalWriter {
                         && !self.requests.contains(&row.command)
                         && !self.queued_commands.contains(&row.command)
                         && !self.queued_inits.contains(&row.init),
-                    "duplicate queued IOC identity"
+                    "duplicate queued order identity"
                 );
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
@@ -324,13 +328,17 @@ impl JournalWriter {
                     anyhow::ensure!(
                         order.request_id() == row.command
                             && order.instrument() == row.instrument
-                            && order.instruction() == crate::orders::OrderInstruction::LimitIoc
+                            && (!self.production || order.is_production_delivery())
+                            && order.instruction()
+                                == row
+                                    .delivery
+                                    .unwrap_or(crate::orders::OrderInstruction::LimitIoc)
                             && order
                                 .direct_submission()
                                 .is_some_and(|event| event.causation_id == Some(row.init)
                                     && event.trader_id == row.trader
                                     && event.strategy_id == row.strategy),
-                        "submission conflicts with queued IOC"
+                        "submission conflicts with queued order"
                     );
                 } else {
                     self.check_unreserved(order.request_id())?;
@@ -352,7 +360,7 @@ impl JournalWriter {
     fn check_unreserved(&self, id: UUID4) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.queued_commands.contains(&id),
-            "command reserved by queued IOC"
+            "command reserved by queued order"
         );
         Ok(())
     }
@@ -360,7 +368,7 @@ impl JournalWriter {
     fn track(&mut self, record: &Record) {
         match record {
             Record::ExecutionConflict(_) => self.queue_fenced = true,
-            Record::QueuedIoc(row) => {
+            Record::QueuedIoc(row) | Record::QueuedDelivery(row) => {
                 self.queued.insert(row.id, *row);
                 self.queued_commands.insert(row.command);
                 self.queued_inits.insert(row.init);
@@ -414,11 +422,49 @@ impl JournalWriter {
 }
 
 #[derive(Debug)]
-pub(crate) struct IocWriter(Weak<Mutex<JournalWriter>>);
+pub(crate) struct QueueWriter {
+    writer: Weak<Mutex<JournalWriter>>,
+    kind: QueueKind,
+}
 
-impl IocWriter {
+#[derive(Debug)]
+pub(crate) enum QueueKind {
+    DerivativeIoc,
+    SandboxDelivery,
+    ProductionDelivery(crate::execution_client::DeliveryPolicy),
+}
+
+impl QueueWriter {
     pub(crate) fn retain(&self, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
-        let receipt = QueuedIoc {
+        use nautilus_model::enums::{OrderType, TimeInForce};
+
+        use crate::orders::OrderInstruction;
+
+        let instruction = match (cmd.order_init.order_type, cmd.order_init.time_in_force) {
+            (OrderType::Limit, TimeInForce::Day) => OrderInstruction::LimitDay,
+            (OrderType::Limit, TimeInForce::Ioc) => OrderInstruction::LimitIoc,
+            (OrderType::Limit, TimeInForce::Fok) => OrderInstruction::LimitFok,
+            _ => anyhow::bail!("unsupported queued instruction"),
+        };
+        let delivery = match self.kind {
+            QueueKind::DerivativeIoc => {
+                anyhow::ensure!(
+                    instruction == OrderInstruction::LimitIoc,
+                    "expected derivative IOC"
+                );
+                None
+            }
+            QueueKind::SandboxDelivery => Some(instruction),
+            QueueKind::ProductionDelivery(policy) => {
+                anyhow::ensure!(
+                    policy.permits(instruction),
+                    "delivery instruction outside policy"
+                );
+                Some(instruction)
+            }
+        };
+        let receipt = QueueReceipt {
+            delivery,
             client,
             trader: cmd.trader_id,
             strategy: cmd.strategy_id,
@@ -427,11 +473,16 @@ impl IocWriter {
             init: cmd.order_init.event_id,
             command: cmd.command_id,
         };
-        let writer = self.0.upgrade().context("sandbox journal closed")?;
+        let record = if delivery.is_some() {
+            Record::QueuedDelivery(receipt)
+        } else {
+            Record::QueuedIoc(receipt)
+        };
+        let writer = self.writer.upgrade().context("order journal closed")?;
         writer
             .lock()
             .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
-            .append(&Record::QueuedIoc(receipt))?;
+            .append(&record)?;
         Ok(())
     }
 }
@@ -498,6 +549,7 @@ impl OrderJournal {
         Self {
             writer: Arc::new(Mutex::new(JournalWriter {
                 file,
+                production: production_instrument.is_some(),
                 bytes: 0,
                 poisoned: false,
                 queue_fenced: false,
@@ -3321,11 +3373,21 @@ impl OrderJournal {
     fn validate(&self, record: &Record) -> anyhow::Result<()> {
         match record {
             Record::Header { .. } => anyhow::bail!("unexpected second journal header"),
-            Record::QueuedIoc(_) => {
+            Record::QueuedDelivery(receipt) => {
+                self.require_consistent_executions()?;
+                let instruction = receipt.delivery.context("missing delivery instruction")?;
+                anyhow::ensure!(
+                    instruction.is_immediate_limit()
+                        || self.production_instrument.is_none()
+                            && instruction == crate::orders::OrderInstruction::LimitDay,
+                    "invalid queued delivery instruction"
+                );
+            }
+            Record::QueuedIoc(receipt) => {
                 self.require_consistent_executions()?;
                 anyhow::ensure!(
-                    self.production_instrument.is_none(),
-                    "IOC queue outside sandbox"
+                    self.production_instrument.is_none() && receipt.delivery.is_none(),
+                    "invalid sandbox derivative receipt"
                 );
             }
             Record::ExtendProductionScope { instruments } => {
@@ -4125,7 +4187,7 @@ impl OrderJournal {
 
     fn install(&mut self, record: Record) {
         match record {
-            Record::Header { .. } | Record::QueuedIoc(_) => {}
+            Record::Header { .. } | Record::QueuedIoc(_) | Record::QueuedDelivery(_) => {}
             Record::ExtendProductionScope { instruments } => {
                 self.production_scope.extend(instruments);
             }
@@ -4393,16 +4455,20 @@ impl OrderJournal {
         self.poisoned || self.writer.lock().map_or(true, |writer| writer.poisoned)
     }
 
-    pub(crate) fn ioc_writer(&self) -> anyhow::Result<IocWriter> {
+    pub(crate) fn queue_writer(&self, kind: QueueKind) -> anyhow::Result<QueueWriter> {
         self.require_consistent_executions()?;
         anyhow::ensure!(
-            self.production_instrument.is_none(),
-            "expected sandbox journal"
+            self.production_instrument.is_some()
+                == matches!(kind, QueueKind::ProductionDelivery(_)),
+            "queue environment differs from order journal"
         );
-        Ok(IocWriter(Arc::downgrade(&self.writer)))
+        Ok(QueueWriter {
+            writer: Arc::downgrade(&self.writer),
+            kind,
+        })
     }
 
-    pub(crate) fn undispatched_ioc(&self) -> anyhow::Result<Vec<QueuedIoc>> {
+    pub(crate) fn undispatched_queue(&self) -> anyhow::Result<Vec<QueueReceipt>> {
         self.require_consistent_executions()?;
         let writer = self
             .writer
@@ -4415,7 +4481,7 @@ impl OrderJournal {
                 !self.entries.contains_key(&receipt.command)
                     && !self.cancellations.contains_key(&receipt.command)
                     && !self.clients.contains_key(&receipt.id),
-                "ambiguous queued IOC dispatch"
+                "ambiguous queued order dispatch"
             );
             pending.push(*receipt);
         }

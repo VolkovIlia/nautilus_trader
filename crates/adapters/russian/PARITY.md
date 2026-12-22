@@ -3583,8 +3583,17 @@ checks the preceding order in the native cache, obtains a new broker
 snapshot and rechecks available cash and the strategy's inventory.
 A cancellation before dispatch interrupts the waiting command. A failed
 admission or unresolved submission stops the remaining queue. Orders
-already sent keep their individual broker outcomes. Waiting commands
-are in memory and are never resubmitted automatically after restart.
+already sent keep their individual broker outcomes.
+
+The client records each independent delivery limit in the order journal
+before accepting it into the queue. On restart, use the same journal,
+native cache, client ID and listings. The execution engine denies only
+orders with a receipt and no corresponding submission. It verifies
+the original initialization event and time in force before applying any
+denials. A production delivery client can recover these orders even when
+restarted in read-only mode. Recovery never sends a waiting command or
+grants trading permission. Older journals lack receipts for waiting
+delivery orders. An initialized order alone cannot prove non-dispatch.
 
 For a native sandbox order list on one instrument, the class execution
 client checks the remaining list before each dispatch. This includes
