@@ -3102,8 +3102,23 @@ impl SandboxOrderClient {
             // resting class limit through GetOrderState before retaining it.
             return self.recover(order.request_id()).await;
         }
-        let obs = BrokerOrderObservation::decode(&order, raw, now())
-            .context("T-Bank submission observation unresolved; recover original request")?;
+        // A submission acknowledgement may omit the unit price. Read the
+        // retained request once without recording an unverified acceptance.
+        let at = now();
+        let obs = if order.is_new_cash_day_limit(&raw) && raw.get("initialSecurityPrice").is_none()
+        {
+            let (state, received_at) = self.read_order_state(order.request_id(), false).await?;
+            BrokerOrderObservation::confirm_unpriced_acknowledgement(
+                &order,
+                raw,
+                at,
+                state,
+                received_at,
+            )
+        } else {
+            BrokerOrderObservation::decode(&order, raw, at)
+        }
+        .context("T-Bank submission observation unresolved; recover original request")?;
         self.journal.observe(obs.clone())?;
         Ok(obs)
     }
@@ -3761,10 +3776,10 @@ impl SandboxOrderClient {
 
         // Apply the same price proof to startup, periodic checks and explicit
         // queries before any of them can advance the durable observation.
-        let status: BrokerOrderStatus =
-            serde_json::from_value(raw["executionReportStatus"].clone())?;
-
         if let Some(book) = &self.class_terms {
+            let status: BrokerOrderStatus =
+                serde_json::from_value(raw["executionReportStatus"].clone())?;
+
             if order.instruction() == OrderInstruction::LimitIoc {
                 let prepared = order.prepared_at();
                 let terms = book.resolve(order.instrument(), prepared, prepared)?;
@@ -3787,19 +3802,7 @@ impl SandboxOrderClient {
             }
         } else if order.is_cash_immediate_limit() {
             order.verify_immediate_limit(&raw, self.client.environment())?;
-        } else if replacement
-            || (status == BrokerOrderStatus::New
-                && order.instruction() == OrderInstruction::LimitDay
-                && matches!(
-                    order.family(),
-                    Some(
-                        crate::provider::InstrumentFamily::Share
-                            | crate::provider::InstrumentFamily::Fund
-                    )
-                ))
-        {
-            // After execution the sandbox may report an improved fill price.
-            // A new, unfilled cash order must still carry the submitted limit.
+        } else if replacement && !order.is_new_cash_day_limit(&raw) {
             order.verify_cash_limit_price(&raw)?;
         }
         Ok((BrokerOrderObservation::decode(order, raw, at)?, total))

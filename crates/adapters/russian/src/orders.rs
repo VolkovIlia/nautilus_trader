@@ -1273,6 +1273,15 @@ impl PreparedOrder {
         Ok(Some(event))
     }
 
+    pub(crate) fn is_new_cash_day_limit(&self, raw: &Value) -> bool {
+        self.instruction == OrderInstruction::LimitDay
+            && matches!(
+                self.family,
+                Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+            )
+            && raw["executionReportStatus"] == "EXECUTION_REPORT_STATUS_NEW"
+    }
+
     pub(crate) fn is_cash_immediate_limit(&self) -> bool {
         self.instruction.is_immediate_limit() && self.is_cash_limit_submission()
     }
@@ -2446,9 +2455,40 @@ impl BrokerOrderObservation {
     /// Validate a PostOrder/GetOrderState response against the immutable request.
     ///
     /// # Errors
-    /// Returns an error if it encounters identity, side/type, quantity, status or stage
+    /// Returns an error if it encounters identity, side/type, price, quantity, status or stage
     /// inconsistencies.
     pub fn decode(
+        order: &PreparedOrder,
+        value: Value,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        // PostOrder and GetOrderState must agree with the unfilled limit.
+        // After execution the sandbox may report an improved fill price.
+        if order.is_new_cash_day_limit(&value) {
+            order.verify_cash_limit_price(&value)?;
+        }
+        Self::decode_fields(order, value, observed_at)
+    }
+
+    pub(crate) fn confirm_unpriced_acknowledgement(
+        order: &PreparedOrder,
+        acknowledgement: Value,
+        acknowledged_at: UnixNanos,
+        state: Value,
+        received_at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            order.is_new_cash_day_limit(&acknowledgement)
+                && acknowledgement.get("initialSecurityPrice").is_none(),
+            "expected an unpriced cash DAY acknowledgement"
+        );
+        let prior = Self::decode_fields(order, acknowledgement, acknowledged_at)?;
+        let confirmed = Self::decode(order, state, received_at)?;
+        confirmed.follows(&prior)?;
+        Ok(confirmed)
+    }
+
+    fn decode_fields(
         order: &PreparedOrder,
         value: Value,
         observed_at: UnixNanos,
@@ -7516,6 +7556,82 @@ pub(crate) mod tests {
             raw["timeInForce"] = field;
             assert_eq!(decode(&raw).is_ok(), allowed, "{raw}");
         }
+    }
+
+    #[rstest::rstest]
+    fn new_day_acknowledgement_checks_the_unit_limit(
+        #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        let (mut verified, terms) = fixture();
+        verified.manifest.family = family;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let mut raw = json!({
+            "orderId":"venue", "orderRequestId":order.request_id.to_string(),
+            "instrumentUid":"uid", "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "lotsRequested":"2","lotsExecuted":"0","direction":order.request_body().unwrap()["direction"],
+            "orderType":"ORDER_TYPE_LIMIT",
+            "initialOrderPrice":{"currency":"rub","units":"2005"}
+        });
+        let decode = |row: &Value| BrokerOrderObservation::decode(&order, row.clone(), 12.into());
+        assert!(order.is_new_cash_day_limit(&raw));
+        assert!(decode(&raw).is_err());
+        let ack = raw.clone();
+        let confirm = |first: &Value, state: &Value| {
+            BrokerOrderObservation::confirm_unpriced_acknowledgement(
+                &order,
+                first.clone(),
+                12.into(),
+                state.clone(),
+                13.into(),
+            )
+        };
+        assert!(confirm(&ack, &raw).is_err());
+        raw["initialSecurityPrice"] = json!({"currency":"rub","units":"100","nano":250_000_000});
+        decode(&raw).unwrap();
+        let confirmed = confirm(&ack, &raw).unwrap();
+        assert_eq!(confirmed.observed_at, UnixNanos::from(13_u64));
+
+        for (field, value) in [
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_OR_KILL")),
+            ("orderId", json!("another")),
+            ("instrumentUid", json!("another")),
+            ("initialSecurityPrice", Value::Null),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"rub","units":"100"}),
+            ),
+        ] {
+            let mut invalid = ack.clone();
+            invalid[field] = value;
+            assert!(confirm(&invalid, &raw).is_err());
+        }
+        raw["initialSecurityPrice"]["nano"] = json!(250_000_001);
+        assert!(confirm(&ack, &raw).is_err());
+        assert!(decode(&raw).is_err());
+        raw["initialSecurityPrice"]["nano"] = json!(249_999_999);
+        assert!(decode(&raw).is_err());
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_FILL");
+        raw["lotsExecuted"] = json!("2");
+        raw["initialSecurityPrice"]["nano"] = if side == OrderSide::Buy {
+            json!(240_000_000)
+        } else {
+            json!(260_000_000)
+        };
+        decode(&raw).unwrap();
     }
 
     #[rstest::rstest]

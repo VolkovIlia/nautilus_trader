@@ -2705,10 +2705,14 @@ stream observations reject a conflicting instruction. An explicit
 order. It cannot establish the duration of an external limit order.
 
 For a new, unfilled DAY order on a share or fund, the execution client
-requires the REST field `initialSecurityPrice` in RUB to match the journal
-exactly before recording the observation. This check covers the initial
-order. Replacements retain their price check across all statuses. A fill
-can have a better execution price than the initial limit.
+requires `initialSecurityPrice` in RUB to match the journal exactly in
+both `PostOrder` and `GetOrderState`. If the acknowledgement omits this
+field, the client queries the retained request before recording acceptance.
+An explicit price conflict leaves the submission unresolved. Recovery
+uses the original request ID without repeating the submission. The venue
+identity must agree across both responses. Replacements retain their
+price check across all statuses. A fill can have a better execution
+price than the initial limit.
 
 ## Market price age in RiskEngine
 
