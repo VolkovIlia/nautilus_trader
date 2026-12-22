@@ -3986,6 +3986,14 @@ in Python. The engine publishes newly admitted trades and commission changes
 before applying them to native orders and positions. The topic covers all
 clients on the bus.
 
+During sandbox cash submission and automatic recovery, a fully executed
+share or fund can have a posted debit that differs from the order fee.
+The client rereads the operation and debit twice. Stable, verified trades
+are journaled and sent to the execution engine with an unknown fee.
+The client withholds final fill reports, stops further list submissions
+and keeps new cash orders blocked pending reconciliation. Missing or
+conflicting trade evidence cannot enter this path.
+
 For a stopped sandbox node, compare the fee on a terminal share or fund
 order with the executed operation and its linked fee debit. The Rust method
 `TBankSandboxExecutionConfig::audit_order_commission` and Python method
@@ -3999,6 +4007,13 @@ difference = audit.posted_fee_rub_nanos - audit.order_fee_rub_nanos
 ```
 
 Both amounts are positive costs or zero, in billionths of a ruble.
+Each commission audit exposes native `execution_facts` from the linked
+operation, including trades omitted by a sparse order response. These
+facts use the retained observation time and preserve the broker trade
+time. A fee stays unknown unless a retained allocation matches the
+operation and its debit. Repeated reads do not write new trades into
+the journal or publish events to a strategy.
+
 `journal_has_conflict` concerns the entire journal. An audit records no
 fills, changes no balances and leaves any quarantine in place. Check the
 cash statement separately. A difference must not be silently rounded away.

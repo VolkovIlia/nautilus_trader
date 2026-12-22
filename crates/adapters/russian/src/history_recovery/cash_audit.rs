@@ -13,9 +13,7 @@ use crate::{
     order_journal::OrderJournal,
     provider::VerifiedInstrument,
     reconciliation::{account_operations, active_requests},
-    reports::{
-        SandboxCommissionAudit, audit_sandbox_commission, verify_execution_prefix_extension,
-    },
+    reports::SandboxCommissionAudit,
     tbank::{Environment, TBankClient},
 };
 
@@ -221,17 +219,11 @@ fn audit_history(
         let listing = listings
             .get(&order.instrument())
             .context("missing sandbox listing")?;
-        let (audit, stages) = audit_sandbox_commission(
-            order,
-            obs,
+        let (audit, _) = journal.audit_sandbox_execution(
+            request,
             listing,
             operation.clone(),
             debits.remove(id),
-            journal.execution_conflict().is_some(),
-        )?;
-        verify_execution_prefix_extension(
-            &journal.stages(request).context("missing sandbox stages")?,
-            &stages,
         )?;
         fees.push(audit);
     }
@@ -244,6 +236,7 @@ fn audit_history(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::reports::FillCommission;
     use serde_json::json;
 
     use super::*;
@@ -256,6 +249,7 @@ mod tests {
             order_fee_rub_nanos: order,
             posted_fee_rub_nanos: posted,
             journal_has_conflict: true,
+            execution_facts: Vec::new(),
         }
     }
 
@@ -306,8 +300,8 @@ mod tests {
             20.into(),
         )
         .unwrap();
-        journal.admit_submit(order).unwrap();
-        journal.observe(observation).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(observation.clone()).unwrap();
         let at = "1970-01-01T00:00:00.000000012Z";
         let trade = json!({
             "id":"venue", "brokerAccountId":"account", "date":at, "instrumentUid":"uid",
@@ -324,12 +318,72 @@ mod tests {
         });
         let read = |rows| audit_history(&journal, &opening, instruments, 20.into(), rows);
         assert!(read(vec![trade.clone()]).is_err());
-        let (ledger, fees) = read(vec![debit, trade]).unwrap();
+        let (ledger, fees) = read(vec![debit.clone(), trade.clone()]).unwrap();
         assert_eq!(fees.len(), 1);
+        assert_eq!(fees[0].execution_facts.len(), 1);
+        let fact = &fees[0].execution_facts[0];
+        assert_eq!(fact.ts_init, UnixNanos::from(20));
+        assert_eq!(fact.commission, FillCommission::Unknown);
+        assert!(journal.matched_costs(observation.request_id).is_none());
+        assert!(journal.stages(observation.request_id).unwrap().is_empty());
         assert_eq!(ledger.cash_nanos, -2_001_000_000_001);
         let audit = project(ledger.cash_nanos, ledger.cash_nanos, false, fees).unwrap();
         assert_eq!(audit.orders_rub_nanos, -2_001_000_000_000);
         assert!(!audit.amounts_match());
+
+        let mut confirmed = trade.clone();
+        let mut posted = debit.clone();
+        confirmed["commission"]["nano"] = json!(0);
+        posted["payment"] = confirmed["commission"].clone();
+        let request = observation.request_id;
+        let (pending, stages) = journal
+            .audit_sandbox_execution(request, &instruments[0], confirmed.clone(), Some(&posted))
+            .unwrap();
+        assert_eq!(
+            pending.execution_facts,
+            audit.commissions[0].execution_facts
+        );
+        let matched = crate::reports::match_terminal_costs(
+            &order,
+            &observation,
+            &stages,
+            &instruments[0],
+            confirmed.clone(),
+        )
+        .unwrap();
+        let disputed_cut = (trade.clone(), Some(debit.clone()));
+        let matched_cut = (confirmed.clone(), Some(posted.clone()));
+        let retain = |journal: &mut OrderJournal, first, second| {
+            journal.retain_disputed_sandbox_trades(request, &instruments[0], first, second)
+        };
+        assert!(retain(&mut journal, disputed_cut.clone(), &matched_cut).is_err());
+        assert!(retain(&mut journal, matched_cut.clone(), &matched_cut).is_err());
+        assert!(journal.stages(request).unwrap().is_empty());
+        retain(&mut journal, disputed_cut.clone(), &disputed_cut).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&dir.path().join("orders"), "account").unwrap();
+        assert_eq!(journal.complete_execution_prefix(request).unwrap(), stages);
+        assert!(journal.matched_costs(request).is_none());
+        let before = std::fs::read(dir.path().join("orders")).unwrap();
+        retain(&mut journal, disputed_cut.clone(), &disputed_cut).unwrap();
+        assert_eq!(std::fs::read(dir.path().join("orders")).unwrap(), before);
+        journal.retain_costs(request, matched).unwrap();
+        assert!(retain(&mut journal, disputed_cut.clone(), &disputed_cut).is_err());
+
+        let (settled, _) = journal
+            .audit_sandbox_execution(request, &instruments[0], confirmed, Some(&posted))
+            .unwrap();
+        assert!(
+            settled.execution_facts[0]
+                .clone()
+                .into_final_report()
+                .is_ok()
+        );
+        let (disputed, _) = journal
+            .audit_sandbox_execution(request, &instruments[0], trade, Some(&debit))
+            .unwrap();
+        assert_eq!(disputed.execution_facts, pending.execution_facts);
+        assert!(journal.matched_costs(request).is_some());
     }
 
     #[rstest::rstest]

@@ -244,10 +244,31 @@ pub(crate) fn publish_partial(
     needs_acceptance: bool,
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
-    batch.validate()?;
     anyhow::ensure!(
         report.order_status == OrderStatus::PartiallyFilled,
         "expected partial broker order"
+    );
+    publish_observed_trades(report, batch, needs_acceptance, sender)
+}
+
+// Order status establishes acceptance for a submitted order. The durable
+// execution source prevents the engine from inferring missing fills.
+pub(crate) fn publish_observed_trades(
+    report: OrderStatusReport,
+    batch: ExecutionFactBatch,
+    needs_acceptance: bool,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<()> {
+    use nautilus_model::reports::FillCommission;
+    batch.validate()?;
+    anyhow::ensure!(
+        report.order_status == OrderStatus::PartiallyFilled
+            || (report.order_status == OrderStatus::Filled
+                && batch
+                    .facts
+                    .iter()
+                    .all(|fact| fact.commission == FillCommission::Unknown)),
+        "unexpected unsettled broker execution"
     );
     crate::recovery::broker_fact_prefix(&report, &batch.facts)?;
 
@@ -5643,6 +5664,160 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[rstest]
+    fn disputed_sandbox_trade_publishes_only_status_and_unknown_fee_facts() {
+        use nautilus_common::{
+            cache::Cache,
+            clock::VirtualClock,
+            msgbus::{MessageBus, set_message_bus},
+        };
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{
+            accounts::CashAccount,
+            enums::{OrderType, TimeInForce},
+            financial::ExactMoney,
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            reports::FillCommission,
+            types::Money,
+        };
+
+        use crate::orders::{
+            BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus,
+            tests::{fixture, prepared},
+        };
+        let intent = prepared();
+        let (verified, _) = fixture();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let observation = BrokerOrderObservation {
+            request_id: intent.request_id(),
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Filled,
+            lots_requested: 2,
+            lots_executed: 2,
+            actual_commission: Some(ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: 7_830_500,
+            }),
+            stages: vec![BrokerFillStage {
+                trade_id: "TRADE-1".into(),
+                lots: 2,
+                price: ExactMoney {
+                    currency: Currency::RUB(),
+                    amount_nanos: 100_250_000_000,
+                },
+                execution_at: 14.into(),
+            }],
+            observed_at: 15.into(),
+            order_date: Some(13.into()),
+        };
+        let report = crate::reports::order_report(account, &intent, &observation).unwrap();
+        let batch = ExecutionFactBatch {
+            client_id: ClientId::from("TBANK"),
+            facts: crate::reports::execution_fill_facts(
+                account,
+                &intent,
+                &observation,
+                &observation.stages,
+                &verified,
+                None,
+            )
+            .unwrap(),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let mut bad = batch.clone();
+        bad.facts[0].commission = FillCommission::Final(Money::zero(Currency::RUB()));
+        assert!(publish_observed_trades(report.clone(), bad, true, &sender).is_err());
+        assert!(rx.try_recv().is_err());
+        publish_observed_trades(report, batch, true, &sender).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Order(status)) = rx.try_recv().unwrap() else {
+            panic!("expected broker order");
+        };
+        let ExecutionEvent::Report(ExecutionReport::Facts(received)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected disputed trade facts");
+        };
+        assert_eq!(received.facts[0].commission, FillCommission::Unknown);
+        assert!(rx.try_recv().is_err());
+
+        set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+        let mut cache = Cache::default();
+        let currency = Currency::RUB();
+        let cash = Money::from_decimal_exact(Decimal::from(10_000), currency).unwrap();
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(cash, Money::zero(currency), cash)],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(currency),
+        );
+        cache
+            .add_account(CashAccount::new(state, false, false).into())
+            .unwrap();
+        cache
+            .add_instrument(spot_instrument(&verified, currency, None).unwrap())
+            .unwrap();
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(intent.instrument())
+            .client_order_id(intent.client_order_id())
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.25"))
+            .build();
+        cache
+            .add_order(native.clone(), None, Some(received.client_id), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(&native, account))
+            .unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let dir = tempfile::tempdir().unwrap();
+        let config = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            journal_path: dir.path().join("orders"),
+            token: "test-token".to_owned().into(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![verified],
+        };
+        let owner =
+            SandboxOrderClient::create(&config.journal_path, "account", config.token.clone(), 1)
+                .unwrap();
+        let client =
+            TBankReconciliationClient::from_owner(received.client_id, &config, owner).unwrap();
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        engine.register_client(Box::new(client)).unwrap();
+        engine.reconcile_order_status_report(&status);
+        let current = || {
+            cache
+                .borrow()
+                .try_order_owned(&intent.client_order_id())
+                .unwrap()
+        };
+        assert_eq!(current().status(), OrderStatus::Accepted);
+
+        for _ in 0..2 {
+            engine.observe_execution_facts(&received).unwrap();
+            let order = current();
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.filled_qty(), Quantity::from(20));
+            assert_eq!(order.trade_ids().len(), 1);
+            let OrderEventAny::Filled(fill) = order.events_ref().last().unwrap() else {
+                panic!("expected observed fill");
+            };
+            assert!(fill.commission.is_none());
+        }
     }
 
     #[rstest]

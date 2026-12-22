@@ -4098,6 +4098,36 @@ impl SandboxOrderClient {
         Ok(reports)
     }
 
+    // A linked debit can disagree with the reported commission while the
+    // quantity and consideration agree. Only retain the trade, never the fee.
+    pub(crate) async fn disputed_sandbox_facts(
+        &mut self,
+        request: UUID4,
+        verified: &crate::provider::VerifiedInstrument,
+        max_pages: usize,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox,
+            "expected sandbox"
+        );
+        let order = self
+            .journal
+            .order(request)
+            .context("missing sandbox intent")?;
+        let obs = self
+            .journal
+            .latest(request)
+            .context("missing sandbox observation")?;
+        let read = || {
+            crate::reconciliation::sandbox_operation_and_fee(&self.client, order, obs, max_pages)
+        };
+        let first = read().await?;
+        let second = read().await?;
+        self.journal
+            .retain_disputed_sandbox_trades(request, verified, first, &second)?;
+        self.retained_execution_facts(request, verified)
+    }
+
     pub(crate) async fn active_requests(
         &self,
     ) -> anyhow::Result<std::collections::HashSet<String>> {

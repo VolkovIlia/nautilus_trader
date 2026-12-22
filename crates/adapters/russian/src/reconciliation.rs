@@ -13,7 +13,7 @@ use crate::{
     order_journal::OrderJournal,
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     provider::VerifiedInstrument,
-    reports::MatchedCosts,
+    reports::{MatchedCosts, SandboxCommissionAudit},
     tbank::TBankClient,
 };
 
@@ -36,6 +36,76 @@ fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
         .as_u64()
         .saturating_sub(crate::orders::MAX_BROKER_CLOCK_LAG_NS)
         .into()
+}
+
+impl OrderJournal {
+    pub(crate) fn retain_disputed_sandbox_trades(
+        &mut self,
+        request: UUID4,
+        verified: &VerifiedInstrument,
+        first: (Value, Option<Value>),
+        second: &(Value, Option<Value>),
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.production_instrument().is_none()
+                && self.matched_costs(request).is_none()
+                && self.unconfirmed_replacement().is_none()
+                && &first == second,
+            "disputed trade requires stable unmatched sandbox evidence"
+        );
+        let mut obs = self
+            .latest(request)
+            .context("missing sandbox observation")?
+            .clone();
+        anyhow::ensure!(
+            obs.status == crate::orders::BrokerOrderStatus::Filled,
+            "expected fully executed sandbox order"
+        );
+        let (operation, debit) = first;
+        let debit = debit.context("missing disputed sandbox debit")?;
+        let (audit, stages) =
+            self.audit_sandbox_execution(request, verified, operation, Some(&debit))?;
+        anyhow::ensure!(
+            audit.order_fee_rub_nanos != audit.posted_fee_rub_nanos,
+            "sandbox fee discrepancy no longer present"
+        );
+
+        if !self.has_complete_execution_prefix(request)? {
+            obs.stages = stages;
+            self.observe(obs)?;
+        }
+        Ok(())
+    }
+
+    // Diagnostic only. Sparse order states can be completed from a verified
+    // operation even when the journal cannot authorize a settlement.
+    pub(crate) fn audit_sandbox_execution(
+        &self,
+        request: UUID4,
+        verified: &VerifiedInstrument,
+        operation: Value,
+        debit: Option<&Value>,
+    ) -> anyhow::Result<(SandboxCommissionAudit, Vec<BrokerFillStage>)> {
+        let order = self.order(request).context("missing sandbox order")?;
+        let prior = self
+            .latest(request)
+            .context("missing sandbox observation")?;
+        let matched = self.matched_costs(request);
+        let (audit, stages) = crate::reports::audit_sandbox_commission(
+            order,
+            prior,
+            verified,
+            operation,
+            debit,
+            self.execution_conflict().is_some(),
+            matched,
+        )?;
+        let retained = self.stages(request).context("missing sandbox stages")?;
+        crate::reports::verify_execution_prefix_extension(&retained, &stages)?;
+        self.verify_private_spot_stages(request, &stages, verified, matched)?;
+        Ok((audit, stages))
+    }
 }
 
 impl crate::execution_client::TBankSandboxExecutionConfig {
@@ -75,7 +145,6 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
                 && order.account() == config.broker_account,
             "audit requires a retained terminal execution"
         );
-        let retained = journal.stages(request).context("missing stage inventory")?;
         let mut listings = config
             .instruments
             .iter()
@@ -104,15 +173,9 @@ impl crate::execution_client::TBankSandboxExecutionConfig {
             let (operation, debit) =
                 sandbox_operation_and_fee(&client, order, &observation, config.max_operation_pages)
                     .await?;
-            let (audit, stages) = crate::reports::audit_sandbox_commission(
-                order,
-                &observation,
-                verified,
-                operation,
-                debit.as_ref(),
-                journal.execution_conflict().is_some(),
-            )?;
-            crate::reports::verify_execution_prefix_extension(&retained, &stages)?;
+            let (audit, stages) =
+                journal.audit_sandbox_execution(request, verified, operation, debit.as_ref())?;
+            crate::reports::verify_execution_prefix(order, &observation, &stages)?;
             let debit_id = debit.map(|row| row["id"].clone());
             Ok::<_, anyhow::Error>((audit, stages, observation.order_date, debit_id))
         };

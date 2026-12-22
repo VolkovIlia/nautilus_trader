@@ -2,7 +2,10 @@
 //! The adapter does not publish these reports automatically. A fill report is
 //! only constructed after complete, matched terminal spot cost authority.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Display,
+};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -1073,6 +1076,17 @@ fn spot_operation_trades(
     Ok(stages)
 }
 
+#[derive(Debug)]
+pub(crate) struct FeeDebitMismatch;
+
+impl Display for FeeDebitMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("sandbox fee debit disagrees with executed commission")
+    }
+}
+
+impl std::error::Error for FeeDebitMismatch {}
+
 fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> anyhow::Result<()> {
     let debit: WireMoney = serde_json::from_value(
         row.get("payment")
@@ -1083,8 +1097,12 @@ fn verify_sandbox_fee_debit(row: &Value, expected: ExactMoney) -> anyhow::Result
     anyhow::ensure!(
         expected.amount_nanos >= 0
             && debit.currency == expected.currency
-            && debit.amount_nanos == -expected.amount_nanos,
+            && debit.amount_nanos <= 0,
         "sandbox fee debit disagrees with executed commission"
+    );
+    anyhow::ensure!(
+        debit.amount_nanos == -expected.amount_nanos,
+        FeeDebitMismatch
     );
     Ok(())
 }
@@ -1203,6 +1221,9 @@ pub struct SandboxCommissionAudit {
     pub order_fee_rub_nanos: i128,
     pub posted_fee_rub_nanos: i128,
     pub journal_has_conflict: bool,
+    /// Trades from the executed operation. Only retained and independently
+    /// confirmed allocations carry a final fee.
+    pub execution_facts: Vec<ExecutionFillFact>,
 }
 
 pub(crate) fn audit_sandbox_commission(
@@ -1212,6 +1233,7 @@ pub(crate) fn audit_sandbox_commission(
     operation: Value,
     debit: Option<&Value>,
     journal_has_conflict: bool,
+    matched: Option<&MatchedCosts>,
 ) -> anyhow::Result<(SandboxCommissionAudit, Vec<BrokerFillStage>)> {
     observation.validate_retained(order)?;
     anyhow::ensure!(
@@ -1241,6 +1263,10 @@ pub(crate) fn audit_sandbox_commission(
             .context("fee overflow")?,
     };
     verify_fee_debit_scope(order, &id, &verified.manifest.position_uid, posted, debit)?;
+    anyhow::ensure!(
+        matched.is_none_or(|costs| costs.operation_id == id),
+        "retained sandbox costs refer to a different operation"
+    );
     Ok((
         SandboxCommissionAudit {
             client_order_id: order.client_order_id(),
@@ -1249,6 +1275,14 @@ pub(crate) fn audit_sandbox_commission(
             order_fee_rub_nanos: actual.amount_nanos,
             posted_fee_rub_nanos: posted.amount_nanos,
             journal_has_conflict,
+            execution_facts: execution_fill_facts(
+                crate::tbank::Environment::Sandbox.account_id(order.account())?,
+                order,
+                observation,
+                &stages,
+                verified,
+                matched.filter(|_| actual == posted),
+            )?,
         },
         stages,
     ))
@@ -2107,12 +2141,20 @@ mod tests {
             "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BROKER_FEE",
             "payment":operation["commission"]
         });
-        let check =
-            |op, fee| audit_sandbox_commission(&order, &observation, &verified, op, fee, true);
+        let check = |op, fee| {
+            audit_sandbox_commission(&order, &observation, &verified, op, fee, true, None)
+        };
         let (audit, stages) = check(operation.clone(), Some(&debit)).unwrap();
         assert_eq!(audit.order_fee_rub_nanos, 7_830_500);
         assert_eq!(audit.posted_fee_rub_nanos, 7_831_000);
         assert!(audit.journal_has_conflict);
+        assert_eq!(audit.execution_facts.len(), 1);
+        let fact = &audit.execution_facts[0];
+        assert_eq!(fact.trade_id.as_str(), "trade");
+        assert_eq!(fact.last_qty.as_decimal(), Decimal::from(20));
+        assert_eq!(fact.last_px.as_decimal(), Decimal::from(100));
+        assert_eq!(fact.ts_event, UnixNanos::from(12));
+        assert!(fact.clone().into_final_report().is_err());
         assert!(
             match_terminal_costs(&order, &observation, &stages, &verified, operation.clone())
                 .is_err()

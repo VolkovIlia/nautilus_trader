@@ -3367,6 +3367,12 @@ pub struct PyTBankSandboxCommissionAudit {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankSandboxCommissionAudit {
+    /// Verified trades with unknown fees until a retained allocation agrees.
+    #[getter]
+    fn execution_facts(&self) -> Vec<ExecutionFillFact> {
+        self.inner.execution_facts.clone()
+    }
+
     #[getter]
     fn client_order_id(&self) -> ClientOrderId {
         self.inner.client_order_id
