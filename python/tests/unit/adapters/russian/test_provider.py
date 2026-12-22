@@ -8992,6 +8992,8 @@ async def test_sandbox_commission_audit_requires_retained_order(tmp_path: Path) 
         await config.audit_order_commission()
     with pytest.raises(RuntimeError, match="unknown sandbox client order"):
         await config.audit_order_commission(ClientOrderId("UNKNOWN"))
+    with pytest.raises(RuntimeError, match="missing sandbox opening history"):
+        await config.audit_cash_balance()
     assert path.read_bytes() == original
 
 

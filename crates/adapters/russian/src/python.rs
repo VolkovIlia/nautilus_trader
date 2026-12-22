@@ -3303,6 +3303,56 @@ impl PyTBankOpeningOrderCoverage {
     }
 }
 
+/// Sandbox wallet and reconstructed balances in billionths of a ruble.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankSandboxCashAudit",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub struct PyTBankSandboxCashAudit {
+    inner: crate::history_recovery::SandboxCashAudit,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankSandboxCashAudit {
+    #[getter]
+    fn wallet_rub_nanos(&self) -> i128 {
+        self.inner.wallet_rub_nanos
+    }
+
+    #[getter]
+    fn operations_rub_nanos(&self) -> i128 {
+        self.inner.operations_rub_nanos
+    }
+
+    #[getter]
+    fn orders_rub_nanos(&self) -> i128 {
+        self.inner.orders_rub_nanos
+    }
+
+    #[getter]
+    fn journal_has_conflict(&self) -> bool {
+        self.inner.journal_has_conflict
+    }
+
+    #[getter]
+    fn amounts_match(&self) -> bool {
+        self.inner.amounts_match()
+    }
+
+    #[getter]
+    fn commissions(&self) -> Vec<PyTBankSandboxCommissionAudit> {
+        self.inner
+            .commissions
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankSandboxCommissionAudit { inner })
+            .collect()
+    }
+}
+
 /// Order and posted sandbox fee amounts in billionths of a ruble.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -4555,6 +4605,20 @@ impl TBankSandboxExecutionClientConfig {
         )
     }
 
+    /// Compare the sandbox wallet with posted operations and terminal order fees.
+    /// Requires a stopped node and a retained opening history. Leaves conflicts intact.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxCashAudit]", imports = ("typing",)))]
+    fn audit_cash_balance<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.settlement_config();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = config
+                .audit_cash_balance()
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankSandboxCashAudit { inner })
+        })
+    }
+
     /// Compare a terminal sandbox share or fund execution with its posted commission.
     /// Omit the client order ID to audit the quarantined request. Stop the node first.
     /// The audit does not change the journal, resolve a conflict or post any fees.
@@ -5411,6 +5475,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<TBankDataClientConfig>()?;
     m.add_class::<PyTBankDataClientFactory>()?;
     m.add_class::<PyTBankOpeningOrderCoverage>()?;
+    m.add_class::<PyTBankSandboxCashAudit>()?;
     m.add_class::<PyTBankSandboxCommissionAudit>()?;
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;

@@ -1,5 +1,6 @@
 //! Reconstruct inventory from broker executions and cash movements.
 
+mod cash_audit;
 mod clearing;
 mod opening;
 mod settlement;
@@ -7,6 +8,7 @@ mod settlement;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::Context;
+pub use cash_audit::SandboxCashAudit;
 pub(crate) use clearing::ContractCashUpdate;
 pub use clearing::VariationMarginPosting;
 use jiff::Timestamp;

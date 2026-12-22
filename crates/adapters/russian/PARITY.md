@@ -4003,6 +4003,20 @@ Both amounts are positive costs or zero, in billionths of a ruble.
 fills, changes no balances and leaves any quarantine in place. Check the
 cash statement separately. A difference must not be silently rounded away.
 
+For a stopped RUB share or fund sandbox with retained opening history,
+call `TBankSandboxExecutionConfig::audit_cash_balance` in Rust or
+`audit = await execution_config.audit_cash_balance()` in Python.
+The audit requires stable custody and cash, no active orders or stops,
+and a terminal journal order for every trade since opening. Later deposits
+and withdrawals require separate reconciliation.
+
+Compare `wallet_rub_nanos` with `operations_rub_nanos` from replay and
+`orders_rub_nanos` from the same replay using order fees in place of
+posted fees. Inspect `commissions` for individual discrepancies.
+`amounts_match` (a method in Rust) also checks each fee so offsetting
+errors cannot cancel out. Check `journal_has_conflict` separately.
+Matching amounts alone do not authorize settlement or restart.
+
 Use `retained_execution_facts` on either execution config to inspect
 confirmed trades while a commission is still pending. The method reads
 an unlocked journal and checks the configured instruments. Rust exposes
