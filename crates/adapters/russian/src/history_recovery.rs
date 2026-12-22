@@ -59,10 +59,16 @@ pub struct HistoricalSpotExecution {
     pub(crate) bond_cash: Option<BondTradeCash>,
 }
 
+struct ContractGrid {
+    tick: Decimal,
+    lot: Decimal,
+    future: bool,
+}
+
 struct OpeningPrecision {
     size: u8,
     price: u8,
-    futures_tick: Option<Decimal>,
+    contract: Option<ContractGrid>,
 }
 
 impl OpeningPrecision {
@@ -71,8 +77,15 @@ impl OpeningPrecision {
         Self {
             size: mapping.size_precision,
             price: mapping.price_precision,
-            futures_tick: (item.manifest.family == InstrumentFamily::Future)
-                .then_some(item.min_price_increment),
+            contract: matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            )
+            .then_some(ContractGrid {
+                tick: item.min_price_increment,
+                lot: Decimal::from(mapping.lot_size),
+                future: item.manifest.family == InstrumentFamily::Future,
+            }),
         }
     }
 }
@@ -725,12 +738,21 @@ impl ReconciledSpotHistory {
             let qty = Quantity::from_decimal_dp(units, grid.size)?;
             let exact = Decimal::try_from_i128_with_scale(trade.price_nanos, 9)?;
             let price = Price::from_decimal_dp(exact, grid.price)?;
+            if let Some(contract) = &grid.contract {
+                anyhow::ensure!(
+                    contract.lot > Decimal::ZERO
+                        && contract.lot.fract().is_zero()
+                        && units.checked_rem(contract.lot) == Some(Decimal::ZERO),
+                    "invalid opening contract lot"
+                );
+                anyhow::ensure!(
+                    contract.tick > Decimal::ZERO
+                        && exact.checked_rem(contract.tick) == Some(Decimal::ZERO),
+                    "invalid opening contract tick"
+                );
+            }
             anyhow::ensure!(
-                match grid.futures_tick {
-                    Some(tick) =>
-                        tick > Decimal::ZERO && exact.checked_rem(tick) == Some(Decimal::ZERO),
-                    None => exact > Decimal::ZERO,
-                },
+                exact > Decimal::ZERO || grid.contract.is_some_and(|contract| contract.future),
                 "invalid opening trade price for instrument"
             );
             anyhow::ensure!(
@@ -1009,8 +1031,21 @@ impl ReconciledSpotHistory {
             Ok(OpeningPrecision {
                 size: instrument.size_precision(),
                 price: instrument.price_precision(),
-                futures_tick: matches!(instrument, InstrumentAny::FuturesContract(_))
-                    .then(|| instrument.price_increment().as_decimal()),
+                contract: if matches!(
+                    instrument,
+                    InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_)
+                ) {
+                    Some(ContractGrid {
+                        tick: instrument.price_increment().as_decimal(),
+                        lot: instrument
+                            .lot_size()
+                            .context("missing opening contract lot")?
+                            .as_decimal(),
+                        future: matches!(instrument, InstrumentAny::FuturesContract(_)),
+                    })
+                } else {
+                    None
+                },
             })
         })?;
         self.materialize_positions(account_id, trader_id, instruments, facts)
@@ -2892,6 +2927,10 @@ mod tests {
         assert_eq!(fills[0].last_qty.as_decimal(), Decimal::TEN);
         assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
         check_mixed_contract_history(&scope, end, rows.clone(), &history, order.clone());
+        check_contract_fill_grid(&scope, &history);
+        if family == InstrumentFamily::Option {
+            check_native_option_grid(&item, scope.account, &history);
+        }
         order["stages"][0]["tradeId"] = json!("other");
         assert!(scope.verify(execution, &rows[1], order).is_err());
         let mut bad = rows.clone();
@@ -2908,6 +2947,94 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_native_option_grid(
+        item: &VerifiedInstrument,
+        account: AccountId,
+        history: &ReconciledSpotHistory,
+    ) {
+        use nautilus_model::{
+            enums::{AssetClass, ExerciseStyle, OptionKind, OptionPremiumStyle, SettlementType},
+            instruments::OptionContract,
+        };
+
+        let id = item.manifest.mapping.instrument;
+        let option = OptionContract::builder()
+            .instrument_id(id)
+            .raw_symbol(id.symbol)
+            .asset_class(AssetClass::Equity)
+            .underlying("TEST".into())
+            .option_kind(OptionKind::Call)
+            .strike_price(Price::from("100"))
+            .strike_currency(Currency::RUB())
+            .quote_currency(Currency::RUB())
+            .settlement_currency(Currency::RUB())
+            .premium_style(OptionPremiumStyle::Upfront)
+            .exercise_style(ExerciseStyle::European)
+            .settlement_type(SettlementType::Cash)
+            .activation_ns(item.manifest.expected_activation.unwrap())
+            .expiration_ns(item.manifest.expected_expiry.unwrap())
+            .price_precision(2)
+            .price_increment(Price::from("0.05"))
+            .multiplier(Quantity::from(5))
+            .lot_size(Quantity::from(10))
+            .ts_event(history.as_of)
+            .ts_init(history.as_of)
+            .build()
+            .unwrap();
+        let native = HashMap::from([(id, InstrumentAny::OptionContract(option))]);
+        let replay = |ledger: &ReconciledSpotHistory| {
+            ledger.native_positions_for_account(account, TraderId::from("TEST-001"), &native)
+        };
+        let positions = replay(history).unwrap();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_qty, Decimal::TEN);
+        let mut changed = history.clone();
+        changed.executions[0].trades[0].price_nanos += 10_000_000;
+        assert!(
+            replay(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid opening contract tick")
+        );
+        let mut changed = history.clone();
+        changed.executions[0].trades[0].units = 9;
+        changed.positions.insert(id, Decimal::from(9));
+        assert!(
+            replay(&changed)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid opening contract lot")
+        );
+    }
+
+    fn check_contract_fill_grid(scope: &ContractHistory<'_>, history: &ReconciledSpotHistory) {
+        let mut item = scope.instruments[0].clone();
+        item.min_price_increment = Decimal::new(5, 2);
+        let scoped = ContractHistory {
+            instruments: std::slice::from_ref(&item),
+            ..*scope
+        };
+        let check = |ledger: &ReconciledSpotHistory, expected: &str| {
+            let error = scoped.reports(ledger).unwrap_err();
+            assert!(error.to_string().contains(expected));
+            let error = ledger
+                .opening_execution_facts(scoped.account, scoped.instruments)
+                .unwrap_err();
+            assert!(error.to_string().contains(expected));
+        };
+        assert_eq!(scoped.reports(history).unwrap().len(), 1);
+        let mut changed = history.clone();
+        changed.executions[0].trades[0].price_nanos += 10_000_000;
+        check(&changed, "invalid opening contract tick");
+        let mut changed = history.clone();
+        let mut split = changed.executions[0].trades[0].clone();
+        split.units = 1;
+        split.id = TradeId::from("other");
+        changed.executions[0].trades[0].units -= 1;
+        changed.executions[0].trades.push(split);
+        check(&changed, "invalid opening contract lot");
     }
 
     fn check_derivative_order_report(

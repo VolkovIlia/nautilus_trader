@@ -4995,7 +4995,9 @@ long option positions against custody, checks available stable entry prices
 and reconciles collateral separately from total RUB cash. Futures opening
 fills and limits can be zero or negative in points. Replay checks the point
 currency, dated tick value, signed operation amount and order stages.
-Conversion to native reports checks the individual futures tick grid.
+Native fill reports and position reconstruction validate each futures and
+option trade against its price increment and lot size. An aggregate quantity
+of whole lots cannot justify invalid individual fills.
 Options and securities in the same account still require positive prices.
 The journal and
 `AccountState.info["tbank.lifecycle.v1"]` retain posted variation margin
