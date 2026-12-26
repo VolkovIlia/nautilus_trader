@@ -397,8 +397,15 @@ the cache. Its last timestamp records observation time. An ambiguous
 disappearance fails the query. A partial external fill requires separate
 reconciliation before the live engine can consume a report.
 
-Startup, wallet verification
-and pricing still require a quiet account. Reports grant no cancellation
+After a disconnect, startup can recover DAY cancellations when every
+open native order has its original reconciled acceptance, venue mapping
+and execution client. The broker account must already be quiet. The
+observer checks all cancellations on connection and reads them again
+during retained execution recovery. The engine applies each terminal
+event before verifying the wallet and mass status. A working broker
+order, missing client attribution or an incomplete batch blocks recovery.
+
+Wallet verification and pricing still require a quiet account. Reports grant no cancellation
 or trading permission.
 
 ### T-Bank REST retries

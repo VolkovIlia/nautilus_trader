@@ -808,6 +808,35 @@ impl ClassScope {
 }
 
 impl ClassExecutionClient {
+    pub(super) async fn verify_observer_startup(
+        &self,
+        owner: &SandboxOrderClient,
+        cut: &ClassCut,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let cancellations =
+            if self
+                .cache
+                .try_borrow()?
+                .has_orders_open(None, None, None, Some(&self.account), None)
+            {
+                let reports = self.observer_limit_reports(owner).await?;
+                cut.require_fresh(clock(), self.scope.max_age_ns)?;
+                reports
+            } else {
+                Vec::new()
+            };
+        native_inventory(
+            &self.cache,
+            &self.scope,
+            self.account,
+            self.trader,
+            self.id,
+            cut,
+            InventoryCheck::ObserverStartup(&cancellations),
+        )?;
+        Ok(cancellations)
+    }
+
     pub(super) async fn observer_limit_reports(
         &self,
         owner: &SandboxOrderClient,

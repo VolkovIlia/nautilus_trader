@@ -7,7 +7,7 @@ use nautilus_common::cache::Cache;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::OrderEventAny,
-    identifiers::{AccountId, ClientOrderId, TraderId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, TraderId, VenueOrderId},
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
     types::Quantity,
@@ -81,6 +81,64 @@ impl ReconciledDays {
             "external DAY conflicts with native order"
         );
         Ok(true)
+    }
+
+    // A quiet account may still have native acceptances from before a
+    // disconnect. Only a complete, client-owned cancellation set can
+    // bridge that gap before the engine applies the terminal events.
+    pub(crate) fn verify_startup_cancellations(
+        cache: &Cache,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        let open = cache.orders_open_refs(None, None, None, Some(&account), None);
+        anyhow::ensure!(
+            open.len() == reports.len(),
+            "incomplete observer cancellation coverage"
+        );
+        let mut by_id = HashMap::with_capacity(reports.len());
+        let mut venues = HashSet::with_capacity(reports.len());
+        for report in reports {
+            let id = report
+                .client_order_id
+                .context("missing observer cancellation identity")?;
+            anyhow::ensure!(
+                report.account_id == account
+                    && report.order_status == OrderStatus::Canceled
+                    && report.filled_qty.is_zero()
+                    && report.order_type == OrderType::Limit
+                    && report.time_in_force == TimeInForce::Day
+                    && !report.reduce_only
+                    && !report.post_only
+                    && report.ts_accepted <= report.ts_last
+                    && report.ts_last <= report.ts_init
+                    && by_id.insert(id, report).is_none()
+                    && venues.insert(report.venue_order_id),
+                "invalid or duplicate observer cancellation"
+            );
+        }
+
+        for order in open {
+            let prior = ActiveLimit::reconciled(&order, trader, account)
+                .context("unverified native DAY acceptance")?;
+            let report = by_id
+                .remove(&prior.request)
+                .context("missing observer cancellation")?;
+            anyhow::ensure!(
+                cache.client_id(&prior.request) == Some(&client)
+                    && cache.client_order_id(&prior.venue) == Some(&prior.request)
+                    && report.venue_order_id == prior.venue
+                    && report.instrument_id == prior.instrument
+                    && report.ts_accepted == prior.accepted
+                    && report.order_side == Some(prior.side)
+                    && report.price == Some(prior.price)
+                    && report.quantity == prior.quantity,
+                "observer cancellation differs from retained acceptance"
+            );
+        }
+        Ok(())
     }
 
     fn missing(&self, active: &BTreeMap<&str, &Value>) -> anyhow::Result<Vec<&ActiveLimit>> {
@@ -579,6 +637,8 @@ impl TBankClient {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::OptionContract;
+
     use super::*;
 
     fn state() -> Value {
@@ -749,21 +809,13 @@ mod tests {
         assert!(decode(&list, true).is_err());
     }
 
-    #[rstest::rstest]
-    fn observer_publishes_only_new_acceptances_and_known_cancellations() {
-        use std::{cell::RefCell, rc::Rc};
-
-        use nautilus_common::{clock::VirtualClock, messages::execution::ExecutionReport};
-        use nautilus_execution::engine::ExecutionEngine;
+    fn option_instrument(terms: &DatedTerms) -> OptionContract {
         use nautilus_model::{
             enums::{AssetClass, OptionKind},
             identifiers::Symbol,
-            instruments::{InstrumentAny, OptionContract},
         };
 
-        let (mut item, terms) = crate::orders::tests::fixture();
-        item.manifest.family = InstrumentFamily::Option;
-        let option = OptionContract::builder()
+        OptionContract::builder()
             .instrument_id(terms.instrument)
             .raw_symbol(Symbol::from("TEST"))
             .asset_class(AssetClass::Equity)
@@ -782,7 +834,20 @@ mod tests {
             .ts_event(1.into())
             .ts_init(1.into())
             .build()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[rstest::rstest]
+    fn observer_publishes_only_new_acceptances_and_known_cancellations() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{clock::VirtualClock, messages::execution::ExecutionReport};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::instruments::InstrumentAny;
+
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let option = option_instrument(&terms);
         let cache = Rc::new(RefCell::new(Cache::default()));
         cache
             .borrow_mut()
@@ -818,6 +883,142 @@ mod tests {
         assert!(order.filled_qty().is_zero());
         assert!(ReconciledDays::capture(&cache, trader, account).is_empty());
         assert!(empty.should_publish(&cache, &active).is_err());
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn restart_applies_only_owned_confirmed_day_cancellations() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{
+            cache::CacheView, clock::VirtualClock, factories::ExecutionClientFactory,
+            msgbus::get_message_bus,
+        };
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::instruments::InstrumentAny;
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let first =
+            ActiveLimit::decode(&state(), &item, &terms, false, 16.into(), None, None).unwrap();
+        let mut row = state();
+        row["orderId"] = json!("venue-2");
+        row["orderRequestId"] = json!("request-2");
+        let second =
+            ActiveLimit::decode(&row, &item, &terms, false, 16.into(), None, None).unwrap();
+        let option = option_instrument(&terms);
+        let dir = tempfile::tempdir().unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: dir.path().join("production.jsonl"),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            terms: vec![terms],
+            max_age_ns: 100,
+            instrument: first.instrument,
+            additional_instruments: Vec::new(),
+        };
+        config.create_journal().unwrap();
+        let account = Environment::Production.account_id("account").unwrap();
+        let trader = get_message_bus().borrow().trader_id;
+        let client = ClientId::from("TBANK");
+        let start = || {
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::OptionContract(option.clone()))
+                .unwrap();
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let adapter = TBankProductionExecutionFactory
+                .create(
+                    trader,
+                    "TBANK",
+                    &config,
+                    CacheView::new(cache.clone()),
+                    clock.clone(),
+                )
+                .unwrap();
+            let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+            engine.register_client(adapter).unwrap();
+            (engine, cache)
+        };
+        let (mut original, old) = start();
+        let limits = [&first, &second];
+        for limit in limits {
+            original.reconcile_order_status_report(&limit.report(account, 17.into()));
+        }
+        drop(original);
+        let (mut engine, cache) = start();
+
+        for limit in limits {
+            let old = old.borrow();
+            let source = old.client_id(&limit.request).copied();
+            assert_eq!(source, Some(client));
+            let order = old.order(&limit.request).unwrap();
+            let restored =
+                OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+            let mut cache = cache.borrow_mut();
+            cache.add_order(restored, None, source, false).unwrap();
+            cache
+                .add_venue_order_id(&limit.request, &limit.venue, false)
+                .unwrap();
+        }
+        let reports =
+            limits.map(|order| order.report_with_status(account, 18.into(), OrderStatus::Canceled));
+        let verify = |client, reports: &[OrderStatusReport]| {
+            ReconciledDays::verify_startup_cancellations(
+                &cache.borrow(),
+                trader,
+                client,
+                account,
+                reports,
+            )
+        };
+        assert!(verify(client, &reports[..1]).is_err());
+        assert!(verify(ClientId::from("OTHER"), &reports).is_err());
+        for changed in [first.report(account, 17.into()), reports[1].clone()] {
+            assert!(verify(client, &[changed, reports[1].clone()]).is_err());
+        }
+        let mut conflict = reports.clone();
+        conflict[0].ts_accepted = 13.into();
+        assert!(verify(client, &conflict).is_err());
+        let mut partial = reports.clone();
+        partial[1].filled_qty = Quantity::from(10);
+        assert!(verify(client, &partial).is_err());
+        verify(client, &reports).unwrap();
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, &[])
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, Vec::new())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+        }
+        assert!(verify(client, &reports).is_err());
+        verify(client, &[]).unwrap();
+        let cache = cache.borrow();
+        for limit in limits {
+            let order = cache.order(&limit.request).unwrap();
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            assert!(order.filled_qty().is_zero());
+            assert_eq!(order.events_ref().len(), 3);
+            assert!(
+                matches!(order.last_event(),OrderEventAny::Canceled(event) if event.reconciliation)
+            );
+        }
     }
 
     #[rstest::rstest]

@@ -1167,6 +1167,7 @@ fn verify_class_working_orders(
 #[derive(Clone, Copy)]
 enum InventoryCheck<'a> {
     Current,
+    ObserverStartup(&'a [OrderStatusReport]),
     PendingDelivery,
     Replacement(&'a crate::order_journal::OrderJournal),
 }
@@ -1309,12 +1310,22 @@ fn native_inventory(
         },
     )?;
 
-    for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
+    if let InventoryCheck::ObserverStartup(reports) = check {
         anyhow::ensure!(
-            cut.orders.iter().any(|report| report.order_status.is_open()
-                && report.client_order_id == Some(order.client_order_id())),
-            "native working order missing from class inventory"
+            cut.production_inventory.is_some() && cut.orders.is_empty() && cut.facts.is_empty(),
+            "expected quiet production account"
         );
+        crate::provider::ReconciledDays::verify_startup_cancellations(
+            &cache, trader, client, account, reports,
+        )?;
+    } else {
+        for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
+            anyhow::ensure!(
+                cut.orders.iter().any(|report| report.order_status.is_open()
+                    && report.client_order_id == Some(order.client_order_id())),
+                "native working order missing from class inventory"
+            );
+        }
     }
     let native = cache
         .account(&account)
@@ -2203,18 +2214,17 @@ impl ExecutionClient for ClassExecutionClient {
             .await?;
 
         if self.observes_production_derivative() {
-            let cache = self.cache.try_borrow()?;
-            if cache.account(&self.account).is_some() {
-                drop(cache);
-                native_inventory(
-                    &self.cache,
-                    &self.scope,
-                    self.account,
-                    self.trader,
-                    self.id,
-                    &cut,
-                    InventoryCheck::Current,
-                )?;
+            let has_account = self.cache.try_borrow()?.account(&self.account).is_some();
+            if has_account {
+                self.verify_observer_startup(&owner, &cut).await?;
+            } else if self.cache.try_borrow()?.has_orders_open(
+                None,
+                None,
+                None,
+                Some(&self.account),
+                None,
+            ) {
+                anyhow::bail!("retained observer orders require the original native account");
             } else if cut.opening.is_empty()
                 && cut
                     .production_inventory
@@ -2595,7 +2605,19 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
         // Keep the journal stable from broker reconciliation through cache verification.
         let mut owner = self.owner()?.lock().await;
-        let cut = self.cut_with_owner(&mut owner).await?;
+        let mut cut = self.cut_with_owner(&mut owner).await?;
+
+        if self.observes_production_derivative()
+            && self.admission.state() == ClassAdmission::Offline
+            && self
+                .cache
+                .try_borrow()?
+                .has_orders_open(None, None, None, Some(&self.account), None)
+        {
+            // Re-read under this owner lock. The connection-time proof
+            // cannot authorize a later engine transition.
+            cut.orders = self.verify_observer_startup(&owner, &cut).await?;
+        }
         verify_class_working_orders(
             &*self.cache.try_borrow()?,
             self.trader,
