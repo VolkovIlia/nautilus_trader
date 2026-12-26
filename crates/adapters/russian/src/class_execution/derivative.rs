@@ -1693,7 +1693,7 @@ impl TBankProductionExecutionConfig {
             .await
     }
 
-    /// Check native DAY limits from one strategy against the production opening and daily profile.
+    /// Check independent DAY limits or one native DAY purchase list against the opening and profile.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors

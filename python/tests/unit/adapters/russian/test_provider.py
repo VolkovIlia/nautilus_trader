@@ -100,6 +100,7 @@ from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import OrderEmulated
 from nautilus_trader.model import OrderFilled
 from nautilus_trader.model import OrderInitialized
+from nautilus_trader.model import OrderListId
 from nautilus_trader.model import OrderModifyDenied
 from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderReleased
@@ -8514,6 +8515,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         price: str = "1",
         quantity: str = "1",
         side: OrderSide = OrderSide.BUY,
+        list_id: OrderListId | None = None,
     ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
@@ -8527,6 +8529,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             post_only=False,
             reduce_only=False,
             quote_quantity=False,
+            order_list_id=list_id,
             init_id=UUID4(),
             ts_init=1,
         ).init_event
@@ -8569,6 +8572,25 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         await combined.preview_derivative_day([option_day, future_day])
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await guarded.preview_derivative_day([sale])
+    list_id = OrderListId("DAY-LIST")
+    members = [
+        native_limit("future", name, tif=TimeInForce.DAY, list_id=list_id)
+        for name in ("first", "second")
+    ]
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await guarded.preview_derivative_day(members)
+    assert all(member.order_list_id == list_id for member in members)
+
+    for invalid in (
+        future_day,
+        native_limit("option", "option-list", tif=TimeInForce.DAY, list_id=list_id),
+        native_limit("future", "other-list", tif=TimeInForce.DAY, list_id=OrderListId("OTHER")),
+        native_limit("future", "sell", tif=TimeInForce.DAY, side=OrderSide.SELL, list_id=list_id),
+    ):
+        with pytest.raises(RuntimeError, match="one derivative DAY purchase list"):
+            await guarded.preview_derivative_day([members[0], invalid])
+    with pytest.raises(RuntimeError, match="one derivative DAY purchase list"):
+        await guarded.preview_derivative_ioc(members)
     second_day = native_limit("future", "future-day-2", tif=TimeInForce.DAY)
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await day.preview_derivative_day([future_day, option_day, second_day])

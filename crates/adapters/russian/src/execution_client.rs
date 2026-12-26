@@ -3506,7 +3506,7 @@ impl TBankSandboxOrderConfig {
             .await
     }
 
-    /// Estimate independent native DAY limits using the bound sandbox profile.
+    /// Estimate independent DAY limits or one native DAY purchase list using the bound profile.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors

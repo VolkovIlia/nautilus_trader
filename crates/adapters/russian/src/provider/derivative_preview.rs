@@ -13,7 +13,7 @@ use nautilus_model::{
     enums::OrderSide,
     events::OrderInitialized,
     financial::DatedTerms,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId},
     types::{Currency, Money},
 };
 use rust_decimal::Decimal;
@@ -187,6 +187,7 @@ struct Estimate {
 pub(crate) struct DerivativeBatch<'a> {
     pub(crate) requests: Cow<'a, [ProductionOrderPreviewRequest]>,
     commands: Vec<SubmitOrder>,
+    list_id: Option<OrderListId>,
     instruction: OrderInstruction,
 }
 
@@ -214,6 +215,7 @@ impl<'a> DerivativeBatch<'a> {
         Self {
             requests: Cow::Borrowed(requests),
             commands: Vec::new(),
+            list_id: None,
             instruction: OrderInstruction::LimitDay,
         }
     }
@@ -231,6 +233,7 @@ impl<'a> DerivativeBatch<'a> {
         let first = orders
             .first()
             .with_context(|| format!("empty derivative {tif} batch"))?;
+        let list_id = first.order_list_id;
         let mut clients = HashSet::new();
         let mut events = HashSet::new();
         let mut instruments = HashMap::new();
@@ -239,6 +242,14 @@ impl<'a> DerivativeBatch<'a> {
         let now = get_atomic_clock_realtime().get_time_ns();
 
         for init in orders {
+            anyhow::ensure!(
+                init.order_list_id == list_id
+                    && (list_id.is_none()
+                        || instruction == OrderInstruction::LimitDay
+                            && init.instrument_id == first.instrument_id
+                            && init.order_side == OrderSide::Buy),
+                "expected one derivative DAY purchase list on a single contract"
+            );
             let id = init.instrument_id;
             let item = listings
                 .iter()
@@ -260,7 +271,9 @@ impl<'a> DerivativeBatch<'a> {
                     }),
                 "duplicate, future-dated or misrouted derivative {tif}"
             );
-            let command = SubmitOrder::new(
+            // The broker receives each member separately, just as in the
+            // class client. Retain the list identity for journal checks.
+            let mut command = SubmitOrder::new(
                 init.trader_id,
                 None,
                 init.strategy_id,
@@ -274,6 +287,7 @@ impl<'a> DerivativeBatch<'a> {
                 now,
                 None,
             );
+            command.order_init.order_list_id = None;
             anyhow::ensure!(
                 PreparedOrder::check_command(&command, id, now)? == instruction,
                 "expected independent derivative {tif} limit"
@@ -305,6 +319,7 @@ impl<'a> DerivativeBatch<'a> {
             Self {
                 requests: Cow::Owned(requests),
                 commands,
+                list_id,
                 instruction,
             },
         ))
@@ -315,7 +330,7 @@ impl<'a> DerivativeBatch<'a> {
         journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<()> {
         for command in &self.commands {
-            journal.check_preview_identity(command)?;
+            journal.check_preview_identity(command, self.list_id)?;
         }
         Ok(())
     }
@@ -809,6 +824,86 @@ mod tests {
         let mut lots = PreviewPosition::new(0);
         lots.extend(0, i64::MAX, i64::MAX, i64::MAX).unwrap();
         assert!(lots.extend(0, 1, 1, i64::MAX).is_err());
+    }
+
+    #[rstest::rstest]
+    fn native_day_purchase_list_preserves_members_and_checks_journal(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+    ) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientId};
+
+        use crate::{order_journal::OrderJournal, order_list, tbank::Environment};
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+        }
+        let client = ClientId::from("TBANK");
+        let (cache, list) = order_list::tests::cash_pair(client, terms.instrument);
+        let legs = order_list::list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            list.trader_id,
+            terms.instrument,
+            &list,
+        )
+        .unwrap();
+        let build = |events: &[OrderInitialized]| {
+            DerivativeBatch::native_limits(
+                OrderInstruction::LimitDay,
+                events,
+                std::slice::from_ref(&item),
+            )
+        };
+        let (_, batch) = build(&list.order_inits).unwrap();
+        assert_eq!(batch.list_id, Some(list.order_list.id));
+        let at = get_atomic_clock_realtime().get_time_ns();
+        let mut refreshed = item.clone();
+        refreshed.observed_at = at;
+
+        for (index, init) in list.order_inits.iter().enumerate() {
+            let order = batch
+                .prepare(index, "account", &refreshed, &terms, at, 1)
+                .unwrap();
+            assert_eq!(init.order_list_id, batch.list_id);
+            assert_eq!(order.client_order_id(), init.client_order_id);
+            assert_eq!(order.lots(), 2);
+            assert_eq!(order.native_price(), init.price.map(|p| p.as_decimal()));
+            assert_eq!(order.instruction(), OrderInstruction::LimitDay);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.journal");
+        let journal = OrderJournal::create(&path, "account").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        batch.check_journal(&journal).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        journal
+            .retain_list_admission(&cache, client, &legs, &item)
+            .unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let mut events = list.order_inits.clone();
+        for (index, init) in events.iter_mut().enumerate() {
+            init.event_id = UUID4::new();
+            init.client_order_id = ClientOrderId::from(format!("fresh-{index}").as_str());
+        }
+        let (_, reused) = build(&events).unwrap();
+        assert!(
+            reused
+                .check_journal(&journal)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate derivative preview list")
+        );
+        events[1].order_list_id = None;
+        assert!(build(&events).is_err());
+        events[1].order_list_id = events[0].order_list_id;
+        events[1].parent_order_id = Some(events[0].client_order_id);
+        assert!(build(&events).is_err());
     }
 
     #[rstest::rstest]

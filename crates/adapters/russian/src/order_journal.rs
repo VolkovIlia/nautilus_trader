@@ -1611,11 +1611,20 @@ impl OrderJournal {
         self.commit(Record::VerifiedFeeCorrection(Box::new(evidence)))
     }
 
-    pub(crate) fn check_preview_identity(&self, cmd: &SubmitOrder) -> anyhow::Result<()> {
-        self.writer
+    pub(crate) fn check_preview_identity(
+        &self,
+        cmd: &SubmitOrder,
+        list_id: Option<OrderListId>,
+    ) -> anyhow::Result<()> {
+        let writer = self
+            .writer
             .lock()
-            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
-            .check_identity(cmd.client_order_id, cmd.command_id, cmd.order_init.event_id)
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        anyhow::ensure!(
+            list_id.is_none_or(|id| !writer.lists.contains_key(&id)),
+            "duplicate derivative preview list"
+        );
+        writer.check_identity(cmd.client_order_id, cmd.command_id, cmd.order_init.event_id)
     }
 
     /// Reject new economic admissions while contradictory execution evidence
@@ -5806,16 +5815,40 @@ impl OrderJournal {
 
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
-        // A full sandbox refresh polls settled IOC orders on every preview
-        // and restart. Keep the latest receipt time in memory without
-        // appending another copy of already durable settlement evidence.
-        if let Record::SandboxIocExecution {
-            observation,
-            executed_nanos,
-        } = &record
-            && let Some(entry) = self.entries.get_mut(&observation.request_id)
-            && entry.settlement.is_some()
-            && entry.ioc_total == Some(*executed_nanos)
+        // A full sandbox refresh polls terminal orders on every preview
+        // and restart. Keep the receipt time in memory when the entire
+        // observation except for that time is already durable.
+        let refresh = match &record {
+            Record::SandboxIocExecution {
+                observation,
+                executed_nanos,
+            } => self
+                .entries
+                .get_mut(&observation.request_id)
+                .filter(|entry| {
+                    entry.settlement.is_some() && entry.ioc_total == Some(*executed_nanos)
+                })
+                .map(|entry| (entry, observation)),
+            Record::Observe(obs)
+                if self.production_instrument.is_none()
+                    && obs.status == crate::orders::BrokerOrderStatus::Cancelled
+                    && obs.lots_executed == 0 =>
+            {
+                self.entries
+                    .get_mut(&obs.request_id)
+                    .filter(|entry| {
+                        entry.order.instruction() == OrderInstruction::LimitDay
+                            && matches!(
+                                entry.order.family(),
+                                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                            )
+                    })
+                    .map(|entry| (entry, obs))
+            }
+            _ => None,
+        };
+
+        if let Some((entry, observation)) = refresh
             && let Some(prior) = entry.latest.as_mut()
         {
             let mut refreshed = prior.clone();

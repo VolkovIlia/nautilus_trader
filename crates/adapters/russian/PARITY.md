@@ -5400,8 +5400,8 @@ far. The profile caps the total debit and checks the combined broker fees
 against the daily loss limit. A duplicate contract or a failed check rejects
 the entire estimate. Submit each IOC separately during exchange trading.
 The client checks the current account again for each submission.
-Repeated sandbox checks of settled IOC fills update the receipt time in
-memory. An unchanged response adds no journal record. A newly reported
+Repeated sandbox checks of settled IOC fills and unfilled canceled DAY
+orders on futures and options update the receipt time in memory. An unchanged response adds no journal record. A newly reported
 trade stage still requires verification and durable storage.
 
 To price independent DAY or IOC limits from a strategy, pass
@@ -5424,6 +5424,15 @@ Rust accepts a slice of `OrderInitialized` events on
 `TBankSandboxOrderConfig` and `TBankProductionExecutionConfig`. The latter
 also takes a reference to `ProductionDerivativeRisk`. Both require one
 trader and strategy and reject duplicate identities and unsupported instructions.
+
+For a native DAY purchase list, pass all members' `init_event` values
+in list order to the same `preview_derivative_day` method. Keep the original
+`order_list_id` on each event. The adapter checks for one list ID, one
+contract and one strategy, and rejects linked or contingent instructions.
+It also rejects list IDs already reserved by a journaled list admission.
+The caller supplies the membership because the offline estimate has no
+strategy cache. A preview neither reserves the list nor enables list submission
+on a production or multi-contract sandbox client.
 
 Sandbox and production `preview_derivative_day` accept multiple purchases of the same
 flat or long contract. Pass up to 128 events across at most 16 contracts.

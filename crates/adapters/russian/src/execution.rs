@@ -6443,9 +6443,35 @@ mod tests {
             assert_eq!(std::fs::read(&path).unwrap(), saved);
             assert_eq!(owner.journal.pending(), vec![request]);
         }
-        owner.record_order_state(request, raw, 15.into()).unwrap();
+        owner
+            .record_order_state(request, raw.clone(), 15.into())
+            .unwrap();
+        drop(owner);
+        let saved = std::fs::read(&path).unwrap();
+        let mut owner = reopen();
+        let progress = owner.journal.order_progress();
+        owner
+            .record_order_state(request, raw.clone(), 17.into())
+            .unwrap();
+        assert_eq!(
+            owner.journal.latest(request).unwrap().observed_at,
+            UnixNanos::from(17)
+        );
+        assert_eq!(owner.journal.order_progress(), progress);
+        assert!(
+            owner
+                .record_order_state(request, raw.clone(), 16.into())
+                .is_err()
+        );
+        raw["executedCommission"]["nano"] = json!(1);
+        assert!(owner.record_order_state(request, raw, 18.into()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         drop(owner);
         let owner = reopen();
+        assert_eq!(
+            owner.journal.latest(request).unwrap().observed_at,
+            UnixNanos::from(15)
+        );
         assert!(owner.journal.pending().is_empty());
         assert_eq!(owner.journal.latest(request).unwrap().lots_executed, 0);
     }

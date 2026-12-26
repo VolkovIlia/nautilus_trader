@@ -4272,7 +4272,7 @@ impl TBankSandboxExecutionClientConfig {
         self.preview_native_derivatives(crate::orders::OrderInstruction::LimitIoc, py, orders)
     }
 
-    /// Estimate independent DAY limit orders from native initialization events in native units.
+    /// Estimate independent DAY limits or one DAY purchase list from native initialization events.
     /// Requires a stopped node. No broker order is submitted or reserved.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
     fn preview_derivative_day<'py>(
@@ -5692,7 +5692,7 @@ impl PyTBankProductionExecutionClientConfig {
         )
     }
 
-    /// Estimate independent DAY limit orders from native initialization events in native units.
+    /// Estimate independent DAY limits or one DAY purchase list from native initialization events.
     /// Requires a stopped node. No broker order is submitted or reserved.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
     fn preview_derivative_day<'py>(
