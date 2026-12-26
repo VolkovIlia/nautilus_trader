@@ -662,6 +662,17 @@ fn decode_page(
     to: Timestamp,
     received: UnixNanos,
 ) -> anyhow::Result<DecodedPage> {
+    decode_candles(body, mapping, from, to, received, None)
+}
+
+fn decode_candles(
+    body: &[u8],
+    mapping: BarMapping,
+    from: Timestamp,
+    to: Timestamp,
+    received: UnixNanos,
+    terms: Option<&[DatedCandleWindow]>,
+) -> anyhow::Result<DecodedPage> {
     let mut pending = Vec::new();
     let mut out = Vec::new();
     let minutes = mapping.minutes()?;
@@ -697,7 +708,19 @@ fn decode_page(
         }
         let lots = integer(&candle.volume)?;
         anyhow::ensure!(lots >= 0, "negative candle volume");
-        out.push(mapping.convert(
+        // A recovery page can span several lot and tick regimes. Select
+        // using the exchange open, even when a close is a revision boundary.
+        let window = terms
+            .map(|windows| {
+                let index = windows.partition_point(|w| w.to <= candle.time);
+                windows
+                    .get(index)
+                    .filter(|w| w.from <= candle.time && end <= w.to)
+                    .context("repair candle outside dated terms")
+            })
+            .transpose()?;
+        let mapping = window.map_or(mapping, |w| w.mapping);
+        let bar = mapping.convert(
             [
                 candle.open.decimal()?,
                 candle.high.decimal()?,
@@ -707,7 +730,12 @@ fn decode_page(
             Decimal::from(lots),
             end,
             received,
-        )?);
+        )?;
+        anyhow::ensure!(
+            window.is_none_or(|w| w.on_price_grid(&bar)),
+            "historical T-Bank price is off published tick grid"
+        );
+        out.push(bar);
     }
     ordered(&out)?;
     Ok(DecodedPage { bars: out, pending })
@@ -840,9 +868,39 @@ fn dated_windows_on_grid(
     max_requests: usize,
     origin: Timestamp,
 ) -> anyhow::Result<Vec<DatedCandleWindow>> {
+    history_windows_on_grid(mapping, from, to, max_requests, origin)?;
+    let segments = dated_segments_on_grid(mapping, book, from, to, origin)?;
+    let mut result = Vec::new();
+
+    for segment in segments {
+        let budget = max_requests
+            .checked_sub(result.len())
+            .context("dated history budget exhausted")?;
+
+        for (start, end) in
+            history_windows_on_grid(segment.mapping, segment.from, segment.to, budget, origin)?
+        {
+            result.push(DatedCandleWindow {
+                from: start,
+                to: end,
+                ..segment.clone()
+            });
+        }
+    }
+    Ok(result)
+}
+
+// Keep economic boundaries independent of the broker page size. Callers
+// validate the transport window and request budget before resolving terms.
+fn dated_segments_on_grid(
+    mapping: BarMapping,
+    book: &TermsBook,
+    from: Timestamp,
+    to: Timestamp,
+    origin: Timestamp,
+) -> anyhow::Result<Vec<DatedCandleWindow>> {
     use nautilus_core::datetime::try_datetime_to_unix_nanos;
     use nautilus_model::types::{Price, Quantity};
-    history_windows_on_grid(mapping, from, to, max_requests, origin)?;
     let instrument = mapping.bar_type.instrument_id();
     let start = try_datetime_to_unix_nanos(from)?;
     let end = try_datetime_to_unix_nanos(to)?;
@@ -914,24 +972,7 @@ fn dated_windows_on_grid(
             price_increment: money.price_increment,
         });
     }
-    let mut result = Vec::new();
-
-    for segment in segments {
-        let budget = max_requests
-            .checked_sub(result.len())
-            .context("dated history budget exhausted")?;
-
-        for (start, end) in
-            history_windows_on_grid(segment.mapping, segment.from, segment.to, budget, origin)?
-        {
-            result.push(DatedCandleWindow {
-                from: start,
-                to: end,
-                ..segment.clone()
-            });
-        }
-    }
-    Ok(result)
+    Ok(segments)
 }
 
 /// Original official trading schedule publication. This is a prospective
@@ -1645,7 +1686,7 @@ impl TBankClient {
             "lot size must be integral"
         );
         let (_, bars) = self
-            .candle_page(instrument, mapping, period, from, to)
+            .candle_page(instrument, mapping, period, from, to, None)
             .await?;
         Ok(bars)
     }
@@ -1657,6 +1698,7 @@ impl TBankClient {
         period: &str,
         from: Timestamp,
         to: Timestamp,
+        terms: Option<&[DatedCandleWindow]>,
     ) -> anyhow::Result<(CandleEvidence, Vec<Bar>)> {
         let minutes = mapping.minutes()?;
         let mut previous: Option<(UnixNanos, DecodedPage)> = None;
@@ -1664,7 +1706,7 @@ impl TBankClient {
 
         loop {
             let page = Box::pin(self.candle_evidence(instrument, period, from, to)).await?;
-            let decoded = decode_page(&page.bytes, mapping, from, to, page.received_at)?;
+            let decoded = decode_candles(&page.bytes, mapping, from, to, page.received_at, terms)?;
 
             if let Some((receipt, prior)) = previous.take() {
                 anyhow::ensure!(
@@ -1750,14 +1792,17 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
 
-        if let Some(book) = terms {
-            let windows = dated_windows_on_grid(mapping, book, from, to, budget, from)?;
-            let histories = self.dated_pages(instrument, windows).await?;
-            Ok(histories.into_iter().flat_map(|(_, h)| h.bars).collect())
-        } else {
-            let windows = history_windows_on_grid(mapping, from, to, budget, from)?;
-            self.bars_for_windows(instrument, mapping, windows).await
-        }
+        let windows = history_windows_on_grid(mapping, from, to, budget, from)?;
+        let Some(book) = terms else {
+            return self.bars_for_windows(instrument, mapping, windows).await;
+        };
+        let segments = dated_segments_on_grid(mapping, book, from, to, from)?;
+        // Unlike a portable dated archive, a repair publishes bars only.
+        // Changes between bars need no extra broker requests.
+        let history = self
+            .history_pages(instrument, mapping, windows, Some(&segments))
+            .await?;
+        Ok(history.bars)
     }
 
     async fn bars_for_windows(
@@ -1992,13 +2037,23 @@ impl TBankClient {
     ) -> anyhow::Result<CandleHistory> {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, max_requests)?;
+        self.history_pages(instrument, mapping, windows, None).await
+    }
+
+    async fn history_pages(
+        &self,
+        instrument: &str,
+        mapping: BarMapping,
+        windows: Vec<(Timestamp, Timestamp)>,
+        terms: Option<&[DatedCandleWindow]>,
+    ) -> anyhow::Result<CandleHistory> {
         let period = interval(mapping.minutes()?)?;
         let mut total = 0_usize;
         let mut bars = Vec::new();
         let mut evidence = Vec::with_capacity(windows.len());
         for (start, end) in windows {
             let (page, rows) = self
-                .candle_page(instrument, mapping, period, start, end)
+                .candle_page(instrument, mapping, period, start, end, terms)
                 .await?;
             total = total
                 .checked_add(page.bytes.len())
@@ -2641,6 +2696,59 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn repair_decodes_each_candle_with_its_opening_terms_across_retries() {
+        let (from, to, received) = window();
+        let change = "2025-02-03T07:01:00Z".parse().unwrap();
+        let old = DatedCandleWindow {
+            from,
+            to: change,
+            mapping: mapping(),
+            terms_id: "old".into(),
+            source_sha256: "a".repeat(64),
+            price_increment: Decimal::new(1, 2),
+        };
+        let new = DatedCandleWindow {
+            from: change,
+            to,
+            mapping: BarMapping {
+                volume_multiplier: Decimal::ONE,
+                price_precision: 3,
+                ..mapping()
+            },
+            terms_id: "new".into(),
+            source_sha256: "b".repeat(64),
+            price_increment: Decimal::new(5, 3),
+        };
+        let segments = [old, new];
+        let row = |time: Timestamp, nano, complete| {
+            let price = json!({"units":"100","nano":nano});
+            json!({"time":time.to_string(),"isComplete":complete,"volume":"3",
+                "open":price,"high":price,"low":price,"close":price})
+        };
+        let decode = |rows, windows: &[DatedCandleWindow]| {
+            let body = serde_json::to_vec(&json!({"candles":rows})).unwrap();
+            decode_candles(&body, mapping(), from, to, received, Some(windows))
+        };
+        let first = row(from, 10_000_000, true);
+        let last = row(change, 5_000_000, true);
+        let pending = decode(vec![first.clone(), row(change, 0, false)], &segments).unwrap();
+        assert_eq!(pending.pending, [received]);
+        let complete = decode(vec![first.clone(), last.clone()], &segments).unwrap();
+        complete.verify_followup(&pending).unwrap();
+        assert_eq!(complete.bars[0].volume.as_decimal(), Decimal::from(30));
+        assert_eq!(complete.bars[1].volume.as_decimal(), Decimal::from(3));
+        assert_eq!(
+            complete.bars[1].close.as_decimal(),
+            Decimal::new(100_005, 3)
+        );
+        assert!(decode(vec![first.clone(), row(change, 6_000_000, true)], &segments).is_err());
+        assert!(decode(vec![first], &segments[1..]).is_err());
+        assert!(decode(vec![last.clone()], &segments[..1]).is_err());
+        let revised = decode(vec![row(from, 20_000_000, true), last], &segments).unwrap();
+        assert!(revised.verify_followup(&pending).is_err());
+    }
+
+    #[rstest::rstest]
     fn dated_history_uses_published_lot_changes_without_lookahead() {
         use nautilus_core::datetime::try_datetime_to_unix_nanos;
         use nautilus_model::financial::{
@@ -2677,6 +2785,17 @@ mod tests {
         assert_eq!(windows[1].mapping.volume_multiplier, Decimal::ONE);
         assert_eq!(windows[1].terms_id, "new");
         assert!(dated_history_windows(mapping(), &book, from, to, 1).is_err());
+        // A live repair has one transport page and two economic segments.
+        assert_eq!(
+            history_windows_on_grid(mapping(), from, to, 1, from)
+                .unwrap()
+                .len(),
+            1
+        );
+        let segments = dated_segments_on_grid(mapping(), &book, from, to, from).unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].to, segments[1].from);
+        assert_eq!(segments[1].terms_id, "new");
         let shifted = BarMapping {
             bar_type: "SBER.MOEX-4-HOUR-LAST-EXTERNAL".parse().unwrap(),
             ..mapping()

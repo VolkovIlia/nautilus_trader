@@ -12,8 +12,7 @@ use crate::{BarMapping, calendar::HistoricalCalendar, common::same_bar, tbank::T
 
 // One exchange-only GetCandles window, including any overlap.
 const MAX_WINDOW_NS: u64 = 43_200_000_000_000;
-// A scheduled recovery is opt-in beyond the default week. Reserve two
-// additional historical requests for changes in dated terms.
+// A scheduled recovery is opt-in beyond the default week.
 const DEFAULT_DAYS: u8 = 7;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -295,7 +294,7 @@ impl Recovery {
         let to = Timestamp::from_nanosecond(i128::from(window.to))?;
         let budget = if let Some(schedule) = &self.calendar {
             schedule.validate_schedule(get_atomic_clock_realtime().get_time_ns())?;
-            usize::from(self.scheduled_days.unwrap_or(DEFAULT_DAYS)) * 2 + 2
+            usize::from(self.scheduled_days.unwrap_or(DEFAULT_DAYS)) * 2
         } else {
             1
         };
