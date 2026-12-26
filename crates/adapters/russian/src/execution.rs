@@ -7105,9 +7105,9 @@ mod tests {
             if index == 0 {
                 order_list::retain_tail(&mut order, &[Arc::new(legs[1].clone())]);
             }
-            let proof = |projected| {
+            let proof = |risk: &ProductionDerivativeRisk, projected| {
                 DerivativeAdmission::new(
-                    &risk,
+                    risk,
                     &order,
                     DerivativeFunding {
                         held: 0,
@@ -7127,12 +7127,38 @@ mod tests {
             for projected in [30, 50] {
                 assert!(
                     journal
-                        .admit_derivative(order.clone(), proof(projected))
+                        .admit_derivative(order.clone(), proof(&risk, projected))
                         .is_err()
                 );
             }
+
+            if index != 0 {
+                let mut changed = risk.clone();
+                changed.max_batch_debit_rub_nanos += 1;
+                let error = journal
+                    .admit_derivative(order.clone(), proof(&changed, 40))
+                    .unwrap_err();
+                assert!(error.is::<crate::production_risk::AdmissionDenied>());
+                let copy = dir.path().join("cancelled.jsonl");
+                std::fs::write(&copy, &before).unwrap();
+                let mut cancelled = OrderJournal::reopen(&copy, "account").unwrap();
+                let mut observation = cancelled.latest(legs[0].command_id).unwrap().clone();
+                observation.status = BrokerOrderStatus::Cancelled;
+                cancelled.observe(observation).unwrap();
+                assert!(cancelled.pending().is_empty());
+                let prior = std::fs::read(&copy).unwrap();
+                assert!(cancelled.admit_submit(order.clone()).is_err());
+                assert!(
+                    cancelled
+                        .admit_derivative(order.clone(), proof(&risk, 20))
+                        .is_err()
+                );
+                assert_eq!(std::fs::read(&copy).unwrap(), prior);
+            }
             assert_eq!(std::fs::read(&path).unwrap(), before);
-            journal.admit_derivative(order.clone(), proof(40)).unwrap();
+            journal
+                .admit_derivative(order.clone(), proof(&risk, 40))
+                .unwrap();
             // Simulate a crash before the broker observation. A canonical
             // record with an altered projection must fail on read as well.
             let original = std::fs::read_to_string(&path).unwrap();

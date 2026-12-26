@@ -3637,7 +3637,13 @@ impl OrderJournal {
 
     // ListAdmission records the original native quantities. The first Submit
     // stores only identities, and later submissions have no list_tail at all.
-    fn derivative_list_tail(&self, order: &PreparedOrder) -> anyhow::Result<Option<Vec<Quantity>>> {
+    fn check_derivative_list(
+        &self,
+        order: &PreparedOrder,
+        admission: Option<&DerivativeAdmission>,
+    ) -> anyhow::Result<Option<Vec<Quantity>>> {
+        use crate::orders::BrokerOrderStatus;
+
         let Some((list, _)) = order.list_submission() else {
             return Ok(None);
         };
@@ -3653,6 +3659,37 @@ impl OrderJournal {
             pending.next() == Some(&order.client_order_id()),
             "out-of-order derivative list dispatch"
         );
+        // A terminal predecessor is absent from pending(), so look it up by
+        // list position. The original submit owns the policy, not a revision.
+        if let Some(index) = group.dispatched.checked_sub(1) {
+            let previous = self
+                .request_for_client(group.ids[index])
+                .context("missing prior derivative list member")?;
+            let initial = self.submission_intent(previous)?;
+            let prior = self.entries[&initial.request_id()].admission.as_deref();
+            if prior.is_some() || admission.is_some() {
+                let allowed = prior.zip(admission).is_some_and(|(prior, current)| {
+                    self.latest(previous).is_some_and(|obs| {
+                        matches!(
+                            obs.status,
+                            BrokerOrderStatus::New
+                                | BrokerOrderStatus::Partial
+                                | BrokerOrderStatus::Filled
+                        ) && !self.has_cancel_intent(previous)
+                            && current.continues_list(prior, obs.observed_at)
+                    })
+                });
+                anyhow::ensure!(
+                    allowed,
+                    anyhow::anyhow!(crate::production_risk::AdmissionDenied::Risk)
+                        .context("derivative list predecessor or risk profile changed")
+                );
+            }
+        }
+
+        if admission.is_none() {
+            return Ok(None);
+        }
         let mut tail = Vec::with_capacity(pending.len());
 
         for id in pending {
@@ -3725,7 +3762,7 @@ impl OrderJournal {
                 .context("working derivative quantity overflow")?;
         }
         let tail = if target.is_none() {
-            self.derivative_list_tail(order)?
+            self.check_derivative_list(order, Some(admission))?
         } else {
             None
         };
@@ -4561,6 +4598,11 @@ impl OrderJournal {
                 if let Record::DerivativeSubmit { admission, .. } = record {
                     admission.verify(order, None)?;
                     self.verify_derivative_exposure(None, order, &self.pending(), admission)?;
+                } else if matches!(
+                    order.family(),
+                    Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                ) {
+                    self.check_derivative_list(order, None)?;
                 }
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 anyhow::ensure!(

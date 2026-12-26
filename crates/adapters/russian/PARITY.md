@@ -4743,6 +4743,12 @@ submissions require an exact projected change. For each list submission the
 journal adds the native quantities of all remaining members from the original
 `ListAdmission` record. It checks whole lots, individual order limits and the
 exact aggregate projection. Replacements exclude the undispatched tail.
+For a profiled list, every subsequent order must use the same strategy,
+Moscow day and applicable risk limits. The client refreshes funding and
+holdings for each leg. The journal checks that the preceding leg was
+accepted, partially filled or filled and has no cancellation request.
+It rejects changes to the profile even after the preceding order has left
+the working set. These checks also apply when reopening the journal.
 Older lists without admission receipts retain only identities in the head,
 so replay checks a lower bound of one lot per retained member for those lists.
 

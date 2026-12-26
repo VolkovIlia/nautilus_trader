@@ -33,7 +33,7 @@ impl Display for AdmissionDenied {
 }
 
 /// Long-only limits in native security units, including any existing holdings.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CashPositionLimits {
     pub max_order_units: i64,
@@ -42,7 +42,7 @@ pub struct CashPositionLimits {
 
 /// Operator-owned, single Moscow day limits. Opening equity precedes transfers at midnight.
 /// The cash route disables margin consent independently of this profile.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductionCashRisk {
     pub broker_account: String,

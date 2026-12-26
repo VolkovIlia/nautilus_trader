@@ -19,7 +19,7 @@ use crate::{
 /// Explicit Moscow-day limits. The profile supplies routing, loss and long
 /// position limits. Short limits apply only to futures and default to zero
 /// for instruments absent from the map. All quantities are native units.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductionDerivativeRisk {
     pub profile: ProductionCashRisk,
@@ -396,6 +396,13 @@ impl DerivativeAdmission {
             .or_else(|| order.release_submission())
             .or_else(|| order.list_submission().map(|(_, event)| event))
             .context("missing derivative submission event")
+    }
+
+    // Each leg needs a fresh funding decision under the original list policy.
+    pub(crate) fn continues_list(&self, previous: &Self, observed_at: UnixNanos) -> bool {
+        self.risk == previous.risk
+            && self.checked_at >= previous.checked_at
+            && self.checked_at >= observed_at
     }
 
     pub(crate) fn verify_working_owner(&self, initial: &PreparedOrder) -> anyhow::Result<()> {
