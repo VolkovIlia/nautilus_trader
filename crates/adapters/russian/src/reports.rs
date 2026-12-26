@@ -429,6 +429,10 @@ pub fn sandbox_settlement(
     operation: Value,
     fee_debit: Option<&Value>,
 ) -> anyhow::Result<SandboxSettlement> {
+    anyhow::ensure!(
+        order.matches_listing(verified),
+        "sandbox settlement listing changed"
+    );
     SandboxSettlementEvidence::new(verified, terms, operation, fee_debit)?.settlement(
         account,
         order,
@@ -590,10 +594,7 @@ impl SandboxSettlementEvidence {
                         | InstrumentFamily::Currency
                         | InstrumentFamily::Option
                         | InstrumentFamily::Future
-                )
-                && order.terms_id() == self.terms.id
-                && self.terms.instrument == order.instrument()
-                && self.terms.money.lot_size == Decimal::from(order.native_units(1)?),
+                ),
             "invalid working sandbox cash flow"
         );
         let flow = match_sandbox_operation(account, order, observation, self)?;
@@ -616,16 +617,11 @@ impl SandboxSettlementEvidence {
         order: &PreparedOrder,
         observation: &BrokerOrderObservation,
     ) -> anyhow::Result<SandboxSettlement> {
-        let terms = &self.terms;
         observation.validate_retained(order)?;
         anyhow::ensure!(
             account.as_str().strip_prefix("TBANK_SANDBOX-") == Some(order.account())
                 && observation.status.is_terminal()
-                && observation.lots_executed > 0
-                && order.family().is_none_or(|family| family == self.family)
-                && order.terms_id() == terms.id
-                && terms.instrument == order.instrument()
-                && terms.money.lot_size == Decimal::from(order.native_units(1)?),
+                && observation.lots_executed > 0,
             "sandbox settlement requires a verified terminal execution",
         );
         match_sandbox_operation(account, order, observation, self)
@@ -639,6 +635,35 @@ fn match_sandbox_operation(
     evidence: &SandboxSettlementEvidence,
 ) -> anyhow::Result<SandboxSettlement> {
     let terms = &evidence.terms;
+
+    // Recheck the retained contract even on offline journal replay. The
+    // operation and the accompanying reference can agree with each other
+    // while identifying a different issue from the original submission.
+    let at = order.prepared_at();
+    anyhow::ensure!(
+        order
+            .family()
+            .is_none_or(|family| family == evidence.family)
+            && order.matches_contract(&evidence.position_uid, terms.money.price_increment)
+            && order.terms_id() == terms.id
+            && terms.instrument == order.instrument()
+            && terms.money.lot_size == Decimal::from(order.native_units(1)?)
+            && terms.available_at <= at
+            && terms.effective_from <= at
+            && terms.effective_to.is_none_or(|end| at < end),
+        "sandbox settlement differs from submitted contract"
+    );
+
+    order.verify_derivative_execution(observation, &observation.stages)?;
+
+    if let Some(id) = evidence.fee_debit.as_ref().and_then(|row| row.get("id")) {
+        anyhow::ensure!(
+            id.as_str().is_some_and(|id| !id.is_empty()
+                && id.trim() == id
+                && id != observation.venue_order_id),
+            "invalid sandbox fee operation identity"
+        );
+    }
 
     if order.has_futures_tick() {
         anyhow::ensure!(

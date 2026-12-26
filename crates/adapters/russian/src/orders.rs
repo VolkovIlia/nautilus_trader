@@ -965,14 +965,19 @@ impl PreparedOrder {
         }))
     }
 
+    pub(crate) fn matches_contract(&self, position_uid: &str, increment: Decimal) -> bool {
+        self.listing.as_ref().is_none_or(|details| {
+            details.position_uid == position_uid && details.increment == increment
+        })
+    }
+
     pub(crate) fn matches_listing(&self, item: &VerifiedInstrument) -> bool {
         let mapping = &item.manifest.mapping;
         self.instrument == mapping.instrument
             && self.uid == mapping.uid
-            && self.listing.as_ref().is_none_or(|details| {
-                details.position_uid == item.manifest.position_uid
-                    && details.increment == item.min_price_increment
-                    && self.lot_size == mapping.lot_size
+            && self.matches_contract(&item.manifest.position_uid, item.min_price_increment)
+            && self.listing.as_ref().is_none_or(|_| {
+                self.lot_size == mapping.lot_size
                     && self.price_precision == mapping.price_precision
                     && self.size_precision == mapping.size_precision
             })

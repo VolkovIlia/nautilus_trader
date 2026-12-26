@@ -2537,6 +2537,23 @@ mod tests {
                 .is_err()
         );
 
+        for id in [json!("venue"), json!(""), json!(" fee"), json!(null)] {
+            let mut alias = debit.clone();
+            alias["id"] = id;
+            let invalid = reports::SandboxSettlementEvidence::new(
+                &verified,
+                &terms,
+                operation.clone(),
+                Some(&alias),
+            )
+            .unwrap();
+            assert!(
+                invalid
+                    .working_execution(account, &order, &partial, &verified, &[])
+                    .is_err()
+            );
+        }
+
         let (flow, stages) = proof
             .working_execution(account, &order, &partial, &verified, &[])
             .unwrap();
@@ -3693,6 +3710,133 @@ mod tests {
     }
 
     #[rstest]
+    #[case::future(InstrumentFamily::Future)]
+    #[case::option(InstrumentFamily::Option)]
+    fn derivative_split_fee_survives_sparse_cancellation_and_reordered_trades(
+        #[case] family: InstrumentFamily,
+    ) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientOrderId};
+
+        use crate::orders::tests::bond_fixture;
+
+        let (mut verified, mut terms) = bond_fixture();
+        verified.manifest.family = family;
+        let (currency, payment) = if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            ("pt.", "-725")
+        } else {
+            terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+            ("rub", "-29")
+        };
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("split"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(4),
+            Some(Decimal::TEN),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let at = "1970-01-01T00:00:00.000000012Z";
+        let mut status = json!({
+            "orderId":"venue","orderRequestId":request.to_string(),"instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"4","lotsExecuted":"3","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","executedCommission":{"currency":"rub","units":"1"},
+            "stages":[{"tradeId":"A","quantity":"1","executionTime":at,
+                "price":{"currency":currency,"units":"9"}}]
+        });
+        let partial = BrokerOrderObservation::decode(&order, status.clone(), 15.into()).unwrap();
+        let mut operation = json!({
+            "id":"venue","brokerAccountId":"account","instrumentUid":"uid","positionUid":"pos",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+            "quantity":"4","quantityDone":"3","quantityRest":"1",
+            "commission":{"currency":"rub","units":"-1"},"payment":{"currency":"rub","units":payment},
+            "tradesInfo":{"trades":[
+                {"num":"B","quantity":"2","date":at,"price":{"currency":currency,"units":"10"}},
+                {"num":"A","quantity":"1","date":at,"price":{"currency":currency,"units":"9"}}
+            ]}
+        });
+        let debit = json!({"id":"fee","parentOperationId":"venue","brokerAccountId":"account",
+            "type":"OPERATION_TYPE_BROKER_FEE","state":"OPERATION_STATE_EXECUTED",
+            "payment":{"currency":"rub","units":"-1"}});
+        let proof = |row: &Value, fee: &Value| {
+            reports::SandboxSettlementEvidence::new(&verified, &terms, row.clone(), Some(fee))
+                .unwrap()
+        };
+        let evidence = proof(&operation, &debit);
+        let (flow, stages) = evidence
+            .working_execution(account, &order, &partial, &verified, &partial.stages)
+            .unwrap();
+        assert_eq!(
+            flow.cash_principal.is_none(),
+            family == InstrumentFamily::Future
+        );
+        assert_eq!(stages.len(), 2);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(partial).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        status["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        status["stages"] = json!([]);
+        let terminal = BrokerOrderObservation::decode(&order, status, 17.into()).unwrap();
+        journal.observe(terminal).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let mut wrong = debit.clone();
+        wrong["payment"]["nano"] = json!(-1);
+        assert!(
+            journal
+                .retain_sandbox_settlements(vec![(request, proof(&operation, &wrong))])
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        journal
+            .retain_sandbox_settlements(vec![(request, evidence)])
+            .unwrap();
+        drop(journal);
+        let settled = std::fs::read(&path).unwrap();
+        operation["tradesInfo"]["trades"]
+            .as_array_mut()
+            .unwrap()
+            .reverse();
+        let replay = || {
+            OrderJournal::reopen(&path, "account")
+                .unwrap()
+                .replay_settlements(vec![(request, proof(&operation, &debit))])
+                .unwrap()
+        };
+
+        for _ in 0..2 {
+            let fills = replay();
+            assert_eq!(fills.len(), 2);
+            assert_eq!(fills[0].trade_id.as_str(), "A");
+            assert_eq!(
+                fills[0].commission.as_decimal(),
+                Decimal::new(333_333_333, 9)
+            );
+            assert_eq!(fills[1].trade_id.as_str(), "B");
+            assert_eq!(
+                fills[1].commission.as_decimal(),
+                Decimal::new(666_666_667, 9)
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), settled);
+        }
+    }
+
+    #[rstest]
     #[case::futures(true, true)]
     #[case::options(false, false)]
     #[case::future_option(true, false)]
@@ -3787,6 +3931,35 @@ mod tests {
                     .unwrap();
             assert!(!proofs[0].1.shares_scope(&foreign));
             assert!(!foreign.shares_scope(&proofs[0].1));
+        }
+
+        for change in ["position", "grid", "available", "start", "end"] {
+            let mut item = instruments[1].clone();
+            let mut dated = terms[1].clone();
+            let mut row = rows[1].clone();
+
+            match change {
+                "position" => {
+                    item.manifest.position_uid = "foreign".into();
+                    row["positionUid"] = json!("foreign");
+                }
+                "grid" => {
+                    item.min_price_increment = Decimal::new(5, 2);
+                    dated.money.price_increment = item.min_price_increment;
+                }
+                "available" => dated.available_at = 12.into(),
+                "start" => dated.effective_from = 12.into(),
+                "end" => dated.effective_to = Some(11.into()),
+                _ => unreachable!(),
+            }
+            let mut invalid = proofs.clone();
+            invalid[1].1 =
+                reports::SandboxSettlementEvidence::new(&item, &dated, row, None).unwrap();
+            assert!(
+                journal.retain_sandbox_settlements(invalid).is_err(),
+                "{change}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
         }
         let mut invalid = proofs.clone();
         let mut conflict = rows[1].clone();

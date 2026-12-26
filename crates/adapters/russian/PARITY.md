@@ -4947,6 +4947,15 @@ when independent operations supply missing trades. A bad first trade
 cannot occupy a trade ID. A later change to an already retained trade
 still quarantines the order across restarts.
 
+For both working and terminal sandbox settlements the original order
+determines the instrument, lot size and terms ID. The terms must have
+been available and effective at submission. When the journal retains the
+position UID and price increment, both must match the settlement reference,
+even when the broker operation agrees with the new reference. A supplied
+fee operation ID must be distinct from the trade operation ID. Replaying a
+split execution in a different order preserves the fee assigned to each
+trade. A mismatch in one contract rejects the settlement batch.
+
 New futures orders retain the point increment and monetary tick value.
 An explicit point stage converts to exact per-contract notional and back
 to the native quote, including zero and negative points. This notional
