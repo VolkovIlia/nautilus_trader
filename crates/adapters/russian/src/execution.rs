@@ -7214,13 +7214,16 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert_eq!(
-            OrderJournal::reopen(&path, "account")
-                .unwrap()
-                .pending()
-                .len(),
-            2
-        );
+        let recovered = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(recovered.pending().len(), 2);
+
+        for id in recovered.pending() {
+            let member = recovered.order(id).unwrap();
+            assert_eq!(
+                recovered.derivative_day_owner(member).unwrap(),
+                Some(list.strategy_id)
+            );
+        }
     }
 
     #[rstest::rstest]

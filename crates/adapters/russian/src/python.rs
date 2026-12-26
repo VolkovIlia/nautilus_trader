@@ -4201,7 +4201,8 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
-    /// Enable standalone DAY purchases and cancellation across sandbox contracts.
+    /// Enable DAY purchases and cancellation across sandbox contracts.
+    /// A native order list must contain independent buys of one contract.
     fn with_derivative_day(&self) -> PyResult<Self> {
         if self.max_list_age_ns.is_some()
             || self.derivative_risk.is_none()
@@ -4220,7 +4221,7 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
-    /// Enable standalone DAY buys, cancellations and IOC limits on one sandbox client.
+    /// Enable DAY buys including single-contract lists, cancellations and standalone IOC limits.
     /// IOC execution requires no working orders.
     fn with_derivative_day_and_ioc(&self) -> PyResult<Self> {
         if self.max_list_age_ns.is_some()
@@ -4240,7 +4241,7 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
-    /// Allow only cancellation of the profiled strategy's retained standalone DAY orders.
+    /// Allow only cancellation of the profiled strategy's retained DAY orders.
     fn with_derivative_cancellation(&self) -> PyResult<Self> {
         self.derivative_risk
             .as_ref()

@@ -277,7 +277,8 @@ impl ClassScope {
                 anyhow::ensure!(
                     supported
                         && journal.unconfirmed_replacement().is_none()
-                        && order.list_submission().is_none()
+                        && (order.list_submission().is_none()
+                            || journal.derivative_day_owner(order)?.is_some())
                         && order.release_submission().is_none(),
                     "working orders require single-contract recovery"
                 );
@@ -3389,7 +3390,7 @@ fn verify_class_peers(
                 prior.matches_listing(scope.listing(prior.instrument())?)
                     && prior.side() == OrderSide::Buy
                     && order.side() == OrderSide::Buy
-                    && prior.direct_submission().is_some()
+                    && journal.derivative_day_owner(prior)? == Some(peer.strategy_id())
                     && prior.retained_event(peer)?.is_some(),
                 "invalid working derivative peer"
             );
@@ -3602,6 +3603,12 @@ async fn prepare(
                 peers: Vec::new(),
             });
         }
+    } else if scope.multiple_contracts() && remaining.len() > 1 {
+        anyhow::ensure!(
+            owner.journal().pending().len() + remaining.len()
+                <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "too many working derivative orders"
+        );
     } else {
         crate::risk::check_class_capacity(client, &order, None, terms).await?;
     }
@@ -3744,16 +3751,35 @@ async fn verify_class_funding(
         anyhow::ensure!(
             client.environment() == Environment::Sandbox
                 && scope.multiple_contracts()
-                && tail.is_empty()
                 && replacing.is_none(),
             "invalid sandbox derivative DAY admission"
         );
 
         if order.instruction() == OrderInstruction::LimitDay {
-            return scope.day_funding(client, owner, order, cut, strategy).await;
+            if !tail.is_empty() {
+                let lots = tail.iter().try_fold(order.lots(), |total, leg| {
+                    total
+                        .checked_add(leg.lots())
+                        .context("derivative list lots overflow")
+                })?;
+
+                for leg in std::iter::once(order).chain(tail) {
+                    anyhow::ensure!(
+                        leg.instrument() == order.instrument()
+                            && leg.instruction() == OrderInstruction::LimitDay
+                            && leg.side() == OrderSide::Buy
+                            && lots <= crate::risk::priced_capacity(client, leg, terms).await?,
+                        "aggregate derivative lots exceed broker capacity"
+                    );
+                }
+            }
+            return scope
+                .day_funding(client, owner, (order, tail), cut, strategy)
+                .await;
         }
         anyhow::ensure!(
             owner.derivative_mode == DerivativeMode::DayAndIoc
+                && tail.is_empty()
                 && order.instruction() == OrderInstruction::LimitIoc
                 && journal.pending().is_empty(),
             "standalone IOC requires explicit permission and no working derivative orders"
@@ -3866,6 +3892,7 @@ async fn verify_class_funding(
 
 #[derive(Debug)]
 struct ClassBudget {
+    tail_debit: Decimal,
     lots: i64,
     debit: Decimal,
     remaining: Decimal,
@@ -4115,6 +4142,7 @@ fn verify_pending_cash(
         "insufficient funds for working class orders"
     );
     Ok(ClassBudget {
+        tail_debit: Decimal::ZERO,
         lots: requested,
         debit: required
             .checked_sub(held_collateral)

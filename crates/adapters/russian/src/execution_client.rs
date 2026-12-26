@@ -3394,7 +3394,8 @@ impl TBankSandboxOrderConfig {
         Ok(self)
     }
 
-    /// Enable standalone DAY purchases and cancellation across sandbox contracts.
+    /// Enable DAY purchases and cancellation across sandbox contracts.
+    /// A native order list must contain independent buys of one contract.
     ///
     /// # Errors
     /// Returns an error if the multi-contract profile is missing or another mode is active.
@@ -3412,7 +3413,7 @@ impl TBankSandboxOrderConfig {
         Ok(self)
     }
 
-    /// Enable standalone DAY buys, cancellations and IOC limits on one sandbox client.
+    /// Enable DAY buys including single-contract lists, cancellations and standalone IOC limits.
     /// IOC execution requires no working orders. A queue can switch from IOC to DAY
     /// only after the preceding IOC is terminal.
     ///
@@ -3432,7 +3433,7 @@ impl TBankSandboxOrderConfig {
         Ok(self)
     }
 
-    /// Allow only cancellation of the profiled strategy's retained standalone DAY orders.
+    /// Allow only cancellation of the profiled strategy's retained DAY orders.
     ///
     /// # Errors
     /// Returns an error if IOC is enabled or the multi-contract profile is missing.

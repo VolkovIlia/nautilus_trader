@@ -3644,6 +3644,34 @@ impl OrderJournal {
             .any(|id| self.requires_derivative_admission(id))
     }
 
+    // A legacy list ID alone cannot establish ownership in a shared account.
+    pub(crate) fn derivative_day_owner(
+        &self,
+        order: &PreparedOrder,
+    ) -> anyhow::Result<Option<StrategyId>> {
+        if let Some(event) = order.direct_submission() {
+            return Ok(Some(event.strategy_id));
+        }
+        let Some((list, event)) = order.list_submission() else {
+            return Ok(None);
+        };
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let admitted = order.instruction() == OrderInstruction::LimitDay
+            && order.side() == OrderSide::Buy
+            && order.short_strategy.is_none()
+            && self
+                .entries
+                .get(&order.request_id())
+                .is_some_and(|entry| entry.admission.is_some())
+            && writer.lists.get(&list).is_some_and(|group| {
+                group.ids[..group.dispatched].contains(&order.client_order_id())
+            });
+        Ok(admitted.then_some(event.strategy_id))
+    }
+
     // ListAdmission records the original native quantities. The first Submit
     // stores only identities, and later submissions have no list_tail at all.
     fn check_derivative_list(
@@ -3723,6 +3751,11 @@ impl OrderJournal {
     ) -> anyhow::Result<()> {
         let mut units = order.native_units(order.lots())?;
         let mut latest = order.prepared_at();
+        let tail = if target.is_none() {
+            self.check_derivative_list(order, Some(admission))?
+        } else {
+            None
+        };
 
         for &id in pending {
             let observed = self
@@ -3748,8 +3781,8 @@ impl OrderJournal {
                         Some(InstrumentFamily::Future | InstrumentFamily::Option)
                     ) && peer.side() == OrderSide::Buy
                         && order.side() == OrderSide::Buy
-                        && peer.direct_submission().is_some()
-                        && order.direct_submission().is_some(),
+                        && self.derivative_day_owner(peer)?.is_some()
+                        && (order.direct_submission().is_some() || tail.is_some()),
                     "incompatible working derivative contract"
                 );
                 continue;
@@ -3770,11 +3803,6 @@ impl OrderJournal {
                 .checked_add(peer.native_units(leaves)?)
                 .context("working derivative quantity overflow")?;
         }
-        let tail = if target.is_none() {
-            self.check_derivative_list(order, Some(admission))?
-        } else {
-            None
-        };
         admission.verify_working_exposure(order, units, latest, tail.as_deref())
     }
 

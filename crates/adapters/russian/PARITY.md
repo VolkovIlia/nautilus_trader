@@ -4642,7 +4642,7 @@ in Rust. If the persistent cache only contains the original contract,
 register a TBankDataClient with an instrument provider for the added
 contracts before startup. The sandbox client accepts standard cancellation
 commands only for the bound strategy and contracts in its profile.
-A local refusal emits `OrderCancelDenied`. Each target must match the original standalone DAY
+A local refusal emits `OrderCancelDenied`. Each target must match the original DAY
 submission in the journal and the order in the persistent cache, including
 its venue ID. All targets must pass before dispatch. The trading day limit
 does not prevent cancellation. This configuration cannot submit or amend
@@ -4662,8 +4662,21 @@ journal checks as cancellation-only recovery. A targeted cancellation
 identifies one waiting order. Cancel-all interrupts every matching waiting
 purchase. A stopped admission can prevent the remaining queue from running.
 Cancellations of accepted orders can queue behind a running worker and
-are verified again under the broker lock. Sales, shorts, lists,
-amendments and linked orders are disabled in this mode.
+are verified again under the broker lock. Sales, shorts, amendments and
+linked orders are disabled in this mode.
+
+Use the standard strategy order list to submit independent DAY buys of
+one contract. Submit the list when the command lane is free. The client
+records the full membership before dispatch. Each leg inherits the
+original command deadline. Before each submission, the outstanding list
+quantity must fit the broker capacity at every remaining price. Free
+cash must cover all unsent purchases. The gross debit check adds the
+remaining estimates to the cost of earlier submissions in this list.
+Only the current leg counts toward the next check as a submitted order.
+The next leg waits for native acceptance or execution of the previous
+one. The broker processes each order individually. An interruption can
+leave earlier orders active. Recovery and cancellation of list members
+require both the original list admission and the individual risk decision.
 
 To use both instructions on one multi-contract sandbox client, select
 `guarded.with_derivative_day_and_ioc()` in Rust or Python. The strategy
@@ -5431,8 +5444,9 @@ in list order to the same `preview_derivative_day` method. Keep the original
 contract and one strategy, and rejects linked or contingent instructions.
 It also rejects list IDs already reserved by a journaled list admission.
 The caller supplies the membership because the offline estimate has no
-strategy cache. A preview neither reserves the list nor enables list submission
-on a production or multi-contract sandbox client.
+strategy cache. A preview does not reserve the list. Sandbox submission
+requires a DAY execution policy for multi-contract clients. Production
+derivative lists remain read-only.
 
 Sandbox and production `preview_derivative_day` accept multiple purchases of the same
 flat or long contract. Pass up to 128 events across at most 16 contracts.

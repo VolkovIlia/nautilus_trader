@@ -563,11 +563,14 @@ impl ClassExecutionClient {
 
         if mode == DerivativeMode::Day {
             anyhow::ensure!(
-                !list
-                    && commands.len() == 1
-                    && commands[0].order_init.order_side == OrderSide::Buy
-                    && commands[0].order_init.time_in_force == TimeInForce::Day,
-                "multiple contracts require a standalone DAY purchase"
+                (list || commands.len() == 1)
+                    && commands.iter().all(|cmd| {
+                        cmd.order_init.order_side == OrderSide::Buy
+                            && cmd.order_init.time_in_force == TimeInForce::Day
+                            && cmd.order_init.order_list_id.is_some() == list
+                            && (!list || cmd.position_id.is_none() && !cmd.order_init.reduce_only)
+                    }),
+                "multiple contracts require independent DAY purchases"
             );
         }
         let command = reserve_command(&self.commands);
@@ -610,7 +613,7 @@ impl ClassExecutionClient {
 
         if mode == DerivativeMode::Day {
             anyhow::ensure!(
-                independent,
+                independent || list,
                 "sandbox DAY requires an independent unlinked purchase"
             );
         }
@@ -776,7 +779,12 @@ impl ClassBudget {
         previous
             .checked_add(self.debit)
             .filter(|value| {
-                previous >= Decimal::ZERO && self.debit >= Decimal::ZERO && *value <= cap
+                previous >= Decimal::ZERO
+                    && self.debit >= Decimal::ZERO
+                    && self.tail_debit >= Decimal::ZERO
+                    && value
+                        .checked_add(self.tail_debit)
+                        .is_some_and(|total| total <= cap)
             })
             .context("queued derivative debit exceeds profile")
     }
@@ -1795,6 +1803,7 @@ mod tests {
     #[rstest::rstest]
     fn contract_queue_caps_gross_debits_even_after_cancellation() {
         let budget = ClassBudget {
+            tail_debit: Decimal::ZERO,
             lots: 1,
             remaining: Decimal::from(200),
             debit: Decimal::new(1_000_000_001, 9),
@@ -1807,6 +1816,13 @@ mod tests {
         );
         assert!(budget.queue_debit(spent, limit - 1).is_err());
         assert!(budget.queue_debit(Decimal::MAX, limit).is_err());
+        let head = ClassBudget {
+            tail_debit: spent,
+            ..budget
+        };
+        assert_eq!(head.queue_debit(Decimal::ZERO, limit).unwrap(), spent);
+        assert!(head.queue_debit(Decimal::new(1, 9), limit).is_err());
+        assert!(head.queue_debit(Decimal::ZERO, limit - 1).is_err());
     }
 
     #[rstest::rstest]
@@ -2458,6 +2474,97 @@ mod tests {
         );
     }
 
+    fn add_option_contract(config: &mut TBankSandboxExecutionConfig) -> InstrumentId {
+        let (mut option, mut dated) = crate::orders::tests::fixture();
+        let id = InstrumentId::from("OPT.MOEX");
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = id;
+        // The queued order below is for one contract.
+        option.manifest.mapping.lot_size = 1;
+        dated.money.lot_size = Decimal::ONE;
+        option.manifest.mapping.uid = "option".into();
+        option.manifest.position_uid = "option-position".into();
+        option.terms_id = "option-terms".into();
+        dated.instrument = id;
+        dated.id = option.terms_id.clone();
+        config.reconciliation.instruments.push(option);
+        config.terms.push(dated);
+        config.max_age_ns = 30_000_000_000;
+        id
+    }
+
+    #[rstest::rstest]
+    #[case(DerivativeMode::Day, OrderSide::Buy)]
+    #[case(DerivativeMode::DayAndIoc, OrderSide::Buy)]
+    #[case(DerivativeMode::Day, OrderSide::Sell)]
+    #[case(DerivativeMode::Ioc, OrderSide::Buy)]
+    #[tokio::test]
+    async fn contract_day_list_retains_all_members_before_dispatch(
+        #[case] mode: DerivativeMode,
+        #[case] side: OrderSide,
+    ) {
+        let (_dir, adapter, cache, cmd, mut config) = fixture(false, side, Money::from("4000 RUB"));
+        let client = adapter.id;
+        drop(adapter);
+        let option = add_option_contract(&mut config);
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        profile.strategy_id = cmd.strategy_id;
+        profile
+            .limits
+            .insert(option, profile.limits[&cmd.instrument_id].clone());
+        let risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let adapter = ClassExecutionClient::new(
+            client,
+            cmd.trader_id,
+            CacheView::new(Rc::clone(&cache)),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap()
+        .with_order_policy(None, Some(risk), mode, true, None)
+        .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::set_exec_event_sender(tx);
+        let owner = adapter.owner().unwrap().lock().await;
+        let result = adapter.submit_order_list(cmd.clone());
+        assert!(owner.journal().pending().is_empty());
+        if side == OrderSide::Sell || mode == DerivativeMode::Ioc {
+            assert!(result.is_err());
+            assert!(!owner.journal().has_pending_list_members().unwrap());
+            return;
+        }
+        result.unwrap();
+        assert!(adapter.submit_order_list(cmd.clone()).is_err());
+        let groups = owner
+            .journal()
+            .undispatched_lists(
+                &cache.borrow(),
+                client,
+                cmd.trader_id,
+                &config.reconciliation.instruments,
+            )
+            .unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, cmd.order_list.id);
+        assert!(
+            groups[0].members.iter().copied().eq(cmd
+                .order_inits
+                .iter()
+                .map(|init| (init.client_order_id, init.event_id)))
+        );
+        adapter.tasks.abort();
+    }
+
     #[rstest::rstest]
     #[case::ioc(TimeInForce::Ioc, TimeInForce::Ioc, DerivativeMode::Ioc)]
     #[case::day(TimeInForce::Day, TimeInForce::Day, DerivativeMode::Day)]
@@ -2478,22 +2585,8 @@ mod tests {
         let client = adapter.id;
         let account = adapter.account;
         drop(adapter);
-        let (mut option, mut dated) = crate::orders::tests::fixture();
-        let id = InstrumentId::from("OPT.MOEX");
-        option.manifest.family = InstrumentFamily::Option;
-        option.manifest.mapping.instrument = id;
-        // The queued order below is for one contract.
-        option.manifest.mapping.lot_size = 1;
-        dated.money.lot_size = Decimal::ONE;
-        option.manifest.mapping.uid = "option".into();
-        option.manifest.position_uid = "option-position".into();
-        option.terms_id = "option-terms".into();
-        dated.instrument = id;
-        dated.id = option.terms_id.clone();
+        let id = add_option_contract(&mut config);
         let first_id = config.terms[0].instrument;
-        config.reconciliation.instruments.push(option);
-        config.terms.push(dated);
-        config.max_age_ns = 30_000_000_000;
         let first_side = if tif == TimeInForce::Ioc {
             OrderSide::Sell
         } else {

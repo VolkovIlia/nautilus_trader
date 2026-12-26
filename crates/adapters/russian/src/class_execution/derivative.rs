@@ -231,10 +231,14 @@ impl DayFunding {
         &self,
         wallet: &AccountBalance,
         guarantee: Decimal,
-        proposed: Decimal,
+        debit: Decimal,
+        tail_debit: Decimal,
         lots: i64,
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<ClassBudget> {
+        let proposed = debit
+            .checked_add(tail_debit)
+            .context("derivative list debit overflow")?;
         let free = wallet
             .free
             .as_decimal()
@@ -250,7 +254,8 @@ impl DayFunding {
         anyhow::ensure!(
             wallet.currency == Currency::RUB()
                 && guarantee >= Decimal::ZERO
-                && proposed > Decimal::ZERO
+                && debit > Decimal::ZERO
+                && tail_debit >= Decimal::ZERO
                 && self.working >= proposed
                 && self.working
                     <= Decimal::try_from_i128_with_scale(risk.max_batch_debit_rub_nanos, 9)?
@@ -258,8 +263,9 @@ impl DayFunding {
             "insufficient sandbox derivative DAY budget"
         );
         Ok(ClassBudget {
+            tail_debit,
             lots,
-            debit: proposed,
+            debit,
             remaining,
         })
     }
@@ -296,7 +302,7 @@ impl ClassScope {
         &self,
         client: &TBankClient,
         owner: &SandboxOrderClient,
-        proposed: &PreparedOrder,
+        (proposed, tail): (&PreparedOrder, &[PreparedOrder]),
         cut: &ClassCut,
         strategy: StrategyId,
     ) -> anyhow::Result<(ClassBudget, Decimal, Option<DerivativeFunding>)> {
@@ -325,9 +331,7 @@ impl ClassScope {
                 .context("missing working contract state")?
                 .lots_executed;
             anyhow::ensure!(
-                order
-                    .direct_submission()
-                    .is_some_and(|event| event.strategy_id == strategy),
+                owner.journal().derivative_day_owner(order)? == Some(strategy),
                 "working derivative belongs to another strategy"
             );
             purchases.push((order, filled));
@@ -343,7 +347,9 @@ impl ClassScope {
             .checked_sub(reserved)
             .filter(|value| *value >= Decimal::ZERO)
             .context("invalid derivative DAY split")?;
+        let first = purchases.len();
         purchases.push((proposed, 0));
+        purchases.extend(tail.iter().map(|order| (order, 0)));
 
         let mut funding = self
             .day_inventory(
@@ -358,7 +364,9 @@ impl ClassScope {
 
         let mut proposed_debit = Decimal::ZERO;
 
-        for (order, executed) in purchases {
+        let mut tail_debit = Decimal::ZERO;
+
+        for (index, (order, executed)) in purchases.into_iter().enumerate() {
             let item = self.listing(order.instrument())?;
             let at = clock();
             let terms = self.book.resolve(order.instrument(), at, at)?;
@@ -374,11 +382,22 @@ impl ClassScope {
                 fee,
             )?;
 
-            if order.request_id() == proposed.request_id() {
+            if index == first {
                 proposed_debit = debit;
+            } else if index > first {
+                tail_debit = tail_debit
+                    .checked_add(debit)
+                    .context("derivative list debit overflow")?;
             }
         }
-        let budget = funding.budget(wallet, guarantee, proposed_debit, proposed.lots(), risk)?;
+        let budget = funding.budget(
+            wallet,
+            guarantee,
+            proposed_debit,
+            tail_debit,
+            proposed.lots(),
+            risk,
+        )?;
         let fees = Money::from_decimal_exact(funding.fees, Currency::RUB())?;
         let fees_nanos = crate::execution::money_nanos(fees)?;
         let &(held, projected) = funding
@@ -442,9 +461,9 @@ impl ClassScope {
                 order.instrument() == cached.instrument_id()
                     && order.matches_listing(self.listing(cached.instrument_id())?)
                     && order.instruction() == OrderInstruction::LimitDay
-                    && order.direct_submission().is_some()
+                    && owner.journal().derivative_day_owner(order)? == Some(cached.strategy_id())
                     && order.retained_event(cached)?.is_some(),
-                "sandbox cancellation requires the original standalone DAY order"
+                "sandbox cancellation requires the original admitted DAY order"
             );
         }
         Ok(())
@@ -947,6 +966,7 @@ impl TBankSandboxExecutionConfig {
                             &balance,
                             balance.locked.as_decimal(),
                             debit,
+                            Decimal::ZERO,
                             order.lots(),
                             risk,
                         )?;
@@ -2402,11 +2422,13 @@ mod tests {
     fn sandbox_preview_carries_collateral_and_prior_debits(#[values(false, true)] reverse: bool) {
         let mut legs = [
             ClassBudget {
+                tail_debit: Decimal::ZERO,
                 lots: 1,
                 debit: Decimal::from(30),
                 remaining: Decimal::from(50),
             },
             ClassBudget {
+                tail_debit: Decimal::ZERO,
                 lots: 1,
                 debit: Decimal::from(20),
                 remaining: Decimal::from(80),
@@ -2426,6 +2448,7 @@ mod tests {
         assert_eq!(spent, Decimal::from(50));
 
         let mut final_leg = ClassBudget {
+            tail_debit: Decimal::ZERO,
             lots: 1,
             debit: Decimal::new(30_000_000_001, 9),
             remaining: Decimal::new(69_999_999_999, 9),
@@ -2515,7 +2538,7 @@ mod tests {
                 Money::from_decimal_exact(Decimal::from(100) - locked, Currency::RUB()).unwrap(),
             )
             .unwrap();
-            funding.budget(&wallet, locked, Decimal::from(25), 1, risk)
+            funding.budget(&wallet, locked, Decimal::from(25), Decimal::ZERO, 1, risk)
         };
         assert_eq!(
             budget(&risk, Decimal::from(60)).unwrap().remaining,
@@ -2558,8 +2581,22 @@ mod tests {
         )
         .unwrap();
         let budget = |risk: &crate::production_risk::ProductionDerivativeRisk, margin| {
-            funding.budget(&wallet, margin, Decimal::from(30), 1, risk)
+            funding.budget(&wallet, margin, Decimal::from(30), Decimal::ZERO, 1, risk)
         };
+        // The same total exposure fits with one already reserved order.
+        // Two unsubmitted purchases would exceed the free balance.
+        assert!(
+            funding
+                .budget(
+                    &wallet,
+                    Decimal::ZERO,
+                    Decimal::from(30),
+                    Decimal::from(30),
+                    1,
+                    &risk
+                )
+                .is_err()
+        );
         let leg = budget(&risk, Decimal::from(30)).unwrap();
         assert_eq!(leg.debit, Decimal::from(30));
         assert_eq!(leg.remaining, Decimal::from(10));
