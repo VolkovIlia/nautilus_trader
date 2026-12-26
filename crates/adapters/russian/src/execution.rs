@@ -6396,6 +6396,24 @@ mod tests {
             "stages":[],"executedOrderPrice":zero,"executedCommission":zero,"serviceCommission":zero,
         });
 
+        let before = std::fs::read(&path).unwrap();
+
+        for field in [
+            "executedOrderPrice",
+            "executedCommission",
+            "serviceCommission",
+        ] {
+            let mut changed = raw.clone();
+            changed[field]["nano"] = json!(1);
+            assert!(
+                owner
+                    .record_order_state(request, changed, 13.into())
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(owner.journal.latest(request).is_none());
+        }
+
         if acknowledged {
             owner
                 .record_order_state(request, raw.clone(), 13.into())

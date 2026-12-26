@@ -2495,13 +2495,23 @@ struct WireObservation {
 // A terminal state can be the first response after a lost submission.
 // Verify zero settlement before releasing the order from recovery.
 pub(crate) fn verify_empty_derivative_cancellation(row: &Value) -> anyhow::Result<()> {
-    // initialCommission and totalOrderAmount may still include the
-    // original estimate after a cancellation without trades.
     anyhow::ensure!(
         row["executionReportStatus"] == "EXECUTION_REPORT_STATUS_CANCELLED"
-            && integer(&row["lotsExecuted"])? == 0
-            && row["stages"].as_array().is_some_and(Vec::is_empty),
+            && integer(&row["lotsExecuted"])? == 0,
         "missing DAY order has no confirmed unfilled cancellation"
+    );
+    verify_unfilled_derivative_fields(row)
+}
+
+// NEW acknowledgements and lists can omit settlement fields. A terminal
+// cancellation must explicitly prove zero settlement. initialCommission
+// and totalOrderAmount may still include the original estimate.
+pub(crate) fn verify_unfilled_derivative_fields(row: &Value) -> anyhow::Result<()> {
+    let working = row["executionReportStatus"] == "EXECUTION_REPORT_STATUS_NEW";
+    anyhow::ensure!(
+        (working && row.get("stages").is_none())
+            || row["stages"].as_array().is_some_and(Vec::is_empty),
+        "unfilled derivative DAY order has inconsistent stages"
     );
 
     for field in [
@@ -2509,9 +2519,12 @@ pub(crate) fn verify_empty_derivative_cancellation(row: &Value) -> anyhow::Resul
         "executedCommission",
         "serviceCommission",
     ] {
+        if working && row.get(field).is_none() {
+            continue;
+        }
         anyhow::ensure!(
             crate::live_instruments::money(&row[field], Currency::RUB())?.is_zero(),
-            "canceled DAY order has a nonzero {field}"
+            "unfilled derivative DAY order has a nonzero {field}"
         );
     }
     Ok(())
@@ -2590,6 +2603,16 @@ impl BrokerOrderObservation {
             order.instruction.matches_reported_time_in_force(&value),
             "broker time in force differs from retained instruction"
         );
+
+        if order.instruction == OrderInstruction::LimitDay
+            && matches!(
+                order.family(),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            )
+            && value["executionReportStatus"] == "EXECUTION_REPORT_STATUS_NEW"
+        {
+            verify_unfilled_derivative_fields(&value)?;
+        }
         let wire: WireObservation = serde_json::from_value(value)?;
         anyhow::ensure!(
             wire.order_request_id == order.request_id.to_string()

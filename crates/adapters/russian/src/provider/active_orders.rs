@@ -505,6 +505,10 @@ impl ActiveLimit {
                     },
             "inconsistent active order quantity"
         );
+
+        if filled == 0 {
+            crate::orders::verify_unfilled_derivative_fields(row)?;
+        }
         Self::decode_terms(row, item, terms, listed, at, journal, prior)
     }
 
@@ -1213,6 +1217,59 @@ mod tests {
             let mut changed = row.clone();
             changed[key] = value;
             assert!(confirm(&changed).is_err(), "{key}");
+        }
+    }
+
+    #[rstest::rstest]
+    fn unfilled_day_rejects_contradictory_execution_fields(
+        #[values(false, true)] listed: bool,
+        #[values(false, true)] future: bool,
+    ) {
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+
+        if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+
+            if listed {
+                row["initialSecurityPrice"]["units"] = json!("31");
+            } else {
+                row["initialSecurityPrice"]["currency"] = json!("pt.");
+            }
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+        }
+        let decode =
+            |row: &Value| ActiveLimit::decode(row, &item, &terms, listed, 16.into(), None, None);
+        let expected = decode(&row).unwrap();
+        row["initialCommission"] = json!({"currency":"rub","units":"1"});
+        row["totalOrderAmount"] = json!({"currency":"rub","units":"25"});
+        row["stages"] = json!([]);
+        for field in [
+            "executedOrderPrice",
+            "executedCommission",
+            "serviceCommission",
+        ] {
+            row[field] = json!({"currency":"rub","units":"0","nano":0});
+            assert_eq!(decode(&row).unwrap(), expected);
+            for invalid in [
+                json!({"currency":"rub","nano":1}),
+                json!({"currency":"rub","nano":-1}),
+                json!({"currency":"usd","units":"0"}),
+                json!(null),
+            ] {
+                let mut changed = row.clone();
+                changed[field] = invalid;
+                assert!(decode(&changed).is_err(), "{field}");
+            }
+        }
+
+        for invalid in [json!([{"quantity":"1"}]), json!(null), json!({})] {
+            row["stages"] = invalid;
+            assert!(decode(&row).is_err());
         }
     }
 

@@ -431,6 +431,13 @@ read. An unchanged acceptance is reported only when requested. A
 confirmed cancellation still produces one report. Closed orders remain
 available through historical status queries.
 
+For a working DAY with zero executed lots, order lists, individual states
+and acknowledgements can omit settlement details. If supplied, trade
+stages must be empty and the executed amount, execution commission and
+service commission must each be zero in RUB. A nonzero initial commission
+estimate or total order amount does not establish a trade. Conflicting
+details block the report and cannot advance a sandbox order journal.
+
 When a reconciled DAY limit disappears from both active lists, the
 observer requires two matching confirmations of cancellation by exchange
 ID and order date. Both states must match the original acceptance, show
