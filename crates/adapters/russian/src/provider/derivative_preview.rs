@@ -1,6 +1,10 @@
 //! Read-only estimates sharing one observed derivative wallet.
 
-use std::{borrow::Cow, collections::HashSet, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use anyhow::Context;
 use nautilus_common::messages::execution::SubmitOrder;
@@ -19,6 +23,7 @@ use super::{
 };
 use crate::{
     live_instruments::futures_margin,
+    market::{MarketMapping, TradingStatus},
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{OrderFunding, ProductionOrderPreviewRequest},
     risk::priced_capacity,
@@ -43,6 +48,129 @@ pub struct DerivativeOrderPreview {
     pub commission: Money,
     pub exchange_limit_orders: bool,
     pub observed_at: UnixNanos,
+}
+
+// A quote is computed against the observed wallet. For repeated DAY buys,
+// carry earlier lots forward without inventing fills in that observation.
+struct PreviewPosition {
+    held: i64,
+    projected: i64,
+    lots: i64,
+    capacity: i64,
+}
+
+impl PreviewPosition {
+    fn new(held: i64) -> Self {
+        Self {
+            held,
+            projected: held,
+            lots: 0,
+            capacity: i64::MAX,
+        }
+    }
+
+    fn extend(
+        &mut self,
+        held: i64,
+        projected: i64,
+        lots: i64,
+        max_lots: i64,
+    ) -> anyhow::Result<(i64, i64)> {
+        anyhow::ensure!(
+            held == self.held
+                && lots > 0
+                && (self.lots == 0 || held >= 0 && self.projected > held && projected > held),
+            "repeated derivative DAY estimates require long or flat purchases"
+        );
+        let total = self
+            .lots
+            .checked_add(lots)
+            .context("derivative preview lot overflow")?;
+        let capacity = self.capacity.min(max_lots);
+        anyhow::ensure!(
+            total <= capacity,
+            "aggregate derivative lots exceed broker capacity"
+        );
+        let prior = self.projected;
+        self.projected = projected
+            .checked_sub(held)
+            .and_then(|delta| prior.checked_add(delta))
+            .context("derivative preview position overflow")?;
+        self.lots = total;
+        self.capacity = capacity;
+        Ok((prior, self.projected))
+    }
+}
+
+// Pricing and fees are per order. Status and portfolio reconciliation
+// require one identity per contract, even for interleaved purchases.
+pub(crate) struct PreviewPlan {
+    mappings: Vec<MarketMapping>,
+    positions: HashMap<InstrumentId, PreviewPosition>,
+}
+
+impl PreviewPlan {
+    pub(crate) fn project(
+        &mut self,
+        request: &ProductionOrderPreviewRequest,
+        held: i64,
+        projected: i64,
+        max_lots: i64,
+    ) -> anyhow::Result<(i64, i64)> {
+        self.positions
+            .entry(request.instrument_id)
+            .or_insert_with(|| PreviewPosition::new(held))
+            .extend(held, projected, request.lots, max_lots)
+    }
+
+    pub(crate) fn projections(&self) -> impl Iterator<Item = (InstrumentId, i64, i64)> + '_ {
+        self.positions
+            .iter()
+            .map(|(&id, row)| (id, row.held, row.projected))
+    }
+
+    pub(crate) async fn statuses(
+        &self,
+        client: &TBankClient,
+    ) -> anyhow::Result<HashMap<InstrumentId, TradingStatus>> {
+        let statuses = if let [mapping] = self.mappings.as_slice() {
+            vec![client.trading_status(mapping).await?]
+        } else {
+            client.trading_statuses(&self.mappings).await?
+        };
+        self.index_statuses(statuses)
+    }
+
+    fn index_statuses(
+        &self,
+        statuses: Vec<TradingStatus>,
+    ) -> anyhow::Result<HashMap<InstrumentId, TradingStatus>> {
+        anyhow::ensure!(
+            statuses.len() == self.mappings.len()
+                && statuses
+                    .iter()
+                    .zip(&self.mappings)
+                    .all(|(status, mapping)| status.instrument == mapping.instrument),
+            "incomplete or misrouted derivative statuses"
+        );
+        Ok(statuses
+            .into_iter()
+            .map(|row| (row.instrument, row))
+            .collect())
+    }
+
+    pub(crate) fn verify_mappings<'a>(
+        &self,
+        mut resolve: impl FnMut(InstrumentId) -> anyhow::Result<&'a MarketMapping>,
+    ) -> anyhow::Result<()> {
+        for mapping in &self.mappings {
+            anyhow::ensure!(
+                resolve(mapping.instrument)? == mapping,
+                "derivative preview listing changed"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Estimate {
@@ -91,7 +219,6 @@ impl<'a> DerivativeBatch<'a> {
     }
 
     pub(crate) fn native_limits(
-        environment: crate::tbank::Environment,
         instruction: OrderInstruction,
         orders: &[OrderInitialized],
         listings: &[VerifiedInstrument],
@@ -106,7 +233,7 @@ impl<'a> DerivativeBatch<'a> {
             .with_context(|| format!("empty derivative {tif} batch"))?;
         let mut clients = HashSet::new();
         let mut events = HashSet::new();
-        let mut instruments = std::collections::HashMap::new();
+        let mut instruments = HashMap::new();
         let mut commands = Vec::new();
         let mut requests = Vec::new();
         let now = get_atomic_clock_realtime().get_time_ns();
@@ -127,8 +254,7 @@ impl<'a> DerivativeBatch<'a> {
                     ))
                     && events.insert(init.event_id)
                     && instruments.insert(id, init.order_side).is_none_or(|prior| {
-                        environment == crate::tbank::Environment::Sandbox
-                            && instruction == OrderInstruction::LimitDay
+                        instruction == OrderInstruction::LimitDay
                             && prior == OrderSide::Buy
                             && init.order_side == OrderSide::Buy
                     }),
@@ -194,8 +320,35 @@ impl<'a> DerivativeBatch<'a> {
         Ok(())
     }
 
-    pub(crate) fn native_day(&self) -> bool {
-        !self.commands.is_empty() && self.instruction == OrderInstruction::LimitDay
+    pub(crate) fn plan<'b>(
+        &self,
+        mut resolve: impl FnMut(InstrumentId) -> anyhow::Result<&'b super::InstrumentManifest>,
+    ) -> anyhow::Result<PreviewPlan> {
+        anyhow::ensure!(
+            self.commands.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "derivative preview exceeds queue capacity"
+        );
+        let mut mappings = Vec::new();
+        let mut seen = HashSet::new();
+
+        for request in self.requests.iter() {
+            let listing = resolve(request.instrument_id)?;
+            listing.derivative_request_units(request)?;
+
+            // Preserve the ordinary batch size and duplicate checks for
+            // tuple estimates and IOC orders, including their error order.
+            if self.commands.is_empty()
+                || self.instruction != OrderInstruction::LimitDay
+                || seen.insert(request.instrument_id)
+            {
+                mappings.push(listing.mapping.clone());
+            }
+        }
+        crate::market::validate_snapshot_batch(&mappings)?;
+        Ok(PreviewPlan {
+            mappings,
+            positions: HashMap::new(),
+        })
     }
 
     pub(crate) const fn instruction(&self) -> OrderInstruction {
@@ -395,7 +548,7 @@ impl TBankClient {
         requests: &[ProductionOrderPreviewRequest],
         max_age_ns: u64,
     ) -> anyhow::Result<Vec<DerivativeOrderPreview>> {
-        let (previews, _, _) = self
+        let (previews, _, _, _) = self
             .derivative_preview_cut(
                 account,
                 provider,
@@ -416,6 +569,7 @@ impl TBankClient {
         Vec<DerivativeOrderPreview>,
         crate::accounts::AccountObservation,
         crate::accounts::AccountObservation,
+        PreviewPlan,
     )> {
         let requests = batch.requests.as_ref();
         let account_id = self.scoped_account(account)?;
@@ -426,15 +580,7 @@ impl TBankClient {
             "invalid derivative preview age budget"
         );
         anyhow::ensure!(!requests.is_empty(), "empty derivative preview");
-        let mut quantities = Vec::new();
-        let mut mappings = Vec::new();
-
-        for request in requests {
-            let manifest = provider.manifest(&request.instrument_id)?;
-            quantities.push(manifest.derivative_request_units(request)?);
-            mappings.push(manifest.mapping.clone());
-        }
-        crate::market::validate_snapshot_batch(&mappings)?;
+        let mut plan = batch.plan(|id| provider.manifest(&id))?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let first = self.account_access(account).await?;
             anyhow::ensure!(
@@ -450,7 +596,7 @@ impl TBankClient {
             let mut free = balance.free;
             let mut estimates = Vec::new();
 
-            for (index, (request, units)) in requests.iter().zip(quantities).enumerate() {
+            for (index, request) in requests.iter().enumerate() {
                 let instrument_id = request.instrument_id;
                 let item = verified
                     .iter()
@@ -471,6 +617,7 @@ impl TBankClient {
                     .iter()
                     .find(|row| row.instrument == instrument_id)
                     .map_or(0, |row| row.quantity);
+                let units = item.manifest.derivative_request_units(request)?;
                 let next = project(
                     held,
                     request.side,
@@ -480,6 +627,8 @@ impl TBankClient {
                     item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
                 )?;
                 let max_lots = priced_capacity(self, &order, terms).await?;
+                let (position_units, projected_units) =
+                    plan.project(request, held, next, max_lots)?;
                 let (required_cash, commission) = self
                     .derivative_cost(
                         item,
@@ -493,8 +642,8 @@ impl TBankClient {
                     item,
                     &terms.id,
                     Estimate {
-                        position_units: held,
-                        projected_units: next,
+                        position_units,
+                        projected_units,
                         max_lots,
                         required_cash,
                         remaining_cash: free,
@@ -506,11 +655,7 @@ impl TBankClient {
             let after = self.account_observation(account, &verified).await?;
             let right = self.account_withdrawal(account).await?;
             self.require_quiet_derivative_account(account).await?;
-            let statuses = if let [mapping] = mappings.as_slice() {
-                vec![self.trading_status(mapping).await?]
-            } else {
-                self.trading_statuses(&mappings).await?
-            };
+            let statuses = plan.statuses(self).await?;
             let last = self.account_access(account).await?;
             let end = last.window.received_at;
             first.window.validate(end, max_age_ns, max_age_ns)?;
@@ -518,7 +663,6 @@ impl TBankClient {
             anyhow::ensure!(
                 last.full_access
                     && first.opened_at == last.opened_at
-                    && statuses.len() == requests.len()
                     && left.window.received_at <= priced_at
                     && priced_at <= after.positions_window.started_at,
                 "derivative account or chronology changed"
@@ -531,9 +675,10 @@ impl TBankClient {
             );
             let mut previews = Vec::new();
 
-            for ((request, status), (item, terms_id, estimate)) in
-                requests.iter().zip(statuses).zip(estimates)
-            {
+            for (request, (item, terms_id, estimate)) in requests.iter().zip(estimates) {
+                let status = statuses
+                    .get(&request.instrument_id)
+                    .context("missing derivative status")?;
                 item.require_derivative_window(end)?;
                 anyhow::ensure!(
                     status.instrument == request.instrument_id
@@ -559,7 +704,7 @@ impl TBankClient {
                     observed_at: end,
                 });
             }
-            Ok((previews, before, after))
+            Ok((previews, before, after, plan))
         })
         .await
         .context("derivative preview timed out")?
@@ -571,12 +716,103 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    fn repeated_native_contract_requires_sandbox_day_buys(
-        #[values(
-            crate::tbank::Environment::Sandbox,
-            crate::tbank::Environment::Production
-        )]
-        environment: crate::tbank::Environment,
+    fn interleaved_day_preview_binds_status_and_position_to_each_contract() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        let (mut first, _) = crate::orders::tests::fixture();
+        first.manifest.family = InstrumentFamily::Option;
+        let mut second = first.clone();
+        let a = first.manifest.mapping.instrument;
+        let b = InstrumentId::from("SECOND.MOEX");
+        second.manifest.mapping.instrument = b;
+        second.manifest.mapping.uid = "second-uid".into();
+        let orders = [("one", a), ("two", b), ("three", a)].map(|(id, instrument)| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(10))
+                .price(Price::from("1.25"))
+                .time_in_force(TimeInForce::Day)
+                .build()
+                .init_event()
+                .clone()
+        });
+        let listings = [first, second];
+        let (_, batch) =
+            DerivativeBatch::native_limits(OrderInstruction::LimitDay, &orders, &listings).unwrap();
+        let resolve = |id| Ok(&listings[usize::from(id == b)].manifest);
+        let mut plan = batch.plan(resolve).unwrap();
+        assert_eq!(plan.mappings.len(), 2);
+        assert!(
+            DerivativeBatch::limits(&batch.requests)
+                .plan(resolve)
+                .is_err()
+        );
+        let status = |instrument| TradingStatus {
+            instrument,
+            source_status: "SECURITY_TRADING_STATUS_NORMAL_TRADING".into(),
+            limit_orders: instrument == a,
+            market_orders: false,
+            api_trading: true,
+            observed_at: 1.into(),
+        };
+        assert!(plan.index_statuses(vec![status(a)]).is_err());
+        assert!(plan.index_statuses(vec![status(b), status(a)]).is_err());
+        assert!(plan.index_statuses(vec![status(a), status(a)]).is_err());
+        let statuses = plan.index_statuses(vec![status(a), status(b)]).unwrap();
+        assert!(statuses[&a].limit_orders);
+        assert!(!statuses[&b].limit_orders);
+        let mut changed = listings[0].manifest.mapping.clone();
+        changed.uid = "foreign".into();
+        assert!(plan.verify_mappings(|_| Ok(&changed)).is_err());
+
+        for (request, (held, prior, next)) in
+            batch
+                .requests
+                .iter()
+                .zip([(0, 0, 10), (30, 30, 40), (0, 10, 20)])
+        {
+            assert_eq!(
+                plan.project(request, held, held + 10, 2).unwrap(),
+                (prior, next)
+            );
+        }
+        let projections: HashSet<_> = plan.projections().collect();
+        assert_eq!(projections, HashSet::from([(a, 0, 20), (b, 30, 40)]));
+    }
+
+    #[rstest::rstest]
+    fn day_preview_carries_position_and_tightest_lot_limit() {
+        let mut position = PreviewPosition::new(10);
+        assert_eq!(position.extend(10, 30, 2, 4).unwrap(), (10, 30));
+        assert!(position.extend(10, 40, 3, 5).is_err());
+        assert!(position.extend(10, 30, 2, 3).is_err());
+        assert!(position.extend(20, 30, 1, 4).is_err());
+        assert!(position.extend(10, 0, 1, 4).is_err());
+        assert_eq!(position.extend(10, 30, 2, 4).unwrap(), (30, 50));
+        assert_eq!((position.held, position.projected), (10, 50));
+    }
+
+    #[rstest::rstest]
+    fn day_preview_rejects_repeated_covers_and_overflow() {
+        let mut short = PreviewPosition::new(-2);
+        assert_eq!(short.extend(-2, -1, 1, 2).unwrap(), (-2, -1));
+        assert!(short.extend(-2, -1, 1, 2).is_err());
+        let mut position = PreviewPosition::new(0);
+        position.extend(0, i64::MAX, 1, 2).unwrap();
+        assert!(position.extend(0, 1, 1, 2).is_err());
+        let mut lots = PreviewPosition::new(0);
+        lots.extend(0, i64::MAX, i64::MAX, i64::MAX).unwrap();
+        assert!(lots.extend(0, 1, 1, i64::MAX).is_err());
+    }
+
+    #[rstest::rstest]
+    fn repeated_native_contract_requires_day_buys(
         #[values(OrderInstruction::LimitIoc, OrderInstruction::LimitDay)]
         instruction: OrderInstruction,
         #[values(OrderSide::Buy, OrderSide::Sell)] first: OrderSide,
@@ -606,13 +842,10 @@ mod tests {
                 .init_event()
                 .clone()
         });
-        let result = DerivativeBatch::native_limits(environment, instruction, &orders, &[item]);
+        let result = DerivativeBatch::native_limits(instruction, &orders, &[item]);
         assert_eq!(
             result.is_ok(),
-            environment == crate::tbank::Environment::Sandbox
-                && day
-                && first == OrderSide::Buy
-                && second == OrderSide::Buy
+            day && first == OrderSide::Buy && second == OrderSide::Buy
         );
     }
 
@@ -662,7 +895,6 @@ mod tests {
             .clone();
         let build = |init: &OrderInitialized| {
             DerivativeBatch::native_limits(
-                crate::tbank::Environment::Production,
                 instruction,
                 std::slice::from_ref(init),
                 std::slice::from_ref(&item),

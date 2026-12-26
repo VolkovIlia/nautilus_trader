@@ -3461,7 +3461,6 @@ impl TBankSandboxOrderConfig {
             .as_ref()
             .context("missing sandbox derivative profile")?;
         let (strategy, batch) = crate::provider::DerivativeBatch::native_limits(
-            crate::tbank::Environment::Sandbox,
             instruction,
             orders,
             &self.base.reconciliation.instruments,

@@ -5055,13 +5055,16 @@ Rust accepts a slice of `OrderInitialized` events on
 also takes a reference to `ProductionDerivativeRisk`. Both require one
 trader and strategy and reject duplicate identities and unsupported instructions.
 
-Sandbox `preview_derivative_day` accepts multiple purchases of the same
+Sandbox and production `preview_derivative_day` accept multiple purchases of the same
 flat or long contract. Pass up to 128 events across at most 16 contracts.
 For each repeated purchase, `position_units` is the preceding projection
 for that contract and `projected_units` includes the new purchase.
 The cumulative lots must fit the lowest quoted capacity for that contract.
 The final risk check compares each original holding with its final projection.
-IOC, production and tuple-based estimates require distinct contracts.
+The client requests one status per contract on each pass. It checks each
+limit price, commission and debit separately, including when purchases of
+different contracts alternate. IOC and tuple-based estimates require
+distinct contracts.
 
 The production estimate uses
 the observer journal and grants no trading authority. Neither call
