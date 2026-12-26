@@ -1747,6 +1747,145 @@ def _premium_option_listing() -> dict:
     return option
 
 
+class _TargetedDerivativePair(Strategy):
+    future: InstrumentId
+    option: InstrumentId
+    option_first: bool
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.future)
+        self.subscribe_quotes(self.option)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.instrument_id != self.future or quote.ts_init not in (300, 500):
+            return
+
+        closing = quote.ts_init == 500
+        contracts = (self.option, self.future) if self.option_first else (self.future, self.option)
+        for key in contracts:
+            top = self.cache.quote(key)
+            assert top is not None
+            buy = (key == self.option) != closing
+            order = self.order_factory.limit(
+                key,
+                OrderSide.BUY if buy else OrderSide.SELL,
+                Quantity.from_int(1),
+                top.ask_price if buy else top.bid_price,
+                time_in_force=TimeInForce.IOC,
+                reduce_only=closing,
+            )
+            self.submit_order(order, position_id=netting_position_id(key, self.strategy_id))
+
+
+@pytest.mark.parametrize("option_first", [False, True])
+@pytest.mark.parametrize("chunk_size", [None, 2])
+def test_derivative_netting_targets_in_backtest_node(
+    tmp_path: Path,
+    option_first: bool,
+    chunk_size: int | None,
+) -> None:
+    """
+    Cover the short future and sell the premium option in either order.
+    """
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    option = _premium_option_listing()
+    future.update(uid="future", positionUid="future-position")
+    option.update(uid="option", positionUid="option-position")
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", future], ["option", option]]),
+        100,
+    )
+    future_id, option_id = (row[0] for row in provider.mappings)
+
+    def quote(key: InstrumentId, ts: int) -> QuoteTick:
+        size = Quantity.from_int(2)
+        bid, ask = ("100.00", "100.01") if key == future_id else ("1.00", "1.01")
+        return QuoteTick(key, Price.from_str(bid), Price.from_str(ask), size, size, ts, ts)
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    contract = provider.load_futures_reference(
+        json.dumps({"instrument": future}),
+        101,
+        quote(future_id, 101),
+    )
+    premium = provider.load_reference(option_id, json.dumps({"instrument": option}), 101)
+    for instrument in (contract, premium):
+        catalog.write_instruments([instrument])
+        catalog.write_quotes([quote(instrument.id, ts) for ts in (200, 300, 400, 500, 600)])
+
+    rub = Currency.from_str("RUB")
+
+    venue = BacktestVenueConfig(
+        name="MOEX",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        base_currency=rub,
+        starting_balances=["10000 RUB"],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+
+    keys = (option_id, future_id) if option_first else (future_id, option_id)
+
+    config = BacktestRunConfig(
+        venues=[venue],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=key,
+            )
+            for kind in (NautilusDataType.QuoteTick, NautilusDataType.Instrument)
+            for key in keys
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        start=150,
+        end=800,
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        strategy = _TargetedDerivativePair(StrategyConfig())
+        strategy.future = future_id
+        strategy.option = option_id
+        strategy.option_first = option_first
+        node.add_strategy(config.id, strategy)
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(config.id)
+        orders = cache.orders()
+        assert len(orders) == 4
+        for order in orders:
+            assert order.status == OrderStatus.FILLED
+            assert order.position_id == netting_position_id(
+                order.instrument_id,
+                strategy.strategy_id,
+            )
+        assert {(order.instrument_id, order.side, order.is_reduce_only) for order in orders} == {
+            (future_id, OrderSide.SELL, False),
+            (option_id, OrderSide.BUY, False),
+            (future_id, OrderSide.BUY, True),
+            (option_id, OrderSide.SELL, True),
+        }
+        assert not cache.positions_open()
+        positions = cache.positions_closed()
+        assert len(positions) == 2
+        portfolio = node.get_engine_portfolio(config.id)
+
+        for position in positions:
+            expected = Decimal("-0.01") if position.instrument_id == future_id else Decimal(-1)
+            assert position.realized_pnl.as_decimal() == expected
+            assert portfolio.realized_pnl(position.instrument_id).as_decimal() == expected
+        account = portfolio.account(future_id.venue)
+        assert account.balance_total(rub).as_decimal() == Decimal("9998.99")
+        assert account.balance_free(rub).as_decimal() == Decimal("9998.99")
+    finally:
+        node.dispose()
+
+
 class _PremiumLimitProbe(Strategy):
     instrument_id: InstrumentId
     fills: list[Decimal]

@@ -4594,7 +4594,7 @@ orders and cannot be combined with IOC admission.
 
 For independent DAY purchases, use `guarded.with_derivative_day()` in
 Python or `TBankSandboxOrderConfig::with_derivative_day` in Rust. Submit
-ordinary DAY buy limits without a position target. The sandbox client
+ordinary DAY buy limits. The sandbox client
 retains each command before dispatch and rechecks the native account
 after each leg. A burst can include several purchases of one contract,
 up to 128 total requests. Each needs its own client order ID, initialization
@@ -4626,6 +4626,18 @@ dispatch the client waits for the prior terminal order in the native cache,
 reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
+
+For a new position, both IOC and DAY accept the strategy's explicit
+netting position ID. In Python, use the standard strategy method
+`self.submit_order(order, position_id=target, client_id=client)` with
+`reduce_only=False`. Rust accepts the same target on `SubmitOrder`.
+The contract must be flat across the account when the order reaches the
+front of the queue, with no working order on that contract. A DAY buy
+on another contract can remain active during a targeted DAY entry.
+A targeted IOC sale can open a short future within its configured limit.
+To increase an existing holding or place multiple DAY purchases on the
+same contract, omit the entry target. Journal recovery retains the native
+target even though the broker receives a regular limit order.
 
 A sandbox IOC burst can include reduce-only limit orders on distinct
 contracts. In Rust and Python, submit each exit with its native netting

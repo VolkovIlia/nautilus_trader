@@ -14,12 +14,12 @@ use crate::{
 
 // Keep the native command intact for cancellation, journal identity and
 // synchronization. Only the broker preparation uses the resolved copy.
-struct IocExit {
+struct DerivativeTarget {
     command: Arc<SubmitOrder>,
-    entry: OrderAny,
+    entry: Option<OrderAny>,
 }
 
-impl IocExit {
+impl DerivativeTarget {
     fn resolve(
         cache: &Cache,
         client: ClientId,
@@ -29,19 +29,25 @@ impl IocExit {
         crate::order_list::check_unsubmitted(cache, client, cmd)?;
         let cached = cache.try_order_owned(&cmd.client_order_id)?;
         let mut command = cmd.clone();
-        let entry = resolve_class_target(&mut command, &cached, cache, client, account, &[])?
-            .context("missing IOC reduction entry")?;
-        // A netting identifier can be reused after a position is closed.
-        // Never apply a waiting exit to an entry opened after the command.
+        let entry = resolve_class_target(&mut command, &cached, cache, client, account, &[])?;
+        let instruction = PreparedOrder::check_command(&command, cmd.instrument_id, clock())?;
         anyhow::ensure!(
-            entry.ts_last() <= cmd.ts_init,
-            "IOC reduction predates its entry"
+            cmd.position_id.is_some()
+                && (instruction == OrderInstruction::LimitIoc
+                    || instruction == OrderInstruction::LimitDay
+                        && entry.is_none()
+                        && cached.order_side() == OrderSide::Buy),
+            "expected a targeted IOC limit or DAY entry"
         );
-        anyhow::ensure!(
-            PreparedOrder::check_command(&command, cmd.instrument_id, clock())?
-                == OrderInstruction::LimitIoc,
-            "expected a standalone IOC reduction"
-        );
+
+        if let Some(opening) = &entry {
+            // A netting identifier can be reused after a position is closed.
+            // Never apply a waiting exit to an entry opened after the command.
+            anyhow::ensure!(
+                opening.ts_last() <= cmd.ts_init,
+                "IOC reduction predates its entry"
+            );
+        }
         Ok(Self {
             command: Arc::new(command),
             entry,
@@ -50,7 +56,7 @@ impl IocExit {
 }
 
 struct Snapshot {
-    ioc_exit: Option<IocExit>,
+    derivative_target: Option<DerivativeTarget>,
     other: HashMap<InstrumentId, Decimal>,
     delivery_entry: Option<OrderAny>,
     peers: Vec<OrderAny>,
@@ -117,7 +123,7 @@ impl Snapshot {
             None
         };
         Ok(Self {
-            ioc_exit: None,
+            derivative_target: None,
             other,
             delivery_entry,
             peers,
@@ -127,6 +133,27 @@ impl Snapshot {
             balances: native.balances().into_values().collect(),
             units,
         })
+    }
+
+    fn bind_target(&mut self, target: DerivativeTarget) -> anyhow::Result<()> {
+        // An explicit opening must start flat across the account. A position
+        // held outside the strategy must not turn it into a cover or an add.
+        if target.entry.is_none() {
+            anyhow::ensure!(
+                self.units.is_zero()
+                    && self
+                        .peers
+                        .iter()
+                        .all(|peer| peer.instrument_id() != target.command.instrument_id),
+                "targeted entry requires a flat contract without working orders"
+            );
+        }
+        anyhow::ensure!(
+            target.command.order_init.time_in_force != TimeInForce::Ioc || self.peers.is_empty(),
+            "working order during targeted IOC"
+        );
+        self.derivative_target = Some(target);
+        Ok(())
     }
 
     fn verify(&self, cut: &ClassCut) -> anyhow::Result<()> {
@@ -269,12 +296,13 @@ impl ListSync {
                 "canceled FOK has executed quantity"
             );
             let mut snapshot = Snapshot::capture(&cache, client, account, &pending.next)?;
-            if pending.next.order_init.reduce_only {
-                anyhow::ensure!(
-                    snapshot.peers.is_empty(),
-                    "working order during IOC reduction"
-                );
-                snapshot.ioc_exit = Some(IocExit::resolve(&cache, client, account, &pending.next)?);
+            if pending.next.position_id.is_some() {
+                snapshot.bind_target(DerivativeTarget::resolve(
+                    &cache,
+                    client,
+                    account,
+                    &pending.next,
+                )?)?;
             } else {
                 check_waiting(&cache, client, &pending.next)?;
             }
@@ -542,13 +570,21 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
-        let ioc_exit = if self.derivative_mode == DerivativeMode::Ioc && cmd.order_init.reduce_only
+        let derivative_target = if matches!(
+            self.derivative_mode,
+            DerivativeMode::Ioc | DerivativeMode::Day
+        ) && (cmd.position_id.is_some() || cmd.order_init.reduce_only)
         {
-            Some(IocExit::resolve(&cache, self.id, self.account, cmd)?)
+            Some(DerivativeTarget::resolve(
+                &cache,
+                self.id,
+                self.account,
+                cmd,
+            )?)
         } else {
             None
         };
-        let independent = ioc_exit.is_some()
+        let independent = derivative_target.is_some()
             || !list
                 && !self.scope.listings.is_empty()
                 && cmd.position_id.is_none()
@@ -588,12 +624,8 @@ impl ClassExecutionClient {
         let mut snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
         let (release_id, entry, command_at) = if list {
             (None, None, cmd.ts_init)
-        } else if let Some(exit) = ioc_exit {
-            anyhow::ensure!(
-                snapshot.peers.is_empty(),
-                "working order during IOC reduction"
-            );
-            snapshot.ioc_exit = Some(exit);
+        } else if let Some(target) = derivative_target {
+            snapshot.bind_target(target)?;
             (None, None, cmd.ts_init)
         } else {
             let order = cache.try_order_owned(&cmd.client_order_id)?;
@@ -784,8 +816,8 @@ impl Batch {
         native: &Arc<SubmitOrder>,
         mut snapshot: Snapshot,
     ) -> bool {
-        let (cmd, entry) = match snapshot.ioc_exit.take() {
-            Some(exit) => (exit.command, Some(exit.entry)),
+        let (cmd, entry) = match snapshot.derivative_target.take() {
+            Some(target) => (target.command, target.entry),
             None => (Arc::clone(native), None),
         };
         Box::pin(self.run(owner, vec![cmd], snapshot, None, entry)).await
@@ -1184,8 +1216,8 @@ mod tests {
             1,
         );
         let cache = cache.borrow();
-        let exit = IocExit::resolve(&cache, client, account, &cmd).unwrap();
-        assert_eq!(exit.entry.position_id(), cmd.position_id);
+        let exit = DerivativeTarget::resolve(&cache, client, account, &cmd).unwrap();
+        assert_eq!(exit.entry.as_ref().unwrap().position_id(), cmd.position_id);
         assert!(cmd.order_init.reduce_only && !exit.command.order_init.reduce_only);
         assert!(exit.command.position_id.is_none());
         let path = &config.reconciliation.journal_path;
@@ -1196,10 +1228,10 @@ mod tests {
             .unwrap();
         let mut wrong = cmd.as_ref().clone();
         wrong.ts_init = 1.into();
-        assert!(IocExit::resolve(&cache, client, account, &wrong).is_err());
+        assert!(DerivativeTarget::resolve(&cache, client, account, &wrong).is_err());
         wrong.ts_init = cmd.ts_init;
         wrong.position_id = Some(PositionId::from("FOREIGN"));
-        assert!(IocExit::resolve(&cache, client, account, &wrong).is_err());
+        assert!(DerivativeTarget::resolve(&cache, client, account, &wrong).is_err());
         assert!(writer.retain(client, &wrong).is_err());
         wrong.position_id = None;
         assert!(writer.retain(client, &wrong).is_err());
@@ -1435,8 +1467,8 @@ mod tests {
             snapshot.other[&future],
             Decimal::from(covered) - Decimal::TWO
         );
-        let exit = snapshot.ioc_exit.unwrap();
-        assert_eq!(exit.entry.position_id(), next.position_id);
+        let exit = snapshot.derivative_target.unwrap();
+        assert_eq!(exit.entry.as_ref().unwrap().position_id(), next.position_id);
         assert_eq!(exit.command.command_id, next.command_id);
         assert!(!exit.command.order_init.reduce_only);
         assert!(next.order_init.reduce_only);
@@ -2174,6 +2206,109 @@ mod tests {
         assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
     }
 
+    fn set_netting_target(cache: &mut Cache, cmd: &mut SubmitOrder) {
+        let target =
+            nautilus_common::cache::netting_position_id(cmd.instrument_id, cmd.strategy_id);
+        cache
+            .add_position_id(
+                &target,
+                &cmd.instrument_id.venue,
+                &cmd.client_order_id,
+                &cmd.strategy_id,
+            )
+            .unwrap();
+        cmd.position_id = Some(target);
+    }
+
+    #[rstest::rstest]
+    #[case::long(TimeInForce::Ioc, OrderSide::Buy)]
+    #[case::short(TimeInForce::Ioc, OrderSide::Sell)]
+    #[case::day(TimeInForce::Day, OrderSide::Buy)]
+    fn contract_queue_explicit_entry(#[case] tif: TimeInForce, #[case] side: OrderSide) {
+        use crate::class_execution::tests::replay_future;
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let id = config.terms[0].instrument;
+        let mut cache = cache.borrow_mut();
+        cache
+            .add_instrument(InstrumentAny::FuturesContract(replay_future(id)))
+            .unwrap();
+        let mut cmd = delivery_order(&mut cache, &id.to_string(), tif, side)
+            .as_ref()
+            .clone();
+        set_netting_target(&mut cache, &mut cmd);
+        let resolve = || DerivativeTarget::resolve(&cache, client, account, &cmd).unwrap();
+        let mut snapshot = Snapshot::capture(&cache, client, account, &cmd).unwrap();
+        snapshot.units = Decimal::NEGATIVE_ONE;
+        assert!(snapshot.bind_target(resolve()).is_err());
+        snapshot.units = Decimal::ONE;
+        assert!(snapshot.bind_target(resolve()).is_err());
+        snapshot.units = Decimal::ZERO;
+        snapshot
+            .peers
+            .push(cache.try_order_owned(&cmd.client_order_id).unwrap());
+        assert!(snapshot.bind_target(resolve()).is_err());
+        snapshot.peers.clear();
+        snapshot.bind_target(resolve()).unwrap();
+        let target = snapshot.derivative_target.unwrap();
+        assert!(target.entry.is_none());
+        assert!(target.command.position_id.is_none());
+        assert_eq!(target.command.order_init, cmd.order_init);
+
+        let path = &config.reconciliation.journal_path;
+        let listings = &config.reconciliation.instruments;
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let (kind, instruction) = if tif == TimeInForce::Day {
+            (QueueKind::DerivativeDay, OrderInstruction::LimitDay)
+        } else {
+            (QueueKind::DerivativeIoc, OrderInstruction::LimitIoc)
+        };
+        let writer = journal.queue_writer(kind, listings).unwrap();
+        let mut wrong = cmd.clone();
+        wrong.position_id = Some(PositionId::from("FOREIGN"));
+        assert!(DerivativeTarget::resolve(&cache, client, account, &wrong).is_err());
+        assert!(writer.retain(client, &wrong).is_err());
+        writer.retain(client, &cmd).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        let receipts = journal.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 1);
+        receipts[0]
+            .verify_native(&cache, client, cmd.trader_id, listings)
+            .unwrap();
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &listings[0],
+            &config.terms[0],
+            side,
+            instruction,
+            Decimal::ONE,
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+
+        if side == OrderSide::Sell {
+            intent.short_strategy = Some(cmd.strategy_id);
+        }
+        intent.initial_submission_event(&target.command, account, None, 12.into());
+        journal.admit_submit(intent).unwrap();
+        drop(journal);
+
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        assert_eq!(journal.pending(), vec![cmd.command_id]);
+        assert!(journal.undispatched_queue().unwrap().is_empty());
+        verify_class_reductions(&cache, &journal, cmd.trader_id, client, account).unwrap();
+    }
+
     #[rstest::rstest]
     fn contract_queue_submit_requires_original_receipt_and_survives_restart() {
         let (_dir, adapter, cache, _, config) =
@@ -2235,8 +2370,10 @@ mod tests {
 
     #[rstest::rstest]
     #[tokio::test]
-    async fn contract_queue_waits_for_terminal_native_state_before_next_ioc(
+    async fn contract_queue_waits_for_terminal_ioc_or_working_day(
         #[values(false, true)] cancel_waiting: bool,
+        #[values(false, true)] explicit: bool,
+        #[values(TimeInForce::Ioc, TimeInForce::Day)] tif: TimeInForce,
     ) {
         let (_dir, adapter, cache, _, mut config) =
             fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
@@ -2259,20 +2396,24 @@ mod tests {
         config.reconciliation.instruments.push(option);
         config.terms.push(dated);
         config.max_age_ns = 30_000_000_000;
+        let (mode, first_side) = if tif == TimeInForce::Ioc {
+            (DerivativeMode::Ioc, OrderSide::Sell)
+        } else {
+            (DerivativeMode::Day, OrderSide::Buy)
+        };
         let prior = delivery_order(
             &mut cache.borrow_mut(),
             first_id.to_string().as_str(),
-            TimeInForce::Ioc,
-            OrderSide::Sell,
+            tif,
+            first_side,
         );
-        let mut next = delivery_order(
-            &mut cache.borrow_mut(),
-            "OPT.MOEX",
-            TimeInForce::Ioc,
-            OrderSide::Buy,
-        )
-        .as_ref()
-        .clone();
+        let mut next = delivery_order(&mut cache.borrow_mut(), "OPT.MOEX", tif, OrderSide::Buy)
+            .as_ref()
+            .clone();
+
+        if explicit {
+            set_netting_target(&mut cache.borrow_mut(), &mut next);
+        }
         next.ts_init = clock();
         let (mut profile, _, _) = crate::production_risk::tests::setup();
         profile.strategy_id = prior.strategy_id;
@@ -2291,7 +2432,7 @@ mod tests {
             ClassMode::Sandbox(&config),
         )
         .unwrap()
-        .with_order_policy(None, Some(risk), DerivativeMode::Ioc, true, None)
+        .with_order_policy(None, Some(risk), mode, true, None)
         .unwrap();
         assert!(
             adapter
@@ -2347,7 +2488,7 @@ mod tests {
                 .borrow()
                 .try_order_owned(&prior.client_order_id)
                 .unwrap();
-            let venue = VenueOrderId::from("IOC-FIRST");
+            let venue = VenueOrderId::from("FIRST");
             let submitted = TestOrderEventStubs::submitted(&first, account);
             first.apply(submitted.clone()).unwrap();
             cache.borrow_mut().update_order(&submitted).unwrap();
@@ -2366,20 +2507,29 @@ mod tests {
                     .answer(&adapter.cache, client, account)
                     .unwrap()
             );
-            assert!(matches!(
-                receiver.try_recv(),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-            ));
-            let canceled = TestOrderEventStubs::canceled(&first, account, Some(venue));
-            cache.borrow_mut().update_order(&canceled).unwrap();
-            assert!(
-                adapter
-                    .list_sync
-                    .answer(&adapter.cache, client, account)
-                    .unwrap()
-            );
+
+            if tif == TimeInForce::Ioc {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ));
+                let canceled = TestOrderEventStubs::canceled(&first, account, Some(venue));
+                cache.borrow_mut().update_order(&canceled).unwrap();
+                assert!(
+                    adapter
+                        .list_sync
+                        .answer(&adapter.cache, client, account)
+                        .unwrap()
+                );
+            }
             let snapshot = receiver.try_recv().unwrap().unwrap();
-            assert!(snapshot.peers.is_empty());
+            assert_eq!(snapshot.derivative_target.is_some(), explicit);
+            if tif == TimeInForce::Ioc {
+                assert!(snapshot.peers.is_empty());
+            } else {
+                assert_eq!(snapshot.peers.len(), 1);
+                assert_eq!(snapshot.peers[0].client_order_id(), first.client_order_id());
+            }
             assert_eq!(snapshot.units, Decimal::ZERO);
             crate::order_list::admit(Some(&permit), &next, async { Ok(()) })
                 .await
