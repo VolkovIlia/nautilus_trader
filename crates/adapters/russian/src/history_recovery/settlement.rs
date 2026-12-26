@@ -1,6 +1,6 @@
 //! Evidence for production contracts whose notional need not appear in cash.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Context;
 use nautilus_core::UnixNanos;
@@ -131,6 +131,57 @@ impl ContractSettlement {
     }
 }
 
+impl HistoricalSpotExecution {
+    // Before contract settlement terms were retained, mixed histories did
+    // not distinguish a security from a derivative in the execution row.
+    pub(super) fn permits_variation_margin(&self, legacy: bool) -> bool {
+        if let Some(contract) = &self.contract {
+            return contract.family == InstrumentFamily::Future;
+        }
+        legacy && self.bond_cash.is_none()
+    }
+
+    fn settlement_cash(&self) -> anyhow::Result<i128> {
+        if let Some(contract) = &self.contract {
+            contract.verify_payment(self)?;
+            // Futures notional checks trade economics, but only clearing
+            // changes the wallet. A premium option settles on execution.
+            return Ok(if contract.family == InstrumentFamily::Future {
+                0
+            } else {
+                contract.payment_nanos
+            });
+        }
+
+        if let Some(terms) = &self.opening {
+            anyhow::ensure!(
+                matches!(
+                    terms.family,
+                    InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+                ) && (terms.family == InstrumentFamily::Bond) == self.bond_cash.is_some(),
+                "missing or conflicting historical settlement terms"
+            );
+        }
+        let amount = if let Some(bond) = self.bond_cash {
+            bond.dirty()?
+        } else {
+            self.trades.iter().try_fold(0_i128, |sum, trade| {
+                anyhow::ensure!(trade.price_nanos > 0, "invalid security trade price");
+                trade
+                    .price_nanos
+                    .checked_mul(i128::from(trade.units))
+                    .and_then(|value| sum.checked_add(value))
+                    .context("security consideration overflow")
+            })?
+        };
+
+        match self.side {
+            OrderSide::Buy => amount.checked_neg().context("security payment overflow"),
+            OrderSide::Sell => Ok(amount),
+        }
+    }
+}
+
 impl ReconciledSpotHistory {
     pub(super) fn same_executions(&self, next: &Self) -> bool {
         self.executions.len() == next.executions.len()
@@ -159,6 +210,59 @@ impl ReconciledSpotHistory {
         self.executions
             .iter()
             .filter_map(|row| row.contract.as_ref()?.fee_id.as_ref())
+    }
+
+    pub(super) fn legacy_contract_opening(&self) -> bool {
+        self.executions
+            .iter()
+            .all(|row| row.contract.is_none() && row.opening.is_none())
+    }
+
+    // Reconstruct from the signed transfers and income already verified by
+    // the journal. Never use the stored wallet or positions as a starting point.
+    pub(super) fn verify_contract_ledger(&self, mut cash: i128) -> anyhow::Result<()> {
+        let legacy = self.legacy_contract_opening();
+        let mut positions = HashMap::<_, Decimal>::new();
+
+        for posting in self.variation_margin_postings()? {
+            cash = cash
+                .checked_add(posting.amount_nanos)
+                .context("clearing cash overflow")?;
+        }
+
+        for execution in &self.executions {
+            anyhow::ensure!(
+                execution.commission_nanos >= 0,
+                "negative historical commission"
+            );
+            let units = positions.entry(execution.instrument_id).or_default();
+            for trade in &execution.trades {
+                let quantity = Decimal::from(trade.units);
+                *units = match execution.side {
+                    OrderSide::Buy => units.checked_add(quantity),
+                    OrderSide::Sell => units.checked_sub(quantity),
+                }
+                .context("historical contract inventory overflow")?;
+            }
+
+            if !legacy {
+                cash = cash
+                    .checked_add(execution.settlement_cash()?)
+                    .and_then(|value| value.checked_sub(execution.commission_nanos))
+                    .context("historical contract cash overflow")?;
+            }
+        }
+        positions.retain(|_, units| !units.is_zero());
+        anyhow::ensure!(
+            positions == self.positions,
+            "contract positions differ from retained trades"
+        );
+        // Legacy journals still require broker replay for cash verification.
+        anyhow::ensure!(
+            legacy || cash == self.cash_nanos,
+            "contract cash differs from retained executions and postings"
+        );
+        Ok(())
     }
 
     pub(crate) fn verify_contract_payments(&self) -> anyhow::Result<()> {

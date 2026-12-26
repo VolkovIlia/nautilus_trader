@@ -4358,17 +4358,9 @@ impl OrderJournal {
                         self.production_instrument.is_some() && self.production_scope.len() == 1,
                         "invalid contract journal scope"
                     );
-                    history.variation_margin_postings()?;
-                    history.verify_contract_payments()?;
                 }
                 history.validate_opening_orders()?;
-                IncomeCut {
-                    at: history.opened_at,
-                    coupons: &[],
-                    dividends: &[],
-                    transfers: history.transfers.as_ref().map(|_| &[][..]),
-                }
-                .verify_extension(history.income(), 0)?;
+                history.verify_opening_income()?;
             }
             Record::Submit(order)
             | Record::DerivativeSubmit { order, .. }

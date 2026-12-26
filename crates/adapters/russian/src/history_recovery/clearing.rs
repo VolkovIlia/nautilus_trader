@@ -27,6 +27,7 @@ impl VariationMarginPosting {
             .parse::<i128>()?;
         let instrument_id =
             serde_json::from_value::<Option<InstrumentId>>(row["instrument_id"].clone())?;
+        let legacy = history.legacy_contract_opening();
         anyhow::ensure!(
             !id.trim().is_empty()
                 && (from..=through).contains(&at)
@@ -34,6 +35,7 @@ impl VariationMarginPosting {
                 && row.get("instrument_id").is_some()
                 && history.executions.iter().any(|execution| {
                     instrument_id.is_none_or(|id| id == execution.instrument_id)
+                        && execution.permits_variation_margin(legacy)
                         && execution.trades.iter().any(|trade| trade.at <= at)
                 })
                 && match row["type"].as_str() {

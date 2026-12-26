@@ -4542,6 +4542,15 @@ one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
 Each position and entry price uses only that contract's fills.
+
+Before publishing production opening fills or accepting a journal baseline,
+the client reconstructs signed positions and the RUB balance from retained
+trades, commissions, transfers, income and clearing. Mixed histories include
+security principal and accrued bond interest. Even offsetting variation
+payments require a prior futures trade on the named instrument or, for
+account-wide payments, somewhere in the account. Older records without
+contract or opening terms still require broker replay to verify cash and
+distinguish the settlement families.
 Sandbox DAY purchases can coexist with a short future on a different
 contract. Admission requires that short to be within the profile, reserves
 sell-side margin for its absolute lot count and buy-side margin for longs,

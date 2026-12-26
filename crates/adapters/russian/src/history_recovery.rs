@@ -375,6 +375,20 @@ fn serialize_sorted_map<K: Ord + Serialize, V: Serialize, S: serde::Serializer>(
 }
 
 impl ReconciledSpotHistory {
+    pub(crate) fn verify_opening_income(&self) -> anyhow::Result<()> {
+        let income = IncomeCut {
+            at: self.opened_at,
+            coupons: &[],
+            dividends: &[],
+            transfers: self.transfers.as_ref().map(|_| &[][..]),
+        }
+        .verify_extension(self.income(), 0)?;
+        if self.contract_postings.is_some() {
+            self.verify_contract_ledger(income)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn income(&self) -> IncomeCut<'_> {
         IncomeCut {
             at: self.as_of,
@@ -951,6 +965,7 @@ impl ReconciledSpotHistory {
                 Ok(OpeningPrecision::verified(item))
             })?;
             self.verify_contract_listings(instruments)?;
+            self.verify_opening_income()?;
             let mut last = HashMap::new();
             let mut quantities = HashMap::<_, Decimal>::new();
 
@@ -3506,6 +3521,70 @@ mod tests {
         assert_eq!(partial.filled_qty.as_decimal(), Decimal::TEN);
     }
 
+    fn check_contract_ledger_rejects_changes(
+        history: &ReconciledSpotHistory,
+        scope: &ContractHistory<'_>,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.journal");
+        let id = history.executions[0].instrument_id;
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut reject = |changed: ReconciledSpotHistory| {
+            assert!(
+                changed
+                    .opening_execution_facts(scope.account, scope.instruments)
+                    .is_err()
+            );
+            assert!(journal.retain_rest_spot_baseline(changed).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        };
+        let mut changed = history.clone();
+        changed.cash_nanos += 1;
+        reject(changed);
+        let mut changed = history.clone();
+        changed.positions.remove(&id);
+        reject(changed);
+        let mut changed = history.clone();
+        changed.executions[0].commission_nanos += 1;
+        reject(changed);
+        let mut changed = history.clone();
+        changed.executions[1].trades[0].price_nanos += 1;
+        reject(changed);
+
+        // A matched pair leaves the wallet unchanged. Both operations still
+        // need a preceding future, including for account-wide postings.
+        let mut clearing = history.clone();
+        let postings = clearing.contract_postings.as_mut().unwrap();
+
+        for (kind, amount) in [
+            ("OPERATION_TYPE_ACCRUING_VARMARGIN", "1"),
+            ("OPERATION_TYPE_WRITING_OFF_VARMARGIN", "-1"),
+        ] {
+            postings.insert(
+                kind.into(),
+                json!({
+                    "type":kind, "amount_nanos":amount, "closed_quantity":null,
+                    "instrument_id":history.executions[1].instrument_id, "ts_event":history.as_of
+                }),
+            );
+        }
+        reject(clearing.clone());
+
+        for row in clearing.contract_postings.as_mut().unwrap().values_mut() {
+            row["instrument_id"] = Value::Null;
+        }
+
+        if scope.instruments[0].manifest.family == InstrumentFamily::Option {
+            reject(clearing);
+            journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        } else {
+            journal.retain_rest_spot_baseline(clearing).unwrap();
+        }
+    }
+
     fn check_mixed_contract_history(
         scope: &ContractHistory<'_>,
         end: UnixNanos,
@@ -3551,6 +3630,7 @@ mod tests {
             .unwrap();
         opening.orders.clone_from(&history.orders);
         opening.orders.insert("stock".into(), placed);
+        check_contract_ledger_rejects_changes(&opening, &mixed);
         let facts = opening
             .opening_execution_facts(scope.account, &items)
             .unwrap();

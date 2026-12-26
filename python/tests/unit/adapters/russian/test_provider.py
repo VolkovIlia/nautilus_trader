@@ -9198,6 +9198,68 @@ def test_offline_journal_variation_margin_checks_cash_and_identity(tmp_path: Pat
         journal.read_variation_margin()
 
 
+@pytest.mark.parametrize(("family", "cash"), [("future", 1_999_999_999), ("option", 999_999_999)])
+def test_offline_journal_contract_cash_replay(tmp_path: Path, family: str, cash: int) -> None:
+    """
+    Charge the fee for both contracts and debit only the option premium.
+    """
+    path = tmp_path / "contract.jsonl"
+    instrument = InstrumentId.from_str("CONTRACT.MOEX")
+    journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
+    header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
+
+    execution = {
+        "operation_id": "buy",
+        "instrument_id": str(instrument),
+        "side": "BUY",
+        "commission_nanos": 1,
+        "trades": [{"id": "trade", "at": 4, "units": 1, "price_nanos": 1_000_000_000}],
+        "contract": {
+            "family": family,
+            "uid": "contract",
+            "position_uid": "position",
+            "terms_id": "terms",
+            "lot_size": 1,
+            "increment": "1",
+            "tick_value": "1",
+            "requested_units": 1,
+            "payment_nanos": -1_000_000_000,
+            "fee_id": "fee",
+        },
+    }
+
+    order = {"venue_order_id": "buy", "request_id": "req", "order_type": "LIMIT", "placed_at": 3}
+
+    baseline = {
+        "account": "demo",
+        "opened_at": 1,
+        "as_of": 10,
+        "cash_nanos": cash,
+        "positions": {str(instrument): "1"},
+        "executions": [execution],
+        "orders": {"buy": order},
+        "contract_postings": {},
+        "transfers": [{"operation_id": "deposit", "at": 2, "amount_nanos": 2_000_000_000}],
+    }
+
+    def write(**changes: object) -> bytes:
+        records = [{"Header": header}, {"RestSpotBaseline": {**baseline, **changes}}]
+        data = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in records).encode()
+        path.write_bytes(data)
+        return data
+
+    write()
+    assert journal.read_variation_margin() == []
+    data = write(cash_nanos=cash + 1)
+    with pytest.raises(RuntimeError, match="contract cash differs"):
+        journal.read_cash_transfers()
+    assert path.read_bytes() == data
+    data = write(positions={})
+    with pytest.raises(RuntimeError, match="contract positions differ"):
+        journal.read_variation_margin()
+    assert path.read_bytes() == data
+
+
 def test_offline_journal_cash_transfers_require_verified_history(tmp_path: Path) -> None:
     """
     Distinguish missing transfer evidence from a confirmed empty history.
