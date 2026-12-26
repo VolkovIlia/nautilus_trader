@@ -2603,6 +2603,13 @@ impl ExecutionClient for TBankReconciliationClient {
 
         if let Some(mode) = &self.sandbox {
             let cache = mode.cache.try_borrow()?;
+            inner.journal().verify_recovery_batch(
+                &cache,
+                self.id,
+                mode.trader,
+                &self.instruments,
+                &orders,
+            )?;
 
             for report in &orders {
                 let order_id = report

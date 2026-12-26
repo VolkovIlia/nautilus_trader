@@ -545,6 +545,16 @@ impl QueueReceipt {
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<()> {
         let order = cache.try_order_owned(&self.id)?;
+        anyhow::ensure!(
+            matches!(
+                (order.status(), order.events_ref().len()),
+                (OrderStatus::Initialized, 1) | (OrderStatus::Denied, 2)
+            ) && order.account_id().is_none()
+                && order.venue_order_id().is_none()
+                && order.filled_qty().is_zero(),
+            "undispatched receipt conflicts with native order lifecycle"
+        );
+
         if self.list.is_some() {
             crate::order_list::check_list_instruction(order.init_event())?;
         }
@@ -5849,6 +5859,53 @@ impl OrderJournal {
         })
     }
 
+    // LiveNode restores acceptances and executions before it finalizes local
+    // denials. Verify the entire cut before exposing any of it to the engine.
+    pub(crate) fn verify_recovery_batch(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        trader: TraderId,
+        instruments: &[VerifiedInstrument],
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none() && reports.len() == self.clients.len(),
+            "incomplete retained order inventory"
+        );
+        let account = self.report_account()?;
+        let mut seen = HashSet::with_capacity(reports.len());
+
+        for report in reports {
+            let id = report
+                .client_order_id
+                .context("missing retained client order ID")?;
+            let request = self
+                .request_for_client(id)
+                .context("unknown retained client order ID")?;
+            let order = self.order(request).context("missing retained order")?;
+            let observation = self
+                .latest(request)
+                .context("missing retained observation")?;
+            let mut expected = crate::reports::order_report(account, order, observation)?;
+            expected.report_id = report.report_id;
+            anyhow::ensure!(
+                seen.insert(id) && &expected == report,
+                "duplicate or inconsistent retained order report"
+            );
+        }
+
+        for receipt in self.undispatched_queue()? {
+            receipt.verify_native(cache, client, trader, instruments)?;
+        }
+
+        if self.has_pending_list_members()? {
+            self.undispatched_lists(cache, client, trader, instruments)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn undispatched_queue(&self) -> anyhow::Result<Vec<QueueReceipt>> {
         self.require_consistent_executions()?;
         let writer = self
@@ -5949,6 +6006,20 @@ impl OrderJournal {
             // After the first dispatch its broker report drives tail recovery.
             if group.dispatched == 0 {
                 pending.push(UndispatchedOrderList { id, members });
+            }
+        }
+        // The engine also checks wholly local lists. Include interrupted
+        // lists here even when the cache restored only initialization events.
+        for order in cache.orders(None, None, None, None, None) {
+            if let Some(id) = order.order_list_id()
+                && let Some(group) = writer.lists.get(&id)
+                && group.dispatched < group.ids.len()
+                && cache.client_id(&order.client_order_id()) == Some(&client)
+            {
+                anyhow::ensure!(
+                    group.ids.contains(&order.client_order_id()),
+                    "native order outside admitted list"
+                );
             }
         }
         pending.sort_by_key(|list| list.id);
@@ -6260,6 +6331,74 @@ mod tests {
         assert!(journal.cancel_undispatched(id, venue, fresh));
         journal.admit_cancel(fresh, target, 16.into()).unwrap();
         journal.validate_cancel_identity(fresh, target).unwrap();
+    }
+
+    #[rstest::rstest]
+    fn recovery_batch_requires_one_current_report_per_cash_request(
+        #[values(InstrumentFamily::Share, InstrumentFamily::Fund)] family: InstrumentFamily,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut reports = Vec::new();
+
+        for name in ["first", "second"] {
+            let order = PreparedOrder::prepare(
+                "account",
+                UUID4::new(),
+                ClientOrderId::from(name),
+                &item,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                20.into(),
+                Some(100.into()),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let observation = BrokerOrderObservation {
+                request_id: order.request_id(),
+                venue_order_id: format!("venue-{name}"),
+                status: crate::orders::BrokerOrderStatus::Cancelled,
+                lots_requested: order.lots(),
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 15.into(),
+                order_date: Some(12.into()),
+            };
+            reports.push(
+                crate::reports::order_report(
+                    journal.report_account().unwrap(),
+                    &order,
+                    &observation,
+                )
+                .unwrap(),
+            );
+            journal.admit_submit(order).unwrap();
+            journal.observe(observation).unwrap();
+        }
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let cache = Cache::default();
+        let verify = |cut: &[OrderStatusReport]| {
+            journal.verify_recovery_batch(
+                &cache,
+                ClientId::from("TBANK"),
+                TraderId::from("TESTER-001"),
+                std::slice::from_ref(&item),
+                cut,
+            )
+        };
+        reports.reverse();
+        verify(&reports).unwrap();
+        assert!(verify(&reports[..1]).is_err());
+        assert!(verify(&[reports[0].clone(), reports[0].clone()]).is_err());
+        reports[1].venue_order_id = reports[0].venue_order_id;
+        assert!(verify(&reports).is_err());
     }
 
     #[rstest::rstest]

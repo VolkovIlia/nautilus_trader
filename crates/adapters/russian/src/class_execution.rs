@@ -2861,8 +2861,19 @@ impl ExecutionClient for ClassExecutionClient {
             // cannot authorize a later engine transition.
             cut.orders = self.verify_observer_startup(&owner, &cut).await?;
         }
+        let cache = self.cache.try_borrow()?;
+
+        if !self.observes_production_derivative() {
+            owner.journal().verify_recovery_batch(
+                &cache,
+                self.id,
+                self.trader,
+                self.scope.instruments(),
+                &cut.orders,
+            )?;
+        }
         verify_class_working_orders(
-            &*self.cache.try_borrow()?,
+            &cache,
             self.trader,
             self.id,
             self.account,

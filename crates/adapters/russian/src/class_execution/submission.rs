@@ -2156,6 +2156,9 @@ mod tests {
         assert_eq!(receipts.len(), 1);
         let result = receipts[0].verify_native(&cache.borrow(), client, cmd.trader_id, listings);
         assert_eq!(result.is_ok(), change == "original", "{result:?}");
+        let batch =
+            journal.verify_recovery_batch(&cache.borrow(), client, cmd.trader_id, listings, &[]);
+        assert_eq!(batch.is_ok(), change == "original", "{batch:?}");
         assert!(journal.requests().is_empty());
     }
 
@@ -3959,6 +3962,45 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn recovery_batch_rejects_conflicting_native_list_events(
+        #[values(false, true)] submitted: bool,
+    ) {
+        let (_dir, adapter, cache, cmd, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let legs = adapter.list_commands(&cmd).unwrap();
+        drop(adapter);
+        let listings = &config.reconciliation.instruments;
+        let journal = OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
+        journal
+            .retain_list_admission(&cache.borrow(), client, &legs, &listings[0])
+            .unwrap();
+        let verify = |native: &Cache| {
+            journal.verify_recovery_batch(native, client, cmd.trader_id, listings, &[])
+        };
+        verify(&cache.borrow()).unwrap();
+        if submitted {
+            let order = cache
+                .borrow()
+                .try_order_owned(&legs[1].client_order_id)
+                .unwrap();
+            let event = TestOrderEventStubs::submitted(&order, account);
+            cache.borrow_mut().update_order(&event).unwrap();
+        } else {
+            let mut init = cmd.order_inits[1].clone();
+            init.client_order_id = ClientOrderId::from("EXTRA");
+            init.event_id = UUID4::new();
+            cache
+                .borrow_mut()
+                .add_order(OrderAny::try_from(init).unwrap(), None, Some(client), true)
+                .unwrap();
+        }
+        assert!(verify(&cache.borrow()).is_err());
+        assert!(journal.requests().is_empty());
+    }
+
+    #[rstest::rstest]
     fn class_list_admission_rejects_reordering_and_incomplete_tail(
         #[values(false, true)] bond: bool,
         #[values(false, true)] dispatch_head: bool,
@@ -4051,10 +4093,36 @@ mod tests {
             recover(&restored).unwrap().len(),
             usize::from(!dispatch_head)
         );
+        let verify = |native: &Cache, cut: &[OrderStatusReport]| {
+            journal.verify_recovery_batch(
+                native,
+                client,
+                cmd.trader_id,
+                &config.reconciliation.instruments,
+                cut,
+            )
+        };
+        verify(&restored, &reports).unwrap();
+        if dispatch_head {
+            assert!(verify(&restored, &[]).is_err());
+            let mut wrong = reports.clone();
+            wrong[0].client_order_id = Some(legs[1].client_order_id);
+            assert!(verify(&restored, &wrong).is_err());
+            wrong = reports.clone();
+            wrong[0].price = Some(Price::from("99.00"));
+            assert!(verify(&restored, &wrong).is_err());
+        }
         let mut reordered = cmd.order_list.clone();
         reordered.client_order_ids.reverse();
         restored.add_order_list(reordered).unwrap();
         assert!(recover(&restored).is_err());
+        assert!(verify(&restored, &reports).is_err());
+        assert!(
+            restored
+                .orders(None, None, None, None, None)
+                .iter()
+                .all(|order| order.status() == OrderStatus::Initialized)
+        );
         let mut foreign = Cache::default();
 
         for (index, init) in cmd.order_inits.iter().enumerate() {

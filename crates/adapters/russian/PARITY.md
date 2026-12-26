@@ -2035,8 +2035,11 @@ remaining members in order. On restart, the client checks any restored
 list against the entire original sequence, including previously dispatched
 orders. For a replaced order, the original submission still identifies
 the member. A different client route or reordered list stops recovery.
-The client reconciles dispatched orders with
-the broker and denies only the undispatched suffix. No list is resent.
+Before returning the startup snapshot to LiveNode, the execution client
+requires one current report for each local broker request. It checks pending
+receipts against native orders, including any extra members of an
+interrupted list. ExecutionEngine then restores confirmed acceptances and
+fills before denying the undispatched suffix. No list is resent.
 Older journals lack evidence for lists interrupted before the first
 submission.
 
