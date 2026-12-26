@@ -445,8 +445,24 @@ impl QueueReceipt {
             supported
                 && self.delivery.is_none()
                 && self.list.is_none()
-                && terms.position.is_none()
-                && !terms.reduce_only
+                && if terms.reduce_only {
+                    !production
+                        && terms.instruction == OrderInstruction::LimitIoc
+                        && matches!(
+                            terms.family,
+                            InstrumentFamily::Future | InstrumentFamily::Option
+                        )
+                        && (terms.family == InstrumentFamily::Future
+                            || terms.side == OrderSide::Sell)
+                        && !self.strategy.is_external()
+                        && terms.position
+                            == Some(nautilus_common::cache::netting_position_id(
+                                self.instrument,
+                                self.strategy,
+                            ))
+                } else {
+                    terms.position.is_none()
+                }
                 && matches!(terms.side, OrderSide::Buy | OrderSide::Sell)
                 && terms.price.is_some_and(
                     |price| price.is_positive() || terms.family == InstrumentFamily::Future
@@ -1024,7 +1040,7 @@ impl QueueWriter {
                 && cmd.instrument_id == init.instrument_id
                 && cmd.strategy_id == init.strategy_id
                 && cmd.trader_id == init.trader_id
-                && cmd.position_id.is_none()
+                && cmd.position_id.is_some() == init.reduce_only
                 && !init.post_only
                 && !init.quote_quantity,
             "queued command differs from native initialization"
@@ -1054,7 +1070,7 @@ impl QueueWriter {
             side: init.order_side,
             quantity: init.quantity,
             price: init.price,
-            position: None,
+            position: cmd.position_id,
             reduce_only: init.reduce_only,
         });
         let record = Record::QueuedLimit(receipt);

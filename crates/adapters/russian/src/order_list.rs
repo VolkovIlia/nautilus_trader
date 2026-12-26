@@ -369,7 +369,11 @@ pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> a
 
 // A cancellation can also target a standalone market order or a position
 // reduction. Keep list and queue eligibility stricter than identity checks.
-fn check_unsubmitted(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
+pub(crate) fn check_unsubmitted(
+    cache: &Cache,
+    client: ClientId,
+    cmd: &SubmitOrder,
+) -> anyhow::Result<()> {
     let order = cache.try_order_owned(&cmd.client_order_id)?;
     let init = &cmd.order_init;
     anyhow::ensure!(

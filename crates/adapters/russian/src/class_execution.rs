@@ -249,9 +249,26 @@ impl ClassScope {
                 let order = journal.order(*id).context("missing pending derivative")?;
                 let item = self.listing(order.instrument())?;
                 let supported = match order.instruction() {
-                    OrderInstruction::LimitIoc => pending.len() == 1,
+                    OrderInstruction::LimitIoc => {
+                        pending.len() == 1
+                            && order.reduction.is_none_or(|(strategy, target)| {
+                                order.is_derivative_ioc()
+                                    && order.matches_listing(item)
+                                    && !strategy.is_external()
+                                    && target
+                                        == nautilus_common::cache::netting_position_id(
+                                            order.instrument(),
+                                            strategy,
+                                        )
+                                    && order
+                                        .direct_submission()
+                                        .is_some_and(|event| event.strategy_id == strategy)
+                            })
+                    }
                     OrderInstruction::LimitDay => {
-                        order.family() == Some(item.manifest.family) && order.matches_listing(item)
+                        order.reduction.is_none()
+                            && order.family() == Some(item.manifest.family)
+                            && order.matches_listing(item)
                     }
                     _ => false,
                 };
@@ -259,8 +276,7 @@ impl ClassScope {
                     supported
                         && journal.unconfirmed_replacement().is_none()
                         && order.list_submission().is_none()
-                        && order.release_submission().is_none()
-                        && order.reduction.is_none(),
+                        && order.release_submission().is_none(),
                     "working orders require single-contract recovery"
                 );
             }
@@ -7398,7 +7414,7 @@ mod tests {
         }
     }
 
-    fn replay_option(instrument: InstrumentId) -> OptionContract {
+    pub(super) fn replay_option(instrument: InstrumentId) -> OptionContract {
         use nautilus_model::{
             enums::{AssetClass, OptionKind, OptionPremiumStyle, SettlementType},
             types::{Price, Quantity},
@@ -7428,7 +7444,7 @@ mod tests {
             .unwrap()
     }
 
-    fn replay_future(instrument: InstrumentId) -> FuturesContract {
+    pub(super) fn replay_future(instrument: InstrumentId) -> FuturesContract {
         use nautilus_model::{
             enums::AssetClass,
             types::{Price, Quantity},

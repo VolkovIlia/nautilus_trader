@@ -12,7 +12,45 @@ use crate::{
     orders::{command_time_left, submission_time},
 };
 
+// Keep the native command intact for cancellation, journal identity and
+// synchronization. Only the broker preparation uses the resolved copy.
+struct IocExit {
+    command: Arc<SubmitOrder>,
+    entry: OrderAny,
+}
+
+impl IocExit {
+    fn resolve(
+        cache: &Cache,
+        client: ClientId,
+        account: AccountId,
+        cmd: &SubmitOrder,
+    ) -> anyhow::Result<Self> {
+        crate::order_list::check_unsubmitted(cache, client, cmd)?;
+        let cached = cache.try_order_owned(&cmd.client_order_id)?;
+        let mut command = cmd.clone();
+        let entry = resolve_class_target(&mut command, &cached, cache, client, account, &[])?
+            .context("missing IOC reduction entry")?;
+        // A netting identifier can be reused after a position is closed.
+        // Never apply a waiting exit to an entry opened after the command.
+        anyhow::ensure!(
+            entry.ts_last() <= cmd.ts_init,
+            "IOC reduction predates its entry"
+        );
+        anyhow::ensure!(
+            PreparedOrder::check_command(&command, cmd.instrument_id, clock())?
+                == OrderInstruction::LimitIoc,
+            "expected a standalone IOC reduction"
+        );
+        Ok(Self {
+            command: Arc::new(command),
+            entry,
+        })
+    }
+}
+
 struct Snapshot {
+    ioc_exit: Option<IocExit>,
     other: HashMap<InstrumentId, Decimal>,
     delivery_entry: Option<OrderAny>,
     peers: Vec<OrderAny>,
@@ -79,6 +117,7 @@ impl Snapshot {
             None
         };
         Ok(Self {
+            ioc_exit: None,
             other,
             delivery_entry,
             peers,
@@ -229,8 +268,17 @@ impl ListSync {
                     || prior.filled_qty().is_zero(),
                 "canceled FOK has executed quantity"
             );
-            check_waiting(&cache, client, &pending.next)?;
-            Snapshot::capture(&cache, client, account, &pending.next)
+            let mut snapshot = Snapshot::capture(&cache, client, account, &pending.next)?;
+            if pending.next.order_init.reduce_only {
+                anyhow::ensure!(
+                    snapshot.peers.is_empty(),
+                    "working order during IOC reduction"
+                );
+                snapshot.ioc_exit = Some(IocExit::resolve(&cache, client, account, &pending.next)?);
+            } else {
+                check_waiting(&cache, client, &pending.next)?;
+            }
+            Ok(snapshot)
         })();
         let _ = pending.reply.send(result);
         Ok(true)
@@ -494,14 +542,21 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
-        let independent = !list
-            && !self.scope.listings.is_empty()
-            && cmd.position_id.is_none()
-            && cmd.order_init.order_list_id.is_none()
-            && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)
-            && cmd.order_init.exec_algorithm_id.is_none()
-            && cmd.order_init.trigger_instrument_id.is_none()
-            && check_waiting(&cache, self.id, cmd).is_ok();
+        let ioc_exit = if self.derivative_mode == DerivativeMode::Ioc && cmd.order_init.reduce_only
+        {
+            Some(IocExit::resolve(&cache, self.id, self.account, cmd)?)
+        } else {
+            None
+        };
+        let independent = ioc_exit.is_some()
+            || !list
+                && !self.scope.listings.is_empty()
+                && cmd.position_id.is_none()
+                && cmd.order_init.order_list_id.is_none()
+                && matches!(cmd.order_init.order_side, OrderSide::Buy | OrderSide::Sell)
+                && cmd.order_init.exec_algorithm_id.is_none()
+                && cmd.order_init.trigger_instrument_id.is_none()
+                && check_waiting(&cache, self.id, cmd).is_ok();
 
         if self.derivative_mode == DerivativeMode::Day {
             anyhow::ensure!(
@@ -530,8 +585,15 @@ impl ClassExecutionClient {
         }
         let command = command?;
         let original = (!list && !independent).then(|| Arc::new(cmd.clone()));
-        let snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
+        let mut snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
         let (release_id, entry, command_at) = if list {
+            (None, None, cmd.ts_init)
+        } else if let Some(exit) = ioc_exit {
+            anyhow::ensure!(
+                snapshot.peers.is_empty(),
+                "working order during IOC reduction"
+            );
+            snapshot.ioc_exit = Some(exit);
             (None, None, cmd.ts_init)
         } else {
             let order = cache.try_order_owned(&cmd.client_order_id)?;
@@ -716,6 +778,19 @@ impl Batch {
         }
     }
 
+    async fn run_queued_leg(
+        &mut self,
+        owner: &mut SandboxOrderClient,
+        native: &Arc<SubmitOrder>,
+        mut snapshot: Snapshot,
+    ) -> bool {
+        let (cmd, entry) = match snapshot.ioc_exit.take() {
+            Some(exit) => (exit.command, Some(exit.entry)),
+            None => (Arc::clone(native), None),
+        };
+        Box::pin(self.run(owner, vec![cmd], snapshot, None, entry)).await
+    }
+
     async fn run_queue(
         &mut self,
         owner: &mut SandboxOrderClient,
@@ -723,8 +798,7 @@ impl Batch {
         mut prior: Arc<SubmitOrder>,
         snapshot: Snapshot,
     ) {
-        let mut success =
-            Box::pin(self.run(owner, vec![Arc::clone(&prior)], snapshot, None, None)).await;
+        let mut success = self.run_queued_leg(owner, &prior, snapshot).await;
 
         loop {
             let (next, active) = match next_order(&waiting, success) {
@@ -744,9 +818,7 @@ impl Batch {
                     .await
             };
             success = match until_cancel(self.active.as_deref(), refresh).await {
-                Ok(snapshot) => {
-                    Box::pin(self.run(owner, vec![Arc::clone(&next)], snapshot, None, None)).await
-                }
+                Ok(snapshot) => self.run_queued_leg(owner, &next, snapshot).await,
                 Err(e) => {
                     log::warn!("T-Bank class submission queue stopped before dispatch: {e:#}");
                     self.deny(
@@ -1015,6 +1087,387 @@ mod tests {
         );
         cache.add_order(order, None, Some(client), true).unwrap();
         Arc::new(cmd)
+    }
+
+    fn ioc_exit(
+        cache: &mut Cache,
+        instrument: &InstrumentAny,
+        client: ClientId,
+        account: AccountId,
+        side: OrderSide,
+        quantity: u64,
+    ) -> Arc<SubmitOrder> {
+        use nautilus_model::identifiers::TradeId;
+
+        let id = instrument.id();
+        cache.add_instrument(instrument.clone()).unwrap();
+        let mut entry = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(format!("ENTRY-{id}").as_str()))
+            .side(if side == OrderSide::Buy {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            })
+            .time_in_force(TimeInForce::Ioc)
+            .quantity(Quantity::from(2))
+            .price(Price::from("100.00"))
+            .build();
+        let target = nautilus_common::cache::netting_position_id(id, entry.strategy_id());
+        cache
+            .add_order(entry.clone(), Some(target), Some(client), false)
+            .unwrap();
+        let submitted = TestOrderEventStubs::submitted(&entry, account);
+        cache.update_order(&submitted).unwrap();
+        entry.apply(submitted).unwrap();
+        let venue = VenueOrderId::from(format!("V-{id}").as_str());
+        let accepted = TestOrderEventStubs::accepted(&entry, account, venue);
+        cache.update_order(&accepted).unwrap();
+        entry.apply(accepted).unwrap();
+        let fill = TestOrderEventStubs::filled(
+            &entry,
+            instrument,
+            Some(TradeId::from("T1")),
+            Some(target),
+            Some(Price::from("100.00")),
+            Some(Quantity::from(2)),
+            None,
+            Some(Money::from("0.01 RUB")),
+            Some(14.into()),
+            Some(account),
+        );
+        cache.update_order(&fill).unwrap();
+        cache
+            .add_position(&Position::new(instrument, fill.into()), OmsType::Netting)
+            .unwrap();
+        let exit = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(format!("EXIT-{id}").as_str()))
+            .side(side)
+            .time_in_force(TimeInForce::Ioc)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("100.00"))
+            .reduce_only(true)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &exit,
+            exit.trader_id(),
+            Some(client),
+            Some(target),
+            UUID4::new(),
+            clock(),
+        );
+        cache
+            .add_order(exit, Some(target), Some(client), false)
+            .unwrap();
+        Arc::new(cmd)
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy)]
+    #[case(OrderSide::Sell)]
+    fn contract_queue_ioc_exit_keeps_netting_target_across_restart(#[case] side: OrderSide) {
+        use crate::class_execution::tests::replay_future;
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let id = config.terms[0].instrument;
+        let cmd = ioc_exit(
+            &mut cache.borrow_mut(),
+            &InstrumentAny::FuturesContract(replay_future(id)),
+            client,
+            account,
+            side,
+            1,
+        );
+        let cache = cache.borrow();
+        let exit = IocExit::resolve(&cache, client, account, &cmd).unwrap();
+        assert_eq!(exit.entry.position_id(), cmd.position_id);
+        assert!(cmd.order_init.reduce_only && !exit.command.order_init.reduce_only);
+        assert!(exit.command.position_id.is_none());
+        let path = &config.reconciliation.journal_path;
+        let listings = &config.reconciliation.instruments;
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        let writer = journal
+            .queue_writer(QueueKind::DerivativeIoc, listings)
+            .unwrap();
+        let mut wrong = cmd.as_ref().clone();
+        wrong.ts_init = 1.into();
+        assert!(IocExit::resolve(&cache, client, account, &wrong).is_err());
+        wrong.ts_init = cmd.ts_init;
+        wrong.position_id = Some(PositionId::from("FOREIGN"));
+        assert!(IocExit::resolve(&cache, client, account, &wrong).is_err());
+        assert!(writer.retain(client, &wrong).is_err());
+        wrong.position_id = None;
+        assert!(writer.retain(client, &wrong).is_err());
+        writer.retain(client, &cmd).unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        let receipts = journal.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 1);
+        receipts[0]
+            .verify_native(&cache, client, cmd.trader_id, listings)
+            .unwrap();
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &listings[0],
+            &config.terms[0],
+            side,
+            OrderInstruction::LimitIoc,
+            Decimal::ONE,
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        intent.initial_submission_event(&exit.command, account, None, 12.into());
+        if side == OrderSide::Buy {
+            intent.short_strategy = Some(cmd.strategy_id);
+        }
+        assert!(journal.admit_submit(intent.clone()).is_err());
+        intent.reduction = Some((cmd.strategy_id, cmd.position_id.unwrap()));
+        journal.admit_submit(intent).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        assert!(journal.undispatched_queue().unwrap().is_empty());
+        verify_class_reductions(&cache, &journal, cmd.trader_id, client, account).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::canceled(false, false, 0)]
+    #[case::partial(false, false, 1)]
+    #[case::covered(false, false, 2)]
+    #[case::oversized(true, false, 0)]
+    #[case::expired(false, true, 0)]
+    #[tokio::test]
+    async fn contract_queue_ioc_exit_refreshes_option_after_futures_cover(
+        #[case] oversized: bool,
+        #[case] expired: bool,
+        #[case] covered: u64,
+    ) {
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        drop(adapter);
+        let future = config.terms[0].instrument;
+        let id = InstrumentId::from("OPT.MOEX");
+        let (mut option, mut dated) = crate::orders::tests::fixture();
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = id;
+        option.manifest.mapping.lot_size = 1;
+        option.manifest.mapping.uid = "option".into();
+        option.manifest.position_uid = "option-position".into();
+        option.terms_id = "premium".into();
+        dated.money.lot_size = Decimal::ONE;
+        dated.instrument = id;
+        dated.id = option.terms_id.clone();
+        config.reconciliation.instruments.push(option);
+        config.terms.push(dated);
+        config.max_age_ns = 30_000_000_000;
+        let prior = ioc_exit(
+            &mut cache.borrow_mut(),
+            &InstrumentAny::FuturesContract(replay_future(future)),
+            client,
+            account,
+            OrderSide::Buy,
+            2,
+        );
+        let next = ioc_exit(
+            &mut cache.borrow_mut(),
+            &InstrumentAny::OptionContract(replay_option(id)),
+            client,
+            account,
+            OrderSide::Sell,
+            if oversized { 3 } else { 2 },
+        );
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        profile.strategy_id = prior.strategy_id;
+        profile.limits.insert(id, profile.limits[&future].clone());
+        let risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::from([(future, 10)]),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let adapter = ClassExecutionClient::new(
+            client,
+            prior.trader_id,
+            CacheView::new(Rc::clone(&cache)),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap()
+        .with_order_policy(None, Some(risk), DerivativeMode::Ioc, true, None)
+        .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let _command = reserve_command(&adapter.commands).unwrap();
+        let (waiting, _active) = adapter.submission_queue.start(&prior).unwrap();
+        let result = adapter.submit_order(next.as_ref().clone());
+        if oversized {
+            assert!(result.is_err());
+            assert!(next_order(&waiting, true).unwrap().is_none());
+            return;
+        }
+        result.unwrap();
+        let (next, _permit) = next_order(&waiting, true).unwrap().unwrap();
+        let mut first = cache
+            .borrow()
+            .try_order_owned(&prior.client_order_id)
+            .unwrap();
+        let venue = VenueOrderId::from("IOC-FIRST");
+        let submitted = TestOrderEventStubs::submitted(&first, account);
+        first.apply(submitted.clone()).unwrap();
+        cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&first, account, venue);
+        first.apply(accepted.clone()).unwrap();
+        cache.borrow_mut().update_order(&accepted).unwrap();
+        let position = prior.position_id.unwrap();
+        let (reply, mut receiver) = tokio::sync::oneshot::channel();
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+            prior,
+            next: Arc::clone(&next),
+            reply,
+        });
+        assert!(
+            adapter
+                .list_sync
+                .answer(&adapter.cache, client, account)
+                .unwrap()
+        );
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        if expired {
+            use nautilus_model::{data::InstrumentClose, enums::InstrumentCloseType};
+
+            let close = InstrumentClose::new(
+                id,
+                Price::from("0.00"),
+                InstrumentCloseType::ContractExpired,
+                1010.into(),
+                1020.into(),
+            );
+            cache
+                .borrow_mut()
+                .update_position_from_instrument_close(next.position_id.unwrap(), close)
+                .unwrap();
+        }
+
+        if covered > 0 {
+            use nautilus_model::identifiers::TradeId;
+
+            let fill = TestOrderEventStubs::filled(
+                &first,
+                &InstrumentAny::FuturesContract(replay_future(future)),
+                Some(TradeId::from("COVER")),
+                Some(position),
+                Some(Price::from("100.00")),
+                Some(Quantity::from(covered)),
+                None,
+                Some(Money::from("0.01 RUB")),
+                Some(25.into()),
+                Some(account),
+            );
+            first.apply(fill.clone()).unwrap();
+            cache.borrow_mut().update_order(&fill).unwrap();
+            cache
+                .borrow_mut()
+                .update_position_from_fill(position, &fill.into())
+                .unwrap();
+        }
+
+        if covered == 1 {
+            assert!(
+                adapter
+                    .list_sync
+                    .answer(&adapter.cache, client, account)
+                    .unwrap()
+            );
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
+        if covered < 2 {
+            let canceled = TestOrderEventStubs::canceled(&first, account, Some(venue));
+            cache.borrow_mut().update_order(&canceled).unwrap();
+        }
+        assert!(
+            adapter
+                .list_sync
+                .answer(&adapter.cache, client, account)
+                .unwrap()
+        );
+        let result = receiver.try_recv().unwrap();
+        if expired {
+            assert!(result.is_err());
+            assert!(
+                adapter
+                    .owner()
+                    .unwrap()
+                    .try_lock()
+                    .unwrap()
+                    .journal()
+                    .requests()
+                    .is_empty()
+            );
+            return;
+        }
+        let snapshot = result.unwrap();
+        assert_eq!(snapshot.units, Decimal::TWO);
+        assert_eq!(
+            snapshot.other[&future],
+            Decimal::from(covered) - Decimal::TWO
+        );
+        let exit = snapshot.ioc_exit.unwrap();
+        assert_eq!(exit.entry.position_id(), next.position_id);
+        assert_eq!(exit.command.command_id, next.command_id);
+        assert!(!exit.command.order_init.reduce_only);
+        assert!(next.order_init.reduce_only);
+        let mut intent = PreparedOrder::prepare(
+            "account",
+            next.command_id,
+            next.client_order_id,
+            &config.reconciliation.instruments[1],
+            &config.terms[1],
+            OrderSide::Sell,
+            OrderInstruction::LimitIoc,
+            Decimal::TWO,
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        intent.reduction = Some((next.strategy_id, next.position_id.unwrap()));
+        intent.initial_submission_event(&exit.command, account, None, 12.into());
+        let scope = adapter.scope.clone();
+        drop(_command);
+        drop(adapter);
+        let path = &config.reconciliation.journal_path;
+        let mut journal = OrderJournal::reopen(path, "account").unwrap();
+        journal.admit_submit(intent).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(path, "account").unwrap();
+        scope.check_contract_pending(&journal).unwrap();
+        assert_eq!(journal.pending(), vec![next.command_id]);
+        verify_class_reductions(&cache.borrow(), &journal, next.trader_id, client, account)
+            .unwrap();
     }
 
     #[rstest::rstest]

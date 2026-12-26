@@ -4627,6 +4627,18 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
+A sandbox IOC burst can include reduce-only limit orders on distinct
+contracts. In Rust and Python, submit each exit with its native netting
+position ID. A strategy may sell its long future or premium option and
+buy back its short future. The client verifies the original opening order,
+the position owner and the remaining quantity on the node thread. It
+repeats these checks after the preceding order reaches a terminal state
+and compares the opening fill against broker reports before dispatch.
+The durable queue keeps the original target and reduce-only flag. If the
+position expires while waiting, the exit cannot proceed. An unconfirmed
+dispatch stops the queue until reconciliation. The adapter enforces the
+reduction locally because the broker receives a regular IOC limit.
+
 For sandbox derivative IOC orders the client queries the original request
 after submission. A terminal response can echo an improved execution price
 instead of the submitted limit. The echo must match the executed RUB total
