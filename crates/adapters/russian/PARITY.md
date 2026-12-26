@@ -5793,6 +5793,26 @@ reports the executed quantity and a canceled status. Missing limit duration
 or price blocks the selected report. These queries leave the journal and
 positions unchanged and grant no trading authority.
 
+To diagnose incomplete broker terms on a quiet production account, call
+`TBankProductionExecutionConfig::derivative_order_coverage` with the node
+stopped. The equivalent Python method returns `TBankOpeningOrderCoverage`.
+The default selection covers executions after the opening.
+
+```python
+coverage = await execution.derivative_order_coverage(include_opening=True)
+if not coverage.is_complete:
+    print(len(coverage.missing_time_in_force), len(coverage.missing_limit_price))
+for report in coverage.reports:
+    print(report.instrument_id, report.order_status, report.filled_qty)
+```
+
+The two lists contain venue order IDs and can overlap. Only orders with
+complete terms appear in `reports`. Account reconciliation covers the full
+inventory before filtering. The method reads current broker evidence and
+leaves the journal unchanged. A conflicting execution, changed listing or
+invalid price still fails the query. The standard status methods continue
+to require complete terms for every selected order.
+
 For opening orders alone, use the same Rust and Python methods as for cash
 accounts, `opening_order_status_report` and `opening_order_status_reports`.
 Queries require a verified opening and leave the journal unchanged.

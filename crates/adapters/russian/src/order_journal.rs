@@ -53,7 +53,7 @@ use crate::{
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
 
-/// Terminal orders from the verified opening history, excluding local submissions.
+/// Terminal orders from verified broker history, excluding local submissions.
 /// A limit order missing both terms appears in both lists and never in reports.
 #[derive(Debug, Default)]
 pub struct OpeningOrderCoverage {
@@ -67,6 +67,43 @@ impl OpeningOrderCoverage {
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.missing_time_in_force.is_empty() && self.missing_limit_price.is_empty()
+    }
+
+    pub(crate) fn record(&mut self, venue: VenueOrderId, evidence: OpeningOrderEvidence) {
+        match evidence {
+            OpeningOrderEvidence::Complete(report) => self.reports.push(*report),
+            OpeningOrderEvidence::Incomplete {
+                missing_time_in_force,
+                missing_limit_price,
+            } => {
+                if missing_time_in_force {
+                    self.missing_time_in_force.push(venue);
+                }
+
+                if missing_limit_price {
+                    self.missing_limit_price.push(venue);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn sort(&mut self) {
+        self.reports
+            .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
+        self.missing_time_in_force.sort_unstable();
+        self.missing_limit_price.sort_unstable();
+    }
+
+    pub(crate) fn into_reports(self) -> anyhow::Result<Vec<OrderStatusReport>> {
+        anyhow::ensure!(
+            self.missing_time_in_force.is_empty(),
+            "opening order time in force unavailable or inconsistent"
+        );
+        anyhow::ensure!(
+            self.missing_limit_price.is_empty(),
+            "opening limit unavailable"
+        );
+        Ok(self.reports)
     }
 }
 
@@ -1814,15 +1851,7 @@ impl OrderJournal {
             return Ok(reports);
         }
         let coverage = self.retained_opening_order_coverage(cmd, instruments)?;
-        anyhow::ensure!(
-            coverage.missing_time_in_force.is_empty(),
-            "opening order time in force unavailable or inconsistent"
-        );
-        anyhow::ensure!(
-            coverage.missing_limit_price.is_empty(),
-            "opening limit unavailable"
-        );
-        reports.extend(coverage.reports);
+        reports.extend(coverage.into_reports()?);
         reports
             .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
         Ok(reports)
@@ -1884,27 +1913,12 @@ impl OrderJournal {
                 .get(&execution.operation_id)
                 .context("missing opening order")?;
 
-            match terms.report_evidence(account, execution, order, item, at)? {
-                OpeningOrderEvidence::Complete(report) => coverage.reports.push(*report),
-                OpeningOrderEvidence::Incomplete {
-                    missing_time_in_force,
-                    missing_limit_price,
-                } => {
-                    if missing_time_in_force {
-                        coverage.missing_time_in_force.push(order.venue_order_id);
-                    }
-
-                    if missing_limit_price {
-                        coverage.missing_limit_price.push(order.venue_order_id);
-                    }
-                }
-            }
+            coverage.record(
+                order.venue_order_id,
+                terms.report_evidence(account, execution, order, item, at)?,
+            );
         }
-        coverage
-            .reports
-            .sort_unstable_by_key(|row| (row.ts_accepted, row.instrument_id, row.venue_order_id));
-        coverage.missing_time_in_force.sort_unstable();
-        coverage.missing_limit_price.sort_unstable();
+        coverage.sort();
         Ok(coverage)
     }
 

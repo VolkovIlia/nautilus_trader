@@ -5,7 +5,8 @@ use nautilus_model::enums::OrderStatus;
 
 use super::*;
 use crate::{
-    history_recovery::{self, ReconciledSpotHistory},
+    history_recovery::{self, OpeningOrderEvidence, ReconciledSpotHistory},
+    order_journal::OpeningOrderCoverage,
     production_cash::{ProductionCashAudit, ProductionMarginAudit},
     tbank::Environment,
 };
@@ -204,6 +205,18 @@ impl ReconciledSpotHistory {
         cmd: &GenerateOrderStatusReports,
         venue: Option<VenueOrderId>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.observed_order_coverage(current, instruments, account, (cmd, venue), None)?
+            .into_reports()
+    }
+
+    pub(crate) fn observed_order_coverage(
+        &self,
+        current: &Self,
+        instruments: &[VerifiedInstrument],
+        account: AccountId,
+        (cmd, venue): (&GenerateOrderStatusReports, Option<VenueOrderId>),
+        opening: Option<(UnixNanos, &HashSet<&str>)>,
+    ) -> anyhow::Result<OpeningOrderCoverage> {
         anyhow::ensure!(
             Environment::Production.account_id(&self.account)? == account,
             "derivative order account mismatch"
@@ -211,12 +224,10 @@ impl ReconciledSpotHistory {
         let later = self.observer_new_orders(current)?;
         // The broker may omit the terminal cancellation time. Use the same
         // observation timestamp for every newly confirmed terminal order.
-        if cmd.start.is_some_and(|at| current.as_of < at)
-            || cmd.end.is_some_and(|at| current.as_of > at)
-        {
-            return Ok(Vec::new());
-        }
-        let mut new_reports = Vec::new();
+        let include_later = cmd.start.is_none_or(|at| current.as_of >= at)
+            && cmd.end.is_none_or(|at| current.as_of <= at);
+        let mut coverage = OpeningOrderCoverage::default();
+        let mut selected = 0;
 
         for execution in &current.executions {
             if cmd
@@ -230,16 +241,29 @@ impl ReconciledSpotHistory {
                 .get(&execution.operation_id)
                 .context("missing verified derivative order")?;
 
-            if venue.is_some_and(|id| id != order.venue_order_id)
-                || !later.contains(&order.venue_order_id)
-            {
+            if venue.is_some_and(|id| id != order.venue_order_id) {
                 continue;
             }
+            let external = later.contains(&order.venue_order_id);
+            let observed = if external && include_later {
+                current.as_of
+            } else if let Some((at, ids)) = opening
+                && ids.contains(execution.operation_id.as_str())
+            {
+                anyhow::ensure!(
+                    !external && order.placed_at <= at && at <= current.as_of,
+                    "invalid opening observation interval"
+                );
+                selected += 1;
+                at
+            } else {
+                continue;
+            };
             let terms = execution
                 .opening
                 .as_ref()
                 .context("missing verified order terms")?;
-            let mut report = terms.report(
+            let mut evidence = terms.report_evidence(
                 account,
                 execution,
                 order,
@@ -249,10 +273,21 @@ impl ReconciledSpotHistory {
                     .context("unverified derivative order instrument")?,
                 current.as_of,
             )?;
-            report.client_order_id = None;
-            new_reports.push(report);
+
+            if let OpeningOrderEvidence::Complete(report) = &mut evidence {
+                report.ts_last = observed;
+                if external {
+                    report.client_order_id = None;
+                }
+            }
+            coverage.record(order.venue_order_id, evidence);
         }
-        Ok(new_reports)
+        anyhow::ensure!(
+            opening.is_none_or(|(_, ids)| selected == ids.len()),
+            "incomplete opening order coverage"
+        );
+        coverage.sort();
+        Ok(coverage)
     }
 
     // A cached cancellation has already been confirmed against the broker and

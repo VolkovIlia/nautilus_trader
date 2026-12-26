@@ -963,6 +963,14 @@ class TBankProductionExecutionClientConfig:
         client_order_id: model.ClientOrderId | None = None,
         instrument_id: model.InstrumentId | None = None,
     ) -> typing.Awaitable[model.OrderStatusReport]: ...
+    def derivative_order_coverage(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        *,
+        include_opening: bool = False,
+    ) -> typing.Awaitable[TBankOpeningOrderCoverage]: ...
     def derivative_order_status_reports(
         self,
         instrument_id: model.InstrumentId | None = None,

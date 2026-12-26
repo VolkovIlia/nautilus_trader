@@ -3368,7 +3368,7 @@ fn verify_tbank_sandbox_instrument<'py>(
     })
 }
 
-/// Native opening reports and venue identifiers with missing limit terms.
+/// Native broker history reports and venue identifiers with missing limit terms.
 /// Orders missing both terms appear in both identifier lists.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -5591,6 +5591,29 @@ impl PyTBankProductionExecutionClientConfig {
             config
                 .derivative_order_status_report(&cmd)
                 .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Reconcile terminal derivative orders and identify missing time in force or limit price.
+    /// Requires a quiet production account and a stopped node.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankOpeningOrderCoverage]", imports = ("typing",)))]
+    fn derivative_order_coverage<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        include_opening: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .derivative_order_coverage(&cmd, include_opening)
+                .await
+                .map(|inner| PyTBankOpeningOrderCoverage { inner })
                 .map_err(to_pyruntime_err)
         })
     }

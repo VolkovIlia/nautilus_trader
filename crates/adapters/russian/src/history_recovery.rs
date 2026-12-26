@@ -3110,6 +3110,68 @@ mod tests {
         assert!(scope.replay(end, rows).is_err());
     }
 
+    fn check_mixed_order_coverage(
+        scope: &ContractHistory<'_>,
+        baseline: &ReconciledSpotHistory,
+        history: &ReconciledSpotHistory,
+        mut opening_state: Value,
+        later_state: &Value,
+    ) {
+        let mut current = history.clone();
+        let item = &scope.instruments[0];
+        let currency = opening_state["stages"][0]["price"]["currency"].clone();
+        opening_state["initialSecurityPrice"] = json!({"currency":currency,"units":"11"});
+        opening_state["timeInForce"] = json!("TIME_IN_FORCE_DAY");
+
+        for execution in &mut current.executions {
+            let state = if execution.operation_id == "buy" {
+                &opening_state
+            } else {
+                later_state
+            };
+            execution
+                .confirm_opening(&current.orders[&execution.operation_id], item, state)
+                .unwrap();
+        }
+        let mut cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            current.as_of,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let ids = HashSet::from(["buy"]);
+        let read = |current: &ReconciledSpotHistory, cmd: &GenerateOrderStatusReports| {
+            baseline.observed_order_coverage(
+                current,
+                scope.instruments,
+                scope.account,
+                (cmd, None),
+                Some((baseline.as_of, &ids)),
+            )
+        };
+        let coverage = read(&current, &cmd).unwrap();
+        let later = VenueOrderId::from("additional");
+        assert_eq!(coverage.missing_limit_price, [later]);
+        assert_eq!(coverage.missing_time_in_force, [later]);
+        assert_eq!(coverage.reports.len(), 1);
+        let report = &coverage.reports[0];
+        assert_eq!(report.client_order_id, Some(ClientOrderId::from("request")));
+        assert_eq!(report.ts_last, baseline.as_of);
+        assert_eq!(report.ts_init, current.as_of);
+        assert!(coverage.into_reports().is_err());
+
+        cmd.end = Some(baseline.as_of);
+        let opening = read(&current, &cmd).unwrap();
+        assert!(opening.is_complete());
+        assert_eq!(opening.reports.len(), 1);
+        current.orders.get_mut("additional").unwrap().placed_at = baseline.as_of;
+        assert!(read(&current, &cmd).is_err());
+    }
+
     fn check_observer_fill_extension(
         scope: &ContractHistory<'_>,
         history: &ReconciledSpotHistory,
@@ -3163,15 +3225,19 @@ mod tests {
         fee["date"] = json!(at);
         fee["parentOperationId"] = json!("additional");
         operations.extend([buy.clone(), fee]);
+        let opening_state = order.clone();
         order["orderId"] = json!("additional");
         order["orderRequestId"] = json!("later-request");
         order["orderDate"] = json!("2026-01-02T10:59:59Z");
         order["stages"][0]["tradeId"] = json!("later");
         order["stages"][0]["executionTime"] = json!(at);
         let mut next = scope.replay(history.as_of, operations).unwrap();
-        let placed = scope.verify(&next.executions[0], &buy, order).unwrap();
+        let placed = scope
+            .verify(&next.executions[0], &buy, order.clone())
+            .unwrap();
         next.orders.clone_from(&history.orders);
         next.orders.insert("additional".into(), placed);
+        check_mixed_order_coverage(scope, baseline, &next, opening_state, &order);
         let mut facts = next
             .opening_execution_facts(scope.account, scope.instruments)
             .unwrap();
@@ -3218,12 +3284,20 @@ mod tests {
     fn check_missing_opening_terms(
         scope: &ContractHistory<'_>,
         state: &Value,
+        rows: &[Value],
         end: UnixNanos,
         capture: impl Fn(&Value) -> ReconciledSpotHistory,
     ) {
         use crate::order_journal::OrderJournal;
 
         let id = scope.instruments[0].manifest.mapping.instrument;
+
+        let funded_at =
+            try_datetime_to_unix_nanos("2026-01-02T09:30:00Z".parse().unwrap()).unwrap();
+        let funded = scope
+            .replay(funded_at, vec![rows[0].clone(), rows[3].clone()])
+            .unwrap();
+        funded.verify_transfer_opening().unwrap();
 
         for (missing_tif, missing_price) in
             [(true, false), (false, true), (true, true), (false, false)]
@@ -3244,7 +3318,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("opening.journal");
             let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
-            journal.retain_rest_spot_baseline(history).unwrap();
+            journal.retain_rest_spot_baseline(history.clone()).unwrap();
             drop(journal);
             let original = std::fs::read(&path).unwrap();
             let mut query = GenerateOrderStatusReports::new(
@@ -3283,6 +3357,46 @@ mod tests {
                 .is_ok(),
                 complete
             );
+            let opening = HashSet::from(["buy"]);
+            let observe =
+                |prior: &ReconciledSpotHistory, cmd: &GenerateOrderStatusReports, include: bool| {
+                    prior.observed_order_coverage(
+                        &history,
+                        scope.instruments,
+                        scope.account,
+                        (cmd, None),
+                        include.then_some((end, &opening)),
+                    )
+                };
+
+            for (prior, include) in [(&history, true), (&funded, false)] {
+                let fresh = observe(prior, &query, include).unwrap();
+                assert_eq!(fresh.missing_time_in_force, coverage.missing_time_in_force);
+                assert_eq!(fresh.missing_limit_price, coverage.missing_limit_price);
+                assert_eq!(fresh.reports.len(), coverage.reports.len());
+                if complete {
+                    let report = &fresh.reports[0];
+                    assert_eq!(report.client_order_id.is_some(), include);
+                    assert_eq!(report.venue_order_id, venue);
+                    assert_eq!(report.ts_last, end);
+                    assert_eq!(report.time_in_force, TimeInForce::Ioc);
+                    assert_eq!(report.order_status, OrderStatus::Canceled);
+                }
+                assert_eq!(fresh.into_reports().is_ok(), complete);
+            }
+            assert!(observe(&funded, &query, true).is_err());
+            assert_eq!(
+                funded
+                    .subsequent_order_reports(
+                        &history,
+                        scope.instruments,
+                        scope.account,
+                        &query,
+                        None
+                    )
+                    .is_ok(),
+                complete
+            );
             let mut wrong = scope.instruments[0].clone();
             wrong.manifest.mapping.uid.push('2');
             assert!(read(&query, &[wrong]).is_err());
@@ -3294,6 +3408,8 @@ mod tests {
             }
             query.start = None;
             query.end = Some((end.as_u64() - 1).into());
+            let later = observe(&funded, &query, false).unwrap();
+            assert!(later.is_complete() && later.reports.is_empty());
             let excluded = read(&query, scope.instruments).unwrap();
             assert!(excluded.is_complete() && excluded.reports.is_empty());
             assert_eq!(std::fs::read(&path).unwrap(), original);
@@ -3414,7 +3530,7 @@ mod tests {
             history
         };
         let history = capture(&state);
-        check_missing_opening_terms(scope, &state, end, capture);
+        check_missing_opening_terms(scope, &state, &rows, end, capture);
         let mut inconsistent = history.clone();
         inconsistent.executions[0]
             .opening

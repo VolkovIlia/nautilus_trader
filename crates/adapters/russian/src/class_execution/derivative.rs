@@ -1526,6 +1526,38 @@ impl TBankProductionExecutionConfig {
         .context("derivative order observation timed out")?
     }
 
+    /// Reconcile terminal orders and identify missing broker terms without inventing reports.
+    /// Requires a quiet production account and a stopped node. Opening orders retain
+    /// their original observation time. Later external orders have no local client ID.
+    ///
+    /// # Errors
+    /// Returns an error if the query, listing, account or execution history cannot be verified.
+    pub async fn derivative_order_coverage(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        include_opening: bool,
+    ) -> anyhow::Result<crate::order_journal::OpeningOrderCoverage> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+
+        if let Some(id) = cmd.instrument_id {
+            scope.listing(id)?;
+        }
+        let journal = owner.journal();
+        let (at, ids) = journal.opening_order_scope(cmd)?;
+        let prior = journal
+            .rest_spot_baseline()
+            .context("missing verified opening")?;
+        let (scope, current, _) = scope.observer_report_snapshot(&owner, None).await?;
+        prior.observed_order_coverage(
+            &current,
+            scope.instruments(),
+            owner.account_id()?,
+            (cmd, None),
+            include_opening.then_some((at, &ids)),
+        )
+    }
+
     /// Query terminal derivative orders with executions since the verified opening.
     /// Requires a quiet account and an unlocked observer journal.
     ///
