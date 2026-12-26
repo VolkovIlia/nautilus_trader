@@ -4739,9 +4739,12 @@ submissions and replacements require a profile even after restart. A pending
 cancel continues to count until a terminal observation. Cancellation and
 reconciliation remain available. On replay, the journal checks the original
 strategy of each working peer and counts unfilled lots per contract. Direct
-submissions require an exact projected change. A list can also reserve its
-undispatched members. The head retains their identities but not their sizes,
-so replay checks a lower bound of one lot per retained member.
+submissions require an exact projected change. For each list submission the
+journal adds the native quantities of all remaining members from the original
+`ListAdmission` record. It checks whole lots, individual order limits and the
+exact aggregate projection. Replacements exclude the undispatched tail.
+Older lists without admission receipts retain only identities in the head,
+so replay checks a lower bound of one lot per retained member for those lists.
 
 Sandbox futures and options require a netting strategy from the first order.
 Even without an explicit target, each open position on the selected contract

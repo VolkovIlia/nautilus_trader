@@ -7026,6 +7026,152 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn derivative_admission_list_quantities_survive_restart(#[values(false, true)] future: bool) {
+        use nautilus_model::{financial::QuoteConvention, identifiers::ClientId};
+        use rust_decimal::Decimal;
+
+        use crate::{
+            order_list,
+            orders::{BrokerOrderStatus, tests::fixture},
+            production_risk::{ProductionDerivativeRisk, tests::setup},
+            provider::InstrumentFamily,
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = if future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let (mut profile, _, at) = setup();
+        verified.observed_at = at;
+        let client = ClientId::from("TBANK");
+        let (cache, list) = order_list::tests::cash_pair(client, terms.instrument);
+        let legs = order_list::list_commands(
+            &cache,
+            Environment::Sandbox,
+            client,
+            list.trader_id,
+            terms.instrument,
+            &list,
+        )
+        .unwrap();
+        profile.strategy_id = list.strategy_id;
+        profile
+            .limits
+            .get_mut(&terms.instrument)
+            .unwrap()
+            .max_position_units = 50;
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.jsonl");
+        let journal = OrderJournal::create(&path, "account").unwrap();
+        journal
+            .retain_list_admission(&cache, client, &legs, &verified)
+            .unwrap();
+        drop(journal);
+
+        for (index, cmd) in legs.iter().enumerate() {
+            let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+            let mut order = PreparedOrder::prepare(
+                "account",
+                cmd.command_id,
+                cmd.client_order_id,
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                20.into(),
+                Some(Decimal::new(10025, 2)),
+                at,
+                100,
+            )
+            .unwrap();
+            order.initial_submission_event(
+                cmd,
+                Environment::Sandbox.account_id("account").unwrap(),
+                None,
+                at,
+            );
+
+            if index == 0 {
+                order_list::retain_tail(&mut order, &[Arc::new(legs[1].clone())]);
+            }
+            let proof = |projected| {
+                DerivativeAdmission::new(
+                    &risk,
+                    &order,
+                    DerivativeFunding {
+                        held: 0,
+                        projected,
+                        debit: Decimal::new(90, 9),
+                        queue_debit: Decimal::ZERO,
+                        remaining: Decimal::new(10, 9),
+                        adjusted_equity_nanos: 902,
+                        fees_nanos: 1,
+                    },
+                    at,
+                )
+                .unwrap()
+            };
+            let before = std::fs::read(&path).unwrap();
+
+            for projected in [30, 50] {
+                assert!(
+                    journal
+                        .admit_derivative(order.clone(), proof(projected))
+                        .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            journal.admit_derivative(order.clone(), proof(40)).unwrap();
+            // Simulate a crash before the broker observation. A canonical
+            // record with an altered projection must fail on read as well.
+            let original = std::fs::read_to_string(&path).unwrap();
+            let copy = dir.path().join("changed.jsonl");
+            let (prefix, submit) = original.trim_end().rsplit_once('\n').unwrap();
+            let changed = submit.replace(r#""projected":40"#, r#""projected":50"#);
+            assert_ne!(changed, submit);
+            std::fs::write(&copy, format!("{prefix}\n{changed}\n")).unwrap();
+            let error = OrderJournal::reopen(&copy, "account").unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("derivative admission differs from working exposure")
+            );
+
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: order.request_id(),
+                    venue_order_id: format!("venue-{index}"),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: Vec::new(),
+                    observed_at: at,
+                    order_date: Some(at),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            OrderJournal::reopen(&path, "account")
+                .unwrap()
+                .pending()
+                .len(),
+            2
+        );
+    }
+
+    #[rstest::rstest]
     #[case::future(false, true)]
     #[case::option(false, false)]
     #[case::future_list(true, true)]

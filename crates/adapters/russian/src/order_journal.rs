@@ -3635,6 +3635,37 @@ impl OrderJournal {
             .any(|id| self.requires_derivative_admission(id))
     }
 
+    // ListAdmission records the original native quantities. The first Submit
+    // stores only identities, and later submissions have no list_tail at all.
+    fn derivative_list_tail(&self, order: &PreparedOrder) -> anyhow::Result<Option<Vec<Quantity>>> {
+        let Some((list, _)) = order.list_submission() else {
+            return Ok(None);
+        };
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let Some(group) = writer.lists.get(&list) else {
+            return Ok(None);
+        };
+        let mut pending = group.ids.iter().skip(group.dispatched);
+        anyhow::ensure!(
+            pending.next() == Some(&order.client_order_id()),
+            "out-of-order derivative list dispatch"
+        );
+        let mut tail = Vec::with_capacity(pending.len());
+
+        for id in pending {
+            let member = writer
+                .queued
+                .get(id)
+                .and_then(|row| row.direct)
+                .context("missing derivative list member terms")?;
+            tail.push(member.quantity);
+        }
+        Ok(Some(tail))
+    }
+
     // Only the predecessor is released. Include every unfilled peer lot
     // when checking the original projection during journal replay.
     fn verify_derivative_exposure(
@@ -3693,7 +3724,12 @@ impl OrderJournal {
                 .checked_add(peer.native_units(leaves)?)
                 .context("working derivative quantity overflow")?;
         }
-        admission.verify_working_exposure(order, units, latest)
+        let tail = if target.is_none() {
+            self.derivative_list_tail(order)?
+        } else {
+            None
+        };
+        admission.verify_working_exposure(order, units, latest, tail.as_deref())
     }
 
     pub(crate) fn admit_derivative_replace(

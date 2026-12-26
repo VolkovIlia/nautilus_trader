@@ -1,7 +1,7 @@
 //! Operator limits shared by sandbox execution and production derivative previews.
 
 use nautilus_core::UUID4;
-use nautilus_model::{enums::OrderSide, events::OrderSubmitted};
+use nautilus_model::{enums::OrderSide, events::OrderSubmitted, types::Quantity};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -409,21 +409,47 @@ impl DerivativeAdmission {
     pub(crate) fn verify_working_exposure(
         &self,
         order: &PreparedOrder,
-        units: i64,
+        mut units: i64,
         observed_at: UnixNanos,
+        tail: Option<&[Quantity]>,
     ) -> anyhow::Result<()> {
-        // An initial list decision also funds the legs still awaiting dispatch.
-        // A replacement never carries that tail, even for a list member.
         let projected = self.funding.projected.abs_diff(self.funding.held);
-        let tail_lots = i64::try_from(order.list_tail.len())?;
-        let minimum = units
-            .checked_add(order.native_units(tail_lots)?)
-            .context("derivative list exposure overflow")?;
-        let working = u64::try_from(minimum)?;
+
+        let legacy_list = tail.is_none()
+            && order.list_submission().is_some()
+            && self.replacement_target.is_none();
+
+        if let Some(quantities) = tail {
+            let lot = order.native_units(1)?;
+
+            for quantity in quantities {
+                let value = quantity.as_decimal();
+                anyhow::ensure!(value.is_integer(), "fractional derivative list quantity");
+                let member = i64::try_from(value)?;
+                anyhow::ensure!(
+                    member > 0 && member % lot == 0,
+                    "invalid derivative list lot"
+                );
+                self.risk.check_position(
+                    order.instrument(),
+                    u64::try_from(member)?,
+                    self.funding.projected,
+                )?;
+                units = units
+                    .checked_add(member)
+                    .context("derivative list exposure overflow")?;
+            }
+        } else if legacy_list {
+            // Older journals without admission receipts only identify the tail.
+            let minimum = order.native_units(i64::try_from(order.list_tail.len())?)?;
+            units = units
+                .checked_add(minimum)
+                .context("derivative list exposure overflow")?;
+        }
+        let working = u64::try_from(units)?;
         anyhow::ensure!(
             self.checked_at >= observed_at
-                && (projected == working
-                    || (order.list_submission().is_some() && projected > working)),
+                && (projected == working || (legacy_list && projected > working)),
             "derivative admission differs from working exposure"
         );
         Ok(())
