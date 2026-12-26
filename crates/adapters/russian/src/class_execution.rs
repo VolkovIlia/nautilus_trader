@@ -4434,6 +4434,14 @@ impl ClassPublication {
         )
     }
 
+    fn needs_acceptance(&self) -> bool {
+        match self {
+            Self::Submit(..) => true,
+            Self::Query(_, order) => order.status() == OrderStatus::Submitted,
+            Self::Existing(_) | Self::Cancel(_) => false,
+        }
+    }
+
     fn publish_partial(
         &self,
         journal: &crate::order_journal::OrderJournal,
@@ -4443,16 +4451,14 @@ impl ClassPublication {
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<()> {
         let request = self.request();
-        let needs_acceptance = match self {
-            Self::Submit(..) => true,
-            Self::Query(_, order) => order.status() == OrderStatus::Submitted,
-            Self::Existing(_) | Self::Cancel(_) => false,
-        };
-
         // A sparse status can acknowledge the submission, but cannot supply
         // trades. A complete prefix still requires the retained price terms.
         if !journal.has_complete_execution_prefix(request)? {
-            if needs_acceptance {
+            if let Self::Query(_, order) = self {
+                crate::recovery::verify_order_report_identity(order, order.trader_id(), &report)?;
+            }
+
+            if self.needs_acceptance() {
                 send(
                     sender,
                     ExecutionEvent::Report(ExecutionReport::Order(Box::new(report))),
@@ -4460,7 +4466,7 @@ impl ClassPublication {
             }
             return Ok(());
         }
-        self.publish_facts(journal, scope, id, report, needs_acceptance, sender)
+        self.publish_facts(journal, scope, id, report, false, sender)
     }
 
     fn publish_facts(
@@ -4469,7 +4475,7 @@ impl ClassPublication {
         scope: &ClassScope,
         id: ClientId,
         report: OrderStatusReport,
-        needs_acceptance: bool,
+        status_sent: bool,
         sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<()> {
         let request = self.request();
@@ -4488,7 +4494,7 @@ impl ClassPublication {
                 client_id: id,
                 facts,
             },
-            needs_acceptance,
+            !status_sent && self.needs_acceptance(),
             sender,
         )
     }
@@ -4525,6 +4531,9 @@ async fn publish_order(
         return publish_confirmed_order(id, report, Vec::new(), sender);
     }
 
+    // Multi-contract orders first publish after the account cut. Even a
+    // resting order may partially fill between the status read and that cut.
+    let mut status_sent = false;
     // An immediate limit can still be settling. Keep the command lane closed
     // until the canceled remainder, fees and both wallets reconcile.
     if !scope.multiple_contracts() && !order.is_production_delivery() {
@@ -4535,6 +4544,7 @@ async fn publish_order(
             if complete || !resting {
                 return Ok(());
             }
+            status_sent = publication.needs_acceptance();
             // The submission is acknowledged. A sparse DAY status may still
             // gain independently confirmed trades from the account operation.
         }
@@ -4565,7 +4575,14 @@ async fn publish_order(
                     .context("class order changed during publication")?;
 
                 if report.order_status == OrderStatus::PartiallyFilled {
-                    publication.publish_facts(owner.journal(), scope, id, report, false, sender)?;
+                    publication.publish_facts(
+                        owner.journal(),
+                        scope,
+                        id,
+                        report,
+                        status_sent,
+                        sender,
+                    )?;
                     return send(sender, ExecutionEvent::Account(state));
                 }
 
@@ -7199,6 +7216,104 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn reconciled_partial_establishes_venue_before_facts(
+        #[case] family: InstrumentFamily,
+        #[values(false, true)] status_sent: bool,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let instrument = InstrumentId::from("SECOND.MOEX");
+        let (item, dated, partial) = record_working_contract(
+            &mut journal,
+            instrument,
+            ClientOrderId::from("second"),
+            1,
+            family,
+        );
+        let (first, terms, _) = record_working_contract(
+            &mut journal,
+            InstrumentId::from("FIRST.MOEX"),
+            ClientOrderId::from("first"),
+            1,
+            InstrumentFamily::Future,
+        );
+        let scope = ClassScope {
+            listings: Arc::from([first.clone(), item]),
+            max_short_lots: None,
+            verified: first,
+            book: Arc::new(TermsBook::new(vec![terms, dated]).unwrap()),
+            asset_wallet: None,
+            max_age_ns: 100,
+            max_pages: 1,
+        };
+        let request = partial.request_id;
+        let account = Environment::Sandbox.account_id("account").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let source = ClassPublication::Submit(request, Decimal::ZERO);
+        let client = ClientId::from("TBANK");
+
+        if status_sent {
+            let mut sparse = partial.clone();
+            sparse.stages.clear();
+            journal.observe(sparse.clone()).unwrap();
+            let report =
+                reports::order_report(account, journal.order(request).unwrap(), &sparse).unwrap();
+            source
+                .publish_partial(&journal, &scope, client, report, &sender)
+                .unwrap();
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Order(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+        journal.observe(partial).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let report = reports::order_report(
+            account,
+            journal.order(request).unwrap(),
+            journal.latest(request).unwrap(),
+        )
+        .unwrap();
+        source
+            .publish_facts(
+                &journal,
+                &scope,
+                client,
+                report.clone(),
+                status_sent,
+                &sender,
+            )
+            .unwrap();
+
+        if !status_sent {
+            let ExecutionEvent::Report(ExecutionReport::Order(observed)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected broker status before executions");
+            };
+            assert_eq!(observed.order_status, OrderStatus::PartiallyFilled);
+            assert_eq!(observed.venue_order_id, report.venue_order_id);
+            assert_eq!(observed.client_order_id, report.client_order_id);
+        }
+        let ExecutionEvent::Report(ExecutionReport::Facts(batch)) = rx.try_recv().unwrap() else {
+            panic!("expected confirmed partial execution");
+        };
+        assert_eq!(batch.client_id, client);
+        assert_eq!(batch.facts.len(), 1);
+        assert_eq!(batch.facts[0].instrument_id, instrument);
+        assert_eq!(batch.facts[0].venue_order_id, report.venue_order_id);
+        assert_eq!(batch.facts[0].last_qty, report.filled_qty);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
     #[case::future(InstrumentFamily::Future)]
     #[case::option(InstrumentFamily::Option)]
     fn sparse_derivative_trades_are_checked_before_journal_replay(
@@ -8118,6 +8233,7 @@ mod tests {
         cached
             .apply(TestOrderEventStubs::submitted(&cached, account))
             .unwrap();
+        let submitted = cached.clone();
         cached
             .apply(TestOrderEventStubs::accepted(
                 &cached,
@@ -8182,8 +8298,18 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         let sender = EventSender::from(tx);
 
+        let mut wrong = report.clone();
+        wrong.instrument_id = InstrumentId::from("UNRELATED.MOEX");
+        assert!(
+            ClassPublication::Query(request, Box::new(submitted.clone()))
+                .publish_partial(journal, scope, id, wrong, &sender)
+                .is_err()
+        );
+        assert!(rx.try_recv().is_err());
+
         for source in [
             ClassPublication::Submit(request, Decimal::ZERO),
+            ClassPublication::Query(request, Box::new(submitted)),
             ClassPublication::Query(request, Box::new(cached.clone())),
             ClassPublication::Existing(request),
         ] {
@@ -8191,7 +8317,9 @@ mod tests {
                 .publish_partial(journal, scope, id, report.clone(), &sender)
                 .unwrap();
 
-            if matches!(source, ClassPublication::Submit(..)) {
+            if matches!(source, ClassPublication::Submit(..))
+                || matches!(&source, ClassPublication::Query(_, order) if order.status() == OrderStatus::Submitted)
+            {
                 assert!(matches!(
                     rx.try_recv().unwrap(),
                     ExecutionEvent::Report(ExecutionReport::Order(_))

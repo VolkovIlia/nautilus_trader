@@ -177,6 +177,7 @@ impl Snapshot {
 }
 
 struct PendingLeg {
+    prior_filled: Decimal,
     prior: Arc<SubmitOrder>,
     next: Arc<SubmitOrder>,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<Snapshot>>,
@@ -199,14 +200,31 @@ impl ListSync {
         prior: Arc<SubmitOrder>,
         next: Arc<SubmitOrder>,
         max_age: u64,
+        journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<Snapshot> {
         let wait = command_time_left(next.ts_init, clock(), max_age)?;
+        let order = journal
+            .order(prior.command_id)
+            .context("missing prior class submission")?;
+        let observed = journal
+            .latest(prior.command_id)
+            .context("missing prior class observation")?;
+        anyhow::ensure!(
+            order.client_order_id() == prior.client_order_id
+                && order.instrument() == prior.instrument_id,
+            "prior class submission changed"
+        );
+        let prior_filled = Decimal::from(order.native_units(observed.lots_executed)?);
         let (reply, receive) = tokio::sync::oneshot::channel();
         *self
             .0
             .lock()
-            .map_err(|_| anyhow::anyhow!("list snapshot lock poisoned"))? =
-            Some(PendingLeg { prior, next, reply });
+            .map_err(|_| anyhow::anyhow!("list snapshot lock poisoned"))? = Some(PendingLeg {
+            prior_filled,
+            prior,
+            next,
+            reply,
+        });
         tokio::time::timeout(wait, receive).await??
     }
 
@@ -242,7 +260,9 @@ impl ListSync {
             && cache.order(&cmd.client_order_id).is_some_and(|order| {
                 // A terminal broker report can produce several native fill
                 // events. Wait for all of them before reading the next wallet.
-                if immediate
+                // A DAY status may arrive before its confirmed trades. Do not
+                // capture positions from the acceptance alone in that interval.
+                if (immediate || order.filled_qty().as_decimal() < waiting.prior_filled)
                     && matches!(
                         order.status(),
                         OrderStatus::Accepted | OrderStatus::PartiallyFilled
@@ -872,7 +892,7 @@ impl Batch {
             let refresh = async {
                 self.scope = self.scope.select(next.instrument_id)?;
                 self.sync
-                    .snapshot(prior, Arc::clone(&next), self.command_age)
+                    .snapshot(prior, Arc::clone(&next), self.command_age, owner.journal())
                     .await
             };
             success = match until_cancel(self.active.as_deref(), refresh).await {
@@ -914,6 +934,7 @@ impl Batch {
                     Arc::clone(&commands[index - 1]),
                     Arc::clone(cmd),
                     self.command_age,
+                    owner.journal(),
                 );
 
                 match until_cancel(self.active.as_deref(), next).await {
@@ -1465,6 +1486,7 @@ mod tests {
         let position = prior.position_id.unwrap();
         let (reply, mut receiver) = tokio::sync::oneshot::channel();
         *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+            prior_filled: Decimal::ZERO,
             prior,
             next: Arc::clone(&next),
             reply,
@@ -2699,6 +2721,7 @@ mod tests {
             cache.borrow_mut().update_order(&accepted).unwrap();
             let (reply, mut receiver) = tokio::sync::oneshot::channel();
             *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+                prior_filled: Decimal::ZERO,
                 prior,
                 next: Arc::clone(&next),
                 reply,
@@ -2970,7 +2993,12 @@ mod tests {
         first.apply(accepted.clone()).unwrap();
         cache.borrow_mut().update_order(&accepted).unwrap();
         let (reply, mut receiver) = tokio::sync::oneshot::channel();
-        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg { prior, next, reply });
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+            prior_filled: Decimal::ZERO,
+            prior,
+            next,
+            reply,
+        });
         let answer = || {
             adapter
                 .list_sync
@@ -3425,9 +3453,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::bond(true)]
-    #[case::future(false)]
-    fn class_list_waits_for_the_published_submission_and_acceptance(#[case] bond: bool) {
+    #[case::bond(true, false)]
+    #[case::future(false, false)]
+    #[case::partial_future(false, true)]
+    fn class_list_waits_for_the_published_submission_and_acceptance(
+        #[case] bond: bool,
+        #[case] partial: bool,
+    ) {
         let (_dir, adapter, cache, cmd, _) = fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
         let legs = adapter.list_commands(&cmd).unwrap();
         let prior = Arc::new(legs[0].clone());
@@ -3442,7 +3474,12 @@ mod tests {
         };
         event.causation_id = Some(prior.order_init.event_id);
         let (reply, mut receiver) = tokio::sync::oneshot::channel();
-        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg { prior, next, reply });
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+            prior_filled: if partial { Decimal::ONE } else { Decimal::ZERO },
+            prior,
+            next,
+            reply,
+        });
         let answer = || {
             adapter
                 .list_sync
@@ -3466,12 +3503,42 @@ mod tests {
             adapter.account,
             VenueOrderId::from("venue-first"),
         );
+        order.apply(accepted.clone()).unwrap();
         cache.borrow_mut().update_order(&accepted).unwrap();
         assert!(answer());
+
+        if partial {
+            use crate::class_execution::tests::replay_future;
+            assert!(matches!(
+                receiver.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            let fill = TestOrderEventStubs::filled(
+                &order,
+                &InstrumentAny::FuturesContract(replay_future(order.instrument_id())),
+                None,
+                None,
+                Some(Price::from("99.00")),
+                Some(Quantity::from(1)),
+                None,
+                None,
+                Some(14.into()),
+                Some(adapter.account),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+            assert!(answer());
+        }
         assert!(!answer());
         let snapshot = receiver.try_recv().unwrap().unwrap();
         assert_eq!(snapshot.peers.len(), 1);
-        assert_eq!(snapshot.peers[0].status(), OrderStatus::Accepted);
+        assert_eq!(
+            snapshot.peers[0].status(),
+            if partial {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Accepted
+            }
+        );
     }
 
     #[tokio::test]
@@ -3480,9 +3547,10 @@ mod tests {
         let legs = adapter.list_commands(&cmd).unwrap();
         let prior = Arc::new(legs[0].clone());
         let next = Arc::new(legs[1].clone());
+        let owner = adapter.owner().unwrap().lock().await;
         let err = adapter
             .list_sync
-            .snapshot(prior, next, 1)
+            .snapshot(prior, next, 1, owner.journal())
             .await
             .err()
             .unwrap();
@@ -3521,7 +3589,12 @@ mod tests {
             cache.borrow_mut().update_order(event).unwrap();
         }
         let (reply, mut receiver) = tokio::sync::oneshot::channel();
-        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg { prior, next, reply });
+        *adapter.list_sync.0.lock().unwrap() = Some(PendingLeg {
+            prior_filled: Decimal::ZERO,
+            prior,
+            next,
+            reply,
+        });
         assert!(
             adapter
                 .list_sync

@@ -4554,6 +4554,14 @@ report uses points. Both the limit and any trade prices must convert
 exactly on the retained tick grid.
 For a partially filled order, any trades in
 either list must also match the executions confirmed by Operations.
+If a submitted order first shows a partial fill during account reconciliation,
+the client publishes its status before the confirmed trades. This gives
+the native order its venue ID. A status already sent during the same
+request is not repeated when the missing trade details arrive. A status
+alone never supplies a fill or a commission. Before reading the next
+list or queue snapshot, the worker waits for the native order to reflect
+the confirmed cumulative fill quantity within the original deadline.
+
 The client then adds the required futures collateral and option
 premiums. Both Portfolio and
 WithdrawLimits must confirm the total and the combined block. With held
