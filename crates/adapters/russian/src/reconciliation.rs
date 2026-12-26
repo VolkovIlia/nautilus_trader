@@ -22,12 +22,33 @@ const PAGE_SIZE: u32 = 100;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Page {
-    #[serde(default)]
     has_next: bool,
-    #[serde(default)]
     next_cursor: String,
-    #[serde(default)]
     items: Vec<Value>,
+}
+
+impl Page {
+    fn validate(&self, cursors: &mut HashSet<String>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.items.len() <= PAGE_SIZE as usize,
+            "oversized operation page"
+        );
+
+        if self.has_next {
+            anyhow::ensure!(
+                !self.next_cursor.is_empty()
+                    && self.next_cursor.trim() == self.next_cursor
+                    && cursors.insert(self.next_cursor.clone()),
+                "missing or repeated operations cursor"
+            );
+        } else {
+            anyhow::ensure!(
+                self.next_cursor.is_empty(),
+                "unexpected terminal operations cursor"
+            );
+        }
+        Ok(())
+    }
 }
 
 fn operation_start(order: &PreparedOrder) -> nautilus_core::UnixNanos {
@@ -454,18 +475,11 @@ pub(crate) async fn account_operations(
 
     for _ in 0..max_pages {
         let page: Page = serde_json::from_value(client.post(service, method, body.clone()).await?)?;
-        anyhow::ensure!(
-            page.items.len() <= PAGE_SIZE as usize,
-            "oversized operation page"
-        );
+        page.validate(&mut cursors)?;
         operations.extend(page.items);
         if !page.has_next {
             return Ok(operations);
         }
-        anyhow::ensure!(
-            !page.next_cursor.is_empty() && cursors.insert(page.next_cursor.clone()),
-            "missing or repeated operations cursor"
-        );
         body["cursor"] = json!(page.next_cursor);
     }
     anyhow::bail!("operation coverage exceeds explicit page budget")
@@ -628,6 +642,29 @@ fn decode_active_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    fn operation_cursor_requires_a_consistent_end_and_unique_progress() {
+        let mut cursors = HashSet::new();
+        let mut page = Page {
+            has_next: true,
+            next_cursor: "first".into(),
+            items: vec![],
+        };
+        page.validate(&mut cursors).unwrap();
+        page.next_cursor = "second".into();
+        page.validate(&mut cursors).unwrap();
+        for cursor in ["first", "", " ", " padded"] {
+            page.next_cursor = cursor.into();
+            assert!(page.validate(&mut cursors).is_err());
+        }
+        page.has_next = false;
+        assert!(page.validate(&mut cursors).is_err());
+        page.next_cursor.clear();
+        page.validate(&mut cursors).unwrap();
+        page.items = vec![Value::Null; PAGE_SIZE as usize + 1];
+        assert!(page.validate(&mut cursors).is_err());
+    }
 
     #[rstest::rstest]
     fn derivative_inventory_checks_limit_units_and_both_order_identities() {

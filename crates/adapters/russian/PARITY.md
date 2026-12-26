@@ -326,6 +326,18 @@ cannot invalidate existing coverage. For offline replay, register the
 populated catalog as read-only and omit `update_catalog`. A fully covered
 interval works without a broker connection.
 
+### T-Bank account inventory
+
+Both environments require explicit lists in live position, portfolio, order,
+stop and withdrawal responses, including empty lists. Positions must report
+the limit loading flag. Optional portfolio valuations cannot replace
+position lists. Missing, duplicated or unexpected top-level
+fields prevent reconciliation. An operations page must include its items,
+continuation flag and cursor. Only a terminal page with an empty cursor
+completes the interval. A missing or repeated continuation cursor fails
+the entire read. These checks apply before account evidence can authorize
+a new order or confirm the absence of reservations.
+
 ### T-Bank REST retries
 
 An initial HTTP 500, 502 or 504 on a recognized read permits one retry.

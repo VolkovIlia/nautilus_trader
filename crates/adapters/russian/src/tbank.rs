@@ -1456,6 +1456,107 @@ fn retry_read_transport(
         )
 }
 
+// These REST reads provide negative evidence for execution admission.
+// Check the wire envelope before converting to Value, which would otherwise
+// keep only the last occurrence of a repeated field.
+struct InventoryFields {
+    required: &'static [&'static str],
+    optional_objects: &'static [&'static str],
+}
+
+impl<'de> serde::de::Visitor<'de> for InventoryFields {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a complete T-Bank inventory response")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        use serde::de::Error;
+
+        let mut fields = serde_json::Map::new();
+
+        while let Some(key) = map.next_key::<String>()? {
+            let optional = self.optional_objects.contains(&key.as_str());
+            if fields.contains_key(&key) || (!optional && !self.required.contains(&key.as_str())) {
+                return Err(A::Error::custom("unexpected inventory field"));
+            }
+            let value: Value = map.next_value()?;
+            let valid = match key.as_str() {
+                "limitsLoadingInProgress" | "hasNext" => value.is_boolean(),
+                "accountId" => value.as_str().is_some_and(|id| !id.is_empty()),
+                _ if optional => value.is_object(),
+                "nextCursor" => value.is_string(),
+                _ => value.is_array(),
+            };
+
+            if !valid {
+                return Err(A::Error::custom("invalid inventory field"));
+            }
+            fields.insert(key, value);
+        }
+
+        if self.required.iter().any(|key| !fields.contains_key(*key)) {
+            return Err(A::Error::custom("incomplete inventory"));
+        }
+        Ok(Value::Object(fields))
+    }
+}
+
+fn decode_response(method: &str, bytes: &[u8]) -> anyhow::Result<Value> {
+    let required: &[&str] = match method {
+        "GetPositions" | "GetSandboxPositions" => &[
+            "accountId",
+            "limitsLoadingInProgress",
+            "money",
+            "blocked",
+            "securities",
+            "futures",
+            "options",
+        ],
+        "GetPortfolio" | "GetSandboxPortfolio" => &["accountId", "positions", "virtualPositions"],
+        "GetOrders" | "GetSandboxOrders" => &["orders"],
+        "GetStopOrders" | "GetSandboxStopOrders" => &["stopOrders"],
+        "GetWithdrawLimits" | "GetSandboxWithdrawLimits" => {
+            &["money", "blocked", "blockedGuarantee"]
+        }
+        "GetOperationsByCursor" | "GetSandboxOperationsByCursor" => {
+            &["items", "hasNext", "nextCursor"]
+        }
+        _ => {
+            return serde_json::from_slice(bytes)
+                .map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"));
+        }
+    };
+    // Yield and variation margin availability differs between accounts.
+    let optional_objects: &[&str] = match method {
+        "GetPortfolio" | "GetSandboxPortfolio" => &[
+            "totalAmountShares",
+            "totalAmountBonds",
+            "totalAmountEtf",
+            "totalAmountCurrencies",
+            "totalAmountFutures",
+            "totalAmountOptions",
+            "totalAmountSp",
+            "totalAmountPortfolio",
+            "expectedYield",
+            "dailyYield",
+            "dailyYieldRelative",
+            "totalVarMargin",
+            "totalVarMarginSettled",
+        ],
+        _ => &[],
+    };
+    let fields = InventoryFields {
+        required,
+        optional_objects,
+    };
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    serde::Deserializer::deserialize_map(&mut decoder, fields)
+        .and_then(|value| decoder.end().map(|()| value))
+        .map_err(|_| anyhow::anyhow!("invalid T-Bank {method} inventory response"))
+}
+
 impl TBankClient {
     pub(crate) const fn environment(&self) -> Environment {
         self.environment
@@ -2155,8 +2256,7 @@ impl TBankClient {
         body: Value,
     ) -> anyhow::Result<Value> {
         let response = self.post_bytes(service, method, body).await?;
-        serde_json::from_slice(&response)
-            .map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
+        decode_response(method, &response)
     }
 
     async fn post_bytes(
@@ -2369,6 +2469,79 @@ mod tests {
     use nautilus_network::http::HttpStatus;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case("GetPositions", json!({"accountId":"A","limitsLoadingInProgress":false,"money":[],"blocked":[],"securities":[],"futures":[],"options":[]}))]
+    #[case("GetPortfolio", json!({"accountId":"A","positions":[],"virtualPositions":[]}))]
+    #[case("GetOrders", json!({"orders":[]}))]
+    #[case("GetStopOrders", json!({"stopOrders":[]}))]
+    #[case("GetWithdrawLimits", json!({"money":[],"blocked":[],"blockedGuarantee":[]}))]
+    #[case("GetOperationsByCursor", json!({"items":[],"hasNext":false,"nextCursor":""}))]
+    fn inventory_requires_every_wire_field_in_both_environments(
+        #[case] method: &str,
+        #[case] response: Value,
+    ) {
+        for method in [method.to_string(), method.replacen("Get", "GetSandbox", 1)] {
+            let decode = |row: &Value| decode_response(&method, &serde_json::to_vec(row).unwrap());
+            assert_eq!(decode(&response).unwrap(), response);
+            for field in response.as_object().unwrap().keys() {
+                let mut changed = response.clone();
+                changed.as_object_mut().unwrap().remove(field);
+                assert!(decode(&changed).is_err());
+                changed[field] = Value::Null;
+                assert!(decode(&changed).is_err());
+                changed[field] = json!({});
+                assert!(decode(&changed).is_err());
+            }
+            let mut error = response.clone();
+            error["error"] = json!("sensitive payload");
+            assert!(
+                !decode(&error)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("sensitive")
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    #[case("GetPortfolio", "dailyYield")]
+    #[case("GetSandboxPortfolio", "totalVarMargin")]
+    fn optional_valuation_cannot_replace_portfolio_inventory(
+        #[case] method: &str,
+        #[case] key: &str,
+    ) {
+        let mut row =
+            json!({"accountId":"A","positions":[],"virtualPositions":[],key:{"units":"1"}});
+        let decode = |row: &Value| decode_response(method, &serde_json::to_vec(row).unwrap());
+        assert_eq!(decode(&row).unwrap(), row);
+        row[key] = json!([]);
+        assert!(decode(&row).is_err());
+        row[key] = json!({});
+        row.as_object_mut().unwrap().remove("positions");
+        assert!(decode(&row).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(
+        "GetPortfolio",
+        r#"{"accountId":"A","positions":[{}],"positions":[],"virtualPositions":[]}"#
+    )]
+    #[case("GetOrders", r#"{"orders":[{}],"orders":[]}"#)]
+    #[case("GetSandboxStopOrders", r#"{"stopOrders":[{}],"stopOrders":[]}"#)]
+    #[case(
+        "GetWithdrawLimits",
+        r#"{"money":[],"blocked":[{}],"blocked":[],"blockedGuarantee":[]}"#
+    )]
+    #[case(
+        "GetOperationsByCursor",
+        r#"{"items":[],"hasNext":true,"hasNext":false,"nextCursor":""}"#
+    )]
+    #[case("GetOrders", r#"{"orders":[]} {}"#)]
+    #[case("GetSandboxOrders", "[[]]")]
+    fn ambiguous_inventory_cannot_confirm_a_quiet_account(#[case] method: &str, #[case] raw: &str) {
+        assert!(decode_response(method, raw.as_bytes()).is_err());
+    }
 
     #[rstest::rstest]
     fn native_account_identity_is_scoped_by_environment() {

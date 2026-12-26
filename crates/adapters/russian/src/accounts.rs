@@ -1836,10 +1836,7 @@ impl TBankClient {
             )
             .await?;
         anyhow::ensure!(
-            raw.is_object()
-                && raw
-                    .get("stopOrders")
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+            raw["stopOrders"].as_array().is_some_and(Vec::is_empty),
             "active or malformed stop inventory"
         );
         Ok(())
