@@ -370,8 +370,14 @@ reports = await client.active_derivative_order_reports(provider, account, journa
 
 The client returns native order status reports, including partial
 quantities, without creating fills or local order intents. The production
-derivative observer also supports individual queries and open-only snapshots of unfilled orders
-after startup. A partial external fill requires separate reconciliation
+derivative observer also supports individual queries and open-only
+snapshots of unfilled orders after startup. If REST later omits DAY,
+the live observer can reuse a previously reconciled native limit with
+the same account, trader, identifiers, acceptance time, side, price
+and quantity. Only an unchanged pair of reconciliation events
+(initialization and acceptance) qualifies. The client checks the cache
+again after the broker reads. A local intent or a contradictory broker
+instruction cannot confirm DAY. A partial external fill requires separate reconciliation
 before the live engine can consume a report. Startup, wallet verification
 and pricing still require a quiet account. Reports grant no cancellation
 or trading permission.

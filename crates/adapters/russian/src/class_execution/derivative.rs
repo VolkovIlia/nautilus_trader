@@ -347,8 +347,6 @@ impl ClassScope {
         Ok(())
     }
 
-    // Refresh under the same journal lock as the live client. Historical
-    // queries must never establish a baseline or advance the observer ledger.
     fn derivative_provider(&self) -> anyhow::Result<crate::provider::TBankInstrumentUniverse> {
         let provider = crate::provider::TBankInstrumentUniverse::new(
             self.instruments()
@@ -361,42 +359,8 @@ impl ClassScope {
         Ok(provider)
     }
 
-    pub(super) async fn active_observer_reports(
-        &self,
-        client: &TBankClient,
-        owner: &SandboxOrderClient,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let journal = owner.journal();
-        self.check_derivative_journal(journal)?;
-        let provider = self.derivative_provider()?;
-        owner.verify_no_stops().await?;
-        let reports = client
-            .active_derivative_order_reports(journal.account(), &provider, self.max_age_ns, None)
-            .await?;
-        owner.verify_no_stops().await?;
-
-        let opening = journal.rest_spot_baseline();
-
-        for report in &reports {
-            // The live engine must never infer an external partial fill
-            // from a summary without verified trades and commissions.
-            anyhow::ensure!(
-                report.filled_qty.is_zero(),
-                "active external fills require reconciliation"
-            );
-            let request = report.client_order_id.context("missing broker request")?;
-            let key = crate::history_recovery::opening_request_key(request.as_str());
-            anyhow::ensure!(
-                opening.is_none_or(|history| history.orders.values().all(|order| {
-                    order.venue_order_id != report.venue_order_id
-                        && crate::history_recovery::opening_request_key(&order.request_id) != key
-                })),
-                "active order conflicts with opening history"
-            );
-        }
-        Ok(reports)
-    }
-
+    // Refresh under the same journal lock as the live client. Historical
+    // queries must never establish a baseline or advance the observer ledger.
     pub(super) async fn observer_order_reports(
         &self,
         owner: &SandboxOrderClient,
@@ -805,6 +769,61 @@ impl TBankSandboxExecutionConfig {
 }
 
 impl ClassExecutionClient {
+    pub(super) async fn active_observer_reports(
+        &self,
+        owner: &SandboxOrderClient,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let journal = owner.journal();
+        self.scope.check_derivative_journal(journal)?;
+        let provider = self.scope.derivative_provider()?;
+        owner.verify_no_stops().await?;
+        let snapshot = || -> anyhow::Result<_> {
+            let cache = self.cache.try_borrow()?;
+            Ok(crate::provider::ReconciledDays::capture(
+                &cache,
+                self.trader,
+                self.account,
+            ))
+        };
+        let prior = snapshot()?;
+        let reports = self
+            .client
+            .active_limits_with_cache(
+                journal.account(),
+                &provider,
+                self.scope.max_age_ns,
+                None,
+                &prior,
+            )
+            .await?;
+        owner.verify_no_stops().await?;
+
+        anyhow::ensure!(
+            prior == snapshot()?,
+            "native order evidence changed during broker read"
+        );
+        let opening = journal.rest_spot_baseline();
+
+        for report in &reports {
+            // The live engine must never infer an external partial fill
+            // from a summary without verified trades and commissions.
+            anyhow::ensure!(
+                report.filled_qty.is_zero(),
+                "active external fills require reconciliation"
+            );
+            let request = report.client_order_id.context("missing broker request")?;
+            let key = crate::history_recovery::opening_request_key(request.as_str());
+            anyhow::ensure!(
+                opening.is_none_or(|history| history.orders.values().all(|order| {
+                    order.venue_order_id != report.venue_order_id
+                        && crate::history_recovery::opening_request_key(&order.request_id) != key
+                })),
+                "active order conflicts with opening history"
+            );
+        }
+        Ok(reports)
+    }
+
     pub(super) fn observes_production_derivative(&self) -> bool {
         self.client.environment() == Environment::Production && self.scope.is_derivative()
     }

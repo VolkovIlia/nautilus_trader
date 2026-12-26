@@ -21,6 +21,7 @@ use std::{
 };
 
 pub use accrual::BondAccrualSnapshot;
+pub(crate) use active_orders::ReconciledDays;
 use anyhow::Context;
 use async_trait::async_trait;
 pub use capabilities::{InstrumentCapabilities, ReadVerification};

@@ -2314,10 +2314,7 @@ impl ExecutionClient for ClassExecutionClient {
         if self.observes_production_derivative() {
             let owner = self.owner()?.lock().await;
             if owner.journal().opening_order(cmd)?.is_none() {
-                let active = self
-                    .scope
-                    .active_observer_reports(&self.client, &owner)
-                    .await?;
+                let active = self.active_observer_reports(&owner).await?;
                 let report = active
                     .into_iter()
                     .find(|row| {
@@ -2375,10 +2372,7 @@ impl ExecutionClient for ClassExecutionClient {
 
                 if self.observes_production_derivative() {
                     let mut owner = self.owner()?.lock().await;
-                    let mut active = self
-                        .scope
-                        .active_observer_reports(&self.client, &owner)
-                        .await?;
+                    let mut active = self.active_observer_reports(&owner).await?;
 
                     if active.is_empty() {
                         self.cut_with_owner(&mut owner).await?;

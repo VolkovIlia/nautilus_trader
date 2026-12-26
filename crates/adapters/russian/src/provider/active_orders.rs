@@ -3,9 +3,12 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
+use nautilus_common::cache::Cache;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-    identifiers::{AccountId, ClientOrderId, VenueOrderId},
+    events::OrderEventAny,
+    identifiers::{AccountId, ClientOrderId, TraderId, VenueOrderId},
+    orders::{Order, OrderAny},
     reports::OrderStatusReport,
     types::Quantity,
 };
@@ -29,6 +32,36 @@ struct ActiveLimit {
     price: Price,
     quantity: Quantity,
     filled: Quantity,
+}
+
+// Copy only immutable broker acknowledgements. Never borrow the native
+// cache during transport or use a strategy's unconfirmed intent as evidence.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReconciledDays(HashMap<ClientOrderId, ActiveLimit>);
+
+impl ReconciledDays {
+    pub(crate) fn capture(cache: &Cache, trader: TraderId, account: AccountId) -> Self {
+        let mut orders = HashMap::new();
+
+        for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
+            if let Some(limit) = ActiveLimit::reconciled(&order, trader, account) {
+                orders.insert(limit.request, limit);
+            }
+        }
+        Self(orders)
+    }
+
+    fn verify_venues(&self, active: &BTreeMap<&str, &Value>) -> anyhow::Result<()> {
+        for prior in self.0.values() {
+            if let Some(row) = active.get(prior.venue.as_str()) {
+                anyhow::ensure!(
+                    identity(row, "orderRequestId")? == prior.request.as_str(),
+                    "active venue ID belongs to another reconciled request"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 fn identity<'a>(row: &'a Value, field: &str) -> anyhow::Result<&'a str> {
@@ -58,6 +91,51 @@ fn inventory(raw: &Value) -> anyhow::Result<BTreeMap<&str, &Value>> {
 }
 
 impl ActiveLimit {
+    fn reconciled(order: &OrderAny, trader: TraderId, account: AccountId) -> Option<Self> {
+        let [
+            OrderEventAny::Initialized(init),
+            OrderEventAny::Accepted(ack),
+        ] = order.events_ref()
+        else {
+            return None;
+        };
+
+        if !init.reconciliation
+            || !ack.reconciliation
+            || init.trader_id != trader
+            || ack.trader_id != trader
+            || ack.account_id != account
+            || order.account_id() != Some(account)
+            || init.client_order_id != ack.client_order_id
+            || init.instrument_id != ack.instrument_id
+            || init.strategy_id != ack.strategy_id
+            || order.venue_order_id() != Some(ack.venue_order_id)
+            || order.status() != OrderStatus::Accepted
+            || !order.filled_qty().is_zero()
+            || init.order_type != OrderType::Limit
+            || init.time_in_force != TimeInForce::Day
+            || init.quote_quantity
+            || init.post_only
+            || init.reduce_only
+            || init.emulation_trigger.is_some()
+            || init.order_list_id.is_some()
+            || init.parent_order_id.is_some()
+            || init.exec_algorithm_id.is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            venue: ack.venue_order_id,
+            request: init.client_order_id,
+            instrument: init.instrument_id,
+            accepted: ack.ts_event,
+            side: init.order_side,
+            price: init.price?,
+            quantity: init.quantity,
+            filled: order.filled_qty(),
+        })
+    }
+
     fn decode(
         row: &Value,
         item: &VerifiedInstrument,
@@ -65,6 +143,7 @@ impl ActiveLimit {
         listed: bool,
         at: UnixNanos,
         journal: Option<&OrderJournal>,
+        prior: Option<&Self>,
     ) -> anyhow::Result<Self> {
         let mapping = &item.manifest.mapping;
         let future = item.manifest.family == InstrumentFamily::Future;
@@ -85,7 +164,7 @@ impl ActiveLimit {
         anyhow::ensure!(
             row["orderType"] == "ORDER_TYPE_LIMIT"
                 && (tif.is_some_and(|v| v == "TIME_IN_FORCE_DAY")
-                    || (listed || journal.is_some())
+                    || (listed || journal.is_some() || prior.is_some())
                         && tif.is_none_or(|v| v == "TIME_IN_FORCE_UNSPECIFIED")),
             "active contract requires confirmed DAY limit"
         );
@@ -144,7 +223,7 @@ impl ActiveLimit {
         } else {
             ClientOrderId::new_checked(request)?
         };
-        Ok(Self {
+        let limit = Self {
             venue: VenueOrderId::new_checked(identity(row, "orderId")?)?,
             request: client,
             instrument: mapping.instrument,
@@ -153,7 +232,12 @@ impl ActiveLimit {
             price,
             quantity: quantity(requested)?,
             filled: quantity(filled)?,
-        })
+        };
+        anyhow::ensure!(
+            prior.is_none_or(|old| *old == limit),
+            "active order differs from reconciled DAY"
+        );
+        Ok(limit)
     }
 
     fn report(self, account: AccountId, at: UnixNanos) -> OrderStatusReport {
@@ -199,6 +283,24 @@ impl TBankClient {
         max_age_ns: u64,
         journal: Option<&OrderJournal>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.active_limits_with_cache(
+            account,
+            provider,
+            max_age_ns,
+            journal,
+            &ReconciledDays::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn active_limits_with_cache(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        journal: Option<&OrderJournal>,
+        retained: &ReconciledDays,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let account_id = self.scoped_account(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -219,7 +321,7 @@ impl TBankClient {
         provider.check_derivative_inventory()?;
         tokio::time::timeout(
             Duration::from_nanos(max_age_ns),
-            self.confirm_active_limits(account_id, provider, max_age_ns, journal),
+            self.confirm_active_limits(account_id, provider, max_age_ns, journal, retained),
         )
         .await
         .context("active derivative order query timed out")?
@@ -231,6 +333,7 @@ impl TBankClient {
         provider: &TBankInstrumentUniverse,
         max_age_ns: u64,
         journal: Option<&OrderJournal>,
+        retained: &ReconciledDays,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let account = account_id.get_issuers_id();
         let now = || get_atomic_clock_realtime().get_time_ns();
@@ -240,6 +343,7 @@ impl TBankClient {
         let raw = read_active_orders(self, account).await?;
         let first_at = now();
         let first = inventory(&raw)?;
+        retained.verify_venues(&first)?;
 
         if let Some(journal) = journal {
             let pending = journal.pending();
@@ -264,7 +368,7 @@ impl TBankClient {
                 }
             };
             let terms = book.resolve(id, item.observed_at, item.observed_at)?;
-            let listed = ActiveLimit::decode(row, item, terms, true, first_at, journal)?;
+            let listed = ActiveLimit::decode(row, item, terms, true, first_at, journal, None)?;
             anyhow::ensure!(
                 access.opened_at.is_none_or(|at| at <= listed.accepted),
                 "order predates account"
@@ -286,7 +390,16 @@ impl TBankClient {
             }
             let state = self.order_state(query).await?;
             anyhow::ensure!(
-                listed == ActiveLimit::decode(&state, item, terms, false, now(), journal)?,
+                listed
+                    == ActiveLimit::decode(
+                        &state,
+                        item,
+                        terms,
+                        false,
+                        now(),
+                        journal,
+                        retained.0.get(&listed.request)
+                    )?,
                 "active order state changed"
             );
             confirmed.push(listed);
@@ -313,7 +426,8 @@ impl TBankClient {
                         terms,
                         true,
                         end,
-                        journal
+                        journal,
+                        None,
                     )?,
                 "active order list changed"
             );
@@ -367,8 +481,9 @@ mod tests {
                 wire["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
             }
         }
-        let decode =
-            |row: &Value, listed| ActiveLimit::decode(row, &item, &terms, listed, 16.into(), None);
+        let decode = |row: &Value, listed| {
+            ActiveLimit::decode(row, &item, &terms, listed, 16.into(), None, None)
+        };
         let limit = decode(&row, false).unwrap();
         assert_eq!(decode(&list, true).unwrap(), limit);
         assert!(decode(&list, false).is_err());
@@ -392,6 +507,104 @@ mod tests {
         assert_eq!(report.time_in_force, TimeInForce::Day);
         list["initialSecurityPrice"]["nano"] = json!(250_000_001);
         assert!(decode(&list, true).is_err());
+    }
+
+    #[rstest::rstest]
+    fn native_day_evidence_requires_the_original_reconciled_acceptance(
+        #[values(false, true)] reconciled_init: bool,
+        #[values(false, true)] reconciled_ack: bool,
+    ) {
+        use nautilus_core::UUID4;
+        use nautilus_model::{events::OrderAccepted, orders::OrderTestBuilder};
+
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let account = Environment::Production.account_id("account").unwrap();
+        let request = ClientOrderId::from("request-1");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .client_order_id(request)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(20_u64))
+            .price(Price::from("1.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let mut init = order.init_event().clone();
+        init.reconciliation = reconciled_init;
+        let trader = init.trader_id;
+        let accepted = OrderAccepted::new(
+            trader,
+            init.strategy_id,
+            init.instrument_id,
+            request,
+            VenueOrderId::from("venue-1"),
+            account,
+            UUID4::new(),
+            12.into(),
+            15.into(),
+            reconciled_ack,
+        );
+        let order = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(init),
+            OrderEventAny::Accepted(accepted),
+        ])
+        .unwrap();
+        let mut cache = Cache::default();
+        cache.add_order(order, None, None, false).unwrap();
+        let retained = ReconciledDays::capture(&cache, trader, account);
+        assert!(
+            ReconciledDays::capture(&cache, TraderId::from("OTHER-001"), account)
+                .0
+                .is_empty()
+        );
+        assert!(
+            ReconciledDays::capture(
+                &cache,
+                trader,
+                Environment::Sandbox.account_id("account").unwrap()
+            )
+            .0
+            .is_empty()
+        );
+        let mut row = state();
+        row.as_object_mut().unwrap().remove("timeInForce");
+        let decode = |row: &Value| {
+            ActiveLimit::decode(
+                row,
+                &item,
+                &terms,
+                false,
+                16.into(),
+                None,
+                retained.0.get(&request),
+            )
+        };
+        let confirmed = reconciled_init && reconciled_ack;
+        assert_eq!(decode(&row).is_ok(), confirmed);
+        let mut alias = state();
+        alias["orderRequestId"] = json!("foreign");
+        let raw = json!({"orders":[alias]});
+        assert_eq!(
+            retained.verify_venues(&inventory(&raw).unwrap()).is_err(),
+            confirmed
+        );
+
+        for (field, value) in [
+            ("orderId", json!("other")),
+            ("orderRequestId", json!("other")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+            ("orderDate", json!("1970-01-01T00:00:00.000000013Z")),
+            ("lotsRequested", json!("1")),
+            ("direction", json!("ORDER_DIRECTION_BUY")),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"rub","units":"2"}),
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(decode(&changed).is_err(), "{field}");
+        }
     }
 
     #[rstest::rstest]
@@ -425,8 +638,9 @@ mod tests {
         row.as_object_mut().unwrap().remove("timeInForce");
         row["direction"] = json!("ORDER_DIRECTION_BUY");
         row["orderRequestId"] = json!(id.to_string());
-        let decode =
-            |row: &Value| ActiveLimit::decode(row, &item, &terms, false, 16.into(), Some(&journal));
+        let decode = |row: &Value| {
+            ActiveLimit::decode(row, &item, &terms, false, 16.into(), Some(&journal), None)
+        };
         assert_eq!(decode(&row).unwrap().request, client);
         for (field, value) in [
             (
@@ -452,7 +666,8 @@ mod tests {
     fn active_contract_reports_require_unambiguous_broker_evidence() {
         let (mut item, terms) = crate::orders::tests::fixture();
         item.manifest.family = InstrumentFamily::Option;
-        let decode = |row: &Value| ActiveLimit::decode(row, &item, &terms, false, 16.into(), None);
+        let decode =
+            |row: &Value| ActiveLimit::decode(row, &item, &terms, false, 16.into(), None, None);
 
         for (field, value) in [
             ("orderId", json!("")),
