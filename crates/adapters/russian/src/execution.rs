@@ -3576,7 +3576,7 @@ impl SandboxOrderClient {
             )?;
             self.journal
                 .admit_derivative_replace(target, revised, reduction, admission)?;
-        } else if funding.is_some() || self.journal.requires_derivative_admission(target) {
+        } else if funding.is_some() || self.journal.has_profiled_working_orders() {
             anyhow::bail!("missing matching derivative replacement profile");
         } else if let Some((list, init)) = reduction {
             if self
@@ -7005,6 +7005,168 @@ mod tests {
             std::fs::write(&path, lines.join("\n") + "\n").unwrap();
             assert!(OrderJournal::reopen(&path, "account").is_err(), "{field}");
         }
+    }
+
+    #[rstest::rstest]
+    #[case::future(false, true)]
+    #[case::option(false, false)]
+    #[case::future_list(true, true)]
+    #[case::option_list(true, false)]
+    fn derivative_admission_rechecks_working_peers_after_reopen(
+        #[case] list: bool,
+        #[case] future: bool,
+    ) {
+        use nautilus_model::{
+            financial::QuoteConvention,
+            orders::{Order, OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::{BrokerOrderStatus, tests::fixture},
+            production_risk::{AdmissionDenied, ProductionDerivativeRisk, tests::setup},
+            provider::InstrumentFamily,
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = if future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let (mut profile, _, at) = setup();
+        verified.observed_at = at;
+        let observed_at = UnixNanos::from(at.as_u64() + 1);
+        let prepare = |id: &str| {
+            let mut builder = OrderTestBuilder::new(OrderType::Limit);
+            builder
+                .instrument_id(terms.instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(10))
+                .price(Price::from("100.00"));
+            if list {
+                builder.order_list_id(OrderListId::from("LIST"));
+            }
+            let native = builder.build();
+            let cmd =
+                SubmitOrder::from_order(&native, native.trader_id(), None, None, UUID4::new(), at);
+            let mut order = PreparedOrder::prepare(
+                "account",
+                cmd.command_id,
+                cmd.client_order_id,
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                10.into(),
+                Some(100.into()),
+                at,
+                100,
+            )
+            .unwrap();
+            order.initial_submission_event(
+                &cmd,
+                Environment::Sandbox.account_id("account").unwrap(),
+                None,
+                at,
+            );
+            (order, cmd)
+        };
+        let (mut first, head) = prepare("O-1");
+        let (second, tail) = prepare("O-2");
+        if list {
+            crate::order_list::retain_tail(&mut first, &[Arc::new(tail)]);
+        }
+        profile.strategy_id = head.strategy_id;
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        };
+        let proof = |order: &PreparedOrder, projected, time| {
+            DerivativeAdmission::new(
+                &risk,
+                order,
+                DerivativeFunding {
+                    held: 0,
+                    projected,
+                    debit: Decimal::new(90, 9),
+                    queue_debit: Decimal::ZERO,
+                    remaining: Decimal::new(10, 9),
+                    adjusted_equity_nanos: 902,
+                    fees_nanos: 1,
+                },
+                time,
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peers.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let (projected, invalid) = if list { (20, 10) } else { (10, 20) };
+        assert!(
+            journal
+                .admit_derivative(first.clone(), proof(&first, invalid, at))
+                .is_err()
+        );
+        journal
+            .admit_derivative(first.clone(), proof(&first, projected, at))
+            .unwrap();
+        let mut observation = BrokerOrderObservation {
+            request_id: first.request_id(),
+            venue_order_id: "venue-first".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 1,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: Vec::new(),
+            observed_at,
+            order_date: Some(at),
+        };
+        journal.observe(observation.clone()).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let error = journal.admit_submit(second.clone()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AdmissionDenied>(),
+            Some(AdmissionDenied::Risk)
+        ));
+
+        for invalid in [proof(&second, 10, observed_at), proof(&second, 20, at)] {
+            assert!(journal.admit_derivative(second.clone(), invalid).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let copy = dir.path().join("cancel.jsonl");
+        std::fs::write(&copy, before).unwrap();
+        let mut cancelling = OrderJournal::reopen(&copy, "account").unwrap();
+        cancelling
+            .admit_cancel(UUID4::new(), first.request_id(), observed_at)
+            .unwrap();
+        assert!(cancelling.has_profiled_working_orders());
+        observation.status = BrokerOrderStatus::Cancelled;
+        observation.observed_at = UnixNanos::from(at.as_u64() + 2);
+        cancelling.observe(observation).unwrap();
+        assert!(!cancelling.has_profiled_working_orders());
+
+        journal
+            .admit_derivative(second.clone(), proof(&second, 20, observed_at))
+            .unwrap();
+        drop(journal);
+        assert_eq!(
+            OrderJournal::reopen(&path, "account")
+                .unwrap()
+                .pending()
+                .len(),
+            2
+        );
     }
 
     #[rstest::rstest]

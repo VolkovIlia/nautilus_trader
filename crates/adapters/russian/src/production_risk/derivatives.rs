@@ -398,15 +398,33 @@ impl DerivativeAdmission {
             .context("missing derivative submission event")
     }
 
+    pub(crate) fn verify_working_owner(&self, initial: &PreparedOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            Self::event(initial)?.strategy_id == self.risk.profile.strategy_id,
+            "working derivative belongs to another strategy"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_working_exposure(
         &self,
+        order: &PreparedOrder,
         units: i64,
         observed_at: UnixNanos,
     ) -> anyhow::Result<()> {
+        // An initial list decision also funds the legs still awaiting dispatch.
+        // A replacement never carries that tail, even for a list member.
+        let projected = self.funding.projected.abs_diff(self.funding.held);
+        let tail_lots = i64::try_from(order.list_tail.len())?;
+        let minimum = units
+            .checked_add(order.native_units(tail_lots)?)
+            .context("derivative list exposure overflow")?;
+        let working = u64::try_from(minimum)?;
         anyhow::ensure!(
             self.checked_at >= observed_at
-                && self.funding.projected.abs_diff(self.funding.held) == u64::try_from(units)?,
-            "derivative replacement differs from working exposure"
+                && (projected == working
+                    || (order.list_submission().is_some() && projected > working)),
+            "derivative admission differs from working exposure"
         );
         Ok(())
     }

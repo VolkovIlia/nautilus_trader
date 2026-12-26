@@ -3584,11 +3584,19 @@ impl OrderJournal {
         }
     }
 
+    // Check new writes only. Historical journals can contain unprofiled
+    // requests and must remain readable for reconciliation and cancellation.
+    pub(crate) fn has_profiled_working_orders(&self) -> bool {
+        self.pending()
+            .into_iter()
+            .any(|id| self.requires_derivative_admission(id))
+    }
+
     // Only the predecessor is released. Include every unfilled peer lot
     // when checking the original projection during journal replay.
-    fn verify_derivative_revision(
+    fn verify_derivative_exposure(
         &self,
-        target: UUID4,
+        target: Option<UUID4>,
         order: &PreparedOrder,
         pending: &[UUID4],
         admission: &DerivativeAdmission,
@@ -3602,10 +3610,30 @@ impl OrderJournal {
                 .context("missing working derivative observation")?;
             latest = latest.max(observed.observed_at);
 
-            if id == target {
+            if Some(id) == target {
                 continue;
             }
             let peer = self.order(id).context("missing working derivative peer")?;
+            admission.verify_working_owner(self.submission_intent(id)?)?;
+            anyhow::ensure!(
+                peer.instruction() == crate::orders::OrderInstruction::LimitDay
+                    && order.instruction() == crate::orders::OrderInstruction::LimitDay,
+                "working derivatives require DAY limits"
+            );
+            // Multi-contract DAY budgets project each contract separately.
+            if target.is_none() && peer.instrument() != order.instrument() {
+                anyhow::ensure!(
+                    matches!(
+                        peer.family(),
+                        Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                    ) && peer.side() == OrderSide::Buy
+                        && order.side() == OrderSide::Buy
+                        && peer.direct_submission().is_some()
+                        && order.direct_submission().is_some(),
+                    "incompatible working derivative contract"
+                );
+                continue;
+            }
             let leaves = peer
                 .lots()
                 .checked_sub(observed.lots_executed)
@@ -3613,15 +3641,16 @@ impl OrderJournal {
             anyhow::ensure!(
                 leaves > 0
                     && peer.instrument() == order.instrument()
+                    && peer.terms_id() == order.terms_id()
                     && peer.side() == order.side()
                     && peer.short_strategy == order.short_strategy,
                 "incompatible working derivative peer"
             );
             units = units
                 .checked_add(peer.native_units(leaves)?)
-                .context("derivative replacement quantity overflow")?;
+                .context("working derivative quantity overflow")?;
         }
-        admission.verify_working_exposure(units, latest)
+        admission.verify_working_exposure(order, units, latest)
     }
 
     pub(crate) fn admit_derivative_replace(
@@ -4448,6 +4477,7 @@ impl OrderJournal {
                 order.validate()?;
                 if let Record::DerivativeSubmit { admission, .. } = record {
                     admission.verify(order, None)?;
+                    self.verify_derivative_exposure(None, order, &self.pending(), admission)?;
                 }
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 anyhow::ensure!(
@@ -4555,7 +4585,7 @@ impl OrderJournal {
                         "expected sandbox derivative replacement"
                     );
                     admission.verify(order, Some((*target, initial)))?;
-                    self.verify_derivative_revision(*target, order, &pending, admission)?;
+                    self.verify_derivative_exposure(Some(*target), order, &pending, admission)?;
                 }
 
                 if order.has_reprice_book() {
@@ -5709,6 +5739,13 @@ impl OrderJournal {
     /// Returns an error if it encounters duplicate identity/account conflicts or a storage
     /// failure.
     pub fn admit_submit(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
+        if matches!(
+            order.family(),
+            Some(InstrumentFamily::Future | InstrumentFamily::Option)
+        ) && self.has_profiled_working_orders()
+        {
+            anyhow::bail!(crate::production_risk::AdmissionDenied::Risk);
+        }
         self.commit(Record::Submit(order))
     }
 
