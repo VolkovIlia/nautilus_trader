@@ -9208,24 +9208,26 @@ def test_offline_journal_contract_cash_replay(tmp_path: Path, family: str, cash:
     journal = TBankOrderJournal(path, "demo", production_instrument=instrument)
     header = {"version": 2, "environment": f"production:{instrument}", "account": "demo"}
 
+    contract = {
+        "family": family,
+        "uid": "contract",
+        "position_uid": "position",
+        "terms_id": "terms",
+        "lot_size": 1,
+        "increment": "1",
+        "tick_value": "1",
+        "requested_units": 1,
+        "payment_nanos": -1_000_000_000,
+        "fee_id": "fee",
+    }
+
     execution = {
         "operation_id": "buy",
         "instrument_id": str(instrument),
         "side": "BUY",
         "commission_nanos": 1,
         "trades": [{"id": "trade", "at": 4, "units": 1, "price_nanos": 1_000_000_000}],
-        "contract": {
-            "family": family,
-            "uid": "contract",
-            "position_uid": "position",
-            "terms_id": "terms",
-            "lot_size": 1,
-            "increment": "1",
-            "tick_value": "1",
-            "requested_units": 1,
-            "payment_nanos": -1_000_000_000,
-            "fee_id": "fee",
-        },
+        "contract": contract,
     }
 
     order = {"venue_order_id": "buy", "request_id": "req", "order_type": "LIMIT", "placed_at": 3}
@@ -9257,6 +9259,53 @@ def test_offline_journal_contract_cash_replay(tmp_path: Path, family: str, cash:
     data = write(positions={})
     with pytest.raises(RuntimeError, match="contract positions differ"):
         journal.read_variation_margin()
+    assert path.read_bytes() == data
+
+    # A flat round trip can still conceal a conflicting contract identity.
+    sale = {
+        **execution,
+        "operation_id": "sell",
+        "side": "SELL",
+        "trades": [
+            {"id": "exit", "at": 6, "units": 1, "price_nanos": 1_000_000_000},
+        ],
+    }
+
+    sale_terms = {**contract, "payment_nanos": 1_000_000_000, "fee_id": "exit-fee"}
+    exit_order = {**order, "venue_order_id": "sell", "request_id": "exit", "placed_at": 5}
+
+    def round_trip(**terms: object) -> bytes:
+        return write(
+            cash_nanos=1_999_999_998,
+            positions={},
+            executions=[execution, {**sale, "contract": {**sale_terms, **terms}}],
+            orders={"buy": order, "sell": exit_order},
+        )
+
+    round_trip()
+    assert journal.read_variation_margin() == []
+
+    for changes in [
+        {"uid": "other"},
+        {"position_uid": "other"},
+        {"terms_id": "other"},
+        {"increment": "0.5", "tick_value": "0.5"},
+    ]:
+        data = round_trip(**changes)
+        with pytest.raises(RuntimeError, match="conflicting contract listing"):
+            journal.read_cash_transfers()
+        assert path.read_bytes() == data
+
+    # Removing terms from just the sale would otherwise classify it as a
+    # security, with a matching credit even for a futures contract.
+    data = write(
+        cash_nanos=cash + 999_999_999,
+        positions={},
+        executions=[execution, {key: value for key, value in sale.items() if key != "contract"}],
+        orders={"buy": order, "sell": exit_order},
+    )
+    with pytest.raises(RuntimeError, match="conflicting contract listing"):
+        journal.read_cash_transfers()
     assert path.read_bytes() == data
 
 

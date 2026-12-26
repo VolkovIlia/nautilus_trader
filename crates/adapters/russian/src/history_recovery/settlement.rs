@@ -222,6 +222,7 @@ impl ReconciledSpotHistory {
     // the journal. Never use the stored wallet or positions as a starting point.
     pub(super) fn verify_contract_ledger(&self, mut cash: i128) -> anyhow::Result<()> {
         let legacy = self.legacy_contract_opening();
+        let mut listings = HashMap::new();
         let mut positions = HashMap::<_, Decimal>::new();
 
         for posting in self.variation_margin_postings()? {
@@ -231,6 +232,26 @@ impl ReconciledSpotHistory {
         }
 
         for execution in &self.executions {
+            // A verified production opening has one listing and one set
+            // of execution terms per instrument. Prices, quantities,
+            // fees and order identities belong to individual trades.
+            let listing = execution.contract.as_ref().map(|terms| {
+                (
+                    terms.family,
+                    &terms.uid,
+                    &terms.position_uid,
+                    &terms.terms_id,
+                    terms.lot_size,
+                    terms.increment,
+                    terms.tick_value,
+                )
+            });
+            anyhow::ensure!(
+                listings
+                    .insert(execution.instrument_id, listing)
+                    .is_none_or(|prior| prior == listing),
+                "conflicting contract listing or terms in opening history"
+            );
             anyhow::ensure!(
                 execution.commission_nanos >= 0,
                 "negative historical commission"

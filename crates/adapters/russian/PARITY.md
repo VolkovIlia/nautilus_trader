@@ -4548,9 +4548,13 @@ the client reconstructs signed positions and the RUB balance from retained
 trades, commissions, transfers, income and clearing. Mixed histories include
 security principal and accrued bond interest. Even offsetting variation
 payments require a prior futures trade on the named instrument or, for
-account-wide payments, somewhere in the account. Older records without
-contract or opening terms still require broker replay to verify cash and
-distinguish the settlement families.
+account-wide payments, somewhere in the account.
+
+For each contract, all opening trades must agree on broker instrument and
+position identifiers, settlement terms, lot size, price increment and monetary
+tick even when the net position is zero. Older records without contract or
+opening terms still require broker replay to verify cash and distinguish the
+settlement families.
 
 Sandbox reconciliation reads the full account operation history again after
 checking orders, holdings and cash. It compares all operation IDs and fields
