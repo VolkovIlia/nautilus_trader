@@ -78,6 +78,17 @@ impl ClassOperations {
         })
     }
 
+    // A changed fee, trade or clearing identity can leave the same net
+    // positions and balance. Compare both reads independently of pagination.
+    fn verify_derivative_operations(self, rows: Vec<Value>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            crate::accounts::contract_operations(self.rows.into_values())?
+                == crate::accounts::contract_operations(rows)?,
+            "derivative operations changed during sandbox recovery"
+        );
+        Ok(())
+    }
+
     fn delivery_prefix(
         &self,
         baseline: &crate::history_recovery::ReconciledSpotHistory,
@@ -1747,10 +1758,6 @@ impl ClassScope {
             None
         };
 
-        for (request, stages) in working_stages {
-            owner.retain_working_class_stages(request, stages)?;
-        }
-        owner.retain_class_settlements(settlements)?;
         let started_at = before.positions_window.started_at;
         let at = after.portfolio_window.received_at;
         let futures_margin = after.futures_margin.clone();
@@ -1761,7 +1768,7 @@ impl ClassScope {
                 deposits,
             })
         });
-        Ok(ClassCut {
+        let cut = ClassCut {
             sandbox_contracts: multiple.then_some(totals),
             sandbox_risk,
             production_inventory: None,
@@ -1782,7 +1789,28 @@ impl ClassScope {
             evidence,
             opening_info: None,
             futures_margin,
-        })
+        };
+
+        if self.is_derivative() {
+            let through = clock();
+            cut.require_fresh(through, self.max_age_ns)?;
+            let confirmed = crate::reconciliation::account_operations(
+                client,
+                owner.journal().account(),
+                opened_at,
+                through,
+                self.max_pages,
+            )
+            .await?;
+            operations.verify_derivative_operations(confirmed)?;
+            cut.require_fresh(clock(), self.max_age_ns)?;
+        }
+
+        for (request, stages) in working_stages {
+            owner.retain_working_class_stages(request, stages)?;
+        }
+        owner.retain_class_settlements(settlements)?;
+        Ok(cut)
     }
 
     fn order_reports(
@@ -2251,6 +2279,34 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn derivative_operations_must_stay_stable_during_sandbox_recovery() {
+        let trade = json!({"id":"trade","brokerAccountId":"account","type":"OPERATION_TYPE_BUY",
+            "cursor":"first", "tradesInfo":{"trades":[{"tradeId":"one"}]}});
+        let fee = json!({"id":"fee","brokerAccountId":"account","type":"OPERATION_TYPE_BROKER_FEE",
+            "parentOperationId":"trade","payment":{"units":"-1"}});
+        let verify = |rows| {
+            ClassOperations::new("account", vec![trade.clone(), fee.clone()])
+                .unwrap()
+                .verify_derivative_operations(rows)
+        };
+        let mut next = trade.clone();
+        next["cursor"] = json!("next");
+        verify(vec![fee.clone(), next.clone()]).unwrap();
+        next["tradesInfo"]["trades"][0]["tradeId"] = json!("other");
+        assert!(verify(vec![fee.clone(), next]).is_err());
+        let mut replaced = fee.clone();
+        replaced["id"] = json!("replacement");
+        assert!(verify(vec![trade.clone(), replaced]).is_err());
+        assert!(verify(vec![trade.clone()]).is_err());
+        assert!(verify(vec![trade.clone(), fee.clone(), fee.clone()]).is_err());
+        let credit = json!({"id":"credit","brokerAccountId":"account",
+            "type":"OPERATION_TYPE_ACCRUING_VARMARGIN","payment":{"units":"1"}});
+        let debit = json!({"id":"debit","brokerAccountId":"account",
+            "type":"OPERATION_TYPE_WRITING_OFF_VARMARGIN","payment":{"units":"-1"}});
+        assert!(verify(vec![trade.clone(), fee.clone(), credit, debit]).is_err());
+    }
 
     #[rstest]
     fn lower_futures_block_requires_exact_pricing_including_fees() {

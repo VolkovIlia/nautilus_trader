@@ -21,6 +21,7 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub(crate) use self::derivatives::contract_operations;
 use crate::{
     class_recovery::{ClassReservation, WorkingReservations},
     common::segment,

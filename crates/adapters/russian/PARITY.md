@@ -4551,6 +4551,14 @@ payments require a prior futures trade on the named instrument or, for
 account-wide payments, somewhere in the account. Older records without
 contract or opening terms still require broker replay to verify cash and
 distinguish the settlement families.
+
+Sandbox reconciliation reads the full account operation history again after
+checking orders, holdings and cash. It compares all operation IDs and fields
+except the pagination cursor. Changed trades, fees or clearing entries block
+new settlement records and working fill stages even when the totals match.
+Both reads must fit in the configured freshness window. The client can retain
+order observations for retry while withholding unconfirmed settlements.
+
 Sandbox DAY purchases can coexist with a short future on a different
 contract. Admission requires that short to be within the profile, reserves
 sell-side margin for its absolute lot count and buy-side margin for longs,

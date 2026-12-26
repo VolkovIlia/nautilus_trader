@@ -53,7 +53,9 @@ pub(super) fn inventory_selection(
 
 // Compare the entire operation set, including fee and margin posting IDs.
 // Cursor values describe pagination and can change between requests.
-fn contract_operations(rows: Vec<Value>) -> anyhow::Result<BTreeMap<String, Value>> {
+pub(crate) fn contract_operations(
+    rows: impl IntoIterator<Item = Value>,
+) -> anyhow::Result<BTreeMap<String, Value>> {
     let mut result = BTreeMap::new();
 
     for mut row in rows {
