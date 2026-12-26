@@ -5716,6 +5716,27 @@ trading. A changed opening trade, missing fee, backdated execution or
 unexplained account movement fails the query. A later external trade still
 requires reconciliation before account recovery can proceed.
 
+The native `generate_position_status_reports` query on a quiet production
+derivatives account verifies the current broker inventory against execution
+history, including trades after the opening. When the node is stopped,
+use `derivative_position_status_reports` on the Rust or Python production
+execution configuration. Only current positions are available.
+
+```python
+positions = await execution.derivative_position_status_reports()
+if positions:
+    selected = await execution.derivative_position_status_reports(positions[0].instrument_id)
+```
+
+The account, observation time, cash, holdings and opening operations must
+agree before filtering by instrument. Reports include flat instruments.
+Signed quantities are native units. Stable average prices are opening
+evidence only. The query leaves the journal unchanged. A position difference
+alone cannot authorize a trade or establish a local strategy position.
+During continuous reconciliation LiveNode defers synthetic position
+corrections for clients requiring durable execution facts. Working orders
+still require the separate collateral checks on the live account.
+
 With no working orders, the read-only derivative client also returns later
 executions through `generate_order_status_report` and
 `generate_order_status_reports`. With the node stopped, the Rust and Python

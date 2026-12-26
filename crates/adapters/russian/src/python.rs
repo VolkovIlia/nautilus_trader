@@ -7,6 +7,7 @@ use nautilus_common::{
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     messages::execution::{
         GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+        GeneratePositionStatusReports,
     },
     providers::InstrumentProvider,
 };
@@ -5579,6 +5580,32 @@ impl PyTBankProductionExecutionClientConfig {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             config
                 .derivative_order_status_reports(&cmd, include_opening)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Reconcile current positions against the complete account history with the node stopped.
+    #[pyo3(signature = (instrument_id=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.PositionStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_position_status_reports<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            instrument_id,
+            None,
+            None,
+            None,
+            None,
+        );
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .derivative_position_status_reports(&cmd)
                 .await
                 .map_err(to_pyruntime_err)
         })

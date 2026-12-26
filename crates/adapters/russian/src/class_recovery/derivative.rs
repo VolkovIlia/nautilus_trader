@@ -107,6 +107,25 @@ impl ReconciledSpotHistory {
         Ok(facts)
     }
 
+    pub(crate) fn verify_observer_positions(
+        &self,
+        current: &Self,
+        cut: &ClassCut,
+    ) -> anyhow::Result<()> {
+        let inventory = cut
+            .production_inventory
+            .as_ref()
+            .context("missing production inventory")?;
+        anyhow::ensure!(
+            inventory.account == current.account
+                && cut.opening_at == current.as_of
+                && current.as_of <= cut.at,
+            "position observation does not match verified history"
+        );
+        self.observer_new_orders(current)?;
+        Ok(())
+    }
+
     fn observer_new_orders(&self, next: &Self) -> anyhow::Result<HashSet<VenueOrderId>> {
         if self.executions.len() == next.executions.len() {
             self.verify_observer_refresh(next)?;
@@ -1479,6 +1498,23 @@ mod tests {
         check_mixed_opening(scope, cut, account, history);
     }
 
+    fn check_position_observation(cut: &mut ClassCut, current: &ReconciledSpotHistory) {
+        let mut prior = current.clone();
+        prior.as_of = 9.into();
+        prior.verify_observer_positions(current, cut).unwrap();
+        let mut changed = current.clone();
+        changed.executions[1].trades[0].units += 1;
+        assert!(prior.verify_observer_positions(&changed, cut).is_err());
+        let inventory = cut.production_inventory.as_mut().unwrap();
+        let account = std::mem::replace(&mut inventory.account, "other".into());
+        assert!(prior.verify_observer_positions(current, cut).is_err());
+        cut.production_inventory.as_mut().unwrap().account = account;
+        cut.opening_at = prior.as_of;
+        assert!(prior.verify_observer_positions(current, cut).is_err());
+        cut.opening_at = current.as_of;
+        prior.verify_observer_positions(current, cut).unwrap();
+    }
+
     fn check_mixed_opening(
         scope: &ClassScope,
         cut: &mut ClassCut,
@@ -1528,6 +1564,7 @@ mod tests {
             .insert(other, Decimal::new(125, 1));
         cut.attach_contract_opening(&mixed, &history, None).unwrap();
         assert_eq!(cut.opening.len(), 2);
+        check_position_observation(cut, &history);
         let state = cut.account_state(account, &mixed);
         let info = state.info.as_ref().unwrap();
         assert!(info.contains_key(history_recovery::DIVIDEND_INFO));

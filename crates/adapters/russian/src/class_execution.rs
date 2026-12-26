@@ -2726,15 +2726,7 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
-        if self.observes_production_derivative()
-            && !self.cache.try_borrow()?.has_orders_open(
-                None,
-                None,
-                None,
-                Some(&self.account),
-                None,
-            )
-        {
+        if self.observes_production_derivative() && !self.has_observer_orders()? {
             return self.live_observer_fills(&cmd).await;
         }
         let mut cut = self.cut().await?;
@@ -2760,6 +2752,10 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_position_query(cmd, self.scope.instruments())?;
+
+        if self.observes_production_derivative() {
+            return self.live_observer_positions(cmd).await;
+        }
         self.scope
             .position_reports(self.account, &self.cut().await?, cmd.instrument_id)
     }

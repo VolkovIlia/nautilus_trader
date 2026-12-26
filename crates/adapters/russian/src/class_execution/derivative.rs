@@ -6,6 +6,7 @@ use nautilus_model::{events::OrderInitialized, identifiers::StrategyId};
 use super::*;
 use crate::{
     execution_client::{TBankProductionExecutionConfig, TBankSandboxDerivativeRecoveryConfig},
+    history_recovery::ReconciledSpotHistory,
     provider::DerivativeBatch,
 };
 
@@ -661,18 +662,11 @@ impl ClassScope {
         selected.finish(opening, cancellations)
     }
 
-    async fn observer_fill_reports(
+    async fn observer_report_snapshot(
         &self,
         owner: &SandboxOrderClient,
-        cmd: &GenerateFillReports,
-        include_opening: bool,
         retained: Option<&AccountState>,
-    ) -> anyhow::Result<Vec<FillReport>> {
-        reports::validate_fill_query(cmd, self.instruments())?;
-        let prior = owner
-            .journal()
-            .rest_spot_baseline()
-            .context("verified derivative opening required")?;
+    ) -> anyhow::Result<(Self, ReconciledSpotHistory, ClassCut)> {
         let (client, _) = owner.private_transport();
         let mut scope = self.clone();
         tokio::time::timeout(
@@ -686,17 +680,49 @@ impl ClassScope {
                 if let Some(state) = retained {
                     cut.verify_evidence(state)?;
                 }
-                anyhow::ensure!(
-                    cmd.venue_order_id
-                        .is_none_or(|id| cut.opening.iter().any(|fact| fact.venue_order_id == id)),
-                    "unknown class venue order"
-                );
-                let facts = prior.observer_fill_facts(&current, cut.opening, include_opening)?;
-                reports::selected_fills(cmd, owner.account_id()?, facts)
+                Ok((scope, current, cut))
             }),
         )
         .await
-        .context("derivative fill observation timed out")?
+        .context("derivative account observation timed out")?
+    }
+
+    pub(super) async fn observer_position_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GeneratePositionStatusReports,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        reports::validate_position_query(cmd, self.instruments())?;
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified opening history missing")?;
+        let (scope, current, cut) = self.observer_report_snapshot(owner, retained).await?;
+        prior.verify_observer_positions(&current, &cut)?;
+        scope.position_reports(owner.account_id()?, &cut, cmd.instrument_id)
+    }
+
+    async fn observer_fill_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GenerateFillReports,
+        include_opening: bool,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        reports::validate_fill_query(cmd, self.instruments())?;
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified derivative opening required")?;
+        let (_, current, cut) = self.observer_report_snapshot(owner, retained).await?;
+        anyhow::ensure!(
+            cmd.venue_order_id
+                .is_none_or(|id| cut.opening.iter().any(|fact| fact.venue_order_id == id)),
+            "unknown class venue order"
+        );
+        let facts = prior.observer_fill_facts(&current, cut.opening, include_opening)?;
+        reports::selected_fills(cmd, owner.account_id()?, facts)
     }
 
     pub(super) fn check_retained_derivative(
@@ -1132,15 +1158,54 @@ impl ClassExecutionClient {
         Ok(Some(cut))
     }
 
+    pub(super) fn has_observer_orders(&self) -> anyhow::Result<bool> {
+        Ok(self
+            .cache
+            .try_borrow()?
+            .has_orders_open(None, None, None, Some(&self.account), None))
+    }
+
+    pub(super) async fn live_observer_positions(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let mut owner = self.owner()?.lock().await;
+        if owner.journal().rest_spot_baseline().is_none()
+            || self.has_observer_orders()?
+            || !owner.active_requests().await?.is_empty()
+        {
+            let cut = self.cut_with_owner(&mut owner).await?;
+            return self
+                .scope
+                .position_reports(self.account, &cut, cmd.instrument_id);
+        }
+        let retained = self.get_account().and_then(|account| account.last_event());
+        let positions = self
+            .scope
+            .observer_position_reports(&owner, cmd, retained.as_ref())
+            .await?;
+        anyhow::ensure!(
+            !self.has_observer_orders()?,
+            "working orders changed during position read"
+        );
+        Ok(positions)
+    }
+
     pub(super) async fn live_observer_fills(
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         let owner = self.owner()?.lock().await;
         let retained = self.get_account().and_then(|account| account.last_event());
-        self.scope
+        let fills = self
+            .scope
             .observer_fill_reports(&owner, cmd, true, retained.as_ref())
-            .await
+            .await?;
+        anyhow::ensure!(
+            !self.has_observer_orders()?,
+            "working orders changed during fill read"
+        );
+        Ok(fills)
     }
 
     pub(super) async fn live_observer_reports(
@@ -1151,15 +1216,7 @@ impl ClassExecutionClient {
         tokio::time::timeout(
             Duration::from_nanos(self.scope.max_age_ns),
             Box::pin(async {
-                let working = self.cache.try_borrow()?.has_orders_open(
-                    None,
-                    None,
-                    None,
-                    Some(&self.account),
-                    None,
-                );
-
-                if !working && owner.active_requests().await?.is_empty() {
+                if !self.has_observer_orders()? && owner.active_requests().await?.is_empty() {
                     let evidence = self.observer_evidence(Some(query))?;
                     let retained = self.get_account().and_then(|account| account.last_event());
                     let reports = match query {
@@ -1494,6 +1551,20 @@ impl TBankProductionExecutionConfig {
         )
         .await
         .context("derivative order observation timed out")?
+    }
+
+    /// Reconcile current positions on a quiet derivatives account with the node stopped.
+    /// The instrument filter restricts the result after the entire account is verified.
+    ///
+    /// # Errors
+    /// Returns an error if the opening is missing, orders are active or history conflicts.
+    pub async fn derivative_position_status_reports(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+    ) -> anyhow::Result<Vec<PositionStatusReport>> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+        scope.observer_position_reports(&owner, cmd, None).await
     }
 
     /// Query verified derivative fills since the journal opening on a quiet production account.
@@ -2682,7 +2753,21 @@ mod tests {
             None,
         );
 
+        let positions = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            10.into(),
+            Some(instrument),
+            None,
+            None,
+            None,
+            None,
+        );
+
         for error in [
+            config
+                .derivative_position_status_reports(&positions)
+                .await
+                .unwrap_err(),
             config
                 .opening_order_status_report(&single)
                 .await

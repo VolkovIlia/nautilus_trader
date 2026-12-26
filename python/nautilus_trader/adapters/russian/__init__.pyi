@@ -971,6 +971,9 @@ class TBankProductionExecutionClientConfig:
         *,
         include_opening: bool = False,
     ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
+    def derivative_position_status_reports(
+        self, instrument_id: model.InstrumentId | None = None
+    ) -> typing.Awaitable[list[model.PositionStatusReport]]: ...
     def derivative_fill_reports(
         self,
         instrument_id: model.InstrumentId | None = None,
