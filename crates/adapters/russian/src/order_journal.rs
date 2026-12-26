@@ -4064,6 +4064,12 @@ impl OrderJournal {
         self.validate_observation(obs, None)
     }
 
+    // A list can be the first sighting of an accepted request. Validate
+    // against durable evidence without installing the list as an acknowledgement.
+    pub(crate) fn validate_listed_order(&self, obs: &BrokerOrderObservation) -> anyhow::Result<()> {
+        self.validate_observation(obs, None)
+    }
+
     fn validate_observation(
         &self,
         obs: &BrokerOrderObservation,

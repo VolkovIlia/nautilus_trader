@@ -875,6 +875,24 @@ impl ClassScope {
         Ok((ids, rows))
     }
 
+    // Each reconciliation pass prices all remaining lots of one contract
+    // against the same broker reference. Never reuse it across observations.
+    async fn purchase_margin(
+        client: &TBankClient,
+        item: &VerifiedInstrument,
+        margins: &mut HashMap<InstrumentId, Decimal>,
+    ) -> anyhow::Result<Decimal> {
+        let id = item.manifest.mapping.instrument;
+        if let Some(value) = margins.get(&id) {
+            return Ok(*value);
+        }
+        let value = crate::live_instruments::futures_margin(client, item)
+            .await?
+            .0;
+        margins.insert(id, value);
+        Ok(value)
+    }
+
     async fn working_reservation(
         &self,
         client: &TBankClient,
@@ -890,8 +908,10 @@ impl ClassScope {
         let mut current = self.clone();
         let mut margin = None;
 
-        for request in requests {
-            let initial = owner.recover(request).await?;
+        let mut purchase_margins = HashMap::new();
+
+        for initial in owner.recover_sandbox_orders(&requests).await? {
+            let request = initial.request_id;
             let order = owner
                 .journal()
                 .order(request)
@@ -915,9 +935,8 @@ impl ClassScope {
                 );
                 let per_lot = if selected.verified.manifest.family == InstrumentFamily::Future {
                     Some(
-                        crate::live_instruments::futures_margin(client, &selected.verified)
-                            .await?
-                            .0,
+                        Self::purchase_margin(client, &selected.verified, &mut purchase_margins)
+                            .await?,
                     )
                 } else {
                     None
@@ -1007,6 +1026,8 @@ impl ClassScope {
         let mut priced = 0_i128;
         let mut future = false;
 
+        let mut purchase_margins = HashMap::new();
+
         for (&request, observation) in working {
             let order = journal.order(request).context("missing working contract")?;
             anyhow::ensure!(
@@ -1026,9 +1047,8 @@ impl ClassScope {
             let (amount, fee) = match item.manifest.family {
                 InstrumentFamily::Future => {
                     future = true;
-                    let reference = crate::live_instruments::futures_margin(client, item)
-                        .await?
-                        .0;
+                    let reference =
+                        Self::purchase_margin(client, item, &mut purchase_margins).await?;
                     let quote = client
                         .estimate_futures_margin(order, remaining, terms, reference)
                         .await?;
@@ -1614,10 +1634,9 @@ impl ClassScope {
             "retained class inventory changed during reconciliation"
         );
 
-        for request in pending {
-            let confirmed = owner.recover(request).await?;
+        for confirmed in owner.recover_sandbox_orders(&pending).await? {
             anyhow::ensure!(
-                same_working_order(&reserved_orders[&request], &confirmed),
+                same_working_order(&reserved_orders[&confirmed.request_id], &confirmed),
                 "working order changed during class reconciliation"
             );
         }

@@ -574,6 +574,7 @@ fn decode_derivative_orders(
                 && venues.insert(listed.venue_order_id.clone()),
             "unexpected or duplicate active derivative order"
         );
+        journal.validate_listed_order(&listed)?;
         result.push(listed);
     }
     Ok(result)
@@ -789,6 +790,36 @@ mod tests {
             changed["orders"][1][field] = change;
             assert!(check(&changed).is_err(), "{field}");
         }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Once the individual state is durable, the next list must preserve
+        // both the venue identity and all previously established executions.
+        journal.observe(listed[1].clone()).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let check = |raw: &Value| decode_derivative_orders(raw, &journal, &book, 15.into());
+        assert_eq!(check(&monetary).unwrap().len(), 2);
+        assert!(check(&raw).is_err());
+        let mut sparse = monetary.clone();
+        sparse["orders"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("stages");
+        assert_eq!(check(&sparse).unwrap().len(), 2);
+
+        for (field, value) in [
+            ("/orders/1/orderId", json!("other")),
+            ("/orders/1/stages/0/tradeId", json!("other")),
+            ("/orders/1/stages/0/price/units", json!("30")),
+        ] {
+            let mut changed = monetary.clone();
+            *changed.pointer_mut(field).unwrap() = value;
+            assert!(check(&changed).is_err(), "{field}");
+        }
+        let mut alias = json!({"orders":[monetary["orders"][0]]});
+        alias["orders"][0]["orderId"] = json!("venue-FUT");
+        assert!(check(&alias).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 

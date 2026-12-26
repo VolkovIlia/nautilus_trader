@@ -338,6 +338,14 @@ completes the interval. A missing or repeated continuation cursor fails
 the entire read. These checks apply before account evidence can authorize
 a new order or confirm the absence of reservations.
 
+During derivative recovery, each active list must agree with durable
+request and venue identities, cumulative fills and known trades. The
+list alone cannot acknowledge an order. Sandbox recovery reads at most
+two individual order states concurrently and records them in request
+order. Within each margin check, purchases of the same future share one
+reference margin. Each remaining order still requires its own quantity
+and price when checking a price-specific broker block.
+
 ### T-Bank REST retries
 
 An initial HTTP 500, 502 or 504 on a recognized read permits one retry.
