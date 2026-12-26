@@ -4350,6 +4350,10 @@ impl OrderJournal {
             obs.follows(prior)?;
         }
 
+        // Contradictions with a known trade are quarantined separately.
+        // Never commit a new invalid stage, even in an incomplete prefix.
+        entry.order.verify_derivative_execution(obs, &obs.stages)?;
+
         for stage in &obs.stages {
             if let Some(prior) = entry.stages.get(&stage.trade_id) {
                 anyhow::ensure!(prior == stage, "retained trade stage changed");

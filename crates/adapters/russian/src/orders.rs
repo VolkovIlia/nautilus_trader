@@ -21,6 +21,7 @@ use nautilus_model::{
     financial::{DatedTerms, ExactMoney, QuoteConvention, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        TradeId,
     },
     orders::{Order, OrderAny},
     types::{Currency, Price},
@@ -1539,6 +1540,61 @@ impl PreparedOrder {
             .checked_mul(Decimal::from(100))
             .and_then(|amount| amount.checked_div(nominal))
             .context("bond execution quote conversion failed")
+    }
+
+    // A sparse response can supply just one trade. Check it against the
+    // original contract now, before a later cumulative response or restart
+    // can reuse its ID. Futures are stored in money, but limited in points.
+    pub(crate) fn verify_derivative_execution(
+        &self,
+        observation: &BrokerOrderObservation,
+        stages: &[BrokerFillStage],
+    ) -> anyhow::Result<()> {
+        // A legacy future without the monetary tick cannot be converted
+        // to points here. Its terminal settlement still requires dated terms.
+        if !self.has_futures_tick() && self.family != Some(InstrumentFamily::Option) {
+            return Ok(());
+        }
+        // A working order may not yet have a fee. Never allocate a
+        // cumulative estimate to individual trades.
+        if let Some(fee) = observation.actual_commission {
+            anyhow::ensure!(
+                fee.currency == Currency::RUB()
+                    && fee.amount_nanos >= 0
+                    && (observation.lots_executed > 0 || fee.amount_nanos == 0),
+                "invalid derivative execution commission"
+            );
+        }
+
+        for stage in stages {
+            self.verify_derivative_stage(stage)?;
+        }
+        Ok(())
+    }
+
+    fn verify_derivative_stage(&self, stage: &BrokerFillStage) -> anyhow::Result<()> {
+        TradeId::new_checked(&stage.trade_id)?;
+        let quote = self.native_stage_quote(stage.price)?;
+        anyhow::ensure!(
+            stage.price.currency == Currency::RUB()
+                && (self.has_futures_tick() || quote > Decimal::ZERO)
+                && self.listing.as_ref().is_none_or(|listing| {
+                    quote.checked_rem(listing.increment) == Some(Decimal::ZERO)
+                })
+                && Price::from_decimal_dp(quote, self.price_precision)?.as_decimal() == quote,
+            "invalid retained derivative trade quotation"
+        );
+
+        if let Some(limit) = self.native_price {
+            anyhow::ensure!(
+                match self.side {
+                    OrderSide::Buy => quote <= limit,
+                    OrderSide::Sell => quote >= limit,
+                },
+                "derivative trade outside submitted limit"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn private_stage_price_matches(

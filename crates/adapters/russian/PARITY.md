@@ -4938,6 +4938,15 @@ operation after verifying its debit and the account inventory. It checks
 all earlier trade IDs, prices, quantities and timestamps before persisting
 the complete prefix. It never infers trades from a cumulative quantity.
 
+Before recording even a single trade from an incomplete futures or
+option response, the journal checks its native trade ID, currency,
+representable price, retained price grid and original buy or sell limit.
+A reported commission must be nonnegative in RUB and must be zero for
+zero executed lots. A missing fee stays unknown. The same checks apply
+when independent operations supply missing trades. A bad first trade
+cannot occupy a trade ID. A later change to an already retained trade
+still quarantines the order across restarts.
+
 New futures orders retain the point increment and monetary tick value.
 An explicit point stage converts to exact per-contract notional and back
 to the native quote, including zero and negative points. This notional

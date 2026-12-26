@@ -6851,6 +6851,7 @@ mod tests {
     #[case::option(InstrumentFamily::Option, 1, 99_000_000_000, OrderSide::Buy, false)]
     #[case::short_future(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell, false)]
     #[case::direct_bond(InstrumentFamily::Bond, 1, 990_000_000_000, OrderSide::Buy, true)]
+    #[case::direct_option(InstrumentFamily::Option, 1, 99_000_000_000, OrderSide::Buy, true)]
     #[case::direct_short(InstrumentFamily::Future, 1, 9_900_000_000_000, OrderSide::Sell, true)]
     fn class_partial_stages_survive_restart_before_final_fee(
         #[case] family: InstrumentFamily,
@@ -6974,6 +6975,16 @@ mod tests {
             (native, event)
         });
         journal.admit_submit(order.clone()).unwrap();
+        if matches!(family, InstrumentFamily::Option | InstrumentFamily::Future) {
+            let mut invalid = partial.clone();
+            if side == OrderSide::Buy {
+                invalid.stages[0].price.amount_nanos *= 2;
+            } else {
+                invalid.stages[0].price.amount_nanos /= 2;
+            }
+            assert!(journal.observe(invalid).is_err());
+            assert!(journal.latest(request).is_none());
+        }
         journal.observe(partial.clone()).unwrap();
         drop(journal);
         let mut journal = OrderJournal::reopen(&path, "account").unwrap();
@@ -6990,7 +7001,10 @@ mod tests {
         assert_eq!(facts[0].ts_event, nautilus_core::UnixNanos::from(13_u64));
         verify_partial_publication(&journal, &scope, &order, &partial);
 
-        if matches!(family, InstrumentFamily::Bond | InstrumentFamily::Future) {
+        if matches!(
+            family,
+            InstrumentFamily::Bond | InstrumentFamily::Future | InstrumentFamily::Option
+        ) {
             // Exercise a second fill while an existing short still has a pending fee.
             if side == OrderSide::Sell {
                 let mut second = stage.clone();
@@ -7161,6 +7175,103 @@ mod tests {
             },
         });
         (item, dated, obs)
+    }
+
+    #[rstest::rstest]
+    #[case::future(InstrumentFamily::Future)]
+    #[case::option(InstrumentFamily::Option)]
+    fn sparse_derivative_trades_are_checked_before_journal_replay(
+        #[case] family: InstrumentFamily,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::order_journal::OrderJournal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.journal");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let (item, terms, mut partial) = record_working_contract(
+            &mut journal,
+            InstrumentId::from("TEST.MOEX"),
+            ClientOrderId::from("day"),
+            1,
+            family,
+        );
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let request = partial.request_id;
+        let first = partial.stages[0].clone();
+        partial.lots_executed = 2;
+        let before = std::fs::read(&path).unwrap();
+        let mut adverse = first.clone();
+        adverse.price.amount_nanos = first.price.amount_nanos / 99 * 101;
+        let mut off_grid = first.clone();
+        off_grid.price.amount_nanos += 1;
+        let mut foreign = first.clone();
+        foreign.price.currency = Currency::USD();
+        let mut invalid_id = first.clone();
+        invalid_id.trade_id = "x".repeat(37);
+
+        for stage in [adverse, off_grid, foreign, invalid_id] {
+            let mut bad = partial.clone();
+            bad.stages = vec![stage];
+            assert!(journal.observe(bad).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(journal.stages(request).unwrap().is_empty());
+            journal.require_consistent_executions().unwrap();
+        }
+
+        for (currency, amount_nanos) in [(Currency::USD(), 1), (Currency::RUB(), -1)] {
+            let mut bad = partial.clone();
+            bad.stages.clear();
+            bad.actual_commission = Some(ExactMoney {
+                currency,
+                amount_nanos,
+            });
+            assert!(journal.observe(bad).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        partial.actual_commission = Some(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 1,
+        });
+        journal.observe(partial.clone()).unwrap();
+        assert!(!journal.has_complete_execution_prefix(request).unwrap());
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        let mut second = first.clone();
+        second.trade_id = "next".into();
+        second.execution_at = 16.into();
+        partial.stages = vec![second.clone()];
+        partial.observed_at = 17.into();
+        journal.observe(partial.clone()).unwrap();
+        journal.observe(partial.clone()).unwrap();
+        assert_eq!(
+            journal.complete_execution_prefix(request).unwrap(),
+            vec![first, second]
+        );
+        let facts = journal
+            .class_execution_facts(request, &item, &book)
+            .unwrap();
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.commission == FillCommission::Unknown)
+        );
+        assert_eq!(facts.len(), 2);
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.last_px.as_decimal() == Decimal::from(99))
+        );
+
+        // A changed price for an already recorded trade must still fence
+        // recovery, even when the new price violates the limit.
+        partial.stages[0].price.amount_nanos *= 2;
+        assert!(journal.observe(partial).is_err());
+        assert!(journal.require_consistent_executions().is_err());
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert!(journal.require_consistent_executions().is_err());
     }
 
     #[rstest::rstest]
@@ -7686,6 +7797,10 @@ mod tests {
             let future = replay_future(instrument);
             cache
                 .add_instrument(InstrumentAny::FuturesContract(future))
+                .unwrap();
+        } else if scope.verified.manifest.family == InstrumentFamily::Option {
+            cache
+                .add_instrument(InstrumentAny::OptionContract(replay_option(instrument)))
                 .unwrap();
         } else {
             let bond = Bond::new(

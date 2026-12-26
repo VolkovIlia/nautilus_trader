@@ -1474,6 +1474,7 @@ pub fn verify_execution_prefix(
     // A sparse response can omit retained trades, but every reported stage
     // must match an execution in the complete cumulative prefix.
     verify_execution_prefix_extension(&obs.stages, stages)?;
+    order.verify_derivative_execution(obs, stages)?;
     let mut lots = 0_i64;
 
     for stage in stages {
