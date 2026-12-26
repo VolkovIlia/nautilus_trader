@@ -1171,6 +1171,7 @@ fn verify_class_working_orders(
 enum InventoryCheck<'a> {
     Current,
     ObserverStartup(&'a [OrderStatusReport]),
+    RetainedPurchases,
     PendingDelivery,
     Replacement(&'a crate::order_journal::OrderJournal),
 }
@@ -1313,18 +1314,6 @@ fn native_inventory(
         },
     )?;
 
-    if scope.is_derivative() && cut.production_inventory.is_some() && !cut.orders.is_empty() {
-        let retained = crate::provider::ReconciledDays::capture(&cache, trader, account);
-        anyhow::ensure!(
-            retained.covers_purchases(&cut.orders)
-                && cut.orders.iter().all(|report| cache
-                    .client_order_id(&report.venue_order_id)
-                    .copied()
-                    == report.client_order_id),
-            "working observer purchases differ from native acceptances"
-        );
-    }
-
     if let InventoryCheck::ObserverStartup(reports) = check {
         anyhow::ensure!(
             cut.production_inventory.is_some() && cut.orders.is_empty() && cut.facts.is_empty(),
@@ -1333,7 +1322,31 @@ fn native_inventory(
         crate::provider::ReconciledDays::verify_startup_cancellations(
             &cache, trader, client, account, reports,
         )?;
+    } else if matches!(check, InventoryCheck::RetainedPurchases) {
+        anyhow::ensure!(
+            scope.is_derivative() && cut.production_inventory.is_some() && cut.facts.is_empty(),
+            "expected production derivative observer"
+        );
+        crate::provider::ReconciledDays::verify_startup_purchases(
+            &cache,
+            trader,
+            client,
+            account,
+            &cut.orders,
+        )?;
     } else {
+        if scope.is_derivative() && cut.production_inventory.is_some() && !cut.orders.is_empty() {
+            let retained = crate::provider::ReconciledDays::capture(&cache, trader, account);
+            anyhow::ensure!(
+                retained.covers_purchases(&cut.orders)
+                    && cut.orders.iter().all(|report| cache
+                        .client_order_id(&report.venue_order_id)
+                        .copied()
+                        == report.client_order_id),
+                "working observer purchases differ from native acceptances"
+            );
+        }
+
         for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
             anyhow::ensure!(
                 cut.orders.iter().any(|report| report.order_status.is_open()
@@ -1669,6 +1682,8 @@ impl LifecyclePoll {
         let now = clock().as_u64();
         let mut events = Vec::new();
 
+        let mut canceled = false;
+
         for report in reports {
             anyhow::ensure!(
                 report.account_id == self.account
@@ -1680,6 +1695,7 @@ impl LifecyclePoll {
             );
 
             if prior.should_publish(&cache, &report)? {
+                canceled |= report.order_status == OrderStatus::Canceled;
                 events.push(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
                     report,
                 ))));
@@ -1689,6 +1705,11 @@ impl LifecyclePoll {
 
         for event in events {
             send(&self.sender, event)?;
+        }
+
+        if canceled {
+            // Refresh released collateral after the engine consumes the events.
+            self.next.set(0);
         }
         Ok(())
     }

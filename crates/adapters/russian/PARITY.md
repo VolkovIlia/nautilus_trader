@@ -398,11 +398,11 @@ reconciliation before the live engine can consume a report.
 
 After a disconnect, startup can recover DAY cancellations when every
 open native order has its original reconciled acceptance, venue mapping
-and execution client. The broker account must already be quiet. The
-observer checks all cancellations on connection and reads them again
-during retained execution recovery. The engine applies each terminal
-event before verifying the wallet and mass status. Missing client
-attribution or an incomplete batch blocks recovery.
+and execution client. The observer checks all cancellations on
+connection and reads them again during retained execution recovery.
+The engine applies each terminal event before verifying the wallet
+and mass status. Missing client attribution or an incomplete batch
+blocks recovery.
 
 ### Retained derivative purchases
 
@@ -416,12 +416,19 @@ withdrawal limits must confirm the total and the separate guarantee on
 held futures. When margin attributes are available, the additional
 margin for orders must equal the futures component alone.
 
+On restart, confirmed unfilled cancellations may coexist with working
+purchases. Both broker reads must identify the same surviving requests,
+even when two orders share a contract and price. Only those requests
+contribute to collateral. During live operation the observer sends
+cancellations to the engine first and schedules a wallet refresh on
+the next poll.
+
 This path accepts unblocked long positions with unchanged history.
-It rejects partial fills, sales, stops, unsupported margin offsets and
-coexisting cancellations. A first connection without retained
-acceptances still requires a quiet account. Standalone account snapshots
-and order previews keep their existing restrictions. Observation grants
-no trading or cancellation permission.
+It rejects partial fills, working sales, stops and unsupported margin
+offsets. A first connection without retained acceptances still requires
+a quiet account. Standalone account snapshots and order previews keep
+their existing restrictions. Observation grants no trading or
+cancellation permission.
 
 ### T-Bank REST retries
 

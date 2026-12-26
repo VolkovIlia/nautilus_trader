@@ -86,27 +86,92 @@ impl ReconciledDays {
     // The broker reads on both sides of the wallet must independently
     // reproduce every native acceptance, including repeated purchases.
     pub(crate) fn covers_purchases(&self, reports: &[OrderStatusReport]) -> bool {
-        let mut seen = HashSet::new();
-        !self.is_empty()
-            && self.0.len() == reports.len()
-            && reports.iter().all(|report| {
-                report.client_order_id.is_some_and(|id| {
-                    seen.insert(id)
-                        && self.0.get(&id).is_some_and(|prior| {
-                            report.order_status == OrderStatus::Accepted
-                                && report.filled_qty.is_zero()
-                                && prior.side == OrderSide::Buy
-                                && report.order_side == Some(prior.side)
-                                && report.instrument_id == prior.instrument
-                                && report.venue_order_id == prior.venue
-                                && report.ts_accepted == prior.accepted
-                                && report.quantity == prior.quantity
-                                && report.price == Some(prior.price)
-                                && report.order_type == OrderType::Limit
-                                && report.time_in_force == TimeInForce::Day
-                        })
-                })
-            })
+        self.purchase_requests(reports)
+            .is_some_and(|requests| requests.len() == reports.len())
+    }
+
+    // Only unfilled cancellations may leave the collateral calculation.
+    // Keep their identities in the coverage check until engine recovery.
+    pub(crate) fn purchase_requests(
+        &self,
+        reports: &[OrderStatusReport],
+    ) -> Option<HashSet<String>> {
+        self.remaining_purchases(reports)
+            .filter(|requests| !requests.is_empty())
+    }
+
+    fn remaining_purchases(&self, reports: &[OrderStatusReport]) -> Option<HashSet<String>> {
+        if self.0.len() != reports.len() {
+            return None;
+        }
+        let mut venues = HashSet::new();
+        let mut requests = HashSet::new();
+
+        for report in reports {
+            let id = report.client_order_id?;
+            let prior = self.0.get(&id)?;
+            if report.venue_order_id != prior.venue
+                || !venues.insert(prior.venue)
+                || report.order_side != Some(prior.side)
+                || report.instrument_id != prior.instrument
+                || report.ts_accepted != prior.accepted
+                || report.ts_accepted > report.ts_last
+                || report.ts_last > report.ts_init
+                || report.quantity != prior.quantity
+                || report.price != Some(prior.price)
+                || report.order_type != OrderType::Limit
+                || report.time_in_force != TimeInForce::Day
+                || report.reduce_only
+                || report.post_only
+                || !report.filled_qty.is_zero()
+            {
+                return None;
+            }
+
+            match report.order_status {
+                OrderStatus::Accepted if prior.side == OrderSide::Buy => {
+                    requests.insert(id.to_string());
+                }
+                OrderStatus::Canceled => {}
+                _ => return None,
+            }
+        }
+        Some(requests)
+    }
+
+    pub(crate) fn verify_startup_purchases(
+        cache: &Cache,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        let remaining = Self::verify_startup_orders(cache, trader, client, account, reports)?;
+        anyhow::ensure!(!remaining.is_empty(), "missing working purchase");
+        Ok(())
+    }
+
+    fn verify_startup_orders(
+        cache: &Cache,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<HashSet<String>> {
+        let open = cache.orders_open_refs(None, None, None, Some(&account), None);
+        let prior = Self::capture(cache, trader, account);
+        anyhow::ensure!(
+            open.len() == reports.len()
+                && reports.iter().all(|report| report.account_id == account)
+                && prior.0.values().all(|order| {
+                    cache.client_id(&order.request) == Some(&client)
+                        && cache.client_order_id(&order.venue) == Some(&order.request)
+                }),
+            "incomplete or unowned observer DAY recovery"
+        );
+        prior
+            .remaining_purchases(reports)
+            .context("observer reports differ from retained DAY acceptances")
     }
 
     // A quiet account may still have native acceptances from before a
@@ -119,51 +184,8 @@ impl ReconciledDays {
         account: AccountId,
         reports: &[OrderStatusReport],
     ) -> anyhow::Result<()> {
-        let open = cache.orders_open_refs(None, None, None, Some(&account), None);
-        anyhow::ensure!(
-            open.len() == reports.len(),
-            "incomplete observer cancellation coverage"
-        );
-        let mut by_id = HashMap::with_capacity(reports.len());
-        let mut venues = HashSet::with_capacity(reports.len());
-        for report in reports {
-            let id = report
-                .client_order_id
-                .context("missing observer cancellation identity")?;
-            anyhow::ensure!(
-                report.account_id == account
-                    && report.order_status == OrderStatus::Canceled
-                    && report.filled_qty.is_zero()
-                    && report.order_type == OrderType::Limit
-                    && report.time_in_force == TimeInForce::Day
-                    && !report.reduce_only
-                    && !report.post_only
-                    && report.ts_accepted <= report.ts_last
-                    && report.ts_last <= report.ts_init
-                    && by_id.insert(id, report).is_none()
-                    && venues.insert(report.venue_order_id),
-                "invalid or duplicate observer cancellation"
-            );
-        }
-
-        for order in open {
-            let prior = ActiveLimit::reconciled(&order, trader, account)
-                .context("unverified native DAY acceptance")?;
-            let report = by_id
-                .remove(&prior.request)
-                .context("missing observer cancellation")?;
-            anyhow::ensure!(
-                cache.client_id(&prior.request) == Some(&client)
-                    && cache.client_order_id(&prior.venue) == Some(&prior.request)
-                    && report.venue_order_id == prior.venue
-                    && report.instrument_id == prior.instrument
-                    && report.ts_accepted == prior.accepted
-                    && report.order_side == Some(prior.side)
-                    && report.price == Some(prior.price)
-                    && report.quantity == prior.quantity,
-                "observer cancellation differs from retained acceptance"
-            );
-        }
+        let remaining = Self::verify_startup_orders(cache, trader, client, account, reports)?;
+        anyhow::ensure!(remaining.is_empty(), "unexpected working observer order");
         Ok(())
     }
 
@@ -953,6 +975,16 @@ mod tests {
     async fn restart_applies_only_owned_confirmed_day_cancellations(
         #[values(false, true)] buy: bool,
     ) {
+        check_retained_day_restart(buy, false).await;
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn restart_keeps_only_the_surviving_purchase() {
+        check_retained_day_restart(true, true).await;
+    }
+
+    async fn check_retained_day_restart(buy: bool, mixed: bool) {
         use std::{cell::RefCell, rc::Rc};
 
         use nautilus_common::{
@@ -1081,18 +1113,80 @@ mod tests {
         assert!(verify(client, &partial).is_err());
         verify(client, &reports).unwrap();
 
+        let mut reports = &reports[..];
+        if mixed {
+            let batch = [reports[0].clone(), active[1].clone()];
+            let check = |client, rows: &[OrderStatusReport]| {
+                ReconciledDays::verify_startup_purchases(
+                    &cache.borrow(),
+                    trader,
+                    client,
+                    account,
+                    rows,
+                )
+            };
+            assert!(verify(client, &batch).is_err());
+            assert!(!prior.covers_purchases(&batch));
+            assert_eq!(
+                prior.purchase_requests(&batch),
+                Some(HashSet::from([second.request.to_string()]))
+            );
+            assert_ne!(
+                prior.purchase_requests(&batch),
+                prior.purchase_requests(&[active[0].clone(), reports[1].clone()])
+            );
+            assert!(check(client, &reports[..1]).is_err());
+            assert!(check(client, reports).is_err());
+            assert!(check(ClientId::from("OTHER"), &batch).is_err());
+            assert!(check(client, &[active[1].clone(), active[1].clone()]).is_err());
+            let mut changed = batch.clone();
+            changed[0].filled_qty = Quantity::from(10);
+            assert!(check(client, &changed).is_err());
+            changed = batch.clone();
+            changed[0].ts_accepted = 13.into();
+            assert!(check(client, &changed).is_err());
+            changed = batch.clone();
+            changed[1].account_id = AccountId::from("OTHER-001");
+            assert!(check(client, &changed).is_err());
+            check(client, &batch).unwrap();
+            check(client, &[active[1].clone(), reports[0].clone()]).unwrap();
+
+            for _ in 0..2 {
+                engine
+                    .recover_retained_order_acceptance(client, &batch, &[])
+                    .unwrap();
+                engine
+                    .recover_retained_execution_source(client, Vec::new())
+                    .unwrap();
+                engine
+                    .recover_retained_order_terminal(client, &batch)
+                    .unwrap();
+            }
+            assert!(check(client, &batch).is_err());
+            assert!(
+                ReconciledDays::capture(&cache.borrow(), trader, account)
+                    .covers_purchases(&active[1..])
+            );
+            assert_eq!(
+                cache.borrow().order(&first.request).unwrap().status(),
+                OrderStatus::Canceled
+            );
+            reports = &reports[1..];
+            verify(client, reports).unwrap();
+        }
+
         for _ in 0..2 {
             engine
-                .recover_retained_order_acceptance(client, &reports, &[])
+                .recover_retained_order_acceptance(client, reports, &[])
                 .unwrap();
             engine
                 .recover_retained_execution_source(client, Vec::new())
                 .unwrap();
             engine
-                .recover_retained_order_terminal(client, &reports)
+                .recover_retained_order_terminal(client, reports)
                 .unwrap();
         }
-        assert!(verify(client, &reports).is_err());
+        assert!(verify(client, reports).is_err());
         verify(client, &[]).unwrap();
         let cache = cache.borrow();
         for limit in limits {

@@ -837,7 +837,28 @@ impl ClassExecutionClient {
             "working order cache changed during reconciliation"
         );
         drop(cache);
-        self.native_cut(&cut, false)?;
+
+        if cut
+            .orders
+            .iter()
+            .any(|row| row.order_status == OrderStatus::Canceled)
+        {
+            anyhow::ensure!(
+                self.admission.state() == ClassAdmission::Offline,
+                "pending DAY cancellations require engine recovery"
+            );
+            native_inventory(
+                &self.cache,
+                &self.scope,
+                self.account,
+                self.trader,
+                self.id,
+                &cut,
+                InventoryCheck::RetainedPurchases,
+            )?;
+        } else {
+            self.native_cut(&cut, false)?;
+        }
         Ok(Some(cut))
     }
 

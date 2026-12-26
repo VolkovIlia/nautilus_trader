@@ -495,15 +495,17 @@ impl ClassScope {
         let id = Environment::Production.account_id(account)?;
         anyhow::ensure!(
             client.environment() == Environment::Production
-                && prior.covers_purchases(reports)
                 && reports.iter().all(|row| row.account_id == id),
             "working orders differ from reconciled DAY purchases"
         );
+        let requests = prior
+            .purchase_requests(reports)
+            .context("incomplete working DAY coverage")?;
         let mut reserve = PurchaseReserve::default();
         let mut margins = HashMap::new();
         let mut verified = HashMap::new();
 
-        for row in reports {
+        for row in reports.iter().filter(|row| row.order_status.is_open()) {
             let instrument = row.instrument_id;
             if let std::collections::hash_map::Entry::Vacant(entry) = verified.entry(instrument) {
                 entry.insert(
@@ -537,6 +539,7 @@ impl ClassScope {
             reserve.add(request.as_str(), item.manifest.family, amount, fee)?;
         }
 
+        anyhow::ensure!(requests == reserve.requests, "incomplete purchase reserve");
         let opening = journal.rest_spot_baseline();
         if let Some(history) = opening {
             let scope = self.contract_history(account, history.opened_at)?;
@@ -555,7 +558,8 @@ impl ClassScope {
         anyhow::ensure!(update.is_none(), "cash changed with working orders");
         let confirmed = self.read_observer_limits(client, owner, prior).await?;
         anyhow::ensure!(
-            prior.covers_purchases(&confirmed),
+            prior.purchase_requests(&confirmed).as_ref() == Some(&reserve.requests)
+                && confirmed.iter().all(|row| row.account_id == id),
             "working purchases changed during collateral verification"
         );
         let confirmed_at = clock();
