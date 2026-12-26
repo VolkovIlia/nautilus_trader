@@ -15,6 +15,63 @@ pub(crate) enum ObserverOrderQuery<'a> {
     Batch(&'a GenerateOrderStatusReports),
 }
 
+impl ObserverOrderQuery<'_> {
+    fn selects_cancellation(self, order: &OrderAny) -> bool {
+        match self {
+            Self::Single(cmd) => {
+                cmd.instrument_id
+                    .is_none_or(|id| id == order.instrument_id())
+                    && cmd
+                        .client_order_id
+                        .is_none_or(|id| id == order.client_order_id())
+                    && cmd
+                        .venue_order_id
+                        .is_none_or(|id| Some(id) == order.venue_order_id())
+            }
+            Self::Batch(cmd) => {
+                !cmd.open_only
+                    && cmd
+                        .instrument_id
+                        .is_none_or(|id| id == order.instrument_id())
+                    && cmd.start.is_none_or(|start| start <= order.ts_last())
+                    && cmd.end.is_none_or(|end| order.ts_last() <= end)
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ObserverEvidence {
+    limits: crate::provider::ReconciledDays,
+    cancellations: HashMap<ClientOrderId, UnixNanos>,
+}
+
+impl ObserverEvidence {
+    fn restore_times(&self, reports: &mut [OrderStatusReport]) -> anyhow::Result<()> {
+        let mut missing = self.cancellations.clone();
+
+        for report in reports {
+            let Some(id) = report.client_order_id else {
+                continue;
+            };
+
+            if let Some(at) = self.cancellations.get(&id) {
+                anyhow::ensure!(
+                    report.order_status == OrderStatus::Canceled
+                        && report.filled_qty.is_zero()
+                        && report.ts_accepted <= *at
+                        && *at <= report.ts_init
+                        && missing.remove(&id).is_some(),
+                    "broker disagrees with retained DAY cancellation"
+                );
+                report.ts_last = *at;
+            }
+        }
+        anyhow::ensure!(missing.is_empty(), "missing DAY cancellation evidence");
+        Ok(())
+    }
+}
+
 // Keep the debit of the new leg separate from working orders. A burst
 // charges each command once, even if a previous command is still working.
 #[derive(Default)]
@@ -924,7 +981,7 @@ impl ClassExecutionClient {
         owner: &SandboxOrderClient,
     ) -> anyhow::Result<Option<ClassCut>> {
         let Some((cut, _)) = self
-            .retained_purchase_reports(owner, &HashSet::new())
+            .retained_purchase_reports(owner, &HashSet::new(), None)
             .await?
         else {
             return Ok(None);
@@ -952,12 +1009,13 @@ impl ClassExecutionClient {
             Duration::from_nanos(self.scope.max_age_ns),
             Box::pin(async {
                 if selected.ids.is_empty() {
-                    let current = self.observer_limit_reports(owner).await?;
+                    let current = self.query_observer_limits(owner, Some(query)).await?;
                     return selected.finish(Vec::new(), current);
                 }
 
-                if let Some((cut, history)) =
-                    self.retained_purchase_reports(owner, &selected.ids).await?
+                if let Some((cut, history)) = self
+                    .retained_purchase_reports(owner, &selected.ids, selected.batch.map(|_| query))
+                    .await?
                 {
                     return selected.finish(history, cut.orders);
                 }
@@ -967,15 +1025,18 @@ impl ClassExecutionClient {
                     .await?;
                 let mut current = Vec::new();
                 if selected.batch.is_some()
-                    && self.cache.try_borrow()?.has_orders_open(
+                    && (self.cache.try_borrow()?.has_orders_open(
                         None,
                         None,
                         None,
                         Some(&self.account),
                         None,
-                    )
+                    ) || !self
+                        .observer_evidence(Some(query))?
+                        .cancellations
+                        .is_empty())
                 {
-                    current = self.observer_limit_reports(owner).await?;
+                    current = self.query_observer_limits(owner, Some(query)).await?;
                     anyhow::ensure!(
                         current
                             .iter()
@@ -994,6 +1055,7 @@ impl ClassExecutionClient {
         &self,
         owner: &SandboxOrderClient,
         report_ids: &HashSet<&str>,
+        query: Option<ObserverOrderQuery<'_>>,
     ) -> anyhow::Result<Option<(ClassCut, Vec<OrderStatusReport>)>> {
         if !self.observes_production_derivative() {
             return Ok(None);
@@ -1006,20 +1068,28 @@ impl ClassExecutionClient {
         if prior.is_empty() || owner.active_requests().await?.is_empty() {
             return Ok(None);
         }
-        let reports = self
+        // A closed order must never count towards the working collateral.
+        // Confirm both sets in one inventory read, then price only the orders
+        // which were still open in the native cache at the start of the cut.
+        let evidence = self.observer_evidence(query)?;
+        let mut reports = self
             .scope
-            .read_observer_limits(&self.client, owner, &prior)
+            .read_observer_limits(&self.client, owner, &evidence.limits)
             .await?;
-        let (cut, history) = self
+        evidence.restore_times(&mut reports)?;
+        let (archived, working): (Vec<_>, Vec<_>) = reports.into_iter().partition(|row| {
+            row.client_order_id
+                .is_some_and(|id| evidence.cancellations.contains_key(&id))
+        });
+        let (mut cut, history) = self
             .scope
-            .working_observer_cut(&self.client, owner, &prior, &reports, report_ids)
+            .working_observer_cut(&self.client, owner, &prior, &working, report_ids)
             .await?;
-        let cache = self.cache.try_borrow()?;
         anyhow::ensure!(
-            prior == crate::provider::ReconciledDays::capture(&cache, self.trader, self.account),
+            prior == self.observer_evidence(None)?.limits
+                && evidence == self.observer_evidence(query)?,
             "working order cache changed during reconciliation"
         );
-        drop(cache);
 
         if cut
             .orders
@@ -1038,6 +1108,7 @@ impl ClassExecutionClient {
         } else {
             self.native_cut(&cut, false)?;
         }
+        cut.orders.extend(archived);
         Ok(Some((cut, history)))
     }
 
@@ -1074,23 +1145,50 @@ impl ClassExecutionClient {
         &self,
         owner: &SandboxOrderClient,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let snapshot = || -> anyhow::Result<_> {
-            let cache = self.cache.try_borrow()?;
-            Ok(crate::provider::ReconciledDays::capture(
-                &cache,
-                self.trader,
-                self.account,
-            ))
+        self.query_observer_limits(owner, None).await
+    }
+
+    fn observer_evidence(
+        &self,
+        query: Option<ObserverOrderQuery<'_>>,
+    ) -> anyhow::Result<ObserverEvidence> {
+        let cache = self.cache.try_borrow()?;
+        let mut limits =
+            crate::provider::ReconciledDays::capture(&cache, self.trader, self.account);
+        let cancellations = if let Some(query) = query {
+            limits.include_cancellations(&cache, self.trader, self.id, self.account, |order| {
+                query.selects_cancellation(order)
+                    && self.scope.listing(order.instrument_id()).is_ok_and(|item| {
+                        matches!(
+                            item.manifest.family,
+                            InstrumentFamily::Future | InstrumentFamily::Option
+                        )
+                    })
+            })?
+        } else {
+            HashMap::new()
         };
-        let prior = snapshot()?;
-        let reports = self
+        Ok(ObserverEvidence {
+            limits,
+            cancellations,
+        })
+    }
+
+    pub(super) async fn query_observer_limits(
+        &self,
+        owner: &SandboxOrderClient,
+        query: Option<ObserverOrderQuery<'_>>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let prior = self.observer_evidence(query)?;
+        let mut reports = self
             .scope
-            .read_observer_limits(&self.client, owner, &prior)
+            .read_observer_limits(&self.client, owner, &prior.limits)
             .await?;
         anyhow::ensure!(
-            prior == snapshot()?,
+            prior == self.observer_evidence(query)?,
             "native order evidence changed during broker read"
         );
+        prior.restore_times(&mut reports)?;
         Ok(reports)
     }
 
@@ -1375,6 +1473,110 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    fn observer_history_cancellation_requires_new_confirmation_and_preserves_time() {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("FUT.MOEX"))
+            .client_order_id(ClientOrderId::from("ACK-1"))
+            .side(OrderSide::Buy)
+            .price(Price::from("1.00"))
+            .quantity(Quantity::from(1))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let account = AccountId::from("TBANK-001");
+        let venue = VenueOrderId::from("DAY-1");
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(&order, account, venue))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::canceled(&order, account, Some(venue)))
+            .unwrap();
+        let id = order.client_order_id();
+        let mut one = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            30.into(),
+            Some(order.instrument_id()),
+            Some(id),
+            None,
+            None,
+            None,
+        );
+        assert!(ObserverOrderQuery::Single(&one).selects_cancellation(&order));
+        one.venue_order_id = Some(VenueOrderId::from("OTHER"));
+        assert!(!ObserverOrderQuery::Single(&one).selects_cancellation(&order));
+        one.client_order_id = None;
+        one.venue_order_id = Some(venue);
+        assert!(ObserverOrderQuery::Single(&one).selects_cancellation(&order));
+        let at = order.ts_last();
+        let mut batch = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            at,
+            false,
+            None,
+            Some(at),
+            Some(at),
+            None,
+            None,
+        );
+        assert!(ObserverOrderQuery::Batch(&batch).selects_cancellation(&order));
+        batch.open_only = true;
+        assert!(!ObserverOrderQuery::Batch(&batch).selects_cancellation(&order));
+        batch.open_only = false;
+        batch.end = None;
+        batch.start = Some((at.as_u64() + 1).into());
+        assert!(!ObserverOrderQuery::Batch(&batch).selects_cancellation(&order));
+
+        let retained = ObserverEvidence {
+            limits: crate::provider::ReconciledDays::default(),
+            cancellations: HashMap::from([(id, 18.into())]),
+        };
+        let report = OrderStatusReport::new(
+            account,
+            order.instrument_id(),
+            Some(id),
+            venue,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Canceled,
+            Quantity::from(1),
+            Quantity::from(0),
+            12.into(),
+            25.into(),
+            25.into(),
+            None,
+        );
+        let mut stale = report.clone();
+        stale.ts_init = 17.into();
+        let mut active = report.clone();
+        active.order_status = OrderStatus::Accepted;
+        let mut partial = report.clone();
+        partial.filled_qty = Quantity::from(1);
+
+        for mut invalid in [
+            vec![],
+            vec![stale],
+            vec![active],
+            vec![partial],
+            vec![report.clone(), report.clone()],
+        ] {
+            assert!(retained.restore_times(&mut invalid).is_err());
+        }
+        let mut verified = [report];
+        retained.restore_times(&mut verified).unwrap();
+        assert_eq!(verified[0].ts_last, UnixNanos::from(18_u64));
+        assert_eq!(verified[0].ts_init, UnixNanos::from(25_u64));
+    }
 
     #[rstest::rstest]
     #[case::all(None, None, true, true)]

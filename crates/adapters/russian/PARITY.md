@@ -427,9 +427,15 @@ observer requires two matching confirmations of cancellation by exchange
 ID and order date. Both states must match the original acceptance, show
 zero executed lots, amount and commissions, and include an empty list of
 trade stages. The initial commission estimate may remain nonzero. An
-open-only query omits a confirmed cancellation. A targeted query returns
-a native canceled report while the original acceptance remains open in
-the cache. Its last timestamp records observation time. An ambiguous
+open-only query omits a confirmed cancellation. Targeted and historical queries can also
+return the cancellation after the engine closes the order. The original
+reconciled initialization, acceptance and cancellation must be present
+in the native cache with the same account, execution client and venue ID.
+The observer repeats both broker state checks before returning the
+report. The original cancellation observation time determines the history
+window, even after restart. The new read updates only the report creation
+time. These closed orders contribute no collateral and do not generate
+another cancellation event. An ambiguous
 disappearance fails the query. A partial external fill requires separate
 reconciliation before the live engine can consume a report.
 

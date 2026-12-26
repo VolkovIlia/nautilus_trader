@@ -51,6 +51,39 @@ impl ReconciledDays {
         Self(orders)
     }
 
+    // History queries may revisit a DAY order after the engine has already
+    // consumed its cancellation. Keep it out of the working reserve and
+    // retain the original observation time across repeated broker checks.
+    pub(crate) fn include_cancellations(
+        &mut self,
+        cache: &Cache,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+        selected: impl Fn(&OrderAny) -> bool,
+    ) -> anyhow::Result<HashMap<ClientOrderId, UnixNanos>> {
+        let mut times = HashMap::new();
+
+        for order in cache.orders_closed_refs(None, None, None, Some(&account), None) {
+            if order.status() != OrderStatus::Canceled
+                || cache.client_id(&order.client_order_id()) != Some(&client)
+                || !selected(&order)
+            {
+                continue;
+            }
+            let Some(limit) = ActiveLimit::reconciled(&order, trader, account) else {
+                continue;
+            };
+            anyhow::ensure!(
+                cache.client_order_id(&limit.venue) == Some(&limit.request)
+                    && times.insert(limit.request, order.ts_last()).is_none()
+                    && self.0.insert(limit.request, limit).is_none(),
+                "ambiguous retained DAY cancellation"
+            );
+        }
+        Ok(times)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -361,10 +394,27 @@ impl ActiveLimit {
         let [
             OrderEventAny::Initialized(init),
             OrderEventAny::Accepted(ack),
+            tail @ ..,
         ] = order.events_ref()
         else {
             return None;
         };
+
+        match tail {
+            [] if order.status() == OrderStatus::Accepted => {}
+            [OrderEventAny::Canceled(event)]
+                if order.status() == OrderStatus::Canceled
+                    && event.reconciliation
+                    && event.trader_id == trader
+                    && event.account_id == Some(account)
+                    && event.strategy_id == init.strategy_id
+                    && event.instrument_id == init.instrument_id
+                    && event.client_order_id == init.client_order_id
+                    && event.venue_order_id == Some(ack.venue_order_id)
+                    && event.ts_event >= ack.ts_event
+                    && event.ts_event == order.ts_last() => {}
+            _ => return None,
+        }
 
         if !init.reconciliation
             || !ack.reconciliation
@@ -376,7 +426,6 @@ impl ActiveLimit {
             || init.instrument_id != ack.instrument_id
             || init.strategy_id != ack.strategy_id
             || order.venue_order_id() != Some(ack.venue_order_id)
-            || order.status() != OrderStatus::Accepted
             || !order.filled_qty().is_zero()
             || init.order_type != OrderType::Limit
             || init.time_in_force != TimeInForce::Day
@@ -1539,6 +1588,48 @@ mod tests {
         assert!(verify(client, reports).is_err());
         verify(client, &[]).unwrap();
         let cache = cache.borrow();
+        let mut restored = Cache::default();
+
+        for limit in limits {
+            let order = cache.order(&limit.request).unwrap();
+            let replay =
+                OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+            restored
+                .add_order(replay, None, Some(client), false)
+                .unwrap();
+            restored
+                .add_venue_order_id(&limit.request, &limit.venue, false)
+                .unwrap();
+        }
+
+        for source in [&*cache, &restored] {
+            let mut days = ReconciledDays::capture(source, trader, account);
+            assert!(days.is_empty());
+            assert!(
+                days.include_cancellations(
+                    source,
+                    trader,
+                    ClientId::from("OTHER"),
+                    account,
+                    |_| true
+                )
+                .unwrap()
+                .is_empty()
+            );
+            let times = days
+                .include_cancellations(source, trader, client, account, |_| true)
+                .unwrap();
+            assert_eq!(times.len(), 2);
+            for limit in limits {
+                assert_eq!(times[&limit.request], UnixNanos::from(18_u64));
+                assert_eq!(days.0.get(&limit.request), Some(limit));
+            }
+            assert!(
+                days.include_cancellations(source, trader, client, account, |_| true)
+                    .is_err()
+            );
+        }
+
         for limit in limits {
             let order = cache.order(&limit.request).unwrap();
             assert_eq!(order.status(), OrderStatus::Canceled);

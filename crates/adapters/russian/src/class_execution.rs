@@ -2519,7 +2519,9 @@ impl ExecutionClient for ClassExecutionClient {
         if self.observes_production_derivative() {
             let owner = self.owner()?.lock().await;
             if owner.journal().opening_order(cmd)?.is_none() {
-                let active = self.observer_limit_reports(&owner).await?;
+                let active = self
+                    .query_observer_limits(&owner, Some(ObserverOrderQuery::Single(cmd)))
+                    .await?;
                 let report = active
                     .into_iter()
                     .find(|row| {
