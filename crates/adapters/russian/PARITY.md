@@ -4067,6 +4067,14 @@ or production execution config to read the same journal offline. Optional
 owner holds an exclusive lock. Rust exposes
 `OrderJournal::read_order_status_reports` for an offline journal and
 `OrderJournal::retained_order_status_reports` for its current owner.
+Rust callers using a configured inventory can call
+`TBankReconciliationConfig::retained_order_status_reports` and
+`TBankReconciliationConfig::retained_fill_reports`. Pass the original production
+anchor or `None` for sandbox. These methods and their Python execution config
+counterparts verify the listing of every local order before applying filters.
+Keep every journaled listing in the config and use `instrument_id` to select
+one contract. An incomplete inventory fails even for an empty time window.
+
 Offline open statuses can be stale. The default query covers local orders.
 To include executed orders from the verified opening, use the original
 instrument definitions and request the opening explicitly.

@@ -1846,6 +1846,7 @@ impl OrderJournal {
         cmd: &GenerateOrderStatusReports,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        self.report_inventory(instruments, cmd.instrument_id)?;
         let mut reports = self.retained_order_status_reports(cmd)?;
         if cmd.open_only {
             return Ok(reports);
@@ -2306,6 +2307,41 @@ impl OrderJournal {
         )
     }
 
+    // Check every local order before applying a time or instrument filter.
+    // A selected subset cannot prove that the configured journal is the
+    // original one, even when all selected trades have settled.
+    pub(crate) fn report_inventory<'a>(
+        &self,
+        instruments: &'a [VerifiedInstrument],
+        instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<HashMap<InstrumentId, &'a VerifiedInstrument>> {
+        crate::execution_client::reconciliation_ids(instruments.iter().map(|item| &item.manifest))?;
+        let inventory: HashMap<_, _> = instruments
+            .iter()
+            .map(|item| (item.manifest.mapping.instrument, item))
+            .collect();
+
+        anyhow::ensure!(
+            instrument.is_none_or(|id| inventory.contains_key(&id))
+                && self
+                    .production_instrument
+                    .is_none_or(|id| inventory.contains_key(&id)),
+            "report outside configured instrument scope"
+        );
+
+        for id in self.clients.values() {
+            let order = &self.entries[id].order;
+            let verified = inventory
+                .get(&order.instrument())
+                .context("local order outside verified inventory")?;
+            anyhow::ensure!(
+                order.matches_listing(verified),
+                "local execution instrument UID or family mismatch"
+            );
+        }
+        Ok(inventory)
+    }
+
     fn execution_facts_for_scope(
         &self,
         cmd: &GenerateFillReports,
@@ -2322,35 +2358,21 @@ impl OrderJournal {
         let account = self.report_account()?;
         let mut facts = Vec::new();
 
+        let inventory = if let Some(instruments) = instruments {
+            self.report_inventory(instruments, cmd.instrument_id)?
+        } else {
+            HashMap::new()
+        };
+
         let opening = include_opening
             .then(|| {
                 self.rest_spot_baseline()
                     .context("verified opening history missing")
             })
             .transpose()?;
-        let mut inventory = HashMap::new();
 
         if let Some(instruments) = instruments {
             crate::reports::validate_fill_query(cmd, instruments)?;
-            crate::execution_client::reconciliation_ids(
-                instruments.iter().map(|item| &item.manifest),
-            )?;
-            inventory.extend(
-                instruments
-                    .iter()
-                    .map(|item| (item.manifest.mapping.instrument, item)),
-            );
-
-            for id in self.clients.values() {
-                let order = &self.entries[id].order;
-                let verified = inventory
-                    .get(&order.instrument())
-                    .context("local fill outside verified inventory")?;
-                anyhow::ensure!(
-                    order.matches_listing(verified),
-                    "local execution instrument UID or family mismatch"
-                );
-            }
         }
 
         if let Some(history) = opening {
@@ -7273,7 +7295,10 @@ mod tests {
     fn offline_fill_reports_require_final_fees_only_inside_the_window() {
         use nautilus_model::{financial::ExactMoney, reports::FillCommission, types::Currency};
 
-        use crate::{orders::BrokerOrderStatus, reports::AllocatedTradeCost};
+        use crate::{
+            execution_client::TBankReconciliationConfig, orders::BrokerOrderStatus,
+            reports::AllocatedTradeCost,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fills.jsonl");
@@ -7381,6 +7406,78 @@ mod tests {
             rows[0].commission.as_decimal(),
             rust_decimal::Decimal::new(1, 2)
         );
+        let mut config = TBankReconciliationConfig {
+            broker_account: account.to_owned(),
+            token: "test-token".to_owned().into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: instruments.to_vec(),
+        };
+        let mut statuses = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            30.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            config
+                .retained_order_status_reports(None, &statuses, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            config
+                .retained_fill_reports(None, &cmd, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        statuses.open_only = true;
+        cmd.start = Some(29.into());
+        assert!(
+            config
+                .retained_order_status_reports(None, &statuses, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            config
+                .retained_fill_reports(None, &cmd, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        for inventory in [
+            Vec::new(),
+            other.to_vec(),
+            vec![instruments[0].clone(), instruments[0].clone()],
+        ] {
+            config.instruments = inventory;
+            assert!(
+                OrderJournal::read_order_status_reports_with_opening(
+                    &path,
+                    account,
+                    None,
+                    &statuses,
+                    &config.instruments,
+                )
+                .is_err()
+            );
+            assert!(
+                config
+                    .retained_order_status_reports(None, &statuses, false)
+                    .is_err()
+            );
+            assert!(config.retained_fill_reports(None, &cmd, false).is_err());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(OrderJournal::read_fill_reports(&path, "other", None, &cmd).is_err());
         assert!(
             OrderJournal::read_fill_reports(&path, account, Some(order.instrument()), &cmd)

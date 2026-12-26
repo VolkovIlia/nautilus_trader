@@ -131,23 +131,9 @@ fn read_retained_orders(
 ) -> PyResult<Vec<OrderStatusReport>> {
     let cmd = order_status_query(instrument_id, start_ns, end_ns, open_only);
     py.detach(|| {
-        if include_opening {
-            OrderJournal::read_order_status_reports_with_opening(
-                &config.journal_path,
-                &config.broker_account,
-                anchor,
-                &cmd,
-                &config.instruments,
-            )
-        } else {
-            OrderJournal::read_order_status_reports(
-                &config.journal_path,
-                &config.broker_account,
-                anchor,
-                &cmd,
-            )
-        }
-        .map_err(to_pyruntime_err)
+        config
+            .retained_order_status_reports(anchor, &cmd, include_opening)
+            .map_err(to_pyruntime_err)
     })
 }
 
@@ -182,23 +168,9 @@ fn read_retained_fills(
 ) -> PyResult<Vec<FillReport>> {
     let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
     py.detach(|| {
-        if include_opening {
-            OrderJournal::read_fill_reports_with_opening(
-                &config.journal_path,
-                &config.broker_account,
-                anchor,
-                &cmd,
-                &config.instruments,
-            )
-        } else {
-            OrderJournal::read_fill_reports(
-                &config.journal_path,
-                &config.broker_account,
-                anchor,
-                &cmd,
-            )
-        }
-        .map_err(to_pyruntime_err)
+        config
+            .retained_fill_reports(anchor, &cmd, include_opening)
+            .map_err(to_pyruntime_err)
     })
 }
 

@@ -9513,6 +9513,11 @@ def test_offline_order_reports_require_a_valid_matching_journal(tmp_path: Path) 
     assert config.retained_order_status_reports(open_only=True) == []
     with pytest.raises(RuntimeError, match="invalid retained order query"):
         config.retained_order_status_reports(start_ns=20, end_ns=10)
+    foreign = InstrumentId.from_str("OTHER.MOEX")
+    with pytest.raises(RuntimeError, match="outside configured instrument scope"):
+        config.retained_order_status_reports(foreign, open_only=True)
+    with pytest.raises(RuntimeError, match="outside configured instrument scope"):
+        config.retained_fill_reports(foreign)
     other = TBankSandboxExecutionClientConfig("demo-43", "test-token", path, [], "[]")
     with pytest.raises(RuntimeError):
         other.retained_order_status_reports()

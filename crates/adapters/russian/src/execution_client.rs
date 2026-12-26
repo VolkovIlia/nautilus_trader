@@ -573,6 +573,46 @@ pub struct TBankReconciliationConfig {
 }
 
 impl TBankReconciliationConfig {
+    /// Read local order statuses using the configured inventory. Pass the original
+    /// production anchor or `None` for sandbox. Opening orders are opt-in.
+    ///
+    /// # Errors
+    /// Returns an error if the query, journal, listing or order evidence is invalid.
+    pub fn retained_order_status_reports(
+        &self,
+        anchor: Option<InstrumentId>,
+        cmd: &GenerateOrderStatusReports,
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let journal = OrderJournal::read_scoped(&self.journal_path, &self.broker_account, anchor)?;
+        if include_opening {
+            journal.retained_order_status_reports_with_opening(cmd, &self.instruments)
+        } else {
+            journal.report_inventory(&self.instruments, cmd.instrument_id)?;
+            journal.retained_order_status_reports(cmd)
+        }
+    }
+
+    /// Read settled fills using the configured inventory. Pass the original
+    /// production anchor or `None` for sandbox. Opening fills are opt-in.
+    ///
+    /// # Errors
+    /// Returns an error if the query, journal or listing is invalid or final fees are missing.
+    pub fn retained_fill_reports(
+        &self,
+        anchor: Option<InstrumentId>,
+        cmd: &GenerateFillReports,
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let journal = OrderJournal::read_scoped(&self.journal_path, &self.broker_account, anchor)?;
+        if include_opening {
+            journal.retained_fill_reports_with_opening(cmd, &self.instruments)
+        } else {
+            journal.report_inventory(&self.instruments, cmd.instrument_id)?;
+            journal.retained_fill_reports(cmd)
+        }
+    }
+
     pub(crate) fn market_data_config(
         &self,
         environment: crate::tbank::Environment,
