@@ -1135,14 +1135,14 @@ impl LiveNode {
                         Self::check_startup_callbacks()?;
                     }
 
-                    for delivery in &recovery.option_deliveries {
+                    if !recovery.option_deliveries.is_empty() {
                         self.kernel
                             .exec_engine
                             .borrow()
-                            .recover_reported_option_delivery(
+                            .recover_reported_option_deliveries(
                                 client_id,
                                 client.account_id(),
-                                delivery,
+                                &recovery.option_deliveries,
                             )
                             .with_context(|| {
                                 format!("Failed to recover option delivery from {client_id}")

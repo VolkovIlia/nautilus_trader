@@ -6054,6 +6054,57 @@ impl Cache {
         Ok(())
     }
 
+    /// Apply a batch of broker closes, preserving the full replay history.
+    /// Reserve all positions and project every close before committing to the
+    /// backing. Only publish the new states and indexes after the write succeeds.
+    ///
+    /// # Errors
+    /// Returns an error if a position is missing, borrowed or duplicated, a close
+    /// is invalid or the backing cannot commit the batch.
+    pub fn update_positions_from_instrument_closes(
+        &mut self,
+        updates: &[(PositionId, InstrumentClose)],
+    ) -> anyhow::Result<Vec<(Position, Quantity)>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = AHashSet::new();
+        let mut guards = Vec::with_capacity(updates.len());
+        let mut projected = Vec::with_capacity(updates.len());
+        for (id, close) in updates {
+            anyhow::ensure!(seen.insert(*id), "duplicate position close for {id}");
+            let current = self
+                .positions
+                .get(id)
+                .ok_or_else(|| anyhow::anyhow!("missing position {id}"))?
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("position {id} is already borrowed"))?;
+            let mut next = (*current).clone();
+            next.apply_instrument_close(*close)?;
+            projected.push(next);
+            guards.push(current);
+        }
+
+        if let Some(database) = &self.database {
+            let originals = guards
+                .iter()
+                .zip(updates)
+                .map(|(guard, (_, close))| (&**guard, *close))
+                .collect::<Vec<_>>();
+            database.commit_position_closes(&originals)?;
+        }
+        let mut settled = Vec::with_capacity(updates.len());
+        for (mut guard, position) in guards.into_iter().zip(projected) {
+            settled.push((position.clone_without_events(), guard.quantity));
+            *guard = position;
+        }
+
+        for (position, _) in &settled {
+            self.refresh_position_indexes(position);
+        }
+        Ok(settled)
+    }
+
     /// Updates a cached position by applying an authoritative instrument close in place.
     ///
     /// Returns a transient copy of the settled state without stored history. The canonical cached

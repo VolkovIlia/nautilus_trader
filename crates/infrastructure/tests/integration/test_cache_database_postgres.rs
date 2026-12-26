@@ -6362,8 +6362,11 @@ mod serial_tests {
         restarted.close().unwrap();
     }
 
+    #[rstest]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_premium_option_deliveries_survive_restart_by_instrument() {
+    async fn test_premium_option_deliveries_survive_restart_by_instrument(
+        #[values("single", "batch", "rollback")] mode: &str,
+    ) {
         use nautilus_model::{
             enums::{OptionKind, OptionPremiumStyle, SettlementType},
             reports::mass_status::OptionDelivery,
@@ -6373,6 +6376,9 @@ mod serial_tests {
         let account = AccountId::from("TBANK_SANDBOX-001");
         database.add_currency(&Currency::RUB()).unwrap();
         let mut settled = Vec::new();
+        let mut cache = Cache::default();
+        let mut closes = Vec::new();
+        let mut originals = Vec::new();
 
         for (symbol, kind, qty, payout) in [
             ("CALL.MOEX", OptionKind::Call, 1_u64, "0.00"),
@@ -6423,11 +6429,91 @@ mod serial_tests {
                 close,
                 signed_qty: position.signed_qty,
             };
-            position.apply_instrument_close(close).unwrap();
-            database.update_position(&position).unwrap();
+
+            if mode == "single" {
+                position.apply_instrument_close(close).unwrap();
+                database.update_position(&position).unwrap();
+            } else {
+                cache
+                    .add_position_without_order(&position, OmsType::Netting)
+                    .unwrap();
+                closes.push((position.id, close));
+                if mode == "batch" {
+                    originals.push((position.clone(), close));
+                    position.apply_instrument_close(close).unwrap();
+                }
+            }
             settled.push((position, delivery));
         }
-        database.close().unwrap();
+
+        if mode == "single" {
+            database.close().unwrap();
+        } else {
+            let pool = database.pool.clone();
+
+            if mode == "rollback" {
+                sqlx::raw_sql(
+                    r#"
+                    CREATE FUNCTION option_close_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        IF NEW.id = 'PUT.MOEX' AND NEW.replay_state IS NOT NULL THEN
+                            IF NOT EXISTS (SELECT 1 FROM "position" WHERE id = 'CALL.MOEX'
+                                AND trader_id = NEW.trader_id AND replay_state IS NOT NULL) THEN
+                                RAISE EXCEPTION 'first close missing';
+                            END IF;
+                            RAISE EXCEPTION 'injected second option close failure';
+                        END IF;
+                        RETURN NEW;
+                    END $$;
+                    CREATE TRIGGER option_close_failure BEFORE INSERT OR UPDATE ON "position"
+                        FOR EACH ROW EXECUTE FUNCTION option_close_failure();
+                "#,
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            cache.set_database(Box::new(database));
+            closes.reverse();
+            let result = cache.update_positions_from_instrument_closes(&closes);
+
+            if mode == "rollback" {
+                sqlx::raw_sql(
+                    r#"
+                    DROP TRIGGER option_close_failure ON "position";
+                    DROP FUNCTION option_close_failure();
+                "#,
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+                let error = result.unwrap_err();
+                assert!(
+                    format!("{error:#}").contains("injected second option close failure"),
+                    "{error:#}"
+                );
+            } else {
+                let applied = result.unwrap();
+                assert_eq!(applied.len(), closes.len());
+                for ((position, qty), (id, _)) in applied.iter().zip(&closes) {
+                    assert_eq!(position.id, *id);
+                    assert!(qty.non_zero());
+                }
+            }
+
+            for (position, _) in &settled {
+                assert_eq!(cache.is_position_open(&position.id), mode == "rollback");
+                assert_eq!(cache.is_position_closed(&position.id), mode == "batch");
+                assert_entirely_equal(&*cache.position(&position.id).unwrap(), position);
+                let stored =
+                    DatabaseQueries::load_position(&pool, &position.id, &position.trader_id)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_entirely_equal(&stored, position);
+            }
+            cache.dispose();
+        }
 
         let mut restarted = get_test_pg_cache_database().await.unwrap();
         for (position, delivery) in settled.iter().rev() {
@@ -6437,6 +6523,10 @@ mod serial_tests {
                 .unwrap()
                 .unwrap();
             assert_entirely_equal(&loaded, position);
+            if mode == "rollback" {
+                assert!(loaded.is_open());
+                continue;
+            }
             assert!(delivery.matches_settled_position(account, &loaded));
             assert_eq!(
                 settled
@@ -6445,6 +6535,30 @@ mod serial_tests {
                     .count(),
                 1
             );
+        }
+
+        if mode == "batch" {
+            let stale = originals
+                .iter()
+                .map(|(position, close)| (position, *close))
+                .collect::<Vec<_>>();
+            let error = restarted.commit_position_closes(&stale).unwrap_err();
+            assert!(
+                format!("{error:#}").contains("stale position close predecessor"),
+                "{error:#}"
+            );
+
+            for (position, _) in &settled {
+                let stored = DatabaseQueries::load_position(
+                    &restarted.pool,
+                    &position.id,
+                    &position.trader_id,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_entirely_equal(&stored, position);
+            }
         }
         reset_test_database(&restarted).await;
         restarted.close().unwrap();

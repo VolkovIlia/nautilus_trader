@@ -3722,9 +3722,12 @@ native fills without a local order journal. Restore the original provider
 snapshot covering every trade, including closed positions. Each positive
 quote requires verified terms published by execution time. Futures quotes
 stay in points. The RUB wallet includes deposits, commissions, option
-premiums and posted variation margin. Two reads must agree on operations,
-cash, holdings and collateral. Missing broker orders, unsupported transfers,
-expiration postings or conflicting contract definitions prevent recovery.
+premiums, posted variation margin and verified cash option payments. A
+complete expiration must match the outstanding long quantity and both
+broker identifiers after the final trade. It removes the holding without
+creating a fill. Two reads must agree on operations, cash, holdings and
+collateral. Missing broker orders, unsupported transfers, ambiguous
+expirations or conflicting contract definitions prevent recovery.
 Closed contracts remain eligible if the broker still confirms their original
 identity and terms. The query leaves order ownership and the local journal
 unchanged.
@@ -4549,6 +4552,21 @@ The Rust and Python mass status reports expose these settlements through
 the reported closes. It checks each settled position on replay and
 waits for all closes before publishing the updated broker cash balance.
 The position close never adds a second credit to that balance.
+
+Before publishing any position close, the execution engine validates
+all deliveries in the broker report against the same account and cache.
+A repeated contract within a single report or an inconsistent payout
+blocks reconciliation. An identical delivery from a previous successful
+report is safe to replay. Live reconciliation stops before inferring
+trades from flat position reports if delivery validation fails.
+
+PostgreSQL commits all affected close snapshots in one transaction
+after comparing each stored position with the original cache state.
+A failed settlement leaves the in-memory positions open and fences
+the writer. Reload the persisted positions before retrying, including
+after an ambiguous commit acknowledgement. Other persistent backings
+must implement batch close storage to accept multiple new settlements
+together.
 
 For a new order estimate, call `with_derivative_risk` on this configuration,
 then `preview_derivative_order` for one of the selected contracts.

@@ -1327,6 +1327,25 @@ impl ExecutionManager {
             Self::drain_step_callbacks();
         }
 
+        let deliveries = exec_engine
+            .borrow()
+            .reconcile_reported_option_deliveries(mass_status);
+
+        match deliveries {
+            Ok(true) => Self::drain_step_callbacks(),
+            Ok(false) => {}
+            Err(e) => {
+                // A flat broker report cannot replace a rejected settlement.
+                return ReconciliationResult {
+                    events,
+                    external_orders,
+                    unresolved_positions: vec![format!(
+                        "option delivery reconciliation failed: {e:#}"
+                    )],
+                };
+            }
+        }
+
         let positions_created = self.apply_mass_status_positions(
             mass_status,
             exec_engine,
@@ -9248,6 +9267,99 @@ mod tests {
         assert_eq!(reconciled.quantity, position.quantity);
         assert_eq!(reconciled.events, position.events);
         assert!(result.unresolved_positions.is_empty());
+    }
+
+    #[rstest]
+    fn test_reported_option_delivery_blocks_inference_on_conflict_and_replays_once() {
+        use nautilus_model::{
+            accounts::CashAccount,
+            data::InstrumentClose,
+            enums::{InstrumentCloseType, OptionPremiumStyle, SettlementType},
+            events::account::stubs::cash_account_state_million_usd,
+            instruments::stubs::option_contract_appl,
+            reports::mass_status::OptionDelivery,
+        };
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock.clone(),
+            cache.clone(),
+            ExecutionManagerConfig::default(),
+        )
+        .unwrap();
+        let mut option = option_contract_appl();
+        option.premium_style = Some(OptionPremiumStyle::Upfront);
+        option.settlement_type = Some(SettlementType::Cash);
+        let id = option.id;
+        let expiry = option.expiration_ns;
+        let instrument = InstrumentAny::OptionContract(option);
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        let position = insert_open_position(
+            &cache,
+            &instrument,
+            PositionId::from("P-CLOSE"),
+            OrderSide::Buy,
+            "1",
+            "2.00",
+        );
+        let account = position.account_id;
+        let mut state = cash_account_state_million_usd("100 USD", "0 USD", "100 USD");
+        state.account_id = account;
+        cache
+            .borrow_mut()
+            .add_account(CashAccount::new(state, false, false).into())
+            .unwrap();
+        let client_id = ClientId::from("TEST");
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
+        let client = StubExecutionClient::new(client_id, account, id.venue, OmsType::Netting, None)
+            .with_reported_option(id);
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut status = ExecutionMassStatus::new(client_id, account, id.venue, expiry, None);
+        status.add_position_reports(vec![PositionStatusReport::new(
+            account,
+            id,
+            PositionSide::Flat,
+            Quantity::from(0),
+            expiry,
+            expiry,
+            None,
+            None,
+            None,
+        )]);
+        let mut delivery = OptionDelivery {
+            close: InstrumentClose::new(
+                id,
+                Price::from("1.25"),
+                InstrumentCloseType::ContractExpired,
+                expiry,
+                expiry,
+            ),
+            signed_qty: Decimal::TWO,
+        };
+        status.set_option_deliveries(vec![delivery.clone()]);
+        let result = manager.reconcile_execution_mass_status(&status, &engine);
+        assert!(result.events.is_empty());
+        assert_eq!(result.unresolved_positions.len(), 1);
+        assert!(cache.borrow().is_position_open(&position.id));
+
+        delivery.signed_qty = Decimal::ONE;
+        status.set_option_deliveries(vec![delivery.clone()]);
+        for _ in 0..2 {
+            let result = manager.reconcile_execution_mass_status(&status, &engine);
+            assert!(result.events.is_empty());
+            assert!(result.unresolved_positions.is_empty());
+            let cache = cache.borrow();
+            let closed = cache.position(&position.id).unwrap();
+            assert!(delivery.matches_settled_position(account, &closed));
+            assert_eq!(closed.events.len(), 1);
+        }
     }
 
     #[rstest]

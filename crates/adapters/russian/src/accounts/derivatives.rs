@@ -350,7 +350,11 @@ impl TBankClient {
         };
         let at = now();
         let operations = read(at).await?;
-        let mut history = scope.replay(at, operations.values().cloned().collect())?;
+        let mut history = if selected.is_none() && report_ids.is_none() {
+            scope.replay_fill_history(at, &operations)?
+        } else {
+            scope.replay(at, operations.values().cloned().collect())?
+        };
 
         let requested = report_ids.map_or(0, HashSet::len);
         let mut reports = Vec::with_capacity(requested);
@@ -387,7 +391,7 @@ impl TBankClient {
 
     /// Recover futures and option fills from account opening without a local journal.
     /// Requires a quiet derivatives-only account and original listings covering all trades.
-    /// Futures principal never enters the wallet. Expirations and transfers are unsupported.
+    /// Cash option expirations reconcile holdings and payouts without creating trades.
     ///
     /// # Errors
     /// Returns an error if history is incomplete, holdings change or order evidence conflicts.

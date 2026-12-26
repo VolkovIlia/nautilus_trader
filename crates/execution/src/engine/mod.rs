@@ -4834,7 +4834,11 @@ impl ExecutionEngine {
             }
         }
 
-        self.reconcile_option_deliveries(mass_status);
+        if let Err(e) = self.reconcile_option_deliveries(mass_status) {
+            log::warn!("Broker option settlement refused: {e:#}");
+            return;
+        }
+
         for position_reports in mass_status.position_reports().values() {
             for position_report in position_reports {
                 self.reconcile_position_report(position_report);
@@ -8707,26 +8711,45 @@ impl ExecutionEngine {
         self.publish_settled_positions(&close, settled);
     }
 
-    fn reconcile_option_deliveries(&self, status: &ExecutionMassStatus) {
-        for delivery in status
-            .option_deliveries()
+    /// Reconcile the broker-owned option settlements in one account snapshot.
+    /// Returns false when there are no deliveries or the client uses exchange settlement.
+    ///
+    /// # Errors
+    /// Returns an error if ownership, settlement evidence or persistence checks fail.
+    pub fn reconcile_reported_option_deliveries(
+        &self,
+        status: &ExecutionMassStatus,
+    ) -> anyhow::Result<bool> {
+        let deliveries = status.option_deliveries();
+        if deliveries.is_empty() {
+            return Ok(false);
+        }
+        let Some(adapter) = self.clients.get(&status.client_id) else {
+            return Ok(false);
+        };
+        let Some(scope) = adapter.client.reported_option_instruments() else {
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            adapter.client.account_id() == status.account_id
+                && deliveries
+                    .iter()
+                    .all(|delivery| delivery.close.instrument_id.venue == status.venue),
+            "broker option delivery account or venue mismatch"
+        );
+        self.apply_reported_option_deliveries(status.account_id, &scope, deliveries)?;
+        Ok(true)
+    }
+
+    fn reconcile_option_deliveries(&self, status: &ExecutionMassStatus) -> anyhow::Result<()> {
+        if self.reconcile_reported_option_deliveries(status)? {
+            return Ok(());
+        }
+        let deliveries = status.option_deliveries();
+        for delivery in deliveries
             .iter()
             .filter(|delivery| delivery.close.instrument_id.venue == status.venue)
         {
-            if self
-                .clients
-                .get(&status.client_id)
-                .is_some_and(|adapter| adapter.client.reported_option_instruments().is_some())
-            {
-                if let Err(e) = self.recover_reported_option_delivery(
-                    status.client_id,
-                    status.account_id,
-                    delivery,
-                ) {
-                    log::warn!("Broker option settlement refused: {e:#}");
-                }
-                continue;
-            }
             let settled = settlement::settle_option_delivery(
                 &mut self.cache.borrow_mut(),
                 status.account_id,
@@ -8734,6 +8757,7 @@ impl ExecutionEngine {
             );
             self.publish_settled_positions(&delivery.close, settled);
         }
+        Ok(())
     }
 
     /// Recover a registered broker's exact cash-settled option payout after retained fills.
@@ -8748,28 +8772,62 @@ impl ExecutionEngine {
         account_id: AccountId,
         delivery: &OptionDelivery,
     ) -> anyhow::Result<()> {
+        self.recover_reported_option_deliveries(
+            client_id,
+            account_id,
+            std::slice::from_ref(delivery),
+        )
+    }
+
+    /// Check the entire account batch before settling any cash option.
+    /// Retained identical settlements are safe to replay after a restart.
+    ///
+    /// # Errors
+    /// Returns an error if deliveries conflict, repeat or fall outside the scope,
+    /// a position close is invalid or persistence fails.
+    pub fn recover_reported_option_deliveries(
+        &self,
+        client_id: ClientId,
+        account_id: AccountId,
+        deliveries: &[OptionDelivery],
+    ) -> anyhow::Result<()> {
+        if deliveries.is_empty() {
+            return Ok(());
+        }
+        let scope = self
+            .clients
+            .get(&client_id)
+            .filter(|adapter| adapter.client.account_id() == account_id)
+            .and_then(|adapter| adapter.client.reported_option_instruments())
+            .ok_or_else(|| anyhow::anyhow!("unregistered broker option settlement scope"))?;
+        self.apply_reported_option_deliveries(account_id, &scope, deliveries)
+    }
+
+    fn apply_reported_option_deliveries(
+        &self,
+        account_id: AccountId,
+        scope: &[InstrumentId],
+        deliveries: &[OptionDelivery],
+    ) -> anyhow::Result<()> {
         use nautilus_model::enums::{InstrumentCloseType, OptionPremiumStyle, SettlementType};
 
-        let close = delivery.close;
-        anyhow::ensure!(
-            self.clients.get(&client_id).is_some_and(|adapter| {
-                adapter.client.account_id() == account_id
-                    && adapter
-                        .client
-                        .reported_option_instruments()
-                        .is_some_and(|ids| ids.contains(&close.instrument_id))
-            }),
-            "unregistered broker option settlement scope"
-        );
-        anyhow::ensure!(
-            close.close_type == InstrumentCloseType::ContractExpired
-                && close.close_price.as_decimal() >= Decimal::ZERO
-                && close.ts_event <= close.ts_init
-                && delivery.signed_qty > Decimal::ZERO,
-            "invalid broker option delivery"
-        );
-        let settled = {
-            let mut cache = self.cache.borrow_mut();
+        let mut available: HashSet<_> = scope.iter().copied().collect();
+        let mut pending = Vec::new();
+        let mut cache = self.cache.borrow_mut();
+
+        for delivery in deliveries {
+            let close = delivery.close;
+            anyhow::ensure!(
+                available.remove(&close.instrument_id),
+                "duplicate or unregistered broker option delivery"
+            );
+            anyhow::ensure!(
+                close.close_type == InstrumentCloseType::ContractExpired
+                    && close.close_price.as_decimal() >= Decimal::ZERO
+                    && close.ts_event <= close.ts_init
+                    && delivery.signed_qty > Decimal::ZERO,
+                "invalid broker option delivery"
+            );
             anyhow::ensure!(
                 matches!(cache.instrument(&close.instrument_id), Some(InstrumentAny::OptionContract(option))
                     if option.settlement_type == Some(SettlementType::Cash)
@@ -8803,7 +8861,7 @@ impl ExecutionEngine {
                             && delivery.matches_settled_position(account_id, position),
                         "conflicting retained option settlement"
                     );
-                    return Ok(());
+                    continue;
                 }
             }
             let [position] = open.as_slice() else {
@@ -8813,12 +8871,14 @@ impl ExecutionEngine {
                 position.signed_qty == delivery.signed_qty && position.ts_last <= close.ts_event,
                 "broker option delivery does not match the retained position"
             );
-            let (id, qty) = (position.id, position.quantity);
-            drop(open);
-            let position = cache.update_position_from_instrument_close(id, close)?;
-            vec![(position, qty)]
-        };
-        self.publish_settled_positions(&close, settled);
+            pending.push((position.id, close));
+        }
+        let settled = cache.update_positions_from_instrument_closes(&pending)?;
+        drop(cache);
+
+        for ((position, qty), (_, close)) in settled.into_iter().zip(pending) {
+            self.publish_settled_positions(&close, vec![(position, qty)]);
+        }
         Ok(())
     }
 

@@ -847,6 +847,23 @@ pub trait CacheDatabaseAdapter {
         anyhow::bail!("atomic position fee settlement is not supported by this backing")
     }
 
+    /// Persist broker-reported closes together against their original positions.
+    /// Backings without batch support retain the ordinary single-position path.
+    ///
+    /// # Errors
+    /// Returns an error if the batch is unsupported, a close is invalid or persistence fails.
+    fn commit_position_closes(
+        &self,
+        updates: &[(&Position, InstrumentClose)],
+    ) -> anyhow::Result<()> {
+        let [(previous, close)] = updates else {
+            anyhow::bail!("atomic position closes are not supported by this backing");
+        };
+        let mut position = (**previous).clone();
+        position.apply_instrument_close(*close)?;
+        self.update_position(&position)
+    }
+
     /// Updates an order in the cache with an order event.
     ///
     /// # Errors

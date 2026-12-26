@@ -1553,6 +1553,81 @@ pub(crate) struct ContractHistory<'a> {
 }
 
 impl ContractHistory<'_> {
+    // Standalone fill queries have no retained positions to settle. Reconcile
+    // the final wallet and custody separately from the original executions.
+    pub(crate) fn replay_fill_history(
+        &self,
+        at: UnixNanos,
+        operations: &BTreeMap<String, Value>,
+    ) -> anyhow::Result<ReconciledSpotHistory> {
+        let (expirations, other): (Vec<_>, Vec<_>) = operations
+            .iter()
+            .partition(|(_, row)| row["type"] == "OPERATION_TYPE_OPTION_EXPIRATION");
+        let mut history =
+            self.replay(at, other.into_iter().map(|(_, row)| row.clone()).collect())?;
+
+        for (operation, row) in expirations {
+            let item = self
+                .instruments
+                .iter()
+                .find(|item| {
+                    item.manifest.family == InstrumentFamily::Option
+                        && row["instrumentUid"] == item.manifest.mapping.uid
+                })
+                .context("unverified option expiration")?;
+            let manifest = &item.manifest;
+            let id = manifest.mapping.instrument;
+            anyhow::ensure!(
+                !operation.trim().is_empty()
+                    && row["id"] == *operation
+                    && row["positionUid"] == manifest.position_uid
+                    && row
+                        .get("ticker")
+                        .is_none_or(|v| v == "" || *v == manifest.ticker)
+                    && row
+                        .get("classCode")
+                        .is_none_or(|v| v == "" || *v == manifest.class_code)
+                    && row
+                        .get("commission")
+                        .map(|v| Money::deserialize(v)?.rub_nanos(true))
+                        .transpose()?
+                        .unwrap_or_default()
+                        == 0
+                    && row
+                        .get("instrumentType")
+                        .is_none_or(|kind| kind == "option")
+                    && row.get("tradesInfo").is_none()
+                    && row
+                        .get("childOperations")
+                        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)),
+                "ambiguous historical option expiration"
+            );
+            let last = history
+                .executions
+                .iter()
+                .filter(|execution| execution.instrument_id == id)
+                .flat_map(|execution| execution.trades.iter().map(|trade| trade.at))
+                .max();
+            let posting =
+                crate::lifecycle::posting(item, row, &history.account, self.opened, at, last)?;
+            let delivery = posting.delivery.context("missing option delivery")?;
+            anyhow::ensure!(
+                history.positions.remove(&id) == Some(delivery.signed_qty),
+                "expiration does not match the outstanding long option"
+            );
+            history.cash_nanos = history
+                .cash_nanos
+                .checked_add(posting.amount_nanos)
+                .context("option payment overflow")?;
+            history
+                .contract_postings
+                .as_mut()
+                .context("missing contract ledger")?
+                .insert(operation.to_owned(), posting.evidence);
+        }
+        Ok(history)
+    }
+
     pub(crate) fn replay(
         &self,
         at: UnixNanos,
@@ -2826,6 +2901,96 @@ mod tests {
         );
         rows[1]["tradesInfo"]["trades"][0]["price"]["currency"] = json!("rub");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(Environment::Production, 500, 497)]
+    #[case(Environment::Sandbox, 100, 897)]
+    fn option_fill_history_reconciles_exact_expiration_without_a_sale(
+        #[case] environment: Environment,
+        #[case] premium: i64,
+        #[case] cash: i128,
+    ) {
+        let (start, end, mut item, _, mut rows) = spot_fixture();
+        let (_, mut terms) = crate::orders::tests::bond_fixture();
+        terms.instrument = item.manifest.mapping.instrument;
+        terms.money.lot_size = Decimal::TEN;
+        terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+        item.manifest.family = InstrumentFamily::Option;
+        item.manifest.expected_activation = Some(start);
+        item.manifest.expected_expiry = Some(end);
+        item.source = json!({"instrument":{"lastTradeDate":"2026-01-02T15:00:00Z"}});
+        item.manifest.expected_underlying_units = Some(Decimal::from(5));
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let scope = ContractHistory {
+            environment,
+            account: environment.account_id("account").unwrap(),
+            opened: start,
+            instruments: std::slice::from_ref(&item),
+            book: &book,
+        };
+        rows[1]["payment"]["units"] = json!((-premium).to_string());
+        let mut operations: BTreeMap<_, _> = rows
+            .into_iter()
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row))
+            .collect();
+        let expiration = json!({
+            "id":"a","brokerAccountId":"account","type":"OPERATION_TYPE_OPTION_EXPIRATION",
+            "instrumentUid":"share","positionUid":"position","instrumentType":"option",
+            "state":"OPERATION_STATE_EXECUTED","date":"2026-01-02T16:00:00Z",
+            "quantity":"10","quantityDone":"10","quantityRest":"0",
+            "payment":{"currency":"rub","units":"125","nano":0}
+        });
+        operations.insert("a".to_owned(), expiration.clone());
+        let history = scope.replay_fill_history(end, &operations).unwrap();
+        assert_eq!(history.cash_nanos, (cash + 125) * 1_000_000_000);
+        assert!(history.positions.is_empty());
+        assert_eq!(history.executions.len(), 1);
+        assert_eq!(history.executions[0].side, OrderSide::Buy);
+        assert!(
+            scope
+                .replay(end, operations.values().cloned().collect())
+                .is_err()
+        );
+        let mut zero = expiration.clone();
+        zero["payment"]["units"] = json!("0");
+        operations.insert("a".to_owned(), zero);
+        assert_eq!(
+            scope
+                .replay_fill_history(end, &operations)
+                .unwrap()
+                .cash_nanos,
+            cash * 1_000_000_000
+        );
+
+        for (field, value) in [
+            ("positionUid", json!("foreign")),
+            ("brokerAccountId", json!("foreign")),
+            ("instrumentUid", json!("foreign")),
+            ("date", json!("2026-01-02T14:00:00Z")),
+            ("commission", json!({"currency":"rub","units":"-1"})),
+            ("payment", json!({"currency":"rub","units":"-1"})),
+            ("tradesInfo", json!({"trades":[]})),
+            ("quantityRest", json!("1")),
+        ] {
+            let mut bad = expiration.clone();
+            bad[field] = value;
+            operations.insert("a".to_owned(), bad);
+            assert!(
+                scope.replay_fill_history(end, &operations).is_err(),
+                "{field}"
+            );
+        }
+        let mut partial = expiration.clone();
+        partial["quantity"] = json!("9");
+        partial["quantityDone"] = json!("9");
+        operations.insert("a".to_owned(), partial);
+        assert!(scope.replay_fill_history(end, &operations).is_err());
+        operations.insert("a".to_owned(), expiration.clone());
+        let mut duplicate = expiration;
+        duplicate["id"] = json!("b");
+        operations.insert("b".to_owned(), duplicate);
+        assert!(scope.replay_fill_history(end, &operations).is_err());
     }
 
     #[rstest::rstest]

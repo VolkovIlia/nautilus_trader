@@ -3965,6 +3965,49 @@ impl DatabaseQueries {
         })
     }
 
+    // A position may be backed by its original fills or by a replay snapshot.
+    // Lock both sources in stable order and derive closes from persisted data.
+    pub(super) async fn commit_position_closes(
+        pool: &PgPool,
+        trader_id: &TraderId,
+        mut updates: Vec<(Position, InstrumentClose)>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(!updates.is_empty(), "empty position close batch");
+        updates.sort_unstable_by_key(|(position, _)| position.id);
+        let mut transaction = pool.begin().await?;
+
+        for (previous, close) in updates {
+            anyhow::ensure!(previous.trader_id == *trader_id, "foreign position close");
+            let id = previous.id;
+            sqlx::query("SELECT event_sequence FROM position_event WHERE position_id = $1 AND trader_id = $2 ORDER BY event_sequence FOR UPDATE")
+                .bind(id.to_string())
+                .bind(trader_id.to_string())
+                .execute(&mut *transaction).await?;
+            sqlx::query(r#"SELECT id FROM "position" WHERE id = $1 AND trader_id = $2 FOR UPDATE"#)
+                .bind(id.to_string())
+                .bind(trader_id.to_string())
+                .execute(&mut *transaction)
+                .await?;
+            let mut current = Self::load_position_on(&mut transaction, &id, trader_id)
+                .await?
+                .context("missing persisted position for settlement")?;
+            anyhow::ensure!(
+                serde_json::to_value(&current)? == serde_json::to_value(&previous)?,
+                "stale position close predecessor for {id}"
+            );
+            current.apply_instrument_close(close)?;
+            Self::insert_position_snapshot(
+                &mut transaction,
+                PositionSnapshot::from_replay_state(&current, None),
+            )
+            .await?;
+        }
+        transaction
+            .commit()
+            .await
+            .context("position close commit failed, reload canonical positions")
+    }
+
     /// Commit only position projections, without touching broker-owned account
     /// balances or synthesizing a fee receipt on a calculated account.
     /// # Errors

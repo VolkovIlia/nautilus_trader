@@ -7298,6 +7298,51 @@ mod tests {
         }
         engine.verify_recovered_execution_facts().unwrap();
 
+        let deliveries = contracts
+            .iter()
+            .enumerate()
+            .skip(futures)
+            .rev()
+            .map(|(index, (symbol, _, lots, _))| OptionDelivery {
+                close: InstrumentClose::new(
+                    InstrumentId::from(*symbol),
+                    Price::from(if index == 0 { "0.00" } else { "1.25" }),
+                    InstrumentCloseType::ContractExpired,
+                    1_010.into(),
+                    1_020.into(),
+                ),
+                signed_qty: Decimal::from(*lots),
+            })
+            .collect::<Vec<_>>();
+
+        if let [first, second] = deliveries.as_slice() {
+            let mut wrong = second.clone();
+            wrong.signed_qty += Decimal::ONE;
+            for conflict in [first.clone(), wrong] {
+                assert!(
+                    engine
+                        .recover_reported_option_deliveries(
+                            client,
+                            account,
+                            &[first.clone(), conflict]
+                        )
+                        .is_err()
+                );
+                let cache = cache.borrow();
+
+                for (_, key, _, _) in contracts {
+                    assert!(
+                        cache.is_position_open(
+                            cache.position_id(&ClientOrderId::from(key)).unwrap()
+                        )
+                    );
+                }
+            }
+        }
+        engine
+            .recover_reported_option_deliveries(client, account, &deliveries)
+            .unwrap();
+
         // Deliver non-anchor contracts in reverse order after all fees settle.
         for (index, (symbol, key, lots, _)) in contracts.into_iter().enumerate().rev() {
             let instrument = InstrumentId::from(symbol);

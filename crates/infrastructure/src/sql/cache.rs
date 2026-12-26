@@ -175,7 +175,7 @@ mod tests {
         let mut buffer = WriteBuffer::default();
         let (reply, receiver) = tokio::sync::oneshot::channel();
         drop(receiver);
-        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
         assert!(
             buffer
                 .first_write_failure
@@ -202,7 +202,7 @@ mod tests {
 
         let (reply, receiver) = tokio::sync::oneshot::channel();
         drop(receiver);
-        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
         let error = writer
             .send(DatabaseQuery::Add("stale".to_owned(), vec![2]))
             .unwrap_err();
@@ -260,7 +260,7 @@ mod tests {
     async fn test_fee_settlement_delivered_success_ack_keeps_writer_healthy() {
         let mut buffer = WriteBuffer::default();
         let (reply, receiver) = tokio::sync::oneshot::channel();
-        acknowledge_fee_settlement(&mut buffer, reply, Ok(()));
+        acknowledge_settlement(&mut buffer, reply, Ok(()));
         receiver.await.unwrap().unwrap();
         assert!(buffer.first_write_failure.is_none());
         assert!(!buffer.write_failed.load(Ordering::Acquire));
@@ -944,6 +944,10 @@ enum WriteCommand {
         previous_positions: Vec<PositionSnapshot>,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    PositionCloses {
+        updates: Vec<(Position, InstrumentClose)>,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    },
     PositionFeeSettlement {
         positions: Vec<PositionSnapshot>,
         previous_positions: Vec<PositionSnapshot>,
@@ -965,6 +969,7 @@ impl WriteCommand {
                 | Self::Flush(_)
                 | Self::FeeSettlement { .. }
                 | Self::PositionFeeSettlement { .. }
+                | Self::PositionCloses { .. }
                 | Self::ExecutionFacts { .. }
                 | Self::Query(DatabaseQuery::Close)
         )
@@ -1228,7 +1233,7 @@ async fn check_account_ownership(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 // A committed settlement whose receiver disappeared may not have been
 // published to the in-memory cache. Fence subsequent settlements until recovery.
-fn acknowledge_fee_settlement(
+fn acknowledge_settlement(
     buffer: &mut WriteBuffer,
     reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     result: anyhow::Result<()>,
@@ -1244,7 +1249,7 @@ fn acknowledge_fee_settlement(
 
     if matches!(reply.send(result), Err(Ok(()))) {
         let message =
-            "fee settlement committed but acknowledgement receiver dropped; reload canonical state";
+            "settlement committed but acknowledgement receiver dropped; reload canonical state";
         buffer
             .first_write_failure
             .get_or_insert_with(|| message.to_owned());
@@ -1329,7 +1334,19 @@ async fn handle_query(
                 )
                 .await
             };
-            acknowledge_fee_settlement(buffer, reply, result);
+            acknowledge_settlement(buffer, reply, result);
+            return ControlFlow::Continue(());
+        }
+        WriteCommand::PositionCloses { updates, reply } => {
+            drain_buffer(pool, trader_id, buffer).await;
+            let result = if let Some(error) = &buffer.first_write_failure {
+                Err(anyhow::anyhow!(
+                    "position close blocked by earlier writer failure: {error}"
+                ))
+            } else {
+                DatabaseQueries::commit_position_closes(pool, trader_id, updates).await
+            };
+            acknowledge_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
         WriteCommand::PositionFeeSettlement {
@@ -1351,7 +1368,7 @@ async fn handle_query(
                 )
                 .await
             };
-            acknowledge_fee_settlement(buffer, reply, result);
+            acknowledge_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
         WriteCommand::ExecutionFacts { batch, reply } => {
@@ -1364,7 +1381,7 @@ async fn handle_query(
                 DatabaseQueries::commit_execution_facts(pool, *trader_id, &batch).await
             };
             // Use the same sticky fence for any failed or uncertain commit.
-            acknowledge_fee_settlement(buffer, reply, result);
+            acknowledge_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
         WriteCommand::ReadRecovery(reply) => {
@@ -2338,6 +2355,22 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         })
     }
 
+    fn commit_position_closes(
+        &self,
+        updates: &[(&Position, InstrumentClose)],
+    ) -> anyhow::Result<()> {
+        let updates = updates
+            .iter()
+            .map(|(position, close)| ((**position).clone(), *close))
+            .collect();
+        block_on_nautilus_with(|| async {
+            let (reply, result) = tokio::sync::oneshot::channel();
+            self.tx
+                .send(WriteCommand::PositionCloses { updates, reply })?;
+            result.await?
+        })
+    }
+
     fn supports_atomic_position_fee_settlement(&self) -> bool {
         true
     }
@@ -2498,8 +2531,10 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
                 )
                 .await
             }
-            WriteCommand::FeeSettlement { .. } | WriteCommand::PositionFeeSettlement { .. } => {
-                unreachable!("fee settlement runs before buffering")
+            WriteCommand::FeeSettlement { .. }
+            | WriteCommand::PositionFeeSettlement { .. }
+            | WriteCommand::PositionCloses { .. } => {
+                unreachable!("settlement runs before buffering")
             }
             WriteCommand::ExecutionFacts { .. } => {
                 unreachable!("execution fact admission runs before buffering")
