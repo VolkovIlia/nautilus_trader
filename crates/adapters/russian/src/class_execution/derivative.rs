@@ -19,12 +19,40 @@ pub(crate) enum ObserverOrderQuery<'a> {
 // charges each command once, even if a previous command is still working.
 #[derive(Default)]
 struct DayFunding {
+    held_margin: Decimal,
     projected: HashMap<InstrumentId, (i64, i64)>,
     working: Decimal,
     fees: Decimal,
 }
 
 impl DayFunding {
+    fn reserve_futures(
+        &mut self,
+        item: &VerifiedInstrument,
+        held: Decimal,
+        purchasing: bool,
+        (buy, sell): (Decimal, Decimal),
+    ) -> anyhow::Result<()> {
+        let lot = Decimal::from(item.manifest.mapping.lot_size);
+        let short = held < Decimal::ZERO;
+        let per_lot = if short { sell } else { buy };
+        anyhow::ensure!(
+            item.manifest.family == InstrumentFamily::Future
+                && !(short && purchasing)
+                && lot > Decimal::ZERO
+                && held.checked_rem(lot) == Some(Decimal::ZERO)
+                && per_lot > Decimal::ZERO,
+            "invalid DAY futures inventory or margin"
+        );
+        self.held_margin = held
+            .abs()
+            .checked_div(lot)
+            .and_then(|lots| lots.checked_mul(per_lot))
+            .and_then(|amount| self.held_margin.checked_add(amount))
+            .context("held derivative margin overflow")?;
+        Ok(())
+    }
+
     fn add(
         &mut self,
         risk: &crate::production_risk::ProductionDerivativeRisk,
@@ -75,7 +103,7 @@ impl DayFunding {
     fn budget(
         &self,
         wallet: &AccountBalance,
-        held_margin: Decimal,
+        guarantee: Decimal,
         proposed: Decimal,
         lots: i64,
         risk: &crate::production_risk::ProductionDerivativeRisk,
@@ -88,13 +116,13 @@ impl DayFunding {
         let remaining = wallet
             .total
             .as_decimal()
-            .checked_sub(held_margin)
+            .checked_sub(self.held_margin.max(guarantee))
             .and_then(|cash| cash.checked_sub(self.working))
             .context("derivative DAY aggregate overflow")?
             .min(free);
         anyhow::ensure!(
             wallet.currency == Currency::RUB()
-                && held_margin >= Decimal::ZERO
+                && guarantee >= Decimal::ZERO
                 && proposed > Decimal::ZERO
                 && self.working >= proposed
                 && self.working
@@ -130,7 +158,6 @@ impl ClassScope {
         let [wallet] = cut.balances.as_slice() else {
             anyhow::bail!("expected one sandbox derivative wallet");
         };
-        let mut held_margin = Decimal::ZERO;
         let mut margins = HashMap::new();
         let mut funding = DayFunding::default();
         let mut purchases = Vec::new();
@@ -170,26 +197,15 @@ impl ClassScope {
         for item in self.instruments() {
             let id = item.manifest.mapping.instrument;
             let held = scoped_units(self, cut, item)?;
-            anyhow::ensure!(
-                held >= Decimal::ZERO,
-                "working purchases require long or flat positions"
-            );
-
-            if item.manifest.family == InstrumentFamily::Future
-                && (!held.is_zero() || purchases.iter().any(|(order, _)| order.instrument() == id))
-            {
-                let per_lot = live_instruments::futures_margin(client, item).await?.0;
-                let lot = Decimal::from(item.manifest.mapping.lot_size);
-                anyhow::ensure!(
-                    held.checked_rem(lot) == Some(Decimal::ZERO) && per_lot > Decimal::ZERO,
-                    "invalid held futures margin"
-                );
-                held_margin = held
-                    .checked_div(lot)
-                    .and_then(|lots| lots.checked_mul(per_lot))
-                    .and_then(|amount| held_margin.checked_add(amount))
-                    .context("held derivative margin overflow")?;
-                margins.insert(id, per_lot);
+            let purchasing = purchases.iter().any(|(order, _)| order.instrument() == id);
+            if item.manifest.family == InstrumentFamily::Future && (!held.is_zero() || purchasing) {
+                let margin = live_instruments::futures_margin(client, item).await?;
+                funding.reserve_futures(item, held, purchasing, margin)?;
+                if purchasing {
+                    margins.insert(id, margin.0);
+                }
+            } else {
+                anyhow::ensure!(held >= Decimal::ZERO, "short option inventory");
             }
         }
 
@@ -247,13 +263,7 @@ impl ClassScope {
                 proposed_debit = debit;
             }
         }
-        let budget = funding.budget(
-            wallet,
-            held_margin.max(guarantee),
-            proposed_debit,
-            proposed.lots(),
-            risk,
-        )?;
+        let budget = funding.budget(wallet, guarantee, proposed_debit, proposed.lots(), risk)?;
         let fees = Money::from_decimal_exact(funding.fees, Currency::RUB())?;
         risk.check_portfolio(
             self.instruments(),
@@ -1570,6 +1580,88 @@ mod tests {
                 .is_zero()
         );
         assert_eq!(spent, Decimal::from(80));
+    }
+
+    #[rstest::rstest]
+    fn derivative_day_reserves_each_side_of_independent_futures() {
+        let (mut future, mut terms) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut peer = future.clone();
+        peer.manifest.mapping.instrument = InstrumentId::from("SHORT.MOEX");
+        let mut funding = DayFunding::default();
+        let margins = (Decimal::from(15), Decimal::from(25));
+        funding
+            .reserve_futures(&future, Decimal::TEN, true, margins)
+            .unwrap();
+        funding
+            .reserve_futures(&peer, Decimal::from(-20), false, margins)
+            .unwrap();
+        assert_eq!(funding.held_margin, Decimal::from(65));
+
+        for (held, purchasing, rates) in [
+            (-10, true, margins),
+            (-11, false, margins),
+            (-10, false, (Decimal::ONE, Decimal::ZERO)),
+            (-20, false, (Decimal::ONE, Decimal::MAX)),
+        ] {
+            assert!(
+                funding
+                    .reserve_futures(&peer, Decimal::from(held), purchasing, rates)
+                    .is_err()
+            );
+        }
+        assert_eq!(funding.held_margin, Decimal::from(65));
+
+        let (profile, _, _) = crate::production_risk::tests::setup();
+        let mut risk = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::from([(peer.manifest.mapping.instrument, 20)]),
+            max_batch_debit_rub_nanos: 25_000_000_000,
+            min_free_rub_nanos: 10_000_000_000,
+        };
+        terms.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("purchase"),
+            &future,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        funding
+            .add(
+                &risk,
+                &order,
+                Decimal::TEN,
+                1,
+                Decimal::from(25),
+                Decimal::ONE,
+            )
+            .unwrap();
+        let budget = |risk: &crate::production_risk::ProductionDerivativeRisk, locked: Decimal| {
+            let wallet = AccountBalance::new_checked(
+                Money::from("100 RUB"),
+                Money::from_decimal_exact(locked, Currency::RUB()).unwrap(),
+                Money::from_decimal_exact(Decimal::from(100) - locked, Currency::RUB()).unwrap(),
+            )
+            .unwrap();
+            funding.budget(&wallet, locked, Decimal::from(25), 1, risk)
+        };
+        assert_eq!(
+            budget(&risk, Decimal::from(60)).unwrap().remaining,
+            Decimal::TEN
+        );
+        assert!(budget(&risk, Decimal::new(65_000_000_001, 9)).is_err());
+        risk.min_free_rub_nanos += 1;
+        assert!(budget(&risk, Decimal::from(60)).is_err());
     }
 
     #[rstest::rstest]

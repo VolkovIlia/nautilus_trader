@@ -1264,6 +1264,16 @@ impl ClassScope {
             && self.verified.manifest.family == InstrumentFamily::Future
             && matches!(reservation.single, ClassReservation::Buy { .. })
             && before.derivative_order_block()? > 0;
+        let mut working = HashSet::new();
+        for id in reserved_orders.keys() {
+            working.insert(
+                owner
+                    .journal()
+                    .order(*id)
+                    .context("missing working contract")?
+                    .instrument(),
+            );
+        }
         let contract_balance =
             |inventory: &AccountObservation,
              withdrawal: &crate::accounts::WithdrawalObservation| {
@@ -1273,6 +1283,7 @@ impl ClassScope {
                     }
                     ClassReservation::Buy { minimum_nanos } => inventory.derivative_order_balance(
                         verified,
+                        &working,
                         withdrawal,
                         minimum_nanos,
                         clock(),
@@ -1538,16 +1549,6 @@ impl ClassScope {
         };
 
         if !deliveries.is_empty() {
-            let mut working = HashSet::new();
-            for id in reserved_orders.keys() {
-                working.insert(
-                    owner
-                        .journal()
-                        .order(*id)
-                        .context("missing working contract")?
-                        .instrument(),
-                );
-            }
             ledger.apply_expirations(&deliveries, &working)?;
         }
         let mut totals = HashMap::new();

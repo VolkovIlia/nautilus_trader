@@ -610,18 +610,43 @@ impl AccountObservation {
             self.derivative_order_block()? == priced,
             "broker order block differs from priced DAY purchases"
         );
-        self.reconcile_order_balance(verified, withdrawal, priced, at, max_age_ns, true)
+        self.reconcile_order_balance(verified, withdrawal, priced, at, max_age_ns, None)
     }
 
     pub(crate) fn derivative_order_balance(
         &self,
         verified: &[VerifiedInstrument],
+        purchases: &HashSet<InstrumentId>,
         withdrawal: &WithdrawalObservation,
         minimum_nanos: i128,
         at: UnixNanos,
         max_age_ns: u64,
     ) -> anyhow::Result<AccountBalance> {
-        self.reconcile_order_balance(verified, withdrawal, minimum_nanos, at, max_age_ns, false)
+        anyhow::ensure!(
+            !purchases.is_empty(),
+            "missing working derivative purchases"
+        );
+
+        for id in purchases {
+            anyhow::ensure!(
+                verified.iter().any(|item| {
+                    item.manifest.mapping.instrument == *id
+                        && matches!(
+                            item.manifest.family,
+                            InstrumentFamily::Future | InstrumentFamily::Option
+                        )
+                }),
+                "unverified working derivative purchase for {id}"
+            );
+        }
+        self.reconcile_order_balance(
+            verified,
+            withdrawal,
+            minimum_nanos,
+            at,
+            max_age_ns,
+            Some(purchases),
+        )
     }
 
     fn reconcile_order_balance(
@@ -631,7 +656,7 @@ impl AccountObservation {
         minimum_nanos: i128,
         at: UnixNanos,
         max_age_ns: u64,
-        allow_securities: bool,
+        sandbox_purchases: Option<&HashSet<InstrumentId>>,
     ) -> anyhow::Result<AccountBalance> {
         let orders = self.derivative_order_block()?;
         withdrawal.window.validate(at, max_age_ns, max_age_ns)?;
@@ -645,13 +670,20 @@ impl AccountObservation {
                 .iter()
                 .find(|item| item.manifest.mapping.instrument == holding.instrument)
                 .context("unmapped derivative position")?;
+            // Covering an existing short requires its own reservation and order intent.
+            let independent_short = item.manifest.family == InstrumentFamily::Future
+                && sandbox_purchases.is_some_and(|ids| !ids.contains(&holding.instrument))
+                && holding
+                    .quantity
+                    .checked_rem(i64::from(item.manifest.mapping.lot_size))
+                    == Some(0);
             anyhow::ensure!(
                 holding.blocked == 0
-                    && holding.quantity >= 0
+                    && (holding.quantity >= 0 || independent_short)
                     && (matches!(
                         item.manifest.family,
                         InstrumentFamily::Future | InstrumentFamily::Option
-                    ) || allow_securities
+                    ) || sandbox_purchases.is_none()
                         && matches!(
                             item.manifest.family,
                             InstrumentFamily::Share
@@ -661,7 +693,7 @@ impl AccountObservation {
                 "unsupported derivative position with active purchases"
             );
             held_futures |=
-                holding.quantity > 0 && item.manifest.family == InstrumentFamily::Future;
+                holding.quantity != 0 && item.manifest.family == InstrumentFamily::Future;
         }
         anyhow::ensure!(
             self.portfolio_window.received_at <= withdrawal.window.started_at
@@ -768,9 +800,10 @@ mod tests {
         let raw =
             json!({"money":[{"currency":"rub","units":"1000"}],"blocked":positions["blocked"]});
         let withdrawal = WithdrawalObservation::decode(raw.clone(), window(3, 4)).unwrap();
+        let purchases = HashSet::from([items[0].manifest.mapping.instrument]);
         let minimum = 250_100_000_000;
         let balance = inventory
-            .derivative_order_balance(&items, &withdrawal, minimum, 5.into(), 10)
+            .derivative_order_balance(&items, &purchases, &withdrawal, minimum, 5.into(), 10)
             .unwrap();
         assert_eq!(balance.total.as_decimal(), Decimal::from(1000));
         assert_eq!(balance.locked.as_decimal(), Decimal::new(2501, 1));
@@ -784,13 +817,20 @@ mod tests {
         for invalid in [0, minimum + 1] {
             assert!(
                 inventory
-                    .derivative_order_balance(&items, &withdrawal, invalid, 5.into(), 10)
+                    .derivative_order_balance(
+                        &items,
+                        &purchases,
+                        &withdrawal,
+                        invalid,
+                        5.into(),
+                        10
+                    )
                     .is_err()
             );
         }
         assert!(
             inventory
-                .derivative_order_balance(&items, &withdrawal, minimum, 15.into(), 10)
+                .derivative_order_balance(&items, &purchases, &withdrawal, minimum, 15.into(), 10)
                 .is_err()
         );
 
@@ -800,7 +840,7 @@ mod tests {
             let wrong = WithdrawalObservation::decode(changed, window(3, 4)).unwrap();
             assert!(
                 inventory
-                    .derivative_order_balance(&items, &wrong, minimum, 5.into(), 10)
+                    .derivative_order_balance(&items, &purchases, &wrong, minimum, 5.into(), 10)
                     .is_err()
             );
         }
@@ -831,6 +871,7 @@ mod tests {
         ]});
         let windows = (window(1, 2), window(2, 3));
         assert!(decode("a", positions.clone(), portfolio.clone(), &items, windows).is_err());
+        let purchases = HashSet::from([items[0].manifest.mapping.instrument]);
         let minimum_nanos = 100_000_000_000;
         let reservation = ClassReservation::Buy { minimum_nanos };
 
@@ -864,7 +905,14 @@ mod tests {
             "blockedGuarantee":[{"currency":"rub","units":"250","nano":100_000_000}]});
         let verify = |value, minimum| {
             let withdrawal = WithdrawalObservation::decode(value, window(3, 4)).unwrap();
-            inventory.derivative_order_balance(&items, &withdrawal, minimum, 5.into(), 10)
+            inventory.derivative_order_balance(
+                &items,
+                &purchases,
+                &withdrawal,
+                minimum,
+                5.into(),
+                10,
+            )
         };
         let balance = verify(raw.clone(), minimum_nanos).unwrap();
         assert_eq!(balance.total.as_decimal(), Decimal::from(1000));
@@ -879,6 +927,70 @@ mod tests {
         let mut missing = raw;
         missing["blockedGuarantee"] = json!([]);
         assert!(verify(missing, minimum_nanos).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn working_purchase_preserves_independent_short_guarantee(#[case] family: InstrumentFamily) {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut peer = future.clone();
+        peer.manifest.family = family;
+        peer.manifest.mapping.instrument = InstrumentId::from("PEER.MOEX");
+        peer.manifest.mapping.uid = "peer".into();
+        peer.manifest.position_uid = "peer-pos".into();
+        let short = future.manifest.mapping.instrument;
+        let target = peer.manifest.mapping.instrument;
+        let items = [peer, future];
+        let positions = json!({"accountId":"a","money":[{"currency":"rub","units":"900"}],
+            "blocked":[{"currency":"rub","units":"350"}],
+            "futures":[{"instrumentUid":"uid","positionUid":"pos","balance":"-20"}]});
+        let portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "quantity":{"units":"1000"},"blockedLots":{"units":"350"}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"futures","quantity":{"units":"-20"}}
+        ]});
+        let minimum_nanos = 100_000_000_000;
+        let reservation = ClassReservation::Buy { minimum_nanos };
+        let inventory = decode_scoped(
+            "a",
+            positions,
+            portfolio,
+            &items,
+            (window(1, 2), window(2, 3)),
+            Some(&reservation.into()),
+        )
+        .unwrap();
+        let raw = json!({"money":[{"currency":"rub","units":"1000"}],
+            "blocked":[{"currency":"rub","units":"350"}],
+            "blockedGuarantee":[{"currency":"rub","units":"250"}]});
+        let withdrawal = WithdrawalObservation::decode(raw, window(3, 4)).unwrap();
+        let verify = |inventory: &AccountObservation, purchases: &[InstrumentId]| {
+            inventory.derivative_order_balance(
+                &items,
+                &purchases.iter().copied().collect(),
+                &withdrawal,
+                minimum_nanos,
+                5.into(),
+                10,
+            )
+        };
+        let balance = verify(&inventory, &[target]).unwrap();
+        assert_eq!(balance.free.as_decimal(), Decimal::from(650));
+        assert_eq!(balance.locked.as_decimal(), Decimal::from(350));
+        assert!(verify(&inventory, &[]).is_err());
+        assert!(verify(&inventory, &[short, target]).is_err());
+        assert!(verify(&inventory, &[InstrumentId::from("UNKNOWN.MOEX")]).is_err());
+        assert!(
+            inventory
+                .priced_derivative_balance(&items, &withdrawal, minimum_nanos, 5.into(), 10)
+                .is_err()
+        );
+        let mut invalid = inventory;
+        invalid.holdings[0].quantity = -19;
+        invalid.holdings[0].unblocked = -19;
+        assert!(verify(&invalid, &[target]).is_err());
     }
 
     #[rstest::rstest]

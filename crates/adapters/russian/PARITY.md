@@ -4536,8 +4536,14 @@ one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
 Each position and entry price uses only that contract's fills.
-Working sales and working orders alongside short positions still require
-a single-contract scope.
+Sandbox DAY purchases can coexist with a short future on a different
+contract. Admission requires that short to be within the profile, reserves
+sell-side margin for its absolute lot count and buy-side margin for longs,
+then uses the greater of aggregate reference margin and the broker guarantee.
+Recovery verifies the signed quantity against the journal and both broker
+views, with the working purchase block separate from held margin. A purchase
+on the short contract remains a cover and cannot enter this opening path.
+Working sales still require a single-contract scope.
 
 For sandbox cash-settled premium options, the journal can cover multiple
 expirations on one account, including an account with futures. Each
