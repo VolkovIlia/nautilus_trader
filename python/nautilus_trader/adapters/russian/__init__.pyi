@@ -484,6 +484,14 @@ class TBankHistoryClient:
         journal: TBankOrderJournal | None = None,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[list[model.OrderStatusReport]]: ...
+    def active_derivative_execution_snapshot(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        *,
+        journal: TBankOrderJournal | None = None,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[tuple[list[model.OrderStatusReport], list[model.ExecutionFillFact]]]: ...
     def preview_derivative_orders(
         self,
         provider: TBankInstrumentProvider,

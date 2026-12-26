@@ -1513,19 +1513,36 @@ impl PyTBankHistoryClient {
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let retained = journal
-                .map(|journal| {
-                    let reader = journal.get();
-                    OrderJournal::read_scoped(
-                        &reader.path,
-                        &reader.account,
-                        reader.production_instrument,
-                    )
-                })
-                .transpose()
-                .map_err(to_pyruntime_err)?;
+            let retained = PyTBankOrderJournal::read_optional(journal.as_ref())?;
             client
                 .active_derivative_order_reports(
+                    &account,
+                    &provider.get().universe,
+                    max_age_ns,
+                    retained.as_ref(),
+                )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Return active DAY statuses and complete, twice-confirmed execution facts.
+    /// The per-trade commission remains unknown. No journal records are written.
+    #[pyo3(signature = (provider, account, *, journal=None, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[list[nautilus_trader.model.OrderStatusReport], list[nautilus_trader.model.ExecutionFillFact]]]", imports = ("typing", "nautilus_trader.model")))]
+    fn active_derivative_execution_snapshot<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        journal: Option<Py<PyTBankOrderJournal>>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let retained = PyTBankOrderJournal::read_optional(journal.as_ref())?;
+            client
+                .active_derivative_execution_snapshot(
                     &account,
                     &provider.get().universe,
                     max_age_ns,
@@ -3751,6 +3768,22 @@ struct PyTBankOrderJournal {
     path: PathBuf,
     account: String,
     production_instrument: Option<InstrumentId>,
+}
+
+impl PyTBankOrderJournal {
+    fn read_optional(journal: Option<&Py<Self>>) -> PyResult<Option<OrderJournal>> {
+        journal
+            .map(|journal| {
+                let reader = journal.get();
+                OrderJournal::read_scoped(
+                    &reader.path,
+                    &reader.account,
+                    reader.production_instrument,
+                )
+            })
+            .transpose()
+            .map_err(to_pyruntime_err)
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]

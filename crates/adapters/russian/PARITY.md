@@ -377,6 +377,33 @@ through the standard execution report channel. The engine applies its
 external order filters and strategy claims. An unchanged acceptance
 already in the cache produces no additional order event.
 
+### Active execution evidence
+
+Use `TBankClient::active_derivative_execution_snapshot` in Rust or the
+same method on `TBankHistoryClient` in Python to read statuses and trades
+in one observation window. With the node stopped, the optional journal
+provides the same identity and DAY checks as the status query.
+
+```python
+orders, facts = await client.active_derivative_execution_snapshot(
+    provider,
+    account,
+    journal=journal,
+)
+```
+
+For each partial order both individual states must contain the complete
+set of trades. A list can omit trades. Every listed trade must agree
+with the states. The client checks execution times, limit prices, ticks,
+lot conversion and trade identities before returning native
+`ExecutionFillFact` values. Commission stays unknown, including when a
+broker aggregate is available. The read leaves the journal unchanged.
+It does not settle trades or publish them to the live engine. A sparse
+partial state still supports a status-only query when independently
+verifiable.
+
+### Live derivative order queries
+
 A live batch query with `open_only=False` combines verified opening
 orders with current DAY reports. The shared LiveNode time filter applies
 inclusive bounds to closed orders and retains working orders even outside

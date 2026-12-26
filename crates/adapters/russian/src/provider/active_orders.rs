@@ -5,11 +5,11 @@ use std::{collections::BTreeMap, time::Duration};
 
 use nautilus_common::cache::Cache;
 use nautilus_model::{
-    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::OrderEventAny,
-    identifiers::{AccountId, ClientId, ClientOrderId, TraderId, VenueOrderId},
+    identifiers::{AccountId, ClientId, ClientOrderId, TradeId, TraderId, VenueOrderId},
     orders::{Order, OrderAny},
-    reports::OrderStatusReport,
+    reports::{ExecutionFillFact, FillCommission, OrderStatusReport},
     types::Quantity,
 };
 
@@ -238,6 +238,122 @@ fn inventory(raw: &Value) -> anyhow::Result<BTreeMap<&str, &Value>> {
         );
     }
     Ok(orders)
+}
+
+// A list may omit trades. Every trade it does disclose must agree with
+// the complete, independently repeated state for that venue order.
+#[derive(Default)]
+struct ActiveTrades(HashMap<TradeId, ExecutionFillFact>);
+
+impl ActiveTrades {
+    fn read(
+        order: &ActiveLimit,
+        account: AccountId,
+        row: &Value,
+        terms: &DatedTerms,
+        listed: bool,
+        at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        let mut trades = HashMap::new();
+        let mut units = Decimal::ZERO;
+        let stages = match row.get("stages") {
+            Some(value) => value
+                .as_array()
+                .context("invalid active stages")?
+                .as_slice(),
+            None if listed || order.filled.is_zero() => &[],
+            None => anyhow::bail!("missing partial execution stages"),
+        };
+
+        for stage in stages {
+            let trade_id = TradeId::new_checked(identity(stage, "tradeId")?)?;
+            let lots = integer(&stage["quantity"])?;
+            anyhow::ensure!(lots > 0, "nonpositive active trade lots");
+            let qty = terms
+                .money
+                .lot_size
+                .checked_mul(Decimal::from(lots))
+                .context("active trade quantity overflow")?;
+            units = units
+                .checked_add(qty)
+                .context("active trade total overflow")?;
+            let last_qty = Quantity::from_decimal_dp(qty, order.quantity.precision)?;
+            let quote = derivative_limit_price(
+                stage["price"].clone(),
+                terms,
+                matches!(terms.money.quotation, QuoteConvention::Points { .. }),
+                listed,
+            )?;
+            let last_px = Price::from_decimal_dp(quote, order.price.precision)?;
+            let ts_event =
+                try_datetime_to_unix_nanos(Timestamp::deserialize(&stage["executionTime"])?)?;
+            anyhow::ensure!(
+                last_qty.as_decimal() == qty
+                    && last_px.as_decimal() == quote
+                    && order.accepted <= ts_event
+                    && ts_event <= at
+                    && match order.side {
+                        OrderSide::Buy => last_px <= order.price,
+                        OrderSide::Sell => last_px >= order.price,
+                    },
+                "invalid active execution price, quantity or time"
+            );
+            let fact = ExecutionFillFact {
+                account_id: account,
+                instrument_id: order.instrument,
+                venue_order_id: order.venue,
+                client_order_id: Some(order.request),
+                trade_id,
+                order_side: order.side,
+                last_qty,
+                last_px,
+                commission: FillCommission::Unknown,
+                liquidity_side: LiquiditySide::NoLiquiditySide,
+                venue_position_id: None,
+                ts_event,
+                ts_init: at,
+            };
+            fact.validate()?;
+            anyhow::ensure!(
+                trades.insert(trade_id, fact).is_none(),
+                "duplicate active trade"
+            );
+        }
+        let filled = order.filled.as_decimal();
+        anyhow::ensure!(
+            units == filled || listed && units < filled,
+            "active trades differ from executed quantity"
+        );
+        Ok(Self(trades))
+    }
+
+    fn verify(&self, evidence: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            evidence.0.iter().all(|(id, fact)| self
+                .0
+                .get(id)
+                .is_some_and(|prior| prior.same_execution(fact))),
+            "active trade changed between broker reads"
+        );
+        Ok(())
+    }
+
+    fn append(
+        self,
+        facts: &mut Vec<ExecutionFillFact>,
+        seen: &mut HashSet<(InstrumentId, TradeId)>,
+        end: UnixNanos,
+    ) -> anyhow::Result<()> {
+        for mut fact in self.0.into_values() {
+            anyhow::ensure!(
+                fact.ts_init <= end && seen.insert((fact.instrument_id, fact.trade_id)),
+                "stale or duplicate active execution"
+            );
+            fact.ts_init = end;
+            facts.push(fact);
+        }
+        Ok(())
+    }
 }
 
 impl ActiveLimit {
@@ -521,6 +637,31 @@ impl TBankClient {
         .await
     }
 
+    /// Return active derivative DAY reports and their complete execution facts.
+    /// Two individual state reads must agree on every partial trade. Aggregate
+    /// fees do not establish per-trade commission. This read never settles fills.
+    ///
+    /// # Errors
+    /// Returns an error if orders change, executions are incomplete,
+    /// terms or identities conflict, or the observation window expires.
+    pub async fn active_derivative_execution_snapshot(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        journal: Option<&OrderJournal>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
+        self.read_limits(
+            account,
+            provider,
+            max_age_ns,
+            journal,
+            &ReconciledDays::default(),
+            true,
+        )
+        .await
+    }
+
     pub(crate) async fn observed_limits(
         &self,
         account: &str,
@@ -529,6 +670,21 @@ impl TBankClient {
         journal: Option<&OrderJournal>,
         retained: &ReconciledDays,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let (reports, _) = self
+            .read_limits(account, provider, max_age_ns, journal, retained, false)
+            .await?;
+        Ok(reports)
+    }
+
+    async fn read_limits(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        journal: Option<&OrderJournal>,
+        retained: &ReconciledDays,
+        with_trades: bool,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
         let account_id = self.scoped_account(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -549,7 +705,14 @@ impl TBankClient {
         provider.check_derivative_inventory()?;
         tokio::time::timeout(
             Duration::from_nanos(max_age_ns),
-            self.confirm_active_limits(account_id, provider, max_age_ns, journal, retained),
+            self.confirm_active_limits(
+                account_id,
+                provider,
+                max_age_ns,
+                journal,
+                retained,
+                with_trades,
+            ),
         )
         .await
         .context("active derivative order query timed out")?
@@ -562,7 +725,8 @@ impl TBankClient {
         max_age_ns: u64,
         journal: Option<&OrderJournal>,
         retained: &ReconciledDays,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        with_trades: bool,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<ExecutionFillFact>)> {
         let account = account_id.get_issuers_id();
         let now = || get_atomic_clock_realtime().get_time_ns();
         let start = now();
@@ -587,6 +751,8 @@ impl TBankClient {
         }
         let mut verified = HashMap::new();
         let mut confirmed = Vec::with_capacity(first.len());
+        let mut executions = HashMap::new();
+
         for row in first.values() {
             let id = provider.id_by_uid(identity(row, "instrumentUid")?)?;
             let item = match verified.entry(id) {
@@ -616,6 +782,14 @@ impl TBankClient {
                     )?,
                 "active order state changed"
             );
+
+            if with_trades {
+                let trades = ActiveTrades::read(&listed, account_id, &state, terms, false, now())?;
+                trades.verify(&ActiveTrades::read(
+                    &listed, account_id, row, terms, true, first_at,
+                )?)?;
+                executions.insert(listed.venue, trades);
+            }
             confirmed.push(listed);
         }
 
@@ -638,6 +812,24 @@ impl TBankClient {
                 prior.confirm_cancellation(&state, item, terms, now())?;
             }
         }
+        // Re-read after the first pass across the whole account. Equal lot
+        // totals alone cannot rule out a changed trade ID or execution price.
+        for order in &confirmed {
+            if !with_trades || order.filled.is_zero() {
+                continue;
+            }
+            let item = &verified[&order.instrument];
+            let state = self
+                .order_state(order.state_query(account, item, self.environment()))
+                .await?;
+            let at = now();
+            let terms = book.resolve(order.instrument, at, at)?;
+            let repeated = ActiveLimit::decode(&state, item, terms, false, at, journal, None)?;
+            anyhow::ensure!(*order == repeated, "partial order changed");
+            executions[&order.venue].verify(&ActiveTrades::read(
+                order, account_id, &state, terms, false, at,
+            )?)?;
+        }
         let raw = read_active_orders(self, account).await?;
         let last = inventory(&raw)?;
         let end = now();
@@ -648,6 +840,9 @@ impl TBankClient {
                 && end.as_u64() - start.as_u64() <= max_age_ns,
             "stale or changed order inventory"
         );
+
+        let mut facts = Vec::new();
+        let mut seen = HashSet::new();
 
         for order in &confirmed {
             let item = &verified[&order.instrument];
@@ -665,6 +860,22 @@ impl TBankClient {
                     )?,
                 "active order list changed"
             );
+
+            if with_trades {
+                let trades = executions
+                    .remove(&order.venue)
+                    .context("missing active trade evidence")?;
+                trades.verify(&ActiveTrades::read(
+                    order,
+                    account_id,
+                    last[order.venue.as_str()],
+                    terms,
+                    true,
+                    end,
+                )?)?;
+
+                trades.append(&mut facts, &mut seen, end)?;
+            }
         }
         let mut reports: Vec<_> = confirmed
             .iter()
@@ -679,7 +890,14 @@ impl TBankClient {
             );
             reports.push(prior.report_with_status(account_id, end, OrderStatus::Canceled));
         }
-        Ok(reports)
+        facts.sort_unstable_by(|a, b| {
+            (a.ts_event, a.instrument_id, a.trade_id.as_str()).cmp(&(
+                b.ts_event,
+                b.instrument_id,
+                b.trade_id.as_str(),
+            ))
+        });
+        Ok((reports, facts))
     }
 }
 
@@ -698,6 +916,138 @@ mod tests {
             "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
             "initialSecurityPrice":{"currency":"rub","units":"1","nano":250_000_000}
         })
+    }
+
+    #[rstest::rstest]
+    fn partial_day_requires_complete_stable_trade_evidence(
+        #[values(true, false)] future: bool,
+        #[values(true, false)] buy: bool,
+    ) {
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+        if buy {
+            row["direction"] = json!("ORDER_DIRECTION_BUY");
+        }
+        let currency = if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+            "pt."
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+            "rub"
+        };
+        let account = Environment::Production.account_id("account").unwrap();
+        let new = ActiveLimit::decode(&row, &item, &terms, false, 16.into(), None, None).unwrap();
+        row["lotsRequested"] = json!("4");
+        row["lotsExecuted"] = json!("3");
+        row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        row["executedCommission"] = json!({"currency":"rub","units":"1","nano":0});
+        row["stages"] = json!([
+            {"tradeId":"one","quantity":"1","executionTime":"1970-01-01T00:00:00.000000013Z",
+                "price":{"currency":currency,"units":"1","nano":250_000_000}},
+            {"tradeId":"two","quantity":"2","executionTime":"1970-01-01T00:00:00.000000014Z",
+                "price":{"currency":currency,"units":"1","nano":if buy {240_000_000} else {260_000_000}}}
+        ]);
+        assert!(ActiveTrades::read(&new, account, &row, &terms, false, 16.into()).is_err());
+        let order = ActiveLimit::decode(&row, &item, &terms, false, 16.into(), None, None).unwrap();
+        let read = |state: &Value, listed| {
+            ActiveTrades::read(&order, account, state, &terms, listed, 16.into())
+        };
+        let evidence = read(&row, false).unwrap();
+        let fact = &evidence.0[&TradeId::from("two")];
+        assert_eq!(fact.last_qty.as_decimal(), Decimal::from(20));
+        assert_eq!(
+            fact.last_px.as_decimal(),
+            Decimal::new(if buy { 124 } else { 126 }, 2)
+        );
+        assert_eq!(fact.commission, FillCommission::Unknown);
+        assert!(fact.clone().into_final_report().is_err());
+        assert_eq!(fact.client_order_id, Some(order.request));
+        assert_eq!(fact.ts_event, UnixNanos::from(14_u64));
+        let mut facts = Vec::new();
+        let mut seen = HashSet::new();
+        assert!(
+            read(&row, false)
+                .unwrap()
+                .append(&mut facts, &mut seen, 15.into())
+                .is_err()
+        );
+        read(&row, false)
+            .unwrap()
+            .append(&mut facts, &mut seen, 17.into())
+            .unwrap();
+        assert_eq!(facts.len(), 2);
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.ts_init == UnixNanos::from(17_u64))
+        );
+        let mut peer = row.clone();
+        peer["orderId"] = json!("peer-venue");
+        peer["orderRequestId"] = json!("peer-request");
+        let peer_order =
+            ActiveLimit::decode(&peer, &item, &terms, false, 16.into(), None, None).unwrap();
+        let duplicate =
+            ActiveTrades::read(&peer_order, account, &peer, &terms, false, 16.into()).unwrap();
+        assert!(duplicate.append(&mut facts, &mut seen, 17.into()).is_err());
+        let mut repeated = row.clone();
+        repeated["stages"].as_array_mut().unwrap().reverse();
+        evidence
+            .verify(
+                &ActiveTrades::read(&order, account, &repeated, &terms, false, 17.into()).unwrap(),
+            )
+            .unwrap();
+
+        for (field, value) in [
+            ("tradeId", json!("changed")),
+            ("executionTime", json!("1970-01-01T00:00:00.000000015Z")),
+            (
+                "price",
+                json!({"currency":currency,"units":"1","nano":250_000_000}),
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed["stages"][1][field] = value;
+            assert!(evidence.verify(&read(&changed, false).unwrap()).is_err());
+        }
+
+        for (field, value) in [
+            ("quantity", json!("0")),
+            ("quantity", json!("1")),
+            ("quantity", json!("3")),
+            ("tradeId", json!("one")),
+            ("tradeId", json!(" ")),
+            ("executionTime", json!("1970-01-01T00:00:00.000000011Z")),
+            ("executionTime", json!("1970-01-01T00:00:00.000000017Z")),
+            (
+                "price",
+                json!({"currency":"usd","units":"1","nano":250_000_000}),
+            ),
+            (
+                "price",
+                json!({"currency":currency,"units":"1","nano":250_000_001}),
+            ),
+            (
+                "price",
+                json!({"currency":currency,"units":"1","nano":if buy {260_000_000} else {240_000_000}}),
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed["stages"][1][field] = value;
+            assert!(read(&changed, false).is_err());
+        }
+        row["stages"].as_array_mut().unwrap().pop();
+        assert!(read(&row, false).is_err());
+        if future {
+            row["stages"][0]["price"] = json!({"currency":"rub","units":"31","nano":250_000_000});
+        }
+        evidence.verify(&read(&row, true).unwrap()).unwrap();
+        row.as_object_mut().unwrap().remove("stages");
+        assert!(read(&row, false).is_err());
+        evidence.verify(&read(&row, true).unwrap()).unwrap();
     }
 
     #[rstest::rstest]
@@ -1304,6 +1654,93 @@ mod tests {
             changed[field] = value;
             assert!(decode(&changed).is_err(), "{field}");
         }
+    }
+
+    #[rstest::rstest]
+    fn active_trade_matches_retained_class_execution_after_restart(
+        #[values(true, false)] future: bool,
+    ) {
+        use nautilus_core::UUID4;
+
+        use crate::orders::PreparedOrder;
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+        let currency = if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+            "pt."
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+            "rub"
+        };
+        let request = UUID4::new();
+        let client = ClientOrderId::from("native");
+        let account = Environment::Sandbox.account_id("account").unwrap();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            client,
+            &item,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(125, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        row.as_object_mut().unwrap().remove("timeInForce");
+        row["direction"] = json!("ORDER_DIRECTION_BUY");
+        row["orderRequestId"] = json!(request.to_string());
+        row["lotsExecuted"] = json!("1");
+        row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+        row["stages"] = json!([{"tradeId":"one","quantity":"1","executionTime":"1970-01-01T00:00:00.000000013Z",
+            "price":{"currency":currency,"units":"1","nano":240_000_000}}]);
+        let obs = BrokerOrderObservation::decode_listed_derivative(
+            &order,
+            row.clone(),
+            &terms,
+            14.into(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        journal.observe(obs).unwrap();
+        drop(journal);
+
+        let prior = std::fs::read(&path).unwrap();
+        let retained = OrderJournal::read_scoped(&path, "account", None).unwrap();
+        retained.verify_private_recovery_inventory().unwrap();
+        let expected = crate::reports::sandbox_class_facts(
+            account,
+            retained.order(request).unwrap(),
+            retained.latest(request).unwrap(),
+            &retained.complete_execution_prefix(request).unwrap(),
+            &item,
+            &terms,
+        )
+        .unwrap();
+        let decode = |row: &Value| {
+            ActiveLimit::decode(row, &item, &terms, false, 16.into(), Some(&retained), None)
+        };
+        let limit = decode(&row).unwrap();
+        let trades = ActiveTrades::read(&limit, account, &row, &terms, false, 16.into()).unwrap();
+        let fact = &trades.0[&TradeId::from("one")];
+        assert_eq!(fact.client_order_id, Some(client));
+        assert_eq!(expected.len(), 1);
+        assert!(expected[0].same_execution(fact));
+        assert_eq!(expected[0].commission, fact.commission);
+        row["stages"][0]["price"]["nano"] = json!(230_000_000);
+        assert!(decode(&row).is_err());
+        drop(retained);
+        assert_eq!(std::fs::read(&path).unwrap(), prior);
     }
 
     #[rstest::rstest]

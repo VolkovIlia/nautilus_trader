@@ -2206,6 +2206,10 @@ async def test_active_derivative_order_reports_validate_budget_and_family(enviro
     for age in (0, 120_000_000_001):
         with pytest.raises(RuntimeError, match="invalid active order age"):
             await client.active_derivative_order_reports(shares, "account", max_age_ns=age)
+        with pytest.raises(RuntimeError, match="invalid active order age"):
+            await client.active_derivative_execution_snapshot(shares, "account", max_age_ns=age)
+    with pytest.raises(RuntimeError, match="expected derivatives"):
+        await client.active_derivative_execution_snapshot(shares, "account")
     with pytest.raises(RuntimeError, match="expected derivatives"):
         await client.active_derivative_order_reports(shares, "account")
 
@@ -2228,6 +2232,8 @@ async def test_active_derivative_reports_reject_foreign_journal(tmp_path: Path) 
         client = TBankHistoryClient(environment, "test-token")
         with pytest.raises(RuntimeError, match="journal account or environment mismatch"):
             await client.active_derivative_order_reports(provider, account, journal=journal)
+        with pytest.raises(RuntimeError, match="journal account or environment mismatch"):
+            await client.active_derivative_execution_snapshot(provider, account, journal=journal)
     assert path.read_bytes() == original
 
 
