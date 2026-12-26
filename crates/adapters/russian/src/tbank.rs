@@ -681,10 +681,15 @@ fn decode_candles(
     let dfa = mapping.bar_type.instrument_id().venue.as_str() == crate::catalog::dfa::DFA_ROUTE;
 
     for candle in serde_json::from_slice::<Response>(body)?.candles {
-        // The unfiltered DFA endpoint also returns unspecified, zero-volume prices.
+        // Older filtered archives can omit the source. The unfiltered DFA
+        // endpoint also returns unspecified prices and needs explicit proof.
         anyhow::ensure!(
-            !dfa || candle.candle_source.as_deref() == Some("CANDLE_SOURCE_EXCHANGE"),
-            "DFA history requires an explicit exchange candle source"
+            match candle.candle_source.as_deref() {
+                Some("CANDLE_SOURCE_EXCHANGE") => true,
+                None => !dfa,
+                Some(_) => false,
+            },
+            "expected T-Bank exchange candle source"
         );
         anyhow::ensure!(
             previous.is_none_or(|p| candle.time > p),
@@ -1382,6 +1387,47 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
     }
 }
 
+#[derive(Debug)]
+struct CandleTransportInterrupted;
+
+impl Display for CandleTransportInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank transport failure")
+    }
+}
+
+impl std::error::Error for CandleTransportInterrupted {}
+
+#[derive(Default)]
+struct CandlePages<'a> {
+    terms: Option<&'a [DatedCandleWindow]>,
+    retry_available: bool,
+}
+
+impl<'a> CandlePages<'a> {
+    fn repair(terms: Option<&'a [DatedCandleWindow]>) -> Self {
+        Self {
+            terms,
+            retry_available: true,
+        }
+    }
+
+    // One reserve read per gap, shared across pages and close confirmations.
+    async fn read<F>(&mut self, mut fetch: impl FnMut() -> F) -> anyhow::Result<CandleEvidence>
+    where
+        F: Future<Output = anyhow::Result<CandleEvidence>>,
+    {
+        match Box::pin(fetch()).await {
+            Err(e) if self.retry_available && e.is::<CandleTransportInterrupted>() => {
+                self.retry_available = false;
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                Box::pin(fetch()).await
+            }
+            result => result,
+        }
+    }
+}
+
 // A dropped discovery read may be repeated once. Never repeat an order
 // intent or an unknown operation, including on an ambiguous timeout.
 fn retry_read_transport(
@@ -1686,7 +1732,14 @@ impl TBankClient {
             "lot size must be integral"
         );
         let (_, bars) = self
-            .candle_page(instrument, mapping, period, from, to, None)
+            .candle_page(
+                instrument,
+                mapping,
+                period,
+                from,
+                to,
+                &mut CandlePages::default(),
+            )
             .await?;
         Ok(bars)
     }
@@ -1698,15 +1751,24 @@ impl TBankClient {
         period: &str,
         from: Timestamp,
         to: Timestamp,
-        terms: Option<&[DatedCandleWindow]>,
+        pages: &mut CandlePages<'_>,
     ) -> anyhow::Result<(CandleEvidence, Vec<Bar>)> {
         let minutes = mapping.minutes()?;
         let mut previous: Option<(UnixNanos, DecodedPage)> = None;
         let mut delays = [2, 4, 8].into_iter();
 
         loop {
-            let page = Box::pin(self.candle_evidence(instrument, period, from, to)).await?;
-            let decoded = decode_candles(&page.bytes, mapping, from, to, page.received_at, terms)?;
+            let page = pages
+                .read(|| self.candle_evidence(instrument, period, from, to))
+                .await?;
+            let decoded = decode_candles(
+                &page.bytes,
+                mapping,
+                from,
+                to,
+                page.received_at,
+                pages.terms,
+            )?;
 
             if let Some((receipt, prior)) = previous.take() {
                 anyhow::ensure!(
@@ -1776,7 +1838,8 @@ impl TBankClient {
     ) -> anyhow::Result<Vec<Bar>> {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, max_requests)?;
-        self.bars_for_windows(instrument, mapping, windows).await
+        self.bars_for_windows(instrument, mapping, windows, CandlePages::default())
+            .await
     }
 
     // Recovery bounds are complete candle edges derived from the live feed.
@@ -1794,13 +1857,20 @@ impl TBankClient {
 
         let windows = history_windows_on_grid(mapping, from, to, budget, from)?;
         let Some(book) = terms else {
-            return self.bars_for_windows(instrument, mapping, windows).await;
+            return self
+                .bars_for_windows(instrument, mapping, windows, CandlePages::repair(None))
+                .await;
         };
         let segments = dated_segments_on_grid(mapping, book, from, to, from)?;
         // Unlike a portable dated archive, a repair publishes bars only.
         // Changes between bars need no extra broker requests.
         let history = self
-            .history_pages(instrument, mapping, windows, Some(&segments))
+            .history_pages(
+                instrument,
+                mapping,
+                windows,
+                CandlePages::repair(Some(&segments)),
+            )
             .await?;
         Ok(history.bars)
     }
@@ -1810,11 +1880,15 @@ impl TBankClient {
         instrument: &str,
         mapping: BarMapping,
         windows: Vec<(Timestamp, Timestamp)>,
+        mut pages: CandlePages<'_>,
     ) -> anyhow::Result<Vec<Bar>> {
+        let period = interval(mapping.minutes()?)?;
         let mut all = Vec::new();
 
         for (start, end) in windows {
-            let bars = self.bars(instrument, mapping, start, end).await?;
+            let (_, bars) = self
+                .candle_page(instrument, mapping, period, start, end, &mut pages)
+                .await?;
             anyhow::ensure!(
                 all.len() + bars.len() <= 1_000_000,
                 "T-Bank history bar budget exceeded"
@@ -2037,7 +2111,8 @@ impl TBankClient {
     ) -> anyhow::Result<CandleHistory> {
         segment(instrument)?;
         let windows = history_windows(mapping, from, to, max_requests)?;
-        self.history_pages(instrument, mapping, windows, None).await
+        self.history_pages(instrument, mapping, windows, CandlePages::default())
+            .await
     }
 
     async fn history_pages(
@@ -2045,7 +2120,7 @@ impl TBankClient {
         instrument: &str,
         mapping: BarMapping,
         windows: Vec<(Timestamp, Timestamp)>,
-        terms: Option<&[DatedCandleWindow]>,
+        mut pages: CandlePages<'_>,
     ) -> anyhow::Result<CandleHistory> {
         let period = interval(mapping.minutes()?)?;
         let mut total = 0_usize;
@@ -2053,7 +2128,7 @@ impl TBankClient {
         let mut evidence = Vec::with_capacity(windows.len());
         for (start, end) in windows {
             let (page, rows) = self
-                .candle_page(instrument, mapping, period, start, end, terms)
+                .candle_page(instrument, mapping, period, start, end, &mut pages)
                 .await?;
             total = total
                 .checked_add(page.bytes.len())
@@ -2190,6 +2265,13 @@ impl TBankClient {
                     // Keep the execution pacer available for cancellation while this read waits.
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     continue;
+                }
+                Err(HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_))
+                    if !order_intent
+                        && service == "MarketDataService"
+                        && method == "GetCandles" =>
+                {
+                    return Err(CandleTransportInterrupted.into());
                 }
                 Err(_) => anyhow::bail!("T-Bank transport failure"),
             };
@@ -2364,6 +2446,22 @@ mod tests {
                     .contains("exchange candle source")
             );
         }
+    }
+
+    #[rstest::rstest]
+    #[case("CANDLE_SOURCE_UNSPECIFIED")]
+    #[case("CANDLE_SOURCE_DEALER_WEEKEND")]
+    #[case("UNKNOWN")]
+    fn repair_rejects_non_exchange_candles_before_confirmation(#[case] source: &str) {
+        let (from, to, received) = window();
+        let row = json!({"time":from.to_string(),"isComplete":false,"volume":"1",
+            "open":{"units":"100"},"high":{"units":"100"},"low":{"units":"100"},
+            "close":{"units":"100"},"candleSource":source});
+        let body = serde_json::to_vec(&json!({"candles":[row]})).unwrap();
+        let error = decode_candles(&body, mapping(), from, to, received, None)
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("exchange candle source"));
     }
 
     #[rstest::rstest]
@@ -3042,6 +3140,80 @@ mod tests {
         assert_eq!(result.status.as_u16(), second);
         assert!(attempts.next().is_none());
         assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn candle_repair_shares_one_reserve_read_across_pages() {
+        let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        let mut attempts = 0;
+        let timeout = client
+            .send_with_retry("MarketDataService", "GetCandles", &json!({}), false, || {
+                attempts += 1;
+                ready(Err(HttpClientError::TimeoutError("private request".into())))
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(timeout.to_string(), "T-Bank transport failure");
+        let (from, to, received_at) = window();
+        let bytes = br#"{"candles":[]}"#.to_vec();
+        let page = CandleEvidence {
+            environment: Environment::Production,
+            instrument: "uid".into(),
+            interval: interval(1).unwrap().into(),
+            from,
+            to,
+            received_at,
+            sha256: evidence_digest(&bytes),
+            bytes,
+        };
+        let mut pages = CandlePages::repair(None);
+        let mut results = [Err(timeout), Ok(page)].into_iter();
+        let start = tokio::time::Instant::now();
+        let recovered = pages.read(|| ready(results.next().unwrap())).await.unwrap();
+        assert_eq!(recovered.from, from);
+        assert!(start.elapsed() >= Duration::from_secs(4));
+        let mut calls = 0;
+        assert!(
+            pages
+                .read(|| {
+                    calls += 1;
+                    ready(Err(CandleTransportInterrupted.into()))
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn candle_repair_excludes_http_errors_and_stops_on_cancellation() {
+        let mut pages = CandlePages::repair(None);
+        let mut calls = 0;
+        let error = pages
+            .read(|| {
+                calls += 1;
+                ready(Err(TBankHttpStatus(401, None).into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<TBankHttpStatus>());
+        assert_eq!(calls, 1);
+        let interrupted = || ready(Err(CandleTransportInterrupted.into()));
+        assert!(CandlePages::default().read(interrupted).await.is_err());
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                pages.read(|| {
+                    calls += 1;
+                    interrupted()
+                })
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(calls, 2);
     }
 
     #[tokio::test]

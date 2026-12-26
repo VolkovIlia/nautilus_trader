@@ -2604,6 +2604,19 @@ def test_candle_intervals_register_with_native_live_node(period: str) -> None:
         node.dispose()
 
 
+@pytest.mark.parametrize(
+    "source",
+    ["CANDLE_SOURCE_UNSPECIFIED", "CANDLE_SOURCE_DEALER_WEEKEND", "UNKNOWN"],
+)
+def test_candle_archive_rejects_non_exchange_source(source: str) -> None:
+    """
+    Reject conflicting source metadata even when the archive digest is valid.
+    """
+    archive, digest, request, _, _ = _candle_archive(source=source)
+    with pytest.raises(ValueError, match="exchange candle source"):
+        TBankCandleHistory.from_archive(archive, digest, **request)
+
+
 def test_candle_archive_replays_observed_and_simulated_clocks(tmp_path: Path) -> None:
     """
     Decode a portable TBHIST01 record independently of the Rust archive writer.

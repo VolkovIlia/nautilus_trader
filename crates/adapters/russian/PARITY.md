@@ -346,7 +346,15 @@ T-Bank history, live closed bars and gap recovery share the same intraday
 intervals. Use external LAST bars of 1, 2, 3, 5, 10, 15 or 30 minutes or
 1, 2 or 4 hours. A transport interruption or timeout on an initial
 `GetCandles` request permits one retry of that page after two seconds.
-A malformed response fails validation without a transport retry.
+If a live gap repair still encounters a transport interruption or timeout,
+it waits four seconds and reads the affected page again under the same HTTP
+retry policy. All pages and close confirmations in the gap share one such
+extra read. Completed pages and pending confirmation checks are preserved.
+HTTP status errors and malformed responses cannot trigger this extra read.
+
+History, archive replay and gap repair reject explicit dealer, unspecified
+and unknown candle sources. Legacy MOEX responses without source metadata
+remain readable. DFA history always requires an explicit exchange source.
 
 A closed candle can arrive on the exchange stream before `GetCandles`
 confirms it. For a fully elapsed provisional candle the client retries
