@@ -533,3 +533,55 @@ def test_mass_status_exposes_option_delivery() -> None:
     assert delivery.close.instrument_id == InstrumentId.from_str("TEST.MOEX")
     assert delivery.close.close_price == Price.from_str("1.25")
     assert ExecutionMassStatus.from_dict(restored.to_dict()) == restored
+
+
+def test_mass_status_preserves_multiple_expirations_and_open_future() -> None:
+    """
+    Keep each option payout separate from the surviving futures position.
+    """
+    account = AccountId("TBANK_SANDBOX-001")
+    status = ExecutionMassStatus(ClientId("TBANK"), account, Venue("MOEX"), 99)
+    future = InstrumentId.from_str("FUT.MOEX")
+    status.add_position_reports(
+        [
+            PositionStatusReport(
+                account_id=account,
+                instrument_id=future,
+                position_side=PositionSide.LONG,
+                quantity=Quantity.from_int(3),
+                ts_last=97,
+                ts_init=98,
+            ),
+        ],
+    )
+    data = status.to_dict()
+    payouts = [("PUT.MOEX", "1.25", 2, 92), ("CALL.MOEX", "0.00", 1, 90)]
+    data["option_deliveries"] = [
+        {
+            "close": {
+                "type": "InstrumentClose",
+                "instrument_id": symbol,
+                "close_price": price,
+                "close_type": "CONTRACT_EXPIRED",
+                "ts_event": at,
+                "ts_init": 95,
+            },
+            "signed_qty": str(units),
+        }
+        for symbol, price, units, at in payouts
+    ]
+
+    restored = ExecutionMassStatus.from_dict(data)
+
+    for delivery, (symbol, price, units, at) in zip(
+        restored.option_deliveries,
+        payouts,
+        strict=True,
+    ):
+        assert delivery.close.instrument_id == InstrumentId.from_str(symbol)
+        assert delivery.close.close_price == Price.from_str(price)
+        assert delivery.close.ts_event == at
+        assert delivery.signed_qty == Decimal(units)
+
+    assert restored.position_reports[future][0].quantity == Quantity.from_int(3)
+    assert ExecutionMassStatus.from_dict(restored.to_dict()) == restored

@@ -8713,9 +8713,11 @@ impl ExecutionEngine {
             .iter()
             .filter(|delivery| delivery.close.instrument_id.venue == status.venue)
         {
-            if self.clients.get(&status.client_id).is_some_and(|adapter| {
-                adapter.client.reported_option_instrument() == Some(delivery.close.instrument_id)
-            }) {
+            if self
+                .clients
+                .get(&status.client_id)
+                .is_some_and(|adapter| adapter.client.reported_option_instruments().is_some())
+            {
                 if let Err(e) = self.recover_reported_option_delivery(
                     status.client_id,
                     status.account_id,
@@ -8752,7 +8754,10 @@ impl ExecutionEngine {
         anyhow::ensure!(
             self.clients.get(&client_id).is_some_and(|adapter| {
                 adapter.client.account_id() == account_id
-                    && adapter.client.reported_option_instrument() == Some(close.instrument_id)
+                    && adapter
+                        .client
+                        .reported_option_instruments()
+                        .is_some_and(|ids| ids.contains(&close.instrument_id))
             }),
             "unregistered broker option settlement scope"
         );

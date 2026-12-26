@@ -712,6 +712,10 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().reported_option_instrument()
     }
 
+    fn reported_option_instruments(&self) -> Option<Vec<InstrumentId>> {
+        self.client.borrow().reported_option_instruments()
+    }
+
     async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
         self.collect_retained_report(async |client| client.generate_startup_cash_state().await)
             .await
@@ -998,6 +1002,13 @@ mod tests {
             Some(InstrumentId::from("FUT.REPORT"))
         }
 
+        fn reported_option_instruments(&self) -> Option<Vec<InstrumentId>> {
+            Some(vec![
+                InstrumentId::from("OPTION.REPORT"),
+                InstrumentId::from("SECOND.REPORT"),
+            ])
+        }
+
         fn supports_deferred_margin_option_fill(&self, instrument: InstrumentId) -> bool {
             instrument == InstrumentId::from("OPTION.REPORT")
         }
@@ -1245,6 +1256,13 @@ mod tests {
         assert!(client.supports_deferred_futures_fill(InstrumentId::from("FUT.REPORT")));
         assert!(client.supports_deferred_futures_fill(InstrumentId::from("SECOND.REPORT")));
         assert!(!client.supports_deferred_futures_fill(InstrumentId::from("GLD.REPORT")));
+        assert_eq!(
+            client.reported_option_instruments(),
+            Some(vec![
+                InstrumentId::from("OPTION.REPORT"),
+                InstrumentId::from("SECOND.REPORT")
+            ])
+        );
         assert!(client.supports_deferred_margin_option_fill(InstrumentId::from("OPTION.REPORT")));
         assert!(!client.supports_deferred_margin_option_fill(InstrumentId::from("FUT.REPORT")));
         let cache = Rc::new(RefCell::new(Cache::default()));

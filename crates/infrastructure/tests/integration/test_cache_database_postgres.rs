@@ -6362,6 +6362,94 @@ mod serial_tests {
         restarted.close().unwrap();
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_premium_option_deliveries_survive_restart_by_instrument() {
+        use nautilus_model::{
+            enums::{OptionKind, OptionPremiumStyle, SettlementType},
+            reports::mass_status::OptionDelivery,
+        };
+
+        let mut database = get_test_pg_cache_database().await.unwrap();
+        let account = AccountId::from("TBANK_SANDBOX-001");
+        database.add_currency(&Currency::RUB()).unwrap();
+        let mut settled = Vec::new();
+
+        for (symbol, kind, qty, payout) in [
+            ("CALL.MOEX", OptionKind::Call, 1_u64, "0.00"),
+            ("PUT.MOEX", OptionKind::Put, 2, "1.25"),
+        ] {
+            let mut option = option_contract_appl();
+            option.id = InstrumentId::from(symbol);
+            option.raw_symbol = option.id.symbol;
+            option.option_kind = kind;
+            option.strike_currency = Currency::RUB();
+            option.quote_currency = Currency::RUB();
+            option.settlement_currency = Currency::RUB();
+            option.premium_style = Some(OptionPremiumStyle::Upfront);
+            option.settlement_type = Some(SettlementType::Cash);
+            let close = InstrumentClose::new(
+                option.id,
+                Price::from(payout),
+                InstrumentCloseType::ContractExpired,
+                option.expiration_ns,
+                option.expiration_ns,
+            );
+            let instrument = InstrumentAny::OptionContract(option);
+            database.add_instrument(&instrument).unwrap();
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(ClientOrderId::from(symbol))
+                .instrument_id(instrument.id())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(qty))
+                .price(Price::from("2.00"))
+                .build();
+            let OrderEventAny::Filled(fill) = TestOrderEventStubs::filled(
+                &order,
+                &instrument,
+                Some(TradeId::new(symbol)),
+                Some(PositionId::new(symbol)),
+                Some(Price::from("2.00")),
+                Some(Quantity::from(qty)),
+                None,
+                Some(Money::from("0.01 RUB")),
+                Some(UnixNanos::from(1)),
+                Some(account),
+            ) else {
+                unreachable!();
+            };
+            let mut position = Position::new(&instrument, fill);
+            database.add_position(&position).unwrap();
+            let delivery = OptionDelivery {
+                close,
+                signed_qty: position.signed_qty,
+            };
+            position.apply_instrument_close(close).unwrap();
+            database.update_position(&position).unwrap();
+            settled.push((position, delivery));
+        }
+        database.close().unwrap();
+
+        let mut restarted = get_test_pg_cache_database().await.unwrap();
+        for (position, delivery) in settled.iter().rev() {
+            let loaded = restarted
+                .load_position(&position.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_entirely_equal(&loaded, position);
+            assert!(delivery.matches_settled_position(account, &loaded));
+            assert_eq!(
+                settled
+                    .iter()
+                    .filter(|(_, other)| other.matches_settled_position(account, &loaded))
+                    .count(),
+                1
+            );
+        }
+        reset_test_database(&restarted).await;
+        restarted.close().unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_update_position_survives_restart_with_settlement() {
         let mut pg_cache = get_test_pg_cache_database().await.unwrap();

@@ -799,7 +799,7 @@ impl ClassScope {
             balances: vec![audit.balance],
             started_at,
             at,
-            delivery: None,
+            deliveries: BTreeMap::new(),
             evidence: BTreeMap::new(),
             bond: None,
         };

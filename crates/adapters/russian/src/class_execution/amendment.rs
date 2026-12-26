@@ -561,7 +561,7 @@ impl Worker {
                             .zip(&cut.facts)
                             .all(|(next, prior)| next.same_execution(prior)
                                 && next.commission == prior.commission)
-                        && after.delivery == cut.delivery,
+                        && after.deliveries == cut.deliveries,
                     "class executions changed during replacement"
                 );
                 publish_resting_order(

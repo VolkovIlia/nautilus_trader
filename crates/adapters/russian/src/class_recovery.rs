@@ -331,7 +331,7 @@ pub(crate) struct ClassCut {
     pub balances: Vec<AccountBalance>,
     pub started_at: UnixNanos,
     pub at: UnixNanos,
-    pub delivery: Option<OptionDelivery>,
+    pub deliveries: BTreeMap<InstrumentId, OptionDelivery>,
     evidence: BTreeMap<String, Value>,
     bond: Option<Value>,
     futures_margin: Option<FuturesMarginObservation>,
@@ -1141,7 +1141,7 @@ impl ClassScope {
             balances,
             started_at,
             at,
-            delivery: None,
+            deliveries: BTreeMap::new(),
             evidence: BTreeMap::new(),
             bond: None,
             opening_info: None,
@@ -1429,7 +1429,7 @@ impl ClassScope {
         let mut deposit_cash = Decimal::ZERO;
         let mut deposits = Vec::new();
         let mut evidence = BTreeMap::new();
-        let mut delivery = None;
+        let mut deliveries = BTreeMap::new();
 
         for (id, row) in &operations.rows {
             if matched_ids.contains(id) {
@@ -1479,13 +1479,10 @@ impl ClassScope {
                     .context("lifecycle cash overflow")?;
 
                 if let Some(expiration) = posting.delivery {
+                    let instrument = expiration.close.instrument_id;
                     anyhow::ensure!(
-                        !multiple,
-                        "option expiration requires single-contract recovery"
-                    );
-                    anyhow::ensure!(
-                        delivery.replace(expiration).is_none(),
-                        "multiple option expiration postings"
+                        deliveries.insert(instrument, expiration).is_none(),
+                        "duplicate option expiration for {instrument}"
                     );
                 }
                 evidence.insert(format!("operation:{id}"), posting.evidence);
@@ -1534,11 +1531,25 @@ impl ClassScope {
             && !executions.is_empty())
         .then(|| bond_basis(&executions, &self.book, posted_cash))
         .transpose()?;
-        let ledger = if multiple {
+        let mut ledger = if multiple {
             self.contract_ledger(initial_cash, executions)?
         } else {
             exact_ledger(initial_cash, executions, self.verified.manifest.family)?
         };
+
+        if !deliveries.is_empty() {
+            let mut working = HashSet::new();
+            for id in reserved_orders.keys() {
+                working.insert(
+                    owner
+                        .journal()
+                        .order(*id)
+                        .context("missing working contract")?
+                        .instrument(),
+                );
+            }
+            ledger.apply_expirations(&deliveries, &working)?;
+        }
         let mut totals = HashMap::new();
         let (mut cash, mut units, fills) = if multiple {
             totals = ledger.quantities;
@@ -1605,17 +1616,6 @@ impl ClassScope {
                 .context("delivery inventory overflow")?;
         }
 
-        if let Some(expiration) = &delivery {
-            anyhow::ensure!(
-                active.is_empty()
-                    && units == expiration.signed_qty
-                    && fills
-                        .last()
-                        .is_some_and(|last| last.ts_event <= expiration.close.ts_event),
-                "option expiration differs from the retained trade inventory"
-            );
-            units = Decimal::ZERO;
-        }
         cash = cash
             .checked_add(posted_cash)
             .context("lifecycle balance overflow")?;
@@ -1777,7 +1777,7 @@ impl ClassScope {
             balances,
             started_at,
             at,
-            delivery,
+            deliveries,
             evidence,
             opening_info: None,
             futures_margin,
@@ -2047,6 +2047,35 @@ struct ClassLedger {
 }
 
 impl ClassLedger {
+    // Payments are already included in posted_cash. Only remove the exposure
+    // of contracts with a matching final trade history and no working orders.
+    fn apply_expirations(
+        &mut self,
+        deliveries: &BTreeMap<InstrumentId, OptionDelivery>,
+        working: &HashSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        for (instrument, delivery) in deliveries {
+            anyhow::ensure!(
+                delivery.close.instrument_id == *instrument
+                    && !working.contains(instrument)
+                    && delivery.signed_qty > Decimal::ZERO
+                    && self.quantities.get(instrument) == Some(&delivery.signed_qty)
+                    && self
+                        .fills
+                        .iter()
+                        .rev()
+                        .find(|fill| fill.instrument_id == *instrument)
+                        .is_some_and(|last| last.ts_event <= delivery.close.ts_event),
+                "option expiration differs from the retained trade inventory for {instrument}"
+            );
+        }
+
+        for instrument in deliveries.keys() {
+            self.quantities.remove(instrument);
+        }
+        Ok(())
+    }
+
     fn single(mut self, id: InstrumentId) -> anyhow::Result<(i128, Decimal, Vec<FillReport>)> {
         let units = self.quantities.remove(&id).unwrap_or_default();
         anyhow::ensure!(self.quantities.is_empty(), "unscoped settlement instrument");
@@ -2796,6 +2825,86 @@ mod tests {
         assert_eq!(reports[1].ts_accepted, UnixNanos::from(12_u64));
         active.insert(pending[0].to_string());
         assert!(ClassScope::working_requests(&journal, &active).is_err());
+    }
+
+    #[rstest]
+    fn option_expirations_validate_the_whole_inventory_before_removing_units() {
+        use nautilus_model::{
+            data::InstrumentClose,
+            enums::{InstrumentCloseType, LiquiditySide},
+            identifiers::TradeId,
+            types::{Price, Quantity},
+        };
+
+        let call = InstrumentId::from("CALL.MOEX");
+        let put = InstrumentId::from("PUT.MOEX");
+        let future = InstrumentId::from("FUT.MOEX");
+        let fill = |instrument: InstrumentId, lots: u64, at: u64| {
+            FillReport::new(
+                AccountId::from("TBANK_SANDBOX-account"),
+                instrument,
+                VenueOrderId::from(instrument.symbol.as_str()),
+                TradeId::from("same-number"),
+                OrderSide::Buy,
+                Quantity::from(lots),
+                Price::from("2.00"),
+                Money::from("1 RUB"),
+                LiquiditySide::NoLiquiditySide,
+                None,
+                None,
+                at.into(),
+                at.into(),
+                None,
+            )
+        };
+        let delivery = |instrument, lots: i64, at: u64| OptionDelivery {
+            close: InstrumentClose::new(
+                instrument,
+                Price::from("1.25"),
+                InstrumentCloseType::ContractExpired,
+                at.into(),
+                40.into(),
+            ),
+            signed_qty: Decimal::from(lots),
+        };
+        let inventory = HashMap::from([
+            (call, Decimal::ONE),
+            (put, Decimal::TWO),
+            (future, Decimal::from(3)),
+        ]);
+        let mut ledger = ClassLedger {
+            cash: 10_000_000_000,
+            quantities: inventory.clone(),
+            fills: vec![fill(call, 1, 10), fill(put, 2, 20), fill(future, 3, 30)],
+        };
+        let active = HashSet::from([future]);
+        let mut deliveries =
+            BTreeMap::from([(call, delivery(call, 1, 11)), (put, delivery(put, 2, 21))]);
+        assert!(
+            ledger
+                .apply_expirations(&deliveries, &HashSet::from([put]))
+                .is_err()
+        );
+        assert_eq!(ledger.quantities, inventory);
+
+        for invalid in [
+            delivery(put, 1, 21),
+            delivery(put, 2, 19),
+            delivery(call, 2, 21),
+        ] {
+            deliveries.insert(put, invalid);
+            assert!(ledger.apply_expirations(&deliveries, &active).is_err());
+            assert_eq!(ledger.quantities, inventory);
+        }
+        deliveries.insert(put, delivery(put, 2, 21));
+        ledger.apply_expirations(&deliveries, &active).unwrap();
+        assert_eq!(
+            ledger.quantities,
+            HashMap::from([(future, Decimal::from(3))])
+        );
+        assert_eq!(ledger.cash, 10_000_000_000);
+        assert_eq!(ledger.fills.len(), 3);
+        assert!(ledger.apply_expirations(&deliveries, &active).is_err());
     }
 
     #[rstest]
@@ -4273,7 +4382,7 @@ mod tests {
             balances: vec![],
             started_at: 1_u64.into(),
             at: 2_u64.into(),
-            delivery: None,
+            deliveries: BTreeMap::new(),
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
             bond: None,
             opening_info: None,

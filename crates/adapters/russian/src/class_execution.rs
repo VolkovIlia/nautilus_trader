@@ -478,7 +478,7 @@ impl ClassScope {
         status.add_position_reports(self.position_reports(account, &cut, None)?);
         status.add_order_reports(cut.orders);
         status.set_execution_facts(cut.facts);
-        status.set_option_deliveries(cut.delivery.into_iter().collect());
+        status.set_option_deliveries(cut.deliveries.into_values().collect());
         Ok((status, cut.opening))
     }
 }
@@ -1389,7 +1389,6 @@ fn native_inventory(
             && scope.listing(position.instrument_id).is_ok()),
         "unscoped native position"
     );
-    let mut units = Decimal::ZERO;
 
     for item in scope.instruments() {
         let instrument = item.manifest.mapping.instrument;
@@ -1415,42 +1414,34 @@ fn native_inventory(
             })
             .context("delivery inventory overflow")?;
 
-        if instrument == scope.instrument() {
-            units = held;
+        let expected = scoped_units(scope, cut, item)?;
+        if let Some(delivery) = cut.deliveries.get(&instrument) {
+            let mut settled = positions
+                .iter()
+                .filter(|position| position.instrument_id == instrument && position.is_settled());
+            let closed = settled.next();
+            anyhow::ensure!(
+                expected.is_zero() && settled.next().is_none()
+                    && closed.is_none_or(|position| delivery.matches_settled_position(account, position)),
+                "native option settlement conflicts with the broker delivery"
+            );
+
+            if held.is_zero() {
+                anyhow::ensure!(closed.is_some(), "native option settlement is missing");
+            } else {
+                anyhow::ensure!(
+                    matches!(check, InventoryCheck::PendingDelivery)
+                        && closed.is_none()
+                        && held == delivery.signed_qty,
+                    "native option exposure differs from broker settlement"
+                );
+            }
         } else {
             anyhow::ensure!(
-                held == scoped_units(scope, cut, item)?,
-                "native delivery position differs from broker operations"
+                held == expected,
+                "native class position differs from broker operations: native={held}, broker={expected}"
             );
         }
-    }
-
-    if let Some(delivery) = &cut.delivery {
-        let mut settled = positions.iter().filter(|position| position.is_settled());
-        let closed = settled.next();
-        anyhow::ensure!(
-            settled.next().is_none()
-                && closed
-                    .is_none_or(|position| delivery.matches_settled_position(account, position)),
-            "native option settlement conflicts with the broker delivery"
-        );
-
-        if units == cut.units {
-            anyhow::ensure!(closed.is_some(), "native option settlement is missing");
-        } else {
-            anyhow::ensure!(
-                matches!(check, InventoryCheck::PendingDelivery)
-                    && closed.is_none()
-                    && units == delivery.signed_qty,
-                "native option exposure differs from broker settlement"
-            );
-        }
-    } else {
-        anyhow::ensure!(
-            units == cut.units,
-            "native class position differs from broker operations: native={units}, broker={}",
-            cut.units
-        );
     }
 
     for fact in &cut.facts {
@@ -1870,21 +1861,28 @@ impl LifecyclePoll {
             return Ok(());
         }
 
-        if let Some(delivery) = &cut.delivery {
-            let unsettled = self
-                .cache
-                .try_borrow()?
-                .positions_open(
-                    None,
-                    Some(&self.scope.instrument()),
-                    None,
-                    Some(&self.account),
-                    None,
-                )
-                .iter()
-                .any(|position| position.signed_qty > Decimal::ZERO);
+        if !cut.deliveries.is_empty() {
+            let pending = {
+                let cache = self.cache.try_borrow()?;
+                cut.deliveries
+                    .values()
+                    .filter(|delivery| {
+                        cache
+                            .positions_open_refs(
+                                None,
+                                Some(&delivery.close.instrument_id),
+                                None,
+                                Some(&self.account),
+                                None,
+                            )
+                            .iter()
+                            .any(|position| position.signed_qty > Decimal::ZERO)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
 
-            if unsettled {
+            if !pending.is_empty() {
                 // Cash is published on a later pass only after the position close is in the cache.
                 let mut status = ExecutionMassStatus::new(
                     self.client_id,
@@ -1893,7 +1891,7 @@ impl LifecyclePoll {
                     cut.at,
                     None,
                 );
-                status.set_option_deliveries(vec![delivery.clone()]);
+                status.set_option_deliveries(pending);
                 send(
                     &self.sender,
                     ExecutionEvent::Report(ExecutionReport::MassStatus(Box::new(status))),
@@ -2408,8 +2406,23 @@ impl ExecutionClient for ClassExecutionClient {
                     .is_ok_and(|item| item.manifest.family == InstrumentFamily::Bond))
     }
     fn reported_option_instrument(&self) -> Option<InstrumentId> {
-        (self.scope.verified.manifest.family == InstrumentFamily::Option)
+        (!self.scope.multiple_contracts()
+            && !self.observes_production_derivative()
+            && self.scope.verified.manifest.family == InstrumentFamily::Option)
             .then_some(self.scope.instrument())
+    }
+    fn reported_option_instruments(&self) -> Option<Vec<InstrumentId>> {
+        Some(
+            self.scope
+                .instruments()
+                .iter()
+                .filter(|item| {
+                    self.client.environment() == Environment::Sandbox
+                        && item.manifest.family == InstrumentFamily::Option
+                })
+                .map(|item| item.manifest.mapping.instrument)
+                .collect(),
+        )
     }
     fn reported_bond_order_economics(
         &self,
@@ -2702,7 +2715,7 @@ impl ExecutionClient for ClassExecutionClient {
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),
             facts: cut.facts,
-            option_deliveries: cut.delivery.into_iter().collect(),
+            option_deliveries: cut.deliveries.into_values().collect(),
         }))
     }
     async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
@@ -6972,9 +6985,10 @@ mod tests {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
         use nautilus_model::{
-            enums::{OrderType, TimeInForce},
+            data::InstrumentClose,
+            enums::{InstrumentCloseType, OrderType, TimeInForce},
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
-            reports::FillCommission,
+            reports::{FillCommission, mass_status::OptionDelivery},
             types::{Money, Price, Quantity},
         };
 
@@ -7112,6 +7126,10 @@ mod tests {
         assert!(!adapter.supports_deferred_futures_fill(option_id));
         assert!(!adapter.supports_deferred_futures_fill(InstrumentId::from("OTHER.MOEX")));
         assert_eq!(adapter.scope.account_type(), account_type);
+        let scope = adapter.reported_option_instruments().unwrap();
+        assert_eq!(scope.len(), contracts.len() - futures + 1);
+        assert!(scope.contains(&option_id));
+        assert!(adapter.reported_option_instrument().is_none());
         let outside = InstrumentId::from("OTHER.MOEX");
         assert!(!adapter.supports_deferred_cash_fill(outside));
         assert!(!adapter.supports_deferred_margin_option_fill(outside));
@@ -7279,11 +7297,65 @@ mod tests {
             }
         }
         engine.verify_recovered_execution_facts().unwrap();
+
+        // Deliver non-anchor contracts in reverse order after all fees settle.
+        for (index, (symbol, key, lots, _)) in contracts.into_iter().enumerate().rev() {
+            let instrument = InstrumentId::from(symbol);
+            let mut delivery = OptionDelivery {
+                close: InstrumentClose::new(
+                    instrument,
+                    Price::from(if index == 0 { "0.00" } else { "1.25" }),
+                    InstrumentCloseType::ContractExpired,
+                    1_010.into(),
+                    1_020.into(),
+                ),
+                signed_qty: Decimal::from(lots),
+            };
+            let id = *cache
+                .borrow()
+                .position_id(&ClientOrderId::from(key))
+                .unwrap();
+
+            if index < futures {
+                assert!(!scope.contains(&instrument));
+                assert!(
+                    engine
+                        .recover_reported_option_delivery(client, account, &delivery)
+                        .is_err()
+                );
+                assert!(cache.borrow().is_position_open(&id));
+                continue;
+            }
+            assert!(scope.contains(&instrument));
+
+            for _ in 0..2 {
+                engine
+                    .recover_reported_option_delivery(client, account, &delivery)
+                    .unwrap();
+                let cache = cache.borrow();
+                assert!(delivery.matches_settled_position(account, &cache.position(&id).unwrap()));
+                assert_eq!(
+                    cache
+                        .account(&account)
+                        .unwrap()
+                        .balance(None)
+                        .unwrap()
+                        .total,
+                    total
+                );
+            }
+            delivery.close.close_price = Price::from("1.26");
+            assert!(
+                engine
+                    .recover_reported_option_delivery(client, account, &delivery)
+                    .is_err()
+            );
+        }
     }
 
     fn replay_option(instrument: InstrumentId) -> OptionContract {
         use nautilus_model::{
-            enums::{AssetClass, OptionKind},
+            enums::{AssetClass, OptionKind, OptionPremiumStyle, SettlementType},
             types::{Price, Quantity},
         };
 
@@ -7293,6 +7365,8 @@ mod tests {
             .asset_class(AssetClass::Equity)
             .underlying("TEST".into())
             .option_kind(OptionKind::Call)
+            .premium_style(OptionPremiumStyle::Upfront)
+            .settlement_type(SettlementType::Cash)
             .strike_price(Price::from("100"))
             .strike_currency(Currency::RUB())
             .settlement_currency(Currency::RUB())

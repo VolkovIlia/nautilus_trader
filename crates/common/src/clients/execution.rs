@@ -783,6 +783,13 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Returns the exclusive scope for broker-reported option deliveries.
+    /// An empty scope rejects all deliveries. Clients returning `None` use
+    /// the standard exchange expiration path.
+    fn reported_option_instruments(&self) -> Option<Vec<InstrumentId>> {
+        self.reported_option_instrument().map(|id| vec![id])
+    }
+
     /// Returns dated clean and accrued consideration for the client's configured bond.
     ///
     /// # Errors

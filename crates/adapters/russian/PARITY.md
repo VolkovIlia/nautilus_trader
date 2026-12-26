@@ -4532,9 +4532,23 @@ The client reconciles
 one RUB balance against both inventory and withdrawal observations.
 It applies premium payments to cash, excludes futures notional, deducts
 commissions once and matches variation margin to prior futures executions.
-Each position and entry price uses only that contract's fills. Expiration,
-working sales and working orders alongside short positions still require
+Each position and entry price uses only that contract's fills.
+Working sales and working orders alongside short positions still require
 a single-contract scope.
+
+For sandbox cash-settled premium options, the journal can cover multiple
+expirations on one account, including an account with futures. Each
+expiration requires an explicit broker operation, an exact payout per
+underlying unit, matching long exposure and no working order on that
+option. Conflicting quantities, duplicate postings for one contract or a
+later trade on the expired option stop recovery. A later trade on a
+different listing does not change the result.
+
+The Rust and Python mass status reports expose these settlements through
+`option_deliveries`. LiveNode restores retained fills before applying
+the reported closes. It checks each settled position on replay and
+waits for all closes before publishing the updated broker cash balance.
+The position close never adds a second credit to that balance.
 
 For a new order estimate, call `with_derivative_risk` on this configuration,
 then `preview_derivative_order` for one of the selected contracts.
