@@ -377,6 +377,16 @@ through the standard execution report channel. The engine applies its
 external order filters and strategy claims. An unchanged acceptance
 already in the cache produces no additional order event.
 
+A live batch query with `open_only=False` combines verified opening
+orders with current DAY reports. The shared LiveNode time filter applies
+inclusive bounds to closed orders and retains working orders even outside
+the window. The instrument filter applies to both groups. If opening
+orders are selected while purchases are working, the observer requires
+the retained acceptances and checks the full account reserve before
+returning the requested subset. A targeted historical query returns
+only the requested order. The standalone opening queries still require
+a quiet account for broker refresh.
+
 If REST later omits DAY, the live observer can reuse a previously
 reconciled native limit with
 the same account, trader, identifiers, acceptance time, side, price

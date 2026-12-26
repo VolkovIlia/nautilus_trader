@@ -1,5 +1,6 @@
 //! Derivative observation uses the same broker cut as the live client.
 
+use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{events::OrderInitialized, identifiers::StrategyId};
 
 use super::*;
@@ -8,6 +9,7 @@ use crate::{
     provider::DerivativeBatch,
 };
 
+#[derive(Clone, Copy)]
 pub(crate) enum ObserverOrderQuery<'a> {
     Single(&'a GenerateOrderStatusReport),
     Batch(&'a GenerateOrderStatusReports),
@@ -358,72 +360,106 @@ impl ClassScope {
         provider.retain_live_details(self.instruments())?;
         Ok(provider)
     }
+}
 
-    // Refresh under the same journal lock as the live client. Historical
-    // queries must never establish a baseline or advance the observer ledger.
-    pub(super) async fn observer_order_reports(
-        &self,
-        owner: &SandboxOrderClient,
-        query: ObserverOrderQuery<'_>,
-        retained: Option<&AccountState>,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+// Select historical operations before reading the account. Live queries
+// can carry the same selection through the working collateral checks.
+struct ObserverSelection<'a> {
+    ids: HashSet<&'a str>,
+    batch: Option<(&'a GenerateOrderStatusReports, UnixNanos)>,
+}
+
+impl<'a> ObserverSelection<'a> {
+    fn new(
+        scope: &ClassScope,
+        owner: &'a SandboxOrderClient,
+        query: ObserverOrderQuery<'a>,
+    ) -> anyhow::Result<Self> {
         let journal = owner.journal();
-        self.check_derivative_journal(journal)?;
-        let prior = journal
+        scope.check_derivative_journal(journal)?;
+        journal
             .rest_spot_baseline()
             .context("verified opening history missing")?;
-        let (observed, selected) = match query {
+
+        match query {
             ObserverOrderQuery::Single(cmd) => {
                 let (execution, _) = journal
                     .opening_order(cmd)?
                     .context("order not in verified opening history")?;
-                (None, HashSet::from([execution.operation_id.as_str()]))
+                Ok(Self {
+                    ids: HashSet::from([execution.operation_id.as_str()]),
+                    batch: None,
+                })
             }
             ObserverOrderQuery::Batch(cmd) => {
                 if let Some(id) = cmd.instrument_id {
-                    self.listing(id)?;
+                    scope.listing(id)?;
                 }
                 let (at, ids) = journal.opening_order_scope(cmd)?;
-                (Some(at), ids)
+                Ok(Self {
+                    ids,
+                    batch: Some((cmd, at)),
+                })
             }
-        };
+        }
+    }
 
-        if selected.is_empty() {
+    fn finish(
+        &self,
+        mut history: Vec<OrderStatusReport>,
+        current: Vec<OrderStatusReport>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        anyhow::ensure!(
+            history.len() == self.ids.len(),
+            "incomplete opening order reports"
+        );
+
+        if let Some((cmd, at)) = self.batch {
+            for report in &mut history {
+                anyhow::ensure!(
+                    report.ts_accepted <= at && at <= report.ts_init,
+                    "invalid opening observation interval"
+                );
+                report.ts_last = at;
+            }
+            // The account check covers every contract. Restrict its output
+            // only after verification, preserving current observation times.
+            history.extend(current);
+            history.retain(|row| cmd.instrument_id.is_none_or(|id| id == row.instrument_id));
+            retain_order_status_reports(&mut history, cmd);
+            history.sort_unstable_by_key(|row| {
+                (row.ts_accepted, row.instrument_id, row.venue_order_id)
+            });
+        }
+        Ok(history)
+    }
+
+    // Historical queries must never establish a baseline or advance the observer ledger.
+    async fn quiet_reports(
+        &self,
+        scope: &ClassScope,
+        owner: &SandboxOrderClient,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        if self.ids.is_empty() {
             return Ok(Vec::new());
         }
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified opening history missing")?;
         let (client, _) = owner.private_transport();
-        let mut scope = self.clone();
-        tokio::time::timeout(
-            Duration::from_nanos(self.max_age_ns),
-            Box::pin(async {
-                scope.refresh_reconciliation_listings(&client).await?;
-                let (current, cut, mut reports) = scope
-                    .verified_observer_opening(&client, owner, &selected)
-                    .await?;
+        let mut scope = scope.clone();
+        scope.refresh_reconciliation_listings(&client).await?;
+        let (current, cut, reports) = scope
+            .verified_observer_opening(&client, owner, &self.ids)
+            .await?;
 
-                if let Some(state) = retained {
-                    cut.verify_evidence(state)?;
-                }
-
-                prior.verify_observer_refresh(&current)?;
-
-                if let Some(at) = observed {
-                    for report in &mut reports {
-                        anyhow::ensure!(
-                            report.ts_accepted <= at && at <= report.ts_init,
-                            "invalid opening observation interval"
-                        );
-                        report.ts_last = at;
-                    }
-                    reports.sort_unstable_by_key(|row| {
-                        (row.ts_accepted, row.instrument_id, row.venue_order_id)
-                    });
-                }
-                Ok(reports)
-            }),
-        )
-        .await
-        .context("observer order query timed out")?
+        if let Some(state) = retained {
+            cut.verify_evidence(state)?;
+        }
+        prior.verify_observer_refresh(&current)?;
+        Ok(reports)
     }
 }
 
@@ -812,6 +848,78 @@ impl ClassExecutionClient {
         &self,
         owner: &SandboxOrderClient,
     ) -> anyhow::Result<Option<ClassCut>> {
+        let Some((cut, _)) = self
+            .retained_purchase_reports(owner, &HashSet::new())
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Status queries can report confirmed cancellations immediately.
+        // Wallet publication waits for the engine to consume them.
+        anyhow::ensure!(
+            self.admission.state() == ClassAdmission::Offline
+                || !cut
+                    .orders
+                    .iter()
+                    .any(|row| row.order_status == OrderStatus::Canceled),
+            "pending DAY cancellations require engine recovery"
+        );
+        Ok(Some(cut))
+    }
+
+    pub(super) async fn live_observer_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        query: ObserverOrderQuery<'_>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let selected = ObserverSelection::new(&self.scope, owner, query)?;
+        tokio::time::timeout(
+            Duration::from_nanos(self.scope.max_age_ns),
+            Box::pin(async {
+                if selected.ids.is_empty() {
+                    let current = self.observer_limit_reports(owner).await?;
+                    return selected.finish(Vec::new(), current);
+                }
+
+                if let Some((cut, history)) =
+                    self.retained_purchase_reports(owner, &selected.ids).await?
+                {
+                    return selected.finish(history, cut.orders);
+                }
+                let retained = self.get_account().and_then(|account| account.last_event());
+                let history = selected
+                    .quiet_reports(&self.scope, owner, retained.as_ref())
+                    .await?;
+                let mut current = Vec::new();
+                if selected.batch.is_some()
+                    && self.cache.try_borrow()?.has_orders_open(
+                        None,
+                        None,
+                        None,
+                        Some(&self.account),
+                        None,
+                    )
+                {
+                    current = self.observer_limit_reports(owner).await?;
+                    anyhow::ensure!(
+                        current
+                            .iter()
+                            .all(|row| row.order_status == OrderStatus::Canceled),
+                        "new working order during historical query"
+                    );
+                }
+                selected.finish(history, current)
+            }),
+        )
+        .await
+        .context("observer order query timed out")?
+    }
+
+    async fn retained_purchase_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        report_ids: &HashSet<&str>,
+    ) -> anyhow::Result<Option<(ClassCut, Vec<OrderStatusReport>)>> {
         if !self.observes_production_derivative() {
             return Ok(None);
         }
@@ -827,9 +935,9 @@ impl ClassExecutionClient {
             .scope
             .read_observer_limits(&self.client, owner, &prior)
             .await?;
-        let cut = self
+        let (cut, history) = self
             .scope
-            .working_observer_cut(&self.client, owner, &prior, &reports)
+            .working_observer_cut(&self.client, owner, &prior, &reports, report_ids)
             .await?;
         let cache = self.cache.try_borrow()?;
         anyhow::ensure!(
@@ -843,10 +951,6 @@ impl ClassExecutionClient {
             .iter()
             .any(|row| row.order_status == OrderStatus::Canceled)
         {
-            anyhow::ensure!(
-                self.admission.state() == ClassAdmission::Offline,
-                "pending DAY cancellations require engine recovery"
-            );
             native_inventory(
                 &self.cache,
                 &self.scope,
@@ -859,7 +963,7 @@ impl ClassExecutionClient {
         } else {
             self.native_cut(&cut, false)?;
         }
-        Ok(Some(cut))
+        Ok(Some((cut, history)))
     }
 
     pub(super) async fn verify_observer_startup(
@@ -978,7 +1082,14 @@ impl TBankProductionExecutionConfig {
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let scope = self.derivative_scope()?;
         let owner = self.derivative_observer()?;
-        scope.observer_order_reports(&owner, query, None).await
+        let selected = ObserverSelection::new(&scope, &owner, query)?;
+        let history = tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(selected.quiet_reports(&scope, &owner, None)),
+        )
+        .await
+        .context("observer order query timed out")??;
+        selected.finish(history, Vec::new())
     }
 
     /// Price derivative limits under an operator profile with the node stopped.
@@ -1189,6 +1300,117 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    #[case::all(None, None, true, true)]
+    #[case::opening_boundary(Some(15), Some(15), true, false)]
+    #[case::after_opening(Some(16), None, false, true)]
+    #[case::before_opening(None, Some(14), false, false)]
+    fn observer_batch_keeps_working_orders_outside_closed_window(
+        #[case] start: Option<u64>,
+        #[case] end: Option<u64>,
+        #[case] opening: bool,
+        #[case] canceled: bool,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            types::Quantity,
+        };
+
+        let instrument = InstrumentId::from("FIRST.MOEX");
+        let other = InstrumentId::from("SECOND.MOEX");
+        let report = |venue: &str, id, status, time: u64| {
+            OrderStatusReport::new(
+                AccountId::from("TBANK-001"),
+                id,
+                Some(ClientOrderId::from(venue)),
+                VenueOrderId::from(venue),
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Day,
+                status,
+                Quantity::from(1),
+                Quantity::from(u64::from(status == OrderStatus::Filled)),
+                time.into(),
+                25.into(),
+                25.into(),
+                None,
+            )
+        };
+        let cmd = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            20.into(),
+            false,
+            Some(instrument),
+            start.map(Into::into),
+            end.map(Into::into),
+            None,
+            None,
+        );
+        let archived = report("OLD", instrument, OrderStatus::Filled, 10);
+        let current = vec![
+            report("OTHER", other, OrderStatus::Accepted, 16),
+            report("CANCELED", instrument, OrderStatus::Canceled, 18),
+            report("LIVE", instrument, OrderStatus::Accepted, 17),
+        ];
+        let selection = ObserverSelection {
+            ids: if opening {
+                HashSet::from(["old"])
+            } else {
+                HashSet::new()
+            },
+            batch: Some((&cmd, 15.into())),
+        };
+        let history = if opening {
+            vec![archived.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut all = cmd.clone();
+        all.instrument_id = None;
+        let account = ObserverSelection {
+            ids: selection.ids.clone(),
+            batch: Some((&all, 15.into())),
+        };
+        let combined = account.finish(history.clone(), current.clone()).unwrap();
+        let rows = selection.finish(history, current.clone()).unwrap();
+        assert_eq!(combined.len(), rows.len() + 1);
+        assert_eq!(combined[usize::from(opening)].instrument_id, other);
+        assert_eq!(
+            combined
+                .iter()
+                .filter(|row| row.instrument_id == instrument)
+                .map(|row| row.venue_order_id)
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.venue_order_id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len(), 1 + usize::from(opening) + usize::from(canceled));
+        assert_eq!(
+            rows[usize::from(opening)].venue_order_id,
+            VenueOrderId::from("LIVE")
+        );
+        assert_eq!(rows[usize::from(opening)].ts_last, UnixNanos::from(25_u64));
+        if opening {
+            assert_eq!(rows[0].ts_last, UnixNanos::from(15_u64));
+            assert!(selection.finish(Vec::new(), current.clone()).is_err());
+        }
+
+        if canceled {
+            let last = rows.last().unwrap();
+            assert_eq!(last.order_status, OrderStatus::Canceled);
+            assert_eq!(last.ts_last, UnixNanos::from(25_u64));
+        }
+        let single = ObserverSelection {
+            ids: HashSet::from(["old"]),
+            batch: None,
+        };
+        let one = single.finish(vec![archived], current).unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].venue_order_id, VenueOrderId::from("OLD"));
+        assert_eq!(one[0].ts_last, UnixNanos::from(25_u64));
+    }
 
     #[rstest::rstest]
     #[case("stable", Some(true))]

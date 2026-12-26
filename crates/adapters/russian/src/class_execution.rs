@@ -1643,8 +1643,14 @@ impl LifecyclePoll {
                             let reports =
                                 scope.read_observer_limits(&client, &owner, &prior).await?;
                             if prior.covers_purchases(&reports) {
-                                let cut = scope
-                                    .working_observer_cut(&client, &owner, &prior, &reports)
+                                let (cut, _) = scope
+                                    .working_observer_cut(
+                                        &client,
+                                        &owner,
+                                        &prior,
+                                        &reports,
+                                        &HashSet::new(),
+                                    )
                                     .await?;
                                 return Ok(LifecycleUpdate::Account(Box::new(cut)));
                             }
@@ -2472,10 +2478,8 @@ impl ExecutionClient for ClassExecutionClient {
                     .context("order absent from opening and observed derivative inventory")?;
                 return Ok(Some(report));
             }
-            let retained = self.get_account().and_then(|account| account.last_event());
             return Ok(self
-                .scope
-                .observer_order_reports(&owner, ObserverOrderQuery::Single(cmd), retained.as_ref())
+                .live_observer_reports(&owner, ObserverOrderQuery::Single(cmd))
                 .await?
                 .pop());
         }
@@ -2532,14 +2536,8 @@ impl ExecutionClient for ClassExecutionClient {
 
             if self.observes_production_derivative() {
                 let owner = self.owner()?.lock().await;
-                let retained = self.get_account().and_then(|account| account.last_event());
                 return self
-                    .scope
-                    .observer_order_reports(
-                        &owner,
-                        ObserverOrderQuery::Batch(cmd),
-                        retained.as_ref(),
-                    )
+                    .live_observer_reports(&owner, ObserverOrderQuery::Batch(cmd))
                     .await;
             }
             let mut owner = self.owner()?.lock().await;

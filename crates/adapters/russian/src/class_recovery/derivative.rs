@@ -483,7 +483,8 @@ impl ClassScope {
         owner: &SandboxOrderClient,
         prior: &crate::provider::ReconciledDays,
         reports: &[OrderStatusReport],
-    ) -> anyhow::Result<ClassCut> {
+        report_ids: &HashSet<&str>,
+    ) -> anyhow::Result<(ClassCut, Vec<OrderStatusReport>)> {
         let start = reports
             .iter()
             .map(|report| report.ts_init)
@@ -541,17 +542,21 @@ impl ClassScope {
 
         anyhow::ensure!(requests == reserve.requests, "incomplete purchase reserve");
         let opening = journal.rest_spot_baseline();
-        if let Some(history) = opening {
+        let historical = if let Some(history) = opening {
             let scope = self.contract_history(account, history.opened_at)?;
-            let (current, _, _) = client
-                .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+            let (current, _, historical) = client
+                .read_contract_orders(&scope, self.max_pages, None, Some(report_ids))
                 .await?;
             journal.verify_spot_income(&current)?;
             anyhow::ensure!(
                 !history.verify_observer_refresh(&current)?,
                 "opening ledger changed with active orders"
             );
-        }
+            historical
+        } else {
+            anyhow::ensure!(report_ids.is_empty(), "missing opening ledger");
+            Vec::new()
+        };
         let (mut cut, update) = self
             .production_derivative_cut(client, account, opening, Some(&reserve))
             .await?;
@@ -569,7 +574,7 @@ impl ClassScope {
         cut.at = confirmed_at;
         cut.require_fresh(confirmed_at, self.max_age_ns)?;
         journal.preserve_opening_time(&mut cut.opening);
-        Ok(cut)
+        Ok((cut, historical))
     }
 
     pub(super) async fn production_derivative_cut(
