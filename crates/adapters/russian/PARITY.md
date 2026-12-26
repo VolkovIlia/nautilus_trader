@@ -5688,6 +5688,34 @@ external positions. Opening fills are available through fill queries and
 are excluded from the current mass report to avoid applying them twice.
 Subsequent observations check the retained ledger against broker operations.
 
+On a quiet account, the production observer's `generate_fill_reports` query
+verifies the entire opening and any subsequent futures and option executions
+before filtering by instrument, venue order and inclusive trade times.
+With the node stopped, call `TBankProductionExecutionConfig::derivative_fill_reports`
+in Rust or `await execution.derivative_fill_reports()` in Python. The configuration
+query returns later fills by default. Pass `include_opening=True` in Python
+to include the original executions as the native client does. A broker trade
+after the opening keeps its venue order and trade IDs and has no local client
+order ID. The original observation time applies only to opening fills.
+
+For example, to read the new executions first and then retrieve all fills
+for one specific venue order while the node is stopped:
+
+```python
+new_fills = await execution.derivative_fill_reports()
+if new_fills:
+    order_fills = await execution.derivative_fill_reports(
+        instrument_id=new_fills[0].instrument_id,
+        venue_order_id=new_fills[0].venue_order_id,
+        include_opening=True,
+    )
+```
+
+A fill query cannot adopt a new position, update the journal or authorize
+trading. A changed opening trade, missing fee, backdated execution or
+unexplained account movement fails the query. A later external trade still
+requires reconciliation before account recovery can proceed.
+
 The read-only production client supports `generate_order_status_report` and
 `generate_order_status_reports` for executed opening orders. With the node
 stopped, use the same Rust and Python configuration methods as for cash

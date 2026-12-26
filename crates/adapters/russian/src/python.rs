@@ -5541,6 +5541,30 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Query verified fills after the journal opening on a quiet production derivatives account.
+    /// Set `include_opening` to include earlier trades. New fills have no local client order ID.
+    /// Requires a stopped node and leaves the journal unchanged.
+    #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_fill_reports<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        include_opening: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .derivative_fill_reports(&cmd, include_opening)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Verify and retain securities or derivative executions for a production observer.
     /// Requires a quiet account, a single history scope and an unlocked observer journal.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]

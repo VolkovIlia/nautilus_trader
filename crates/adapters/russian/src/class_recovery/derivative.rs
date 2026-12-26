@@ -81,6 +81,98 @@ impl PurchaseReserve {
 }
 
 impl ReconciledSpotHistory {
+    // A report may describe later broker executions without making them
+    // opening inventory or assigning them to a local strategy. Validate the
+    // complete prefix before applying any instrument or time filter.
+    pub(crate) fn observer_fill_facts(
+        &self,
+        next: &Self,
+        mut facts: Vec<ExecutionFillFact>,
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        if self.executions.len() == next.executions.len() {
+            self.verify_observer_refresh(next)?;
+
+            if !include_opening {
+                facts.clear();
+            }
+            return Ok(facts);
+        }
+        anyhow::ensure!(
+            self.account == next.account
+                && self.opened_at == next.opened_at
+                && self.as_of < next.as_of
+                && next.contract_postings.is_some()
+                && self.transfers.is_some()
+                && next.transfers.is_some(),
+            "derivative fill history scope changed"
+        );
+        self.income().verify_extension(next.income(), 0)?;
+        let current = next
+            .contract_postings
+            .as_ref()
+            .context("missing contract postings")?;
+
+        if let Some(prior) = &self.contract_postings {
+            anyhow::ensure!(
+                prior.iter().all(|(id, row)| current.get(id) == Some(row)),
+                "confirmed clearing operation changed"
+            );
+        }
+
+        for posting in next.variation_margin_postings()? {
+            anyhow::ensure!(
+                posting.at > self.as_of
+                    || self
+                        .contract_postings
+                        .as_ref()
+                        .is_some_and(|prior| prior.contains_key(&posting.operation_id)),
+                "backdated clearing operation"
+            );
+        }
+        let mut baseline: HashMap<_, _> = self
+            .executions
+            .iter()
+            .map(|row| (row.operation_id.as_str(), row))
+            .collect();
+        let mut later = HashSet::new();
+
+        for row in &next.executions {
+            let order = next
+                .orders
+                .get(&row.operation_id)
+                .context("missing derivative fill order")?;
+
+            if let Some(prior) = baseline.remove(row.operation_id.as_str()) {
+                anyhow::ensure!(
+                    prior.matches_opening(row, true)
+                        && self.orders.get(&row.operation_id) == Some(order),
+                    "derivative opening execution changed"
+                );
+            } else {
+                anyhow::ensure!(
+                    row.contract.is_some()
+                        && order.placed_at > self.as_of
+                        && row.trades.iter().all(|trade| trade.at >= order.placed_at)
+                        && later.insert(order.venue_order_id),
+                    "unverified or backdated derivative execution"
+                );
+            }
+        }
+        anyhow::ensure!(baseline.is_empty(), "missing derivative opening execution");
+        facts.retain_mut(|fact| {
+            if later.contains(&fact.venue_order_id) {
+                // The observer has no local submission for a new broker order.
+                fact.client_order_id = None;
+                fact.ts_init = next.as_of;
+                true
+            } else {
+                include_opening
+            }
+        });
+        Ok(facts)
+    }
+
     // Both the status query and the live observer require immutable opening
     // trades. Only the live observer persists independently verified cash.
     pub(crate) fn verify_observer_refresh(&self, next: &Self) -> anyhow::Result<bool> {

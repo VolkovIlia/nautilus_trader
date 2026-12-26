@@ -2715,6 +2715,17 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
+        if self.observes_production_derivative()
+            && !self.cache.try_borrow()?.has_orders_open(
+                None,
+                None,
+                None,
+                Some(&self.account),
+                None,
+            )
+        {
+            return self.live_observer_fills(&cmd).await;
+        }
         let mut cut = self.cut().await?;
         anyhow::ensure!(
             !self.observes_production_derivative() || cut.has_verified_opening(),

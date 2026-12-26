@@ -956,6 +956,15 @@ class TBankProductionExecutionClientConfig:
     def audit_retained_broker_reports(
         self, tasks: typing.Sequence[str]
     ) -> typing.Awaitable[TBankBrokerReportCoverage]: ...
+    def derivative_fill_reports(
+        self,
+        instrument_id: model.InstrumentId | None = None,
+        venue_order_id: model.VenueOrderId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+        *,
+        include_opening: bool = False,
+    ) -> typing.Awaitable[list[model.FillReport]]: ...
     def reconcile_opening_fills(self) -> typing.Awaitable[list[model.FillReport]]: ...
     def preview_derivative_ioc(
         self, orders: typing.Sequence[model.OrderInitialized], risk_profile_json: str

@@ -580,6 +580,44 @@ impl<'a> ObserverSelection<'a> {
 }
 
 impl ClassScope {
+    async fn observer_fill_reports(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GenerateFillReports,
+        include_opening: bool,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        reports::validate_fill_query(cmd, self.instruments())?;
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("verified derivative opening required")?;
+        let (client, _) = owner.private_transport();
+        let mut scope = self.clone();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                scope.refresh_reconciliation_listings(&client).await?;
+                let (current, cut, _) = scope
+                    .verified_observer_opening(&client, owner, &HashSet::new())
+                    .await?;
+
+                if let Some(state) = retained {
+                    cut.verify_evidence(state)?;
+                }
+                anyhow::ensure!(
+                    cmd.venue_order_id
+                        .is_none_or(|id| cut.opening.iter().any(|fact| fact.venue_order_id == id)),
+                    "unknown class venue order"
+                );
+                let facts = prior.observer_fill_facts(&current, cut.opening, include_opening)?;
+                reports::selected_fills(cmd, owner.account_id()?, facts)
+            }),
+        )
+        .await
+        .context("derivative fill observation timed out")?
+    }
+
     pub(super) fn check_retained_derivative(
         &self,
         journal: &crate::order_journal::OrderJournal,
@@ -1013,6 +1051,17 @@ impl ClassExecutionClient {
         Ok(Some(cut))
     }
 
+    pub(super) async fn live_observer_fills(
+        &self,
+        cmd: &GenerateFillReports,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let owner = self.owner()?.lock().await;
+        let retained = self.get_account().and_then(|account| account.last_event());
+        self.scope
+            .observer_fill_reports(&owner, cmd, true, retained.as_ref())
+            .await
+    }
+
     pub(super) async fn live_observer_reports(
         &self,
         owner: &SandboxOrderClient,
@@ -1277,6 +1326,24 @@ impl TBankProductionExecutionConfig {
         .await
         .context("observer order query timed out")??;
         selected.finish(history, Vec::new())
+    }
+
+    /// Query verified derivative fills since the journal opening on a quiet production account.
+    /// Include opening trades explicitly to also return earlier executions. New broker
+    /// fills have no local client order ID. This query leaves the journal unchanged.
+    ///
+    /// # Errors
+    /// Returns an error if the opening is unverified, orders are active or history conflicts.
+    pub async fn derivative_fill_reports(
+        &self,
+        cmd: &GenerateFillReports,
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+        scope
+            .observer_fill_reports(&owner, cmd, include_opening, None)
+            .await
     }
 
     /// Price derivative limits under an operator profile with the node stopped.

@@ -3083,6 +3083,7 @@ mod tests {
         assert_eq!(fills[0].last_px.as_decimal(), Decimal::TEN);
         assert_eq!(fills[0].last_qty.as_decimal(), Decimal::TEN);
         assert_eq!(fills[0].commission.as_decimal(), Decimal::from(3));
+        check_observer_fill_extension(&scope, &history, &rows, order.clone());
         check_mixed_contract_history(&scope, end, rows.clone(), &history, order.clone());
         check_contract_fill_grid(&scope, &history);
         check_settlement_restart(&scope, &history, &rows);
@@ -3106,6 +3107,111 @@ mod tests {
         );
         rows[3]["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
         assert!(scope.replay(end, rows).is_err());
+    }
+
+    fn check_observer_fill_extension(
+        scope: &ContractHistory<'_>,
+        history: &ReconciledSpotHistory,
+        rows: &[Value],
+        mut order: Value,
+    ) {
+        use crate::order_journal::OrderJournal;
+
+        let mut prior = history.clone();
+        prior.as_of = try_datetime_to_unix_nanos("2026-01-02T10:30:00Z".parse().unwrap()).unwrap();
+        let id = prior.executions[0].instrument_id;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("observer.journal");
+        let mut journal = OrderJournal::create_scoped(&path, "account", Some(id)).unwrap();
+        journal.retain_rest_spot_baseline(prior.clone()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let baseline = journal.rest_spot_baseline().unwrap();
+        let old = history
+            .opening_execution_facts(scope.account, scope.instruments)
+            .unwrap();
+        let funded_at =
+            try_datetime_to_unix_nanos("2026-01-02T09:30:00Z".parse().unwrap()).unwrap();
+        let funded = scope
+            .replay(funded_at, vec![rows[0].clone(), rows[3].clone()])
+            .unwrap();
+        funded.verify_transfer_opening().unwrap();
+        let first = funded
+            .observer_fill_facts(history, old.clone(), false)
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].client_order_id.is_none());
+        assert_eq!(first[0].ts_init, history.as_of);
+        assert_eq!(first[0].venue_order_id, old[0].venue_order_id);
+        assert!(
+            baseline
+                .observer_fill_facts(history, old, false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // The second operation sorts ahead of the opening operation by ID.
+        let mut operations = rows.to_vec();
+        let mut buy = rows[1].clone();
+        let mut fee = rows[2].clone();
+        let at = "2026-01-02T11:00:00Z";
+        buy["id"] = json!("additional");
+        buy["date"] = json!(at);
+        buy["tradesInfo"]["trades"][0]["num"] = json!("later");
+        buy["tradesInfo"]["trades"][0]["date"] = json!(at);
+        fee["id"] = json!("later-fee");
+        fee["date"] = json!(at);
+        fee["parentOperationId"] = json!("additional");
+        operations.extend([buy.clone(), fee]);
+        order["orderId"] = json!("additional");
+        order["orderRequestId"] = json!("later-request");
+        order["orderDate"] = json!("2026-01-02T10:59:59Z");
+        order["stages"][0]["tradeId"] = json!("later");
+        order["stages"][0]["executionTime"] = json!(at);
+        let mut next = scope.replay(history.as_of, operations).unwrap();
+        let placed = scope.verify(&next.executions[0], &buy, order).unwrap();
+        next.orders.clone_from(&history.orders);
+        next.orders.insert("additional".into(), placed);
+        let mut facts = next
+            .opening_execution_facts(scope.account, scope.instruments)
+            .unwrap();
+        journal.preserve_opening_time(&mut facts);
+        let delta = baseline
+            .observer_fill_facts(&next, facts.clone(), false)
+            .unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].venue_order_id, VenueOrderId::from("additional"));
+        assert_eq!(delta[0].trade_id, TradeId::from("later"));
+        assert_eq!(delta[0].ts_init, next.as_of);
+        assert!(delta[0].client_order_id.is_none());
+        let report = delta[0].clone().into_final_report().unwrap();
+        assert_eq!(report.commission.as_decimal(), Decimal::from(3));
+        assert_eq!(report.last_qty.as_decimal(), Decimal::TEN);
+        let all = baseline
+            .observer_fill_facts(&next, facts.clone(), true)
+            .unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].ts_init, prior.as_of);
+        assert_eq!(all[0].client_order_id, Some(ClientOrderId::from("request")));
+        assert_eq!(all[1], delta[0]);
+        assert!(baseline.verify_observer_refresh(&next).is_err());
+        let mut bad = next.clone();
+        bad.orders.get_mut("buy").unwrap().request_id = "other".into();
+        assert!(
+            baseline
+                .observer_fill_facts(&bad, facts.clone(), false)
+                .is_err()
+        );
+        let mut bad = next.clone();
+        bad.orders.get_mut("additional").unwrap().placed_at = baseline.as_of;
+        assert!(
+            baseline
+                .observer_fill_facts(&bad, facts.clone(), false)
+                .is_err()
+        );
+        let mut bad = next.clone();
+        bad.executions[1].commission_nanos += 1;
+        assert!(baseline.observer_fill_facts(&bad, facts, false).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     fn check_missing_opening_terms(
