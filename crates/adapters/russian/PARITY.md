@@ -669,6 +669,33 @@ config = TBankDataClientConfig([], "sandbox", token, provider=provider)
 This mode requires known symbols. Full catalog calls such as `moex_catalog`
 still require a complete response to discover new or inactive listings.
 
+For discovery from the ISS stock shares market, request an explicit board,
+security type codes and status codes. For example, this selection uses
+TQBR codes `1` and `2` with status `A`. Keep the codes specific to the
+market and the required coverage.
+
+```python
+iss = MoexHistoryClient()
+board = await iss.share_board("TQBR", ["1", "2"], ["A"])
+provider, equities = await client.moex_board_shares(board)
+config = TBankDataClientConfig([], "sandbox", token, provider=provider)
+```
+
+The same operations in Rust are `MoexIssClient::share_board` and
+`TBankClient::moex_board_shares`. Each selected row must match a broker
+share on native ID, ISIN, lot and price step. A missing or conflicting
+row fails the entire request. The provider preserves exchange order.
+The discovery performs one paced lookup per listing and the data client
+refreshes the definitions on connection. Budget startup time accordingly.
+
+`board.listings` exposes the selected rows, `board.received_ns` the local
+receipt time and `board.source_sha256` the digest of the ISS response.
+For trusted retained responses use `MoexShareBoard.from_response` with
+the original receipt time and columns `SECID,BOARDID,ISIN,SECTYPE,LOTSIZE,MINSTEP,STATUS`
+in that order. The digest covers all rows before filtering. This is a
+current reference snapshot. It grants no trading authority and does not
+establish historical terms or coverage of other boards.
+
 ```python
 sber = provider.id_by_ticker("SBER", board="TQBR")
 isin = provider.isin(sber)

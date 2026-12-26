@@ -30,6 +30,7 @@ __all__ = [
     "MoexDataClientFactory",
     "MoexHistoryClient",
     "MoexSecurity",
+    "MoexShareBoard",
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",

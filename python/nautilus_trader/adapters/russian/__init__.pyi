@@ -19,6 +19,7 @@ __all__ = [
     "MoexDataClientFactory",
     "MoexHistoryClient",
     "MoexSecurity",
+    "MoexShareBoard",
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",
@@ -120,6 +121,9 @@ class MoexDataClientFactory:
 @typing.final
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
+    def share_board(
+        self, board: str, security_types: typing.Sequence[str], statuses: typing.Sequence[str]
+    ) -> typing.Awaitable[MoexShareBoard]: ...
     def bars(
         self,
         security: MoexSecurity,
@@ -153,6 +157,23 @@ class MoexHistoryClient:
 @typing.final
 class MoexSecurity:
     def __new__(cls, engine: str, market: str, board: str, secid: str) -> MoexSecurity: ...
+
+@typing.final
+class MoexShareBoard:
+    @property
+    def listings(self) -> list[tuple[model.InstrumentId, str, str, str, int, str]]: ...
+    @property
+    def received_ns(self) -> int: ...
+    @property
+    def source_sha256(self) -> str: ...
+    @staticmethod
+    def from_response(
+        response: bytes,
+        received_ns: int,
+        board: str,
+        security_types: typing.Sequence[str],
+        statuses: typing.Sequence[str],
+    ) -> MoexShareBoard: ...
 
 @typing.final
 class RussianBarCoverage:
@@ -604,6 +625,9 @@ class TBankHistoryClient:
     def position_status_reports(
         self, account: str, provider: TBankInstrumentProvider, max_age_ns: int
     ) -> typing.Awaitable[list[model.PositionStatusReport]]: ...
+    def moex_board_shares(
+        self, board: MoexShareBoard
+    ) -> typing.Awaitable[tuple[TBankInstrumentProvider, list[model.Equity]]]: ...
     def moex_shares(
         self, instrument_ids: typing.Sequence[model.InstrumentId]
     ) -> typing.Awaitable[tuple[TBankInstrumentProvider, list[model.Equity]]]: ...

@@ -1,9 +1,12 @@
-//! Moscow Exchange ISS historical data (not an execution endpoint).
+//! Moscow Exchange ISS reference and historical data.
+mod board;
+
 use anyhow::Context;
+pub use board::{IssShareBoard, ShareListing};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
-use nautilus_network::http::HttpClient;
+use nautilus_network::http::{HttpClient, HttpResponse};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -283,6 +286,39 @@ impl MoexIssClient {
         })
     }
 
+    async fn get_page(&self, url: &Url) -> anyhow::Result<HttpResponse> {
+        let mut retries = 0_u32;
+        let response = loop {
+            self.pacer.wait().await;
+            let response = self
+                .http
+                .get(url.to_string(), None, None, None, None)
+                .await?;
+
+            if matches!(response.status.as_u16(), 429 | 503) {
+                let (delay, allowed) =
+                    crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
+                self.pacer.defer(delay).await;
+
+                if allowed && retries < 3 {
+                    retries += 1;
+                    continue;
+                }
+            }
+            break response;
+        };
+        anyhow::ensure!(
+            response.status.is_success(),
+            "ISS HTTP {}",
+            response.status.as_u16()
+        );
+        anyhow::ensure!(
+            response.body.len() <= MAX_PAGE_BYTES,
+            "ISS page exceeds evidence budget"
+        );
+        Ok(response)
+    }
+
     /// Retrieves board-specific intraday history with bounded, atomic pagination.
     /// Dates are UTC; ISS requests use Moscow calendar dates. Only fully contained
     /// closed candles are returned. Set a volume multiplier from verified ISS
@@ -546,35 +582,7 @@ impl MoexIssClient {
                 .append_pair("till", &last)
                 .append_pair("interval", &minutes.to_string())
                 .append_pair("start", &offset.to_string());
-            let mut retries = 0_u32;
-            let response = loop {
-                self.pacer.wait().await;
-                let response = self
-                    .http
-                    .get(url.to_string(), None, None, None, None)
-                    .await?;
-
-                if matches!(response.status.as_u16(), 429 | 503) {
-                    let (delay, allowed) =
-                        crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
-                    self.pacer.defer(delay).await;
-
-                    if allowed && retries < 3 {
-                        retries += 1;
-                        continue;
-                    }
-                }
-                break response;
-            };
-            anyhow::ensure!(
-                response.status.is_success(),
-                "ISS HTTP {}",
-                response.status.as_u16()
-            );
-            anyhow::ensure!(
-                response.body.len() <= MAX_PAGE_BYTES,
-                "ISS page exceeds evidence budget"
-            );
+            let response = self.get_page(&url).await?;
             bytes = bytes
                 .checked_add(response.body.len())
                 .context("ISS evidence size overflow")?;

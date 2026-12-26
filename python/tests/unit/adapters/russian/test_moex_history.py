@@ -34,12 +34,15 @@ from nautilus_trader.adapters.russian import MoexDataClientConfig
 from nautilus_trader.adapters.russian import MoexDataClientFactory
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import MoexSecurity
+from nautilus_trader.adapters.russian import MoexShareBoard
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import RussianTradingCalendar
 from nautilus_trader.adapters.russian import TBankDataClientConfig
+from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BarType
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
@@ -366,6 +369,43 @@ def test_data_config_readback_preserves_calendar_policy() -> None:
             as_of_ns=_ns(5) + 1000,
         )
         assert report.missing_full_slots == [_ns(1), _ns(2)]
+
+
+@pytest.mark.asyncio
+async def test_share_board_requires_explicit_status_and_rejects_future_evidence() -> None:
+    """
+    Preserve board-qualified symbols, decimal grids and selection order.
+    """
+    table = {
+        "columns": ["SECID", "BOARDID", "ISIN", "SECTYPE", "LOTSIZE", "MINSTEP", "STATUS"],
+        "data": [
+            ["TEST-RX", "TQBR", "RU0000000001", "1", 10, 0.01, "A"],
+            ["PAUSED", "TQBR", "RU0000000002", "1", 1, 1, "N"],
+            ["FUND", "TQBR", "RU0000000003", "J", 1, 1, "A"],
+            ["PREF", "TQBR", "RU0000000004", "2", 100, 0.00005, "A"],
+        ],
+    }
+
+    raw = json.dumps({"securities": table}).encode()
+    board = MoexShareBoard.from_response(raw, 123, "TQBR", ["2", "1"], ["A"])
+    assert board.received_ns == 123
+    assert board.source_sha256 == hashlib.sha256(raw).hexdigest()
+    assert board.listings == [
+        (InstrumentId.from_str("TEST-RX-TQBR.MOEX"), "RU0000000001", "1", "A", 10, "0.01"),
+        (InstrumentId.from_str("PREF-TQBR.MOEX"), "RU0000000004", "2", "A", 100, "0.00005"),
+    ]
+
+    for types, statuses, reason in [
+        ([], ["A"], "empty ISS selection filter"),
+        (["1"], [], "empty ISS selection filter"),
+        (["1", "1"], ["A"], "duplicate ISS selection code"),
+        (["2"], ["N"], "empty ISS board selection"),
+    ]:
+        with pytest.raises(ValueError, match=reason):
+            MoexShareBoard.from_response(raw, 123, "TQBR", types, statuses)
+    future = MoexShareBoard.from_response(raw, 2**64 - 1, "TQBR", ["1"], ["A"])
+    with pytest.raises(RuntimeError, match="future ISS board publication"):
+        await TBankHistoryClient("sandbox", "test-token").moex_board_shares(future)
 
 
 def test_tbank_minute_calendar_keeps_only_the_final_auction_minute() -> None:

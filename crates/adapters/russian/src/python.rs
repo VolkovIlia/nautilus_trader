@@ -290,6 +290,25 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Discover a stock shares board using explicit ISS security types and statuses.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexShareBoard]", imports = ("typing",)))]
+    fn share_board<'py>(
+        &self,
+        py: Python<'py>,
+        board: String,
+        security_types: Vec<String>,
+        statuses: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .share_board(&board, &security_types, &statuses)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexShareBoard { inner })
+        })
+    }
+
     /// Returns fully contained native bars; the caller supplies dated instrument terms.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.Bar]]", imports = ("typing", "nautilus_trader.model")))]
     fn bars<'py>(
@@ -417,6 +436,76 @@ impl PyMoexHistoryClient {
                 })
                 .collect::<Vec<_>>())
         })
+    }
+}
+
+type PyShareListing = (InstrumentId, String, String, String, u64, String);
+
+/// Filtered ISS reference rows with their receipt time and response digest.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexShareBoard",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexShareBoard {
+    inner: crate::moex::IssShareBoard,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexShareBoard {
+    /// Decode a trusted board response with the requested columns in ISS order.
+    #[staticmethod]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts owned sequences of security types and statuses"
+    )]
+    fn from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        board: &str,
+        security_types: Vec<String>,
+        statuses: Vec<String>,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssShareBoard::from_response(
+            response,
+            received_ns.into(),
+            board,
+            &security_types,
+            &statuses,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Native ID, ISIN, security type, status, lot size and decimal price step.
+    #[getter]
+    fn listings(&self) -> Vec<PyShareListing> {
+        self.inner
+            .listings()
+            .iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.isin.clone(),
+                    row.security_type.clone(),
+                    row.status.clone(),
+                    row.lot,
+                    row.tick.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at().as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        self.inner.source_sha256()
     }
 }
 
@@ -1948,6 +2037,24 @@ impl PyTBankHistoryClient {
                 .position_status_reports(&account, &provider.universe, max_age_ns)
                 .await
                 .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Confirm each selected ISS share with the broker before returning a provider.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankInstrumentProvider, list[nautilus_trader.model.Equity]]]", imports = ("typing","nautilus_trader.model")))]
+    fn moex_board_shares<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexShareBoard,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let selection = board.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let (universe, equities) = client
+                .moex_board_shares(&selection)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok((PyTBankInstrumentProvider { universe }, equities))
         })
     }
 
@@ -5914,6 +6021,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexDataClientFactory>()?;
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
+    m.add_class::<PyMoexShareBoard>()?;
     m.add_class::<PyTBankCandleHistory>()?;
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
