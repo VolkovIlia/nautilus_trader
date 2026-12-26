@@ -1,5 +1,8 @@
 //! Production accounts can be observed without inventing historical derivative fills.
 
+use nautilus_common::messages::execution::GenerateOrderStatusReports;
+use nautilus_model::enums::OrderStatus;
+
 use super::*;
 use crate::{
     history_recovery::{self, ReconciledSpotHistory},
@@ -90,13 +93,24 @@ impl ReconciledSpotHistory {
         mut facts: Vec<ExecutionFillFact>,
         include_opening: bool,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let later = self.observer_new_orders(next)?;
+        facts.retain_mut(|fact| {
+            if later.contains(&fact.venue_order_id) {
+                // The observer has no local submission for a new broker order.
+                fact.client_order_id = None;
+                fact.ts_init = next.as_of;
+                true
+            } else {
+                include_opening
+            }
+        });
+        Ok(facts)
+    }
+
+    fn observer_new_orders(&self, next: &Self) -> anyhow::Result<HashSet<VenueOrderId>> {
         if self.executions.len() == next.executions.len() {
             self.verify_observer_refresh(next)?;
-
-            if !include_opening {
-                facts.clear();
-            }
-            return Ok(facts);
+            return Ok(HashSet::new());
         }
         anyhow::ensure!(
             self.account == next.account
@@ -160,21 +174,94 @@ impl ReconciledSpotHistory {
             }
         }
         anyhow::ensure!(baseline.is_empty(), "missing derivative opening execution");
-        facts.retain_mut(|fact| {
-            if later.contains(&fact.venue_order_id) {
-                // The observer has no local submission for a new broker order.
-                fact.client_order_id = None;
-                fact.ts_init = next.as_of;
-                true
-            } else {
-                include_opening
-            }
-        });
-        Ok(facts)
+        Ok(later)
     }
 
-    // Both the status query and the live observer require immutable opening
-    // trades. Only the live observer persists independently verified cash.
+    pub(crate) fn subsequent_order_reports(
+        &self,
+        current: &Self,
+        instruments: &[VerifiedInstrument],
+        account: AccountId,
+        cmd: &GenerateOrderStatusReports,
+        venue: Option<VenueOrderId>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        anyhow::ensure!(
+            Environment::Production.account_id(&self.account)? == account,
+            "derivative order account mismatch"
+        );
+        let later = self.observer_new_orders(current)?;
+        // The broker may omit the terminal cancellation time. Use the same
+        // observation timestamp for every newly confirmed terminal order.
+        if cmd.start.is_some_and(|at| current.as_of < at)
+            || cmd.end.is_some_and(|at| current.as_of > at)
+        {
+            return Ok(Vec::new());
+        }
+        let mut new_reports = Vec::new();
+
+        for execution in &current.executions {
+            if cmd
+                .instrument_id
+                .is_some_and(|id| id != execution.instrument_id)
+            {
+                continue;
+            }
+            let order = current
+                .orders
+                .get(&execution.operation_id)
+                .context("missing verified derivative order")?;
+
+            if venue.is_some_and(|id| id != order.venue_order_id)
+                || !later.contains(&order.venue_order_id)
+            {
+                continue;
+            }
+            let terms = execution
+                .opening
+                .as_ref()
+                .context("missing verified order terms")?;
+            let mut report = terms.report(
+                account,
+                execution,
+                order,
+                instruments
+                    .iter()
+                    .find(|item| item.manifest.mapping.instrument == execution.instrument_id)
+                    .context("unverified derivative order instrument")?,
+                current.as_of,
+            )?;
+            report.client_order_id = None;
+            new_reports.push(report);
+        }
+        Ok(new_reports)
+    }
+
+    // A cached cancellation has already been confirmed against the broker and
+    // opening ledger. Check it against subsequent executions before merging.
+    pub(crate) fn verify_observer_cancellations(
+        &self,
+        rows: &[OrderStatusReport],
+    ) -> anyhow::Result<()> {
+        for row in rows {
+            let request = row
+                .client_order_id
+                .context("missing canceled broker request")?;
+            let key = history_recovery::opening_request_key(request.as_str());
+            anyhow::ensure!(
+                row.order_status == OrderStatus::Canceled
+                    && row.filled_qty.is_zero()
+                    && self.orders.values().all(|order| {
+                        row.venue_order_id != order.venue_order_id
+                            && history_recovery::opening_request_key(&order.request_id) != key
+                    }),
+                "observed cancellation conflicts with execution history"
+            );
+        }
+        Ok(())
+    }
+
+    // Only the live observer persists independently verified cash. Opening
+    // trades must remain immutable when advancing the ledger.
     pub(crate) fn verify_observer_refresh(&self, next: &Self) -> anyhow::Result<bool> {
         if self.contract_postings.is_some() {
             return Ok(self.contract_cash_update(next)?.is_some());

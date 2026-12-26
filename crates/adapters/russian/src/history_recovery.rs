@@ -2260,6 +2260,7 @@ fn spot_ledger(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::execution::GenerateOrderStatusReports;
     use nautilus_model::{
         financial::ExactMoney, identifiers::Symbol, instruments::Equity, types::Currency,
     };
@@ -3220,8 +3221,6 @@ mod tests {
         end: UnixNanos,
         capture: impl Fn(&Value) -> ReconciledSpotHistory,
     ) {
-        use nautilus_common::messages::execution::GenerateOrderStatusReports;
-
         use crate::order_journal::OrderJournal;
 
         let id = scope.instruments[0].manifest.mapping.instrument;
@@ -3301,6 +3300,93 @@ mod tests {
         }
     }
 
+    fn check_observer_partial_order(
+        scope: &ContractHistory<'_>,
+        history: &ReconciledSpotHistory,
+        rows: &[Value],
+        query: &GenerateOrderStatusReports,
+    ) {
+        let end = history.as_of;
+        let funded_at =
+            try_datetime_to_unix_nanos("2026-01-02T09:30:00Z".parse().unwrap()).unwrap();
+        let funded = scope
+            .replay(funded_at, vec![rows[0].clone(), rows[3].clone()])
+            .unwrap();
+        funded.verify_transfer_opening().unwrap();
+        let later = funded
+            .subsequent_order_reports(history, scope.instruments, scope.account, query, None)
+            .unwrap();
+        assert_eq!(later.len(), 1);
+        assert!(later[0].client_order_id.is_none());
+        assert_eq!(later[0].venue_order_id, VenueOrderId::from("buy"));
+        assert_eq!(later[0].quantity.as_decimal(), Decimal::from(20));
+        assert_eq!(later[0].filled_qty.as_decimal(), Decimal::TEN);
+        assert_eq!(later[0].order_status, OrderStatus::Canceled);
+        assert_eq!(later[0].time_in_force, TimeInForce::Ioc);
+        let facts = history
+            .opening_execution_facts(scope.account, scope.instruments)
+            .unwrap();
+        let fills = funded.observer_fill_facts(history, facts, false).unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].venue_order_id, later[0].venue_order_id);
+        assert_eq!(fills[0].client_order_id, later[0].client_order_id);
+        assert_eq!(fills[0].last_qty, later[0].filled_qty);
+        assert!(
+            history
+                .subsequent_order_reports(history, scope.instruments, scope.account, query, None)
+                .unwrap()
+                .is_empty()
+        );
+        let mut canceled = later[0].clone();
+        let verify = |row: &OrderStatusReport| {
+            history.verify_observer_cancellations(std::slice::from_ref(row))
+        };
+        canceled.client_order_id = Some(ClientOrderId::from("other"));
+        canceled.venue_order_id = VenueOrderId::from("other");
+        assert!(verify(&canceled).is_err());
+        canceled.filled_qty = Quantity::zero(0);
+        verify(&canceled).unwrap();
+        canceled.venue_order_id = later[0].venue_order_id;
+        assert!(verify(&canceled).is_err());
+        canceled.venue_order_id = VenueOrderId::from("other");
+        let request = &history.orders.values().next().unwrap().request_id;
+        canceled.client_order_id = Some(ClientOrderId::from(request.as_str()));
+        assert!(verify(&canceled).is_err());
+        canceled.client_order_id = None;
+        assert!(verify(&canceled).is_err());
+
+        let venue = later[0].venue_order_id;
+        let select = |current: &ReconciledSpotHistory, cmd: &GenerateOrderStatusReports, target| {
+            funded.subsequent_order_reports(
+                current,
+                scope.instruments,
+                scope.account,
+                cmd,
+                Some(target),
+            )
+        };
+        let single = select(history, query, venue).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].venue_order_id, venue);
+        assert_eq!(single[0].ts_last, end);
+        assert_eq!(single[0].ts_init, end);
+        let mut missing = history.clone();
+        missing.executions[0].opening = None;
+        assert!(select(&missing, query, venue).is_err());
+        assert!(
+            select(&missing, query, VenueOrderId::from("unknown"))
+                .unwrap()
+                .is_empty()
+        );
+        let mut earlier = query.clone();
+        earlier.start = None;
+        earlier.end = Some(funded_at);
+        assert!(select(&missing, &earlier, venue).unwrap().is_empty());
+        let mut foreign = history.clone();
+        foreign.account = "other".into();
+        assert!(select(&foreign, &earlier, venue).is_err());
+    }
+
     fn check_opening_status_restart(
         scope: &ContractHistory<'_>,
         rows: &[Value],
@@ -3308,8 +3394,6 @@ mod tests {
         end: UnixNanos,
         currency: &str,
     ) {
-        use nautilus_common::messages::execution::GenerateOrderStatusReports;
-
         use crate::order_journal::OrderJournal;
 
         let mut rows = rows.to_vec();
@@ -3358,6 +3442,7 @@ mod tests {
             None,
             None,
         );
+        check_observer_partial_order(scope, &history, &rows, &query);
         let read = |cmd: &GenerateOrderStatusReports, items: &[VerifiedInstrument]| {
             OrderJournal::read_order_status_reports_with_opening(
                 &path,

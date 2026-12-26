@@ -5716,9 +5716,29 @@ trading. A changed opening trade, missing fee, backdated execution or
 unexplained account movement fails the query. A later external trade still
 requires reconciliation before account recovery can proceed.
 
-The read-only production client supports `generate_order_status_report` and
-`generate_order_status_reports` for executed opening orders. With the node
-stopped, use the same Rust and Python configuration methods as for cash
+With no working orders, the read-only derivative client also returns later
+executions through `generate_order_status_report` and
+`generate_order_status_reports`. With the node stopped, the Rust and Python
+configuration methods `derivative_order_status_report` and
+`derivative_order_status_reports` perform the same verification. The latter
+selects later executions by default. Pass `include_opening=True` in Python
+to include opening orders. Use the venue ID for a later external order.
+
+```python
+later = await execution.derivative_order_status_reports()
+if later:
+    status = await execution.derivative_order_status_report(later[0].venue_order_id)
+```
+
+Instrument and inclusive time filters apply to the observation. Opening
+orders retain their original observation time. For later executions each
+read uses the current verified observation because the exact cancellation
+time may be unknown. A partially filled IOC with the remainder canceled
+reports the executed quantity and a canceled status. Missing limit duration
+or price blocks the selected report. These queries leave the journal and
+positions unchanged and grant no trading authority.
+
+For opening orders alone, use the same Rust and Python methods as for cash
 accounts, `opening_order_status_report` and `opening_order_status_reports`.
 Queries require a verified opening and leave the journal unchanged.
 The batch selects the original opening observation, including both time

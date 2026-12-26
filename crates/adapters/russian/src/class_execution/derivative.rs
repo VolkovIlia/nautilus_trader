@@ -580,6 +580,87 @@ impl<'a> ObserverSelection<'a> {
 }
 
 impl ClassScope {
+    async fn quiet_derivative_order(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GenerateOrderStatusReport,
+        retained: Option<&AccountState>,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let venue = match owner.journal().opening_order(cmd)? {
+            Some((_, order)) => order.venue_order_id,
+            None => {
+                anyhow::ensure!(
+                    cmd.client_order_id.is_none(),
+                    "unknown derivative client order ID"
+                );
+                cmd.venue_order_id
+                    .context("missing derivative venue order ID")?
+            }
+        };
+        let batch = GenerateOrderStatusReports::new(
+            cmd.command_id,
+            cmd.ts_init,
+            false,
+            cmd.instrument_id,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut reports = self
+            .quiet_derivative_orders(owner, &batch, true, Some(venue), retained, Vec::new())
+            .await?;
+        anyhow::ensure!(
+            reports.len() == 1 && reports[0].venue_order_id == venue,
+            "missing or ambiguous derivative execution order"
+        );
+        Ok(reports.remove(0))
+    }
+
+    async fn quiet_derivative_orders(
+        &self,
+        owner: &SandboxOrderClient,
+        cmd: &GenerateOrderStatusReports,
+        include_opening: bool,
+        venue: Option<VenueOrderId>,
+        retained: Option<&AccountState>,
+        mut cancellations: Vec<OrderStatusReport>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let mut selected = ObserverSelection::new(self, owner, ObserverOrderQuery::Batch(cmd))?;
+        let prior = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("missing verified opening")?;
+        selected.ids.retain(|id| {
+            include_opening
+                && venue.is_none_or(|target| {
+                    prior
+                        .orders
+                        .get(*id)
+                        .is_some_and(|order| order.venue_order_id == target)
+                })
+        });
+        let (client, _) = owner.private_transport();
+        let mut scope = self.clone();
+        scope.refresh_reconciliation_listings(&client).await?;
+        let (current, cut, opening) = scope
+            .verified_observer_opening(&client, owner, &selected.ids)
+            .await?;
+
+        if let Some(state) = retained {
+            cut.verify_evidence(state)?;
+        }
+        current.verify_observer_cancellations(&cancellations)?;
+        cancellations.extend(prior.subsequent_order_reports(
+            &current,
+            scope.instruments(),
+            owner.account_id()?,
+            cmd,
+            venue,
+        )?);
+        selected.finish(opening, cancellations)
+    }
+
     async fn observer_fill_reports(
         &self,
         owner: &SandboxOrderClient,
@@ -1067,10 +1148,51 @@ impl ClassExecutionClient {
         owner: &SandboxOrderClient,
         query: ObserverOrderQuery<'_>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let selected = ObserverSelection::new(&self.scope, owner, query)?;
         tokio::time::timeout(
             Duration::from_nanos(self.scope.max_age_ns),
             Box::pin(async {
+                let working = self.cache.try_borrow()?.has_orders_open(
+                    None,
+                    None,
+                    None,
+                    Some(&self.account),
+                    None,
+                );
+
+                if !working && owner.active_requests().await?.is_empty() {
+                    let evidence = self.observer_evidence(Some(query))?;
+                    let retained = self.get_account().and_then(|account| account.last_event());
+                    let reports = match query {
+                        ObserverOrderQuery::Batch(cmd) => {
+                            let cancellations = if evidence.cancellations.is_empty() {
+                                Vec::new()
+                            } else {
+                                self.query_observer_limits(owner, Some(query)).await?
+                            };
+                            self.scope
+                                .quiet_derivative_orders(
+                                    owner,
+                                    cmd,
+                                    true,
+                                    None,
+                                    retained.as_ref(),
+                                    cancellations,
+                                )
+                                .await?
+                        }
+                        ObserverOrderQuery::Single(cmd) => vec![
+                            self.scope
+                                .quiet_derivative_order(owner, cmd, retained.as_ref())
+                                .await?,
+                        ],
+                    };
+                    anyhow::ensure!(
+                        evidence == self.observer_evidence(Some(query))?,
+                        "native order evidence changed during broker read"
+                    );
+                    return Ok(reports);
+                }
+                let selected = ObserverSelection::new(&self.scope, owner, query)?;
                 if selected.ids.is_empty() {
                     let current = self.query_observer_limits(owner, Some(query)).await?;
                     return selected.finish(Vec::new(), current);
@@ -1326,6 +1448,52 @@ impl TBankProductionExecutionConfig {
         .await
         .context("observer order query timed out")??;
         selected.finish(history, Vec::new())
+    }
+
+    /// Verify a single executed order on a quiet production derivatives account.
+    /// Later external orders require their venue ID. Opening orders retain their request IDs.
+    ///
+    /// # Errors
+    /// Returns an error if the identity, order terms or account history cannot be verified.
+    pub async fn derivative_order_status_report(
+        &self,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(scope.quiet_derivative_order(&owner, cmd, None)),
+        )
+        .await
+        .context("derivative order observation timed out")?
+    }
+
+    /// Query terminal derivative orders with executions since the verified opening.
+    /// Requires a quiet account and an unlocked observer journal.
+    ///
+    /// # Errors
+    /// Returns an error if order terms or account history cannot be independently confirmed.
+    pub async fn derivative_order_status_reports(
+        &self,
+        cmd: &GenerateOrderStatusReports,
+        include_opening: bool,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let scope = self.derivative_scope()?;
+        let owner = self.derivative_observer()?;
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(scope.quiet_derivative_orders(
+                &owner,
+                cmd,
+                include_opening,
+                None,
+                None,
+                Vec::new(),
+            )),
+        )
+        .await
+        .context("derivative order observation timed out")?
     }
 
     /// Query verified derivative fills since the journal opening on a quiet production account.

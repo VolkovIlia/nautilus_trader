@@ -5541,6 +5541,49 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Verify one executed order on a quiet derivatives account with the node stopped.
+    /// Use the venue order ID for a trade after the opening observation.
+    #[pyo3(signature = (venue_order_id=None, *, client_order_id=None, instrument_id=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderStatusReport]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_order_status_report<'py>(
+        &self,
+        py: Python<'py>,
+        venue_order_id: Option<VenueOrderId>,
+        client_order_id: Option<ClientOrderId>,
+        instrument_id: Option<InstrumentId>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = opening_order_query(venue_order_id, client_order_id, instrument_id);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .derivative_order_status_report(&cmd)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read executed derivative orders after the verified opening on a quiet production account.
+    /// Include opening orders explicitly. New broker executions have no local client order ID.
+    #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.OrderStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn derivative_order_status_reports<'py>(
+        &self,
+        py: Python<'py>,
+        instrument_id: Option<InstrumentId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+        include_opening: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let cmd = order_status_query(instrument_id, start_ns, end_ns, false);
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .derivative_order_status_reports(&cmd, include_opening)
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Query verified fills after the journal opening on a quiet production derivatives account.
     /// Set `include_opening` to include earlier trades. New fills have no local client order ID.
     /// Requires a stopped node and leaves the journal unchanged.

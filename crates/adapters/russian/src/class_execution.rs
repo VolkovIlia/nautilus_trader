@@ -2571,6 +2571,17 @@ impl ExecutionClient for ClassExecutionClient {
                 let active = self
                     .query_observer_limits(&owner, Some(ObserverOrderQuery::Single(cmd)))
                     .await?;
+
+                if active.is_empty()
+                    && cmd.venue_order_id.is_some()
+                    && cmd.client_order_id.is_none()
+                    && owner.journal().rest_spot_baseline().is_some()
+                {
+                    return Ok(self
+                        .live_observer_reports(&owner, ObserverOrderQuery::Single(cmd))
+                        .await?
+                        .pop());
+                }
                 let report = active
                     .into_iter()
                     .find(|row| {
