@@ -38,6 +38,97 @@ pub struct CoverageReport {
 }
 
 impl HistoricalCalendar {
+    /// Build a TQBR minute calendar from explicitly selected T-Bank phases.
+    ///
+    /// Supply the phase, publication time and source digest for each interval.
+    /// The caller attests complete coverage of the range and selects only
+    /// feeds with inclusive final seconds. An evening open one second into a
+    /// minute contributes to that minute's candle. Selecting the morning
+    /// opening auction requires a print in its final minute.
+    ///
+    /// # Errors
+    /// Returns an error if a phase is unsupported, the board or bounds conflict,
+    /// intervals overlap or the source is invalid or unpublished at the cutoff.
+    pub fn from_tbank_minutes(
+        mapping: crate::BarMapping,
+        board: &str,
+        from: UnixNanos,
+        to: UnixNanos,
+        intervals: Vec<(crate::tbank::ScheduleInterval, UnixNanos, String)>,
+        as_of: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        use nautilus_core::datetime::try_datetime_to_unix_nanos;
+        const SECOND: u64 = 1_000_000_000;
+        const MINUTE: u64 = 60 * SECOND;
+
+        let instrument = mapping.bar_type.instrument_id();
+        anyhow::ensure!(
+            board == "TQBR"
+                && instrument.venue.as_str() == "MOEX"
+                && instrument.symbol.as_str().ends_with("-TQBR")
+                && mapping.minutes()? == 1
+                && !intervals.is_empty()
+                && intervals.len() <= 100_000,
+            "expected TQBR minute schedule intervals"
+        );
+        let mut sessions = Vec::with_capacity(intervals.len());
+        let mut previous = from;
+
+        for (phase, available_at, source_sha256) in intervals {
+            let start = try_datetime_to_unix_nanos(phase.interval.start_ts)?;
+            let end = try_datetime_to_unix_nanos(phase.interval.end_ts)?;
+            let close = end
+                .as_u64()
+                .checked_add(SECOND)
+                .context("schedule end overflow")?;
+            anyhow::ensure!(
+                previous <= start
+                    && start < end
+                    && start.as_u64().is_multiple_of(SECOND)
+                    && close.is_multiple_of(MINUTE),
+                "expected ordered phases with inclusive final seconds"
+            );
+            // Candle timestamps label the whole minute. This does not move
+            // the permitted order entry time or change the source schedule.
+            let offset = start.as_u64() % MINUTE;
+            anyhow::ensure!(
+                offset == 0 || phase.kind == "regular_trading_session_evening" && offset == SECOND,
+                "unsupported T-Bank minute opening offset"
+            );
+            let open = match phase.kind.as_str() {
+                "regular_trading_session_morning"
+                | "regular_trading_session_main"
+                | "regular_trading_session_evening" => UnixNanos::from(start.as_u64() - offset),
+                "opening_auction_morning" => {
+                    let print = close.checked_sub(MINUTE).context("invalid auction close")?;
+                    anyhow::ensure!(print >= start.as_u64(), "incomplete auction minute");
+                    UnixNanos::from(print)
+                }
+                _ => anyhow::bail!("unsupported T-Bank minute phase"),
+            };
+            anyhow::ensure!(
+                previous <= open,
+                "minute slot outside calendar or overlapping phases"
+            );
+            previous = close.into();
+            sessions.push(TradingSession {
+                open,
+                close: previous,
+                available_at,
+                source_sha256,
+            });
+        }
+        let calendar = Self {
+            instrument,
+            board: board.to_owned(),
+            from,
+            to,
+            sessions,
+        };
+        calendar.validate_schedule(as_of)?;
+        Ok(calendar)
+    }
+
     /// Validate an authenticated calendar and reject overlapping or future
     /// publications relative to the supplied information cutoff.
     pub fn validate(&self, as_of: UnixNanos) -> anyhow::Result<()> {

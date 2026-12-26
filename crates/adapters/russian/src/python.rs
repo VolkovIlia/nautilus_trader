@@ -2818,6 +2818,51 @@ impl PyRussianTradingCalendar {
         })
     }
 
+    /// Build TQBR minute coverage from selected T-Bank schedule intervals.
+    /// Each tuple contains kind, start and inclusive end strings, publication
+    /// time in nanoseconds and source SHA-256. Select `opening_auction_morning`
+    /// only when the feed reports its final minute as an auction print.
+    #[staticmethod]
+    #[pyo3(signature=(mapping,board,start_ns,end_ns,intervals,*,reject_missing_slots=false,reject_outside_session=false))]
+    fn from_tbank_minutes(
+        mapping: PyRussianBarMapping,
+        board: &str,
+        start_ns: u64,
+        end_ns: u64,
+        intervals: Vec<(String, String, String, u64, String)>,
+        reject_missing_slots: bool,
+        reject_outside_session: bool,
+    ) -> PyResult<Self> {
+        use crate::tbank::{ScheduleInterval, ScheduleTimes};
+        let intervals = intervals
+            .into_iter()
+            .map(|(kind, start, end, received, digest)| {
+                let interval = ScheduleTimes {
+                    start_ts: start.parse::<Timestamp>().map_err(to_pyvalue_err)?,
+                    end_ts: end.parse::<Timestamp>().map_err(to_pyvalue_err)?,
+                };
+                Ok((ScheduleInterval { kind, interval }, received.into(), digest))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        let calendar = HistoricalCalendar::from_tbank_minutes(
+            mapping.inner,
+            board,
+            start_ns.into(),
+            end_ns.into(),
+            intervals,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self {
+            mapping: mapping.inner,
+            policy: CalendarPolicy {
+                calendar,
+                reject_missing_slots,
+                reject_outside_session,
+            },
+        })
+    }
+
     /// Compare closed candles with known sessions at an explicit information cutoff.
     #[pyo3(signature=(bars,*,board,start_ns,end_ns,as_of_ns))]
     fn assess(

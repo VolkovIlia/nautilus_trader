@@ -368,6 +368,86 @@ def test_data_config_readback_preserves_calendar_policy() -> None:
         assert report.missing_full_slots == [_ns(1), _ns(2)]
 
 
+def test_tbank_minute_calendar_keeps_only_the_final_auction_minute() -> None:
+    """
+    Recover the closing minute and the auction print without filling the break.
+    """
+    minute = 60_000_000_000
+
+    mapping = RussianBarMapping(
+        BarType.from_str("SBER-TQBR.MOEX-1-MINUTE-LAST-EXTERNAL"),
+        2,
+        0,
+        "1",
+    )
+
+    source = (_ns(0), "a" * 64)
+
+    phases = [
+        (
+            "regular_trading_session_evening",
+            "2026-03-16T07:00:01Z",
+            "2026-03-16T07:01:59Z",
+            *source,
+        ),
+        ("opening_auction_morning", "2026-03-16T07:50:00Z", "2026-03-16T07:59:59Z", *source),
+        (
+            "regular_trading_session_morning",
+            "2026-03-16T08:00:00Z",
+            "2026-03-16T08:01:59Z",
+            *source,
+        ),
+    ]
+
+    calendar = RussianTradingCalendar.from_tbank_minutes(
+        mapping,
+        "TQBR",
+        _ns(0),
+        _ns(2),
+        phases,
+        reject_missing_slots=True,
+    )
+
+    config = TBankDataClientConfig(
+        [(mapping, "uid")],
+        "sandbox",
+        "test-token",
+        calendars=[calendar],
+    )
+
+    restored = config.calendars[0]
+    report = restored.assess([], board="TQBR", start_ns=_ns(0), end_ns=_ns(2), as_of_ns=_ns(2))
+    assert report.missing_full_slots == [_ns(0) + minute * i for i in [1, 2, 60, 61, 62]]
+
+    for invalid, reason in (
+        ([], "expected TQBR minute"),
+        ([(phases[0][0], "2026-03-16T07:00:02Z", *phases[0][2:])], "opening offset"),
+        (phases[::-1], "ordered phases"),
+        ([*phases, phases[-1]], "ordered phases"),
+        ([("opening_auction", *phases[1][1:])], "unsupported T-Bank minute phase"),
+        (
+            [(phases[1][0], phases[1][1], "2026-03-16T08:00:00Z", *source)],
+            "inclusive final seconds",
+        ),
+        (
+            [(phases[1][0], "2026-03-16T07:59:01Z", phases[1][2], *source)],
+            "opening offset",
+        ),
+        ([(*phases[1][:-1], "bad")], "invalid or overlapping historical session"),
+    ):
+        with pytest.raises(ValueError, match=reason):
+            RussianTradingCalendar.from_tbank_minutes(mapping, "TQBR", _ns(0), _ns(2), invalid)
+    with pytest.raises(ValueError, match="expected TQBR minute"):
+        RussianTradingCalendar.from_tbank_minutes(MAPPING, "TQBR", _ns(0), _ns(2), phases)
+    with pytest.raises(ValueError, match="expected TQBR minute"):
+        RussianTradingCalendar.from_tbank_minutes(mapping, "TQTF", _ns(0), _ns(2), phases)
+
+    for key in ["SBER-TQBR.OTHER", "SBER-TQTF.MOEX"]:
+        foreign = RussianBarMapping(BarType.from_str(f"{key}-1-MINUTE-LAST-EXTERNAL"), 2, 0, "1")
+        with pytest.raises(ValueError, match="expected TQBR minute"):
+            RussianTradingCalendar.from_tbank_minutes(foreign, "TQBR", _ns(0), _ns(2), phases)
+
+
 def test_calendar_breaks_partial_sessions_and_cutoff() -> None:
     """
     Distinguish an untraded slot from a break and a short opening period.

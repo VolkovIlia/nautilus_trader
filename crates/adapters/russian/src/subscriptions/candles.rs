@@ -609,6 +609,68 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn tbank_minute_repair_requires_auction_print_and_excludes_overnight_break() {
+        use crate::tbank::{ScheduleInterval, ScheduleTimes};
+        let phase = |kind: &str, from: u64, to: u64| {
+            let interval = ScheduleTimes {
+                start_ts: Timestamp::from_nanosecond(i128::from(from * STEP)).unwrap(),
+                end_ts: Timestamp::from_nanosecond(i128::from(to * STEP - 1_000_000_000)).unwrap(),
+            };
+            (
+                ScheduleInterval {
+                    kind: kind.into(),
+                    interval,
+                },
+                1.into(),
+                "a".repeat(64),
+            )
+        };
+        let calendar = HistoricalCalendar::from_tbank_minutes(
+            mapping(),
+            "TQBR",
+            STEP.into(),
+            (400 * STEP).into(),
+            vec![
+                phase("regular_trading_session_evening", 1, 3),
+                phase("opening_auction_morning", 303, 313),
+                phase("regular_trading_session_morning", 313, 400),
+            ],
+            (315 * STEP).into(),
+        )
+        .unwrap();
+        let recovery = Recovery {
+            calendar: Some(calendar.clone()),
+            scheduled_days: Some(1),
+            ..Default::default()
+        };
+
+        for slot in [2, 3, 313, 314, 315] {
+            recovery.check_live_session(mapping(), &bar(slot)).unwrap();
+        }
+
+        for slot in [4, 303, 304, 312] {
+            assert!(recovery.check_live_session(mapping(), &bar(slot)).is_err());
+        }
+        let window = Window::plan(
+            mapping(),
+            None,
+            Some(bar(2)),
+            &bar(315),
+            true,
+            Some((&calendar, 1)),
+        )
+        .unwrap()
+        .unwrap();
+        let verify = |rows| window.verify(mapping(), Some(&calendar), rows, bar(315).ts_init);
+        assert_eq!(
+            verify(vec![bar(2), bar(3), bar(313), bar(314)]).unwrap(),
+            vec![bar(3), bar(313), bar(314)]
+        );
+        assert!(verify(vec![bar(2), bar(3), bar(314)]).is_err());
+        assert!(verify(vec![bar(2), bar(3), bar(312), bar(313), bar(314)]).is_err());
+    }
+
+    #[rstest::rstest]
     fn published_weekend_repairs_only_verified_trading_slots() {
         let session = |open: u64, close: u64| TradingSession {
             open: (open * STEP).into(),

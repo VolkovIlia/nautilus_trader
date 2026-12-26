@@ -2639,6 +2639,43 @@ data = TBankDataClientConfig(
 coverage = calendar.assess(bars, board="TQBR", start_ns=start_ns, end_ns=end_ns, as_of_ns=as_of_ns)
 ```
 
+For board-qualified TQBR minute feeds such as `SBER-TQBR.MOEX` with
+inclusive final seconds, use
+`HistoricalCalendar::from_tbank_minutes` in Rust or the Python constructor
+below. Select the phases for the instrument explicitly. Pass each source
+interval once, in chronological order. Use calendar bounds covering
+the complete candle slots. The evening opening at `hh:mm:01` contributes
+to the candle starting at `hh:mm:00`. Other phases must start on a minute
+boundary. This rule only controls candle coverage. The last second at
+`hh:mm:59` belongs to the minute ending at the next minute boundary.
+Select `opening_auction_morning` only if the feed publishes a closing
+print in the last minute of that auction. The client then requires this
+one candle and excludes the order collection period. Other auction
+types, aliases, overlapping phases and ambiguous end times are rejected.
+
+```python
+# Use days from a verified MOEX schedule covering the requested interval.
+phases = {
+    "regular_trading_session_evening",
+    "opening_auction_morning",
+    "regular_trading_session_morning",
+    "regular_trading_session_main",
+}
+selected = sorted(
+    (
+        (kind, start, end, received_ns, source_sha256)
+        for _, trading, intervals in days
+        if trading
+        for kind, start, end in intervals
+        if kind in phases
+    ),
+    key=lambda row: row[1],
+)
+calendar = RussianTradingCalendar.from_tbank_minutes(
+    mapping, "TQBR", open_ns, close_ns, selected, reject_outside_session=True
+)
+```
+
 A published session may end after the cutoff. The request must end by
 the cutoff, and each observed bar must already have been received.
 `HistoricalCalendar.validate_schedule` checks publication and consistency.

@@ -190,6 +190,17 @@ class RussianTradingCalendar:
         reject_missing_slots: bool = False,
         reject_outside_session: bool = False,
     ) -> RussianTradingCalendar: ...
+    @staticmethod
+    def from_tbank_minutes(
+        mapping: RussianBarMapping,
+        board: str,
+        start_ns: int,
+        end_ns: int,
+        intervals: typing.Sequence[tuple[str, str, str, int, str]],
+        *,
+        reject_missing_slots: bool = False,
+        reject_outside_session: bool = False,
+    ) -> RussianTradingCalendar: ...
     def assess(
         self,
         bars: typing.Sequence[model.Bar],
