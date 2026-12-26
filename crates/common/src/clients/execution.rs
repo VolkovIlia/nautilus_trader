@@ -257,6 +257,20 @@ pub trait ExecutionClient {
         None
     }
 
+    /// Whether a broker-reported margin account can apply this contract's
+    /// confirmed fills while final fees are pending. Clients covering several
+    /// contracts must validate membership in the verified futures scope.
+    fn supports_deferred_futures_fill(&self, instrument: InstrumentId) -> bool {
+        self.deferred_futures_fill_instrument() == Some(instrument)
+    }
+
+    /// Whether this premium option can receive long-only fills pending final fees
+    /// on a broker-reported margin account. Requires durable execution facts,
+    /// netting and independent broker reporting of premiums and collateral.
+    fn supports_deferred_margin_option_fill(&self, _instrument: InstrumentId) -> bool {
+        false
+    }
+
     /// Returns whether this client can execute orders for the given instrument venue.
     ///
     /// Single-venue clients should use the default behavior. Routing execution providers can

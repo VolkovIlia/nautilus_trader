@@ -818,6 +818,18 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.borrow().deferred_futures_fill_instrument()
     }
 
+    fn supports_deferred_futures_fill(&self, instrument: InstrumentId) -> bool {
+        self.client
+            .borrow()
+            .supports_deferred_futures_fill(instrument)
+    }
+
+    fn supports_deferred_margin_option_fill(&self, instrument: InstrumentId) -> bool {
+        self.client
+            .borrow()
+            .supports_deferred_margin_option_fill(instrument)
+    }
+
     fn requires_authoritative_fills(&self) -> bool {
         self.client.borrow().requires_authoritative_fills()
     }
@@ -984,6 +996,15 @@ mod tests {
 
         fn deferred_futures_fill_instrument(&self) -> Option<InstrumentId> {
             Some(InstrumentId::from("FUT.REPORT"))
+        }
+
+        fn supports_deferred_margin_option_fill(&self, instrument: InstrumentId) -> bool {
+            instrument == InstrumentId::from("OPTION.REPORT")
+        }
+
+        fn supports_deferred_futures_fill(&self, instrument: InstrumentId) -> bool {
+            self.deferred_futures_fill_instrument() == Some(instrument)
+                || instrument == InstrumentId::from("SECOND.REPORT")
         }
 
         fn requires_netting_reduction_target(&self) -> bool {
@@ -1221,6 +1242,11 @@ mod tests {
             client.deferred_futures_fill_instrument(),
             Some(InstrumentId::from("FUT.REPORT"))
         );
+        assert!(client.supports_deferred_futures_fill(InstrumentId::from("FUT.REPORT")));
+        assert!(client.supports_deferred_futures_fill(InstrumentId::from("SECOND.REPORT")));
+        assert!(!client.supports_deferred_futures_fill(InstrumentId::from("GLD.REPORT")));
+        assert!(client.supports_deferred_margin_option_fill(InstrumentId::from("OPTION.REPORT")));
+        assert!(!client.supports_deferred_margin_option_fill(InstrumentId::from("FUT.REPORT")));
         let cache = Rc::new(RefCell::new(Cache::default()));
         let mut engine = ExecutionEngine::new(
             Rc::new(RefCell::new(VirtualClock::new())),

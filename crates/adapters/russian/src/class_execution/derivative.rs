@@ -1726,6 +1726,7 @@ mod tests {
             let id = item.manifest.mapping.instrument;
             assert!(client.provides_bulk_position_coverage(id));
             assert!(!client.supports_deferred_cash_fill(id));
+            assert!(!client.supports_deferred_margin_option_fill(id));
         }
         assert!(client.deferred_futures_fill_instrument().is_none());
         let (profile, _, _) = crate::production_risk::tests::setup();
@@ -1760,6 +1761,8 @@ mod tests {
             )
             .unwrap();
         assert!(client.submission_disabled());
+        assert!(!client.supports_deferred_futures_fill(future));
+        assert!(!client.supports_deferred_margin_option_fill(other));
         assert!(
             client
                 .owner()
@@ -1788,6 +1791,7 @@ mod tests {
             .unwrap();
         assert!(!client.submission_disabled());
         assert!(client.deferred_futures_fill_instrument().is_none());
+        assert!(!client.supports_deferred_futures_fill(future));
 
         for (tif, list) in [
             (TimeInForce::Day, false),
@@ -1826,6 +1830,7 @@ mod tests {
             assert!(selected.asset_wallet.is_none());
             assert_eq!(risk.short_lots(&selected.verified), cap);
             assert!(!client.supports_deferred_cash_fill(id));
+            assert!(!client.supports_deferred_margin_option_fill(id));
         }
 
         let item = client.scope.listing(other).unwrap();
@@ -2028,6 +2033,8 @@ mod tests {
         assert!(client.provides_bulk_position_coverage(instrument));
         assert!(!client.supports_deferred_cash_fill(instrument));
         assert!(client.deferred_futures_fill_instrument().is_none());
+        assert!(!client.supports_deferred_futures_fill(instrument));
+        assert!(!client.supports_deferred_margin_option_fill(instrument));
         assert!(!client.settles_contract_expirations());
         assert!(config.derivative_observer().is_err());
         drop(client);
@@ -2118,6 +2125,7 @@ mod tests {
         for id in [instrument, other] {
             assert!(client.provides_bulk_position_coverage(id));
             assert!(!client.supports_deferred_cash_fill(id));
+            assert!(!client.supports_deferred_margin_option_fill(id));
         }
         assert!(!client.settles_contract_expirations());
         drop(client);

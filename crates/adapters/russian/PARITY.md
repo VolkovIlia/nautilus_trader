@@ -4910,11 +4910,28 @@ that command nor an unresolved replacement. The engine records one
 `OrderModifyDenied` linked to the command. Recovery never resends it.
 A changed venue ID still requires the complete confirmed replacement chain.
 
+For sandbox accounts configured with `with_derivative_day()`, LiveNode
+checks each futures contract in the configured scope before posting a
+partial execution without a final fee. The execution engine requires
+a broker-reported margin account, native netting and durable execution
+facts. Each position can receive its final fee independently. Replaying
+the same execution or its fee leaves the position quantity unchanged.
+
+Premium options in the same DAY configuration use a cash account
+when the scope contains only options. Mixed scopes use a margin
+account and require explicit support for the selected option.
+Both paths retain the long-only restriction for options. The broker
+reports premiums, collateral and balances independently. Read-only,
+cancellation-only and IOC configurations for multiple contracts
+exclude early quantity posting. Existing single-contract clients
+retain their original selection.
+
 LiveNode forwards the adapter's durable storage requirement and local
 order release check to the execution engine. Early quantity posting for
 these class orders requires netting and a buy or reduce-only order on
 the selected instrument. The broker must report a margin account for
-futures or a cash account for the other classes. PostgreSQL
+futures and mixed derivatives or a cash account for the other classes.
+PostgreSQL
 persists the position replay state for deferred fills and settles the
 fee against the stored predecessor in one transaction. This does not
 enable persistent fee settlement for calculated account balances.

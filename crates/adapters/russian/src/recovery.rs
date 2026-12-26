@@ -9,7 +9,7 @@ use nautilus_common::cache::Cache;
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    enums::{AccountType, OrderSide, OrderStatus, OrderType, TimeInForce},
+    enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -825,15 +825,27 @@ pub(crate) fn match_fill_with_cache(
         .account(&actual.account_id)
         .context("deferred recovery account missing")?;
     anyhow::ensure!(
-        !account.calculated_account_state()
-            && (matches!(&*account, AccountAny::Cash(_))
-                || (matches!(&*account, AccountAny::Margin(_))
-                    && matches!(
-                        cache.instrument(&actual.instrument_id),
-                        Some(InstrumentAny::FuturesContract(_))
-                    ))),
-        "deferred recovery requires a reported cash or futures margin account"
+        !account.calculated_account_state(),
+        "deferred recovery requires a broker-reported account"
     );
+    let margin_option = match (&*account, cache.instrument(&actual.instrument_id)) {
+        (AccountAny::Cash(_), _)
+        | (AccountAny::Margin(_), Some(InstrumentAny::FuturesContract(_))) => false,
+        (AccountAny::Margin(_), Some(InstrumentAny::OptionContract(_))) => {
+            let client = cache
+                .client_id(&actual.client_order_id)
+                .context("missing option execution client")?;
+            anyhow::ensure!(
+                actual.order_side == OrderSide::Buy
+                    && !actual.strategy_id.is_external()
+                    && cache.resolve_oms_type(actual.strategy_id, Some(*client))
+                        == OmsType::Netting,
+                "deferred margin option fee requires an owned netting purchase"
+            );
+            true
+        }
+        _ => anyhow::bail!("unsupported deferred recovery account or instrument"),
+    };
     let positions = cache.positions(
         None,
         Some(&actual.instrument_id),
@@ -844,6 +856,13 @@ pub(crate) fn match_fill_with_cache(
     let mut fragments = Vec::new();
     for position in &positions {
         fragments.extend(position.fill_fragments(actual.client_order_id, actual.trade_id));
+    }
+
+    if margin_option {
+        anyhow::ensure!(
+            matches!(fragments.as_slice(), [only] if only.event_id == actual.event_id),
+            "deferred option fee requires one original netting fill"
+        );
     }
     verify_deferred_position_fragments(actual, expected, fragments)
 }

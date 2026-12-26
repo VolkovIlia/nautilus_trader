@@ -624,6 +624,21 @@ impl ClassExecutionClient {
             || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
 
+    fn supports_deferred_day_fill(
+        &self,
+        instrument: InstrumentId,
+        family: InstrumentFamily,
+    ) -> bool {
+        self.client.environment() == Environment::Sandbox
+            && !self.submission_disabled()
+            && self.derivative_mode == DerivativeMode::Day
+            && self.scope.multiple_contracts()
+            && self
+                .scope
+                .listing(instrument)
+                .is_ok_and(|item| item.manifest.family == family)
+    }
+
     pub(crate) fn with_delivery_policy(
         mut self,
         risk: Option<crate::production_risk::ProductionAdmissionRisk>,
@@ -1975,6 +1990,8 @@ impl ExecutionClient for ClassExecutionClient {
     }
     fn supports_deferred_cash_fill(&self, instrument: InstrumentId) -> bool {
         self.deferred_cash_fill_instrument() == Some(instrument)
+            || (self.supports_deferred_day_fill(instrument, InstrumentFamily::Option)
+                && self.scope.account_type() == AccountType::Cash)
             || (!self.submission_disabled()
                 && !self.scope.multiple_contracts()
                 && !self.scope.listings.is_empty()
@@ -1985,6 +2002,14 @@ impl ExecutionClient for ClassExecutionClient {
             && !self.scope.multiple_contracts()
             && self.scope.verified.manifest.family == InstrumentFamily::Future)
             .then_some(self.scope.instrument())
+    }
+    fn supports_deferred_futures_fill(&self, instrument: InstrumentId) -> bool {
+        self.deferred_futures_fill_instrument() == Some(instrument)
+            || self.supports_deferred_day_fill(instrument, InstrumentFamily::Future)
+    }
+    fn supports_deferred_margin_option_fill(&self, instrument: InstrumentId) -> bool {
+        self.supports_deferred_day_fill(instrument, InstrumentFamily::Option)
+            && self.scope.account_type() == AccountType::Margin
     }
     fn supports_order_status_query(&self, instrument: InstrumentId) -> bool {
         self.scope.listing(instrument).is_ok()
@@ -4545,6 +4570,7 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::instruments::{FuturesContract, OptionContract};
     use serde_json::json;
 
     use super::*;
@@ -6855,6 +6881,458 @@ mod tests {
         verify_partial_publication(&journal, &scope, &order, &partial);
     }
 
+    fn record_working_contract(
+        journal: &mut crate::order_journal::OrderJournal,
+        instrument: InstrumentId,
+        id: ClientOrderId,
+        lots: i64,
+        family: InstrumentFamily,
+    ) -> (
+        VerifiedInstrument,
+        DatedTerms,
+        crate::orders::BrokerOrderObservation,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::orders::{
+            BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture,
+        };
+
+        let key = id.as_str();
+        let (mut item, mut dated) = bond_fixture();
+        item.manifest.family = family;
+        item.manifest.mapping.instrument = instrument;
+        item.manifest.mapping.uid = format!("uid-{key}");
+        item.manifest.position_uid = format!("position-{key}");
+        item.terms_id = format!("terms-{key}");
+        dated.id = item.terms_id.clone();
+        dated.instrument = instrument;
+        dated.money.quotation = match family {
+            InstrumentFamily::Future => QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            },
+            InstrumentFamily::Option => QuoteConvention::CurrencyPerUnit,
+            _ => unreachable!(),
+        };
+        let request = UUID4::new();
+        let intent = PreparedOrder::prepare(
+            "account",
+            request,
+            id,
+            &item,
+            &dated,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(3),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        journal.admit_submit(intent).unwrap();
+        let mut obs = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: format!("venue-{key}"),
+            status: BrokerOrderStatus::New,
+            lots_requested: 3,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 13.into(),
+            order_date: Some(12.into()),
+        };
+        journal.observe(obs.clone()).unwrap();
+        obs.status = BrokerOrderStatus::Partial;
+        obs.lots_executed = lots;
+        obs.observed_at = 15.into();
+        obs.stages.push(BrokerFillStage {
+            trade_id: format!("trade-{key}"),
+            lots,
+            execution_at: 14.into(),
+            price: ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: if family == InstrumentFamily::Future {
+                    9_900_000_000_000
+                } else {
+                    99_000_000_000
+                },
+            },
+        });
+        (item, dated, obs)
+    }
+
+    #[rstest::rstest]
+    #[case::two_futures(2, AccountType::Margin)]
+    #[case::two_options(0, AccountType::Cash)]
+    #[case::future_and_option(1, AccountType::Margin)]
+    fn multi_contract_partial_fills_settle_independent_fees(
+        #[case] futures: usize,
+        #[case] account_type: AccountType,
+    ) {
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            reports::FillCommission,
+            types::{Money, Price, Quantity},
+        };
+
+        use crate::{
+            execution_client::TBankReconciliationConfig,
+            order_journal::OrderJournal,
+            orders::tests::bond_fixture,
+            production_risk::{CashPositionLimits, ProductionDerivativeRisk},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.journal");
+        let account = Environment::Sandbox.account_id("account").unwrap();
+        let client = ClientId::from("TBANK");
+        let mut cache = Cache::default();
+        let total = Money::from("4000 RUB");
+        let state = AccountState::new(
+            account,
+            account_type,
+            vec![AccountBalance::new_checked(total, total, Money::zero(Currency::RUB())).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(Currency::RUB()),
+        );
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_client_account(client, account);
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let (mut option, mut premium) = bond_fixture();
+        option.manifest.family = InstrumentFamily::Option;
+        premium.money.quotation = QuoteConvention::CurrencyPerUnit;
+        let option_id = premium.instrument;
+        let mut items = vec![option];
+        let mut terms = vec![premium];
+        let mut observations = Vec::new();
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        let contracts = [
+            ("FIRST.MOEX", "buy-1", 1, "1 RUB"),
+            ("SECOND.MOEX", "buy-2", 2, "2 RUB"),
+        ];
+
+        for (index, (symbol, key, lots, _)) in contracts.into_iter().enumerate() {
+            let instrument = InstrumentId::from(symbol);
+            let id = ClientOrderId::from(key);
+            let (family, definition) = if index < futures {
+                (
+                    InstrumentFamily::Future,
+                    InstrumentAny::FuturesContract(replay_future(instrument)),
+                )
+            } else {
+                (
+                    InstrumentFamily::Option,
+                    InstrumentAny::OptionContract(replay_option(instrument)),
+                )
+            };
+            let (item, dated, obs) =
+                record_working_contract(&mut journal, instrument, id, lots, family);
+            observations.push(obs);
+            cache.add_instrument(definition).unwrap();
+            let mut native = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument)
+                .client_order_id(id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(3))
+                .price(Price::from("100.00"))
+                .time_in_force(TimeInForce::Day)
+                .build();
+            native
+                .apply(TestOrderEventStubs::submitted(&native, account))
+                .unwrap();
+            profile.strategy_id = native.strategy_id();
+            profile.limits.insert(
+                instrument,
+                CashPositionLimits {
+                    max_order_units: 3,
+                    max_position_units: 3,
+                },
+            );
+            cache.set_strategy_oms_type(native.strategy_id(), OmsType::Netting);
+            cache.add_order(native, None, Some(client), false).unwrap();
+            items.push(item);
+            terms.push(dated);
+        }
+
+        for obs in observations {
+            journal.observe(obs).unwrap();
+        }
+        drop(journal);
+
+        let trader = cache
+            .order(&ClientOrderId::from("buy-1"))
+            .unwrap()
+            .trader_id();
+        let cache = Rc::new(RefCell::new(cache));
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: path,
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: items,
+            },
+            terms,
+            max_age_ns: 100,
+        };
+        let adapter = ClassExecutionClient::new(
+            client,
+            trader,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+
+        for (symbol, ..) in contracts {
+            let instrument = InstrumentId::from(symbol);
+            assert!(!adapter.supports_deferred_futures_fill(instrument));
+            assert!(!adapter.supports_deferred_cash_fill(instrument));
+            assert!(!adapter.supports_deferred_margin_option_fill(instrument));
+        }
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 0,
+        };
+        let adapter = adapter
+            .with_order_policy(None, Some(risk), DerivativeMode::Day, true, None)
+            .unwrap();
+        assert!(adapter.deferred_futures_fill_instrument().is_none());
+        assert!(!adapter.supports_deferred_futures_fill(option_id));
+        assert!(!adapter.supports_deferred_futures_fill(InstrumentId::from("OTHER.MOEX")));
+        assert_eq!(adapter.scope.account_type(), account_type);
+        let outside = InstrumentId::from("OTHER.MOEX");
+        assert!(!adapter.supports_deferred_cash_fill(outside));
+        assert!(!adapter.supports_deferred_margin_option_fill(outside));
+        let mut reports = Vec::new();
+        let mut facts = Vec::new();
+        {
+            let owner = adapter.owner().unwrap().try_lock().unwrap();
+            let journal = owner.journal();
+            for id in journal.pending() {
+                let order = journal.order(id).unwrap();
+                let instrument = order.instrument();
+                let option = order.family() == Some(InstrumentFamily::Option);
+                assert_eq!(adapter.supports_deferred_futures_fill(instrument), !option);
+                assert_eq!(
+                    adapter.supports_deferred_cash_fill(instrument),
+                    option && account_type == AccountType::Cash
+                );
+                assert_eq!(
+                    adapter.supports_deferred_margin_option_fill(instrument),
+                    option && account_type == AccountType::Margin
+                );
+                reports.push(
+                    reports::order_report(account, order, journal.latest(id).unwrap()).unwrap(),
+                );
+                facts.extend(
+                    journal
+                        .class_execution_facts(
+                            id,
+                            adapter.scope.listing(order.instrument()).unwrap(),
+                            &adapter.scope.book,
+                        )
+                        .unwrap(),
+                );
+            }
+        }
+        assert_eq!(reports.len(), 2);
+        assert_eq!(facts.len(), 2);
+        {
+            let owner = adapter.owner().unwrap().try_lock().unwrap();
+            let cache = cache.borrow();
+            let verify = |prefix: &[ExecutionFillFact]| {
+                verify_class_working_orders(
+                    &cache,
+                    trader,
+                    client,
+                    account,
+                    &reports,
+                    prefix,
+                    Some(owner.journal()),
+                )
+            };
+            verify(&facts).unwrap();
+            assert!(verify(&facts[..1]).is_err());
+            let mut mismatched = facts.clone();
+            mismatched[0].instrument_id = facts[1].instrument_id;
+            assert!(verify(&mismatched).is_err());
+        }
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for finalized in 0..=contracts.len() {
+            if finalized > 0 {
+                let (symbol, _, _, fee) = contracts[finalized - 1];
+                let instrument = InstrumentId::from(symbol);
+
+                for report in reports
+                    .iter_mut()
+                    .filter(|row| row.instrument_id == instrument)
+                {
+                    report.order_status = OrderStatus::Canceled;
+                    report.ts_last = 20.into();
+                    report.ts_init = 20.into();
+                }
+                assert!(
+                    engine
+                        .recover_retained_order_terminal(client, &reports)
+                        .is_err()
+                );
+
+                for fact in facts
+                    .iter_mut()
+                    .filter(|row| row.instrument_id == instrument)
+                {
+                    fact.commission = FillCommission::Final(Money::from(fee));
+                    fact.ts_init = 20.into();
+                }
+            }
+
+            for _ in 0..2 {
+                facts.reverse();
+                engine
+                    .recover_retained_order_acceptance(client, &reports, &facts)
+                    .unwrap();
+                engine
+                    .recover_retained_execution_source(client, facts.clone())
+                    .unwrap();
+                engine
+                    .recover_retained_order_terminal(client, &reports)
+                    .unwrap();
+                let cache = cache.borrow();
+                verify_class_working_orders(
+                    &cache, trader, client, account, &reports, &facts, None,
+                )
+                .unwrap();
+
+                for (index, (symbol, key, lots, fee)) in contracts.into_iter().enumerate() {
+                    let settled = index < finalized;
+                    let id = ClientOrderId::from(key);
+                    let native = cache.order(&id).unwrap();
+                    let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
+                    assert_eq!(
+                        native.status(),
+                        if settled {
+                            OrderStatus::Canceled
+                        } else {
+                            OrderStatus::PartiallyFilled
+                        }
+                    );
+                    assert_eq!(native.filled_qty().as_decimal(), Decimal::from(lots));
+                    assert_eq!(native.trade_ids().len(), 1);
+                    assert_eq!(position.instrument_id, InstrumentId::from(symbol));
+                    assert_eq!(position.signed_qty, Decimal::from(lots));
+                    assert_eq!(position.events.len(), 1);
+                    assert_eq!(position.events[0].last_px, Price::from("99.00"));
+                    assert_eq!(
+                        position.events[0].commission,
+                        settled.then(|| Money::from(fee))
+                    );
+
+                    if settled {
+                        let original = native
+                            .events()
+                            .into_iter()
+                            .find_map(|event| match event {
+                                OrderEventAny::Filled(fill) => Some(fill.clone()),
+                                _ => None,
+                            })
+                            .unwrap();
+                        assert!(original.commission.is_none());
+                        let mut expected = facts
+                            .iter()
+                            .find(|row| row.client_order_id == Some(id))
+                            .unwrap()
+                            .clone()
+                            .into_final_report()
+                            .unwrap();
+                        crate::recovery::match_fill_with_cache(&cache, &original, &expected)
+                            .unwrap();
+                        expected.commission = Money::from("3 RUB");
+                        assert!(
+                            crate::recovery::match_fill_with_cache(&cache, &original, &expected)
+                                .is_err()
+                        );
+                    }
+                }
+                assert_eq!(
+                    cache
+                        .account(&account)
+                        .unwrap()
+                        .balance(None)
+                        .unwrap()
+                        .total,
+                    total
+                );
+            }
+        }
+        engine.verify_recovered_execution_facts().unwrap();
+    }
+
+    fn replay_option(instrument: InstrumentId) -> OptionContract {
+        use nautilus_model::{
+            enums::{AssetClass, OptionKind},
+            types::{Price, Quantity},
+        };
+
+        OptionContract::builder()
+            .instrument_id(instrument)
+            .raw_symbol(instrument.symbol)
+            .asset_class(AssetClass::Equity)
+            .underlying("TEST".into())
+            .option_kind(OptionKind::Call)
+            .strike_price(Price::from("100"))
+            .strike_currency(Currency::RUB())
+            .settlement_currency(Currency::RUB())
+            .quote_currency(Currency::RUB())
+            .activation_ns(1.into())
+            .expiration_ns(1_000.into())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(1))
+            .ts_event(1.into())
+            .ts_init(1.into())
+            .build()
+            .unwrap()
+    }
+
+    fn replay_future(instrument: InstrumentId) -> FuturesContract {
+        use nautilus_model::{
+            enums::AssetClass,
+            types::{Price, Quantity},
+        };
+
+        FuturesContract::builder()
+            .instrument_id(instrument)
+            .raw_symbol(instrument.symbol)
+            .asset_class(AssetClass::Index)
+            .underlying("TEST".into())
+            .activation_ns(1.into())
+            .expiration_ns(100.into())
+            .currency(Currency::RUB())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .multiplier(Quantity::from(100))
+            .lot_size(Quantity::from(1))
+            .ts_event(2.into())
+            .ts_init(2.into())
+            .build()
+            .unwrap()
+    }
+
     fn replay_working_order(
         path: &std::path::Path,
         scope: &ClassScope,
@@ -6865,8 +7343,8 @@ mod tests {
         use nautilus_common::clock::VirtualClock;
         use nautilus_execution::engine::ExecutionEngine;
         use nautilus_model::{
-            enums::{AssetClass, OrderType, TimeInForce},
-            instruments::{Bond, FuturesContract},
+            enums::{OrderType, TimeInForce},
+            instruments::Bond,
             orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
             types::{Money, Price, Quantity},
         };
@@ -6897,22 +7375,7 @@ mod tests {
         let mut cache = Cache::default();
 
         if scope.verified.manifest.family == InstrumentFamily::Future {
-            let future = FuturesContract::builder()
-                .instrument_id(instrument)
-                .raw_symbol(instrument.symbol)
-                .asset_class(AssetClass::Index)
-                .underlying("TEST".into())
-                .activation_ns(1.into())
-                .expiration_ns(100.into())
-                .currency(Currency::RUB())
-                .price_precision(2)
-                .price_increment(Price::from("0.01"))
-                .multiplier(Quantity::from(100))
-                .lot_size(Quantity::from(1))
-                .ts_event(2.into())
-                .ts_init(2.into())
-                .build()
-                .unwrap();
+            let future = replay_future(instrument);
             cache
                 .add_instrument(InstrumentAny::FuturesContract(future))
                 .unwrap();

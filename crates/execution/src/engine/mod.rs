@@ -3163,7 +3163,7 @@ impl ExecutionEngine {
             let oms_type = cache.resolve_oms_type(order.strategy_id(), Some(client_id));
             let equity = matches!(instrument, InstrumentAny::Equity(_));
             // Only a scoped, broker-reported margin account below can replay
-            // signed futures exposure. Deferred cash positions remain long-only.
+            // signed futures exposure. Cash and option fills remain long-only.
             let future = matches!(instrument, InstrumentAny::FuturesContract(_));
 
             if !equity {
@@ -3178,8 +3178,11 @@ impl ExecutionEngine {
                         | InstrumentAny::OptionContract(_),
                         AccountAny::Cash(_),
                     ) => adapter.supports_deferred_cash_fill(fact.instrument_id),
+                    (InstrumentAny::OptionContract(_), AccountAny::Margin(_)) => {
+                        adapter.supports_deferred_margin_option_fill(fact.instrument_id)
+                    }
                     (InstrumentAny::FuturesContract(_), AccountAny::Margin(_)) => {
-                        adapter.deferred_futures_fill_instrument() == Some(fact.instrument_id)
+                        adapter.supports_deferred_futures_fill(fact.instrument_id)
                     }
                     _ => false,
                 };
