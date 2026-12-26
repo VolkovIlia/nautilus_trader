@@ -819,11 +819,15 @@ impl ExecutionManager {
             .map(|fill| (fill.account_id, fill.instrument_id, fill.trade_id))
             .collect();
 
-        let order_venue_ids = exec_engine
-            .borrow()
-            .get_client(&mass_status.client_id)
-            .and_then(|client| client.venue_order_ids(mass_status));
-        let mut adjusted_reports = self.adjust_mass_status_fills(mass_status);
+        let (order_venue_ids, durable_fills) = {
+            let engine = exec_engine.borrow();
+            let client = engine.get_client(&mass_status.client_id);
+            (
+                client.and_then(|client| client.venue_order_ids(mass_status)),
+                client.is_some_and(ExecutionClient::requires_durable_execution_facts),
+            )
+        };
+        let mut adjusted_reports = self.adjust_mass_status_fills(mass_status, durable_fills);
         self.preserve_cached_replacement_fills(mass_status, &mut adjusted_reports);
         Self::preserve_external_order_history(
             mass_status,
@@ -1346,12 +1350,18 @@ impl ExecutionManager {
             }
         }
 
-        let positions_created = self.apply_mass_status_positions(
-            mass_status,
-            exec_engine,
-            &unapplied_fill_position_ids,
-            &mut events,
-        );
+        // A position snapshot cannot replace a durable trade and its final fee.
+        // Leave discrepancies visible to unresolved_mass_status_positions below.
+        let positions_created = if durable_fills {
+            0
+        } else {
+            self.apply_mass_status_positions(
+                mass_status,
+                exec_engine,
+                &unapplied_fill_position_ids,
+                &mut events,
+            )
+        };
 
         if orders_skipped_no_instrument > 0 {
             log::warn!("{orders_skipped_no_instrument} orders skipped (instrument not in cache)");
@@ -5581,8 +5591,13 @@ impl ExecutionManager {
     /// Adjusts fills for instruments with incomplete first lifecycle (partial window).
     ///
     /// When historical fills don't fully explain the current position (e.g., lookback window
-    /// started mid-position), this creates synthetic fills to align with the venue position.
-    fn adjust_mass_status_fills(&self, mass_status: &ExecutionMassStatus) -> AdjustedReports {
+    /// started mid-position), only clients that permit synthetic fills can use the position
+    /// snapshot to reconstruct the missing opening.
+    fn adjust_mass_status_fills(
+        &self,
+        mass_status: &ExecutionMassStatus,
+        durable_fills: bool,
+    ) -> AdjustedReports {
         let mut adjusted = AdjustedReports {
             orders: mass_status.order_reports(),
             fills: mass_status.fill_reports(),
@@ -5672,7 +5687,7 @@ impl ExecutionManager {
 
         for instrument in &instruments_to_adjust {
             let instrument_id = instrument.id();
-            let result = if self.config.generate_missing_orders {
+            let result = if self.config.generate_missing_orders && !durable_fills {
                 process_mass_status_for_reconciliation(mass_status, instrument, None)
             } else {
                 process_mass_status_for_reconciliation_without_synthetic_reports(
@@ -9426,6 +9441,47 @@ mod tests {
         );
 
         assert!(events.is_empty());
+    }
+
+    #[rstest]
+    fn test_mass_status_position_preserves_only_actual_fills_for_durable_clients() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                .expect("valid config");
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let mut fill = unapplied_fill_report("T-ACTUAL");
+        fill.instrument_id = instrument.id();
+        fill.ts_event = UnixNanos::from(1_000_000);
+        fill.ts_init = fill.ts_event;
+        let mut mass = ExecutionMassStatus::new(
+            ClientId::from("BINANCE"),
+            fill.account_id,
+            instrument.id().venue,
+            fill.ts_init,
+            None,
+        );
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        mass.add_fill_reports(vec![fill.clone()]);
+        mass.add_position_reports(vec![PositionStatusReport::new(
+            fill.account_id,
+            fill.instrument_id,
+            PositionSide::Long,
+            Quantity::from("2.0"),
+            fill.ts_event,
+            fill.ts_init,
+            None,
+            None,
+            Some(dec!(100.0)),
+        )]);
+
+        let ordinary = manager.adjust_mass_status_fills(&mass, false);
+        assert_eq!(ordinary.fills.values().flatten().count(), 2);
+        let durable = manager.adjust_mass_status_fills(&mass, true);
+        assert!(durable.orders.is_empty());
+        assert_eq!(durable.fills.len(), 1);
+        assert_eq!(durable.fills[&fill.venue_order_id], vec![fill]);
     }
 
     #[rstest]

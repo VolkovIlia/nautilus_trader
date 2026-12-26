@@ -6913,6 +6913,78 @@ mod tests {
     }
 
     #[rstest]
+    #[case::retained("2.0", 1)]
+    #[case::flat("0.0", 1)]
+    #[case::matching("1.0", 0)]
+    fn test_mass_status_position_requires_durable_execution_facts(
+        #[case] quantity: &str,
+        #[case] unresolved: usize,
+    ) {
+        let (mut node, original, _) =
+            position_fill_test_fixture("DurableMassStatusNode", Quantity::from("1.0"));
+        let client_id = ClientId::from("POSITION-FILLS");
+        let account = original.account_id;
+        let instrument = original.instrument_id;
+        let client =
+            StubExecutionClient::new(client_id, account, instrument.venue, OmsType::Netting, None)
+                .with_durable_execution_facts();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let qty = Quantity::from(quantity);
+        let mut mass =
+            ExecutionMassStatus::new(client_id, account, instrument.venue, original.ts_init, None);
+        mass.add_position_reports(vec![PositionStatusReport::new(
+            account,
+            instrument,
+            if qty.is_zero() {
+                PositionSide::Flat
+            } else {
+                PositionSide::Long
+            },
+            qty,
+            original.ts_last,
+            original.ts_init,
+            None,
+            None,
+            if qty.is_zero() {
+                None
+            } else {
+                original.avg_px_open
+            },
+        )]);
+        let startup = node.reconcile_startup_mass_status(client_id, &mass);
+        if unresolved == 0 {
+            startup.unwrap();
+        } else {
+            assert!(
+                startup
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Unresolved positions")
+            );
+        }
+        {
+            let result = node
+                .exec_manager
+                .reconcile_execution_mass_status(&mass, &node.kernel.exec_engine);
+            assert_eq!(result.unresolved_positions.len(), unresolved);
+            assert!(result.events.is_empty());
+            assert!(result.external_orders.is_empty());
+            let cache = node.kernel.cache.borrow();
+            assert_eq!(
+                cache.orders_total_count(None, Some(&instrument), None, Some(&account), None),
+                1
+            );
+            let held = cache.positions_open(None, Some(&instrument), None, Some(&account), None);
+            assert_eq!(held.len(), 1);
+            assert_eq!(held[0].quantity, Quantity::from("1.0"));
+        }
+    }
+
+    #[rstest]
     #[case::durable(true, None, None, "1.0")]
     #[case::ordinary(false, None, None, "2.0")]
     #[case::other_account(true, Some("TEST-002"), None, "2.0")]
