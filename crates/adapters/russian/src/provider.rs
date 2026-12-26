@@ -675,9 +675,10 @@ fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
 
 impl InstrumentFamily {
     fn direct_lookup(self, ids: &[InstrumentId]) -> bool {
-        // Small bond and option selections avoid downloading tens of thousands
+        // Small share, bond and option selections avoid downloading tens of thousands
         // of unrelated listings. Never split a family across lookup methods.
         let limit = match self {
+            Self::Share => 16,
             Self::Bond | Self::Option => 8,
             _ => 1,
         };
@@ -843,7 +844,7 @@ impl TBankClient {
             .collect()
     }
 
-    /// Resolve board-qualified MOEX shares from one complete Shares response.
+    /// Resolve board-qualified MOEX shares using the mixed provider lookup policy.
     /// The resulting universe can be reused by the native data client.
     ///
     /// # Errors
@@ -853,13 +854,15 @@ impl TBankClient {
         ids: &[InstrumentId],
     ) -> anyhow::Result<(TBankInstrumentUniverse, Vec<Equity>)> {
         anyhow::ensure!(!ids.is_empty(), "expected at least one share");
-        let catalog = self.instrument_catalog(InstrumentKind::Shares).await?;
-        let observed_at = get_atomic_clock_realtime().get_time_ns();
-        let rows = catalog["instruments"]
-            .as_array()
-            .context("missing Shares rows")?;
-        let selections = select_listings(rows, ids)?;
-        TBankInstrumentUniverse::from_shares(selections, observed_at)
+        let requested = ids
+            .iter()
+            .map(|&id| (InstrumentFamily::Share, id))
+            .collect::<Vec<_>>();
+        let rows = self.moex_listings(&requested, false).await?;
+        TBankInstrumentUniverse::from_share_listings(
+            rows,
+            get_atomic_clock_realtime().get_time_ns(),
+        )
     }
 
     /// Verifies one explicitly selected current instrument using the relevant
@@ -1195,6 +1198,13 @@ impl TBankInstrumentUniverse {
             .into_iter()
             .map(|row| (InstrumentFamily::Share, row))
             .collect::<Vec<_>>();
+        Self::from_share_listings(rows, observed_at)
+    }
+
+    fn from_share_listings(
+        rows: Vec<(InstrumentFamily, Value)>,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<(Self, Vec<Equity>)> {
         let universe = Self::from_listings(&rows, observed_at)?;
         let mut equities = Vec::with_capacity(rows.len());
 
@@ -2632,6 +2642,23 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn share_discovery_validates_the_entire_selection_before_io() {
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let share = InstrumentId::from("SBER-TQBR.MOEX");
+        let other = InstrumentId::from("SBER-TQBR.OTHER");
+
+        assert_eq!(
+            client.moex_shares(&[]).await.unwrap_err().to_string(),
+            "expected at least one share"
+        );
+
+        for id in [share, other] {
+            let error = client.moex_shares(&[share, id]).await.unwrap_err();
+            assert_eq!(error.to_string(), "invalid or duplicate MOEX instrument");
+        }
+    }
+
     #[rstest::rstest]
     fn direct_lookup_requires_expected_family_and_board() {
         let id = InstrumentId::from("SBER-TQBR.MOEX");
@@ -2863,7 +2890,7 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[case(InstrumentFamily::Bond, 8)]
     #[case(InstrumentFamily::Option, 8)]
-    #[case(InstrumentFamily::Share, 1)]
+    #[case(InstrumentFamily::Share, 16)]
     #[case(InstrumentFamily::Currency, 1)]
     #[case(InstrumentFamily::Fund, 1)]
     #[case(InstrumentFamily::Future, 1)]

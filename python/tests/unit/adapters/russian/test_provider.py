@@ -230,6 +230,21 @@ def test_bond_refresh_preserves_repayment_and_coupon_terms(flag: str) -> None:
         )
 
 
+@pytest.mark.asyncio
+async def test_moex_shares_rejects_invalid_selections_before_broker_io() -> None:
+    """
+    Reject an invalid later share before fetching the first definition.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    share = InstrumentId.from_str("SBER-TQBR.MOEX")
+    with pytest.raises(RuntimeError, match="expected at least one share"):
+        await client.moex_shares([])
+
+    for other in (share, InstrumentId.from_str("SBER-TQBR.OTHER")):
+        with pytest.raises(RuntimeError, match="invalid or duplicate MOEX instrument"):
+            await client.moex_shares([share, other])
+
+
 def test_broker_fx_requires_explicit_account_age_and_single_source() -> None:
     """
     Reject ambiguous or incomplete FX sources before starting network I/O.

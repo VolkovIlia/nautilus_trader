@@ -641,10 +641,15 @@ does not establish eligibility for streaming, valuation or execution.
 The provider verifies the selected definitions independently. For a single
 qualified symbol in a family, mixed discovery uses the corresponding
 ticker and board lookup. It checks the returned family, ticker, board and
-venue before loading the definition. For bonds and options, this also
-applies to groups of up to eight qualified symbols in each family. Larger
-groups share a catalog request. Bond FX discovery always uses direct
-bond lookups.
+venue before loading the definition. This also applies to groups of
+up to sixteen qualified shares (including the default weekly catalog),
+eight bonds or eight options per family.
+`moex_shares` follows the same selection policy and returns native equities
+in request order. Each direct lookup observes the broker independently.
+The provider is returned only after all selected definitions pass validation.
+Larger groups share a catalog request. Bond FX discovery always uses direct
+bond lookups. A failed full catalog download cannot establish complete
+coverage from a subset of direct lookups.
 
 ```python
 sber = provider.id_by_ticker("SBER", board="TQBR")
