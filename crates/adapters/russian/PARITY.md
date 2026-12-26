@@ -4678,7 +4678,16 @@ the current queue, so the two debits are checked separately. Equity is the
 lowest transfer-adjusted observation before fees. Fields ending in `_nanos`
 use billionths of a ruble. Unresolved submissions are included. Historical
 orders without a retained decision are omitted. Use a reader that supports
-`DerivativeSubmit` after the first profiled submission with this version.
+`DerivativeSubmit` and `DerivativeReplace` for newly profiled journals.
+
+Each profiled sandbox DAY limit replacement retains its own decision before
+the broker call. In the admission, `replacement_target` identifies the previous
+request and `submission` identifies the original strategy submission event.
+Replay checks the revised quantity together with the unfilled quantities of
+other working orders on the contract. An interrupted replacement remains
+visible even before confirmation. Reopening without a risk profile blocks
+further replacements of a profiled order. A profile also requires fresh
+funding evidence for each replacement.
 
 Sandbox futures and options require a netting strategy from the first order.
 Even without an explicit target, each open position on the selected contract

@@ -454,7 +454,7 @@ impl Worker {
             }
         }
 
-        if group.len() > 1 || derivative || family == InstrumentFamily::Currency {
+        let funding = if group.len() > 1 || derivative || family == InstrumentFamily::Currency {
             verify_class_funding(
                 client,
                 (&revised, &[]),
@@ -464,8 +464,11 @@ impl Worker {
                 terms,
                 (owner, cmd.strategy_id, Some(target)),
             )
-            .await?;
-        }
+            .await?
+            .2
+        } else {
+            None
+        };
 
         if let Some(admitted) = economics {
             verify_bond_replacement(&revised, &verified, terms, &admitted, &cut.balances, units)?;
@@ -546,7 +549,7 @@ impl Worker {
         cut.require_fresh(now, scope.max_age_ns)?;
         command_time_left(cmd.ts_init, now, scope.max_age_ns)?;
         let request = owner
-            .replace_class_limit(target, revised, cached, slot)
+            .replace_class_limit(target, revised, cached, slot, funding)
             .await?;
         let updates = retained_replacement_updates(owner.journal(), request, cached)?;
         let [OrderEventAny::Updated(update)] = updates.as_slice() else {

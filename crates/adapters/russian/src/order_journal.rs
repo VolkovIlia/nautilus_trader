@@ -107,6 +107,12 @@ enum Record {
         admission: Box<DerivativeAdmission>,
     },
     ProductionPeerSubmit(PreparedOrder),
+    DerivativeReplace {
+        target: UUID4,
+        order: PreparedOrder,
+        admission: Box<DerivativeAdmission>,
+        reduction: Option<(OrderListId, UUID4)>,
+    },
     Replace {
         target: UUID4,
         order: PreparedOrder,
@@ -812,6 +818,7 @@ impl JournalWriter {
             }
             Record::Cancel { request_id, .. } => self.check_unreserved(*request_id)?,
             Record::Replace { order, .. }
+            | Record::DerivativeReplace { order, .. }
             | Record::ReduceCashListMember { order, .. }
             | Record::ReduceBracketEntry { order, .. }
             | Record::ReduceClassListMember { order, .. }
@@ -886,6 +893,7 @@ impl JournalWriter {
                 self.requests.insert(*request_id);
             }
             Record::Replace { order, .. }
+            | Record::DerivativeReplace { order, .. }
             | Record::ReduceCashListMember { order, .. }
             | Record::ReduceBracketEntry { order, .. }
             | Record::ReduceClassListMember { order, .. }
@@ -3560,6 +3568,77 @@ impl OrderJournal {
         })
     }
 
+    pub(crate) fn requires_derivative_admission(&self, mut target: UUID4) -> bool {
+        loop {
+            if self
+                .entries
+                .get(&target)
+                .is_some_and(|entry| entry.admission.is_some())
+            {
+                return true;
+            }
+            let Some(previous) = self.replacement_target(target) else {
+                return false;
+            };
+            target = previous;
+        }
+    }
+
+    // Only the predecessor is released. Include every unfilled peer lot
+    // when checking the original projection during journal replay.
+    fn verify_derivative_revision(
+        &self,
+        target: UUID4,
+        order: &PreparedOrder,
+        pending: &[UUID4],
+        admission: &DerivativeAdmission,
+    ) -> anyhow::Result<()> {
+        let mut units = order.native_units(order.lots())?;
+        let mut latest = order.prepared_at();
+
+        for &id in pending {
+            let observed = self
+                .latest(id)
+                .context("missing working derivative observation")?;
+            latest = latest.max(observed.observed_at);
+
+            if id == target {
+                continue;
+            }
+            let peer = self.order(id).context("missing working derivative peer")?;
+            let leaves = peer
+                .lots()
+                .checked_sub(observed.lots_executed)
+                .context("invalid derivative peer quantity")?;
+            anyhow::ensure!(
+                leaves > 0
+                    && peer.instrument() == order.instrument()
+                    && peer.side() == order.side()
+                    && peer.short_strategy == order.short_strategy,
+                "incompatible working derivative peer"
+            );
+            units = units
+                .checked_add(peer.native_units(leaves)?)
+                .context("derivative replacement quantity overflow")?;
+        }
+        admission.verify_working_exposure(units, latest)
+    }
+
+    pub(crate) fn admit_derivative_replace(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+        reduction: Option<(OrderListId, UUID4)>,
+        admission: DerivativeAdmission,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::DerivativeReplace {
+            target,
+            order,
+            reduction,
+            admission: Box::new(admission),
+        })
+    }
+
     pub(crate) fn admit_class_replace(
         &mut self,
         target: UUID4,
@@ -4368,7 +4447,7 @@ impl OrderJournal {
                 self.require_consistent_executions()?;
                 order.validate()?;
                 if let Record::DerivativeSubmit { admission, .. } = record {
-                    admission.verify(order)?;
+                    admission.verify(order, None)?;
                 }
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 anyhow::ensure!(
@@ -4444,6 +4523,7 @@ impl OrderJournal {
                 );
             }
             Record::Replace { target, order }
+            | Record::DerivativeReplace { target, order, .. }
             | Record::ReduceCashListMember { target, order, .. }
             | Record::ReduceBracketEntry { target, order, .. }
             | Record::ReduceClassListMember { target, order, .. }
@@ -4468,6 +4548,15 @@ impl OrderJournal {
                 order.validate_replacement(&original.order)?;
                 let pending = self.pending();
                 let initial = self.submission_intent(*target)?;
+
+                if let Record::DerivativeReplace { admission, .. } = record {
+                    anyhow::ensure!(
+                        self.production_instrument.is_none(),
+                        "expected sandbox derivative replacement"
+                    );
+                    admission.verify(order, Some((*target, initial)))?;
+                    self.verify_derivative_revision(*target, order, &pending, admission)?;
+                }
 
                 if order.has_reprice_book() {
                     order.verify_reprice_account(self.report_account()?)?;
@@ -4499,7 +4588,11 @@ impl OrderJournal {
                 }
 
                 if let Record::ReduceCashListMember { list, init, .. }
-                | Record::ReduceClassListMember { list, init, .. } = record
+                | Record::ReduceClassListMember { list, init, .. }
+                | Record::DerivativeReplace {
+                    reduction: Some((list, init)),
+                    ..
+                } = record
                 {
                     let (expected, submitted) = initial
                         .list_submission()
@@ -4512,7 +4605,10 @@ impl OrderJournal {
                         "invalid list quantity reduction"
                     );
 
-                    if matches!(record, Record::ReduceClassListMember { .. }) {
+                    if matches!(
+                        record,
+                        Record::ReduceClassListMember { .. } | Record::DerivativeReplace { .. }
+                    ) {
                         self.verify_class_peer(*target)?;
                     } else {
                         anyhow::ensure!(
@@ -4569,7 +4665,11 @@ impl OrderJournal {
                 }
 
                 if matches!(record, Record::ReplaceWithPartialPeers { .. })
-                    || (pending.len() > 1 && matches!(record, Record::ReduceClassListMember { .. }))
+                    || (pending.len() > 1
+                        && matches!(
+                            record,
+                            Record::ReduceClassListMember { .. } | Record::DerivativeReplace { .. }
+                        ))
                 {
                     self.verify_class_replacement(*target, order)?;
                 } else if pending.len() > 1 {
@@ -5143,6 +5243,30 @@ impl OrderJournal {
         );
     }
 
+    fn install_replacement(
+        &mut self,
+        target: UUID4,
+        order: PreparedOrder,
+        admission: Option<Box<DerivativeAdmission>>,
+    ) {
+        let request = order.request_id();
+        self.replacements.insert(request, target);
+        self.unconfirmed_replacement = Some(request);
+        self.entries.insert(
+            request,
+            Entry {
+                order,
+                admission,
+                latest: None,
+                terminal_at: None,
+                ioc_total: None,
+                stages: HashMap::new(),
+                costs: None,
+                settlement: None,
+            },
+        );
+    }
+
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. }
@@ -5192,27 +5316,20 @@ impl OrderJournal {
             Record::DerivativeSubmit { order, admission } => {
                 self.install_submission(order, Some(admission));
             }
+            Record::DerivativeReplace {
+                target,
+                order,
+                admission,
+                ..
+            } => {
+                self.install_replacement(target, order, Some(admission));
+            }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
             | Record::ReduceBracketEntry { target, order, .. }
             | Record::ReduceClassListMember { target, order, .. }
             | Record::ReplaceWithPartialPeers { target, order } => {
-                let request = order.request_id();
-                self.replacements.insert(request, target);
-                self.unconfirmed_replacement = Some(request);
-                self.entries.insert(
-                    request,
-                    Entry {
-                        order,
-                        admission: None,
-                        latest: None,
-                        terminal_at: None,
-                        ioc_total: None,
-                        stages: HashMap::new(),
-                        costs: None,
-                        settlement: None,
-                    },
-                );
+                self.install_replacement(target, order, None);
             }
             Record::ConfirmReplace { request_id } => {
                 let entry = self

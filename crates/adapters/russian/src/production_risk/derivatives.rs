@@ -315,6 +315,8 @@ pub(crate) struct DerivativeFunding {
 pub(crate) struct DerivativeAdmission {
     pub(crate) request: UUID4,
     submission: UUID4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_target: Option<UUID4>,
     instruction: OrderInstruction,
     units: i64,
     price: Option<Decimal>,
@@ -329,6 +331,27 @@ impl DerivativeAdmission {
         order: &PreparedOrder,
         funding: DerivativeFunding,
         checked_at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        Self::capture(profile, order, funding, checked_at, None)
+    }
+
+    pub(crate) fn for_replacement(
+        profile: &ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        funding: DerivativeFunding,
+        checked_at: UnixNanos,
+        target: UUID4,
+        initial: &PreparedOrder,
+    ) -> anyhow::Result<Self> {
+        Self::capture(profile, order, funding, checked_at, Some((target, initial)))
+    }
+
+    fn capture(
+        profile: &ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        funding: DerivativeFunding,
+        checked_at: UnixNanos,
+        replacement: Option<(UUID4, &PreparedOrder)>,
     ) -> anyhow::Result<Self> {
         // Persist only the applicable limits, even for a large configured universe.
         let id = order.instrument();
@@ -354,7 +377,8 @@ impl DerivativeAdmission {
         };
         let admission = Self {
             request: order.request_id(),
-            submission: Self::event(order)?.event_id,
+            submission: Self::event(replacement.map_or(order, |(_, initial)| initial))?.event_id,
+            replacement_target: replacement.map(|(target, _)| target),
             instruction: order.instruction(),
             units: order.native_units(order.lots())?,
             price: order.native_price(),
@@ -362,7 +386,7 @@ impl DerivativeAdmission {
             risk,
             funding,
         };
-        admission.verify(order)?;
+        admission.verify(order, replacement)?;
         Ok(admission)
     }
 
@@ -374,17 +398,53 @@ impl DerivativeAdmission {
             .context("missing derivative submission event")
     }
 
-    pub(crate) fn verify(&self, order: &PreparedOrder) -> anyhow::Result<()> {
+    pub(crate) fn verify_working_exposure(
+        &self,
+        units: i64,
+        observed_at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.checked_at >= observed_at
+                && self.funding.projected.abs_diff(self.funding.held) == u64::try_from(units)?,
+            "derivative replacement differs from working exposure"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify(
+        &self,
+        order: &PreparedOrder,
+        replacement: Option<(UUID4, &PreparedOrder)>,
+    ) -> anyhow::Result<()> {
         let risk = &self.risk;
         let profile = &risk.profile;
         let id = order.instrument();
-        let event = Self::event(order)?;
+        let event = Self::event(replacement.map_or(order, |(_, initial)| initial))?;
+        // A replacement has a new request ID but no second OrderSubmitted.
+        // Price and exposure belong to this revision, ownership to the first submit.
+        if let Some((target, initial)) = replacement {
+            anyhow::ensure!(
+                self.replacement_target == Some(target)
+                    && initial.instrument() == id
+                    && initial.client_order_id() == order.client_order_id()
+                    && initial.terms_id() == order.terms_id()
+                    && event.ts_event <= order.prepared_at()
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && self.funding.queue_debit.is_zero(),
+                "invalid derivative replacement admission"
+            );
+        } else {
+            anyhow::ensure!(
+                self.replacement_target.is_none() && order.prepared_at() <= event.ts_event,
+                "invalid derivative submission admission"
+            );
+        }
         profile.check_day(order.prepared_at())?;
         profile.check_day(self.checked_at)?;
         anyhow::ensure!(
             profile.valid_scope(order.account())
                 && profile.strategy_id == event.strategy_id
-                && order.prepared_at() <= event.ts_event
+                && order.prepared_at() <= self.checked_at
                 && event.ts_event <= self.checked_at
                 && self.request == order.request_id()
                 && self.submission == event.event_id

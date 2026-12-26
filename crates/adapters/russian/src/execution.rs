@@ -3524,7 +3524,7 @@ impl SandboxOrderClient {
             revised.verify_reprice_age(now(), window)?;
         }
         admit()?;
-        self.dispatch_replacement(target, revised, body, reduction, slot)
+        self.dispatch_replacement(target, revised, body, reduction, slot, None)
             .await
     }
 
@@ -3534,6 +3534,7 @@ impl SandboxOrderClient {
         revised: PreparedOrder,
         cached: &OrderAny,
         slot: OrderSlot,
+        funding: Option<DerivativeFunding>,
     ) -> anyhow::Result<UUID4> {
         anyhow::ensure!(
             self.environment() == Environment::Sandbox
@@ -3542,9 +3543,6 @@ impl SandboxOrderClient {
             "replacement requires a scoped sandbox owner"
         );
 
-        if let Some(risk) = &self.derivative_risk {
-            risk.profile.check_day(now())?;
-        }
         let original = self
             .journal
             .order(target)
@@ -3555,22 +3553,32 @@ impl SandboxOrderClient {
             .context("missing original observation")?;
         let body = revised.replace_body(original, &observed.venue_order_id)?;
         let reduction = self.list_reduction(original, &revised, cached)?;
-        self.dispatch_replacement(target, revised, body, reduction, slot)
+        self.dispatch_replacement(target, revised, body, reduction, slot, funding)
             .await
     }
 
-    async fn dispatch_replacement(
+    fn admit_replacement(
         &mut self,
         target: UUID4,
         revised: PreparedOrder,
-        mut body: serde_json::Value,
         reduction: Option<(OrderListId, UUID4)>,
-        slot: OrderSlot,
-    ) -> anyhow::Result<UUID4> {
-        slot.verify(&self.client)?;
-        self.apply_short_consent(&revised, &mut body)?;
-
-        if let Some((list, init)) = reduction {
+        funding: Option<DerivativeFunding>,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        if let Some(profile) = &self.derivative_risk {
+            let admission = DerivativeAdmission::for_replacement(
+                profile,
+                &revised,
+                funding.context("missing derivative replacement funding")?,
+                at,
+                target,
+                self.journal.submission_intent(target)?,
+            )?;
+            self.journal
+                .admit_derivative_replace(target, revised, reduction, admission)?;
+        } else if funding.is_some() || self.journal.requires_derivative_admission(target) {
+            anyhow::bail!("missing matching derivative replacement profile");
+        } else if let Some((list, init)) = reduction {
             if self
                 .journal
                 .submission_intent(target)?
@@ -3591,6 +3599,22 @@ impl SandboxOrderClient {
         } else {
             self.journal.admit_replace(target, revised)?;
         }
+        Ok(())
+    }
+
+    async fn dispatch_replacement(
+        &mut self,
+        target: UUID4,
+        revised: PreparedOrder,
+        mut body: serde_json::Value,
+        reduction: Option<(OrderListId, UUID4)>,
+        slot: OrderSlot,
+        funding: Option<DerivativeFunding>,
+    ) -> anyhow::Result<UUID4> {
+        slot.verify(&self.client)?;
+        self.apply_short_consent(&revised, &mut body)?;
+
+        self.admit_replacement(target, revised, reduction, funding, now())?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
         let reply = slot.apply(&self.client, OrderRequest::Replace, body).await;
@@ -6979,6 +7003,236 @@ mod tests {
                 &format!("\"{field}\":{invalid}"),
             );
             std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            assert!(OrderJournal::reopen(&path, "account").is_err(), "{field}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::future(false, true)]
+    #[case::option(false, false)]
+    #[case::future_list(true, true)]
+    #[case::option_list(true, false)]
+    fn derivative_replacement_replays_each_revision_with_its_own_risk(
+        #[case] list: bool,
+        #[case] future: bool,
+    ) {
+        use nautilus_model::{
+            financial::QuoteConvention,
+            orders::{Order, OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::{BrokerOrderStatus, tests::fixture},
+            production_risk::{ProductionDerivativeRisk, tests::setup},
+            provider::InstrumentFamily,
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = if future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let (mut profile, _, at) = setup();
+        verified.observed_at = at;
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.00"));
+        let list_id = OrderListId::from("LIST");
+        if list {
+            builder.order_list_id(list_id);
+        }
+        let native = builder.build();
+        let cmd =
+            SubmitOrder::from_order(&native, native.trader_id(), None, None, UUID4::new(), at);
+        profile.strategy_id = cmd.strategy_id;
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        };
+        let funding = |projected| DerivativeFunding {
+            held: 0,
+            projected,
+            debit: Decimal::new(90, 9),
+            queue_debit: Decimal::ZERO,
+            remaining: Decimal::new(10, 9),
+            adjusted_equity_nanos: 902,
+            fees_nanos: 1,
+        };
+        let prepare = |id, units: i64, price: i64, time| {
+            PreparedOrder::prepare(
+                "account",
+                id,
+                cmd.client_order_id,
+                &verified,
+                &terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                units.into(),
+                Some(price.into()),
+                time,
+                100,
+            )
+            .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revisions.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let mut original = prepare(cmd.command_id, 20, 100, at);
+        let event = original.initial_submission_event(
+            &cmd,
+            Environment::Sandbox.account_id("account").unwrap(),
+            None,
+            at,
+        );
+        let admission = DerivativeAdmission::new(&risk, &original, funding(20), at).unwrap();
+        journal
+            .admit_derivative(original.clone(), admission)
+            .unwrap();
+        let instant = |offset: u64| UnixNanos::from(at.as_u64() + offset);
+        let mut observed = BrokerOrderObservation {
+            request_id: cmd.command_id,
+            venue_order_id: "venue-original".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: Vec::new(),
+            observed_at: instant(2),
+            order_date: Some(instant(1)),
+        };
+        journal.observe(observed.clone()).unwrap();
+        let mut target = cmd.command_id;
+
+        for step in 0..2_u64 {
+            let offset = 3 + step * 10;
+            let time = instant(offset);
+            let request = UUID4::new();
+            let revised = prepare(request, 10, 99 - i64::try_from(step).unwrap(), time);
+            let reduction = (list && step == 0).then_some((list_id, native.init_id()));
+            let proof = |prior, units| {
+                DerivativeAdmission::for_replacement(
+                    &risk,
+                    &revised,
+                    funding(units),
+                    time,
+                    prior,
+                    &original,
+                )
+                .unwrap()
+            };
+            let before = std::fs::read(&path).unwrap();
+
+            for wrong in [proof(UUID4::new(), 10), proof(target, 20)] {
+                assert!(
+                    journal
+                        .admit_derivative_replace(target, revised.clone(), reduction, wrong)
+                        .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            journal
+                .admit_derivative_replace(target, revised.clone(), reduction, proof(target, 10))
+                .unwrap();
+            drop(journal);
+            journal = OrderJournal::reopen(&path, "account").unwrap();
+            assert_eq!(journal.unconfirmed_replacement(), Some(request));
+            assert_eq!(journal.replacement_target(request), Some(target));
+            assert!(journal.requires_derivative_admission(request));
+            assert_eq!(journal.submission_intent(request).unwrap(), &original);
+            observed.status = BrokerOrderStatus::Cancelled;
+            observed.observed_at = instant(offset + 1);
+            journal.observe(observed.clone()).unwrap();
+            observed.request_id = request;
+            observed.venue_order_id = format!("venue-{step}");
+            observed.lots_requested = 1;
+            observed.status = BrokerOrderStatus::New;
+            observed.order_date = Some(instant(offset + 2));
+            observed.observed_at = instant(offset + 3);
+            journal.observe(observed.clone()).unwrap();
+            journal.confirm_replace(request).unwrap();
+            target = request;
+        }
+        drop(journal);
+        let mut owner = SandboxOrderClient::reopen_class(
+            &path,
+            "account",
+            "fixture".into(),
+            10,
+            Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+        )
+        .unwrap();
+        let revised = prepare(UUID4::new(), 10, 97, instant(30));
+        let before = std::fs::read(&path).unwrap();
+        assert!(
+            owner
+                .admit_replacement(target, revised.clone(), None, None, instant(31))
+                .is_err()
+        );
+        owner.derivative_risk = Some(risk);
+        let mut insufficient = funding(10);
+        insufficient.remaining = Decimal::ZERO;
+
+        for (proof, checked) in [
+            (None, instant(31)),
+            (Some(insufficient), instant(31)),
+            (Some(funding(10)), instant(29)),
+            (Some(funding(10)), instant(86_400_000_000_000)),
+        ] {
+            assert!(
+                owner
+                    .admit_replacement(target, revised.clone(), None, proof, checked)
+                    .is_err()
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        owner
+            .admit_replacement(target, revised, None, Some(funding(10)), instant(31))
+            .unwrap();
+        drop(owner);
+
+        let rows: Vec<serde_json::Value> = serde_json::from_str(
+            &OrderJournal::read_derivative_admissions_json(&path, "account", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 4);
+        for row in rows {
+            let admission = &row["admission"];
+            assert_eq!(admission["submission"], event.event_id.to_string());
+            if admission["request"] == cmd.command_id.to_string() {
+                assert!(admission.get("replacement_target").is_none());
+            } else {
+                assert!(admission["replacement_target"].is_string());
+                assert_eq!(admission["units"], 10);
+            }
+        }
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        for (field, invalid) in [
+            ("replacement_target", serde_json::json!(UUID4::new())),
+            ("submission", serde_json::json!(UUID4::new())),
+            ("units", serde_json::json!(20)),
+        ] {
+            let mut rows = bytes.lines().map(str::to_owned).collect::<Vec<_>>();
+            let row = rows
+                .iter_mut()
+                .rev()
+                .find(|line| line.contains("DerivativeReplace"))
+                .unwrap();
+            let mut record: serde_json::Value = serde_json::from_str(row).unwrap();
+            record["DerivativeReplace"]["admission"][field] = invalid;
+            *row = serde_json::to_string(&record).unwrap();
+            std::fs::write(&path, rows.join("\n") + "\n").unwrap();
             assert!(OrderJournal::reopen(&path, "account").is_err(), "{field}");
         }
     }
