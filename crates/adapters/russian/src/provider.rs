@@ -4,6 +4,7 @@
 //! The caller supplies independently retained and authenticated publications.
 
 mod accrual;
+mod active_orders;
 mod bond_fx;
 mod capabilities;
 mod derivative_preview;

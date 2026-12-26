@@ -346,6 +346,36 @@ order. Within each margin check, purchases of the same future share one
 reference margin. Each remaining order still requires its own quantity
 and price when checking a price-specific broker block.
 
+### Active derivative order reports
+
+Use `TBankClient::active_derivative_order_reports` in Rust or the same
+method on `TBankHistoryClient` in Python. The account may have active
+DAY limits on the configured futures and options. The method reads the
+ordinary order inventory twice and checks individual states by venue ID.
+It requires stable broker request and venue identifiers, exact native
+prices, quantities and order dates. With no journal, each individual
+state must confirm DAY explicitly. A missing time in force or an
+unconfigured order fails the whole snapshot. Stops are outside this query.
+
+With the node stopped, supply the matching order journal to recover the
+original native client IDs and instructions. The pending set must match
+the entire active inventory. A broker instruction that contradicts the
+journal still fails. The sandbox omitted time in force on both REST reads
+for two simultaneous futures purchases.
+
+```python
+journal = TBankOrderJournal(journal_path, account)
+reports = await client.active_derivative_order_reports(provider, account, journal=journal)
+```
+
+The client returns native order status reports, including partial
+quantities, without creating fills or local order intents. The production
+derivative observer also supports individual queries and open-only snapshots of unfilled orders
+after startup. A partial external fill requires separate reconciliation
+before the live engine can consume a report. Startup, wallet verification
+and pricing still require a quiet account. Reports grant no cancellation
+or trading permission.
+
 ### T-Bank REST retries
 
 An initial HTTP 500, 502 or 504 on a recognized read permits one retry.

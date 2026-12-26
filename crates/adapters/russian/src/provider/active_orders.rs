@@ -1,0 +1,496 @@
+//! Read-only broker order reports. A report never admits an external order
+//! into the execution journal or establishes a fill.
+
+use std::{collections::BTreeMap, time::Duration};
+
+use nautilus_model::{
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+    identifiers::{AccountId, ClientOrderId, VenueOrderId},
+    reports::OrderStatusReport,
+    types::Quantity,
+};
+
+use super::*;
+use crate::{
+    history_recovery::opening_request_key,
+    order_journal::OrderJournal,
+    orders::{BrokerOrderObservation, OrderInstruction, PriceUnit, derivative_limit_price},
+    reconciliation::read_active_orders,
+    tbank::integer,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+struct ActiveLimit {
+    venue: VenueOrderId,
+    request: ClientOrderId,
+    instrument: InstrumentId,
+    accepted: UnixNanos,
+    side: OrderSide,
+    price: Price,
+    quantity: Quantity,
+    filled: Quantity,
+}
+
+fn identity<'a>(row: &'a Value, field: &str) -> anyhow::Result<&'a str> {
+    let value = row[field]
+        .as_str()
+        .context("missing active order identity")?;
+    anyhow::ensure!(
+        !value.is_empty() && value.trim() == value && value.len() <= 128,
+        "invalid active order identity"
+    );
+    Ok(value)
+}
+
+fn inventory(raw: &Value) -> anyhow::Result<BTreeMap<&str, &Value>> {
+    let mut orders = BTreeMap::new();
+    let mut requests = HashSet::new();
+
+    for row in raw["orders"].as_array().context("missing active orders")? {
+        let venue = identity(row, "orderId")?;
+        let request = identity(row, "orderRequestId")?;
+        anyhow::ensure!(
+            orders.insert(venue, row).is_none() && requests.insert(opening_request_key(request)),
+            "duplicate active order identity"
+        );
+    }
+    Ok(orders)
+}
+
+impl ActiveLimit {
+    fn decode(
+        row: &Value,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        listed: bool,
+        at: UnixNanos,
+        journal: Option<&OrderJournal>,
+    ) -> anyhow::Result<Self> {
+        let mapping = &item.manifest.mapping;
+        let future = item.manifest.family == InstrumentFamily::Future;
+        anyhow::ensure!(
+            matches!(
+                (item.manifest.family, terms.money.quotation),
+                (InstrumentFamily::Future, QuoteConvention::Points { .. })
+                    | (InstrumentFamily::Option, QuoteConvention::CurrencyPerUnit)
+            ) && row["instrumentUid"] == mapping.uid
+                && mapping.instrument == terms.instrument
+                && terms.id == item.terms_id
+                && terms.money.currency == Currency::RUB()
+                && terms.money.lot_size == Decimal::from(mapping.lot_size)
+                && terms.money.price_increment == item.min_price_increment,
+            "active contract listing mismatch"
+        );
+        let tif = row.get("timeInForce");
+        anyhow::ensure!(
+            row["orderType"] == "ORDER_TYPE_LIMIT"
+                && (tif.is_some_and(|v| v == "TIME_IN_FORCE_DAY")
+                    || (listed || journal.is_some())
+                        && tif.is_none_or(|v| v == "TIME_IN_FORCE_UNSPECIFIED")),
+            "active contract requires confirmed DAY limit"
+        );
+        let side = match row["direction"].as_str() {
+            Some("ORDER_DIRECTION_BUY") => OrderSide::Buy,
+            Some("ORDER_DIRECTION_SELL") => OrderSide::Sell,
+            _ => anyhow::bail!("invalid active order direction"),
+        };
+        let requested = integer(&row["lotsRequested"])?;
+        let filled = integer(&row["lotsExecuted"])?;
+        anyhow::ensure!(
+            (0..requested).contains(&filled)
+                && row["executionReportStatus"]
+                    == if filled == 0 {
+                        "EXECUTION_REPORT_STATUS_NEW"
+                    } else {
+                        "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                    },
+            "inconsistent active order quantity"
+        );
+        let quantity = |lots: i64| -> anyhow::Result<Quantity> {
+            let units = lots
+                .checked_mul(i64::from(mapping.lot_size))
+                .context("active quantity overflow")?;
+            let value = Decimal::from(units);
+            let qty = Quantity::from_decimal_dp(value, mapping.size_precision)?;
+            anyhow::ensure!(qty.as_decimal() == value, "inexact active quantity");
+            Ok(qty)
+        };
+        let limit =
+            derivative_limit_price(row["initialSecurityPrice"].clone(), terms, future, listed)?;
+        let price = Price::from_decimal_dp(limit, mapping.price_precision)?;
+        anyhow::ensure!(price.as_decimal() == limit, "inexact active order price");
+        let accepted = try_datetime_to_unix_nanos(Timestamp::deserialize(&row["orderDate"])?)?;
+        anyhow::ensure!(
+            accepted.as_u64() > 0 && accepted <= at,
+            "invalid active order date"
+        );
+        let request = identity(row, "orderRequestId")?;
+        let client = if let Some(journal) = journal {
+            let order = journal
+                .order(
+                    request
+                        .parse()
+                        .map_err(|_| anyhow::anyhow!("invalid active request ID"))?,
+                )
+                .context("unknown active request")?;
+            anyhow::ensure!(
+                order.instruction() == OrderInstruction::LimitDay && order.matches_listing(item),
+                "active order differs from journal listing or instruction"
+            );
+            let observation =
+                BrokerOrderObservation::decode_listed_derivative(order, row.clone(), terms, at)?;
+            journal.validate_listed_order(&observation)?;
+            order.client_order_id()
+        } else {
+            ClientOrderId::new_checked(request)?
+        };
+        Ok(Self {
+            venue: VenueOrderId::new_checked(identity(row, "orderId")?)?,
+            request: client,
+            instrument: mapping.instrument,
+            accepted,
+            side,
+            price,
+            quantity: quantity(requested)?,
+            filled: quantity(filled)?,
+        })
+    }
+
+    fn report(self, account: AccountId, at: UnixNanos) -> OrderStatusReport {
+        let status = if self.filled.is_zero() {
+            OrderStatus::Accepted
+        } else {
+            OrderStatus::PartiallyFilled
+        };
+        let mut report = OrderStatusReport::new(
+            account,
+            self.instrument,
+            Some(self.request),
+            self.venue,
+            Some(self.side),
+            OrderType::Limit,
+            TimeInForce::Day,
+            status,
+            self.quantity,
+            self.filled,
+            self.accepted,
+            at,
+            at,
+            None,
+        );
+        report.price = Some(self.price);
+        report
+    }
+}
+
+impl TBankClient {
+    /// Confirm active futures and option DAY limits against two order lists
+    /// and each individual state. Excludes stops and does not infer fills.
+    /// An optional journal must cover every active order. It retains native
+    /// client identities and the requested time in force when omitted by REST.
+    ///
+    /// # Errors
+    /// Returns an error if orders change, terms are missing, an instrument
+    /// is unsupported or the observation window expires.
+    pub async fn active_derivative_order_reports(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        journal: Option<&OrderJournal>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let account_id = self.scoped_account(account)?;
+        anyhow::ensure!(
+            (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid active order age budget"
+        );
+
+        if let Some(journal) = journal {
+            anyhow::ensure!(
+                journal.account() == account
+                    && journal.production_instrument().is_some()
+                        == (self.environment() == Environment::Production),
+                "active order journal account or environment mismatch"
+            );
+            journal.require_consistent_executions()?;
+            journal.verify_private_recovery_inventory()?;
+        }
+        provider.check_position_scope()?;
+        provider.check_derivative_inventory()?;
+        tokio::time::timeout(
+            Duration::from_nanos(max_age_ns),
+            self.confirm_active_limits(account_id, provider, max_age_ns, journal),
+        )
+        .await
+        .context("active derivative order query timed out")?
+    }
+
+    async fn confirm_active_limits(
+        &self,
+        account_id: AccountId,
+        provider: &TBankInstrumentUniverse,
+        max_age_ns: u64,
+        journal: Option<&OrderJournal>,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let account = account_id.get_issuers_id();
+        let now = || get_atomic_clock_realtime().get_time_ns();
+        let start = now();
+        let access = self.account_access(account).await?;
+        let book = provider.current_book();
+        let raw = read_active_orders(self, account).await?;
+        let first_at = now();
+        let first = inventory(&raw)?;
+
+        if let Some(journal) = journal {
+            let pending = journal.pending();
+            let requests: HashSet<_> = first
+                .values()
+                .map(|row| identity(row, "orderRequestId"))
+                .collect::<anyhow::Result<_>>()?;
+            anyhow::ensure!(
+                pending.len() == requests.len()
+                    && pending.iter().all(|id| requests.contains(id.as_str())),
+                "active orders differ from pending journal requests"
+            );
+        }
+        let mut verified = HashMap::new();
+        let mut confirmed = Vec::with_capacity(first.len());
+        for (venue, row) in &first {
+            let id = provider.id_by_uid(identity(row, "instrumentUid")?)?;
+            let item = match verified.entry(id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(provider.verify_contract(self, id).await?)
+                }
+            };
+            let terms = book.resolve(id, item.observed_at, item.observed_at)?;
+            let listed = ActiveLimit::decode(row, item, terms, true, first_at, journal)?;
+            anyhow::ensure!(
+                access.opened_at.is_none_or(|at| at <= listed.accepted),
+                "order predates account"
+            );
+            let unit = if item.manifest.family == InstrumentFamily::Future {
+                PriceUnit::Points
+            } else {
+                PriceUnit::Currency
+            };
+            let mut query = json!({
+                "accountId": account,
+                "orderId": venue,
+                "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
+                "priceType": unit.wire(),
+            });
+
+            if self.environment() == Environment::Production {
+                query["orderDate"] = json!(listed.accepted.to_datetime_utc().to_string());
+            }
+            let state = self.order_state(query).await?;
+            anyhow::ensure!(
+                listed == ActiveLimit::decode(&state, item, terms, false, now(), journal)?,
+                "active order state changed"
+            );
+            confirmed.push(listed);
+        }
+        let raw = read_active_orders(self, account).await?;
+        let last = inventory(&raw)?;
+        let end = now();
+        anyhow::ensure!(
+            first.keys().eq(last.keys())
+                && start <= first_at
+                && first_at <= end
+                && end.as_u64() - start.as_u64() <= max_age_ns,
+            "stale or changed order inventory"
+        );
+
+        for order in &confirmed {
+            let item = &verified[&order.instrument];
+            let terms = book.resolve(order.instrument, end, end)?;
+            anyhow::ensure!(
+                *order
+                    == ActiveLimit::decode(
+                        last[order.venue.as_str()],
+                        item,
+                        terms,
+                        true,
+                        end,
+                        journal
+                    )?,
+                "active order list changed"
+            );
+        }
+        Ok(confirmed
+            .into_iter()
+            .map(|order| order.report(account_id, end))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> Value {
+        json!({
+            "orderId":"venue-1","orderRequestId":"request-1","instrumentUid":"uid",
+            "orderDate":"1970-01-01T00:00:00.000000012Z",
+            "timeInForce":"TIME_IN_FORCE_DAY","orderType":"ORDER_TYPE_LIMIT",
+            "direction":"ORDER_DIRECTION_SELL","lotsRequested":"2","lotsExecuted":"0",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "initialSecurityPrice":{"currency":"rub","units":"1","nano":250_000_000}
+        })
+    }
+
+    #[rstest::rstest]
+    fn active_contract_reports_match_units_and_currency(
+        #[values(true, false)] future: bool,
+        #[values(true, false)] partial: bool,
+    ) {
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+        let mut list = row.clone();
+        list.as_object_mut().unwrap().remove("timeInForce");
+
+        if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+            list["initialSecurityPrice"]["units"] = json!("31");
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+        }
+
+        if partial {
+            for wire in [&mut row, &mut list] {
+                wire["lotsExecuted"] = json!("1");
+                wire["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+            }
+        }
+        let decode =
+            |row: &Value, listed| ActiveLimit::decode(row, &item, &terms, listed, 16.into(), None);
+        let limit = decode(&row, false).unwrap();
+        assert_eq!(decode(&list, true).unwrap(), limit);
+        assert!(decode(&list, false).is_err());
+        let account = Environment::Production.account_id("account").unwrap();
+        let report = limit.report(account, 17.into());
+        assert_eq!(report.quantity.as_decimal(), Decimal::from(20));
+        assert_eq!(
+            report.filled_qty.as_decimal(),
+            Decimal::from(if partial { 10 } else { 0 })
+        );
+        assert_eq!(report.price.unwrap().as_decimal(), Decimal::new(125, 2));
+        assert_eq!(
+            report.order_status,
+            if partial {
+                OrderStatus::PartiallyFilled
+            } else {
+                OrderStatus::Accepted
+            }
+        );
+        assert_eq!(report.ts_accepted, UnixNanos::from(12_u64));
+        assert_eq!(report.time_in_force, TimeInForce::Day);
+        list["initialSecurityPrice"]["nano"] = json!(250_000_001);
+        assert!(decode(&list, true).is_err());
+    }
+
+    #[rstest::rstest]
+    fn active_contract_without_tif_requires_matching_durable_intent() {
+        use crate::orders::PreparedOrder;
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let id = nautilus_core::UUID4::new();
+        let client = ClientOrderId::from("native");
+        let order = PreparedOrder::prepare(
+            "account",
+            id,
+            client,
+            &item,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(125, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orders");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order).unwrap();
+        drop(journal);
+        let journal = OrderJournal::read_scoped(&path, "account", None).unwrap();
+        let mut row = state();
+        row.as_object_mut().unwrap().remove("timeInForce");
+        row["direction"] = json!("ORDER_DIRECTION_BUY");
+        row["orderRequestId"] = json!(id.to_string());
+        let decode =
+            |row: &Value| ActiveLimit::decode(row, &item, &terms, false, 16.into(), Some(&journal));
+        assert_eq!(decode(&row).unwrap().request, client);
+        for (field, value) in [
+            (
+                "orderRequestId",
+                json!(nautilus_core::UUID4::new().to_string()),
+            ),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_OR_KILL")),
+            ("lotsRequested", json!("1")),
+            ("direction", json!("ORDER_DIRECTION_SELL")),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"rub","units":"2"}),
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(decode(&changed).is_err(), "{field}");
+        }
+        assert!(journal.latest(id).is_none());
+    }
+
+    #[rstest::rstest]
+    fn active_contract_reports_require_unambiguous_broker_evidence() {
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let decode = |row: &Value| ActiveLimit::decode(row, &item, &terms, false, 16.into(), None);
+
+        for (field, value) in [
+            ("orderId", json!("")),
+            ("orderRequestId", json!(" x")),
+            ("timeInForce", json!("TIME_IN_FORCE_UNSPECIFIED")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+            ("orderDate", json!("1970-01-01T00:00:00.000000017Z")),
+            ("lotsExecuted", json!("1")),
+            ("lotsRequested", json!("0")),
+            ("lotsRequested", json!(i64::MAX)),
+            ("instrumentUid", json!("other")),
+            ("direction", json!("")),
+            ("orderType", json!("ORDER_TYPE_MARKET")),
+            (
+                "initialSecurityPrice",
+                json!({"currency":"usd","units":"1"}),
+            ),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_CANCELLED"),
+            ),
+        ] {
+            let mut changed = state();
+            changed[field] = value;
+            assert!(decode(&changed).is_err(), "{field}");
+        }
+        let mut second = state();
+        second["orderId"] = json!("venue-2");
+        assert!(inventory(&json!({"orders":[state(),second]})).is_err());
+        second["orderRequestId"] = json!("request-2");
+        assert_eq!(
+            inventory(&json!({"orders":[second,state()]}))
+                .unwrap()
+                .len(),
+            2
+        );
+        second["orderId"] = json!("venue-1");
+        assert!(inventory(&json!({"orders":[state(),second]})).is_err());
+        assert!(inventory(&json!({})).is_err());
+    }
+}

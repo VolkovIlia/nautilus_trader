@@ -2195,6 +2195,43 @@ async def test_derivative_preview_validates_batch_before_io(environment: str) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["production", "sandbox"])
+async def test_active_derivative_order_reports_validate_budget_and_family(environment: str) -> None:
+    """
+    Reject unrelated listings and invalid observation budgets before broker I/O.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="invalid active order age"):
+            await client.active_derivative_order_reports(shares, "account", max_age_ns=age)
+    with pytest.raises(RuntimeError, match="expected derivatives"):
+        await client.active_derivative_order_reports(shares, "account")
+
+
+@pytest.mark.asyncio
+async def test_active_derivative_reports_reject_foreign_journal(tmp_path: Path) -> None:
+    """
+    Reject mismatched environments and accounts without changing the order journal.
+    """
+    path = tmp_path / "orders.jsonl"
+    TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]").create_journal()
+    journal = TBankOrderJournal(path, "demo")
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["option", _premium_option_listing()]]),
+        100,
+    )
+    original = path.read_bytes()
+
+    for environment, account in [("sandbox", "other"), ("production", "demo")]:
+        client = TBankHistoryClient(environment, "test-token")
+        with pytest.raises(RuntimeError, match="journal account or environment mismatch"):
+            await client.active_derivative_order_reports(provider, account, journal=journal)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

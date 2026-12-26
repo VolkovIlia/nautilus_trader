@@ -1499,6 +1499,43 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Confirm active derivative limits against two broker lists and individual states.
+    /// No stops, inferred fills or trading permissions are included.
+    #[pyo3(signature = (provider, account, *, journal=None, max_age_ns=30_000_000_000))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.OrderStatusReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn active_derivative_order_reports<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        journal: Option<Py<PyTBankOrderJournal>>,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let retained = journal
+                .map(|journal| {
+                    let reader = journal.get();
+                    OrderJournal::read_scoped(
+                        &reader.path,
+                        &reader.account,
+                        reader.production_instrument,
+                    )
+                })
+                .transpose()
+                .map_err(to_pyruntime_err)?;
+            client
+                .active_derivative_order_reports(
+                    &account,
+                    &provider.get().universe,
+                    max_age_ns,
+                    retained.as_ref(),
+                )
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Estimate distinct futures and option limits against one free RUB balance.
     /// Sale proceeds and collateral releases are excluded. This does not reserve funds.
     #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000))]

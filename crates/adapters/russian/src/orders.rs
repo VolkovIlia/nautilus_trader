@@ -474,6 +474,30 @@ impl FuturesTick {
     }
 }
 
+// Active order reports have no locally prepared intent. GetOrders can
+// quote a future in RUB while GetOrderState is explicitly requested in points.
+pub(crate) fn derivative_limit_price(
+    mut wire: Value,
+    terms: &DatedTerms,
+    future: bool,
+    listed: bool,
+) -> anyhow::Result<Decimal> {
+    if future && listed {
+        FuturesTick::from_terms(terms)?.normalize_list_price(&mut wire)?;
+    }
+    let money: WireMoney = serde_json::from_value(wire)?;
+    let value = money.value.decimal()?;
+    anyhow::ensure!(
+        money
+            .currency
+            .eq_ignore_ascii_case(if future { "pt." } else { "rub" })
+            && (future || value > Decimal::ZERO),
+        "invalid derivative limit currency or premium"
+    );
+    ratio(value, terms.money.price_increment, 0)?;
+    Ok(value)
+}
+
 /// Immutable trigger terms survive resizing and conversion to a market order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BracketExit {

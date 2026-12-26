@@ -518,7 +518,10 @@ async fn query_active_requests(
     decode_active_requests(&raw, journal, get_atomic_clock_realtime().get_time_ns())
 }
 
-async fn read_active_orders(client: &TBankClient, account: &str) -> anyhow::Result<Value> {
+pub(crate) async fn read_active_orders(
+    client: &TBankClient,
+    account: &str,
+) -> anyhow::Result<Value> {
     let (service, method) = match client.environment() {
         crate::tbank::Environment::Sandbox => ("SandboxService", "GetSandboxOrders"),
         crate::tbank::Environment::Production => ("OrdersService", "GetOrders"),

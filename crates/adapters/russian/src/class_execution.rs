@@ -2313,6 +2313,23 @@ impl ExecutionClient for ClassExecutionClient {
 
         if self.observes_production_derivative() {
             let owner = self.owner()?.lock().await;
+            if owner.journal().opening_order(cmd)?.is_none() {
+                let active = self
+                    .scope
+                    .active_observer_reports(&self.client, &owner)
+                    .await?;
+                let report = active
+                    .into_iter()
+                    .find(|row| {
+                        cmd.instrument_id.is_none_or(|id| id == row.instrument_id)
+                            && cmd
+                                .client_order_id
+                                .is_none_or(|id| Some(id) == row.client_order_id)
+                            && cmd.venue_order_id.is_none_or(|id| id == row.venue_order_id)
+                    })
+                    .context("order absent from opening and active derivative inventory")?;
+                return Ok(Some(report));
+            }
             let retained = self.get_account().and_then(|account| account.last_event());
             return Ok(self
                 .scope
@@ -2355,6 +2372,20 @@ impl ExecutionClient for ClassExecutionClient {
         if self.client.environment() == Environment::Production {
             if cmd.open_only {
                 reports::validate_order_query(cmd)?;
+
+                if self.observes_production_derivative() {
+                    let mut owner = self.owner()?.lock().await;
+                    let mut active = self
+                        .scope
+                        .active_observer_reports(&self.client, &owner)
+                        .await?;
+
+                    if active.is_empty() {
+                        self.cut_with_owner(&mut owner).await?;
+                    }
+                    active.retain(|row| cmd.instrument_id.is_none_or(|id| row.instrument_id == id));
+                    return Ok(active);
+                }
                 self.cut().await?;
                 return Ok(Vec::new());
             }
