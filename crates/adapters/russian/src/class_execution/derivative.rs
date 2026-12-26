@@ -1877,6 +1877,182 @@ mod tests {
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
 
     #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    #[tokio::test]
+    async fn observer_day_query_waits_for_a_new_native_poll(#[case] family: InstrumentFamily) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            instruments::InstrumentAny,
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        let (mut item, dated) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        let instrument = dated.instrument;
+        let dir = tempfile::tempdir().unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".into(),
+                journal_path: dir.path().join("production.jsonl"),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            terms: vec![dated],
+            max_age_ns: 30_000_000_000,
+            instrument,
+            additional_instruments: Vec::new(),
+        };
+        config.create_journal().unwrap();
+        let id = ClientOrderId::from("ACK-1");
+        let venue = VenueOrderId::from("DAY-1");
+        let account = Environment::Production.account_id("account").unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .price(Price::from("1.00"))
+            .quantity(Quantity::from(1))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let mut init = order.init_event().clone();
+        init.reconciliation = true;
+        let trader = init.trader_id;
+        let strategy = init.strategy_id;
+        let accepted = OrderAccepted::new(
+            trader,
+            strategy,
+            instrument,
+            id,
+            venue,
+            account,
+            UUID4::new(),
+            12.into(),
+            15.into(),
+            true,
+        );
+        let order = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(init),
+            OrderEventAny::Accepted(accepted),
+        ])
+        .unwrap();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let contract = match family {
+            InstrumentFamily::Future => {
+                InstrumentAny::FuturesContract(super::super::tests::replay_future(instrument))
+            }
+            InstrumentFamily::Option => {
+                InstrumentAny::OptionContract(super::super::tests::replay_option(instrument))
+            }
+            _ => unreachable!(),
+        };
+        cache.borrow_mut().add_instrument(contract).unwrap();
+        let client_id = ClientId::from("TBANK");
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client_id), false)
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&id, &venue, false)
+            .unwrap();
+        let mut client = ClassExecutionClient::new(
+            client_id,
+            trader,
+            CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::ProductionDerivative(&config),
+        )
+        .unwrap();
+        let mut query = QueryOrder::new(
+            trader,
+            None,
+            strategy,
+            instrument,
+            id,
+            None,
+            UUID4::new(),
+            16.into(),
+            None,
+            None,
+        );
+        assert!(client.query_order(query.clone()).is_err());
+        client.connected = true;
+        assert!(client.query_order(query.clone()).is_err());
+        assert!(
+            client
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let poll = client.lifecycle_poll(EventSender::from(tx)).unwrap();
+        query.venue_order_id = Some(VenueOrderId::from("OTHER"));
+        assert!(client.query_order(query.clone()).is_err());
+        assert!(client.day_queries.borrow().0.is_empty());
+        query.venue_order_id = None;
+        client.query_order(query.clone()).unwrap();
+        query.venue_order_id = Some(venue);
+        client.query_order(query.clone()).unwrap();
+        let dispatched = client.day_queries.take();
+        assert_eq!(dispatched.0.len(), 1);
+        let mut report = OrderStatusReport::new(
+            account,
+            instrument,
+            Some(id),
+            venue,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Accepted,
+            Quantity::from(1),
+            Quantity::from(0),
+            12.into(),
+            clock(),
+            clock(),
+            None,
+        );
+        report.price = Some(Price::from("1.00"));
+        let answer = |queries| {
+            let prior = crate::provider::ReconciledDays::capture_owned(
+                &cache.borrow(),
+                trader,
+                client_id,
+                account,
+            )
+            .unwrap();
+            let (tx, reply) = tokio::sync::oneshot::channel();
+            *poll.pending.borrow_mut() = Some((ClassAdmission::Ready, queries, reply));
+            tx.send(Ok(LifecycleUpdate::Orders(prior, vec![report.clone()])))
+                .ok()
+                .unwrap();
+            poll.tick().unwrap();
+        };
+        answer(DayQueries::default());
+        assert!(rx.try_recv().is_err());
+        assert!(!client.day_queries.borrow().selects(&report));
+        client.query_order(query.clone()).unwrap();
+        assert!(client.day_queries.borrow().selects(&report));
+        answer(dispatched);
+        let ExecutionEvent::Report(ExecutionReport::Order(actual)) = rx.try_recv().unwrap() else {
+            panic!("expected an order status report");
+        };
+        assert_eq!(*actual, report);
+        assert!(rx.try_recv().is_err());
+        assert!(client.day_queries.borrow().selects(&report));
+        report.venue_order_id = VenueOrderId::from("REPLACED");
+        assert!(!client.day_queries.borrow().selects(&report));
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&id, &report.venue_order_id, true)
+            .unwrap();
+        assert!(client.query_order(query).is_err());
+        assert!(client.queries.0.borrow().is_empty());
+    }
+
+    #[rstest::rstest]
     fn observer_reports_reject_conflicting_native_routes() {
         let mut cache = Cache::default();
         let request = ClientOrderId::from("ACK-1");

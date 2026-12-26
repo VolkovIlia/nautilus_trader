@@ -145,6 +145,7 @@ pub(crate) struct ClassExecutionClient {
     interrupted_releases: crate::recovery::InterruptedReleases,
     admission: Arc<ClassGate>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
+    day_queries: Rc<RefCell<DayQueries>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
 }
 
@@ -622,6 +623,7 @@ impl ClassExecutionClient {
             interrupted_releases: crate::recovery::InterruptedReleases::default(),
             admission: Arc::default(),
             requested_at: Rc::default(),
+            day_queries: Rc::default(),
         })
     }
 
@@ -800,9 +802,8 @@ impl ClassExecutionClient {
         format!("tbank-lifecycle-{}", self.id)
     }
 
-    fn install_lifecycle_poll(&self) -> anyhow::Result<()> {
-        self.requested_at.set(None);
-        let poll = LifecyclePoll {
+    fn lifecycle_poll(&self, sender: EventSender<ExecutionEvent>) -> anyhow::Result<LifecyclePoll> {
+        Ok(LifecyclePoll {
             cache: self.cache.clone(),
             owner: Arc::downgrade(self.owner()?),
             client: self.client.clone(),
@@ -813,14 +814,22 @@ impl ClassExecutionClient {
             admission: Arc::clone(&self.admission),
             commands: Arc::clone(&self.commands),
             requested_at: Rc::clone(&self.requested_at),
+            day_queries: Rc::clone(&self.day_queries),
             bond_reference: Arc::clone(&self.bond_reference),
             list_sync: self.list_sync.clone(),
             amendment_sync: self.amendment_sync.clone(),
             spawner: self.tasks.spawner()?,
-            sender: try_get_exec_event_sender().context("missing execution sender")?,
+            sender,
             next: Cell::new(0),
             pending: RefCell::new(None),
-        };
+        })
+    }
+
+    fn install_lifecycle_poll(&self) -> anyhow::Result<()> {
+        self.requested_at.set(None);
+        self.day_queries.take();
+        let poll =
+            self.lifecycle_poll(try_get_exec_event_sender().context("missing execution sender")?)?;
         let callback = Rc::new(move |_| {
             if let Err(e) = poll.tick() {
                 log::debug!("T-Bank lifecycle refresh deferred: {e:#}");
@@ -1550,8 +1559,39 @@ enum LifecycleUpdate {
     Orders(crate::provider::ReconciledDays, Vec<OrderStatusReport>),
 }
 
+// A strategy can probe a reconciled DAY even though the observer has
+// no local submission journal entry. Bind each probe to the next read.
+#[derive(Debug, Default)]
+struct DayQueries(HashMap<ClientOrderId, VenueOrderId>);
+
+impl DayQueries {
+    fn request(&mut self, cmd: &QueryOrder, order: &OrderAny) -> anyhow::Result<()> {
+        let venue = order
+            .venue_order_id()
+            .context("missing observed DAY venue")?;
+        anyhow::ensure!(
+            order.status() == OrderStatus::Accepted
+                && cmd.venue_order_id.is_none_or(|id| id == venue)
+                && self
+                    .0
+                    .get(&cmd.client_order_id)
+                    .is_none_or(|id| *id == venue),
+            "unexpected observer DAY query target"
+        );
+        self.0.insert(cmd.client_order_id, venue);
+        Ok(())
+    }
+
+    fn selects(&self, report: &OrderStatusReport) -> bool {
+        report
+            .client_order_id
+            .is_some_and(|id| self.0.get(&id) == Some(&report.venue_order_id))
+    }
+}
+
 type PendingLifecycleCut = (
     ClassAdmission,
+    DayQueries,
     tokio::sync::oneshot::Receiver<anyhow::Result<LifecycleUpdate>>,
 );
 
@@ -1566,6 +1606,7 @@ struct LifecyclePoll {
     admission: Arc<ClassGate>,
     commands: Arc<tokio::sync::Mutex<()>>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
+    day_queries: Rc<RefCell<DayQueries>>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     list_sync: submission::ListSync,
     amendment_sync: amendment::AmendmentSync,
@@ -1618,7 +1659,7 @@ impl LifecyclePoll {
             return Ok(());
         }
         let mut pending = self.pending.borrow_mut();
-        if let Some((started, receiver)) = pending.as_mut() {
+        if let Some((started, queries, receiver)) = pending.as_mut() {
             if *started != admission {
                 *pending = None;
                 self.next.set(0);
@@ -1629,11 +1670,12 @@ impl LifecyclePoll {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => return Ok(()),
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => *pending = None,
                 Ok(result) => {
+                    let queries = std::mem::take(queries);
                     *pending = None;
                     return match result? {
-                        LifecycleUpdate::Account(cut) => self.publish(&cut, admission),
+                        LifecycleUpdate::Account(cut) => self.publish(&cut, admission, &queries),
                         LifecycleUpdate::Orders(prior, reports) => {
-                            self.publish_limits(&prior, reports)
+                            self.publish_limits(&prior, reports, &queries)
                         }
                     };
                 }
@@ -1644,6 +1686,7 @@ impl LifecyclePoll {
         if admission == ClassAdmission::Ready
             && now < self.next.get()
             && self.requested_at.get().is_none()
+            && self.day_queries.borrow().0.is_empty()
         {
             return Ok(());
         }
@@ -1674,6 +1717,7 @@ impl LifecyclePoll {
         } else {
             None
         };
+        let probing = !self.day_queries.borrow().0.is_empty();
         let (send_cut, receive_cut) = tokio::sync::oneshot::channel();
         let client = self.client.clone();
         let mut scope = self.scope.clone();
@@ -1693,7 +1737,13 @@ impl LifecyclePoll {
                         scope.verified = scope.verified.refreshed(&client, &scope.book).await?;
                         retain_bond_reference(&bond_reference, &scope.verified)?;
                     }
-                    let mut owner = owner.try_lock().context("sandbox order lane busy")?;
+                    let mut owner = if probing {
+                        tokio::time::timeout(Duration::from_nanos(scope.max_age_ns), owner.lock())
+                            .await
+                            .context("observer DAY query timed out waiting for broker access")?
+                    } else {
+                        owner.try_lock().context("sandbox order lane busy")?
+                    };
 
                     if let Some(prior) = observer {
                         // A quiet account still needs its normal wallet cut.
@@ -1736,7 +1786,8 @@ impl LifecyclePoll {
                 .await;
                 let _ = send_cut.send(result);
             })?;
-        *pending = Some((admission, receive_cut));
+        // Requests arriving after dispatch stay queued for the next broker read.
+        *pending = Some((admission, self.day_queries.take(), receive_cut));
         Ok(())
     }
 
@@ -1744,6 +1795,7 @@ impl LifecyclePoll {
         &self,
         prior: &crate::provider::ReconciledDays,
         reports: Vec<OrderStatusReport>,
+        queries: &DayQueries,
     ) -> anyhow::Result<()> {
         let _command = reserve_command(&self.commands)?;
         let cache = self.cache.try_borrow()?;
@@ -1773,7 +1825,7 @@ impl LifecyclePoll {
                 "stale or out-of-scope external DAY report"
             );
 
-            if prior.should_publish(&cache, &report)? {
+            if prior.should_publish(&cache, &report)? || queries.selects(&report) {
                 canceled |= report.order_status == OrderStatus::Canceled;
                 events.push(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
                     report,
@@ -1793,7 +1845,12 @@ impl LifecyclePoll {
         Ok(())
     }
 
-    fn publish(&self, cut: &ClassCut, admission: ClassAdmission) -> anyhow::Result<()> {
+    fn publish(
+        &self,
+        cut: &ClassCut,
+        admission: ClassAdmission,
+        queries: &DayQueries,
+    ) -> anyhow::Result<()> {
         let requested =
             cut.answers_query(self.requested_at.get(), clock(), self.scope.max_age_ns)?;
         // Never allow an older read to undo a later cancellation or a shutdown.
@@ -1966,6 +2023,14 @@ impl LifecyclePoll {
                 self.next.set(0);
                 return Ok(());
             }
+        }
+        // A fully covered working purchase takes the wallet path. Return
+        // only explicitly requested acceptances after native validation.
+        for report in cut.orders.iter().filter(|row| queries.selects(row)) {
+            send(
+                &self.sender,
+                ExecutionEvent::Report(ExecutionReport::Order(Box::new(report.clone()))),
+            )?;
         }
         let state = cut.account_state(self.account, &self.scope);
 
@@ -2878,6 +2943,22 @@ impl ExecutionClient for ClassExecutionClient {
                 && cache.client_id(&cmd.client_order_id) == Some(&self.id),
             "class query cache identity mismatch"
         );
+
+        if self.observes_production_derivative() {
+            self.check_report_scope(Some(cmd.instrument_id))?;
+            anyhow::ensure!(
+                self.admission.state() == ClassAdmission::Ready
+                    && cached.account_id() == Some(self.account),
+                "observer DAY query unavailable"
+            );
+            crate::provider::ReconciledDays::capture_owned(
+                &cache,
+                self.trader,
+                self.id,
+                self.account,
+            )?;
+            return self.day_queries.borrow_mut().request(&cmd, &cached);
+        }
 
         if self
             .submissions

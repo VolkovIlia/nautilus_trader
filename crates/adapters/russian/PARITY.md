@@ -422,6 +422,15 @@ and quantity. Only an unchanged pair of reconciliation events
 again after the broker reads. A local intent or a contradictory broker
 instruction cannot confirm DAY.
 
+A strategy can use the standard `QueryOrder` command for a working
+reconciled DAY limit. The observer verifies the strategy, execution
+client, account and current venue mapping, then requests a fresh read
+on the lifecycle timer. Identical probes before dispatch share one
+response. A probe received during a broker read waits for the following
+read. An unchanged acceptance is reported only when requested. A
+confirmed cancellation still produces one report. Closed orders remain
+available through historical status queries.
+
 When a reconciled DAY limit disappears from both active lists, the
 observer requires two matching confirmations of cancellation by exchange
 ID and order date. Both states must match the original acceptance, show
