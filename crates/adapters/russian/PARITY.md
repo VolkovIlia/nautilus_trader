@@ -4636,6 +4636,22 @@ Cancellations of accepted orders can queue behind a running worker and
 are verified again under the broker lock. Sales, shorts, lists,
 amendments and linked orders are disabled in this mode.
 
+To use both instructions on one multi-contract sandbox client, select
+`guarded.with_derivative_day_and_ioc()` in Rust or Python. The strategy
+uses the ordinary limit order time in force. This mode permits standalone
+IOC limits and DAY purchases with cancellation. It requires the same
+profile and exchange session checks. The single-mode configurations
+remain exclusive.
+
+In one callback, send IOC limits on distinct contracts first. The client
+waits for the terminal native state of each IOC before dispatching the next
+order. DAY purchases can follow on other contracts. A DAY order cannot be
+followed by an IOC in the same queue. Before sending another IOC, wait for
+all outstanding DAY orders to fill or be confirmed canceled. Each request
+retains its own deadline. The gross debit cap applies across the queue.
+Preview the two instruction types separately with `preview_derivative_ioc`
+and `preview_derivative_day`. The client rechecks funding at dispatch.
+
 When a sandbox derivative DAY limit is canceled without fills, the
 client checks the original limit against the broker state, including the
 price unit and dated contract terms. It requires an empty trade list and

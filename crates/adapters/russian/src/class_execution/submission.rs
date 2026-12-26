@@ -405,8 +405,12 @@ impl SubmissionQueue {
                 && cmd.order_init.order_side == OrderSide::Buy,
             "expected sandbox derivative DAY purchase"
         );
+        let instrument = cmd.instrument_id;
         self.enqueue_if(cmd, true, |prior| {
+            // Only the combined writer can retain both instructions. The
+            // queue waits for terminal IOC state before a DAY purchase.
             prior.tif == TimeInForce::Day && prior.side == OrderSide::Buy
+                || prior.tif == TimeInForce::Ioc && prior.instrument != instrument
         })
     }
 
@@ -534,7 +538,18 @@ impl ClassExecutionClient {
             "production delivery lists disabled"
         );
 
-        if self.derivative_mode == DerivativeMode::Ioc {
+        let mode = match self.derivative_mode {
+            DerivativeMode::DayAndIoc => {
+                match commands.first().map(|cmd| cmd.order_init.time_in_force) {
+                    Some(TimeInForce::Day) => DerivativeMode::Day,
+                    Some(TimeInForce::Ioc) => DerivativeMode::Ioc,
+                    _ => anyhow::bail!("expected sandbox derivative DAY or IOC"),
+                }
+            }
+            other => other,
+        };
+
+        if mode == DerivativeMode::Ioc {
             use nautilus_model::enums::OrderType;
             anyhow::ensure!(
                 !list
@@ -546,7 +561,7 @@ impl ClassExecutionClient {
             );
         }
 
-        if self.derivative_mode == DerivativeMode::Day {
+        if mode == DerivativeMode::Day {
             anyhow::ensure!(
                 !list
                     && commands.len() == 1
@@ -571,10 +586,8 @@ impl ClassExecutionClient {
         self.interrupted_releases
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
-        let derivative_target = if matches!(
-            self.derivative_mode,
-            DerivativeMode::Ioc | DerivativeMode::Day
-        ) && (cmd.position_id.is_some() || cmd.order_init.reduce_only)
+        let derivative_target = if matches!(mode, DerivativeMode::Ioc | DerivativeMode::Day)
+            && (cmd.position_id.is_some() || cmd.order_init.reduce_only)
         {
             Some(DerivativeTarget::resolve(
                 &cache,
@@ -595,7 +608,7 @@ impl ClassExecutionClient {
                 && cmd.order_init.trigger_instrument_id.is_none()
                 && check_waiting(&cache, self.id, cmd).is_ok();
 
-        if self.derivative_mode == DerivativeMode::Day {
+        if mode == DerivativeMode::Day {
             anyhow::ensure!(
                 independent,
                 "sandbox DAY requires an independent unlinked purchase"
@@ -607,10 +620,10 @@ impl ClassExecutionClient {
             let cmd = Arc::new(cmd.clone());
             let mut submissions = self.submissions.borrow_mut();
 
-            if self.derivative_mode == DerivativeMode::Ioc {
+            if mode == DerivativeMode::Ioc {
                 self.submission_queue
                     .enqueue_derivative(self.client.environment(), Arc::clone(&cmd))?;
-            } else if self.derivative_mode == DerivativeMode::Day {
+            } else if mode == DerivativeMode::Day {
                 self.submission_queue
                     .enqueue_derivative_day(self.client.environment(), Arc::clone(&cmd))?;
             } else {
@@ -623,6 +636,10 @@ impl ClassExecutionClient {
         let command = command?;
         let original = (!list && !independent).then(|| Arc::new(cmd.clone()));
         let mut snapshot = Snapshot::capture(&cache, self.id, self.account, cmd)?;
+        anyhow::ensure!(
+            mode != DerivativeMode::Ioc || snapshot.peers.is_empty(),
+            "working order during derivative IOC"
+        );
         let (release_id, entry, command_at) = if list {
             (None, None, cmd.ts_init)
         } else if let Some(target) = derivative_target {
@@ -697,7 +714,7 @@ impl ClassExecutionClient {
         // An accepted DAY order may need cancellation while the worker is
         // still handling the next purchase. Only cancellations share this
         // permit. The owner lock serializes broker requests and journal reads.
-        if list || self.derivative_mode == DerivativeMode::Day {
+        if list || self.derivative_mode.allows_day() {
             self.cancellations.share_list(&command);
         }
         let (waiting, active) = if independent {
@@ -2442,11 +2459,19 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::ioc(TimeInForce::Ioc, TimeInForce::Ioc, DerivativeMode::Ioc)]
+    #[case::day(TimeInForce::Day, TimeInForce::Day, DerivativeMode::Day)]
+    #[case::both_ioc(TimeInForce::Ioc, TimeInForce::Ioc, DerivativeMode::DayAndIoc)]
+    #[case::both_day(TimeInForce::Day, TimeInForce::Day, DerivativeMode::DayAndIoc)]
+    #[case::ioc_then_day(TimeInForce::Ioc, TimeInForce::Day, DerivativeMode::DayAndIoc)]
+    #[case::day_then_ioc(TimeInForce::Day, TimeInForce::Ioc, DerivativeMode::DayAndIoc)]
     #[tokio::test]
     async fn contract_queue_waits_for_terminal_ioc_or_working_day(
         #[values(false, true)] cancel_waiting: bool,
         #[values(false, true)] explicit: bool,
-        #[values(TimeInForce::Ioc, TimeInForce::Day)] tif: TimeInForce,
+        #[case] tif: TimeInForce,
+        #[case] next_tif: TimeInForce,
+        #[case] mode: DerivativeMode,
     ) {
         let (_dir, adapter, cache, _, mut config) =
             fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
@@ -2469,10 +2494,10 @@ mod tests {
         config.reconciliation.instruments.push(option);
         config.terms.push(dated);
         config.max_age_ns = 30_000_000_000;
-        let (mode, first_side) = if tif == TimeInForce::Ioc {
-            (DerivativeMode::Ioc, OrderSide::Sell)
+        let first_side = if tif == TimeInForce::Ioc {
+            OrderSide::Sell
         } else {
-            (DerivativeMode::Day, OrderSide::Buy)
+            OrderSide::Buy
         };
         let prior = delivery_order(
             &mut cache.borrow_mut(),
@@ -2480,9 +2505,14 @@ mod tests {
             tif,
             first_side,
         );
-        let mut next = delivery_order(&mut cache.borrow_mut(), "OPT.MOEX", tif, OrderSide::Buy)
-            .as_ref()
-            .clone();
+        let mut next = delivery_order(
+            &mut cache.borrow_mut(),
+            "OPT.MOEX",
+            next_tif,
+            OrderSide::Buy,
+        )
+        .as_ref()
+        .clone();
 
         if explicit {
             set_netting_target(&mut cache.borrow_mut(), &mut next);
@@ -2520,6 +2550,12 @@ mod tests {
         // A broker task may hold the owner across an await. Both queue
         // receipts must still be durable before submit_order returns.
         let owner = adapter.owner().unwrap().try_lock().unwrap();
+        if tif == TimeInForce::Day && next_tif == TimeInForce::Ioc {
+            assert!(adapter.submit_order(next).is_err());
+            assert_eq!(owner.journal().undispatched_queue().unwrap().len(), 1);
+            assert!(next_order(&waiting, true).unwrap().is_none());
+            return;
+        }
         adapter.submit_order(next.clone()).unwrap();
         assert!(adapter.submit_order(next).is_err());
         let receipts = owner.journal().undispatched_queue().unwrap();
@@ -2618,6 +2654,26 @@ mod tests {
                 .requests()
                 .is_empty()
         );
+
+        if cancel_waiting {
+            let trader = adapter.trader;
+            drop(adapter);
+            let reopened =
+                OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
+            let pending = reopened.undispatched_queue().unwrap();
+            assert_eq!(pending.len(), 2);
+            for receipt in pending {
+                receipt
+                    .verify_native(
+                        &cache.borrow(),
+                        client,
+                        trader,
+                        &config.reconciliation.instruments,
+                    )
+                    .unwrap();
+            }
+            assert!(reopened.pending().is_empty());
+        }
     }
 
     #[rstest::rstest]

@@ -1255,7 +1255,7 @@ impl ClassScope {
             !multiple
                 || active.is_empty()
                 || owner.derivative_risk.is_none()
-                || owner.derivative_day,
+                || owner.derivative_mode.allows_day(),
             "working derivative orders require recovery or DAY mode"
         );
         let (mut reservation, reserved_orders) =

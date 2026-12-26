@@ -636,7 +636,7 @@ impl ClassExecutionClient {
             || self.scope.multiple_contracts()
                 && !matches!(
                     self.derivative_mode,
-                    DerivativeMode::Ioc | DerivativeMode::Day
+                    DerivativeMode::Ioc | DerivativeMode::Day | DerivativeMode::DayAndIoc
                 )
             || self.client.environment() == Environment::Production && !self.delivery_enabled
     }
@@ -648,7 +648,7 @@ impl ClassExecutionClient {
     ) -> bool {
         self.client.environment() == Environment::Sandbox
             && !self.submission_disabled()
-            && self.derivative_mode == DerivativeMode::Day
+            && self.derivative_mode.allows_day()
             && self.scope.multiple_contracts()
             && self
                 .scope
@@ -697,12 +697,14 @@ impl ClassExecutionClient {
             "invalid sandbox derivative order policy"
         );
 
-        if matches!(derivative_mode, DerivativeMode::Ioc | DerivativeMode::Day) {
-            let kind = if derivative_mode == DerivativeMode::Day {
-                QueueKind::DerivativeDay
-            } else {
-                QueueKind::DerivativeIoc
-            };
+        let kind = match derivative_mode {
+            DerivativeMode::Day => Some(QueueKind::DerivativeDay),
+            DerivativeMode::Ioc => Some(QueueKind::DerivativeIoc),
+            DerivativeMode::DayAndIoc => Some(QueueKind::DerivativeDayAndIoc),
+            DerivativeMode::Standard | DerivativeMode::CancelOnly => None,
+        };
+
+        if let Some(kind) = kind {
             let writer = self
                 .owner()?
                 .try_lock()?
@@ -714,17 +716,14 @@ impl ClassExecutionClient {
         self.list_age_ns = list_age_ns;
         self.scope.max_short_lots = limit;
         // A cancellation profile scopes commands without enabling new exposure.
-        if matches!(
-            derivative_mode,
-            DerivativeMode::CancelOnly | DerivativeMode::Day
-        ) {
+        if derivative_mode == DerivativeMode::CancelOnly || derivative_mode.allows_day() {
             self.derivative_cancel_profile =
                 derivative_risk.as_ref().map(|risk| risk.profile.clone());
         }
         {
             let mut owner = self.owner()?.try_lock()?;
             owner.require_exchange_session = require_exchange_session;
-            owner.derivative_day = derivative_mode == DerivativeMode::Day;
+            owner.derivative_mode = derivative_mode;
             owner.derivative_risk =
                 derivative_risk.filter(|_| derivative_mode != DerivativeMode::CancelOnly);
         }
@@ -3664,15 +3663,24 @@ async fn verify_class_funding(
         risk.validate(order.account(), strategy, scope.instruments(), clock())?;
     }
 
-    if owner.derivative_day {
+    if owner.derivative_mode.allows_day() {
         anyhow::ensure!(
             client.environment() == Environment::Sandbox
                 && scope.multiple_contracts()
                 && tail.is_empty()
                 && replacing.is_none(),
-            "invalid derivative DAY admission"
+            "invalid sandbox derivative DAY admission"
         );
-        return scope.day_funding(client, owner, order, cut, strategy).await;
+
+        if order.instruction() == OrderInstruction::LimitDay {
+            return scope.day_funding(client, owner, order, cut, strategy).await;
+        }
+        anyhow::ensure!(
+            owner.derivative_mode == DerivativeMode::DayAndIoc
+                && order.instruction() == OrderInstruction::LimitIoc
+                && journal.pending().is_empty(),
+            "standalone IOC requires explicit permission and no working derivative orders"
+        );
     }
     let margin_per_lot = if order.opens_short() {
         Some(live_instruments::futures_margin(client, verified).await?.1)

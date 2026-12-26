@@ -1045,6 +1045,7 @@ pub(crate) struct QueueWriter {
 pub(crate) enum QueueKind {
     DerivativeIoc,
     DerivativeDay,
+    DerivativeDayAndIoc,
     SandboxDelivery,
     ProductionDelivery(crate::execution_client::DeliveryPolicy),
 }
@@ -1069,14 +1070,20 @@ impl QueueWriter {
             "queued command differs from native initialization"
         );
         let permitted = match self.kind {
-            QueueKind::DerivativeIoc => {
-                instruction == OrderInstruction::LimitIoc
-                    && matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
-            }
-            QueueKind::DerivativeDay => {
-                instruction == OrderInstruction::LimitDay
-                    && init.order_side == OrderSide::Buy
-                    && matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+            QueueKind::DerivativeIoc
+            | QueueKind::DerivativeDay
+            | QueueKind::DerivativeDayAndIoc => {
+                matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                    && match instruction {
+                        OrderInstruction::LimitIoc => {
+                            !matches!(self.kind, QueueKind::DerivativeDay)
+                        }
+                        OrderInstruction::LimitDay => {
+                            !matches!(self.kind, QueueKind::DerivativeIoc)
+                                && init.order_side == OrderSide::Buy
+                        }
+                        _ => false,
+                    }
             }
             QueueKind::SandboxDelivery => family == InstrumentFamily::Currency,
             QueueKind::ProductionDelivery(policy) => {

@@ -3298,7 +3298,14 @@ pub(crate) enum DerivativeMode {
     Standard,
     Ioc,
     Day,
+    DayAndIoc,
     CancelOnly,
+}
+
+impl DerivativeMode {
+    pub(crate) fn allows_day(self) -> bool {
+        matches!(self, Self::Day | Self::DayAndIoc)
+    }
 }
 
 /// Optional order controls for the sandbox execution factory.
@@ -3362,6 +3369,26 @@ impl TBankSandboxOrderConfig {
             "sandbox DAY requires multiple contracts, a derivative profile and no other mode"
         );
         self.derivative_mode = DerivativeMode::Day;
+        Ok(self)
+    }
+
+    /// Enable standalone DAY buys, cancellations and IOC limits on one sandbox client.
+    /// IOC execution requires no working orders. A queue can switch from IOC to DAY
+    /// only after the preceding IOC is terminal.
+    ///
+    /// # Errors
+    /// Returns an error if the multi-contract profile is missing or another mode is active.
+    pub fn with_derivative_day_and_ioc(mut self) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.derivative_risk.is_some()
+                && self.base.reconciliation.instruments.len() > 1
+                && matches!(
+                    self.derivative_mode,
+                    DerivativeMode::Standard | DerivativeMode::DayAndIoc
+                ),
+            "sandbox DAY and IOC require multiple contracts, a derivative profile and no other mode"
+        );
+        self.derivative_mode = DerivativeMode::DayAndIoc;
         Ok(self)
     }
 
@@ -3466,7 +3493,7 @@ impl TBankSandboxOrderConfig {
             orders,
             &self.base.reconciliation.instruments,
         )?;
-        let day_purchases = self.derivative_mode == DerivativeMode::Day
+        let day_purchases = self.derivative_mode.allows_day()
             && instruction == crate::orders::OrderInstruction::LimitDay;
         anyhow::ensure!(
             !day_purchases

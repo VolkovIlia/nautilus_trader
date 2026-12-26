@@ -52,7 +52,8 @@ use crate::{
     execution_client::{
         DerivativeMode, TBankProductionExecutionConfig, TBankProductionExecutionFactory,
         TBankReconciliationConfig, TBankSandboxDerivativeRecoveryConfig,
-        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, validate_production_scope,
+        TBankSandboxExecutionConfig, TBankSandboxExecutionFactory, TBankSandboxOrderConfig,
+        validate_production_scope,
     },
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
@@ -4057,6 +4058,21 @@ fn derivative_requests(
         .collect()
 }
 
+// Keep previews and the LiveNode factory on the same Rust order policy.
+fn sandbox_derivative_policy(
+    mode: DerivativeMode,
+    policy: TBankSandboxOrderConfig,
+) -> PyResult<TBankSandboxOrderConfig> {
+    match mode {
+        DerivativeMode::Standard => Ok(policy),
+        DerivativeMode::Ioc => policy.with_derivative_ioc(),
+        DerivativeMode::Day => policy.with_derivative_day(),
+        DerivativeMode::DayAndIoc => policy.with_derivative_day_and_ioc(),
+        DerivativeMode::CancelOnly => policy.with_derivative_cancellation(),
+    }
+    .map_err(to_pyvalue_err)
+}
+
 /// Configuration for journal-backed T-Bank sandbox execution in `LiveNode`.
 #[derive(Clone, Debug)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -4147,11 +4163,7 @@ impl TBankSandboxExecutionClientConfig {
             .settlement_config()
             .with_derivative_risk(risk)
             .map_err(to_pyvalue_err)?;
-        let config = if self.derivative_mode == DerivativeMode::Day {
-            config.with_derivative_day().map_err(to_pyvalue_err)?
-        } else {
-            config
-        };
+        let config = sandbox_derivative_policy(self.derivative_mode, config)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = config
                 .preview_native_derivatives(instruction, &orders)
@@ -4207,7 +4219,7 @@ impl TBankSandboxExecutionClientConfig {
 
         if matches!(
             self.derivative_mode,
-            DerivativeMode::CancelOnly | DerivativeMode::Day
+            DerivativeMode::CancelOnly | DerivativeMode::Day | DerivativeMode::DayAndIoc
         ) {
             return Err(to_pyvalue_err(
                 "incompatible sandbox cancellation policy or DAY mode",
@@ -4236,6 +4248,26 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
+    /// Enable standalone DAY buys, cancellations and IOC limits on one sandbox client.
+    /// IOC execution requires no working orders.
+    fn with_derivative_day_and_ioc(&self) -> PyResult<Self> {
+        if self.max_list_age_ns.is_some()
+            || self.derivative_risk.is_none()
+            || self.reconciliation.instruments.len() < 2
+            || !matches!(
+                self.derivative_mode,
+                DerivativeMode::Standard | DerivativeMode::DayAndIoc
+            )
+        {
+            return Err(to_pyvalue_err(
+                "sandbox DAY and IOC require multiple contracts, a derivative profile and no other mode or list deadline",
+            ));
+        }
+        let mut config = self.clone();
+        config.derivative_mode = DerivativeMode::DayAndIoc;
+        Ok(config)
+    }
+
     /// Allow only cancellation of the profiled strategy's retained standalone DAY orders.
     fn with_derivative_cancellation(&self) -> PyResult<Self> {
         self.derivative_risk
@@ -4245,7 +4277,7 @@ impl TBankSandboxExecutionClientConfig {
             || self.reconciliation.instruments.len() < 2
             || matches!(
                 self.derivative_mode,
-                DerivativeMode::Ioc | DerivativeMode::Day
+                DerivativeMode::Ioc | DerivativeMode::Day | DerivativeMode::DayAndIoc
             )
         {
             return Err(to_pyvalue_err(
@@ -6030,18 +6062,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                     Box::new(TBankSandboxDerivativeRecoveryConfig(base))
                 } else if let Some(risk) = config.derivative_risk {
                     let policy = base.with_derivative_risk(risk).map_err(to_pyvalue_err)?;
-                    Box::new(match config.derivative_mode {
-                        DerivativeMode::Standard => policy,
-                        DerivativeMode::Ioc => {
-                            policy.with_derivative_ioc().map_err(to_pyvalue_err)?
-                        }
-                        DerivativeMode::Day => {
-                            policy.with_derivative_day().map_err(to_pyvalue_err)?
-                        }
-                        DerivativeMode::CancelOnly => policy
-                            .with_derivative_cancellation()
-                            .map_err(to_pyvalue_err)?,
-                    })
+                    Box::new(sandbox_derivative_policy(config.derivative_mode, policy)?)
                 } else if let Some(limit) = config.max_short_lots {
                     let policy = base
                         .with_futures_short_limit(limit)

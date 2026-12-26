@@ -2417,6 +2417,14 @@ mod tests {
             min_free_rub_nanos: 0,
         };
         let guarded = config.clone().with_derivative_risk(risk.clone()).unwrap();
+        let combined = guarded.clone().with_derivative_day_and_ioc().unwrap();
+        assert!(combined.clone().with_derivative_day().is_err());
+        assert!(combined.clone().with_derivative_ioc().is_err());
+        assert!(combined.clone().with_derivative_cancellation().is_err());
+        assert!(
+            crate::execution_client::with_order_list_age(Box::new(combined), 1_000_000_000)
+                .is_err()
+        );
         let day = guarded.clone().with_derivative_day().unwrap();
         assert!(day.clone().with_derivative_ioc().is_err());
         assert!(day.clone().with_derivative_cancellation().is_err());

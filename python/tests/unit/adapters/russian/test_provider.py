@@ -1751,6 +1751,7 @@ class _TargetedDerivativePair(Strategy):
     future: InstrumentId
     option: InstrumentId
     option_first: bool
+    day_entry: bool
 
     def on_start(self) -> None:
         self.subscribe_quotes(self.future)
@@ -1766,22 +1767,27 @@ class _TargetedDerivativePair(Strategy):
             top = self.cache.quote(key)
             assert top is not None
             buy = (key == self.option) != closing
+            day = self.day_entry and key == self.option and not closing
             order = self.order_factory.limit(
                 key,
                 OrderSide.BUY if buy else OrderSide.SELL,
                 Quantity.from_int(1),
                 top.ask_price if buy else top.bid_price,
-                time_in_force=TimeInForce.IOC,
+                time_in_force=TimeInForce.DAY if day else TimeInForce.IOC,
                 reduce_only=closing,
             )
             self.submit_order(order, position_id=netting_position_id(key, self.strategy_id))
 
 
-@pytest.mark.parametrize("option_first", [False, True])
+@pytest.mark.parametrize(
+    ("option_first", "day_entry"),
+    [(False, False), (True, False), (False, True)],
+)
 @pytest.mark.parametrize("chunk_size", [None, 2])
 def test_derivative_netting_targets_in_backtest_node(
     tmp_path: Path,
     option_first: bool,
+    day_entry: bool,
     chunk_size: int | None,
 ) -> None:
     """
@@ -1853,6 +1859,7 @@ def test_derivative_netting_targets_in_backtest_node(
         strategy.future = future_id
         strategy.option = option_id
         strategy.option_first = option_first
+        strategy.day_entry = day_entry
         node.add_strategy(config.id, strategy)
         assert len(node.run()) == 1
         cache = node.get_engine_cache(config.id)
@@ -1860,6 +1867,8 @@ def test_derivative_netting_targets_in_backtest_node(
         assert len(orders) == 4
         for order in orders:
             assert order.status == OrderStatus.FILLED
+            day = day_entry and order.instrument_id == option_id and not order.is_reduce_only
+            assert order.time_in_force == (TimeInForce.DAY if day else TimeInForce.IOC)
             assert order.position_id == netting_position_id(
                 order.instrument_id,
                 strategy.strategy_id,
@@ -8436,6 +8445,16 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         config.with_derivative_cancellation()
     with pytest.raises(ValueError, match="derivative profile"):
         config.with_derivative_day()
+    with pytest.raises(ValueError, match="derivative profile"):
+        config.with_derivative_day_and_ioc()
+    combined = guarded.with_derivative_day_and_ioc()
+    assert combined.require_exchange_session
+    with pytest.raises(ValueError, match="no other mode"):
+        combined.with_derivative_day()
+    with pytest.raises(ValueError, match="DAY mode"):
+        combined.with_derivative_ioc()
+    with pytest.raises(ValueError, match="without IOC"):
+        combined.with_derivative_cancellation()
     day = guarded.with_derivative_day()
     assert day.require_exchange_session
     with pytest.raises(ValueError, match="DAY mode"):
@@ -8452,6 +8471,10 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         trading.with_derivative_cancellation()
     with pytest.raises(ValueError, match="no other mode"):
         trading.with_derivative_day()
+
+    for selected in (day, trading, cancellation):
+        with pytest.raises(ValueError, match="no other mode"):
+            selected.with_derivative_day_and_ioc()
     assert trading.require_exchange_session
     assert guarded.max_short_lots is None
     with pytest.raises(ValueError, match="position limits"):
@@ -8538,6 +8561,12 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     sale = native_limit("future", "future-sale", tif=TimeInForce.DAY, side=OrderSide.SELL)
     with pytest.raises(RuntimeError, match="only supports opening purchases"):
         await day.preview_derivative_day([option_day, sale])
+    with pytest.raises(RuntimeError, match="only supports opening purchases"):
+        await combined.preview_derivative_day([option_day, sale])
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await combined.preview_derivative_ioc([future, option])
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await combined.preview_derivative_day([option_day, future_day])
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await guarded.preview_derivative_day([sale])
     second_day = native_limit("future", "future-day-2", tif=TimeInForce.DAY)
@@ -8569,6 +8598,10 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
     del node
     builder = LiveNode.builder("CANCEL", TraderId("TESTER-042"), Environment.SANDBOX)
     node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), cancellation).build()
+    node.dispose()
+    del node
+    builder = LiveNode.builder("BOTH", TraderId("TESTER-042"), Environment.SANDBOX)
+    node = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), combined).build()
     node.dispose()
     del node
     builder = LiveNode.builder("IOC", TraderId("TESTER-042"), Environment.SANDBOX)
