@@ -738,11 +738,7 @@ impl ClassScope {
             .rest_spot_baseline()
             .context("verified derivative opening required")?;
         let (_, current, cut) = self.observer_report_snapshot(owner, retained).await?;
-        anyhow::ensure!(
-            cmd.venue_order_id
-                .is_none_or(|id| cut.opening.iter().any(|fact| fact.venue_order_id == id)),
-            "unknown class venue order"
-        );
+        reports::validate_class_fill_identity(cmd, &cut.orders, &cut.opening, &cut.facts)?;
         let facts = prior.observer_fill_facts(&current, cut.opening, include_opening)?;
         reports::selected_fills(cmd, owner.account_id()?, facts)
     }

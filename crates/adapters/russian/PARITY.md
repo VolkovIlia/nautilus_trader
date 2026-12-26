@@ -5778,6 +5778,10 @@ query returns later fills by default. Pass `include_opening=True` in Python
 to include the original executions as the native client does. A broker trade
 after the opening keeps its venue order and trade IDs and has no local client
 order ID. The original observation time applies only to opening fills.
+When a query supplies both an instrument and a venue order ID, they must
+identify the same listing. The client checks this before excluding opening
+executions or applying time bounds. A known working order without executions
+can return an empty result.
 Before returning live order or fill reports, the client checks the native
 cache. If a later external trade uses a venue ID already mapped to a local
 order, the query fails as a whole. This prevents the engine from routing

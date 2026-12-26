@@ -89,6 +89,39 @@ pub(crate) fn validate_fill_window(cmd: &GenerateFillReports) -> anyhow::Result<
     Ok(())
 }
 
+// Resolve the venue order before dropping opening trades or applying time
+// bounds. A working order may have no trades, and a partial fill may have many.
+pub(crate) fn validate_class_fill_identity(
+    cmd: &GenerateFillReports,
+    orders: &[OrderStatusReport],
+    opening: &[ExecutionFillFact],
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<()> {
+    let Some(venue) = cmd.venue_order_id else {
+        return Ok(());
+    };
+    let mut listings = orders
+        .iter()
+        .filter(|order| order.venue_order_id == venue)
+        .map(|order| order.instrument_id)
+        .chain(
+            opening
+                .iter()
+                .filter(|fact| fact.venue_order_id == venue)
+                .map(|fact| fact.instrument_id),
+        );
+    let instrument = listings.next().context("unknown class venue order")?;
+    anyhow::ensure!(
+        cmd.instrument_id.is_none_or(|id| id == instrument)
+            && listings.all(|id| id == instrument)
+            && facts
+                .iter()
+                .all(|fact| fact.venue_order_id != venue || fact.instrument_id == instrument),
+        "fill instrument mismatch"
+    );
+    Ok(())
+}
+
 pub(crate) fn selected_fills(
     cmd: &GenerateFillReports,
     account: AccountId,
@@ -1896,6 +1929,75 @@ mod tests {
         assert_eq!(report.signed_decimal_qty, Decimal::from(-30));
         assert_eq!(report.quantity.as_decimal(), Decimal::from(30));
         assert!(position_report(account, id, 0, Decimal::new(1, 1), at).is_err());
+    }
+
+    #[rstest::rstest]
+    fn class_fill_identity_precedes_time_and_opening_filters() {
+        use nautilus_core::UUID4;
+        use nautilus_model::enums::{OrderType, TimeInForce};
+
+        let account = AccountId::from("TBANK_SANDBOX-a");
+        let instrument = InstrumentId::from("SRH7-SPBFUT.MOEX");
+        let other = InstrumentId::from("SRM7-SPBFUT.MOEX");
+        let venue = VenueOrderId::from("working");
+        let at = UnixNanos::from(20_u64);
+        let mut cmd = GenerateFillReports::new(
+            UUID4::new(),
+            at,
+            Some(instrument),
+            Some(venue),
+            None,
+            Some(1.into()),
+            None,
+            None,
+        );
+        let orders = [OrderStatusReport::new(
+            account,
+            instrument,
+            None,
+            venue,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Accepted,
+            Quantity::from(2),
+            Quantity::from(0),
+            at,
+            at,
+            at,
+            None,
+        )];
+        let execution = |id, trade: &str| {
+            crate::class_recovery::fact(&FillReport::new(
+                account,
+                id,
+                venue,
+                TradeId::from(trade),
+                OrderSide::Buy,
+                Quantity::from(1),
+                Price::from("100"),
+                Money::from("1 RUB"),
+                LiquiditySide::NoLiquiditySide,
+                None,
+                None,
+                at,
+                at,
+                None,
+            ))
+        };
+        let opening = [execution(instrument, "one"), execution(instrument, "two")];
+        let foreign = [execution(other, "three")];
+        assert!(validate_class_fill_identity(&cmd, &[], &[], &[]).is_err());
+        validate_class_fill_identity(&cmd, &orders, &[], &[]).unwrap();
+        validate_class_fill_identity(&cmd, &[], &opening, &[]).unwrap();
+        cmd.instrument_id = Some(other);
+        assert!(validate_class_fill_identity(&cmd, &orders, &[], &[]).is_err());
+        assert!(validate_class_fill_identity(&cmd, &[], &opening, &[]).is_err());
+        cmd.instrument_id = None;
+        assert!(validate_class_fill_identity(&cmd, &orders, &foreign, &[]).is_err());
+        assert!(validate_class_fill_identity(&cmd, &orders, &[], &foreign).is_err());
+        cmd.venue_order_id = None;
+        validate_class_fill_identity(&cmd, &[], &[], &[]).unwrap();
     }
 
     #[rstest::rstest]

@@ -2801,14 +2801,7 @@ impl ExecutionClient for ClassExecutionClient {
             !self.observes_production_derivative() || cut.has_verified_opening(),
             "derivative fill history unavailable"
         );
-        anyhow::ensure!(
-            cmd.venue_order_id.is_none_or(|id| cut
-                .orders
-                .iter()
-                .any(|order| order.venue_order_id == id)
-                || cut.opening.iter().any(|fact| fact.venue_order_id == id)),
-            "unknown class venue order"
-        );
+        reports::validate_class_fill_identity(&cmd, &cut.orders, &cut.opening, &cut.facts)?;
         cut.opening.extend(cut.facts);
         reports::selected_fills(&cmd, self.account, cut.opening)
     }
