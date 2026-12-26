@@ -6913,6 +6913,51 @@ mod tests {
     }
 
     #[rstest]
+    #[case::durable(true, None, None, "1.0")]
+    #[case::ordinary(false, None, None, "2.0")]
+    #[case::other_account(true, Some("TEST-002"), None, "2.0")]
+    #[case::other_venue(true, None, Some("OTHER"), "2.0")]
+    fn test_position_fill_report_result_respects_durable_execution_facts(
+        #[case] durable: bool,
+        #[case] account: Option<&str>,
+        #[case] venue: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let (mut node, report, _) =
+            position_fill_test_fixture("DurablePositionFillNode", Quantity::from("1.0"));
+        let mut client = StubExecutionClient::new(
+            ClientId::from("POSITION-FILLS"),
+            account.map_or(report.account_id, AccountId::from),
+            venue.map_or(report.instrument_id.venue, Venue::from),
+            OmsType::Netting,
+            None,
+        );
+
+        if durable {
+            client = client.with_durable_execution_facts();
+        }
+        node.exec_clients
+            .push(LiveExecutionClient::new(Box::new(client)));
+        assert_eq!(
+            position_quantity_after_check(&mut node, &report, &[]),
+            Quantity::from(expected)
+        );
+
+        if durable && account.is_none() && venue.is_none() {
+            assert_eq!(
+                node.kernel.cache.borrow().orders_total_count(
+                    None,
+                    Some(&report.instrument_id),
+                    None,
+                    Some(&report.account_id),
+                    None
+                ),
+                1
+            );
+        }
+    }
+
+    #[rstest]
     fn test_position_fill_report_result_falls_back_when_order_contains_inferred_fill() {
         let (mut node, venue_report, fill_report) =
             position_fill_test_fixture("InferredPositionFillNode", Quantity::from("1.0"));

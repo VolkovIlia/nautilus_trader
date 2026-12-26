@@ -492,6 +492,20 @@ impl LiveNode {
             }
 
             if !blocked && !applied_fill {
+                // A position difference has no trade identity or final commission.
+                // Never turn it into an execution for a client requiring durable facts.
+                if self.exec_clients.iter().any(|client| {
+                    client.account_id() == key.1
+                        && client.handles_order_venue(key.0.venue)
+                        && client.requires_durable_execution_facts()
+                }) {
+                    log::warn!(
+                        "Deferring position discrepancy for {}/{} until durable executions are available",
+                        key.0,
+                        key.1,
+                    );
+                    continue;
+                }
                 fallback_keys.insert(key);
             } else if !blocked {
                 log::debug!(
