@@ -9316,6 +9316,9 @@ def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
         assert journal.read_order_status_reports() == []
         assert journal.read_order_status_reports(open_only=True) == []
         assert journal.read_fill_reports() == []
+        assert json.loads(journal.read_derivative_admissions_json()) == []
+        with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+            TBankOrderJournal(path, "other").read_derivative_admissions_json()
         with pytest.raises(RuntimeError, match="invalid retained order query"):
             journal.read_order_status_reports(start_ns=20, end_ns=10)
         with pytest.raises(RuntimeError, match="invalid T-Bank fill query"):
@@ -9334,6 +9337,8 @@ def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
     path.write_bytes(original[:-1])
     with pytest.raises(RuntimeError, match="truncated journal tail"):
         journal.read_order_status_reports()
+    with pytest.raises(RuntimeError, match="truncated journal tail"):
+        journal.read_derivative_admissions_json()
     assert path.read_bytes() == original[:-1]
 
 
@@ -9574,6 +9579,35 @@ def test_sandbox_class_cycle_instructions(
     begin(tmp_path, 2, None)
     with pytest.raises(ValueError, match="cannot change time in force"):
         begin(tmp_path, 2, 1, "IOC")
+
+
+def test_derivative_admission_recovery_requires_matching_execution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Distinguish an admitted IOC from an independently observed fill.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    cycle = runpy.run_path(str(WEEKLY_EXAMPLES / "sandbox_class_live.py"))
+    retained = cycle["_retained_orders"]
+    journal = tmp_path / "orders.journal"
+    order = {"request_id": "one", "side": "BUY", "lots": 1, "instruction": "LimitIoc"}
+    intent = {"DerivativeSubmit": {"order": order, "admission": {"request": "one"}}}
+    journal.write_text(json.dumps(intent), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="unresolved"):
+        retained(journal, "buy", False, 1)
+    assert retained(journal, "buy", True, 1, allow_missing_reply=True) == [order]
+
+    observation = {
+        "request_id": "one",
+        "lots_executed": 1,
+        "status": "EXECUTION_REPORT_STATUS_FILL",
+    }
+
+    fill = {"SandboxIocExecution": {"observation": observation}}
+    journal.write_text(json.dumps(intent) + "\n" + json.dumps(fill), encoding="utf-8")
+    assert retained(journal, "sell", False, 1) == [order]
 
 
 def test_sandbox_class_observe_missing_immediate_response(

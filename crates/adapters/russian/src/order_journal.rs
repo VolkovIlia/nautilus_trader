@@ -48,6 +48,7 @@ use crate::{
         BrokerFillStage, BrokerOrderObservation, ListingDetails, OrderInstruction, PreparedOrder,
     },
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
+    production_risk::DerivativeAdmission,
     provider::{InstrumentFamily, VerifiedInstrument},
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
@@ -101,6 +102,10 @@ enum Record {
         members: Vec<QueueReceipt>,
     },
     Submit(PreparedOrder),
+    DerivativeSubmit {
+        order: PreparedOrder,
+        admission: Box<DerivativeAdmission>,
+    },
     ProductionPeerSubmit(PreparedOrder),
     Replace {
         target: UUID4,
@@ -241,6 +246,7 @@ impl ExecutionConflictReview {
 #[derive(Debug)]
 struct Entry {
     order: PreparedOrder,
+    admission: Option<Box<DerivativeAdmission>>,
     latest: Option<BrokerOrderObservation>,
     // Rebuilt from the journal. Repeated polls must not move terminal
     // orders into a more recent reconciliation window.
@@ -757,7 +763,9 @@ impl JournalWriter {
                 );
                 self.check_receipt(row)?;
             }
-            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+            Record::Submit(order)
+            | Record::DerivativeSubmit { order, .. }
+            | Record::ProductionPeerSubmit(order) => {
                 self.check_opening_identity(order.client_order_id(), order.request_id())?;
                 for (id, _, command) in &order.list_tail {
                     self.check_opening_identity(*id, *command)?;
@@ -860,7 +868,9 @@ impl JournalWriter {
                     self.track_receipt(member);
                 }
             }
-            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+            Record::Submit(order)
+            | Record::DerivativeSubmit { order, .. }
+            | Record::ProductionPeerSubmit(order) => {
                 if let Some(list) = self
                     .queued
                     .remove(&order.client_order_id())
@@ -1652,6 +1662,42 @@ impl OrderJournal {
             .confirmed_income()
             .context("missing income baseline")?;
         Ok(income.dividends.to_vec())
+    }
+
+    /// Read validated derivative admission decisions as a JSON array in request ID order.
+    /// Includes pending submissions. Older or unprofiled orders have no decision record.
+    /// A decision is not evidence that the broker received or executed the order.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, the scope differs or replay fails.
+    pub fn read_derivative_admissions_json(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<String> {
+        #[derive(Serialize)]
+        struct Decision<'a> {
+            client_order_id: ClientOrderId,
+            instrument_id: InstrumentId,
+            side: OrderSide,
+            admission: &'a DerivativeAdmission,
+        }
+
+        let journal = Self::read_scoped(path, account, production_instrument)?;
+        let mut rows = Vec::new();
+
+        for entry in journal.entries.values() {
+            if let Some(admission) = entry.admission.as_deref() {
+                rows.push(Decision {
+                    client_order_id: entry.order.client_order_id(),
+                    instrument_id: entry.order.instrument(),
+                    side: entry.order.side(),
+                    admission,
+                });
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.admission.request.to_string());
+        Ok(serde_json::to_string(&rows)?)
     }
 
     /// Read native order reports from an offline journal without opening a broker connection.
@@ -4324,9 +4370,14 @@ impl OrderJournal {
                 }
                 .verify_extension(history.income(), 0)?;
             }
-            Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
+            Record::Submit(order)
+            | Record::DerivativeSubmit { order, .. }
+            | Record::ProductionPeerSubmit(order) => {
                 self.require_consistent_executions()?;
                 order.validate()?;
+                if let Record::DerivativeSubmit { admission, .. } = record {
+                    admission.verify(order)?;
+                }
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
                 anyhow::ensure!(
                     !order.has_reprice_book(),
@@ -5078,6 +5129,28 @@ impl OrderJournal {
         entry.latest = Some(obs);
     }
 
+    fn install_submission(
+        &mut self,
+        order: PreparedOrder,
+        admission: Option<Box<DerivativeAdmission>>,
+    ) {
+        self.clients
+            .insert(order.client_order_id(), order.request_id());
+        self.entries.insert(
+            order.request_id(),
+            Entry {
+                order,
+                admission,
+                latest: None,
+                terminal_at: None,
+                ioc_total: None,
+                stages: HashMap::new(),
+                costs: None,
+                settlement: None,
+            },
+        );
+    }
+
     fn install(&mut self, record: Record) {
         match record {
             Record::Header { .. }
@@ -5122,20 +5195,10 @@ impl OrderJournal {
                 self.rest_spot_baseline = Some(history);
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
-                self.clients
-                    .insert(order.client_order_id(), order.request_id());
-                self.entries.insert(
-                    order.request_id(),
-                    Entry {
-                        order,
-                        latest: None,
-                        terminal_at: None,
-                        ioc_total: None,
-                        stages: HashMap::new(),
-                        costs: None,
-                        settlement: None,
-                    },
-                );
+                self.install_submission(order, None);
+            }
+            Record::DerivativeSubmit { order, admission } => {
+                self.install_submission(order, Some(admission));
             }
             Record::Replace { target, order }
             | Record::ReduceCashListMember { target, order, .. }
@@ -5149,6 +5212,7 @@ impl OrderJournal {
                     request,
                     Entry {
                         order,
+                        admission: None,
                         latest: None,
                         terminal_at: None,
                         ioc_total: None,
@@ -5537,6 +5601,17 @@ impl OrderJournal {
     /// failure.
     pub fn admit_submit(&mut self, order: PreparedOrder) -> anyhow::Result<()> {
         self.commit(Record::Submit(order))
+    }
+
+    pub(crate) fn admit_derivative(
+        &mut self,
+        order: PreparedOrder,
+        admission: DerivativeAdmission,
+    ) -> anyhow::Result<()> {
+        self.commit(Record::DerivativeSubmit {
+            order,
+            admission: Box::new(admission),
+        })
     }
 
     // Retain explicit admission separately so replay cannot silently reinterpret

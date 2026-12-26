@@ -469,6 +469,24 @@ def _recorded_lots(out: Path, cycle: int) -> int:
     return lots
 
 
+def _order_records(journal: Path) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
+    states = {}
+    intents = []
+
+    for row in records:
+        if "Submit" in row:
+            intents.append(row["Submit"])
+        elif "DerivativeSubmit" in row:
+            intents.append(row["DerivativeSubmit"]["order"])
+        elif "Observe" in row or "SandboxIocExecution" in row:
+            state = (
+                row["Observe"] if "Observe" in row else row["SandboxIocExecution"]["observation"]
+            )
+            states[state["request_id"]] = state
+    return intents, states
+
+
 def _retained_orders(
     journal: Path,
     phase: str,
@@ -478,10 +496,7 @@ def _retained_orders(
     *,
     allow_missing_reply: bool = False,
 ) -> list[dict[str, Any]]:
-    records = [json.loads(row) for row in journal.read_text(encoding="utf-8").splitlines()]
-    states = {row["Observe"]["request_id"]: row["Observe"] for row in records if "Observe" in row}
-    intents = [row["Submit"] for row in records if "Submit" in row]
-
+    intents, states = _order_records(journal)
     unresolved = [
         order
         for order in intents

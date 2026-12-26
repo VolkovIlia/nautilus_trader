@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     automatic_recovery::SubmissionSnapshot,
     bracket::CashAdmission,
-    execution::{CashReference, CashSubmissionRisk},
+    execution::{CashReference, CashSubmissionRisk, SubmissionRisk},
     order_list::{ListAdmission, ListStop, prepare_within_budget, until_cancel},
     orders::{command_time_left, submission_time},
     private_supervisor::PrivateHealth,
@@ -542,12 +542,12 @@ impl CashBatch {
                 order,
                 self.max_age,
                 Some(slot),
-                Some(CashSubmissionRisk {
+                Some(SubmissionRisk::Cash(CashSubmissionRisk {
                     strategy: cmd.strategy_id,
                     snapshot: &after,
                     purchase: estimate.as_ref(),
                     list: budget.as_ref(),
-                }),
+                })),
                 || {
                     anyhow::ensure!(
                         self.health.is_current(self.financial_source),

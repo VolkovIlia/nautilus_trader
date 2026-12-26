@@ -65,6 +65,7 @@ use crate::{
     live_instruments,
     order_journal::QueueKind,
     orders::{OrderInstruction, PreparedOrder},
+    production_risk::DerivativeFunding,
     provider::{InstrumentFamily, VerifiedInstrument},
     reports,
     tbank::{Environment, TBankClient},
@@ -3426,7 +3427,7 @@ async fn prepare(
     PreparedOrder,
     VerifiedInstrument,
     Option<crate::production_risk::PurchaseBudget>,
-    Option<ClassBudget>,
+    Option<(ClassBudget, DerivativeFunding)>,
 )> {
     let mut command = remaining
         .first()
@@ -3545,7 +3546,7 @@ async fn prepare(
             tail.push(pending);
         }
 
-        let (budget, _) = verify_class_funding(
+        let (budget, _, evidence) = verify_class_funding(
             client,
             (&order, &tail),
             &verified,
@@ -3555,7 +3556,7 @@ async fn prepare(
             (owner, command.strategy_id, None),
         )
         .await?;
-        funding = Some(budget);
+        funding = evidence.map(|proof| (budget, proof));
     }
 
     if !peers.is_empty() {
@@ -3637,7 +3638,7 @@ async fn verify_class_funding(
     scope: &ClassScope,
     terms: &DatedTerms,
     (owner, strategy, replacing): (&SandboxOrderClient, StrategyId, Option<UUID4>),
-) -> anyhow::Result<(ClassBudget, Decimal)> {
+) -> anyhow::Result<(ClassBudget, Decimal, Option<DerivativeFunding>)> {
     let journal = owner.journal();
     let mut fees = Decimal::ZERO;
 
@@ -3729,6 +3730,8 @@ async fn verify_class_funding(
         verify_pending_cash(journal, replacing, order, verified, terms, &funding, tail)?
     };
 
+    let mut funding_evidence = None;
+
     if let Some(risk) = &owner.derivative_risk {
         let observations = cut
             .sandbox_risk
@@ -3736,16 +3739,26 @@ async fn verify_class_funding(
             .context("missing derivative risk observations")?;
         let (held, projected) = budget.check_profile(risk, order, tail, cut.local_units)?;
         let fees = Money::from_decimal_exact(fees, Currency::RUB())?;
-        risk.check_portfolio(
+        let fees_nanos = crate::execution::money_nanos(fees)?;
+        let adjusted_equity_nanos = risk.check_portfolio(
             scope.instruments(),
             &[&observations.before, &observations.after],
             [(order.instrument(), held, projected)],
             Some(&observations.deposits),
-            crate::execution::money_nanos(fees)?,
+            fees_nanos,
             clock(),
         )?;
+        funding_evidence = Some(DerivativeFunding {
+            held,
+            projected,
+            debit: budget.debit,
+            remaining: budget.remaining,
+            queue_debit: Decimal::ZERO,
+            adjusted_equity_nanos,
+            fees_nanos,
+        });
     }
-    Ok((budget, fees))
+    Ok((budget, fees, funding_evidence))
 }
 
 #[derive(Debug)]

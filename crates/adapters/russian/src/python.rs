@@ -3858,6 +3858,20 @@ impl PyTBankOrderJournal {
         })
     }
 
+    /// Return validated derivative admission decisions as a JSON array in request ID order.
+    /// Includes unresolved requests. Older and unprofiled orders have no decision record.
+    /// Admission alone does not establish receipt or execution by the broker.
+    fn read_derivative_admissions_json(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| {
+            OrderJournal::read_derivative_admissions_json(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read each local order's latest status. Bounds select terminal observations.
     #[pyo3(signature = (instrument_id=None, start_ns=None, end_ns=None, open_only=false))]
     fn read_order_status_reports(

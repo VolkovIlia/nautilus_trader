@@ -4641,6 +4641,24 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
+For sandbox derivative submissions with a risk profile, the journal stores
+the decision and original request together before publishing the native
+submission event. On replay it checks the account, strategy, authorized
+Moscow day, contract limits, signed projection, debit, free RUB and daily
+loss floor against the retained evidence. The decision alone cannot confirm
+a broker acknowledgement or a fill.
+
+With the node stopped, call `TBankOrderJournal.read_derivative_admissions_json()`
+in Python or `OrderJournal::read_derivative_admissions_json` in Rust. Each row
+contains the client order ID, instrument ID, side and admission. The funding
+fields `held` and `projected` are signed native units. The decimal strings
+`debit`, `queue_debit` and `remaining` are RUB. Working orders can overlap
+the current queue, so the two debits are checked separately. Equity is the
+lowest transfer-adjusted observation before fees. Fields ending in `_nanos`
+use billionths of a ruble. Unresolved submissions are included. Historical
+orders without a retained decision are omitted. Use a reader that supports
+`DerivativeSubmit` after the first profiled submission with this version.
+
 Sandbox futures and options require a netting strategy from the first order.
 Even without an explicit target, each open position on the selected contract
 must belong to the submitting strategy and its opening order must use the

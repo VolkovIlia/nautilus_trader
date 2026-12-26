@@ -34,7 +34,7 @@ use crate::{
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
     production_bonds::BondReferences,
     production_cash::ProductionOrderPreview,
-    production_risk::{PurchaseBudget, PurchaseCost},
+    production_risk::{DerivativeAdmission, DerivativeFunding, PurchaseBudget, PurchaseCost},
     tbank::{Environment, OrderRequest, OrderSlot, TBankClient},
 };
 
@@ -191,6 +191,11 @@ pub(crate) struct CashSubmissionRisk<'a> {
     pub snapshot: &'a crate::accounts::AccountObservation,
     pub purchase: Option<&'a PurchaseBudget>,
     pub list: Option<&'a CashListBudget>,
+}
+
+pub(crate) enum SubmissionRisk<'a> {
+    Cash(CashSubmissionRisk<'a>),
+    Derivative(DerivativeFunding),
 }
 
 impl CashListBudget {
@@ -3025,7 +3030,7 @@ impl SandboxOrderClient {
         order: PreparedOrder,
         max_age_ns: u64,
         slot: Option<OrderSlot>,
-        admission: Option<CashSubmissionRisk<'_>>,
+        admission: Option<SubmissionRisk<'_>>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
     where
@@ -3044,14 +3049,21 @@ impl SandboxOrderClient {
             .dispatch_time_left(at, max_age_ns, self.class_terms.as_deref())
             .context(crate::production_risk::AdmissionDenied::Stale)?;
 
-        if let Some(risk) = &self.derivative_risk {
-            risk.profile
-                .check_day(at)
-                .context(crate::production_risk::AdmissionDenied::Risk)?;
-        }
+        let (cash, derivative) = match (&self.derivative_risk, admission) {
+            (Some(profile), Some(SubmissionRisk::Derivative(funding)))
+                if self.environment() == Environment::Sandbox =>
+            {
+                let proof = DerivativeAdmission::new(profile, &order, funding, at)
+                    .context(crate::production_risk::AdmissionDenied::Risk)?;
+                (None, Some(proof))
+            }
+            (None, Some(SubmissionRisk::Cash(evidence))) => (Some(evidence), None),
+            (None, None) => (None, None),
+            _ => anyhow::bail!(crate::production_risk::AdmissionDenied::Risk),
+        };
 
         if self.client.environment() == Environment::Production {
-            let evidence = admission.context("missing production admission snapshot")?;
+            let evidence = cash.context("missing production admission snapshot")?;
             match (order.list_submission(), evidence.list) {
                 (Some(_), Some(budget)) => self.check_production_list(
                     evidence.strategy,
@@ -3075,7 +3087,9 @@ impl SandboxOrderClient {
         }
         let mut body = order.request_body()?;
         self.apply_short_consent(&order, &mut body)?;
-        if self.environment() == Environment::Production
+        if let Some(proof) = derivative {
+            self.journal.admit_derivative(order.clone(), proof)?;
+        } else if self.environment() == Environment::Production
             && self.journal.pending().iter().any(|id| {
                 self.journal
                     .order(*id)
@@ -4191,6 +4205,7 @@ mod tests {
     use nautilus_model::enums::TimeInForce;
 
     use super::*;
+    use crate::orders::OrderInstruction;
 
     #[rstest::rstest]
     fn new_cash_day_limit_requires_exact_broker_price(
@@ -6748,6 +6763,223 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("cash session mapping differs"));
             assert!(owner.journal().requests().is_empty());
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::option(OrderInstruction::LimitIoc, false, 0, 20)]
+    #[case::future(OrderInstruction::LimitDay, true, 0, 20)]
+    #[case::short(OrderInstruction::LimitIoc, true, 0, -20)]
+    #[case::cover(OrderInstruction::LimitIoc, true, -20, 0)]
+    #[case::exit(OrderInstruction::LimitIoc, false, 20, 0)]
+    #[tokio::test]
+    async fn derivative_admission_replays_after_lost_publication(
+        #[case] instruction: OrderInstruction,
+        #[case] future: bool,
+        #[case] held: i64,
+        #[case] projected: i64,
+    ) {
+        use nautilus_model::{
+            financial::QuoteConvention,
+            orders::{Order, OrderTestBuilder},
+            types::{Price, Quantity},
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::tests::fixture,
+            production_risk::{AdmissionDenied, ProductionDerivativeRisk, tests::setup},
+            provider::InstrumentFamily,
+        };
+
+        let (mut verified, mut terms) = fixture();
+        verified.manifest.family = if future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+            InstrumentFamily::Future
+        } else {
+            InstrumentFamily::Option
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiled.jsonl");
+        drop(OrderJournal::create(&path, "account").unwrap());
+        let mut owner = SandboxOrderClient::reopen_class(
+            &path,
+            "account",
+            "fixture".into(),
+            10,
+            Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+        )
+        .unwrap();
+        let at = now();
+        verified.observed_at = at;
+        let age = 30_000_000_000;
+        let side = if projected > held {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(side)
+            .time_in_force(if instruction == OrderInstruction::LimitDay {
+                TimeInForce::Day
+            } else {
+                TimeInForce::Ioc
+            })
+            .quantity(Quantity::from(20))
+            .price(Price::from("100.00"))
+            .build();
+        let cmd =
+            SubmitOrder::from_order(&native, native.trader_id(), None, None, UUID4::new(), at);
+        let mut order = PreparedOrder::prepare(
+            "account",
+            cmd.command_id,
+            cmd.client_order_id,
+            &verified,
+            &terms,
+            side,
+            instruction,
+            20.into(),
+            Some(100.into()),
+            at,
+            age,
+        )
+        .unwrap();
+        let mut max_short_units = HashMap::new();
+
+        if held < 0 || projected < 0 {
+            order.short_strategy = Some(cmd.strategy_id);
+            max_short_units.insert(order.instrument(), 20);
+        }
+
+        if held != 0 {
+            order.reduction = Some((
+                cmd.strategy_id,
+                nautilus_common::cache::netting_position_id(order.instrument(), cmd.strategy_id),
+            ));
+        }
+        let event = order.initial_submission_event(&cmd, owner.account_id().unwrap(), None, at);
+        let (mut profile, _, _) = setup();
+        profile.strategy_id = cmd.strategy_id;
+        let seconds = at.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        owner.derivative_risk = Some(ProductionDerivativeRisk {
+            profile,
+            max_short_units,
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        });
+        let funding = DerivativeFunding {
+            held,
+            projected,
+            debit: Decimal::new(90, 9),
+            queue_debit: Decimal::new(100, 9),
+            remaining: Decimal::new(10, 9),
+            adjusted_equity_nanos: 902,
+            fees_nanos: 1,
+        };
+
+        for change in [
+            "missing",
+            "debit",
+            "queue",
+            "free",
+            "loss",
+            "units",
+            "direction",
+        ] {
+            let mut proof = funding.clone();
+            match change {
+                "debit" => proof.debit = Decimal::new(101, 9),
+                "queue" => proof.queue_debit = Decimal::new(101, 9),
+                "free" => proof.remaining = Decimal::new(9, 9),
+                "loss" => proof.fees_nanos += 1,
+                "units" => proof.projected = if projected < 0 { -30 } else { 30 },
+                "direction" => proof.held = projected,
+                "missing" => {}
+                _ => unreachable!(),
+            }
+            let slot = owner.client.reserve_order().await;
+            let error = owner
+                .submit_after_admission(
+                    order.clone(),
+                    age,
+                    Some(slot),
+                    (change != "missing").then_some(SubmissionRisk::Derivative(proof)),
+                    || panic!("invalid risk admission reached publication"),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error.downcast_ref::<AdmissionDenied>(),
+                    Some(AdmissionDenied::Risk)
+                ),
+                "{change}: {error:#}"
+            );
+            assert!(owner.journal().requests().is_empty());
+        }
+
+        let slot = owner.client.reserve_order().await;
+        let error = owner
+            .submit_after_admission(
+                order.clone(),
+                age,
+                Some(slot),
+                Some(SubmissionRisk::Derivative(funding)),
+                || anyhow::bail!("publication interrupted"),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "publication interrupted");
+        drop(owner);
+
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        assert_eq!(journal.pending(), vec![cmd.command_id]);
+        let retained = journal.order(cmd.command_id).unwrap();
+        assert_eq!(retained.direct_submission(), Some(event));
+        assert_eq!(
+            retained.request_body().unwrap(),
+            order.request_body().unwrap()
+        );
+        drop(journal);
+
+        let json = OrderJournal::read_derivative_admissions_json(&path, "account", None).unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["client_order_id"], cmd.client_order_id.to_string());
+        assert_eq!(rows[0]["admission"]["request"], cmd.command_id.to_string());
+        assert_eq!(rows[0]["admission"]["funding"]["projected"], projected);
+        assert_eq!(rows[0]["admission"]["funding"]["fees_nanos"], 1);
+
+        let original = std::fs::read_to_string(&path).unwrap();
+        for (field, invalid) in [
+            ("adjusted_equity_nanos", 901),
+            ("projected", if projected < 0 { -10 } else { 10 }),
+            ("max_order_units", 10),
+            ("day_start_secs", 75600),
+            ("min_free_rub_nanos", 11),
+            ("max_batch_debit_rub_nanos", 99),
+        ] {
+            let mut lines = original.lines().map(str::to_owned).collect::<Vec<_>>();
+            let last = lines.last_mut().unwrap();
+            let record: serde_json::Value = serde_json::from_str(last).unwrap();
+            let evidence = &record["DerivativeSubmit"]["admission"];
+            let previous = match field {
+                "adjusted_equity_nanos" | "projected" => &evidence["funding"][field],
+                "max_order_units" => &evidence["risk"]["profile"]["limits"]["TEST.MOEX"][field],
+                "day_start_secs" => &evidence["risk"]["profile"][field],
+                _ => &evidence["risk"][field],
+            };
+            assert!(previous.is_number());
+            *last = last.replace(
+                &format!("\"{field}\":{previous}"),
+                &format!("\"{field}\":{invalid}"),
+            );
+            std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+            assert!(OrderJournal::reopen(&path, "account").is_err(), "{field}");
         }
     }
 

@@ -1,5 +1,10 @@
 //! Operator limits shared by sandbox execution and production derivative previews.
 
+use nautilus_core::UUID4;
+use nautilus_model::{enums::OrderSide, events::OrderSubmitted};
+use rust_decimal::Decimal;
+use serde::Serialize;
+
 use super::{
     AccountObservation, Context, Deserialize, HashMap, InstrumentId, ProductionCashRisk,
     StrategyId, UnixNanos,
@@ -7,13 +12,14 @@ use super::{
 use crate::{
     execution::money_nanos,
     history_recovery::CashTransferPosting,
+    orders::{OrderInstruction, PreparedOrder},
     provider::{DerivativeOrderPreview, InstrumentFamily, VerifiedInstrument},
 };
 
 /// Explicit Moscow-day limits. The profile supplies routing, loss and long
 /// position limits. Short limits apply only to futures and default to zero
 /// for instruments absent from the map. All quantities are native units.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProductionDerivativeRisk {
     pub profile: ProductionCashRisk,
@@ -60,28 +66,44 @@ impl ProductionDerivativeRisk {
             "invalid derivative profile or routing"
         );
 
-        for (id, limits) in &profile.limits {
+        for id in profile.limits.keys() {
             let item = listings
                 .iter()
                 .find(|row| row.manifest.mapping.instrument == *id)
                 .context("derivative profile outside inventory")?;
-            let lot = i64::from(item.manifest.mapping.lot_size);
-            let short = self.max_short_units.get(id).copied().unwrap_or(0);
-            anyhow::ensure!(
-                matches!(
-                    item.manifest.family,
-                    InstrumentFamily::Future | InstrumentFamily::Option
-                ) && lot > 0
-                    && limits.max_order_units > 0
-                    && limits.max_position_units > 0
-                    && limits.max_order_units % lot == 0
-                    && limits.max_position_units % lot == 0
-                    && short >= 0
-                    && short % lot == 0
-                    && (short == 0 || item.manifest.family == InstrumentFamily::Future),
-                "invalid derivative position limits"
-            );
+            self.check_contract_limits(
+                *id,
+                item.manifest.family,
+                i64::from(item.manifest.mapping.lot_size),
+            )?;
         }
+        Ok(())
+    }
+
+    fn check_contract_limits(
+        &self,
+        id: InstrumentId,
+        family: InstrumentFamily,
+        lot: i64,
+    ) -> anyhow::Result<()> {
+        let limits = self
+            .profile
+            .limits
+            .get(&id)
+            .context("missing contract limits")?;
+        let short = self.max_short_units.get(&id).copied().unwrap_or_default();
+        anyhow::ensure!(
+            matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                && lot > 0
+                && limits.max_order_units > 0
+                && limits.max_position_units > 0
+                && limits.max_order_units % lot == 0
+                && limits.max_position_units % lot == 0
+                && short >= 0
+                && short % lot == 0
+                && (short == 0 || family == InstrumentFamily::Future),
+            "invalid derivative position limits"
+        );
         Ok(())
     }
 
@@ -156,8 +178,8 @@ impl ProductionDerivativeRisk {
         transfers: Option<&[CashTransferPosting]>,
         fees: i128,
         now: UnixNanos,
-    ) -> anyhow::Result<()> {
-        self.check_observations(snapshots, transfers, fees, now)?;
+    ) -> anyhow::Result<i128> {
+        let equity = self.check_observations(snapshots, transfers, fees, now)?;
         let inventory: HashMap<_, _> = listings
             .iter()
             .map(|item| (item.manifest.mapping.instrument, item))
@@ -238,7 +260,7 @@ impl ProductionDerivativeRisk {
                 );
             }
         }
-        Ok(())
+        Ok(equity)
     }
 
     fn check_observations(
@@ -247,8 +269,13 @@ impl ProductionDerivativeRisk {
         transfers: Option<&[CashTransferPosting]>,
         fees: i128,
         now: UnixNanos,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<i128> {
         self.profile.check_day(now)?;
+        anyhow::ensure!(
+            !snapshots.is_empty() && fees >= 0,
+            "missing derivative equity or negative fees"
+        );
+        let mut minimum = i128::MAX;
 
         for snapshot in snapshots {
             self.profile
@@ -257,7 +284,156 @@ impl ProductionDerivativeRisk {
                 .check_day(snapshot.portfolio_window.started_at)?;
             let adjusted = self.profile.performance_snapshot(snapshot, transfers)?;
             self.profile.check_equity(&adjusted, fees)?;
+            minimum = minimum.min(
+                adjusted
+                    .reported_portfolio_value
+                    .as_ref()
+                    .context("missing derivative equity")?
+                    .amount_nanos,
+            );
         }
+        Ok(minimum)
+    }
+}
+
+// Keep the aggregate projection (including working orders and list tails)
+// distinct from the cumulative queue debit. A DAY order can occur in both.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DerivativeFunding {
+    pub held: i64,
+    pub projected: i64,
+    pub debit: Decimal,
+    pub queue_debit: Decimal,
+    pub remaining: Decimal,
+    pub adjusted_equity_nanos: i128,
+    pub fees_nanos: i128,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DerivativeAdmission {
+    pub(crate) request: UUID4,
+    submission: UUID4,
+    instruction: OrderInstruction,
+    units: i64,
+    price: Option<Decimal>,
+    checked_at: UnixNanos,
+    risk: ProductionDerivativeRisk,
+    funding: DerivativeFunding,
+}
+
+impl DerivativeAdmission {
+    pub(crate) fn new(
+        profile: &ProductionDerivativeRisk,
+        order: &PreparedOrder,
+        funding: DerivativeFunding,
+        checked_at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        // Persist only the applicable limits, even for a large configured universe.
+        let id = order.instrument();
+        let base = &profile.profile;
+        let limits = base.limits.get(&id).context("missing derivative profile")?;
+        let risk = ProductionDerivativeRisk {
+            profile: ProductionCashRisk {
+                broker_account: base.broker_account.clone(),
+                strategy_id: base.strategy_id,
+                day_start_secs: base.day_start_secs,
+                opening_equity_rub_nanos: base.opening_equity_rub_nanos,
+                max_daily_loss_rub_nanos: base.max_daily_loss_rub_nanos,
+                limits: HashMap::from([(id, limits.clone())]),
+            },
+            max_short_units: profile
+                .max_short_units
+                .get(&id)
+                .map(|&units| (id, units))
+                .into_iter()
+                .collect(),
+            max_batch_debit_rub_nanos: profile.max_batch_debit_rub_nanos,
+            min_free_rub_nanos: profile.min_free_rub_nanos,
+        };
+        let admission = Self {
+            request: order.request_id(),
+            submission: Self::event(order)?.event_id,
+            instruction: order.instruction(),
+            units: order.native_units(order.lots())?,
+            price: order.native_price(),
+            checked_at,
+            risk,
+            funding,
+        };
+        admission.verify(order)?;
+        Ok(admission)
+    }
+
+    fn event(order: &PreparedOrder) -> anyhow::Result<OrderSubmitted> {
+        order
+            .direct_submission()
+            .or_else(|| order.release_submission())
+            .or_else(|| order.list_submission().map(|(_, event)| event))
+            .context("missing derivative submission event")
+    }
+
+    pub(crate) fn verify(&self, order: &PreparedOrder) -> anyhow::Result<()> {
+        let risk = &self.risk;
+        let profile = &risk.profile;
+        let id = order.instrument();
+        let event = Self::event(order)?;
+        profile.check_day(order.prepared_at())?;
+        profile.check_day(self.checked_at)?;
+        anyhow::ensure!(
+            profile.valid_scope(order.account())
+                && profile.strategy_id == event.strategy_id
+                && order.prepared_at() <= event.ts_event
+                && event.ts_event <= self.checked_at
+                && self.request == order.request_id()
+                && self.submission == event.event_id
+                && self.instruction == order.instruction()
+                && self.price == order.native_price()
+                && self.units == order.native_units(order.lots())?
+                && profile.limits.len() == 1
+                && risk.max_short_units.keys().all(|key| *key == id),
+            "derivative admission route or request mismatch"
+        );
+        let lot = order.native_units(1)?;
+        risk.check_contract_limits(id, order.family().context("missing contract family")?, lot)?;
+        let funding = &self.funding;
+        let held = funding.held;
+        let projected = funding.projected;
+        let delta = match order.side() {
+            OrderSide::Buy => projected.checked_sub(held),
+            OrderSide::Sell => held.checked_sub(projected),
+        };
+        anyhow::ensure!(
+            held % lot == 0
+                && projected % lot == 0
+                && delta.is_some_and(|units| units >= self.units)
+                && (order.reduction.is_none() || projected.unsigned_abs() < held.unsigned_abs())
+                && (held == 0 || projected == 0 || held.signum() == projected.signum())
+                && ((held < 0 || projected < 0) == order.short_strategy.is_some())
+                && order
+                    .short_strategy
+                    .is_none_or(|strategy| strategy == profile.strategy_id),
+            "invalid derivative admission exposure"
+        );
+        risk.check_position(id, u64::try_from(self.units)?, projected)?;
+        anyhow::ensure!(
+            risk.max_batch_debit_rub_nanos > 0
+                && risk.min_free_rub_nanos >= 0
+                && funding.debit >= Decimal::ZERO
+                && funding.queue_debit >= Decimal::ZERO
+                && funding.debit.max(funding.queue_debit)
+                    <= Decimal::try_from_i128_with_scale(risk.max_batch_debit_rub_nanos, 9)?
+                && funding.remaining
+                    >= Decimal::try_from_i128_with_scale(risk.min_free_rub_nanos, 9)?
+                && funding.fees_nanos >= 0
+                && funding
+                    .adjusted_equity_nanos
+                    .checked_sub(funding.fees_nanos)
+                    .is_some_and(|net| net
+                        > profile.opening_equity_rub_nanos - profile.max_daily_loss_rub_nanos),
+            "derivative admission exceeds debit, free cash or loss limits"
+        );
         Ok(())
     }
 }

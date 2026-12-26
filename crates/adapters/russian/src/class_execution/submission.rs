@@ -6,6 +6,7 @@ use nautilus_model::{enums::TimeInForce, identifiers::StrategyId};
 
 use super::*;
 use crate::{
+    execution::SubmissionRisk,
     order_list::{
         ActiveList, ListAdmission, ListStop, check_waiting, prepare_within_budget, until_cancel,
     },
@@ -914,7 +915,7 @@ impl Batch {
                 )),
             );
             let prepared = crate::order_list::admit(active.as_deref(), cmd, prepared).await;
-            let (mut order, inventory, purchase, slot) = match prepared {
+            let (mut order, inventory, purchase, funding, slot) = match prepared {
                 Ok(order) => order,
                 Err(e) => {
                     log::warn!("T-Bank class admission withheld: {e:#}");
@@ -932,15 +933,16 @@ impl Batch {
                 crate::order_list::retain_tail(&mut order, &commands[1..]);
             }
 
-            let evidence =
-                inventory
-                    .as_deref()
-                    .map(|snapshot| crate::execution::CashSubmissionRisk {
+            let evidence = funding.map(SubmissionRisk::Derivative).or_else(|| {
+                inventory.as_deref().map(|snapshot| {
+                    SubmissionRisk::Cash(crate::execution::CashSubmissionRisk {
                         strategy: cmd.strategy_id,
                         snapshot,
                         purchase: purchase.as_ref(),
                         list: None,
-                    });
+                    })
+                })
+            });
 
             if let Err(e) = owner
                 .submit_after_admission(order, self.scope.max_age_ns, Some(slot), evidence, || {
@@ -999,6 +1001,7 @@ impl Batch {
         PreparedOrder,
         Option<Box<crate::accounts::AccountObservation>>,
         Option<crate::production_risk::PurchaseBudget>,
+        Option<DerivativeFunding>,
         crate::tbank::OrderSlot,
     )> {
         anyhow::ensure!(
@@ -1027,14 +1030,17 @@ impl Batch {
         )
         .await?;
 
+        let mut funding = funding;
+
         if self.scope.multiple_contracts() {
             let risk = owner
                 .derivative_risk
                 .as_ref()
                 .context("missing derivative profile")?;
-            self.derivative_debit = funding
-                .context("missing derivative funding")?
-                .queue_debit(self.derivative_debit, risk.max_batch_debit_rub_nanos)?;
+            let (budget, proof) = funding.as_mut().context("missing derivative funding")?;
+            self.derivative_debit =
+                budget.queue_debit(self.derivative_debit, risk.max_batch_debit_rub_nanos)?;
+            proof.queue_debit = self.derivative_debit;
         }
 
         let slot = owner
@@ -1063,7 +1069,13 @@ impl Batch {
                     .context("missing class reduction target")?,
             ));
         }
-        Ok((order, cut.production_inventory, purchase, slot))
+        Ok((
+            order,
+            cut.production_inventory,
+            purchase,
+            funding.map(|(_, proof)| proof),
+            slot,
+        ))
     }
 }
 

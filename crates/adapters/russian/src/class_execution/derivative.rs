@@ -276,7 +276,7 @@ impl ClassScope {
         proposed: &PreparedOrder,
         cut: &ClassCut,
         strategy: StrategyId,
-    ) -> anyhow::Result<(ClassBudget, Decimal)> {
+    ) -> anyhow::Result<(ClassBudget, Decimal, Option<DerivativeFunding>)> {
         let risk = owner
             .derivative_risk
             .as_ref()
@@ -357,7 +357,12 @@ impl ClassScope {
         }
         let budget = funding.budget(wallet, guarantee, proposed_debit, proposed.lots(), risk)?;
         let fees = Money::from_decimal_exact(funding.fees, Currency::RUB())?;
-        risk.check_portfolio(
+        let fees_nanos = crate::execution::money_nanos(fees)?;
+        let &(held, projected) = funding
+            .projected
+            .get(&proposed.instrument())
+            .context("missing DAY position projection")?;
+        let adjusted_equity_nanos = risk.check_portfolio(
             self.instruments(),
             &[&observations.before, &observations.after],
             funding
@@ -365,10 +370,19 @@ impl ClassScope {
                 .into_iter()
                 .map(|(id, (held, projected))| (id, held, projected)),
             Some(&observations.deposits),
-            crate::execution::money_nanos(fees)?,
+            fees_nanos,
             clock(),
         )?;
-        Ok((budget, funding.fees))
+        let evidence = DerivativeFunding {
+            held,
+            projected,
+            debit: funding.working,
+            remaining: budget.remaining,
+            queue_debit: Decimal::ZERO,
+            adjusted_equity_nanos,
+            fees_nanos,
+        };
+        Ok((budget, funding.fees, Some(evidence)))
     }
 }
 
@@ -777,7 +791,7 @@ impl TBankSandboxExecutionConfig {
                             Money::from_decimal_exact(budget.remaining, Currency::RUB())?;
                         (budget, fee, remaining)
                     } else {
-                        let (budget, fee) = verify_class_funding(
+                        let (budget, fee, _) = verify_class_funding(
                             &client,
                             (&order, &[]),
                             item,
