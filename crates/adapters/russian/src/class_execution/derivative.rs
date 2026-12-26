@@ -19,6 +19,7 @@ pub(crate) enum ObserverOrderQuery<'a> {
 // charges each command once, even if a previous command is still working.
 #[derive(Default)]
 struct DayFunding {
+    margins: HashMap<InstrumentId, Decimal>,
     held_margin: Decimal,
     projected: HashMap<InstrumentId, (i64, i64)>,
     working: Decimal,
@@ -26,6 +27,52 @@ struct DayFunding {
 }
 
 impl DayFunding {
+    async fn price_purchase(
+        &self,
+        client: &TBankClient,
+        order: &PreparedOrder,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        executed: i64,
+    ) -> anyhow::Result<(Decimal, Decimal)> {
+        anyhow::ensure!(
+            order.matches_listing(item)
+                && order.terms_id() == terms.id
+                && (0..order.lots()).contains(&executed),
+            "working derivative terms changed"
+        );
+        let lots = order.lots() - executed;
+        let margin = self.margins.get(&order.instrument()).copied();
+        let base = remaining_cash_requirement(order, item, terms, executed, margin)?;
+        let (debit, fee) = match item.manifest.family {
+            InstrumentFamily::Future => {
+                let (extra, fee) = client
+                    .sandbox_futures_surcharge(order, lots, terms, margin)
+                    .await?;
+                (
+                    base.checked_add(extra)
+                        .context("derivative margin overflow")?,
+                    fee,
+                )
+            }
+            InstrumentFamily::Option => {
+                let quote = client
+                    .estimate_option_premium(order, lots, item, terms)
+                    .await?;
+                let fee = quote.commission.as_decimal();
+                anyhow::ensure!(
+                    fee <= crate::risk::sandbox_commission_allowance(
+                        quote.broker_premium.as_decimal()
+                    )?,
+                    "option commission exceeds sandbox allowance"
+                );
+                (base, fee)
+            }
+            _ => anyhow::bail!("non-derivative DAY purchase"),
+        };
+        Ok((debit, fee))
+    }
+
     fn reserve_futures(
         &mut self,
         item: &VerifiedInstrument,
@@ -139,6 +186,32 @@ impl DayFunding {
 }
 
 impl ClassScope {
+    async fn day_inventory(
+        &self,
+        client: &TBankClient,
+        cut: &ClassCut,
+        purchases: HashSet<InstrumentId>,
+    ) -> anyhow::Result<DayFunding> {
+        let mut funding = DayFunding::default();
+
+        for item in self.instruments() {
+            let id = item.manifest.mapping.instrument;
+            let held = scoped_units(self, cut, item)?;
+            let purchasing = purchases.contains(&id);
+            if item.manifest.family == InstrumentFamily::Future && (!held.is_zero() || purchasing) {
+                let margin = live_instruments::futures_margin(client, item).await?;
+                funding.reserve_futures(item, held, purchasing, margin)?;
+                if purchasing {
+                    funding.margins.insert(id, margin.0);
+                }
+            } else {
+                anyhow::ensure!(held >= Decimal::ZERO, "short option inventory");
+            }
+        }
+
+        Ok(funding)
+    }
+
     pub(super) async fn day_funding(
         &self,
         client: &TBankClient,
@@ -158,8 +231,6 @@ impl ClassScope {
         let [wallet] = cut.balances.as_slice() else {
             anyhow::bail!("expected one sandbox derivative wallet");
         };
-        let mut margins = HashMap::new();
-        let mut funding = DayFunding::default();
         let mut purchases = Vec::new();
 
         for request in owner.journal().pending() {
@@ -194,20 +265,16 @@ impl ClassScope {
             .context("invalid derivative DAY split")?;
         purchases.push((proposed, 0));
 
-        for item in self.instruments() {
-            let id = item.manifest.mapping.instrument;
-            let held = scoped_units(self, cut, item)?;
-            let purchasing = purchases.iter().any(|(order, _)| order.instrument() == id);
-            if item.manifest.family == InstrumentFamily::Future && (!held.is_zero() || purchasing) {
-                let margin = live_instruments::futures_margin(client, item).await?;
-                funding.reserve_futures(item, held, purchasing, margin)?;
-                if purchasing {
-                    margins.insert(id, margin.0);
-                }
-            } else {
-                anyhow::ensure!(held >= Decimal::ZERO, "short option inventory");
-            }
-        }
+        let mut funding = self
+            .day_inventory(
+                client,
+                cut,
+                purchases
+                    .iter()
+                    .map(|(order, _)| order.instrument())
+                    .collect(),
+            )
+            .await?;
 
         let mut proposed_debit = Decimal::ZERO;
 
@@ -215,41 +282,9 @@ impl ClassScope {
             let item = self.listing(order.instrument())?;
             let at = clock();
             let terms = self.book.resolve(order.instrument(), at, at)?;
-            anyhow::ensure!(
-                order.matches_listing(item)
-                    && order.terms_id() == terms.id
-                    && (0..order.lots()).contains(&executed),
-                "working derivative terms changed"
-            );
-            let lots = order.lots() - executed;
-            let margin = margins.get(&order.instrument()).copied();
-            let base = remaining_cash_requirement(order, item, terms, executed, margin)?;
-            let (debit, fee) = match item.manifest.family {
-                InstrumentFamily::Future => {
-                    let (extra, fee) = client
-                        .sandbox_futures_surcharge(order, lots, terms, margin)
-                        .await?;
-                    (
-                        base.checked_add(extra)
-                            .context("derivative margin overflow")?,
-                        fee,
-                    )
-                }
-                InstrumentFamily::Option => {
-                    let quote = client
-                        .estimate_option_premium(order, lots, item, terms)
-                        .await?;
-                    let fee = quote.commission.as_decimal();
-                    anyhow::ensure!(
-                        fee <= crate::risk::sandbox_commission_allowance(
-                            quote.broker_premium.as_decimal()
-                        )?,
-                        "option commission exceeds sandbox allowance"
-                    );
-                    (base, fee)
-                }
-                _ => anyhow::bail!("non-derivative DAY purchase"),
-            };
+            let (debit, fee) = funding
+                .price_purchase(client, order, item, terms, executed)
+                .await?;
             funding.add(
                 risk,
                 order,
@@ -586,6 +621,7 @@ impl TBankSandboxExecutionConfig {
     pub(crate) async fn preview_profiled_derivatives(
         &self,
         strategy: StrategyId,
+        day_purchases: bool,
         batch: &DerivativeBatch<'_>,
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
@@ -645,6 +681,16 @@ impl TBankSandboxExecutionConfig {
                 let mut spent = Decimal::ZERO;
                 let mut free = balance.free.as_decimal();
 
+                let mut day = if day_purchases {
+                    let ids = requests
+                        .iter()
+                        .map(|request| request.instrument_id)
+                        .collect();
+                    Some(scope.day_inventory(&client, &cut, ids).await?)
+                } else {
+                    None
+                };
+
                 for (index, request) in requests.iter().enumerate() {
                     let item = scope.listing(request.instrument_id)?;
                     cut.units = scoped_units(&scope, &cut, item)?;
@@ -657,21 +703,40 @@ impl TBankSandboxExecutionConfig {
                     let mut order = batch.prepare(index, account, item, terms, at, age)?;
                     mark_futures_short(&mut order, item, &selected, &cut, strategy)?;
                     let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
-                    let (budget, fee) = verify_class_funding(
-                        &client,
-                        (&order, &[]),
-                        item,
-                        &cut,
-                        &selected,
-                        terms,
-                        (&owner, strategy, None),
-                    )
-                    .await?;
+                    let (budget, fee, remaining_cash) = if let Some(funding) = &mut day {
+                        let (debit, fee) = funding
+                            .price_purchase(&client, &order, item, terms, 0)
+                            .await?;
+                        funding.add(risk, &order, cut.local_units, 0, debit, fee)?;
+                        // The DAY budget already includes every preceding purchase.
+                        let budget = funding.budget(
+                            &balance,
+                            balance.locked.as_decimal(),
+                            debit,
+                            order.lots(),
+                            risk,
+                        )?;
+                        let remaining =
+                            Money::from_decimal_exact(budget.remaining, Currency::RUB())?;
+                        (budget, fee, remaining)
+                    } else {
+                        let (budget, fee) = verify_class_funding(
+                            &client,
+                            (&order, &[]),
+                            item,
+                            &cut,
+                            &selected,
+                            terms,
+                            (&owner, strategy, None),
+                        )
+                        .await?;
+                        let remaining = budget.reserve_preview(&mut spent, &mut free)?;
+                        (budget, fee, remaining)
+                    };
                     let (held, projected) = budget.positions(&order, cut.local_units)?;
                     let (position_units, projected_units) =
                         plan.project(request, held, projected, max_lots)?;
                     let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
-                    let remaining_cash = budget.reserve_preview(&mut spent, &mut free)?;
                     estimates.push((
                         terms.id.clone(),
                         crate::provider::DerivativeOrderPreview {

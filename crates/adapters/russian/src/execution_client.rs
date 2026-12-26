@@ -3419,6 +3419,7 @@ impl TBankSandboxOrderConfig {
         self.base
             .preview_profiled_derivatives(
                 strategy,
+                false,
                 &crate::provider::DerivativeBatch::limits(requests),
                 risk,
             )
@@ -3465,8 +3466,17 @@ impl TBankSandboxOrderConfig {
             orders,
             &self.base.reconciliation.instruments,
         )?;
+        let day_purchases = self.derivative_mode == DerivativeMode::Day
+            && instruction == crate::orders::OrderInstruction::LimitDay;
+        anyhow::ensure!(
+            !day_purchases
+                || orders
+                    .iter()
+                    .all(|order| order.order_side == OrderSide::Buy),
+            "sandbox DAY admission only supports opening purchases"
+        );
         self.base
-            .preview_profiled_derivatives(strategy, &batch, risk)
+            .preview_profiled_derivatives(strategy, day_purchases, &batch, risk)
             .await
     }
 

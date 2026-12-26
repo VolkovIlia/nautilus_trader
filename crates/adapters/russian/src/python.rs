@@ -4132,6 +4132,11 @@ impl TBankSandboxExecutionClientConfig {
             .settlement_config()
             .with_derivative_risk(risk)
             .map_err(to_pyvalue_err)?;
+        let config = if self.derivative_mode == DerivativeMode::Day {
+            config.with_derivative_day().map_err(to_pyvalue_err)?
+        } else {
+            config
+        };
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = config
                 .preview_native_derivatives(instruction, &orders)

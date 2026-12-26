@@ -8351,13 +8351,14 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         tif: TimeInForce = TimeInForce.IOC,
         price: str = "1",
         quantity: str = "1",
+        side: OrderSide = OrderSide.BUY,
     ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
             strategy_id=owner,
             instrument_id=InstrumentId.from_str(ids[key]),
             client_order_id=ClientOrderId(name),
-            order_side=OrderSide.BUY,
+            order_side=side,
             quantity=Quantity.from_str(quantity),
             price=Price.from_str(price),
             time_in_force=tif,
@@ -8395,6 +8396,11 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         await trading.preview_derivative_ioc([option, future_day])
     with pytest.raises(RuntimeError, match="duplicate"):
         await trading.preview_derivative_day([future_day, future_day])
+    sale = native_limit("future", "future-sale", tif=TimeInForce.DAY, side=OrderSide.SELL)
+    with pytest.raises(RuntimeError, match="only supports opening purchases"):
+        await day.preview_derivative_day([option_day, sale])
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await guarded.preview_derivative_day([sale])
     second_day = native_limit("future", "future-day-2", tif=TimeInForce.DAY)
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await day.preview_derivative_day([future_day, option_day, second_day])

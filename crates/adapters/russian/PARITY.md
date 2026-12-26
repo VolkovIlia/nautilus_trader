@@ -5253,6 +5253,13 @@ trader and strategy and reject duplicate identities and unsupported instructions
 
 Sandbox and production `preview_derivative_day` accept multiple purchases of the same
 flat or long contract. Pass up to 128 events across at most 16 contracts.
+For a sandbox configuration with `with_derivative_day()`, native DAY
+estimates enforce opening buys only and use the same collateral and fee
+calculation as live admission. A batch reads the directional margins of
+held and requested futures once per contract. Each successive estimate
+deducts the cumulative purchase cost once. The general profiled preview
+remains available before enabling this execution mode.
+
 For each repeated purchase, `position_units` is the preceding projection
 for that contract and `projected_units` includes the new purchase.
 The cumulative lots must fit the lowest quoted capacity for that contract.
