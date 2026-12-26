@@ -1136,6 +1136,14 @@ impl PyTBankHistoryClient {
         "TBankHistoryClient"
     }
 
+    /// Return a client using paced ticker and board lookups for explicit MOEX selections.
+    /// This does not change full catalog discovery or the original client.
+    fn with_direct_lookups(&self) -> Self {
+        Self {
+            inner: self.inner.clone().with_direct_lookups(),
+        }
+    }
+
     /// Return current and matured RUB DFAs in catalog order.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDfa]]", imports = ("typing",)))]
     fn dfa_instruments<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

@@ -245,6 +245,24 @@ async def test_moex_shares_rejects_invalid_selections_before_broker_io() -> None
             await client.moex_shares([share, other])
 
 
+@pytest.mark.asyncio
+async def test_direct_lookups_validate_later_boards_before_broker_io() -> None:
+    """
+    Reject missing boards in both public discovery methods.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    direct = client.with_direct_lookups()
+    assert direct is not client
+    first = InstrumentId.from_str("SBER-TQBR.MOEX")
+    invalid = InstrumentId.from_str("MISSING.MOEX")
+
+    with pytest.raises(RuntimeError, match="board-qualified instrument required"):
+        await direct.moex_shares([first, invalid])
+
+    with pytest.raises(RuntimeError, match="board-qualified instrument required"):
+        await direct.moex_instruments([("share", first), ("future", invalid)])
+
+
 def test_broker_fx_requires_explicit_account_age_and_single_source() -> None:
     """
     Reject ambiguous or incomplete FX sources before starting network I/O.

@@ -651,6 +651,24 @@ Larger groups share a catalog request. Bond FX discovery always uses direct
 bond lookups. A failed full catalog download cannot establish complete
 coverage from a subset of direct lookups.
 
+For a known portfolio on a connection that cannot receive a large catalog,
+use `TBankClient::with_direct_lookups` in Rust or the Python equivalent.
+This applies to every family in `moex_instruments` and to `moex_shares`,
+including groups above the automatic thresholds. The client checks the
+entire selection for duplicate IDs, MOEX venue and valid ticker and board
+syntax before the first lookup. Each request shares the original client's
+reference rate limiter. Allow time for individual requests and a separate
+provider refresh at data client startup. Existing FX freshness limits apply.
+
+```python
+direct = client.with_direct_lookups()
+provider = await direct.moex_instruments(selections)
+config = TBankDataClientConfig([], "sandbox", token, provider=provider)
+```
+
+This mode requires known symbols. Full catalog calls such as `moex_catalog`
+still require a complete response to discover new or inactive listings.
+
 ```python
 sber = provider.id_by_ticker("SBER", board="TQBR")
 isin = provider.isin(sber)

@@ -511,6 +511,7 @@ impl CandleHistory {
 pub struct TBankClient {
     pub(crate) book_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
+    pub(crate) direct_lookups: bool,
     http: HttpClient,
     environment: Environment,
     token: SecretString,
@@ -1593,6 +1594,7 @@ impl TBankClient {
             "invalid API token"
         );
         Ok(Self {
+            direct_lookups: false,
             http: transport(timeout_secs)?,
             max_book_age_ns: None,
             book_terms: None,
@@ -1609,6 +1611,14 @@ impl TBankClient {
                 350,
             )),
         })
+    }
+
+    /// Resolve explicit MOEX selections by ticker and board regardless of group size.
+    /// Full catalog discovery and broker request pacing are unchanged.
+    #[must_use]
+    pub const fn with_direct_lookups(mut self) -> Self {
+        self.direct_lookups = true;
+        self
     }
 
     /// Limits exchange event age at receipt for REST books and book streams,
@@ -3170,6 +3180,16 @@ mod tests {
         evidence.exchange = "MOEX".into();
         evidence.bytes.push(b' ');
         assert!(evidence.days().is_err());
+    }
+
+    #[rstest::rstest]
+    fn direct_lookups_keep_reference_pacing_and_leave_the_original_policy_intact() {
+        let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        let direct = client.clone().with_direct_lookups();
+        assert!(!client.direct_lookups);
+        assert!(direct.direct_lookups);
+        assert_eq!(client.environment(), direct.environment());
+        assert!(client.reference_pacer.shares_clock(&direct.reference_pacer));
     }
 
     #[rstest::rstest]

@@ -760,7 +760,7 @@ impl TBankClient {
         TBankInstrumentUniverse::from_listings(&listings, observed)
     }
 
-    /// Discover a mixed data universe in caller order, fetching each required catalog once.
+    /// Discover a mixed data universe in caller order using the configured lookup policy.
     ///
     /// # Errors
     /// Returns an error if a listing is duplicated, ambiguous, unsupported or inexact.
@@ -794,6 +794,8 @@ impl TBankClient {
         selections: &[(InstrumentFamily, InstrumentId)],
         direct_bonds: bool,
     ) -> anyhow::Result<Vec<(InstrumentFamily, Value)>> {
+        let require_direct =
+            |family| self.direct_lookups || (direct_bonds && family == InstrumentFamily::Bond);
         let mut ids = HashSet::new();
         anyhow::ensure!(!selections.is_empty(), "empty instrument selection");
         for (family, id) in selections {
@@ -802,7 +804,7 @@ impl TBankClient {
                 "invalid or duplicate MOEX instrument"
             );
 
-            if direct_bonds && *family == InstrumentFamily::Bond {
+            if require_direct(*family) {
                 ticker_and_board(id)?;
             }
         }
@@ -818,9 +820,7 @@ impl TBankClient {
                 .filter_map(|(kind, id)| (kind == family).then_some(*id))
                 .collect::<Vec<_>>();
 
-            if (direct_bonds && *family == InstrumentFamily::Bond)
-                || family.direct_lookup(&requested)
-            {
+            if require_direct(*family) || family.direct_lookup(&requested) {
                 for instrument in requested {
                     rows.insert(instrument, self.direct_listing(*family, &instrument).await?);
                 }
@@ -2657,6 +2657,32 @@ pub(crate) mod tests {
             let error = client.moex_shares(&[share, id]).await.unwrap_err();
             assert_eq!(error.to_string(), "invalid or duplicate MOEX instrument");
         }
+    }
+
+    #[tokio::test]
+    async fn direct_lookups_validate_all_boards_before_the_first_request() {
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1)
+            .unwrap()
+            .with_direct_lookups();
+        let share = InstrumentId::from("SBER-TQBR.MOEX");
+        let invalid = InstrumentId::from("MISSING.MOEX");
+
+        for family in [
+            InstrumentFamily::Share,
+            InstrumentFamily::Fund,
+            InstrumentFamily::Bond,
+            InstrumentFamily::Currency,
+            InstrumentFamily::Future,
+            InstrumentFamily::Option,
+        ] {
+            let error = client
+                .moex_instruments(&[(InstrumentFamily::Share, share), (family, invalid)])
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "board-qualified instrument required");
+        }
+        let error = client.moex_shares(&[share, invalid]).await.unwrap_err();
+        assert_eq!(error.to_string(), "board-qualified instrument required");
     }
 
     #[rstest::rstest]
