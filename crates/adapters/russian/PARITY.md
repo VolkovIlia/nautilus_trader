@@ -452,7 +452,12 @@ blocks recovery.
 The production observer can restart and refresh the wallet with working
 DAY purchases when the original native cache covers every order. The
 client rechecks the complete unfilled order set before and after the
-account reads. It prices each order separately, including repeated
+account reads. At startup and during each refresh, every open order must
+be a standalone native DAY acceptance owned by the execution client.
+The client and venue IDs must point to each other in the cache. An old
+venue alias after replacement cannot establish an acceptance or a
+cancellation. UUID spelling variants count as the same request.
+The client prices each order separately, including repeated
 purchases of one contract. Order margin, option premiums and estimated
 commissions must sum exactly to the order block. The independent
 withdrawal limits must confirm the total and the separate guarantee on
@@ -5731,6 +5736,10 @@ query returns later fills by default. Pass `include_opening=True` in Python
 to include the original executions as the native client does. A broker trade
 after the opening keeps its venue order and trade IDs and has no local client
 order ID. The original observation time applies only to opening fills.
+Before returning live order or fill reports, the client checks the native
+cache. If a later external trade uses a venue ID already mapped to a local
+order, the query fails as a whole. This prevents the engine from routing
+that trade to a strategy using the venue ID alone.
 
 For example, to read the new executions first and then retrieve all fills
 for one specific venue order while the node is stopped:

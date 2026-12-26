@@ -40,7 +40,7 @@ struct ActiveLimit {
 pub(crate) struct ReconciledDays(HashMap<ClientOrderId, ActiveLimit>);
 
 impl ReconciledDays {
-    pub(crate) fn capture(cache: &Cache, trader: TraderId, account: AccountId) -> Self {
+    fn capture(cache: &Cache, trader: TraderId, account: AccountId) -> Self {
         let mut orders = HashMap::new();
 
         for order in cache.orders_open_refs(None, None, None, Some(&account), None) {
@@ -49,6 +49,38 @@ impl ReconciledDays {
             }
         }
         Self(orders)
+    }
+
+    pub(crate) fn capture_owned(
+        cache: &Cache,
+        trader: TraderId,
+        client: ClientId,
+        account: AccountId,
+    ) -> anyhow::Result<Self> {
+        let days = Self::capture(cache, trader, account);
+        anyhow::ensure!(
+            days.0.len() == cache.orders_open_count(None, None, None, Some(&account), None),
+            "incomplete observer DAY recovery"
+        );
+        days.verify_routes(cache, client)?;
+        Ok(days)
+    }
+
+    // The reverse index can retain old venue IDs after a replacement.
+    // Only the current mapping may establish a working or canceled DAY.
+    fn verify_routes(&self, cache: &Cache, client: ClientId) -> anyhow::Result<()> {
+        let mut requests = HashSet::new();
+
+        for limit in self.0.values() {
+            anyhow::ensure!(
+                cache.client_id(&limit.request) == Some(&client)
+                    && cache.venue_order_id(&limit.request) == Some(&limit.venue)
+                    && cache.client_order_id(&limit.venue) == Some(&limit.request)
+                    && requests.insert(opening_request_key(limit.request.as_str())),
+                "ambiguous or unowned observer DAY order"
+            );
+        }
+        Ok(())
     }
 
     // History queries may revisit a DAY order after the engine has already
@@ -75,12 +107,12 @@ impl ReconciledDays {
                 continue;
             };
             anyhow::ensure!(
-                cache.client_order_id(&limit.venue) == Some(&limit.request)
-                    && times.insert(limit.request, order.ts_last()).is_none()
+                times.insert(limit.request, order.ts_last()).is_none()
                     && self.0.insert(limit.request, limit).is_none(),
                 "ambiguous retained DAY cancellation"
             );
         }
+        self.verify_routes(cache, client)?;
         Ok(times)
     }
 
@@ -110,6 +142,7 @@ impl ReconciledDays {
             report.order_status == OrderStatus::Accepted
                 && report.filled_qty.is_zero()
                 && !cache.order_exists(&id)
+                && cache.venue_order_id(&id).is_none()
                 && cache.client_order_id(&report.venue_order_id).is_none(),
             "external DAY conflicts with native order"
         );
@@ -191,16 +224,10 @@ impl ReconciledDays {
         account: AccountId,
         reports: &[OrderStatusReport],
     ) -> anyhow::Result<HashSet<String>> {
-        let open = cache.orders_open_refs(None, None, None, Some(&account), None);
-        let prior = Self::capture(cache, trader, account);
+        let prior = Self::capture_owned(cache, trader, client, account)?;
         anyhow::ensure!(
-            open.len() == reports.len()
-                && reports.iter().all(|report| report.account_id == account)
-                && prior.0.values().all(|order| {
-                    cache.client_id(&order.request) == Some(&client)
-                        && cache.client_order_id(&order.venue) == Some(&order.request)
-                }),
-            "incomplete or unowned observer DAY recovery"
+            reports.iter().all(|report| report.account_id == account),
+            "unexpected observer DAY account"
         );
         prior
             .remaining_purchases(reports)
@@ -433,6 +460,12 @@ impl ActiveLimit {
             || init.post_only
             || init.reduce_only
             || init.emulation_trigger.is_some()
+            || init.trigger_instrument_id.is_some()
+            || init.contingency_type.is_some()
+            || init.linked_order_ids.is_some()
+            || init.display_qty.is_some()
+            || init.exec_spawn_id.is_some()
+            || init.exec_algorithm_params.is_some()
             || init.order_list_id.is_some()
             || init.parent_order_id.is_some()
             || init.exec_algorithm_id.is_some()
@@ -1612,6 +1645,15 @@ mod tests {
             );
         }
 
+        restored
+            .add_venue_order_id(&first.request, &VenueOrderId::from("replacement"), true)
+            .unwrap();
+        let mut days = ReconciledDays::default();
+        assert!(
+            days.include_cancellations(&restored, trader, client, account, |_| true)
+                .is_err()
+        );
+
         for limit in limits {
             let order = cache.order(&limit.request).unwrap();
             assert_eq!(order.status(), OrderStatus::Canceled);
@@ -1624,9 +1666,76 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn observer_day_requires_current_routes_and_distinct_requests() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{events::OrderAccepted, orders::OrderTestBuilder};
+
+        let account = Environment::Production.account_id("account").unwrap();
+        let client = ClientId::from("TBANK");
+        let mut cache = Cache::default();
+        let request = ClientOrderId::from("abcdefab-1234-4abc-8123-abcdefabcdef");
+        let venue = VenueOrderId::from("venue-1");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("FUT.MOEX"))
+            .client_order_id(request)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(20_u64))
+            .price(Price::from("1.25"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        let mut init = order.init_event().clone();
+        init.reconciliation = true;
+        let trader = init.trader_id;
+        let add = |cache: &mut Cache, id, venue| {
+            let mut init = init.clone();
+            init.client_order_id = id;
+            let accepted = OrderAccepted::new(
+                trader,
+                init.strategy_id,
+                init.instrument_id,
+                id,
+                venue,
+                account,
+                UUID4::new(),
+                12.into(),
+                15.into(),
+                true,
+            );
+            let order = OrderAny::from_events(vec![
+                OrderEventAny::Initialized(init),
+                OrderEventAny::Accepted(accepted),
+            ])
+            .unwrap();
+            cache.add_order(order, None, Some(client), false).unwrap();
+            cache.add_venue_order_id(&id, &venue, false).unwrap();
+        };
+        let capture = |cache: &Cache| ReconciledDays::capture_owned(cache, trader, client, account);
+        add(&mut cache, request, venue);
+        assert_eq!(capture(&cache).unwrap().0.len(), 1);
+        assert!(
+            ReconciledDays::capture_owned(&cache, trader, ClientId::from("OTHER"), account)
+                .is_err()
+        );
+        cache
+            .add_venue_order_id(&request, &VenueOrderId::from("replacement"), true)
+            .unwrap();
+        assert_eq!(cache.client_order_id(&venue), Some(&request));
+        assert!(capture(&cache).is_err());
+        cache.add_venue_order_id(&request, &venue, true).unwrap();
+        assert!(capture(&cache).is_ok());
+        add(
+            &mut cache,
+            ClientOrderId::from("ABCDEFAB-1234-4ABC-8123-ABCDEFABCDEF"),
+            VenueOrderId::from("venue-2"),
+        );
+        assert!(capture(&cache).is_err());
+    }
+
+    #[rstest::rstest]
     fn native_day_evidence_requires_the_original_reconciled_acceptance(
         #[values(false, true)] reconciled_init: bool,
         #[values(false, true)] reconciled_ack: bool,
+        #[values(false, true)] iceberg: bool,
     ) {
         use nautilus_core::UUID4;
         use nautilus_model::{events::OrderAccepted, orders::OrderTestBuilder};
@@ -1645,6 +1754,7 @@ mod tests {
             .build();
         let mut init = order.init_event().clone();
         init.reconciliation = reconciled_init;
+        init.display_qty = iceberg.then_some(Quantity::from(10_u64));
         let trader = init.trader_id;
         let accepted = OrderAccepted::new(
             trader,
@@ -1701,7 +1811,7 @@ mod tests {
                 retained.0.get(&request),
             )
         };
-        let confirmed = reconciled_init && reconciled_ack;
+        let confirmed = reconciled_init && reconciled_ack && !iceberg;
         assert_eq!(decode(&row).is_ok(), confirmed);
         let mut alias = state();
         alias["orderRequestId"] = json!("foreign");

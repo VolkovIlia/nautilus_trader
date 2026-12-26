@@ -1415,13 +1415,10 @@ fn native_inventory(
         )?;
     } else {
         if scope.is_derivative() && cut.production_inventory.is_some() && !cut.orders.is_empty() {
-            let retained = crate::provider::ReconciledDays::capture(&cache, trader, account);
+            let retained =
+                crate::provider::ReconciledDays::capture_owned(&cache, trader, client, account)?;
             anyhow::ensure!(
-                retained.covers_purchases(&cut.orders)
-                    && cut.orders.iter().all(|report| cache
-                        .client_order_id(&report.venue_order_id)
-                        .copied()
-                        == report.client_order_id),
+                retained.covers_purchases(&cut.orders),
                 "working observer purchases differ from native acceptances"
             );
         }
@@ -1668,11 +1665,12 @@ impl LifecyclePoll {
             && admission == ClassAdmission::Ready
         {
             let cache = self.cache.try_borrow()?;
-            Some(crate::provider::ReconciledDays::capture(
+            Some(crate::provider::ReconciledDays::capture_owned(
                 &cache,
                 self.trader,
+                self.client_id,
                 self.account,
-            ))
+            )?)
         } else {
             None
         };
@@ -1752,7 +1750,12 @@ impl LifecyclePoll {
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready
                 && *prior
-                    == crate::provider::ReconciledDays::capture(&cache, self.trader, self.account),
+                    == crate::provider::ReconciledDays::capture_owned(
+                        &cache,
+                        self.trader,
+                        self.client_id,
+                        self.account
+                    )?,
             "observer cache changed during order refresh"
         );
         let now = clock().as_u64();

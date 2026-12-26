@@ -41,6 +41,28 @@ impl ObserverOrderQuery<'_> {
     }
 }
 
+// A later broker trade has no trusted local request. The execution
+// engine can route a report by venue ID alone, including historical aliases.
+fn verify_external_routes(
+    cache: &Cache,
+    routes: impl Iterator<Item = (Option<ClientOrderId>, VenueOrderId)>,
+) -> anyhow::Result<()> {
+    for (request, venue) in routes {
+        if let Some(mapped) = cache.client_order_id(&venue) {
+            anyhow::ensure!(
+                request.as_ref() == Some(mapped) && cache.venue_order_id(mapped) == Some(&venue),
+                "observer report conflicts with native venue route"
+            );
+        } else if let Some(id) = request {
+            anyhow::ensure!(
+                cache.venue_order_id(&id).is_none() && !cache.order_exists(&id),
+                "observer report conflicts with native request"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ObserverEvidence {
     limits: crate::provider::ReconciledDays,
@@ -1205,6 +1227,13 @@ impl ClassExecutionClient {
             !self.has_observer_orders()?,
             "working orders changed during fill read"
         );
+        let cache = self.cache.try_borrow()?;
+        verify_external_routes(
+            &cache,
+            fills
+                .iter()
+                .map(|fill| (fill.client_order_id, fill.venue_order_id)),
+        )?;
         Ok(fills)
     }
 
@@ -1213,7 +1242,7 @@ impl ClassExecutionClient {
         owner: &SandboxOrderClient,
         query: ObserverOrderQuery<'_>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        tokio::time::timeout(
+        let reports = tokio::time::timeout(
             Duration::from_nanos(self.scope.max_age_ns),
             Box::pin(async {
                 if !self.has_observer_orders()? && owner.active_requests().await?.is_empty() {
@@ -1290,7 +1319,15 @@ impl ClassExecutionClient {
             }),
         )
         .await
-        .context("observer order query timed out")?
+        .context("observer order query timed out")??;
+        let cache = self.cache.try_borrow()?;
+        verify_external_routes(
+            &cache,
+            reports
+                .iter()
+                .map(|report| (report.client_order_id, report.venue_order_id)),
+        )?;
+        Ok(reports)
     }
 
     async fn retained_purchase_reports(
@@ -1304,7 +1341,12 @@ impl ClassExecutionClient {
         }
         let prior = {
             let cache = self.cache.try_borrow()?;
-            crate::provider::ReconciledDays::capture(&cache, self.trader, self.account)
+            crate::provider::ReconciledDays::capture_owned(
+                &cache,
+                self.trader,
+                self.id,
+                self.account,
+            )?
         };
 
         if prior.is_empty() || owner.active_requests().await?.is_empty() {
@@ -1395,8 +1437,12 @@ impl ClassExecutionClient {
         query: Option<ObserverOrderQuery<'_>>,
     ) -> anyhow::Result<ObserverEvidence> {
         let cache = self.cache.try_borrow()?;
-        let mut limits =
-            crate::provider::ReconciledDays::capture(&cache, self.trader, self.account);
+        let mut limits = crate::provider::ReconciledDays::capture_owned(
+            &cache,
+            self.trader,
+            self.id,
+            self.account,
+        )?;
         let cancellations = if let Some(query) = query {
             limits.include_cancellations(&cache, self.trader, self.id, self.account, |order| {
                 query.selects_cancellation(order)
@@ -1431,6 +1477,10 @@ impl ClassExecutionClient {
             "native order evidence changed during broker read"
         );
         prior.restore_times(&mut reports)?;
+        let cache = self.cache.try_borrow()?;
+        for report in &reports {
+            prior.limits.should_publish(&cache, report)?;
+        }
         Ok(reports)
     }
 
@@ -1825,6 +1875,27 @@ mod tests {
 
     use super::*;
     use crate::execution_client::{TBankProductionExecutionFactory, TBankReconciliationConfig};
+
+    #[rstest::rstest]
+    fn observer_reports_reject_conflicting_native_routes() {
+        let mut cache = Cache::default();
+        let request = ClientOrderId::from("ACK-1");
+        let venue = VenueOrderId::from("DAY-1");
+        let other = VenueOrderId::from("DAY-2");
+        let verify = |cache: &Cache, id, venue| {
+            verify_external_routes(cache, [(None, other), (id, venue)].into_iter())
+        };
+        assert!(verify(&cache, None, venue).is_ok());
+        cache.add_venue_order_id(&request, &venue, false).unwrap();
+        assert!(verify(&cache, None, venue).is_err());
+        assert!(verify(&cache, Some(request), venue).is_ok());
+        assert!(verify(&cache, Some(request), other).is_err());
+        assert!(verify(&cache, Some(ClientOrderId::from("ACK-2")), venue).is_err());
+        cache
+            .add_venue_order_id(&request, &VenueOrderId::from("DAY-3"), true)
+            .unwrap();
+        assert!(verify(&cache, Some(request), venue).is_err());
+    }
 
     #[rstest::rstest]
     fn observer_history_cancellation_requires_new_confirmation_and_preserves_time() {
