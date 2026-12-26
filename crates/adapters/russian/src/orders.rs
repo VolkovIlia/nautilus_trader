@@ -2492,6 +2492,31 @@ struct WireObservation {
     stages: Vec<WireStage>,
 }
 
+// A terminal state can be the first response after a lost submission.
+// Verify zero settlement before releasing the order from recovery.
+pub(crate) fn verify_empty_derivative_cancellation(row: &Value) -> anyhow::Result<()> {
+    // initialCommission and totalOrderAmount may still include the
+    // original estimate after a cancellation without trades.
+    anyhow::ensure!(
+        row["executionReportStatus"] == "EXECUTION_REPORT_STATUS_CANCELLED"
+            && integer(&row["lotsExecuted"])? == 0
+            && row["stages"].as_array().is_some_and(Vec::is_empty),
+        "missing DAY order has no confirmed unfilled cancellation"
+    );
+
+    for field in [
+        "executedOrderPrice",
+        "executedCommission",
+        "serviceCommission",
+    ] {
+        anyhow::ensure!(
+            crate::live_instruments::money(&row[field], Currency::RUB())?.is_zero(),
+            "canceled DAY order has a nonzero {field}"
+        );
+    }
+    Ok(())
+}
+
 impl BrokerOrderObservation {
     /// Validate a PostOrder/GetOrderState response against the immutable request.
     ///

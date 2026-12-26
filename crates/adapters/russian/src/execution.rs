@@ -3772,7 +3772,10 @@ impl SandboxOrderClient {
     ) -> anyhow::Result<(BrokerOrderObservation, Option<i128>)> {
         use nautilus_model::financial::QuoteConvention;
 
-        use crate::orders::{BrokerOrderStatus, OrderInstruction};
+        use crate::{
+            orders::{BrokerOrderStatus, OrderInstruction},
+            provider::InstrumentFamily,
+        };
 
         let order = self
             .journal
@@ -3799,6 +3802,18 @@ impl SandboxOrderClient {
                 {
                     total = order.sandbox_derivative_ioc_total(&raw, terms, status)?;
                 }
+            } else if order.instruction() == OrderInstruction::LimitDay
+                && status == BrokerOrderStatus::Cancelled
+                && matches!(
+                    order.family(),
+                    Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                )
+                && crate::tbank::integer(&raw["lotsExecuted"])? == 0
+            {
+                crate::orders::verify_empty_derivative_cancellation(&raw)?;
+                let prepared = order.prepared_at();
+                let terms = book.resolve(order.instrument(), prepared, prepared)?;
+                order.verify_class_limit(&raw, terms)?;
             } else if replacement
                 || order.instruction() == OrderInstruction::LimitFok
                 || (!status.is_terminal() && order.instruction() == OrderInstruction::LimitDay)
@@ -6270,6 +6285,112 @@ mod tests {
             owner.journal.order(request).unwrap().native_price(),
             Some(Decimal::from(limit))
         );
+    }
+
+    #[rstest::rstest]
+    fn derivative_day_cancellation_requires_zero_settlement_before_recovery(
+        #[values(false, true)] future: bool,
+        #[values(false, true)] acknowledged: bool,
+    ) {
+        use nautilus_model::financial::QuoteConvention;
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::{
+            orders::{OrderInstruction, tests::bond_fixture},
+            provider::InstrumentFamily,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("day.jsonl");
+        let (mut verified, mut terms) = bond_fixture();
+        let currency = if future {
+            verified.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            "pt."
+        } else {
+            verified.manifest.family = InstrumentFamily::Option;
+            terms.money.quotation = QuoteConvention::CurrencyPerUnit;
+            "rub"
+        };
+        let request = UUID4::new();
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            ClientOrderId::from("day"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::TWO,
+            Some(Decimal::TEN),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        OrderJournal::create(&path, "account")
+            .unwrap()
+            .admit_submit(order)
+            .unwrap();
+        let book = Arc::new(TermsBook::new(vec![terms]).unwrap());
+        let reopen = || {
+            SandboxOrderClient::reopen_class(
+                &path,
+                "account",
+                "test-token".to_owned().into(),
+                1,
+                Arc::clone(&book),
+            )
+            .unwrap()
+        };
+        let mut owner = reopen();
+        let zero = json!({"currency":"rub","units":"0","nano":0});
+        let mut raw = json!({
+            "orderId":"venue","orderRequestId":request.to_string(),"instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+            "lotsRequested":"2","lotsExecuted":"0","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","orderDate":"1970-01-01T00:00:00.000000012Z",
+            "initialSecurityPrice":{"currency":currency,"units":"10"},
+            "initialCommission":{"currency":"rub","units":"1"},
+            "stages":[],"executedOrderPrice":zero,"executedCommission":zero,"serviceCommission":zero,
+        });
+
+        if acknowledged {
+            owner
+                .record_order_state(request, raw.clone(), 13.into())
+                .unwrap();
+        }
+        raw["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        let saved = std::fs::read(&path).unwrap();
+
+        for (field, value) in [
+            (
+                "initialSecurityPrice",
+                json!({"currency":currency,"units":"9"}),
+            ),
+            ("initialSecurityPrice", json!(null)),
+            ("executedOrderPrice", json!({"currency":"rub","nano":1})),
+            ("executedCommission", json!({"currency":"rub","units":"1"})),
+            ("serviceCommission", json!({"currency":"usd","units":"0"})),
+            ("stages", json!(null)),
+        ] {
+            let mut changed = raw.clone();
+            changed[field] = value;
+            assert!(
+                owner
+                    .record_order_state(request, changed, 14.into())
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+            assert_eq!(owner.journal.pending(), vec![request]);
+        }
+        owner.record_order_state(request, raw, 15.into()).unwrap();
+        drop(owner);
+        let owner = reopen();
+        assert!(owner.journal.pending().is_empty());
+        assert_eq!(owner.journal.latest(request).unwrap().lots_executed, 0);
     }
 
     #[rstest::rstest]

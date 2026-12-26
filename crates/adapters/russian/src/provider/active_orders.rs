@@ -482,26 +482,8 @@ impl ActiveLimit {
         terms: &DatedTerms,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
-        // initialCommission and totalOrderAmount may still include the
-        // original estimate after a cancellation without trades.
-        anyhow::ensure!(
-            self.filled.is_zero()
-                && row["executionReportStatus"] == "EXECUTION_REPORT_STATUS_CANCELLED"
-                && integer(&row["lotsExecuted"])? == 0
-                && row["stages"].as_array().is_some_and(Vec::is_empty),
-            "missing DAY order has no confirmed unfilled cancellation"
-        );
-
-        for field in [
-            "executedOrderPrice",
-            "executedCommission",
-            "serviceCommission",
-        ] {
-            anyhow::ensure!(
-                crate::live_instruments::money(&row[field], Currency::RUB())?.is_zero(),
-                "canceled DAY order has a nonzero {field}"
-            );
-        }
+        anyhow::ensure!(self.filled.is_zero(), "retained DAY order has executions");
+        crate::orders::verify_empty_derivative_cancellation(row)?;
         Self::decode_terms(row, item, terms, false, at, None, Some(self))?;
         Ok(())
     }

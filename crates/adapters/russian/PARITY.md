@@ -4615,6 +4615,14 @@ Cancellations of accepted orders can queue behind a running worker and
 are verified again under the broker lock. Sales, shorts, lists,
 amendments and linked orders are disabled in this mode.
 
+When a sandbox derivative DAY limit is canceled without fills, the
+client checks the original limit against the broker state, including the
+price unit and dated contract terms. It requires an empty trade list and
+zero executed amount, execution commission and service commission before
+recording the cancellation. This also applies when the cancellation is
+the first state received after a lost submission reply. An initial fee
+estimate can remain on the canceled order.
+
 To submit standalone IOC limits in the sandbox, enable them explicitly
 on the profiled configuration before registering the execution client.
 
