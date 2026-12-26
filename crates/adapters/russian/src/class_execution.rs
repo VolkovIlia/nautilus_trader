@@ -240,12 +240,25 @@ impl ClassScope {
         })
     }
 
-    // A lost IOC response must be resolved by request ID before another command.
+    // Check ownership before resolving a lost IOC or replacement response.
     pub(super) fn check_contract_pending(
         &self,
         journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<()> {
         if self.multiple_contracts() {
+            if let Some(request) = journal.unconfirmed_replacement() {
+                let revised = journal
+                    .order(request)
+                    .context("missing pending replacement")?;
+                anyhow::ensure!(
+                    revised.matches_listing(self.listing(revised.instrument())?)
+                        && revised.side() == OrderSide::Buy
+                        && revised.reduction.is_none()
+                        && revised.short_strategy.is_none()
+                        && journal.derivative_day_owner(revised)?.is_some(),
+                    "working orders require single-contract recovery"
+                );
+            }
             let pending = journal.pending();
             for id in &pending {
                 let order = journal.order(*id).context("missing pending derivative")?;
@@ -276,8 +289,7 @@ impl ClassScope {
                 };
                 anyhow::ensure!(
                     supported
-                        && journal.unconfirmed_replacement().is_none()
-                        && (order.list_submission().is_none()
+                        && (journal.submission_intent(*id)?.list_submission().is_none()
                             || journal.derivative_day_owner(order)?.is_some())
                         && order.release_submission().is_none(),
                     "working orders require single-contract recovery"
@@ -3391,7 +3403,10 @@ fn verify_class_peers(
                     && prior.side() == OrderSide::Buy
                     && order.side() == OrderSide::Buy
                     && journal.derivative_day_owner(prior)? == Some(peer.strategy_id())
-                    && prior.retained_event(peer)?.is_some(),
+                    && journal
+                        .submission_intent(request)?
+                        .retained_event(peer)?
+                        .is_some(),
                 "invalid working derivative peer"
             );
         } else if prior.instrument() != order.instrument() {
@@ -3751,7 +3766,8 @@ async fn verify_class_funding(
         anyhow::ensure!(
             client.environment() == Environment::Sandbox
                 && scope.multiple_contracts()
-                && replacing.is_none(),
+                && (replacing.is_none()
+                    || tail.is_empty() && order.instruction() == OrderInstruction::LimitDay),
             "invalid sandbox derivative DAY admission"
         );
 
@@ -3774,7 +3790,7 @@ async fn verify_class_funding(
                 }
             }
             return scope
-                .day_funding(client, owner, (order, tail), cut, strategy)
+                .day_funding(client, owner, (order, tail), cut, strategy, replacing)
                 .await;
         }
         anyhow::ensure!(

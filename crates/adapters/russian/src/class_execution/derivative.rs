@@ -106,6 +106,12 @@ struct DayFunding {
     fees: Decimal,
 }
 
+#[derive(Clone, Copy)]
+enum DayAction {
+    Purchase { tail_debit: Decimal },
+    Replace,
+}
+
 impl DayFunding {
     async fn price_purchase(
         &self,
@@ -232,25 +238,32 @@ impl DayFunding {
         wallet: &AccountBalance,
         guarantee: Decimal,
         debit: Decimal,
-        tail_debit: Decimal,
+        action: DayAction,
         lots: i64,
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<ClassBudget> {
-        let proposed = debit
-            .checked_add(tail_debit)
-            .context("derivative list debit overflow")?;
-        let free = wallet
-            .free
-            .as_decimal()
-            .checked_sub(proposed)
-            .context("derivative DAY cash overflow")?;
-        let remaining = wallet
+        let aggregate = wallet
             .total
             .as_decimal()
             .checked_sub(self.held_margin.max(guarantee))
             .and_then(|cash| cash.checked_sub(self.working))
-            .context("derivative DAY aggregate overflow")?
-            .min(free);
+            .context("derivative DAY aggregate overflow")?;
+        let (tail_debit, proposed, remaining) = match action {
+            DayAction::Purchase { tail_debit } => {
+                let proposed = debit
+                    .checked_add(tail_debit)
+                    .context("derivative list debit overflow")?;
+                let free = wallet
+                    .free
+                    .as_decimal()
+                    .checked_sub(proposed)
+                    .context("derivative DAY cash overflow")?;
+                (tail_debit, proposed, aggregate.min(free))
+            }
+            // Free cash still excludes the old order. The aggregate already
+            // reserves every peer, the revised limit and held collateral.
+            DayAction::Replace => (Decimal::ZERO, debit, aggregate),
+        };
         anyhow::ensure!(
             wallet.currency == Currency::RUB()
                 && guarantee >= Decimal::ZERO
@@ -305,6 +318,7 @@ impl ClassScope {
         (proposed, tail): (&PreparedOrder, &[PreparedOrder]),
         cut: &ClassCut,
         strategy: StrategyId,
+        replacing: Option<UUID4>,
     ) -> anyhow::Result<(ClassBudget, Decimal, Option<DerivativeFunding>)> {
         let risk = owner
             .derivative_risk
@@ -317,9 +331,21 @@ impl ClassScope {
         let [wallet] = cut.balances.as_slice() else {
             anyhow::bail!("expected one sandbox derivative wallet");
         };
-        let mut purchases = Vec::new();
 
-        for request in owner.journal().pending() {
+        if let Some(target) = replacing {
+            owner
+                .journal()
+                .verify_derivative_replacement_group(target, proposed)?;
+        }
+        let mut purchases = Vec::new();
+        let pending = owner.journal().pending();
+        let reserved = if pending.is_empty() {
+            Decimal::ZERO
+        } else {
+            Decimal::try_from_i128_with_scale(observations.after.derivative_order_block()?, 9)?
+        };
+
+        for request in pending {
             owner.journal().verify_class_peer(request)?;
             let order = owner
                 .journal()
@@ -334,13 +360,11 @@ impl ClassScope {
                 owner.journal().derivative_day_owner(order)? == Some(strategy),
                 "working derivative belongs to another strategy"
             );
-            purchases.push((order, filled));
+
+            if Some(request) != replacing {
+                purchases.push((order, filled));
+            }
         }
-        let reserved = if purchases.is_empty() {
-            Decimal::ZERO
-        } else {
-            Decimal::try_from_i128_with_scale(observations.after.derivative_order_block()?, 9)?
-        };
         let guarantee = wallet
             .locked
             .as_decimal()
@@ -390,11 +414,16 @@ impl ClassScope {
                     .context("derivative list debit overflow")?;
             }
         }
+        let action = if replacing.is_some() {
+            DayAction::Replace
+        } else {
+            DayAction::Purchase { tail_debit }
+        };
         let budget = funding.budget(
             wallet,
             guarantee,
             proposed_debit,
-            tail_debit,
+            action,
             proposed.lots(),
             risk,
         )?;
@@ -461,8 +490,15 @@ impl ClassScope {
                 order.instrument() == cached.instrument_id()
                     && order.matches_listing(self.listing(cached.instrument_id())?)
                     && order.instruction() == OrderInstruction::LimitDay
+                    && order.native_price() == cached.price().map(|price| price.as_decimal())
+                    && Decimal::from(order.native_units(order.lots())?)
+                        == cached.quantity().as_decimal()
                     && owner.journal().derivative_day_owner(order)? == Some(cached.strategy_id())
-                    && order.retained_event(cached)?.is_some(),
+                    && owner
+                        .journal()
+                        .submission_intent(request)?
+                        .retained_event(cached)?
+                        .is_some(),
                 "sandbox cancellation requires the original admitted DAY order"
             );
         }
@@ -966,7 +1002,9 @@ impl TBankSandboxExecutionConfig {
                             &balance,
                             balance.locked.as_decimal(),
                             debit,
-                            Decimal::ZERO,
+                            DayAction::Purchase {
+                                tail_debit: Decimal::ZERO,
+                            },
                             order.lots(),
                             risk,
                         )?;
@@ -2538,7 +2576,16 @@ mod tests {
                 Money::from_decimal_exact(Decimal::from(100) - locked, Currency::RUB()).unwrap(),
             )
             .unwrap();
-            funding.budget(&wallet, locked, Decimal::from(25), Decimal::ZERO, 1, risk)
+            funding.budget(
+                &wallet,
+                locked,
+                Decimal::from(25),
+                DayAction::Purchase {
+                    tail_debit: Decimal::ZERO,
+                },
+                1,
+                risk,
+            )
         };
         assert_eq!(
             budget(&risk, Decimal::from(60)).unwrap().remaining,
@@ -2581,7 +2628,16 @@ mod tests {
         )
         .unwrap();
         let budget = |risk: &crate::production_risk::ProductionDerivativeRisk, margin| {
-            funding.budget(&wallet, margin, Decimal::from(30), Decimal::ZERO, 1, risk)
+            funding.budget(
+                &wallet,
+                margin,
+                Decimal::from(30),
+                DayAction::Purchase {
+                    tail_debit: Decimal::ZERO,
+                },
+                1,
+                risk,
+            )
         };
         // The same total exposure fits with one already reserved order.
         // Two unsubmitted purchases would exceed the free balance.
@@ -2591,12 +2647,29 @@ mod tests {
                     &wallet,
                     Decimal::ZERO,
                     Decimal::from(30),
-                    Decimal::from(30),
+                    DayAction::Purchase {
+                        tail_debit: Decimal::from(30)
+                    },
                     1,
                     &risk
                 )
                 .is_err()
         );
+        let replacement = |margin| {
+            funding.budget(
+                &wallet,
+                margin,
+                Decimal::from(30),
+                DayAction::Replace,
+                1,
+                &risk,
+            )
+        };
+        assert_eq!(
+            replacement(Decimal::from(20)).unwrap().remaining,
+            Decimal::from(20)
+        );
+        assert!(replacement(Decimal::new(30_000_000_001, 9)).is_err());
         let leg = budget(&risk, Decimal::from(30)).unwrap();
         assert_eq!(leg.debit, Decimal::from(30));
         assert_eq!(leg.remaining, Decimal::from(10));
@@ -2611,6 +2684,231 @@ mod tests {
                 .add(&risk, &order, Decimal::ZERO, 1, Decimal::ONE, Decimal::ZERO)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
+    fn derivative_day_amendment_preserves_other_contract_across_restart(
+        #[case] target_family: InstrumentFamily,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        use crate::{
+            order_journal::OrderJournal,
+            orders::{BrokerOrderObservation, BrokerOrderStatus, tests::fixture},
+            production_risk::{DerivativeAdmission, ProductionDerivativeRisk, tests::setup},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("amendment.jsonl");
+        let account = Environment::Sandbox.account_id("account").unwrap();
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        let (mut profile, _, at) = setup();
+        let (mut future, mut points) = fixture();
+        future.observed_at = at;
+        future.manifest.family = InstrumentFamily::Future;
+        let mut option = future.clone();
+        let mut premium = points.clone();
+        points.money.quotation = QuoteConvention::Points {
+            tick_value: Decimal::ONE,
+        };
+        premium.instrument = InstrumentId::from("OPTION.MOEX");
+        premium.id = "premium".into();
+        option.manifest.family = InstrumentFamily::Option;
+        option.manifest.mapping.instrument = premium.instrument;
+        option.manifest.mapping.uid = "option".into();
+        option.manifest.position_uid = "option-position".into();
+        option.terms_id = premium.id.clone();
+        profile.limits.insert(
+            premium.instrument,
+            profile.limits[&points.instrument].clone(),
+        );
+        let mut risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        };
+        let scope = ClassScope {
+            listings: Arc::from([future.clone(), option.clone()]),
+            verified: future.clone(),
+            book: Arc::new(TermsBook::new(vec![points.clone(), premium.clone()]).unwrap()),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 100,
+            max_pages: 1,
+        };
+        let funding = |projected| DerivativeFunding {
+            held: 0,
+            projected,
+            debit: Decimal::new(90, 9),
+            queue_debit: Decimal::ZERO,
+            remaining: Decimal::new(10, 9),
+            adjusted_equity_nanos: 902,
+            fees_nanos: 1,
+        };
+        let mut orders = Vec::new();
+        for (item, terms) in [(&future, &points), (&option, &premium)] {
+            let mut native = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(terms.instrument)
+                .client_order_id(ClientOrderId::from(item.manifest.mapping.uid.as_str()))
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(20))
+                .price(Price::from("100.00"))
+                .build();
+            let cmd =
+                SubmitOrder::from_order(&native, native.trader_id(), None, None, UUID4::new(), at);
+            risk.profile.strategy_id = cmd.strategy_id;
+            let mut order = PreparedOrder::prepare(
+                "account",
+                cmd.command_id,
+                cmd.client_order_id,
+                item,
+                terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                20.into(),
+                Some(100.into()),
+                at,
+                100,
+            )
+            .unwrap();
+            let event = order.initial_submission_event(&cmd, account, None, at);
+            let proof = DerivativeAdmission::new(&risk, &order, funding(20), at).unwrap();
+            journal.admit_derivative(order.clone(), proof).unwrap();
+            let venue = format!("venue-{}", cmd.client_order_id);
+            journal
+                .observe(BrokerOrderObservation {
+                    request_id: cmd.command_id,
+                    venue_order_id: venue.clone(),
+                    status: BrokerOrderStatus::New,
+                    lots_requested: 2,
+                    lots_executed: 0,
+                    actual_commission: None,
+                    stages: vec![],
+                    observed_at: at,
+                    order_date: Some(at),
+                })
+                .unwrap();
+            native.apply(OrderEventAny::Submitted(event)).unwrap();
+            native
+                .apply(TestOrderEventStubs::accepted(
+                    &native,
+                    account,
+                    VenueOrderId::from(venue.as_str()),
+                ))
+                .unwrap();
+            orders.push((order, native, item, terms));
+        }
+        let index = usize::from(target_family == InstrumentFamily::Option);
+        let (old, cached, item, terms) = &orders[index];
+        let peer = orders[1 - index].0.request_id();
+        let target = old.request_id();
+        let revision = UUID4::new();
+        let mut command = ModifyOrder::new(
+            cached.trader_id(),
+            Some(ClientId::from("TBANK")),
+            cached.strategy_id(),
+            cached.instrument_id(),
+            cached.client_order_id(),
+            cached.venue_order_id(),
+            Some(Quantity::from(30)),
+            Some(Price::from("99.00")),
+            None,
+            revision,
+            at,
+            None,
+            None,
+        );
+        let increase = old
+            .prepare_replacement(&command, cached, item, terms, at, 100)
+            .unwrap();
+        assert!(
+            journal
+                .verify_derivative_replacement_group(target, &increase)
+                .is_err()
+        );
+        command.quantity = Some(Quantity::from(10));
+        let revised = old
+            .prepare_replacement(&command, cached, item, terms, at, 100)
+            .unwrap();
+        let proof = |projected| {
+            DerivativeAdmission::for_replacement(
+                &risk,
+                &revised,
+                funding(projected),
+                at,
+                target,
+                old,
+            )
+            .unwrap()
+        };
+        let prior = std::fs::read(&path).unwrap();
+        assert!(
+            journal
+                .verify_derivative_replacement_group(peer, &revised)
+                .is_err()
+        );
+        assert!(
+            journal
+                .admit_derivative_replace(target, revised.clone(), None, proof(20))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), prior);
+        let valid = proof(10);
+        journal
+            .admit_derivative_replace(target, revised, None, valid)
+            .unwrap();
+        drop(journal);
+
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        scope.check_contract_pending(&journal).unwrap();
+        assert_eq!(journal.unconfirmed_replacement(), Some(revision));
+        let mut observed = journal.latest(target).unwrap().clone();
+        observed.status = BrokerOrderStatus::Cancelled;
+        journal.observe(observed.clone()).unwrap();
+        observed.request_id = revision;
+        observed.venue_order_id = "revised".into();
+        observed.lots_requested = 1;
+        observed.status = BrokerOrderStatus::New;
+        journal.observe(observed).unwrap();
+        journal.confirm_replace(revision).unwrap();
+        drop(journal);
+
+        let owner = SandboxOrderClient::reopen_class(
+            &path,
+            "account",
+            "fixture".into(),
+            10,
+            Arc::clone(&scope.book),
+        )
+        .unwrap();
+        let journal = owner.journal();
+        scope.check_contract_pending(journal).unwrap();
+        assert_eq!(journal.pending().len(), 2);
+        assert!(journal.pending().contains(&peer));
+        let mut native = cached.clone();
+        let changes = retained_replacement_updates(journal, revision, &native).unwrap();
+        assert_eq!(changes.len(), 1);
+        let check = |order: &OrderAny| {
+            scope.validate_derivative_cancels(
+                &owner,
+                &HashMap::from([(order.client_order_id(), order.clone())]),
+            )
+        };
+        assert!(check(&native).is_err());
+        native.apply(changes[0].clone()).unwrap();
+        assert_eq!(native.quantity(), Quantity::from(10));
+        assert_eq!(native.price(), Some(Price::from("99.00")));
+        check(&native).unwrap();
+        check(&orders[1 - index].1).unwrap();
     }
 
     #[rstest::rstest]

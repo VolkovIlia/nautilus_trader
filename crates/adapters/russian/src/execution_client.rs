@@ -3394,7 +3394,7 @@ impl TBankSandboxOrderConfig {
         Ok(self)
     }
 
-    /// Enable DAY purchases and cancellation across sandbox contracts.
+    /// Enable DAY purchases, amendments and cancellation across sandbox contracts.
     /// A native order list must contain independent buys of one contract.
     ///
     /// # Errors
@@ -3413,7 +3413,7 @@ impl TBankSandboxOrderConfig {
         Ok(self)
     }
 
-    /// Enable DAY buys including single-contract lists, cancellations and standalone IOC limits.
+    /// Enable DAY buys, single-contract lists, amendments, cancellations and standalone IOC limits.
     /// IOC execution requires no working orders. A queue can switch from IOC to DAY
     /// only after the preceding IOC is terminal.
     ///

@@ -3649,6 +3649,18 @@ impl OrderJournal {
         &self,
         order: &PreparedOrder,
     ) -> anyhow::Result<Option<StrategyId>> {
+        let mut order = order;
+        // Revisions have no new OrderSubmitted. Follow only revisions with
+        // their own verified admission back to the original native event.
+        while let Some(previous) = self.replacement_target(order.request_id()) {
+            if self.entries[&order.request_id()].admission.is_none() {
+                return Ok(None);
+            }
+            order = self
+                .order(previous)
+                .context("missing derivative predecessor")?;
+        }
+
         if let Some(event) = order.direct_submission() {
             return Ok(Some(event.strategy_id));
         }
@@ -3774,7 +3786,7 @@ impl OrderJournal {
                 "working derivatives require DAY limits"
             );
             // Multi-contract DAY budgets project each contract separately.
-            if target.is_none() && peer.instrument() != order.instrument() {
+            if peer.instrument() != order.instrument() {
                 anyhow::ensure!(
                     matches!(
                         peer.family(),
@@ -3782,7 +3794,9 @@ impl OrderJournal {
                     ) && peer.side() == OrderSide::Buy
                         && order.side() == OrderSide::Buy
                         && self.derivative_day_owner(peer)?.is_some()
-                        && (order.direct_submission().is_some() || tail.is_some()),
+                        && (order.direct_submission().is_some()
+                            || tail.is_some()
+                            || target.is_some()),
                     "incompatible working derivative contract"
                 );
                 continue;
@@ -4231,6 +4245,80 @@ impl OrderJournal {
         Ok(())
     }
 
+    // Different contracts share the wallet, never the projected unit count.
+    // The target must still be unfilled. A partial peer keeps its full
+    // execution prefix and reserves the remaining quantity.
+    pub(crate) fn verify_derivative_replacement_group(
+        &self,
+        target: UUID4,
+        revised: &PreparedOrder,
+    ) -> anyhow::Result<()> {
+        let pending = self.pending();
+        let original = self
+            .order(target)
+            .context("missing derivative replacement target")?;
+        let strategy = self
+            .derivative_day_owner(original)?
+            .context("missing derivative replacement owner")?;
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && self.rest_spot_baseline.is_some()
+                && pending.contains(&target)
+                && pending.len() < crate::automatic_recovery::MAX_PENDING_ORDERS
+                && revised.side() == OrderSide::Buy
+                && revised.short_strategy.is_none()
+                && revised.lots() <= original.lots()
+                && revised.terms_id() == original.terms_id(),
+            "invalid shared derivative replacement"
+        );
+        revised.validate_replacement(original)?;
+        self.verify_working_limits(&[target])?;
+
+        for id in pending {
+            self.verify_class_peer(id)?;
+            let peer = self.order(id).context("missing working derivative peer")?;
+            anyhow::ensure!(
+                matches!(
+                    peer.family(),
+                    Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                ) && peer.side() == OrderSide::Buy
+                    && peer.short_strategy.is_none()
+                    && self.derivative_day_owner(peer)? == Some(strategy)
+                    && (peer.instrument() == revised.instrument()) == (peer.uid() == revised.uid()),
+                "incompatible derivative replacement peer"
+            );
+
+            if id == target {
+                continue;
+            }
+
+            if peer.instrument() == revised.instrument() {
+                self.verify_cash_peer(peer, revised)?;
+                anyhow::ensure!(
+                    peer.terms_id() == revised.terms_id(),
+                    "derivative peer terms changed"
+                );
+            }
+            self.verify_class_peer_observation(id)?;
+        }
+        Ok(())
+    }
+
+    fn verify_class_peer_observation(&self, id: UUID4) -> anyhow::Result<()> {
+        let observation = self.latest(id).context("missing class peer status")?;
+
+        if observation.status == crate::orders::BrokerOrderStatus::Partial {
+            anyhow::ensure!(
+                self.private_state(&observation.venue_order_id).is_none(),
+                "unexpected private class peer state"
+            );
+            self.complete_execution_prefix(id)?;
+        } else {
+            self.verify_working_limits(&[id])?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_class_replacement(
         &self,
         target: UUID4,
@@ -4260,17 +4348,7 @@ impl OrderJournal {
             self.verify_class_peer(id)?;
             let peer = self.order(id).context("missing class replacement peer")?;
             self.verify_cash_peer(peer, revised)?;
-            let observation = self.latest(id).context("missing class peer status")?;
-
-            if observation.status == crate::orders::BrokerOrderStatus::Partial {
-                anyhow::ensure!(
-                    self.private_state(&observation.venue_order_id).is_none(),
-                    "unexpected private class peer state"
-                );
-                self.complete_execution_prefix(id)?;
-            } else {
-                self.verify_working_limits(&[id])?;
-            }
+            self.verify_class_peer_observation(id)?;
             anyhow::ensure!(
                 peer.terms_id() == revised.terms_id(),
                 "incompatible class replacement peer"
@@ -4856,7 +4934,13 @@ impl OrderJournal {
                     }
                 }
 
-                if matches!(record, Record::ReplaceWithPartialPeers { .. })
+                if matches!(record, Record::DerivativeReplace { .. })
+                    && pending
+                        .iter()
+                        .any(|id| self.entries[id].order.instrument() != order.instrument())
+                {
+                    self.verify_derivative_replacement_group(*target, order)?;
+                } else if matches!(record, Record::ReplaceWithPartialPeers { .. })
                     || (pending.len() > 1
                         && matches!(
                             record,

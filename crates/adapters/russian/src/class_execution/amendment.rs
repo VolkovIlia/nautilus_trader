@@ -234,7 +234,8 @@ impl ClassExecutionClient {
             self.connected
                 && self.admission.state() == ClassAdmission::Ready
                 && !self.submission_disabled()
-                && self.derivative_mode == DerivativeMode::Standard
+                && (self.derivative_mode == DerivativeMode::Standard
+                    || self.derivative_mode.allows_day())
                 && !self.delivery_enabled
                 && cmd.trader_id == self.trader
                 && self.scope.listing(cmd.instrument_id).is_ok(),
@@ -247,6 +248,26 @@ impl ClassExecutionClient {
         let snapshot = Snapshot::capture(&cache, self.id, self.account, &commands)?;
         let group = &snapshot.group;
         let cached = &group[0];
+
+        if self.derivative_mode.allows_day() {
+            let profile = self
+                .derivative_cancel_profile
+                .as_ref()
+                .context("missing derivative profile")?;
+            anyhow::ensure!(
+                commands.iter().zip(group).all(|(command, order)| {
+                    command.strategy_id == profile.strategy_id
+                        && profile.limits.contains_key(&command.instrument_id)
+                        && order.order_side() == OrderSide::Buy
+                        && !order.is_reduce_only()
+                        && crate::recovery::independent_day_limit(order)
+                        && command
+                            .quantity
+                            .is_none_or(|quantity| quantity <= order.quantity())
+                }),
+                "expected profiled derivative DAY purchase amendment"
+            );
+        }
         let reduction = if cached.is_reduce_only() {
             let target = *cache
                 .position_id(&cmd.client_order_id)
@@ -618,14 +639,17 @@ impl Worker {
     }
 }
 
-// Use the journal's existing unfilled working-limit replay for a mixed
-// portfolio. Partial peers and list reductions need stronger durable proof.
+// Shared derivative wallets require the original strategy and all peer
+// executions. Mixed delivery wallets allow only unfilled independent peers.
 pub(super) fn verify_replacement_group(
     journal: &OrderJournal,
     target: UUID4,
     revised: &PreparedOrder,
     scope: &ClassScope,
 ) -> anyhow::Result<()> {
+    if scope.multiple_contracts() {
+        return journal.verify_derivative_replacement_group(target, revised);
+    }
     let pending = journal.pending();
     if pending.iter().all(|id| {
         journal

@@ -4670,8 +4670,23 @@ journal checks as cancellation-only recovery. A targeted cancellation
 identifies one waiting order. Cancel-all interrupts every matching waiting
 purchase. A stopped admission can prevent the remaining queue from running.
 Cancellations of accepted orders can queue behind a running worker and
-are verified again under the broker lock. Sales, shorts, amendments and
-linked orders are disabled in this mode.
+are verified again under the broker lock. Sales, shorts and linked orders
+are disabled in this mode.
+
+Use the standard strategy modification commands for unfilled DAY purchases.
+The DAY and combined DAY/IOC sandbox policies allow a lower limit price,
+a smaller quantity or both. Each batch targets a single contract and
+strategy. Other contracts can keep working orders. A partially filled
+peer requires complete trade evidence. The client prices each remaining
+order again and includes the revised purchase once. The existing position
+guarantee stays reserved. The risk profile must still authorize the full
+portfolio, including commissions and the minimum free balance.
+
+Each replacement has its own request ID and risk decision. After a lost
+response, the client reconciles both request IDs and the active inventory
+before using the wallet again. The original submission establishes strategy
+ownership across revisions. Use the current venue ID for cancellation.
+The cancellation-only policy cannot submit replacements.
 
 Use the standard strategy order list to submit independent DAY buys of
 one contract. Submit the list when the command lane is free. The client

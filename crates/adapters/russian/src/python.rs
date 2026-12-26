@@ -4201,7 +4201,7 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
-    /// Enable DAY purchases and cancellation across sandbox contracts.
+    /// Enable DAY purchases, amendments and cancellation across sandbox contracts.
     /// A native order list must contain independent buys of one contract.
     fn with_derivative_day(&self) -> PyResult<Self> {
         if self.max_list_age_ns.is_some()
@@ -4221,7 +4221,7 @@ impl TBankSandboxExecutionClientConfig {
         Ok(config)
     }
 
-    /// Enable DAY buys including single-contract lists, cancellations and standalone IOC limits.
+    /// Enable DAY buys, single-contract lists, amendments, cancellations and standalone IOC limits.
     /// IOC execution requires no working orders.
     fn with_derivative_day_and_ioc(&self) -> PyResult<Self> {
         if self.max_list_age_ns.is_some()

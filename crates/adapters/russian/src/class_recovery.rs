@@ -1245,11 +1245,9 @@ impl ClassScope {
         }
         owner.verify_no_stops().await?;
 
-        if !multiple {
-            // A crash can leave two pending identities for one logical order.
-            // Resolve them before summing reservations.
-            owner.reconcile_replacement().await?;
-        }
+        // A crash can leave two pending identities for one logical order.
+        // Resolve them before summing reservations, including shared wallets.
+        owner.reconcile_replacement().await?;
         let (active, initial_orders) = self.active_inventory(client, owner).await?;
         anyhow::ensure!(
             !multiple
