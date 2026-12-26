@@ -8352,6 +8352,13 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         await trading.preview_derivative_ioc([option, future_day])
     with pytest.raises(RuntimeError, match="duplicate"):
         await trading.preview_derivative_day([future_day, future_day])
+    second_day = native_limit("future", "future-day-2", tif=TimeInForce.DAY)
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await day.preview_derivative_day([future_day, option_day, second_day])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await day.preview_derivative_day([future_day, second_day, future_day])
+    with pytest.raises(RuntimeError, match="duplicate"):
+        await trading.preview_derivative_ioc([future, native_limit("future", "future-buy-2")])
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_day([future_day, option_day])
     with pytest.raises(RuntimeError, match="derivative limit precision"):

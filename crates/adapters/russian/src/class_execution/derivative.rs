@@ -473,6 +473,58 @@ impl TBankSandboxDerivativeRecoveryConfig {
     }
 }
 
+// A quote is computed against the observed wallet. For repeated DAY buys,
+// carry earlier lots forward without inventing fills in that observation.
+struct PreviewPosition {
+    held: i64,
+    projected: i64,
+    lots: i64,
+    capacity: i64,
+}
+
+impl PreviewPosition {
+    fn new(held: i64) -> Self {
+        Self {
+            held,
+            projected: held,
+            lots: 0,
+            capacity: i64::MAX,
+        }
+    }
+
+    fn extend(
+        &mut self,
+        held: i64,
+        projected: i64,
+        lots: i64,
+        max_lots: i64,
+    ) -> anyhow::Result<(i64, i64)> {
+        anyhow::ensure!(
+            held == self.held
+                && lots > 0
+                && (self.lots == 0 || held >= 0 && self.projected > held && projected > held),
+            "repeated derivative DAY estimates require long or flat purchases"
+        );
+        let total = self
+            .lots
+            .checked_add(lots)
+            .context("derivative preview lot overflow")?;
+        let capacity = self.capacity.min(max_lots);
+        anyhow::ensure!(
+            total <= capacity,
+            "aggregate derivative lots exceed broker capacity"
+        );
+        let prior = self.projected;
+        self.projected = projected
+            .checked_sub(held)
+            .and_then(|delta| prior.checked_add(delta))
+            .context("derivative preview position overflow")?;
+        self.lots = total;
+        self.capacity = capacity;
+        Ok((prior, self.projected))
+    }
+}
+
 impl ClassBudget {
     // Each estimate uses the original wallet. Subtract earlier debits from
     // this leg's ceiling and carry forward any tighter collateral constraint.
@@ -550,11 +602,24 @@ impl TBankSandboxExecutionConfig {
             "working sandbox derivative orders"
         );
         let mut mappings = Vec::new();
+        let mut indices = HashMap::new();
+        anyhow::ensure!(
+            requests.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS,
+            "derivative preview exceeds queue capacity"
+        );
 
         for request in requests {
             let listing = scope.listing(request.instrument_id)?;
             listing.manifest.derivative_request_units(request)?;
-            mappings.push(listing.manifest.mapping.clone());
+
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                indices.entry(request.instrument_id)
+            {
+                slot.insert(mappings.len());
+                mappings.push(listing.manifest.mapping.clone());
+            } else {
+                anyhow::ensure!(batch.native_day(), "duplicate snapshot instrument or UID");
+            }
         }
         crate::market::validate_snapshot_batch(&mappings)?;
         let client = owner.private_transport().0;
@@ -591,6 +656,7 @@ impl TBankSandboxExecutionConfig {
                     "sandbox derivative journal and wallet disagree"
                 );
                 let mut estimates = Vec::new();
+                let mut positions = HashMap::new();
                 let mut spent = Decimal::ZERO;
                 let mut free = balance.free.as_decimal();
 
@@ -616,8 +682,11 @@ impl TBankSandboxExecutionConfig {
                         (&owner, strategy, None),
                     )
                     .await?;
-                    let (position_units, projected_units) =
-                        budget.positions(&order, cut.local_units)?;
+                    let (held, projected) = budget.positions(&order, cut.local_units)?;
+                    let (position_units, projected_units) = positions
+                        .entry(request.instrument_id)
+                        .or_insert_with(|| PreviewPosition::new(held))
+                        .extend(held, projected, request.lots, max_lots)?;
                     let commission = Money::from_decimal_exact(fee, Currency::RUB())?;
                     let remaining_cash = budget.reserve_preview(&mut spent, &mut free)?;
                     estimates.push((
@@ -663,7 +732,7 @@ impl TBankSandboxExecutionConfig {
                 anyhow::ensure!(
                     last.full_access
                         && last.opened_at == Some(opened)
-                        && statuses.len() == estimates.len()
+                        && statuses.len() == mappings.len()
                         && left.window.received_at <= priced_at
                         && priced_at <= after.positions_window.started_at
                         && after.derivative_balance(scope.instruments(), &right, end, age)?
@@ -672,8 +741,12 @@ impl TBankSandboxExecutionConfig {
                 );
                 let mut previews = Vec::new();
 
-                for ((terms_id, mut preview), status) in estimates.into_iter().zip(statuses) {
+                for (terms_id, mut preview) in estimates {
                     let id = preview.instrument_id;
+                    let status = indices
+                        .get(&id)
+                        .and_then(|index| statuses.get(*index))
+                        .context("missing sandbox derivative status")?;
                     scope.listing(id)?.require_derivative_window(end)?;
                     anyhow::ensure!(
                         status.instrument == id
@@ -691,9 +764,9 @@ impl TBankSandboxExecutionConfig {
                 risk.check_portfolio(
                     scope.instruments(),
                     &[&observations.before, &observations.after, &after],
-                    previews
-                        .iter()
-                        .map(|row| (row.instrument_id, row.position_units, row.projected_units)),
+                    positions
+                        .into_iter()
+                        .map(|(id, position)| (id, position.held, position.projected)),
                     Some(&observations.deposits),
                     fees,
                     end,
@@ -882,8 +955,12 @@ impl TBankProductionExecutionConfig {
         orders: &[OrderInitialized],
         risk: &crate::production_risk::ProductionDerivativeRisk,
     ) -> anyhow::Result<Vec<crate::provider::DerivativeOrderPreview>> {
-        let (strategy, batch) =
-            DerivativeBatch::native_limits(instruction, orders, &self.reconciliation.instruments)?;
+        let (strategy, batch) = DerivativeBatch::native_limits(
+            Environment::Production,
+            instruction,
+            orders,
+            &self.reconciliation.instruments,
+        )?;
         self.preview_batch(strategy, &batch, risk).await
     }
 
@@ -1217,6 +1294,31 @@ mod tests {
                 .is_zero()
         );
         assert_eq!(spent, Decimal::from(80));
+    }
+
+    #[rstest::rstest]
+    fn sandbox_day_preview_carries_position_and_tightest_lot_limit() {
+        let mut position = PreviewPosition::new(10);
+        assert_eq!(position.extend(10, 30, 2, 4).unwrap(), (10, 30));
+        assert!(position.extend(10, 40, 3, 5).is_err());
+        assert!(position.extend(10, 30, 2, 3).is_err());
+        assert!(position.extend(20, 30, 1, 4).is_err());
+        assert!(position.extend(10, 0, 1, 4).is_err());
+        assert_eq!(position.extend(10, 30, 2, 4).unwrap(), (30, 50));
+        assert_eq!((position.held, position.projected), (10, 50));
+    }
+
+    #[rstest::rstest]
+    fn sandbox_day_preview_rejects_repeated_covers_and_overflow() {
+        let mut short = PreviewPosition::new(-2);
+        assert_eq!(short.extend(-2, -1, 1, 2).unwrap(), (-2, -1));
+        assert!(short.extend(-2, -1, 1, 2).is_err());
+        let mut position = PreviewPosition::new(0);
+        position.extend(0, i64::MAX, 1, 2).unwrap();
+        assert!(position.extend(0, 1, 1, 2).is_err());
+        let mut lots = PreviewPosition::new(0);
+        lots.extend(0, i64::MAX, i64::MAX, i64::MAX).unwrap();
+        assert!(lots.extend(0, 1, 1, i64::MAX).is_err());
     }
 
     #[rstest::rstest]

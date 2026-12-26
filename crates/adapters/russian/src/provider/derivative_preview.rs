@@ -91,6 +91,7 @@ impl<'a> DerivativeBatch<'a> {
     }
 
     pub(crate) fn native_limits(
+        environment: crate::tbank::Environment,
         instruction: OrderInstruction,
         orders: &[OrderInitialized],
         listings: &[VerifiedInstrument],
@@ -105,7 +106,7 @@ impl<'a> DerivativeBatch<'a> {
             .with_context(|| format!("empty derivative {tif} batch"))?;
         let mut clients = HashSet::new();
         let mut events = HashSet::new();
-        let mut instruments = HashSet::new();
+        let mut instruments = std::collections::HashMap::new();
         let mut commands = Vec::new();
         let mut requests = Vec::new();
         let now = get_atomic_clock_realtime().get_time_ns();
@@ -125,7 +126,12 @@ impl<'a> DerivativeBatch<'a> {
                         init.client_order_id.as_str()
                     ))
                     && events.insert(init.event_id)
-                    && instruments.insert(id),
+                    && instruments.insert(id, init.order_side).is_none_or(|prior| {
+                        environment == crate::tbank::Environment::Sandbox
+                            && instruction == OrderInstruction::LimitDay
+                            && prior == OrderSide::Buy
+                            && init.order_side == OrderSide::Buy
+                    }),
                 "duplicate, future-dated or misrouted derivative {tif}"
             );
             let command = SubmitOrder::new(
@@ -186,6 +192,10 @@ impl<'a> DerivativeBatch<'a> {
             journal.check_preview_identity(command)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn native_day(&self) -> bool {
+        !self.commands.is_empty() && self.instruction == OrderInstruction::LimitDay
     }
 
     pub(crate) const fn instruction(&self) -> OrderInstruction {
@@ -561,6 +571,52 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    fn repeated_native_contract_requires_sandbox_day_buys(
+        #[values(
+            crate::tbank::Environment::Sandbox,
+            crate::tbank::Environment::Production
+        )]
+        environment: crate::tbank::Environment,
+        #[values(OrderInstruction::LimitIoc, OrderInstruction::LimitDay)]
+        instruction: OrderInstruction,
+        #[values(OrderSide::Buy, OrderSide::Sell)] first: OrderSide,
+        #[values(OrderSide::Buy, OrderSide::Sell)] second: OrderSide,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        let (mut item, _) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let day = instruction == OrderInstruction::LimitDay;
+        let orders = [("first", first), ("second", second)].map(|(id, side)| {
+            OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(item.manifest.mapping.instrument)
+                .client_order_id(ClientOrderId::from(id))
+                .side(side)
+                .quantity(Quantity::from(20))
+                .price(Price::from("1.25"))
+                .time_in_force(if day {
+                    TimeInForce::Day
+                } else {
+                    TimeInForce::Ioc
+                })
+                .build()
+                .init_event()
+                .clone()
+        });
+        let result = DerivativeBatch::native_limits(environment, instruction, &orders, &[item]);
+        assert_eq!(
+            result.is_ok(),
+            environment == crate::tbank::Environment::Sandbox
+                && day
+                && first == OrderSide::Buy
+                && second == OrderSide::Buy
+        );
+    }
+
+    #[rstest::rstest]
     #[case(InstrumentFamily::Future, "-1.25")]
     #[case(InstrumentFamily::Option, "1.25")]
     fn native_limit_preview_preserves_units_limit_and_identity(
@@ -606,6 +662,7 @@ mod tests {
             .clone();
         let build = |init: &OrderInitialized| {
             DerivativeBatch::native_limits(
+                crate::tbank::Environment::Production,
                 instruction,
                 std::slice::from_ref(init),
                 std::slice::from_ref(&item),

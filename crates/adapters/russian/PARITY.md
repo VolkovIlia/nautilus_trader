@@ -4420,8 +4420,9 @@ retains each command before dispatch and rechecks the native account
 after each leg. A burst can include several purchases of one contract,
 up to 128 total requests. Each needs its own client order ID, initialization
 event and command ID. The original deadlines still apply. Each open purchase
-counts toward the corresponding position and the shared debit limit. The free cash check preserves held collateral and charges each
-outstanding purchase once. Cancellation uses the same profile and
+counts toward the corresponding position and the shared debit limit.
+The free cash check preserves held collateral and charges each outstanding
+purchase once. Cancellation uses the same profile and
 journal checks as cancellation-only recovery. A targeted cancellation
 identifies one waiting order. Cancel-all interrupts every matching waiting
 purchase. A stopped admission can prevent the remaining queue from running.
@@ -5052,8 +5053,17 @@ time in force and preserve the original instruction through pricing.
 Rust accepts a slice of `OrderInitialized` events on
 `TBankSandboxOrderConfig` and `TBankProductionExecutionConfig`. The latter
 also takes a reference to `ProductionDerivativeRisk`. Both require one
-trader and strategy and reject repeated contracts, duplicate identities,
-and unsupported instructions. The production estimate uses
+trader and strategy and reject duplicate identities and unsupported instructions.
+
+Sandbox `preview_derivative_day` accepts multiple purchases of the same
+flat or long contract. Pass up to 128 events across at most 16 contracts.
+For each repeated purchase, `position_units` is the preceding projection
+for that contract and `projected_units` includes the new purchase.
+The cumulative lots must fit the lowest quoted capacity for that contract.
+The final risk check compares each original holding with its final projection.
+IOC, production and tuple-based estimates require distinct contracts.
+
+The production estimate uses
 the observer journal and grants no trading authority. Neither call
 reserves order IDs or sends orders. Sandbox reconciliation can append
 verified evidence for earlier fills. Check each estimate's
