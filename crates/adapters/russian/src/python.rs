@@ -4204,8 +4204,7 @@ impl TBankSandboxExecutionClientConfig {
     /// Enable DAY purchases, amendments and cancellation across sandbox contracts.
     /// A native order list must contain independent buys of one contract.
     fn with_derivative_day(&self) -> PyResult<Self> {
-        if self.max_list_age_ns.is_some()
-            || self.derivative_risk.is_none()
+        if self.derivative_risk.is_none()
             || self.reconciliation.instruments.len() < 2
             || !matches!(
                 self.derivative_mode,
@@ -4213,7 +4212,7 @@ impl TBankSandboxExecutionClientConfig {
             )
         {
             return Err(to_pyvalue_err(
-                "sandbox DAY requires multiple contracts, a derivative profile and no other mode or list deadline",
+                "sandbox DAY requires multiple contracts, a derivative profile and no other mode",
             ));
         }
         let mut config = self.clone();
@@ -4224,8 +4223,7 @@ impl TBankSandboxExecutionClientConfig {
     /// Enable DAY buys, single-contract lists, amendments, cancellations and standalone IOC limits.
     /// IOC execution requires no working orders.
     fn with_derivative_day_and_ioc(&self) -> PyResult<Self> {
-        if self.max_list_age_ns.is_some()
-            || self.derivative_risk.is_none()
+        if self.derivative_risk.is_none()
             || self.reconciliation.instruments.len() < 2
             || !matches!(
                 self.derivative_mode,
@@ -4233,7 +4231,7 @@ impl TBankSandboxExecutionClientConfig {
             )
         {
             return Err(to_pyvalue_err(
-                "sandbox DAY and IOC require multiple contracts, a derivative profile and no other mode or list deadline",
+                "sandbox DAY and IOC require multiple contracts, a derivative profile and no other mode",
             ));
         }
         let mut config = self.clone();

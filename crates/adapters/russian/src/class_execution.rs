@@ -707,7 +707,7 @@ impl ClassExecutionClient {
                     && self.scope.multiple_contracts()
                     && derivative_risk.is_some()
                     && require_exchange_session
-                    && list_age_ns.is_none()
+                    && (list_age_ns.is_none() || derivative_mode.allows_day())
                     && limit.is_none()),
             "invalid sandbox derivative order policy"
         );

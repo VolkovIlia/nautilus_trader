@@ -2080,7 +2080,11 @@ The value must be positive and at most 120 seconds in nanoseconds.
 For example, `max_age_ns=30_000_000_000` and `max_list_age_ns=60_000_000_000`
 allow a minute for the entire list while broker observations, single
 orders and modifications keep their 30-second limit. Each member still
-requires a fresh admission check. Production requires explicit list
+requires a fresh admission check. The client checks the original command
+deadline again after pacing, before recording the intent. Multi-contract
+sandbox profiles support this setting in DAY and DAY+IOC modes. The
+deadline covers independent DAY buys of one contract per list. IOC-only
+and cancellation-only modes reject the setting. Production requires explicit list
 permission and a compatible risk profile.
 
 For a locally held order the clock starts at the verified `OrderReleased`
@@ -2093,7 +2097,9 @@ It checks broker inventory again before sending the next member.
 
 Use the standard Rust or Python `Strategy.modify_orders` method for
 shares and funds, or for a single-instrument sandbox account trading a
-bond, deliverable currency, metal, future or option.
+bond, deliverable currency, metal, future or option. Multi-contract sandbox
+profiles in DAY and DAY+IOC modes also support amendments of working
+DAY purchases for one contract per batch.
 Pass a distinct client order ID for each unfilled independent DAY order.
 Use one strategy, instrument and side. By default lower buy prices or raise
 sale prices. Shares and funds also support [passive changes](#passive-limit-changes)

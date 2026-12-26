@@ -8581,6 +8581,26 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         await guarded.preview_derivative_day(members)
     assert all(member.order_list_id == list_id for member in members)
 
+    timed = TBankSandboxExecutionClientConfig(
+        "demo-42",
+        "test-token",
+        path,
+        instruments,
+        json.dumps(terms),
+        max_age_ns=30_000_000_000,
+        max_list_age_ns=60_000_000_000,
+    ).with_derivative_risk(json.dumps(limits))
+
+    for policy in (timed.with_derivative_day(), timed.with_derivative_day_and_ioc()):
+        assert policy.max_list_age_ns == 60_000_000_000
+        assert policy.require_exchange_session
+        with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+            await policy.preview_derivative_day(members)
+    with pytest.raises(ValueError, match="list deadline"):
+        timed.with_derivative_ioc()
+    with pytest.raises(ValueError, match="list deadline"):
+        timed.with_derivative_cancellation()
+
     for invalid in (
         future_day,
         native_limit("option", "option-list", tif=TimeInForce.DAY, list_id=list_id),

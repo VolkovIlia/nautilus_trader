@@ -1048,7 +1048,7 @@ impl Batch {
         Option<Box<crate::accounts::AccountObservation>>,
         Option<crate::production_risk::PurchaseBudget>,
         Option<DerivativeFunding>,
-        crate::tbank::OrderSlot,
+        crate::execution::DispatchSlot,
     )> {
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -2540,6 +2540,7 @@ mod tests {
             max_batch_debit_rub_nanos: 100,
             min_free_rub_nanos: 0,
         };
+        let list_age = mode.allows_day().then_some(60_000_000_000);
         let adapter = ClassExecutionClient::new(
             client,
             cmd.trader_id,
@@ -2548,8 +2549,10 @@ mod tests {
             ClassMode::Sandbox(&config),
         )
         .unwrap()
-        .with_order_policy(None, Some(risk), mode, true, None)
+        .with_order_policy(None, Some(risk), mode, true, list_age)
         .unwrap();
+        assert_eq!(adapter.list_age_ns, list_age);
+        assert_eq!(adapter.scope.max_age_ns, 30_000_000_000);
         assert!(
             adapter
                 .admission

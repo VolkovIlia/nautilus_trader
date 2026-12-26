@@ -198,6 +198,25 @@ pub(crate) enum SubmissionRisk<'a> {
     Derivative(DerivativeFunding),
 }
 
+// Keep the original command clock across pacing and the final inventory checks.
+// Once the intent is durable, its outcome belongs to reconciliation.
+pub(crate) struct DispatchSlot {
+    slot: OrderSlot,
+    command: Option<(UnixNanos, u64)>,
+}
+
+impl DispatchSlot {
+    fn verify(self, client: &TBankClient, at: UnixNanos) -> anyhow::Result<OrderSlot> {
+        self.slot.verify(client)?;
+
+        if let Some((start, age)) = self.command {
+            crate::orders::command_time_left(start, at, age)
+                .context(crate::production_risk::AdmissionDenied::Stale)?;
+        }
+        Ok(self.slot)
+    }
+}
+
 impl CashListBudget {
     fn record_estimate(
         &mut self,
@@ -3001,7 +3020,7 @@ impl SandboxOrderClient {
         max_age_ns: u64,
         book: Option<&TermsBook>,
         command: Option<(UnixNanos, u64)>,
-    ) -> anyhow::Result<OrderSlot> {
+    ) -> anyhow::Result<DispatchSlot> {
         use crate::production_risk::AdmissionDenied;
         let remaining = |at| {
             let wait = order
@@ -3020,7 +3039,7 @@ impl SandboxOrderClient {
             .context(AdmissionDenied::Stale)?;
         // A new publication may supersede an otherwise unexpired version.
         remaining(now())?;
-        Ok(slot)
+        Ok(DispatchSlot { slot, command })
     }
 
     // The callback may dispatch a native Submitted event only after durable
@@ -3029,7 +3048,7 @@ impl SandboxOrderClient {
         &mut self,
         order: PreparedOrder,
         max_age_ns: u64,
-        slot: Option<OrderSlot>,
+        slot: Option<DispatchSlot>,
         admission: Option<SubmissionRisk<'_>>,
         admitted: F,
     ) -> anyhow::Result<BrokerOrderObservation>
@@ -3043,8 +3062,8 @@ impl SandboxOrderClient {
                     .await?
             }
         };
-        slot.verify(&self.client)?;
         let at = now();
+        let slot = slot.verify(&self.client, at)?;
         order
             .dispatch_time_left(at, max_age_ns, self.class_terms.as_deref())
             .context(crate::production_risk::AdmissionDenied::Stale)?;
@@ -3533,7 +3552,7 @@ impl SandboxOrderClient {
         target: UUID4,
         revised: PreparedOrder,
         cached: &OrderAny,
-        slot: OrderSlot,
+        slot: DispatchSlot,
         funding: Option<DerivativeFunding>,
     ) -> anyhow::Result<UUID4> {
         anyhow::ensure!(
@@ -3608,13 +3627,13 @@ impl SandboxOrderClient {
         revised: PreparedOrder,
         mut body: serde_json::Value,
         reduction: Option<(OrderListId, UUID4)>,
-        slot: OrderSlot,
+        slot: DispatchSlot,
         funding: Option<DerivativeFunding>,
     ) -> anyhow::Result<UUID4> {
-        slot.verify(&self.client)?;
         self.apply_short_consent(&revised, &mut body)?;
-
-        self.admit_replacement(target, revised, reduction, funding, now())?;
+        let at = now();
+        let slot = slot.verify(&self.client, at)?;
+        self.admit_replacement(target, revised, reduction, funding, at)?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
         let reply = slot.apply(&self.client, OrderRequest::Replace, body).await;
@@ -6969,7 +6988,10 @@ mod tests {
                 "missing" => {}
                 _ => unreachable!(),
             }
-            let slot = owner.client.reserve_order().await;
+            let slot = owner
+                .reserve_dispatch(&order, age, None, None)
+                .await
+                .unwrap();
             let error = owner
                 .submit_after_admission(
                     order.clone(),
@@ -6990,7 +7012,10 @@ mod tests {
             assert!(owner.journal().requests().is_empty());
         }
 
-        let slot = owner.client.reserve_order().await;
+        let slot = owner
+            .reserve_dispatch(&order, age, None, None)
+            .await
+            .unwrap();
         let error = owner
             .submit_after_admission(
                 order.clone(),
@@ -7616,6 +7641,48 @@ mod tests {
             std::fs::write(&path, rows.join("\n") + "\n").unwrap();
             assert!(OrderJournal::reopen(&path, "account").is_err(), "{field}");
         }
+    }
+
+    #[tokio::test]
+    async fn list_age_expiry_after_pacing_denies_before_durable_submission() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cash.journal");
+        let mut owner = SandboxOrderClient::create(&path, "account", "fixture".into(), 10).unwrap();
+        let (mut verified, terms) = crate::orders::tests::fixture();
+        let at = now();
+        verified.observed_at = at;
+        let age = 30_000_000_000;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("client"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            crate::orders::OrderInstruction::LimitDay,
+            20.into(),
+            Some(100.into()),
+            at,
+            age,
+        )
+        .unwrap();
+        let mut slot = owner
+            .reserve_dispatch(&order, age, None, Some((at, age)))
+            .await
+            .unwrap();
+        assert_eq!(slot.command, Some((at, age)));
+        // Simulate an expired list while the preparation remains current.
+        slot.command = Some((1.into(), 1));
+        order.dispatch_time_left(now(), age, None).unwrap();
+        let error = owner
+            .submit_after_admission(order, age, Some(slot), None, || {
+                panic!("expired commands cannot publish Submitted")
+            })
+            .await
+            .unwrap_err();
+        assert!(error.is::<crate::orders::CommandTimeError>());
+        assert!(error.is::<crate::production_risk::AdmissionDenied>());
+        assert!(owner.journal().requests().is_empty());
     }
 
     #[tokio::test]

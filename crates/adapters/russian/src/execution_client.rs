@@ -3751,7 +3751,8 @@ pub fn with_order_list_age(
         base.is::<TBankSandboxExecutionConfig>()
             || base
                 .downcast_ref::<TBankSandboxOrderConfig>()
-                .is_some_and(|policy| policy.derivative_mode == DerivativeMode::Standard)
+                .is_some_and(|policy| policy.derivative_mode == DerivativeMode::Standard
+                    || policy.derivative_mode.allows_day())
             || base
                 .downcast_ref::<ProfiledProductionConfig>()
                 .is_some_and(|p| p.risk.allow_order_lists),
