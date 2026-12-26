@@ -92,27 +92,27 @@ impl Snapshot {
         }
         let other = other_inventory(cache, cmd.trader_id, account, cmd.instrument_id)?;
         let positions = cache.positions(None, Some(&cmd.instrument_id), None, Some(&account), None);
-        let units: Decimal = positions.iter().map(|p| p.signed_qty).sum();
+        let units = positions
+            .iter()
+            .try_fold(Decimal::ZERO, |total, position| {
+                total
+                    .checked_add(position.signed_qty)
+                    .context("class position overflow")
+            })?;
 
         if matches!(
             cache.instrument(&cmd.instrument_id),
-            Some(InstrumentAny::FuturesContract(_))
-        ) && (units < Decimal::ZERO || cmd.order_init.order_side == OrderSide::Sell)
-        {
-            anyhow::ensure!(
-                cache.resolve_oms_type(cmd.strategy_id, Some(client)) == OmsType::Netting
-                    && !cmd.strategy_id.is_external()
-                    && positions
-                        .iter()
-                        .filter(|p| p.is_open())
-                        .all(|p| p.strategy_id == cmd.strategy_id
-                            && p.id
-                                == nautilus_common::cache::netting_position_id(
-                                    cmd.instrument_id,
-                                    cmd.strategy_id
-                                )),
-                "futures sale or cover requires an owned netting position"
-            );
+            Some(InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_))
+        ) {
+            verify_derivative_inventory(
+                cache,
+                client,
+                &positions,
+                cmd.trader_id,
+                cmd.instrument_id,
+                cmd.strategy_id,
+                cmd.client_order_id,
+            )?;
         }
         let delivery_entry = if cmd.order_init.order_side == OrderSide::Sell
             && is_delivery(cache, cmd.instrument_id)
@@ -1193,6 +1193,65 @@ mod tests {
             .add_order(exit, Some(target), Some(client), false)
             .unwrap();
         Arc::new(cmd)
+    }
+
+    #[rstest::rstest]
+    #[case::option_exit(true, OrderSide::Sell, OrderSide::Sell)]
+    #[case::option_add(true, OrderSide::Sell, OrderSide::Buy)]
+    #[case::future_add(false, OrderSide::Sell, OrderSide::Buy)]
+    #[case::future_cover(false, OrderSide::Buy, OrderSide::Buy)]
+    fn derivative_snapshot_requires_owned_inventory(
+        #[case] option: bool,
+        #[case] exit_side: OrderSide,
+        #[case] side: OrderSide,
+        #[values(false, true)] foreign_entry: bool,
+    ) {
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let opening_client = if foreign_entry {
+            ClientId::from("OTHER")
+        } else {
+            client
+        };
+        ioc_exit(
+            &mut cache,
+            &instrument,
+            opening_client,
+            account,
+            exit_side,
+            1,
+        );
+        let mut cmd = named_order(
+            &mut cache,
+            &id.to_string(),
+            "UNTARGETED",
+            TimeInForce::Ioc,
+            side,
+        );
+
+        if foreign_entry {
+            assert!(Snapshot::capture(&cache, client, account, &cmd).is_err());
+            return;
+        }
+        let strategy = cmd.strategy_id;
+        assert!(Snapshot::capture(&cache, client, account, &cmd).is_ok());
+        assert!(Snapshot::capture(&cache, ClientId::from("OTHER"), account, &cmd).is_err());
+        Arc::make_mut(&mut cmd).strategy_id = StrategyId::from("FOREIGN-001");
+        assert!(Snapshot::capture(&cache, client, account, &cmd).is_err());
+        Arc::make_mut(&mut cmd).strategy_id = strategy;
+        cache.set_strategy_oms_type(strategy, OmsType::Hedging);
+        assert!(Snapshot::capture(&cache, client, account, &cmd).is_err());
     }
 
     #[rstest::rstest]
@@ -2307,6 +2366,8 @@ mod tests {
         assert_eq!(journal.pending(), vec![cmd.command_id]);
         assert!(journal.undispatched_queue().unwrap().is_empty());
         verify_class_reductions(&cache, &journal, cmd.trader_id, client, account).unwrap();
+        cache.set_strategy_oms_type(cmd.strategy_id, OmsType::Hedging);
+        assert!(verify_class_reductions(&cache, &journal, cmd.trader_id, client, account).is_err());
     }
 
     #[rstest::rstest]

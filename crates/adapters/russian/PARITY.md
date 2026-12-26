@@ -4641,6 +4641,13 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
+Sandbox futures and options require a netting strategy from the first order.
+Even without an explicit target, each open position on the selected contract
+must belong to the submitting strategy and its opening order must use the
+same execution client. The client checks ownership on each amendment, when
+a queued order reaches the front and when recovering unresolved requests
+after a restart.
+
 For a new position, both IOC and DAY accept the strategy's explicit
 netting position ID. In Python, use the standard strategy method
 `self.submit_order(order, position_id=target, client_id=client)` with

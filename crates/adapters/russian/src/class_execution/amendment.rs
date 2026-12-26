@@ -83,7 +83,30 @@ impl Snapshot {
         let other = other_inventory(cache, first.trader_id, account, first.instrument_id)?;
         let positions =
             cache.positions(None, Some(&first.instrument_id), None, Some(&account), None);
-        let units = positions.iter().map(|p| p.signed_qty).sum();
+
+        if matches!(
+            cache.instrument(&first.instrument_id),
+            Some(InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_))
+        ) {
+            for cmd in commands {
+                verify_derivative_inventory(
+                    cache,
+                    client,
+                    &positions,
+                    cmd.trader_id,
+                    cmd.instrument_id,
+                    cmd.strategy_id,
+                    cmd.client_order_id,
+                )?;
+            }
+        }
+        let units = positions
+            .iter()
+            .try_fold(Decimal::ZERO, |total, position| {
+                total
+                    .checked_add(position.signed_qty)
+                    .context("class position overflow")
+            })?;
         let delivery_entry = delivery_sale_entry(cache, client, account, &group[0], units)?;
         Ok(Self {
             other,
@@ -705,6 +728,89 @@ mod tests {
 
     use super::*;
     use crate::orders::{BrokerOrderObservation, BrokerOrderStatus, tests::bond_fixture};
+
+    #[rstest::rstest]
+    #[case::future(false)]
+    #[case::option(true)]
+    fn derivative_amendment_requires_netting_route(#[case] option: bool) {
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let account = AccountId::from("TBANK_SANDBOX-account");
+        let client = ClientId::from("TBANK");
+        let mut cache = Cache::default();
+        let id = InstrumentId::from("CONTRACT.MOEX");
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        cache.add_instrument(instrument).unwrap();
+        let total = Money::from("5000 RUB");
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            10.into(),
+            10.into(),
+            Some(Currency::RUB()),
+        );
+        cache.add_account(AccountAny::from(state)).unwrap();
+        cache.add_client_account(client, account);
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .time_in_force(TimeInForce::Day)
+            .quantity(Quantity::from(1))
+            .price(Price::from("100.00"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account))
+            .unwrap();
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                account,
+                VenueOrderId::from("V-1"),
+            ))
+            .unwrap();
+        let cmd = ModifyOrder::new(
+            order.trader_id(),
+            Some(client),
+            order.strategy_id(),
+            id,
+            order.client_order_id(),
+            order.venue_order_id(),
+            None,
+            Some(Price::from("99.00")),
+            None,
+            UUID4::new(),
+            14.into(),
+            None,
+            None,
+        );
+        let mut marker = OrderPendingUpdate::new(
+            cmd.trader_id,
+            cmd.strategy_id,
+            id,
+            cmd.client_order_id,
+            Some(account),
+            UUID4::new(),
+            cmd.ts_init,
+            cmd.ts_init,
+            false,
+            cmd.venue_order_id,
+        );
+        marker.causation_id = Some(cmd.command_id);
+        order.apply(OrderEventAny::PendingUpdate(marker)).unwrap();
+        cache.add_order(order, None, Some(client), false).unwrap();
+        let commands = std::slice::from_ref(&cmd);
+        Snapshot::capture(&cache, client, account, commands).unwrap();
+        cache.set_strategy_oms_type(cmd.strategy_id, OmsType::Hedging);
+        assert!(Snapshot::capture(&cache, client, account, commands).is_err());
+    }
 
     #[rstest::rstest]
     #[case::buy(OrderSide::Buy)]

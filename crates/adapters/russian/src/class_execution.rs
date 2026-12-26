@@ -12,7 +12,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 pub(crate) use derivative::ObserverOrderQuery;
 use nautilus_common::{
-    cache::{Cache, CacheView},
+    cache::{Cache, CacheView, PositionRef},
     clients::{
         ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery, UndispatchedOrderList,
     },
@@ -1064,6 +1064,36 @@ fn verify_class_entry(entry: &OrderAny, reports: &[OrderStatusReport]) -> anyhow
     Ok(())
 }
 
+// Broker inventory is account-wide. Even an ordinary purchase can close
+// another strategy's short or add to its long position. Require netting
+// from the first order so the position can later be reduced on this route.
+fn verify_derivative_inventory(
+    cache: &Cache,
+    client: ClientId,
+    positions: &[PositionRef<'_>],
+    trader: TraderId,
+    instrument: InstrumentId,
+    strategy: StrategyId,
+    order: ClientOrderId,
+) -> anyhow::Result<()> {
+    let target = nautilus_common::cache::netting_position_id(instrument, strategy);
+    anyhow::ensure!(
+        cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting
+            && !strategy.is_external()
+            && cache.client_id(&order) == Some(&client)
+            && cache.position_id(&order).is_none_or(|id| *id == target)
+            && positions
+                .iter()
+                .filter(|p| p.is_open())
+                .all(|p| p.trader_id == trader
+                    && p.strategy_id == strategy
+                    && p.id == target
+                    && cache.client_id(&p.opening_order_id) == Some(&client)),
+        "derivative order requires owned netting inventory"
+    );
+    Ok(())
+}
+
 fn verify_class_reductions(
     cache: &Cache,
     journal: &crate::order_journal::OrderJournal,
@@ -1092,6 +1122,24 @@ fn verify_class_reductions(
                     && cache.client_id(&id) == Some(&client),
                 "retained class order ownership differs from cache"
             );
+        }
+
+        if matches!(
+            intent.family(),
+            Some(InstrumentFamily::Future | InstrumentFamily::Option)
+        ) && journal
+            .latest(request)
+            .is_none_or(|state| !state.status.is_terminal())
+        {
+            verify_derivative_inventory(
+                cache,
+                client,
+                &cache.positions(None, Some(&intent.instrument()), None, Some(&account), None),
+                trader,
+                intent.instrument(),
+                order.strategy_id(),
+                id,
+            )?;
         }
 
         if let Some(strategy) = intent.short_strategy {
