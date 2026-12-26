@@ -202,7 +202,7 @@ impl TBankClient {
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let verified = universe.verify_all(self).await?;
             let (before, after, balance, at) = self
-                .derivative_observations(account, &verified, decode, max_age_ns)
+                .derivative_observations(account, &verified, decode, max_age_ns, None)
                 .await?;
             universe.check_inventory_terms(&verified, at)?;
             let mut reports = after.security_position_reports(id, &verified, None)?;
@@ -461,31 +461,53 @@ impl TBankClient {
             (ObservationWindow, ObservationWindow),
         ) -> anyhow::Result<AccountObservation>,
         max_age_ns: u64,
+        working: Option<(&HashSet<String>, i128)>,
     ) -> anyhow::Result<(
         AccountObservation,
         AccountObservation,
         AccountBalance,
         UnixNanos,
     )> {
+        let check_orders = async || {
+            if let Some((requests, priced)) = working {
+                self.account_no_stops(account).await?;
+                anyhow::ensure!(
+                    !requests.is_empty()
+                        && priced > 0
+                        && reconciliation::active_requests(self, account).await? == *requests,
+                    "working purchases changed during wallet observation"
+                );
+                Ok(())
+            } else {
+                self.require_quiet_derivative_account(account).await
+            }
+        };
         let read = async || {
             let raw = self.read_inventory(account).await?;
             decode_inventory(account, raw.positions, raw.portfolio, verified, raw.windows)
         };
-        self.require_quiet_derivative_account(account).await?;
+        check_orders().await?;
         let before = read().await?;
         let left = self.account_withdrawal(account).await?;
         before.wait_for_average_refresh(max_age_ns).await;
         let after = read().await?;
         let right = self.account_withdrawal(account).await?;
-        self.require_quiet_derivative_account(account).await?;
+        check_orders().await?;
         let at = now();
         before.verify_convergence(&after, at, max_age_ns, max_age_ns)?;
         anyhow::ensure!(
             left.window.received_at <= after.positions_window.started_at,
             "derivative wallet observations out of order"
         );
-        let prior = before.derivative_balance(verified, &left, at, max_age_ns)?;
-        let balance = after.derivative_balance(verified, &right, at, max_age_ns)?;
+        let reconcile = |inventory: &AccountObservation, withdrawal: &WithdrawalObservation| {
+            if let Some((_, priced)) = working {
+                inventory.priced_derivative_balance(verified, withdrawal, priced, at, max_age_ns)
+            } else {
+                inventory.derivative_balance(verified, withdrawal, at, max_age_ns)
+            }
+        };
+        let prior = reconcile(&before, &left)?;
+        let balance = reconcile(&after, &right)?;
         anyhow::ensure!(prior == balance, "derivative collateral changed");
         Ok((before, after, balance, at))
     }
@@ -572,6 +594,21 @@ impl AccountObservation {
         Ok(orders)
     }
 
+    fn priced_derivative_balance(
+        &self,
+        verified: &[VerifiedInstrument],
+        withdrawal: &WithdrawalObservation,
+        priced: i128,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<AccountBalance> {
+        anyhow::ensure!(
+            self.derivative_order_block()? == priced,
+            "broker order block differs from priced DAY purchases"
+        );
+        self.reconcile_order_balance(verified, withdrawal, priced, at, max_age_ns, true)
+    }
+
     pub(crate) fn derivative_order_balance(
         &self,
         verified: &[VerifiedInstrument],
@@ -579,6 +616,18 @@ impl AccountObservation {
         minimum_nanos: i128,
         at: UnixNanos,
         max_age_ns: u64,
+    ) -> anyhow::Result<AccountBalance> {
+        self.reconcile_order_balance(verified, withdrawal, minimum_nanos, at, max_age_ns, false)
+    }
+
+    fn reconcile_order_balance(
+        &self,
+        verified: &[VerifiedInstrument],
+        withdrawal: &WithdrawalObservation,
+        minimum_nanos: i128,
+        at: UnixNanos,
+        max_age_ns: u64,
+        allow_securities: bool,
     ) -> anyhow::Result<AccountBalance> {
         let orders = self.derivative_order_block()?;
         withdrawal.window.validate(at, max_age_ns, max_age_ns)?;
@@ -595,10 +644,16 @@ impl AccountObservation {
             anyhow::ensure!(
                 holding.blocked == 0
                     && holding.quantity >= 0
-                    && matches!(
+                    && (matches!(
                         item.manifest.family,
                         InstrumentFamily::Future | InstrumentFamily::Option
-                    ),
+                    ) || allow_securities
+                        && matches!(
+                            item.manifest.family,
+                            InstrumentFamily::Share
+                                | InstrumentFamily::Fund
+                                | InstrumentFamily::Bond
+                        )),
                 "unsupported derivative position with active purchases"
             );
             held_futures |=
@@ -820,6 +875,61 @@ mod tests {
         let mut missing = raw;
         missing["blockedGuarantee"] = json!([]);
         assert!(verify(missing, minimum_nanos).is_err());
+    }
+
+    #[rstest::rstest]
+    fn production_day_block_requires_exact_split_and_withdrawal(
+        #[values(false, true)] securities: bool,
+    ) {
+        let (mut future, _) = crate::orders::tests::fixture();
+        future.manifest.family = InstrumentFamily::Future;
+        let mut items = vec![future.clone()];
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string()});
+        let mut positions = json!({"accountId":"a","money":[rub(900)],"blocked":[rub(350)],
+            "futures":[{"instrumentUid":"uid","positionUid":"pos","balance":"1"}]});
+        let mut portfolio = json!({"accountId":"a","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency","ticker":"RUB000UTSTOM",
+             "currentPrice":rub(1),"quantity":{"units":"1000"},"blockedLots":{"units":"350"}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":"futures","quantity":{"units":"1"}}
+        ]});
+
+        if securities {
+            let mut share = future;
+            share.manifest.family = InstrumentFamily::Share;
+            share.manifest.mapping.instrument = "SBER.MOEX".parse().unwrap();
+            share.manifest.mapping.uid = "share".into();
+            share.manifest.position_uid = "share-pos".into();
+            items.push(share);
+            positions["securities"] =
+                json!([{"instrumentUid":"share","positionUid":"share-pos","balance":"10"}]);
+            portfolio["positions"].as_array_mut().unwrap().push(json!({"instrumentUid":"share","positionUid":"share-pos","instrumentType":"share","quantity":{"units":"10"}}));
+        }
+        let read = |priced| {
+            crate::production_cash::decode_derivative_inventory(
+                "a",
+                positions.clone(),
+                portfolio.clone(),
+                &items,
+                (window(1, 2), window(2, 3)),
+                priced,
+            )
+        };
+        let price = 100_000_000_000;
+        assert!(read(None).is_err());
+        assert!(read(Some(price - 1)).is_err());
+        assert!(read(Some(price + 1)).is_err());
+        let inventory = read(Some(price)).unwrap();
+        let verify = |guarantee, priced| {
+            let raw = json!({"money":[rub(1000)],"blocked":[rub(350)],"blockedGuarantee":[rub(guarantee)]});
+            let withdrawal = WithdrawalObservation::decode(raw, window(3, 4)).unwrap();
+            inventory.priced_derivative_balance(&items, &withdrawal, priced, 5.into(), 10)
+        };
+        let balance = verify(250, price).unwrap();
+        assert_eq!(balance.free.as_decimal(), Decimal::from(650));
+        assert_eq!(balance.locked.as_decimal(), Decimal::from(350));
+        assert!(verify(249, price).is_err());
+        assert!(verify(250, price - 1).is_err());
+        assert!(verify(350, price).is_err());
     }
 
     #[rstest::rstest]

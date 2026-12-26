@@ -826,6 +826,9 @@ impl ClassExecutionClient {
     }
 
     async fn cut_with_owner(&self, owner: &mut SandboxOrderClient) -> anyhow::Result<ClassCut> {
+        if let Some(cut) = self.retained_purchase_cut(owner).await? {
+            return Ok(cut);
+        }
         let cut = self
             .scope
             .reconcile(&self.client, owner, self.account, ClassRefresh::Full)
@@ -1310,6 +1313,18 @@ fn native_inventory(
         },
     )?;
 
+    if scope.is_derivative() && cut.production_inventory.is_some() && !cut.orders.is_empty() {
+        let retained = crate::provider::ReconciledDays::capture(&cache, trader, account);
+        anyhow::ensure!(
+            retained.covers_purchases(&cut.orders)
+                && cut.orders.iter().all(|report| cache
+                    .client_order_id(&report.venue_order_id)
+                    .copied()
+                    == report.client_order_id),
+            "working observer purchases differ from native acceptances"
+        );
+    }
+
     if let InventoryCheck::ObserverStartup(reports) = check {
         anyhow::ensure!(
             cut.production_inventory.is_some() && cut.orders.is_empty() && cut.facts.is_empty(),
@@ -1567,7 +1582,7 @@ impl LifecyclePoll {
         };
         let observer = if self.client.environment() == Environment::Production
             && self.scope.is_derivative()
-            && matches!(refresh, ClassRefresh::Current)
+            && admission == ClassAdmission::Ready
         {
             let cache = self.cache.try_borrow()?;
             Some(crate::provider::ReconciledDays::capture(
@@ -1614,6 +1629,13 @@ impl LifecyclePoll {
                         {
                             let reports =
                                 scope.read_observer_limits(&client, &owner, &prior).await?;
+                            if prior.covers_purchases(&reports) {
+                                let cut = scope
+                                    .working_observer_cut(&client, &owner, &prior, &reports)
+                                    .await?;
+                                return Ok(LifecycleUpdate::Account(Box::new(cut)));
+                            }
+
                             if !reports.is_empty() {
                                 return Ok(LifecycleUpdate::Orders(prior, reports));
                             }
@@ -2169,10 +2191,11 @@ impl ExecutionClient for ClassExecutionClient {
             verify_class_reductions(&cache, owner.journal(), self.trader, self.id, self.account)?;
         }
 
+        let working = self.retained_purchase_cut(&owner).await?;
         let baseline = owner.journal().rest_spot_baseline();
         if self.observes_production_derivative() {
             self.scope.check_derivative_journal(owner.journal())?;
-            if baseline.is_some() {
+            if baseline.is_some() && working.is_none() {
                 self.scope
                     .reconcile_observer_opening(&self.client, &mut owner)
                     .await?;
@@ -2208,12 +2231,16 @@ impl ExecutionClient for ClassExecutionClient {
                 .establish_flat_baseline(&self.client, &mut owner)
                 .await?;
         }
-        let cut = self
-            .scope
-            .reconcile(&self.client, &mut owner, self.account, ClassRefresh::Full)
-            .await?;
+        let cut = match working {
+            Some(cut) => cut,
+            None => {
+                self.scope
+                    .reconcile(&self.client, &mut owner, self.account, ClassRefresh::Full)
+                    .await?
+            }
+        };
 
-        if self.observes_production_derivative() {
+        if self.observes_production_derivative() && cut.orders.is_empty() {
             let has_account = self.cache.try_borrow()?.account(&self.account).is_some();
             if has_account {
                 self.verify_observer_startup(&owner, &cut).await?;
@@ -2608,6 +2635,7 @@ impl ExecutionClient for ClassExecutionClient {
         let mut cut = self.cut_with_owner(&mut owner).await?;
 
         if self.observes_production_derivative()
+            && cut.orders.is_empty()
             && self.admission.state() == ClassAdmission::Offline
             && self
                 .cache
@@ -2625,7 +2653,7 @@ impl ExecutionClient for ClassExecutionClient {
             self.account,
             &cut.orders,
             &cut.facts,
-            Some(owner.journal()),
+            (!self.observes_production_derivative()).then_some(owner.journal()),
         )?;
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),

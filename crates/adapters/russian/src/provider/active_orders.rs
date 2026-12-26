@@ -83,6 +83,32 @@ impl ReconciledDays {
         Ok(true)
     }
 
+    // The broker reads on both sides of the wallet must independently
+    // reproduce every native acceptance, including repeated purchases.
+    pub(crate) fn covers_purchases(&self, reports: &[OrderStatusReport]) -> bool {
+        let mut seen = HashSet::new();
+        !self.is_empty()
+            && self.0.len() == reports.len()
+            && reports.iter().all(|report| {
+                report.client_order_id.is_some_and(|id| {
+                    seen.insert(id)
+                        && self.0.get(&id).is_some_and(|prior| {
+                            report.order_status == OrderStatus::Accepted
+                                && report.filled_qty.is_zero()
+                                && prior.side == OrderSide::Buy
+                                && report.order_side == Some(prior.side)
+                                && report.instrument_id == prior.instrument
+                                && report.venue_order_id == prior.venue
+                                && report.ts_accepted == prior.accepted
+                                && report.quantity == prior.quantity
+                                && report.price == Some(prior.price)
+                                && report.order_type == OrderType::Limit
+                                && report.time_in_force == TimeInForce::Day
+                        })
+                })
+            })
+    }
+
     // A quiet account may still have native acceptances from before a
     // disconnect. Only a complete, client-owned cancellation set can
     // bridge that gap before the engine applies the terminal events.
@@ -886,8 +912,47 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn retained_purchases_cover_each_acceptance_once(#[values(true, false)] buy: bool) {
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let mut row = state();
+        if buy {
+            row["direction"] = json!("ORDER_DIRECTION_BUY");
+        }
+        let decode = |row: &Value| {
+            ActiveLimit::decode(row, &item, &terms, false, 16.into(), None, None).unwrap()
+        };
+        let first = decode(&row);
+        row["orderId"] = json!("other");
+        row["orderRequestId"] = json!("other");
+        let second = decode(&row);
+        let account = Environment::Production.account_id("account").unwrap();
+        let reports = [
+            second.report(account, 17.into()),
+            first.report(account, 18.into()),
+        ];
+        let prior = ReconciledDays(HashMap::from([
+            (first.request, first),
+            (second.request, second),
+        ]));
+        assert_eq!(prior.covers_purchases(&reports), buy);
+        assert!(!prior.covers_purchases(&reports[..1]));
+        let mut changed = reports.clone();
+        changed[0] = reports[1].clone();
+        assert!(!prior.covers_purchases(&changed));
+        changed[0] = reports[0].clone();
+        changed[0].order_status = OrderStatus::Canceled;
+        assert!(!prior.covers_purchases(&changed));
+        let mut partial = reports;
+        partial[1].filled_qty = Quantity::from(10);
+        assert!(!prior.covers_purchases(&partial));
+    }
+
+    #[rstest::rstest]
     #[tokio::test]
-    async fn restart_applies_only_owned_confirmed_day_cancellations() {
+    async fn restart_applies_only_owned_confirmed_day_cancellations(
+        #[values(false, true)] buy: bool,
+    ) {
         use std::{cell::RefCell, rc::Rc};
 
         use nautilus_common::{
@@ -904,9 +969,11 @@ mod tests {
 
         let (mut item, terms) = crate::orders::tests::fixture();
         item.manifest.family = InstrumentFamily::Option;
-        let first =
-            ActiveLimit::decode(&state(), &item, &terms, false, 16.into(), None, None).unwrap();
         let mut row = state();
+        if buy {
+            row["direction"] = json!("ORDER_DIRECTION_BUY");
+        }
+        let first = ActiveLimit::decode(&row, &item, &terms, false, 16.into(), None, None).unwrap();
         row["orderId"] = json!("venue-2");
         row["orderRequestId"] = json!("request-2");
         let second =
@@ -971,6 +1038,24 @@ mod tests {
             cache
                 .add_venue_order_id(&limit.request, &limit.venue, false)
                 .unwrap();
+        }
+        let active = limits.map(|order| order.report(account, 17.into()));
+        let prior = ReconciledDays::capture(&cache.borrow(), trader, account);
+        assert_eq!(prior.covers_purchases(&active), buy);
+        if buy {
+            engine
+                .recover_retained_order_acceptance(client, &active, &[])
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, Vec::new())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &active)
+                .unwrap();
+            assert_eq!(
+                ReconciledDays::capture(&cache.borrow(), trader, account),
+                prior
+            );
         }
         let reports =
             limits.map(|order| order.report_with_status(account, 18.into(), OrderStatus::Canceled));

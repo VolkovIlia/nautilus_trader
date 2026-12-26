@@ -374,12 +374,11 @@ derivative observer also supports individual queries and open-only
 snapshots of unfilled orders after startup. The periodic account refresh
 can send newly verified acceptances and confirmed unfilled cancellations
 through the standard execution report channel. The engine applies its
-external order filters and strategy claims. A working order prevents
-wallet refresh until the account is quiet again. An unchanged acceptance
-already in the cache produces no additional event.
+external order filters and strategy claims. An unchanged acceptance
+already in the cache produces no additional order event.
 
-If REST later omits DAY,
-the live observer can reuse a previously reconciled native limit with
+If REST later omits DAY, the live observer can reuse a previously
+reconciled native limit with
 the same account, trader, identifiers, acceptance time, side, price
 and quantity. Only an unchanged pair of reconciliation events
 (initialization and acceptance) qualifies. The client checks the cache
@@ -402,11 +401,27 @@ open native order has its original reconciled acceptance, venue mapping
 and execution client. The broker account must already be quiet. The
 observer checks all cancellations on connection and reads them again
 during retained execution recovery. The engine applies each terminal
-event before verifying the wallet and mass status. A working broker
-order, missing client attribution or an incomplete batch blocks recovery.
+event before verifying the wallet and mass status. Missing client
+attribution or an incomplete batch blocks recovery.
 
-Wallet verification and pricing still require a quiet account. Reports grant no cancellation
-or trading permission.
+### Retained derivative purchases
+
+The production observer can restart and refresh the wallet with working
+DAY purchases when the original native cache covers every order. The
+client rechecks the complete unfilled order set before and after the
+account reads. It prices each order separately, including repeated
+purchases of one contract. Order margin, option premiums and estimated
+commissions must sum exactly to the order block. The independent
+withdrawal limits must confirm the total and the separate guarantee on
+held futures. When margin attributes are available, the additional
+margin for orders must equal the futures component alone.
+
+This path accepts unblocked long positions with unchanged history.
+It rejects partial fills, sales, stops, unsupported margin offsets and
+coexisting cancellations. A first connection without retained
+acceptances still requires a quiet account. Standalone account snapshots
+and order previews keep their existing restrictions. Observation grants
+no trading or cancellation permission.
 
 ### T-Bank REST retries
 

@@ -987,6 +987,32 @@ impl ClassScope {
         Ok((reservation, observed))
     }
 
+    async fn purchase_cost(
+        client: &TBankClient,
+        order: &PreparedOrder,
+        remaining: i64,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        purchase_margins: &mut HashMap<InstrumentId, Decimal>,
+    ) -> anyhow::Result<(Money, Money)> {
+        Ok(match item.manifest.family {
+            InstrumentFamily::Future => {
+                let reference = Self::purchase_margin(client, item, purchase_margins).await?;
+                let quote = client
+                    .estimate_futures_margin(order, remaining, terms, reference)
+                    .await?;
+                (quote.order_margin, quote.commission)
+            }
+            InstrumentFamily::Option => {
+                let quote = client
+                    .estimate_option_premium(order, remaining, item, terms)
+                    .await?;
+                (quote.broker_premium, quote.commission)
+            }
+            _ => anyhow::bail!("unexpected non-derivative reservation"),
+        })
+    }
+
     // A sandbox account can reserve price-specific margin below
     // GetFuturesMargin. Only accept that split when every remaining lot
     // independently prices to the exact block, including commissions.
@@ -1044,24 +1070,10 @@ impl ClassScope {
             let item = self.listing(order.instrument())?;
             let at = order.prepared_at();
             let terms = self.book.resolve(order.instrument(), at, at)?;
-            let (amount, fee) = match item.manifest.family {
-                InstrumentFamily::Future => {
-                    future = true;
-                    let reference =
-                        Self::purchase_margin(client, item, &mut purchase_margins).await?;
-                    let quote = client
-                        .estimate_futures_margin(order, remaining, terms, reference)
-                        .await?;
-                    (quote.order_margin, quote.commission)
-                }
-                InstrumentFamily::Option => {
-                    let quote = client
-                        .estimate_option_premium(order, remaining, item, terms)
-                        .await?;
-                    (quote.broker_premium, quote.commission)
-                }
-                _ => anyhow::bail!("unexpected non-derivative reservation"),
-            };
+            future |= item.manifest.family == InstrumentFamily::Future;
+            let (amount, fee) =
+                Self::purchase_cost(client, order, remaining, item, terms, &mut purchase_margins)
+                    .await?;
             let fee = crate::execution::money_nanos(fee)?;
             priced = priced
                 .checked_add(crate::execution::money_nanos(amount)?)
@@ -1157,6 +1169,7 @@ impl ClassScope {
                     client,
                     owner.journal().account(),
                     owner.journal().rest_spot_baseline(),
+                    None,
                 )
                 .await?;
             owner.journal().preserve_opening_time(&mut cut.opening);

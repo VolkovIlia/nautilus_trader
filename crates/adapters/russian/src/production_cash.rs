@@ -220,10 +220,20 @@ pub(crate) fn decode_derivative_inventory(
     portfolio: Value,
     verified: &[VerifiedInstrument],
     windows: (ObservationWindow, ObservationWindow),
+    priced_purchases: Option<i128>,
 ) -> anyhow::Result<AccountObservation> {
     verify_portfolio_cash(&portfolio)?;
     let variation = verify_no_variation_margin(&portfolio);
-    let inventory = accounts::decode(account, positions, portfolio, verified, windows)?;
+    let inventory = accounts::decode_inventory(
+        account,
+        positions,
+        portfolio,
+        verified,
+        windows,
+        None,
+        priced_purchases,
+    )?;
+
     if inventory.holdings.iter().all(|h| h.quantity == 0) {
         variation?;
         anyhow::ensure!(
@@ -1371,6 +1381,7 @@ mod tests {
                 rows,
                 std::slice::from_ref(&future),
                 (window(1), window(3)),
+                None,
             )
         };
         read(portfolio.clone()).unwrap();

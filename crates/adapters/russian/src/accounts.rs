@@ -665,6 +665,20 @@ pub(crate) fn decode_scoped(
     windows: (ObservationWindow, ObservationWindow),
     class: Option<&WorkingReservations>,
 ) -> anyhow::Result<AccountObservation> {
+    decode_inventory(
+        account, positions, portfolio, verified, windows, class, None,
+    )
+}
+
+pub(crate) fn decode_inventory(
+    account: &str,
+    positions: Value,
+    portfolio: Value,
+    verified: &[VerifiedInstrument],
+    windows: (ObservationWindow, ObservationWindow),
+    class: Option<&WorkingReservations>,
+    priced_purchases: Option<i128>,
+) -> anyhow::Result<AccountObservation> {
     let p: Positions = serde_json::from_value(positions)?;
     let valuation = CashValuation::deserialize(&portfolio).ok();
     let f: Portfolio = serde_json::from_value(portfolio)?;
@@ -933,9 +947,9 @@ pub(crate) fn decode_scoped(
                         .checked_add(reserve.amount_nanos)
                         .and_then(|value| Decimal::try_from_i128_with_scale(value, 9).ok())
                         == Some(quantity);
-                // In the sandbox only the order block reduces Positions.money.
+                // A separate order block can reduce Positions.money without deducting position collateral.
                 // Keep the split provisional until WithdrawLimits confirms both parts.
-                let split = contract_orders
+                let split = (contract_orders || priced_purchases.is_some())
                     && future_guarantee_scope
                     && currency == Currency::RUB()
                     && available >= 0
@@ -1167,6 +1181,13 @@ pub(crate) fn decode_scoped(
         {
             observation.bond_marks = marks;
         }
+    }
+
+    if let Some(priced) = priced_purchases {
+        anyhow::ensure!(
+            class.is_none() && priced > 0 && observation.derivative_order_block()? == priced,
+            "unverified working order block"
+        );
     }
     Ok(observation)
 }

@@ -769,7 +769,7 @@ impl TBankSandboxExecutionConfig {
 }
 
 impl ClassScope {
-    pub(super) async fn read_observer_limits(
+    pub(crate) async fn read_observer_limits(
         &self,
         client: &TBankClient,
         owner: &SandboxOrderClient,
@@ -808,6 +808,39 @@ impl ClassScope {
 }
 
 impl ClassExecutionClient {
+    pub(super) async fn retained_purchase_cut(
+        &self,
+        owner: &SandboxOrderClient,
+    ) -> anyhow::Result<Option<ClassCut>> {
+        if !self.observes_production_derivative() {
+            return Ok(None);
+        }
+        let prior = {
+            let cache = self.cache.try_borrow()?;
+            crate::provider::ReconciledDays::capture(&cache, self.trader, self.account)
+        };
+
+        if prior.is_empty() || owner.active_requests().await?.is_empty() {
+            return Ok(None);
+        }
+        let reports = self
+            .scope
+            .read_observer_limits(&self.client, owner, &prior)
+            .await?;
+        let cut = self
+            .scope
+            .working_observer_cut(&self.client, owner, &prior, &reports)
+            .await?;
+        let cache = self.cache.try_borrow()?;
+        anyhow::ensure!(
+            prior == crate::provider::ReconciledDays::capture(&cache, self.trader, self.account),
+            "working order cache changed during reconciliation"
+        );
+        drop(cache);
+        self.native_cut(&cut, false)?;
+        Ok(Some(cut))
+    }
+
     pub(super) async fn verify_observer_startup(
         &self,
         owner: &SandboxOrderClient,

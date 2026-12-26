@@ -7,6 +7,79 @@ use crate::{
     tbank::Environment,
 };
 
+#[derive(Default)]
+pub(super) struct PurchaseReserve {
+    requests: HashSet<String>,
+    total: i128,
+    futures: i128,
+}
+
+impl PurchaseReserve {
+    fn add(
+        &mut self,
+        request: &str,
+        family: InstrumentFamily,
+        amount: Money,
+        fee: Money,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            amount.currency == Currency::RUB()
+                && fee.currency == Currency::RUB()
+                && amount.as_decimal() > Decimal::ZERO
+                && fee.as_decimal() >= Decimal::ZERO
+                && matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                && !self.requests.contains(request),
+            "invalid or duplicate working contract charge"
+        );
+        let amount = crate::execution::money_nanos(amount)?;
+        let fee = crate::execution::money_nanos(fee)?;
+        self.total = self
+            .total
+            .checked_add(amount)
+            .and_then(|v| v.checked_add(fee))
+            .context("working purchase reserve overflow")?;
+
+        if family == InstrumentFamily::Future {
+            self.futures = self
+                .futures
+                .checked_add(amount)
+                .context("working futures guarantee overflow")?;
+        }
+        self.requests.insert(request.to_owned());
+        Ok(())
+    }
+
+    fn verify_margin(
+        &self,
+        before: Option<&ProductionMarginAudit>,
+        after: Option<&ProductionMarginAudit>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.requests.is_empty() && before.is_some() == after.is_some(),
+            "unverified working margin access"
+        );
+
+        for audit in [before, after].into_iter().flatten() {
+            let extra = audit
+                .margin_with_orders
+                .checked_sub(audit.margin.initial)
+                .context("invalid working futures margin")?;
+            let zero = Money::zero(Currency::RUB());
+            anyhow::ensure!(
+                crate::execution::money_nanos(extra)? == self.futures
+                    && audit.liquid_portfolio >= audit.margin_with_orders
+                    && audit.liquid_portfolio >= audit.margin.maintenance
+                    && (audit.funds_shortfall == zero
+                        || audit.funds_shortfall < zero
+                            && audit.margin.initial.checked_sub(audit.liquid_portfolio)
+                                == Some(audit.funds_shortfall)),
+                "working futures guarantee or available margin differs from broker"
+            );
+        }
+        Ok(())
+    }
+}
+
 impl ReconciledSpotHistory {
     // Both the status query and the live observer require immutable opening
     // trades. Only the live observer persists independently verified cash.
@@ -37,6 +110,7 @@ impl ClassCut {
         &mut self,
         scope: &ClassScope,
         history: &ReconciledSpotHistory,
+        working: Option<&PurchaseReserve>,
     ) -> anyhow::Result<()> {
         let account = Environment::Production.account_id(&history.account)?;
         let inventory = self
@@ -52,7 +126,11 @@ impl ClassCut {
                         .futures_margin
                         .as_ref()
                         .is_some_and(|margin| !margin.has_variation())
-                    && self.balances.iter().all(|balance| balance.locked.is_zero()),
+                    && self
+                        .balances
+                        .iter()
+                        .all(|balance| crate::execution::money_nanos(balance.locked).ok()
+                            == Some(working.map_or(0, |reserve| reserve.total))),
                 "unexplained positions, collateral or variation before first trade"
             );
         }
@@ -104,6 +182,7 @@ impl ClassCut {
         &mut self,
         scope: &ClassScope,
         history: &ReconciledSpotHistory,
+        working: Option<&PurchaseReserve>,
     ) -> anyhow::Result<()> {
         let account = Environment::Production.account_id(&history.account)?;
         let inventory = self
@@ -116,9 +195,13 @@ impl ClassCut {
             .context("missing derivative margin")?;
         anyhow::ensure!(
             self.units.is_zero()
-                && self.balances.iter().all(|b| b.locked.is_zero())
+                && self
+                    .balances
+                    .iter()
+                    .all(|b| crate::execution::money_nanos(b.locked).ok()
+                        == Some(working.map_or(0, |reserve| reserve.total)))
                 && !margin.has_variation(),
-            "securities opening requires unencumbered cash and flat derivatives"
+            "securities opening requires verified cash and flat derivatives"
         );
         inventory.verify_positions(&history.positions)?;
         let opening = history.opening_execution_facts(account, scope.instruments())?;
@@ -377,7 +460,7 @@ impl ClassScope {
             history.verify_transfer_opening()?;
         }
         let (mut cut, update) = self
-            .production_derivative_cut(client, owner.journal().account(), Some(&history))
+            .production_derivative_cut(client, owner.journal().account(), Some(&history), None)
             .await?;
         anyhow::ensure!(update.is_none(), "cash changed during opening verification");
         inventory.verify_convergence(
@@ -394,11 +477,103 @@ impl ClassScope {
         Ok((history, cut, reports))
     }
 
+    pub(crate) async fn working_observer_cut(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        prior: &crate::provider::ReconciledDays,
+        reports: &[OrderStatusReport],
+    ) -> anyhow::Result<ClassCut> {
+        let start = reports
+            .iter()
+            .map(|report| report.ts_init)
+            .min()
+            .context("missing working reports")?;
+        let journal = owner.journal();
+        self.check_derivative_journal(journal)?;
+        let account = journal.account();
+        let id = Environment::Production.account_id(account)?;
+        anyhow::ensure!(
+            client.environment() == Environment::Production
+                && prior.covers_purchases(reports)
+                && reports.iter().all(|row| row.account_id == id),
+            "working orders differ from reconciled DAY purchases"
+        );
+        let mut reserve = PurchaseReserve::default();
+        let mut margins = HashMap::new();
+        let mut verified = HashMap::new();
+
+        for row in reports {
+            let instrument = row.instrument_id;
+            if let std::collections::hash_map::Entry::Vacant(entry) = verified.entry(instrument) {
+                entry.insert(
+                    self.listing(instrument)?
+                        .refreshed(client, &self.book)
+                        .await?,
+                );
+            }
+            let item = &verified[&instrument];
+            let at = clock();
+            item.require_derivative_window(at)?;
+            let terms = self.book.resolve(instrument, at, at)?;
+            let request = row.client_order_id.context("missing working request")?;
+            // This local price probe never enters the submission journal.
+            let order = PreparedOrder::prepare(
+                account,
+                UUID4::new(),
+                request,
+                item,
+                terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitDay,
+                row.quantity.as_decimal(),
+                row.price.map(|price| price.as_decimal()),
+                at,
+                self.max_age_ns,
+            )?;
+            let (amount, fee) =
+                Self::purchase_cost(client, &order, order.lots(), item, terms, &mut margins)
+                    .await?;
+            reserve.add(request.as_str(), item.manifest.family, amount, fee)?;
+        }
+
+        let opening = journal.rest_spot_baseline();
+        if let Some(history) = opening {
+            let scope = self.contract_history(account, history.opened_at)?;
+            let (current, _, _) = client
+                .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+                .await?;
+            journal.verify_spot_income(&current)?;
+            anyhow::ensure!(
+                !history.verify_observer_refresh(&current)?,
+                "opening ledger changed with active orders"
+            );
+        }
+        let (mut cut, update) = self
+            .production_derivative_cut(client, account, opening, Some(&reserve))
+            .await?;
+        anyhow::ensure!(update.is_none(), "cash changed with working orders");
+        let confirmed = self.read_observer_limits(client, owner, prior).await?;
+        anyhow::ensure!(
+            prior.covers_purchases(&confirmed),
+            "working purchases changed during collateral verification"
+        );
+        let confirmed_at = clock();
+        cut.require_fresh(confirmed_at, self.max_age_ns)?;
+        cut.orders = confirmed;
+        cut.started_at = start;
+        cut.at = confirmed_at;
+        cut.require_fresh(confirmed_at, self.max_age_ns)?;
+        journal.preserve_opening_time(&mut cut.opening);
+        Ok(cut)
+    }
+
     pub(super) async fn production_derivative_cut(
         &self,
         client: &TBankClient,
         account: &str,
         opening: Option<&ReconciledSpotHistory>,
+        working: Option<&PurchaseReserve>,
     ) -> anyhow::Result<(ClassCut, Option<ReconciledSpotHistory>)> {
         anyhow::ensure!(
             client.environment() == Environment::Production && self.is_derivative(),
@@ -450,13 +625,37 @@ impl ClassScope {
             .derivative_observations(
                 account,
                 self.instruments(),
-                crate::production_cash::decode_derivative_inventory,
+                |account, positions, portfolio, items, windows| {
+                    crate::production_cash::decode_derivative_inventory(
+                        account,
+                        positions,
+                        portfolio,
+                        items,
+                        windows,
+                        working.map(|reserve| reserve.total),
+                    )
+                },
                 self.max_age_ns,
+                working.map(|reserve| (&reserve.requests, reserve.total)),
             )
             .await?;
         let after = client.audit_production_margin(account).await?;
         let flat = inventory.holdings.iter().all(|h| h.quantity == 0);
-        if flat {
+
+        if let Some(reserve) = working {
+            reserve.verify_margin(before.as_ref(), after.as_ref())?;
+            if flat {
+                for audit in [&before, &after].into_iter().flatten() {
+                    anyhow::ensure!(
+                        audit.liquid_portfolio == balance.total
+                            && audit.margin.initial.is_zero()
+                            && audit.margin.maintenance.is_zero()
+                            && audit.funds_shortfall.is_zero(),
+                        "unexplained exposure with only working purchases"
+                    );
+                }
+            }
+        } else if flat {
             verify_flat_margin(balance.total, before.as_ref(), after.as_ref())?;
         } else {
             verify_held_margin(before.as_ref(), after.as_ref())?;
@@ -475,15 +674,23 @@ impl ClassScope {
             balance,
             inventory,
         };
-        let mut cut = if flat {
+        let mut cut = if flat && working.is_none() {
             self.flat_derivative_cut(audit, started_at, clock())?
         } else {
             self.observed_derivative_cut(audit, started_at, clock())?
         };
 
+        if let Some(reserve) = working {
+            anyhow::ensure!(
+                cut.balances[0].locked.as_decimal()
+                    >= Decimal::try_from_i128_with_scale(reserve.total, 9)?,
+                "working cash is not fully reserved"
+            );
+        }
+
         if let Some(history) = update.as_ref().or(opening) {
             if history.contract_postings.is_some() {
-                cut.attach_contract_opening(self, history)?;
+                cut.attach_contract_opening(self, history, working)?;
             } else {
                 let current = cut
                     .production_inventory
@@ -494,7 +701,7 @@ impl ClassScope {
                     "history inventory account mismatch"
                 );
                 current.recovery_cash_balance(history.cash_nanos)?;
-                cut.attach_securities_opening(self, history)?;
+                cut.attach_securities_opening(self, history, working)?;
             }
         }
         Ok((cut, update))
@@ -807,6 +1014,52 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn working_purchases_separate_premiums_fees_and_futures_margin() {
+        let rub = |value| Money::from_decimal_exact(Decimal::from(value), Currency::RUB()).unwrap();
+        let mut reserve = PurchaseReserve::default();
+        for (request, family, amount) in [
+            ("first", InstrumentFamily::Future, 40),
+            ("second", InstrumentFamily::Option, 30),
+            ("third", InstrumentFamily::Future, 27),
+        ] {
+            reserve.add(request, family, rub(amount), rub(1)).unwrap();
+        }
+        assert!(
+            reserve
+                .add("first", InstrumentFamily::Future, rub(40), rub(1))
+                .is_err()
+        );
+        assert!(
+            reserve
+                .add("negative", InstrumentFamily::Option, rub(1), rub(-1))
+                .is_err()
+        );
+        assert_eq!(reserve.total, 100_000_000_000);
+        assert_eq!(reserve.futures, 67_000_000_000);
+        let audit = |with_orders| ProductionMarginAudit {
+            liquid_portfolio: rub(1000),
+            margin: MarginBalance::new_checked(rub(250), rub(100), None).unwrap(),
+            margin_with_orders: rub(with_orders),
+            funds_shortfall: rub(0),
+        };
+        let valid = audit(317);
+        reserve.verify_margin(Some(&valid), Some(&valid)).unwrap();
+        assert!(reserve.verify_margin(None, Some(&valid)).is_err());
+        for wrong in [250, 316, 318, 350] {
+            assert!(
+                reserve
+                    .verify_margin(Some(&valid), Some(&audit(wrong)))
+                    .is_err()
+            );
+            assert!(
+                reserve
+                    .verify_margin(Some(&audit(wrong)), Some(&valid))
+                    .is_err()
+            );
+        }
+    }
+
+    #[rstest::rstest]
     fn production_derivative_rejects_margin_changes_and_any_residual_reserve() {
         let cash = Money::from_decimal_exact(Decimal::from(100), Currency::RUB()).unwrap();
         let zero = Money::zero(Currency::RUB());
@@ -895,6 +1148,7 @@ mod tests {
             portfolio,
             scope.instruments(),
             (window(14), window(16)),
+            None,
         )
         .unwrap();
         let money = |n| Money::from_decimal_exact(Decimal::from(n), Currency::RUB()).unwrap();
@@ -1011,18 +1265,18 @@ mod tests {
             transfers: Some(vec![]),
         };
         history.cash_nanos += 1;
-        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        assert!(cut.attach_contract_opening(scope, &history, None).is_err());
         history.cash_nanos -= 1;
         history.executions[0].trades[0].price_nanos += 10_000_000;
-        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        assert!(cut.attach_contract_opening(scope, &history, None).is_err());
         history.executions[0].trades[0].price_nanos -= 10_000_000;
         history.positions.insert(instrument, Decimal::ZERO);
-        assert!(cut.attach_contract_opening(scope, &history).is_err());
+        assert!(cut.attach_contract_opening(scope, &history, None).is_err());
         history
             .positions
             .insert(instrument, Decimal::from(quantity));
         assert!(cut.opening.is_empty() && cut.opening_info.is_none());
-        cut.attach_contract_opening(scope, &history).unwrap();
+        cut.attach_contract_opening(scope, &history, None).unwrap();
         assert_eq!(cut.opening.len(), 1);
         assert_eq!(cut.opening[0].order_side, side);
         assert!(cut.facts.is_empty() && cut.orders.is_empty());
@@ -1070,7 +1324,7 @@ mod tests {
             at: 8.into(),
             amount_nanos: 1_000_000_000,
         });
-        assert!(cut.attach_contract_opening(&mixed, &history).is_err());
+        assert!(cut.attach_contract_opening(&mixed, &history, None).is_err());
         let inventory = cut.production_inventory.as_mut().unwrap();
         inventory.holdings.push(crate::accounts::Holding {
             instrument: other,
@@ -1084,7 +1338,7 @@ mod tests {
         inventory
             .reported_averages
             .insert(other, Decimal::new(125, 1));
-        cut.attach_contract_opening(&mixed, &history).unwrap();
+        cut.attach_contract_opening(&mixed, &history, None).unwrap();
         assert_eq!(cut.opening.len(), 2);
         let state = cut.account_state(account, &mixed);
         let info = state.info.as_ref().unwrap();
@@ -1262,7 +1516,10 @@ mod tests {
         let mut incorrect = retained.clone();
         incorrect.transfers.as_mut().unwrap()[0].amount_nanos += 1;
         incorrect.cash_nanos += 1;
-        assert!(cut.attach_contract_opening(&scope, &incorrect).is_err());
+        assert!(
+            cut.attach_contract_opening(&scope, &incorrect, None)
+                .is_err()
+        );
         cut.production_inventory
             .as_mut()
             .unwrap()
@@ -1270,7 +1527,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .account_scheduled = Some(1);
-        assert!(cut.attach_contract_opening(&scope, retained).is_err());
+        assert!(cut.attach_contract_opening(&scope, retained, None).is_err());
         cut.production_inventory
             .as_mut()
             .unwrap()
@@ -1278,7 +1535,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .account_scheduled = None;
-        cut.attach_contract_opening(&scope, retained).unwrap();
+        cut.attach_contract_opening(&scope, retained, None).unwrap();
         assert!(cut.has_verified_opening());
         assert!(cut.opening.is_empty() && cut.orders.is_empty() && cut.facts.is_empty());
         let state = cut.account_state(account, &scope);
@@ -1606,7 +1863,10 @@ mod tests {
 
         let mut history = securities_history(other);
         history.cash_nanos += 1;
-        assert!(cut.attach_securities_opening(scope, &history).is_err());
+        assert!(
+            cut.attach_securities_opening(scope, &history, None)
+                .is_err()
+        );
         history.cash_nanos -= 1;
         cut.production_inventory
             .as_mut()
@@ -1615,7 +1875,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .account_indicative = Some(1);
-        assert!(cut.attach_securities_opening(scope, &history).is_err());
+        assert!(
+            cut.attach_securities_opening(scope, &history, None)
+                .is_err()
+        );
         cut.production_inventory
             .as_mut()
             .unwrap()
@@ -1624,7 +1887,8 @@ mod tests {
             .unwrap()
             .account_indicative = None;
         assert!(cut.opening.is_empty() && cut.opening_info.is_none());
-        cut.attach_securities_opening(scope, &history).unwrap();
+        cut.attach_securities_opening(scope, &history, None)
+            .unwrap();
         let event = cut.account_state(account, scope);
         assert!(ReportedCashTransfers::resolve(&event).unwrap().is_some());
         assert!(
