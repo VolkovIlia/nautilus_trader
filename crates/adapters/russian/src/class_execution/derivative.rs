@@ -768,40 +768,22 @@ impl TBankSandboxExecutionConfig {
     }
 }
 
-impl ClassExecutionClient {
-    pub(super) async fn active_observer_reports(
+impl ClassScope {
+    pub(super) async fn read_observer_limits(
         &self,
+        client: &TBankClient,
         owner: &SandboxOrderClient,
+        prior: &crate::provider::ReconciledDays,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         let journal = owner.journal();
-        self.scope.check_derivative_journal(journal)?;
-        let provider = self.scope.derivative_provider()?;
+        self.check_derivative_journal(journal)?;
+        let provider = self.derivative_provider()?;
         owner.verify_no_stops().await?;
-        let snapshot = || -> anyhow::Result<_> {
-            let cache = self.cache.try_borrow()?;
-            Ok(crate::provider::ReconciledDays::capture(
-                &cache,
-                self.trader,
-                self.account,
-            ))
-        };
-        let prior = snapshot()?;
-        let reports = self
-            .client
-            .active_limits_with_cache(
-                journal.account(),
-                &provider,
-                self.scope.max_age_ns,
-                None,
-                &prior,
-            )
+        let reports = client
+            .observed_limits(journal.account(), &provider, self.max_age_ns, None, prior)
             .await?;
         owner.verify_no_stops().await?;
 
-        anyhow::ensure!(
-            prior == snapshot()?,
-            "native order evidence changed during broker read"
-        );
         let opening = journal.rest_spot_baseline();
 
         for report in &reports {
@@ -821,6 +803,32 @@ impl ClassExecutionClient {
                 "active order conflicts with opening history"
             );
         }
+        Ok(reports)
+    }
+}
+
+impl ClassExecutionClient {
+    pub(super) async fn observer_limit_reports(
+        &self,
+        owner: &SandboxOrderClient,
+    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+        let snapshot = || -> anyhow::Result<_> {
+            let cache = self.cache.try_borrow()?;
+            Ok(crate::provider::ReconciledDays::capture(
+                &cache,
+                self.trader,
+                self.account,
+            ))
+        };
+        let prior = snapshot()?;
+        let reports = self
+            .scope
+            .read_observer_limits(&self.client, owner, &prior)
+            .await?;
+        anyhow::ensure!(
+            prior == snapshot()?,
+            "native order evidence changed during broker read"
+        );
         Ok(reports)
     }
 

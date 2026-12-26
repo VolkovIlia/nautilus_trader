@@ -1439,9 +1439,14 @@ fn native_inventory(
     Ok(native.cloned())
 }
 
+enum LifecycleUpdate {
+    Account(Box<ClassCut>),
+    Orders(crate::provider::ReconciledDays, Vec<OrderStatusReport>),
+}
+
 type PendingLifecycleCut = (
     ClassAdmission,
-    tokio::sync::oneshot::Receiver<anyhow::Result<ClassCut>>,
+    tokio::sync::oneshot::Receiver<anyhow::Result<LifecycleUpdate>>,
 );
 
 struct LifecyclePoll {
@@ -1519,7 +1524,12 @@ impl LifecyclePoll {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => *pending = None,
                 Ok(result) => {
                     *pending = None;
-                    return self.publish(&result?, admission);
+                    return match result? {
+                        LifecycleUpdate::Account(cut) => self.publish(&cut, admission),
+                        LifecycleUpdate::Orders(prior, reports) => {
+                            self.publish_limits(&prior, reports)
+                        }
+                    };
                 }
             }
         }
@@ -1544,6 +1554,19 @@ impl LifecyclePoll {
         } else {
             ClassRefresh::Full
         };
+        let observer = if self.client.environment() == Environment::Production
+            && self.scope.is_derivative()
+            && matches!(refresh, ClassRefresh::Current)
+        {
+            let cache = self.cache.try_borrow()?;
+            Some(crate::provider::ReconciledDays::capture(
+                &cache,
+                self.trader,
+                self.account,
+            ))
+        } else {
+            None
+        };
         let (send_cut, receive_cut) = tokio::sync::oneshot::channel();
         let client = self.client.clone();
         let mut scope = self.scope.clone();
@@ -1564,12 +1587,76 @@ impl LifecyclePoll {
                         retain_bond_reference(&bond_reference, &scope.verified)?;
                     }
                     let mut owner = owner.try_lock().context("sandbox order lane busy")?;
-                    scope.reconcile(&client, &mut owner, account, refresh).await
+
+                    if let Some(prior) = observer {
+                        // A quiet account still needs its normal wallet cut.
+                        // Never infer that cut from a list of working orders.
+                        if !prior.is_empty()
+                            || !crate::reconciliation::read_active_orders(
+                                &client,
+                                owner.journal().account(),
+                            )
+                            .await?["orders"]
+                                .as_array()
+                                .context("missing active orders")?
+                                .is_empty()
+                        {
+                            let reports =
+                                scope.read_observer_limits(&client, &owner, &prior).await?;
+                            if !reports.is_empty() {
+                                return Ok(LifecycleUpdate::Orders(prior, reports));
+                            }
+                        }
+                    }
+                    let cut = scope
+                        .reconcile(&client, &mut owner, account, refresh)
+                        .await?;
+                    Ok(LifecycleUpdate::Account(Box::new(cut)))
                 }
                 .await;
                 let _ = send_cut.send(result);
             })?;
         *pending = Some((admission, receive_cut));
+        Ok(())
+    }
+
+    fn publish_limits(
+        &self,
+        prior: &crate::provider::ReconciledDays,
+        reports: Vec<OrderStatusReport>,
+    ) -> anyhow::Result<()> {
+        let _command = reserve_command(&self.commands)?;
+        let cache = self.cache.try_borrow()?;
+        anyhow::ensure!(
+            self.admission.state() == ClassAdmission::Ready
+                && *prior
+                    == crate::provider::ReconciledDays::capture(&cache, self.trader, self.account),
+            "observer cache changed during order refresh"
+        );
+        let now = clock().as_u64();
+        let mut events = Vec::new();
+
+        for report in reports {
+            anyhow::ensure!(
+                report.account_id == self.account
+                    && cache.instrument(&report.instrument_id).is_some()
+                    && now
+                        .checked_sub(report.ts_last.as_u64())
+                        .is_some_and(|age| age <= self.scope.max_age_ns),
+                "stale or out-of-scope external DAY report"
+            );
+
+            if prior.should_publish(&cache, &report)? {
+                events.push(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+                    report,
+                ))));
+            }
+        }
+        drop(cache);
+
+        for event in events {
+            send(&self.sender, event)?;
+        }
         Ok(())
     }
 
@@ -2314,7 +2401,7 @@ impl ExecutionClient for ClassExecutionClient {
         if self.observes_production_derivative() {
             let owner = self.owner()?.lock().await;
             if owner.journal().opening_order(cmd)?.is_none() {
-                let active = self.active_observer_reports(&owner).await?;
+                let active = self.observer_limit_reports(&owner).await?;
                 let report = active
                     .into_iter()
                     .find(|row| {
@@ -2324,7 +2411,7 @@ impl ExecutionClient for ClassExecutionClient {
                                 .is_none_or(|id| Some(id) == row.client_order_id)
                             && cmd.venue_order_id.is_none_or(|id| id == row.venue_order_id)
                     })
-                    .context("order absent from opening and active derivative inventory")?;
+                    .context("order absent from opening and observed derivative inventory")?;
                 return Ok(Some(report));
             }
             let retained = self.get_account().and_then(|account| account.last_event());
@@ -2372,8 +2459,9 @@ impl ExecutionClient for ClassExecutionClient {
 
                 if self.observes_production_derivative() {
                     let mut owner = self.owner()?.lock().await;
-                    let mut active = self.active_observer_reports(&owner).await?;
+                    let mut active = self.observer_limit_reports(&owner).await?;
 
+                    active.retain(|row| row.order_status != OrderStatus::Canceled);
                     if active.is_empty() {
                         self.cut_with_owner(&mut owner).await?;
                     }

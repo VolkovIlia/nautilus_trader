@@ -371,14 +371,33 @@ reports = await client.active_derivative_order_reports(provider, account, journa
 The client returns native order status reports, including partial
 quantities, without creating fills or local order intents. The production
 derivative observer also supports individual queries and open-only
-snapshots of unfilled orders after startup. If REST later omits DAY,
+snapshots of unfilled orders after startup. The periodic account refresh
+can send newly verified acceptances and confirmed unfilled cancellations
+through the standard execution report channel. The engine applies its
+external order filters and strategy claims. A working order prevents
+wallet refresh until the account is quiet again. An unchanged acceptance
+already in the cache produces no additional event.
+
+If REST later omits DAY,
 the live observer can reuse a previously reconciled native limit with
 the same account, trader, identifiers, acceptance time, side, price
 and quantity. Only an unchanged pair of reconciliation events
 (initialization and acceptance) qualifies. The client checks the cache
 again after the broker reads. A local intent or a contradictory broker
-instruction cannot confirm DAY. A partial external fill requires separate reconciliation
-before the live engine can consume a report. Startup, wallet verification
+instruction cannot confirm DAY.
+
+When a reconciled DAY limit disappears from both active lists, the
+observer requires two matching confirmations of cancellation by exchange
+ID and order date. Both states must match the original acceptance, show
+zero executed lots, amount and commissions, and include an empty list of
+trade stages. The initial commission estimate may remain nonzero. An
+open-only query omits a confirmed cancellation. A targeted query returns
+a native canceled report while the original acceptance remains open in
+the cache. Its last timestamp records observation time. An ambiguous
+disappearance fails the query. A partial external fill requires separate
+reconciliation before the live engine can consume a report.
+
+Startup, wallet verification
 and pricing still require a quiet account. Reports grant no cancellation
 or trading permission.
 

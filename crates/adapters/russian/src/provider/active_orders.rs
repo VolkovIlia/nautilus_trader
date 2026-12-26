@@ -51,16 +51,60 @@ impl ReconciledDays {
         Self(orders)
     }
 
-    fn verify_venues(&self, active: &BTreeMap<&str, &Value>) -> anyhow::Result<()> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    // Only the engine may materialize external orders. Reject collisions
+    // with an unrelated local order before sending any report in the batch.
+    pub(crate) fn should_publish(
+        &self,
+        cache: &Cache,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let id = report
+            .client_order_id
+            .context("missing external DAY request")?;
+
+        if let Some(prior) = self.0.get(&id) {
+            anyhow::ensure!(
+                prior.venue == report.venue_order_id && prior.instrument == report.instrument_id,
+                "reconciled DAY identity changed"
+            );
+            return Ok(report.order_status == OrderStatus::Canceled);
+        }
+        anyhow::ensure!(
+            report.order_status == OrderStatus::Accepted
+                && report.filled_qty.is_zero()
+                && !cache.order_exists(&id)
+                && cache.client_order_id(&report.venue_order_id).is_none(),
+            "external DAY conflicts with native order"
+        );
+        Ok(true)
+    }
+
+    fn missing(&self, active: &BTreeMap<&str, &Value>) -> anyhow::Result<Vec<&ActiveLimit>> {
+        let requests = active
+            .values()
+            .map(|row| identity(row, "orderRequestId").map(opening_request_key))
+            .collect::<anyhow::Result<HashSet<_>>>()?;
+        let mut missing = Vec::new();
+
         for prior in self.0.values() {
             if let Some(row) = active.get(prior.venue.as_str()) {
                 anyhow::ensure!(
                     identity(row, "orderRequestId")? == prior.request.as_str(),
                     "active venue ID belongs to another reconciled request"
                 );
+            } else {
+                anyhow::ensure!(
+                    !requests.contains(&opening_request_key(prior.request.as_str())),
+                    "reconciled request changed venue ID"
+                );
+                missing.push(prior);
             }
         }
-        Ok(())
+        Ok(missing)
     }
 }
 
@@ -145,6 +189,61 @@ impl ActiveLimit {
         journal: Option<&OrderJournal>,
         prior: Option<&Self>,
     ) -> anyhow::Result<Self> {
+        let requested = integer(&row["lotsRequested"])?;
+        let filled = integer(&row["lotsExecuted"])?;
+        anyhow::ensure!(
+            (0..requested).contains(&filled)
+                && row["executionReportStatus"]
+                    == if filled == 0 {
+                        "EXECUTION_REPORT_STATUS_NEW"
+                    } else {
+                        "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                    },
+            "inconsistent active order quantity"
+        );
+        Self::decode_terms(row, item, terms, listed, at, journal, prior)
+    }
+
+    fn confirm_cancellation(
+        &self,
+        row: &Value,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        // initialCommission and totalOrderAmount may still include the
+        // original estimate after a cancellation without trades.
+        anyhow::ensure!(
+            self.filled.is_zero()
+                && row["executionReportStatus"] == "EXECUTION_REPORT_STATUS_CANCELLED"
+                && integer(&row["lotsExecuted"])? == 0
+                && row["stages"].as_array().is_some_and(Vec::is_empty),
+            "missing DAY order has no confirmed unfilled cancellation"
+        );
+
+        for field in [
+            "executedOrderPrice",
+            "executedCommission",
+            "serviceCommission",
+        ] {
+            anyhow::ensure!(
+                crate::live_instruments::money(&row[field], Currency::RUB())?.is_zero(),
+                "canceled DAY order has a nonzero {field}"
+            );
+        }
+        Self::decode_terms(row, item, terms, false, at, None, Some(self))?;
+        Ok(())
+    }
+
+    fn decode_terms(
+        row: &Value,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        listed: bool,
+        at: UnixNanos,
+        journal: Option<&OrderJournal>,
+        prior: Option<&Self>,
+    ) -> anyhow::Result<Self> {
         let mapping = &item.manifest.mapping;
         let future = item.manifest.family == InstrumentFamily::Future;
         anyhow::ensure!(
@@ -175,16 +274,6 @@ impl ActiveLimit {
         };
         let requested = integer(&row["lotsRequested"])?;
         let filled = integer(&row["lotsExecuted"])?;
-        anyhow::ensure!(
-            (0..requested).contains(&filled)
-                && row["executionReportStatus"]
-                    == if filled == 0 {
-                        "EXECUTION_REPORT_STATUS_NEW"
-                    } else {
-                        "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
-                    },
-            "inconsistent active order quantity"
-        );
         let quantity = |lots: i64| -> anyhow::Result<Quantity> {
             let units = lots
                 .checked_mul(i64::from(mapping.lot_size))
@@ -240,12 +329,45 @@ impl ActiveLimit {
         Ok(limit)
     }
 
-    fn report(self, account: AccountId, at: UnixNanos) -> OrderStatusReport {
+    fn state_query(
+        &self,
+        account: &str,
+        item: &VerifiedInstrument,
+        environment: Environment,
+    ) -> Value {
+        let unit = if item.manifest.family == InstrumentFamily::Future {
+            PriceUnit::Points
+        } else {
+            PriceUnit::Currency
+        };
+        let mut query = json!({
+            "accountId": account,
+            "orderId": self.venue.as_str(),
+            "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
+            "priceType": unit.wire(),
+        });
+
+        if environment == Environment::Production {
+            query["orderDate"] = json!(self.accepted.to_datetime_utc().to_string());
+        }
+        query
+    }
+
+    fn report(&self, account: AccountId, at: UnixNanos) -> OrderStatusReport {
         let status = if self.filled.is_zero() {
             OrderStatus::Accepted
         } else {
             OrderStatus::PartiallyFilled
         };
+        self.report_with_status(account, at, status)
+    }
+
+    fn report_with_status(
+        &self,
+        account: AccountId,
+        at: UnixNanos,
+        status: OrderStatus,
+    ) -> OrderStatusReport {
         let mut report = OrderStatusReport::new(
             account,
             self.instrument,
@@ -283,7 +405,7 @@ impl TBankClient {
         max_age_ns: u64,
         journal: Option<&OrderJournal>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        self.active_limits_with_cache(
+        self.observed_limits(
             account,
             provider,
             max_age_ns,
@@ -293,7 +415,7 @@ impl TBankClient {
         .await
     }
 
-    pub(crate) async fn active_limits_with_cache(
+    pub(crate) async fn observed_limits(
         &self,
         account: &str,
         provider: &TBankInstrumentUniverse,
@@ -343,7 +465,7 @@ impl TBankClient {
         let raw = read_active_orders(self, account).await?;
         let first_at = now();
         let first = inventory(&raw)?;
-        retained.verify_venues(&first)?;
+        let missing = retained.missing(&first)?;
 
         if let Some(journal) = journal {
             let pending = journal.pending();
@@ -359,7 +481,7 @@ impl TBankClient {
         }
         let mut verified = HashMap::new();
         let mut confirmed = Vec::with_capacity(first.len());
-        for (venue, row) in &first {
+        for row in first.values() {
             let id = provider.id_by_uid(identity(row, "instrumentUid")?)?;
             let item = match verified.entry(id) {
                 std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -373,21 +495,7 @@ impl TBankClient {
                 access.opened_at.is_none_or(|at| at <= listed.accepted),
                 "order predates account"
             );
-            let unit = if item.manifest.family == InstrumentFamily::Future {
-                PriceUnit::Points
-            } else {
-                PriceUnit::Currency
-            };
-            let mut query = json!({
-                "accountId": account,
-                "orderId": venue,
-                "orderIdType": "ORDER_ID_TYPE_EXCHANGE",
-                "priceType": unit.wire(),
-            });
-
-            if self.environment() == Environment::Production {
-                query["orderDate"] = json!(listed.accepted.to_datetime_utc().to_string());
-            }
+            let query = listed.state_query(account, item, self.environment());
             let state = self.order_state(query).await?;
             anyhow::ensure!(
                 listed
@@ -403,6 +511,26 @@ impl TBankClient {
                 "active order state changed"
             );
             confirmed.push(listed);
+        }
+
+        // The live engine follows an open-only omission with a targeted
+        // query. Fail both reads closed until the venue confirms the outcome.
+        for prior in &missing {
+            anyhow::ensure!(
+                access.opened_at.is_none_or(|at| at <= prior.accepted),
+                "order predates account"
+            );
+            let id = prior.instrument;
+            if let std::collections::hash_map::Entry::Vacant(e) = verified.entry(id) {
+                e.insert(provider.verify_contract(self, id).await?);
+            }
+            let item = &verified[&id];
+            let terms = book.resolve(id, item.observed_at, item.observed_at)?;
+            let query = prior.state_query(account, item, self.environment());
+            for _ in 0..2 {
+                let state = self.order_state(query.clone()).await?;
+                prior.confirm_cancellation(&state, item, terms, now())?;
+            }
         }
         let raw = read_active_orders(self, account).await?;
         let last = inventory(&raw)?;
@@ -432,10 +560,20 @@ impl TBankClient {
                 "active order list changed"
             );
         }
-        Ok(confirmed
-            .into_iter()
+        let mut reports: Vec<_> = confirmed
+            .iter()
             .map(|order| order.report(account_id, end))
-            .collect())
+            .collect();
+
+        for prior in missing {
+            let terms = book.resolve(prior.instrument, end, end)?;
+            anyhow::ensure!(
+                terms.id == verified[&prior.instrument].terms_id,
+                "canceled contract terms changed"
+            );
+            reports.push(prior.report_with_status(account_id, end, OrderStatus::Canceled));
+        }
+        Ok(reports)
     }
 }
 
@@ -452,6 +590,108 @@ mod tests {
             "executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
             "initialSecurityPrice":{"currency":"rub","units":"1","nano":250_000_000}
         })
+    }
+
+    #[rstest::rstest]
+    fn missing_day_requires_exact_unfilled_cancellation(#[values(true, false)] future: bool) {
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+
+        if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+        }
+        let prior = ActiveLimit::decode(&row, &item, &terms, false, 16.into(), None, None).unwrap();
+        let query = prior.state_query("account", &item, Environment::Production);
+        assert_eq!(query["orderId"], row["orderId"]);
+        assert_eq!(query["orderIdType"], "ORDER_ID_TYPE_EXCHANGE");
+        assert_eq!(query["orderDate"], row["orderDate"]);
+        assert_eq!(
+            query["priceType"],
+            if future {
+                "PRICE_TYPE_POINT"
+            } else {
+                "PRICE_TYPE_CURRENCY"
+            }
+        );
+        let retained = ReconciledDays(HashMap::from([(prior.request, prior)]));
+        let list = json!({"orders":[row]});
+        assert!(
+            retained
+                .missing(&inventory(&list).unwrap())
+                .unwrap()
+                .is_empty()
+        );
+        let mut alias = list;
+        alias["orders"][0]["orderId"] = json!("another");
+        assert!(retained.missing(&inventory(&alias).unwrap()).is_err());
+        let missing = retained.missing(&BTreeMap::new()).unwrap();
+        let [prior] = missing.as_slice() else {
+            panic!("expected one missing DAY")
+        };
+        row.as_object_mut().unwrap().remove("timeInForce");
+        row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+        row["stages"] = json!([]);
+        row["initialCommission"] = json!({"currency":"rub","units":"1","nano":0});
+        for key in [
+            "executedCommission",
+            "serviceCommission",
+            "executedOrderPrice",
+        ] {
+            row[key] = json!({"currency":"rub","units":"0","nano":0});
+        }
+        let confirm = |row: &Value| prior.confirm_cancellation(row, &item, &terms, 17.into());
+        confirm(&row).unwrap();
+        assert!(
+            ActiveLimit::decode(&row, &item, &terms, false, 17.into(), None, Some(prior)).is_err()
+        );
+        let account = Environment::Production.account_id("account").unwrap();
+        let report = prior.report_with_status(account, 17.into(), OrderStatus::Canceled);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.ts_accepted, UnixNanos::from(12_u64));
+        assert_eq!(report.ts_last, UnixNanos::from(17_u64));
+        assert!(report.filled_qty.is_zero());
+
+        for (key, value) in [
+            ("orderId", json!("different")),
+            ("orderRequestId", json!("another")),
+            ("instrumentUid", json!("other")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_NEW"),
+            ),
+            (
+                "executionReportStatus",
+                json!("EXECUTION_REPORT_STATUS_FILL"),
+            ),
+            ("lotsExecuted", json!("1")),
+            ("lotsExecuted", Value::Null),
+            ("stages", json!([{}])),
+            ("stages", Value::Null),
+            (
+                "executedOrderPrice",
+                json!({"currency":"rub","units":"1","nano":0}),
+            ),
+            (
+                "serviceCommission",
+                json!({"currency":"usd","units":"0","nano":0}),
+            ),
+            (
+                "executedCommission",
+                json!({"currency":"rub","units":"0","nano":1}),
+            ),
+            ("executedCommission", Value::Null),
+        ] {
+            let mut changed = row.clone();
+            changed[key] = value;
+            assert!(confirm(&changed).is_err(), "{key}");
+        }
     }
 
     #[rstest::rstest]
@@ -507,6 +747,77 @@ mod tests {
         assert_eq!(report.time_in_force, TimeInForce::Day);
         list["initialSecurityPrice"]["nano"] = json!(250_000_001);
         assert!(decode(&list, true).is_err());
+    }
+
+    #[rstest::rstest]
+    fn observer_publishes_only_new_acceptances_and_known_cancellations() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{clock::VirtualClock, messages::execution::ExecutionReport};
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::{
+            enums::{AssetClass, OptionKind},
+            identifiers::Symbol,
+            instruments::{InstrumentAny, OptionContract},
+        };
+
+        let (mut item, terms) = crate::orders::tests::fixture();
+        item.manifest.family = InstrumentFamily::Option;
+        let option = OptionContract::builder()
+            .instrument_id(terms.instrument)
+            .raw_symbol(Symbol::from("TEST"))
+            .asset_class(AssetClass::Equity)
+            .underlying("TEST".into())
+            .option_kind(OptionKind::Call)
+            .strike_price(Price::from("100"))
+            .strike_currency(Currency::RUB())
+            .settlement_currency(Currency::RUB())
+            .quote_currency(Currency::RUB())
+            .activation_ns(1.into())
+            .expiration_ns(1_000.into())
+            .price_precision(2)
+            .price_increment(Price::from("0.01"))
+            .multiplier(Quantity::from(1))
+            .lot_size(Quantity::from(10))
+            .ts_event(1.into())
+            .ts_init(1.into())
+            .build()
+            .unwrap();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::OptionContract(option))
+            .unwrap();
+        let mut engine = ExecutionEngine::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache.clone(),
+            None,
+        );
+        let prior =
+            ActiveLimit::decode(&state(), &item, &terms, false, 16.into(), None, None).unwrap();
+        let account = Environment::Production.account_id("account").unwrap();
+        let active = prior.report(account, 17.into());
+        let canceled = prior.report_with_status(account, 18.into(), OrderStatus::Canceled);
+        let empty = ReconciledDays::default();
+        assert!(empty.should_publish(&cache.borrow(), &active).unwrap());
+        assert!(empty.should_publish(&cache.borrow(), &canceled).is_err());
+        engine.reconcile_execution_report(&ExecutionReport::Order(Box::new(active.clone())));
+        let id = prior.request;
+        let trader = cache.borrow().order(&id).unwrap().trader_id();
+        let known = ReconciledDays::capture(&cache.borrow(), trader, account);
+        assert_eq!(known.0.get(&id), Some(&prior));
+        assert!(!known.should_publish(&cache.borrow(), &active).unwrap());
+        assert!(known.should_publish(&cache.borrow(), &canceled).unwrap());
+        let mut alias = canceled.clone();
+        alias.venue_order_id = VenueOrderId::from("other");
+        assert!(known.should_publish(&cache.borrow(), &alias).is_err());
+        engine.reconcile_execution_report(&ExecutionReport::Order(Box::new(canceled)));
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert!(order.filled_qty().is_zero());
+        assert!(ReconciledDays::capture(&cache, trader, account).is_empty());
+        assert!(empty.should_publish(&cache, &active).is_err());
     }
 
     #[rstest::rstest]
@@ -566,6 +877,14 @@ mod tests {
             .0
             .is_empty()
         );
+        let external = ActiveLimit::decode(&state(), &item, &terms, false, 16.into(), None, None)
+            .unwrap()
+            .report(account, 17.into());
+        assert!(
+            ReconciledDays::default()
+                .should_publish(&cache, &external)
+                .is_err()
+        );
         let mut row = state();
         row.as_object_mut().unwrap().remove("timeInForce");
         let decode = |row: &Value| {
@@ -585,7 +904,7 @@ mod tests {
         alias["orderRequestId"] = json!("foreign");
         let raw = json!({"orders":[alias]});
         assert_eq!(
-            retained.verify_venues(&inventory(&raw).unwrap()).is_err(),
+            retained.missing(&inventory(&raw).unwrap()).is_err(),
             confirmed
         );
 
