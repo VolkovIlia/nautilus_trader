@@ -897,7 +897,7 @@ fn dated_windows_on_grid(
 
 // Keep economic boundaries independent of the broker page size. Callers
 // validate the transport window and request budget before resolving terms.
-fn dated_segments_on_grid(
+pub(crate) fn dated_segments_on_grid(
     mapping: BarMapping,
     book: &TermsBook,
     from: Timestamp,
@@ -1949,7 +1949,7 @@ impl TBankClient {
         &self,
         instrument: &str,
         mapping: BarMapping,
-        terms: Option<&TermsBook>,
+        terms: Option<&[DatedCandleWindow]>,
         from: Timestamp,
         to: Timestamp,
         budget: usize,
@@ -1957,12 +1957,11 @@ impl TBankClient {
         segment(instrument)?;
 
         let windows = history_windows_on_grid(mapping, from, to, budget, from)?;
-        let Some(book) = terms else {
+        let Some(segments) = terms else {
             return self
                 .bars_for_windows(instrument, mapping, windows, CandlePages::repair(None))
                 .await;
         };
-        let segments = dated_segments_on_grid(mapping, book, from, to, from)?;
         // Unlike a portable dated archive, a repair publishes bars only.
         // Changes between bars need no extra broker requests.
         let history = self
@@ -1970,7 +1969,7 @@ impl TBankClient {
                 instrument,
                 mapping,
                 windows,
-                CandlePages::repair(Some(&segments)),
+                CandlePages::repair(Some(segments)),
             )
             .await?;
         Ok(history.bars)

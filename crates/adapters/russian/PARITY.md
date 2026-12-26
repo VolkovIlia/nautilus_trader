@@ -2765,7 +2765,14 @@ establish past terms.
 When the data client has a historical terms book, live and repaired
 bars use the lot size and price increment known at the exchange open
 of each bar. A change inside a bar, missing terms or any off-tick OHLC
-price stops publication. Single and batched trade subscriptions resolve
+price stops publication. With a published calendar, repair resolves
+terms separately for the full candle intervals in each session. Terms
+may lapse or change during a scheduled break. A new lot or tick must
+be known by the opening of the first affected candle. A returned candle
+in the break still stops publication. Without a calendar, terms must
+cover the entire repair window.
+
+Single and batched trade subscriptions resolve
 terms at each trade's exchange timestamp, just like trade history. An
 unresolved instrument or off-tick price stops the affected stream,
 including other instruments sharing that batch.

@@ -8,7 +8,12 @@ use jiff::Timestamp;
 use nautilus_core::{Params, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
 
-use crate::{BarMapping, calendar::HistoricalCalendar, common::same_bar, tbank::TBankClient};
+use crate::{
+    BarMapping,
+    calendar::HistoricalCalendar,
+    common::same_bar,
+    tbank::{DatedCandleWindow, TBankClient, dated_segments_on_grid},
+};
 
 // One exchange-only GetCandles window, including any overlap.
 const MAX_WINDOW_NS: u64 = 43_200_000_000_000;
@@ -178,6 +183,36 @@ impl Window {
         }))
     }
 
+    fn dated_terms(
+        &self,
+        mapping: BarMapping,
+        book: &TermsBook,
+        calendar: Option<&HistoricalCalendar>,
+    ) -> anyhow::Result<Vec<DatedCandleWindow>> {
+        let origin = Timestamp::from_nanosecond(i128::from(self.from))?;
+        let ranges = match calendar {
+            Some(schedule) => schedule.full_slot_ranges(
+                self.from.into(),
+                self.to.into(),
+                self.step,
+                self.from.into(),
+            )?,
+            None => vec![(self.from, self.to)],
+        };
+        let mut segments = Vec::new();
+
+        for (start, end) in ranges {
+            segments.extend(dated_segments_on_grid(
+                mapping,
+                book,
+                Timestamp::from_nanosecond(i128::from(start))?,
+                Timestamp::from_nanosecond(i128::from(end))?,
+                origin,
+            )?);
+        }
+        Ok(segments)
+    }
+
     fn verify(
         &self,
         mapping: BarMapping,
@@ -298,8 +333,13 @@ impl Recovery {
         } else {
             1
         };
+        let segments = self
+            .terms
+            .as_deref()
+            .map(|book| window.dated_terms(mapping, book, self.calendar.as_ref()))
+            .transpose()?;
         let rows = client
-            .repair_bars(uid, mapping, self.terms.as_deref(), from, to, budget)
+            .repair_bars(uid, mapping, segments.as_deref(), from, to, budget)
             .await?;
         let now = get_atomic_clock_realtime().get_time_ns();
         let repaired = window.verify(mapping, self.calendar.as_ref(), rows, now)?;
@@ -496,6 +536,76 @@ mod tests {
         assert!(Window::plan(mapping, None, Some(close(1)), &shifted, true, None).is_err());
         shifted.ts_event = (current.ts_event.as_u64() + 1).into();
         assert!(Window::plan(mapping, Some(hour.into()), None, &shifted, false, None).is_err());
+    }
+
+    #[rstest::rstest]
+    fn scheduled_repair_resolves_terms_only_for_complete_trading_slots(
+        #[values(1, 120, 240)] minutes: u64,
+    ) {
+        let mapping = if minutes == 1 {
+            mapping()
+        } else {
+            BarMapping {
+                bar_type: format!("SBER-TQBR.MOEX-{}-HOUR-LAST-EXTERNAL", minutes / 60)
+                    .parse()
+                    .unwrap(),
+                ..mapping()
+            }
+        };
+        let step = minutes * STEP;
+        let start = 7 * 60 * STEP;
+        let at = |n: u64| start + n * step;
+        let session = |open: u64, close: u64| TradingSession {
+            open: open.into(),
+            close: close.into(),
+            available_at: 1.into(),
+            source_sha256: "a".repeat(64),
+        };
+        let calendar = HistoricalCalendar {
+            instrument: mapping.bar_type.instrument_id(),
+            board: "TQBR".into(),
+            from: 1.into(),
+            to: at(9).into(),
+            sessions: vec![session(start, at(2) + 1), session(at(5) - 1, at(9))],
+        };
+        let window = Window {
+            from: start,
+            to: at(8),
+            step,
+            anchor: None,
+        };
+        let (_, mut first) = crate::orders::tests::fixture();
+        first.instrument = calendar.instrument;
+        first.available_at = start.into();
+        first.effective_from = start.into();
+        first.effective_to = Some((at(2) + 1).into());
+        first.money.lot_size = Decimal::TEN;
+        let mut next = first.clone();
+        next.id = "new".into();
+        next.money.lot_size = Decimal::ONE;
+        next.effective_from = (at(5) - 1).into();
+        next.available_at = at(5).into();
+        next.effective_to = None;
+        let book = TermsBook::new(vec![first.clone(), next.clone()]).unwrap();
+        assert!(window.dated_terms(mapping, &book, None).is_err());
+        let segments = window.dated_terms(mapping, &book, Some(&calendar)).unwrap();
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0].to.as_nanosecond(), i128::from(at(2)));
+        assert_eq!(segments[1].from.as_nanosecond(), i128::from(at(5)));
+        assert_eq!(segments[0].mapping.volume_multiplier, Decimal::TEN);
+        assert_eq!(segments[1].mapping.volume_multiplier, Decimal::ONE);
+        next.available_at = (at(5) + 1).into();
+        let late = TermsBook::new(vec![first.clone(), next.clone()]).unwrap();
+        assert!(window.dated_terms(mapping, &late, Some(&calendar)).is_err());
+        first.effective_to = Some((at(1) + 1).into());
+        next.effective_from = (at(1) + 1).into();
+        next.available_at = next.effective_from;
+        let changed = TermsBook::new(vec![first, next]).unwrap();
+        assert!(
+            window
+                .dated_terms(mapping, &changed, Some(&calendar))
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

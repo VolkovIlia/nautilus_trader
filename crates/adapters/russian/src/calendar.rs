@@ -99,6 +99,45 @@ impl HistoricalCalendar {
         self.assess_on_grid(mapping, from, to, as_of, bars, UnixNanos::default())
     }
 
+    // Coverage and dated live repair must agree on every complete slot,
+    // including the exchange phase of multi-hour bars. Bounds are half-open.
+    pub(crate) fn full_slot_ranges(
+        &self,
+        from: UnixNanos,
+        to: UnixNanos,
+        step: u64,
+        origin: UnixNanos,
+    ) -> anyhow::Result<Vec<(u64, u64)>> {
+        anyhow::ensure!(step > 0, "zero calendar candle interval");
+        let phase = origin.as_u64() % step;
+        let mut ranges = Vec::new();
+
+        for s in &self.sessions {
+            let lower = s.open.max(from).as_u64();
+            let upper = s.close.min(to).as_u64();
+            if lower >= upper {
+                continue;
+            }
+            let remainder = lower % step;
+            let offset = if remainder <= phase {
+                phase - remainder
+            } else {
+                step - (remainder - phase)
+            };
+            let first_start = lower
+                .checked_add(offset)
+                .context("calendar grid overflow")?;
+
+            if first_start < upper {
+                let count = (upper - first_start) / step;
+                if count > 0 {
+                    ranges.push((first_start, first_start + count * step));
+                }
+            }
+        }
+        Ok(ranges)
+    }
+
     pub(crate) fn assess_on_grid(
         &self,
         mapping: crate::BarMapping,
@@ -121,8 +160,6 @@ impl HistoricalCalendar {
         let step = u64::try_from(mapping.minutes()?)?
             .checked_mul(60_000_000_000)
             .context("calendar interval overflow")?;
-        anyhow::ensure!(step > 0, "zero calendar candle interval");
-        let phase = origin.as_u64() % step;
         crate::common::ordered(bars)?;
         let mut report = CoverageReport {
             expected_full_slots: 0,
@@ -135,32 +172,16 @@ impl HistoricalCalendar {
         let mut session_index = 0;
         let mut expected = Vec::new();
 
-        for s in &self.sessions {
-            let lower = s.open.max(from).as_u64();
-            let upper = s.close.min(to).as_u64();
-            if lower >= upper {
-                continue;
-            }
-            let remainder = lower % step;
-            let offset = if remainder <= phase {
-                phase - remainder
-            } else {
-                step - (remainder - phase)
-            };
-            let first_start = lower
-                .checked_add(offset)
-                .context("calendar grid overflow")?;
-            let Some(mut close) = first_start.checked_add(step) else {
-                continue;
-            };
+        for (start, end) in self.full_slot_ranges(from, to, step, origin)? {
+            let mut close = start + step;
 
-            while close <= upper {
+            loop {
                 anyhow::ensure!(expected.len() < 1_000_000, "calendar slot budget exceeded");
                 expected.push(UnixNanos::from(close));
-                let Some(next) = close.checked_add(step) else {
+                if close == end {
                     break;
-                };
-                close = next;
+                }
+                close += step;
             }
         }
         report.expected_full_slots = expected.len();
