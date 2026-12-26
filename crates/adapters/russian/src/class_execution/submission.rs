@@ -247,7 +247,8 @@ struct Registration {
     tif: TimeInForce,
     side: OrderSide,
     strategy: StrategyId,
-    client_order: ClientOrderId,
+    instrument: InstrumentId,
+    init: UUID4,
     command: UUID4,
     cancellation: ActiveList,
 }
@@ -258,7 +259,8 @@ impl Registration {
             tif: cmd.order_init.time_in_force,
             side: cmd.order_init.order_side,
             strategy: cmd.strategy_id,
-            client_order: cmd.client_order_id,
+            instrument: cmd.instrument_id,
+            init: cmd.order_init.event_id,
             command: cmd.command_id,
             cancellation: ActiveList::default(),
         }
@@ -269,7 +271,7 @@ impl Registration {
 pub(super) struct SubmissionQueue {
     pub(super) receipts: Option<(ClientId, crate::order_journal::QueueWriter)>,
     waiting: RefCell<Weak<WaitingOrders>>,
-    cancellations: RefCell<HashMap<InstrumentId, Registration>>,
+    cancellations: RefCell<HashMap<ClientOrderId, Registration>>,
 }
 
 impl SubmissionQueue {
@@ -281,7 +283,7 @@ impl SubmissionQueue {
         let mut cancellations = self.cancellations.borrow_mut();
         cancellations.clear();
         let active = cancellations
-            .entry(first.instrument_id)
+            .entry(first.client_order_id)
             .or_insert_with(|| Registration::new(first))
             .cancellation
             .register(std::slice::from_ref(first))?;
@@ -295,7 +297,7 @@ impl SubmissionQueue {
     fn enqueue(&self, environment: Environment, cmd: Arc<SubmitOrder>) -> anyhow::Result<()> {
         let side = cmd.order_init.order_side;
         let tif = cmd.order_init.time_in_force;
-        self.enqueue_if(cmd, |prior| {
+        self.enqueue_if(cmd, false, |prior| {
             prior.side == side
                 || environment == Environment::Sandbox
                     && prior.tif == TimeInForce::Day
@@ -312,12 +314,29 @@ impl SubmissionQueue {
             environment == Environment::Sandbox && cmd.order_init.time_in_force == TimeInForce::Ioc,
             "expected sandbox derivative IOC"
         );
-        self.enqueue_if(cmd, |prior| prior.tif == TimeInForce::Ioc)
+        self.enqueue_if(cmd, false, |prior| prior.tif == TimeInForce::Ioc)
+    }
+
+    fn enqueue_derivative_day(
+        &self,
+        environment: Environment,
+        cmd: Arc<SubmitOrder>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            environment == Environment::Sandbox
+                && cmd.order_init.time_in_force == TimeInForce::Day
+                && cmd.order_init.order_side == OrderSide::Buy,
+            "expected sandbox derivative DAY purchase"
+        );
+        self.enqueue_if(cmd, true, |prior| {
+            prior.tif == TimeInForce::Day && prior.side == OrderSide::Buy
+        })
     }
 
     fn enqueue_if(
         &self,
         cmd: Arc<SubmitOrder>,
+        allow_same_instrument: bool,
         compatible: impl Fn(&Registration) -> bool,
     ) -> anyhow::Result<()> {
         let waiting = self
@@ -331,12 +350,15 @@ impl SubmissionQueue {
         let queue = slot.as_mut().context("class submission queue closed")?;
         let mut cancellations = self.cancellations.borrow_mut();
         anyhow::ensure!(
-            !cancellations.contains_key(&cmd.instrument_id)
+            !cancellations.contains_key(&cmd.client_order_id)
+                && (!allow_same_instrument
+                    || cancellations.len() < crate::automatic_recovery::MAX_PENDING_ORDERS)
                 && cancellations
                     .values()
                     .all(|prior| prior.strategy == cmd.strategy_id
                         && compatible(prior)
-                        && prior.client_order != cmd.client_order_id
+                        && (allow_same_instrument || prior.instrument != cmd.instrument_id)
+                        && prior.init != cmd.order_init.event_id
                         && prior.command != cmd.command_id),
             "duplicate class listing or incompatible submission"
         );
@@ -347,7 +369,7 @@ impl SubmissionQueue {
         if let Some((client, writer)) = &self.receipts {
             writer.retain(*client, &cmd)?;
         }
-        cancellations.insert(cmd.instrument_id, registration);
+        cancellations.insert(cmd.client_order_id, registration);
         queue.push_back((cmd, active));
         Ok(())
     }
@@ -360,7 +382,7 @@ impl SubmissionQueue {
     ) -> anyhow::Result<bool> {
         self.cancellations
             .borrow()
-            .get(&cmd.instrument_id)
+            .get(&cmd.client_order_id)
             .map_or(Ok(false), |active| {
                 active.cancellation.interrupt_local(cache, client, cmd)
             })
@@ -372,12 +394,14 @@ impl SubmissionQueue {
         client: ClientId,
         cmd: &CancelAllOrders,
     ) -> anyhow::Result<bool> {
-        self.cancellations
-            .borrow()
-            .get(&cmd.instrument_id)
-            .map_or(Ok(false), |active| {
-                active.cancellation.interrupt_all(cache, client, cmd)
-            })
+        let mut interrupted = false;
+
+        for active in self.cancellations.borrow().values() {
+            if active.instrument == cmd.instrument_id {
+                interrupted |= active.cancellation.interrupt_all(cache, client, cmd)?;
+            }
+        }
+        Ok(interrupted)
     }
 }
 
@@ -494,6 +518,9 @@ impl ClassExecutionClient {
             if self.derivative_mode == DerivativeMode::Ioc {
                 self.submission_queue
                     .enqueue_derivative(self.client.environment(), Arc::clone(&cmd))?;
+            } else if self.derivative_mode == DerivativeMode::Day {
+                self.submission_queue
+                    .enqueue_derivative_day(self.client.environment(), Arc::clone(&cmd))?;
             } else {
                 self.submission_queue
                     .enqueue(self.client.environment(), Arc::clone(&cmd))?;
@@ -572,7 +599,10 @@ impl ClassExecutionClient {
         drop(cache);
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
         let command = Arc::new(command);
-        if list {
+        // An accepted DAY order may need cancellation while the worker is
+        // still handling the next purchase. Only cancellations share this
+        // permit. The owner lock serializes broker requests and journal reads.
+        if list || self.derivative_mode == DerivativeMode::Day {
             self.cancellations.share_list(&command);
         }
         let (waiting, active) = if independent {
@@ -956,10 +986,20 @@ mod tests {
         tif: TimeInForce,
         side: OrderSide,
     ) -> Arc<SubmitOrder> {
+        named_order(cache, symbol, symbol, tif, side)
+    }
+
+    fn named_order(
+        cache: &mut Cache,
+        symbol: &str,
+        id: &str,
+        tif: TimeInForce,
+        side: OrderSide,
+    ) -> Arc<SubmitOrder> {
         let client = ClientId::from("TBANK");
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from(symbol))
-            .client_order_id(ClientOrderId::from(symbol))
+            .client_order_id(ClientOrderId::from(id))
             .side(side)
             .time_in_force(tif)
             .quantity(Quantity::from(1))
@@ -975,6 +1015,162 @@ mod tests {
         );
         cache.add_order(order, None, Some(client), true).unwrap();
         Arc::new(cmd)
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn derivative_day_queue_routes_same_contract_cancels_by_identity(
+        #[values(false, true)] all: bool,
+    ) {
+        let mut cache = Cache::default();
+        let [first, second, third, other] = ["A", "B", "C", "D"].map(|id| {
+            let symbol = if id == "D" { "OPT.MOEX" } else { "FUT.MOEX" };
+            named_order(&mut cache, symbol, id, TimeInForce::Day, OrderSide::Buy)
+        });
+        let client = ClientId::from("TBANK");
+        let queue = SubmissionQueue::default();
+        let (waiting, active) = queue.start(&first).unwrap();
+        crate::order_list::admit(Some(&active), &first, async { Ok(()) })
+            .await
+            .unwrap();
+
+        for cmd in [&second, &third, &other] {
+            queue
+                .enqueue_derivative_day(Environment::Sandbox, Arc::clone(cmd))
+                .unwrap();
+        }
+        let cancel = |cmd: &SubmitOrder| {
+            CancelOrder::new(
+                cmd.trader_id,
+                Some(client),
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                None,
+                UUID4::new(),
+                12.into(),
+                None,
+                None,
+            )
+        };
+        assert!(
+            !queue
+                .interrupt_local(&cache, client, &cancel(&first))
+                .unwrap()
+        );
+
+        if all {
+            let cancel_all = |side| {
+                CancelAllOrders::new(
+                    first.trader_id,
+                    Some(client),
+                    first.strategy_id,
+                    first.instrument_id,
+                    Some(side),
+                    UUID4::new(),
+                    12.into(),
+                    None,
+                    None,
+                )
+            };
+            assert!(
+                !queue
+                    .interrupt_all(&cache, client, &cancel_all(OrderSide::Sell))
+                    .unwrap()
+            );
+            assert!(
+                queue
+                    .interrupt_all(&cache, client, &cancel_all(OrderSide::Buy))
+                    .unwrap()
+            );
+        } else {
+            assert!(
+                queue
+                    .interrupt_local(&cache, client, &cancel(&second))
+                    .unwrap()
+            );
+        }
+
+        for (expected, stopped) in [(second, true), (third, all), (other, false)] {
+            let (cmd, permit) = next_order(&waiting, true).unwrap().unwrap();
+            assert!(Arc::ptr_eq(&cmd, &expected));
+            let dispatch = crate::order_list::admit(Some(&permit), &cmd, async { Ok(()) }).await;
+            assert_eq!(dispatch.is_err(), stopped);
+        }
+    }
+
+    #[rstest::rstest]
+    fn derivative_day_queue_retains_distinct_receipts_and_rejects_reuse() {
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let owner = adapter.owner().unwrap().try_lock().unwrap();
+        let journal = owner.journal();
+        let writer = journal
+            .queue_writer(QueueKind::DerivativeDay, &config.reconciliation.instruments)
+            .unwrap();
+        let queue = SubmissionQueue {
+            receipts: Some((adapter.id, writer)),
+            ..SubmissionQueue::default()
+        };
+        let symbol = config.terms[0].instrument.to_string();
+        let [first, second] = ["DAY-A", "DAY-B"].map(|id| {
+            named_order(
+                &mut cache.borrow_mut(),
+                &symbol,
+                id,
+                TimeInForce::Day,
+                OrderSide::Buy,
+            )
+        });
+        let (waiting, _active) = queue.start(&first).unwrap();
+        assert!(
+            queue
+                .enqueue(Environment::Sandbox, Arc::clone(&second))
+                .is_err()
+        );
+        assert!(
+            queue
+                .enqueue_derivative_day(Environment::Production, Arc::clone(&second))
+                .is_err()
+        );
+
+        for index in 0..5 {
+            let mut invalid = second.as_ref().clone();
+            match index {
+                0 => invalid.command_id = first.command_id,
+                1 => invalid.order_init.event_id = first.order_init.event_id,
+                2 => invalid.order_init.order_side = OrderSide::Sell,
+                3 => invalid.order_init.time_in_force = TimeInForce::Ioc,
+                _ => invalid.strategy_id = StrategyId::from("OTHER-001"),
+            }
+            assert!(
+                queue
+                    .enqueue_derivative_day(Environment::Sandbox, Arc::new(invalid))
+                    .is_err()
+            );
+        }
+        assert_eq!(journal.undispatched_queue().unwrap().len(), 1);
+        queue
+            .enqueue_derivative_day(Environment::Sandbox, Arc::clone(&second))
+            .unwrap();
+        assert!(
+            queue
+                .enqueue_derivative_day(Environment::Sandbox, Arc::clone(&second))
+                .is_err()
+        );
+        let receipts = journal.undispatched_queue().unwrap();
+        assert_eq!(receipts.len(), 2);
+
+        for cmd in [&first, &second] {
+            assert!(
+                receipts
+                    .iter()
+                    .any(|receipt| receipt.init == cmd.order_init.event_id)
+            );
+        }
+        let tail = next_order(&waiting, false).unwrap_err();
+        assert_eq!(tail.len(), 1);
+        assert!(Arc::ptr_eq(&tail[0], &second));
     }
 
     #[rstest::rstest]

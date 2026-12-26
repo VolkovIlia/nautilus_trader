@@ -4417,11 +4417,16 @@ For independent DAY purchases, use `guarded.with_derivative_day()` in
 Python or `TBankSandboxOrderConfig::with_derivative_day` in Rust. Submit
 ordinary DAY buy limits without a position target. The sandbox client
 retains each command before dispatch and rechecks the native account
-after each leg. A burst can contain one request per contract. Each open
-purchase counts toward the corresponding position and the shared debit
-limit. The free cash check preserves held collateral and charges each
+after each leg. A burst can include several purchases of one contract,
+up to 128 total requests. Each needs its own client order ID, initialization
+event and command ID. The original deadlines still apply. Each open purchase
+counts toward the corresponding position and the shared debit limit. The free cash check preserves held collateral and charges each
 outstanding purchase once. Cancellation uses the same profile and
-journal checks as cancellation-only recovery. Sales, shorts, lists,
+journal checks as cancellation-only recovery. A targeted cancellation
+identifies one waiting order. Cancel-all interrupts every matching waiting
+purchase. A stopped admission can prevent the remaining queue from running.
+Cancellations of accepted orders can queue behind a running worker and
+are verified again under the broker lock. Sales, shorts, lists,
 amendments and linked orders are disabled in this mode.
 
 To submit standalone IOC limits in the sandbox, enable them explicitly
