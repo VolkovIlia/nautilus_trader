@@ -17,7 +17,7 @@ use nautilus_core::{UUID4, UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     data::QuoteTick,
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType},
-    events::{OrderEventAny, OrderSubmitted},
+    events::{OrderEventAny, OrderInitialized, OrderSubmitted},
     financial::{DatedTerms, ExactMoney, QuoteConvention, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -897,7 +897,15 @@ impl PreparedOrder {
                 && command.params.is_none()
                 && command.exec_algorithm_id.is_none()
                 && command.position_id.is_none()
-                && !init.reconciliation
+                && init.order_list_id.is_none(),
+            "unsupported native order instructions"
+        );
+        Self::check_instruction(init)
+    }
+
+    pub(crate) fn check_instruction(init: &OrderInitialized) -> anyhow::Result<OrderInstruction> {
+        anyhow::ensure!(
+            !init.reconciliation
                 && !init.post_only
                 && !init.reduce_only
                 && !init.quote_quantity
@@ -912,7 +920,6 @@ impl PreparedOrder {
                 && init.emulation_trigger.is_none()
                 && init.trigger_instrument_id.is_none()
                 && init.contingency_type.is_none()
-                && init.order_list_id.is_none()
                 && init.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
                 && init.parent_order_id.is_none()
                 && init.exec_algorithm_id.is_none()

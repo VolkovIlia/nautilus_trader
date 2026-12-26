@@ -14,7 +14,7 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{OrderStatus, OrderType, TimeInForce},
-    events::OrderDenied,
+    events::{OrderDenied, OrderInitialized},
     identifiers::{ClientId, ClientOrderId, InstrumentId, TraderId},
     orders::{Order, OrderAny},
     reports::OrderStatusReport,
@@ -359,11 +359,16 @@ pub(crate) fn undispatched_members(
     Ok(missing)
 }
 
-pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
+pub(crate) fn check_list_instruction(init: &OrderInitialized) -> anyhow::Result<()> {
     anyhow::ensure!(
-        cmd.order_init.time_in_force == TimeInForce::Day,
-        "list requires DAY limits"
+        PreparedOrder::check_instruction(init)? == crate::orders::OrderInstruction::LimitDay,
+        "list requires native DAY limits in instrument units"
     );
+    Ok(())
+}
+
+pub(crate) fn check_leg(cache: &Cache, client: ClientId, cmd: &SubmitOrder) -> anyhow::Result<()> {
+    check_list_instruction(&cmd.order_init)?;
     check_waiting(cache, client, cmd)
 }
 

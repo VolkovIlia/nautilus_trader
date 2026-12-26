@@ -2031,7 +2031,11 @@ A database that restores only the individual order events can use the
 journal to recover the original membership.
 
 Once dispatch starts, the first broker intent must identify the exact
-remaining members in order. The client reconciles dispatched orders with
+remaining members in order. On restart, the client checks any restored
+list against the entire original sequence, including previously dispatched
+orders. For a replaced order, the original submission still identifies
+the member. A different client route or reordered list stops recovery.
+The client reconciles dispatched orders with
 the broker and denies only the undispatched suffix. No list is resent.
 Older journals lack evidence for lists interrupted before the first
 submission.

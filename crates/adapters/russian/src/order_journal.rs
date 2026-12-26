@@ -545,6 +545,9 @@ impl QueueReceipt {
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<()> {
         let order = cache.try_order_owned(&self.id)?;
+        if self.list.is_some() {
+            crate::order_list::check_list_instruction(order.init_event())?;
+        }
         anyhow::ensure!(
             self.client == client
                 && self.trader == trader
@@ -5899,9 +5902,42 @@ impl OrderJournal {
             if group.dispatched == group.ids.len() {
                 continue;
             }
-            let mut members = Vec::new();
+            // Persistent caches may restore individual orders without the list.
+            // If present, the list must still include the dispatched prefix in order.
+            let (sent, waiting) = group.ids.split_at(group.dispatched);
+            let first = writer
+                .queued
+                .get(&waiting[0])
+                .context("missing admitted list member")?;
 
-            for key in &group.ids[group.dispatched..] {
+            if let Some(stored) = cache.order_list(&id) {
+                anyhow::ensure!(
+                    stored.client_order_ids == group.ids
+                        && stored.instrument_id == first.instrument
+                        && stored.strategy_id == first.strategy,
+                    "cached list differs from retained admission"
+                );
+            }
+
+            for &key in sent {
+                let request = self
+                    .request_for_client(key)
+                    .context("missing dispatched list member")?;
+                let original = self.submission_intent(request)?;
+                let order = cache.try_order_owned(&key)?;
+                let event = original
+                    .retained_event(&order)?
+                    .context("missing retained list event")?;
+                anyhow::ensure!(
+                    cache.client_id(&key) == Some(&client)
+                        && order.order_list_id() == Some(id)
+                        && event.trader_id == trader,
+                    "dispatched list member changed ownership"
+                );
+            }
+            let mut members = Vec::with_capacity(waiting.len());
+
+            for key in waiting {
                 let row = writer
                     .queued
                     .get(key)

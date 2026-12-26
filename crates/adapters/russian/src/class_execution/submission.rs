@@ -3456,6 +3456,46 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn retained_list_rejects_unsupported_instructions_before_admission(
+        #[values("post", "quote", "reconciliation", "trigger", "display")] change: &str,
+    ) {
+        let (_dir, adapter, _, mut cmd, _) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let tail = &mut cmd.order_inits[1];
+        match change {
+            "post" => tail.post_only = true,
+            "quote" => tail.quote_quantity = true,
+            "reconciliation" => tail.reconciliation = true,
+            "display" => tail.display_qty = Some(Quantity::from(1)),
+            "trigger" => tail.trigger_instrument_id = Some(cmd.instrument_id),
+            _ => unreachable!(),
+        }
+        let mut cache = Cache::default();
+        for init in &cmd.order_inits {
+            cache
+                .add_order(
+                    OrderAny::try_from(init.clone()).unwrap(),
+                    None,
+                    Some(adapter.id),
+                    true,
+                )
+                .unwrap();
+        }
+        cache.add_order_list(cmd.order_list.clone()).unwrap();
+        assert!(
+            crate::order_list::list_commands(
+                &cache,
+                Environment::Sandbox,
+                adapter.id,
+                cmd.trader_id,
+                cmd.instrument_id,
+                &cmd,
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest::rstest]
     #[case::bond(true, false)]
     #[case::future(false, false)]
     #[case::partial_future(false, true)]
@@ -3986,6 +4026,53 @@ mod tests {
             journal.admit_submit(intent).unwrap();
             journal.observe(observation).unwrap();
         }
+        drop(journal);
+        let journal = OrderJournal::reopen(&config.reconciliation.journal_path, "account").unwrap();
+        let recover = |restored: &Cache| {
+            journal.undispatched_lists(
+                restored,
+                client,
+                cmd.trader_id,
+                &config.reconciliation.instruments,
+            )
+        };
+        let mut restored = Cache::default();
+        for init in cmd.order_inits.iter().rev() {
+            restored
+                .add_order(
+                    OrderAny::try_from(init.clone()).unwrap(),
+                    None,
+                    Some(client),
+                    true,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            recover(&restored).unwrap().len(),
+            usize::from(!dispatch_head)
+        );
+        let mut reordered = cmd.order_list.clone();
+        reordered.client_order_ids.reverse();
+        restored.add_order_list(reordered).unwrap();
+        assert!(recover(&restored).is_err());
+        let mut foreign = Cache::default();
+
+        for (index, init) in cmd.order_inits.iter().enumerate() {
+            let route = if index == 0 {
+                ClientId::from("OTHER")
+            } else {
+                client
+            };
+            foreign
+                .add_order(
+                    OrderAny::try_from(init.clone()).unwrap(),
+                    None,
+                    Some(route),
+                    true,
+                )
+                .unwrap();
+        }
+        assert!(recover(&foreign).is_err());
         drop(journal);
         let mut clock = VirtualClock::new();
         clock.advance_time(15.into(), true);
