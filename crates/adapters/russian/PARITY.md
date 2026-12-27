@@ -6766,7 +6766,11 @@ can return an empty result.
 Before returning live order or fill reports, the client checks the native
 cache. If a later external trade uses a venue ID already mapped to a local
 order, the query fails as a whole. This prevents the engine from routing
-that trade to a strategy using the venue ID alone.
+that trade to a strategy using the venue ID alone. A matching pair of IDs
+requires a reconciled native order from the same trader, execution client
+and account. The observer checks order terms and compares known fills
+against their recorded price, quantity, side, execution time and commission.
+A conflict invalidates the entire query.
 
 For example, to read the new executions first and then retrieve all fills
 for one specific venue order while the node is stopped:

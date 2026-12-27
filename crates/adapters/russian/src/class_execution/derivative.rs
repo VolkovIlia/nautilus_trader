@@ -1,5 +1,6 @@
 //! Derivative observation uses the same broker cut as the live client.
 
+use nautilus_common::cache::OrderRef;
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{events::OrderInitialized, identifiers::StrategyId};
 
@@ -61,6 +62,106 @@ fn verify_external_routes(
         }
     }
     Ok(())
+}
+
+// Matching indexes alone do not prove that the cached order belongs to
+// this observer. Read the owner and the order under the same cache borrow.
+struct ObserverRoutes<'a> {
+    cache: &'a Cache,
+    client: ClientId,
+    trader: TraderId,
+    account: AccountId,
+}
+
+impl ObserverRoutes<'_> {
+    fn resolve(
+        &self,
+        account: AccountId,
+        request: Option<ClientOrderId>,
+        venue: VenueOrderId,
+    ) -> anyhow::Result<Option<OrderRef<'_>>> {
+        anyhow::ensure!(account == self.account, "foreign observer report account");
+        verify_external_routes(self.cache, std::iter::once((request, venue)))?;
+        let Some(id) = request else {
+            return Ok(None);
+        };
+        let owner = self.cache.client_id(&id);
+        if self.cache.client_order_id(&venue).is_none() {
+            anyhow::ensure!(owner.is_none(), "observer request already owned");
+            return Ok(None);
+        }
+        let order = self.cache.try_order_ref(&id)?;
+        anyhow::ensure!(
+            owner == Some(&self.client)
+                && order.trader_id() == self.trader
+                && order.account_id() == Some(account)
+                && order.client_order_id() == id
+                && order.venue_order_id() == Some(venue)
+                && order.init_event().reconciliation,
+            "observer route differs from native order ownership"
+        );
+        Ok(Some(order))
+    }
+
+    fn verify_orders(&self, reports: &[OrderStatusReport]) -> anyhow::Result<()> {
+        for report in reports {
+            if let Some(order) = self.resolve(
+                report.account_id,
+                report.client_order_id,
+                report.venue_order_id,
+            )? {
+                crate::recovery::verify_order_report_identity(&order, self.trader, report)?;
+                anyhow::ensure!(
+                    !order.is_closed()
+                        || (order.status() == report.order_status
+                            && order.filled_qty() == report.filled_qty),
+                    "terminal observer order differs from cache"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_fills(&self, fills: &[FillReport]) -> anyhow::Result<()> {
+        for fill in fills {
+            if let Some(order) =
+                self.resolve(fill.account_id, fill.client_order_id, fill.venue_order_id)?
+            {
+                anyhow::ensure!(
+                    order.instrument_id() == fill.instrument_id
+                        && order.order_side() == fill.order_side
+                        && fill.last_qty <= order.quantity(),
+                    "observer fill differs from native order"
+                );
+
+                // A fill query can cover only a time slice. Compare each returned
+                // trade without requiring unrelated cached trades in that slice.
+                let mut matched = false;
+
+                for event in order.events_ref() {
+                    match event {
+                        OrderEventAny::Filled(actual) if actual.trade_id == fill.trade_id => {
+                            anyhow::ensure!(!matched, "duplicate native observer trade");
+                            crate::recovery::verify_active_fill(
+                                actual,
+                                &crate::class_recovery::fact(fill),
+                            )?;
+                            matched = true;
+                        }
+                        OrderEventAny::FillVoided(_) => {
+                            anyhow::bail!("observer fill correction requires recovery")
+                        }
+                        _ => {}
+                    }
+                }
+                anyhow::ensure!(
+                    matched || !order.is_closed(),
+                    "unrecognized trade on closed observer order"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1297,12 +1398,13 @@ impl ClassExecutionClient {
             "working orders changed during fill read"
         );
         let cache = self.cache.try_borrow()?;
-        verify_external_routes(
-            &cache,
-            fills
-                .iter()
-                .map(|fill| (fill.client_order_id, fill.venue_order_id)),
-        )?;
+        ObserverRoutes {
+            cache: &cache,
+            client: self.id,
+            trader: self.trader,
+            account: self.account,
+        }
+        .verify_fills(&fills)?;
         Ok(fills)
     }
 
@@ -1390,12 +1492,13 @@ impl ClassExecutionClient {
         .await
         .context("observer order query timed out")??;
         let cache = self.cache.try_borrow()?;
-        verify_external_routes(
-            &cache,
-            reports
-                .iter()
-                .map(|report| (report.client_order_id, report.venue_order_id)),
-        )?;
+        ObserverRoutes {
+            cache: &cache,
+            client: self.id,
+            trader: self.trader,
+            account: self.account,
+        }
+        .verify_orders(&reports)?;
         Ok(reports)
     }
 
@@ -2121,6 +2224,193 @@ mod tests {
             .unwrap();
         assert!(client.query_order(query).is_err());
         assert!(client.queries.0.borrow().is_empty());
+    }
+
+    #[rstest::rstest]
+    fn observer_history_requires_matching_native_ownership_and_execution(
+        #[values(true, false)] reconciled: bool,
+    ) {
+        use nautilus_model::{
+            enums::{LiquiditySide, OrderType, TimeInForce},
+            identifiers::TradeId,
+            orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+            types::{Price, Quantity},
+        };
+
+        let id = ClientOrderId::from("ACK-1");
+        let account = AccountId::from("TBANK-001");
+        let client = ClientId::from("TBANK");
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let venue = VenueOrderId::from("DAY-1");
+        let trade = TradeId::from("trade-1");
+        let price = Price::from("1.00");
+        let qty = Quantity::from(1);
+        let fee = Money::from("0.01 RUB");
+        let mut init = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .price(price)
+            .quantity(qty)
+            .time_in_force(TimeInForce::Day)
+            .build()
+            .init_event()
+            .clone();
+        init.reconciliation = reconciled;
+        let trader = init.trader_id;
+        let accepted = OrderAccepted::new(
+            trader,
+            init.strategy_id,
+            instrument,
+            id,
+            venue,
+            account,
+            UUID4::new(),
+            12.into(),
+            15.into(),
+            reconciled,
+        );
+        let mut order = OrderAny::from_events(vec![
+            OrderEventAny::Initialized(init),
+            OrderEventAny::Accepted(accepted),
+        ])
+        .unwrap();
+        let contract =
+            InstrumentAny::FuturesContract(super::super::tests::replay_future(instrument));
+        let event = TestOrderEventStubs::filled(
+            &order,
+            &contract,
+            Some(trade),
+            None,
+            Some(price),
+            Some(qty),
+            None,
+            Some(fee),
+            Some(20.into()),
+            Some(account),
+        );
+        order.apply(event).unwrap();
+        let mut report = OrderStatusReport::new(
+            account,
+            instrument,
+            Some(id),
+            venue,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Day,
+            OrderStatus::Filled,
+            qty,
+            qty,
+            12.into(),
+            20.into(),
+            30.into(),
+            None,
+        );
+        report.price = Some(price);
+        let fill = FillReport::new(
+            account,
+            instrument,
+            venue,
+            trade,
+            OrderSide::Buy,
+            qty,
+            price,
+            fee,
+            LiquiditySide::NoLiquiditySide,
+            Some(id),
+            None,
+            20.into(),
+            30.into(),
+            None,
+        );
+        let mut cache = Cache::default();
+        cache.add_order(order, None, Some(client), false).unwrap();
+        cache.add_venue_order_id(&id, &venue, false).unwrap();
+        let routes = ObserverRoutes {
+            cache: &cache,
+            client,
+            trader,
+            account,
+        };
+        assert_eq!(
+            routes.verify_orders(std::slice::from_ref(&report)).is_ok(),
+            reconciled
+        );
+        assert_eq!(
+            routes.verify_fills(std::slice::from_ref(&fill)).is_ok(),
+            reconciled
+        );
+
+        for foreign in [
+            ObserverRoutes {
+                client: ClientId::from("OTHER"),
+                ..routes
+            },
+            ObserverRoutes {
+                trader: TraderId::from("OTHER-001"),
+                ..routes
+            },
+            ObserverRoutes {
+                account: AccountId::from("TBANK-002"),
+                ..routes
+            },
+        ] {
+            assert!(
+                foreign
+                    .verify_orders(std::slice::from_ref(&report))
+                    .is_err()
+            );
+            assert!(foreign.verify_fills(std::slice::from_ref(&fill)).is_err());
+        }
+        let other = InstrumentId::from("OTHER.MOEX");
+        assert!(
+            routes
+                .verify_orders(&[
+                    report.clone(),
+                    OrderStatusReport {
+                        instrument_id: other,
+                        ..report.clone()
+                    }
+                ])
+                .is_err()
+        );
+        assert!(
+            routes
+                .verify_orders(&[OrderStatusReport {
+                    price: Some(Price::from("1.01")),
+                    ..report
+                }])
+                .is_err()
+        );
+
+        for conflict in [
+            FillReport {
+                trade_id: TradeId::from("unknown"),
+                ..fill.clone()
+            },
+            FillReport {
+                instrument_id: other,
+                ..fill.clone()
+            },
+            FillReport {
+                order_side: OrderSide::Sell,
+                ..fill.clone()
+            },
+            FillReport {
+                commission: Money::from("0.02 RUB"),
+                ..fill.clone()
+            },
+            FillReport {
+                last_px: Price::from("0.99"),
+                ..fill.clone()
+            },
+            FillReport {
+                ts_event: 21.into(),
+                ..fill.clone()
+            },
+        ] {
+            assert!(routes.verify_fills(&[fill.clone(), conflict]).is_err());
+        }
     }
 
     #[rstest::rstest]
