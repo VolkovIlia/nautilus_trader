@@ -269,6 +269,7 @@ impl ClassExecutionClient {
                 "expected profiled derivative DAY purchase amendment"
             );
         }
+        let mut opening = None;
         let reduction = if cached.is_reduce_only() {
             let target = *cache
                 .position_id(&cmd.client_order_id)
@@ -283,10 +284,12 @@ impl ClassExecutionClient {
                     && cached.position_id().is_none_or(|id| id == target),
                 "class reduction requires its own netting position"
             );
-            Some((
-                target,
-                class_reduction_entry(cached, &cache, self.id, self.account, target)?,
-            ))
+            let entry = class_reduction_entry(cached, &cache, self.id, self.account, target)?;
+            // A replacement must still reduce the position held when the
+            // original order was created, even if the netting ID was reused.
+            opening =
+                submission::DerivativeOpening::for_reduction(&cache, &entry, cached.ts_init())?;
+            Some((target, entry))
         } else {
             None
         };
@@ -309,6 +312,7 @@ impl ClassExecutionClient {
             bond_reference: Arc::clone(&self.bond_reference),
             sender: try_get_exec_event_sender().context("missing execution sender")?,
             reduction,
+            opening,
         };
         let owner = Arc::clone(self.owner()?);
         let admission = Arc::clone(&self.admission);
@@ -374,6 +378,7 @@ struct Worker {
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     sender: EventSender<ExecutionEvent>,
     reduction: Option<(PositionId, OrderAny)>,
+    opening: Option<submission::DerivativeOpening>,
 }
 
 impl Worker {
@@ -392,6 +397,7 @@ impl Worker {
             bond_reference,
             sender,
             reduction,
+            opening,
         } = self;
         let (account, id) = (*account, *id);
         let group = &snapshot.group;
@@ -426,6 +432,10 @@ impl Worker {
             original.reduction == reduction.as_ref().map(|(id, _)| (cmd.strategy_id, *id)),
             "class replacement changed reduction target"
         );
+
+        if let Some(opening) = opening {
+            opening.verify(&cut.orders, &cut.facts)?;
+        }
 
         if let Some((_, entry)) = reduction {
             verify_class_entry(entry, &cut.orders)?;

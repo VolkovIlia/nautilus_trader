@@ -1076,13 +1076,18 @@ fn class_position_entry(
 }
 
 fn verify_class_entry(entry: &OrderAny, reports: &[OrderStatusReport]) -> anyhow::Result<()> {
-    let report = reports
-        .iter()
-        .find(|report| report.client_order_id == Some(entry.client_order_id()))
+    let mut matching = reports.iter().filter(|report| {
+        report.client_order_id == Some(entry.client_order_id())
+            || Some(report.venue_order_id) == entry.venue_order_id()
+    });
+    let report = matching
+        .next()
         .context("class reduction lacks a retained entry")?;
+    anyhow::ensure!(matching.next().is_none(), "ambiguous class reduction entry");
     crate::recovery::verify_order_report_identity(entry, entry.trader_id(), report)?;
     anyhow::ensure!(
         !report.order_status.is_open()
+            && report.order_status == entry.status()
             && !report.reduce_only
             && entry.venue_order_id() == Some(report.venue_order_id)
             && !report.filled_qty.is_zero()
@@ -6396,6 +6401,12 @@ mod tests {
         };
         let mut report = reports::order_report(account, &intent, &obs).unwrap();
         verify_class_entry(&opening, std::slice::from_ref(&report)).unwrap();
+        let mut conflicting = report.clone();
+        conflicting.order_status = OrderStatus::Canceled;
+        assert!(verify_class_entry(&opening, &[conflicting]).is_err());
+        let mut alias = report.clone();
+        alias.client_order_id = Some(ClientOrderId::from("other"));
+        assert!(verify_class_entry(&opening, &[report.clone(), alias]).is_err());
         report.filled_qty = Quantity::from(10);
         assert!(verify_class_entry(&opening, &[report]).is_err());
         assert!(verify_class_entry(&opening, &[]).is_err());

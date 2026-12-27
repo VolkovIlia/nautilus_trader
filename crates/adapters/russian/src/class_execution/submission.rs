@@ -16,13 +16,34 @@ use crate::{
 // Netting reuses the position ID after a close. Bind a waiting exit to
 // the original opening order and the actual fills in that position.
 #[derive(Debug, PartialEq, Eq)]
-struct DerivativeOpening {
+pub(super) struct DerivativeOpening {
     init: UUID4,
     status: OrderStatus,
     fills: Vec<OrderFilled>,
 }
 
 impl DerivativeOpening {
+    pub(super) fn for_reduction(
+        cache: &Cache,
+        entry: &OrderAny,
+        requested_at: UnixNanos,
+    ) -> anyhow::Result<Option<Self>> {
+        if !matches!(
+            cache
+                .instrument(&entry.instrument_id())
+                .context("missing reduction instrument")?,
+            InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_)
+        ) {
+            return Ok(None);
+        }
+        // A netting identifier can be reused after a position is closed.
+        anyhow::ensure!(
+            entry.ts_last() <= requested_at,
+            "derivative reduction predates its entry"
+        );
+        Self::capture(cache, entry).map(Some)
+    }
+
     fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
         let target = entry.position_id().context("missing derivative position")?;
         let position = cache
@@ -68,7 +89,7 @@ impl DerivativeOpening {
         })
     }
 
-    fn verify(
+    pub(super) fn verify(
         &self,
         reports: &[OrderStatusReport],
         facts: &[ExecutionFillFact],
@@ -130,19 +151,14 @@ impl DerivativeTarget {
             "expected a targeted IOC limit or DAY entry"
         );
 
-        if let Some(opening) = &entry {
-            // A netting identifier can be reused after a position is closed.
-            // Never apply a waiting exit to an entry opened after the command.
-            anyhow::ensure!(
-                opening.ts_last() <= cmd.ts_init,
-                "IOC reduction predates its entry"
-            );
-        }
         Ok(Self {
             command: Arc::new(command),
             opening: entry
                 .as_ref()
-                .map(|order| DerivativeOpening::capture(cache, order))
+                .map(|order| {
+                    DerivativeOpening::for_reduction(cache, order, cmd.ts_init)?
+                        .context("expected derivative opening")
+                })
                 .transpose()?,
             entry,
         })
@@ -150,6 +166,7 @@ impl DerivativeTarget {
 }
 
 struct Snapshot {
+    opening: Option<DerivativeOpening>,
     derivative_target: Option<DerivativeTarget>,
     other: HashMap<InstrumentId, Decimal>,
     delivery_entry: Option<OrderAny>,
@@ -221,6 +238,7 @@ impl Snapshot {
             None
         };
         Ok(Self {
+            opening: None,
             derivative_target: None,
             other,
             delivery_entry,
@@ -233,7 +251,7 @@ impl Snapshot {
         })
     }
 
-    fn bind_target(&mut self, target: DerivativeTarget) -> anyhow::Result<()> {
+    fn bind_target(&mut self, mut target: DerivativeTarget) -> anyhow::Result<()> {
         // An explicit opening must start flat across the account. A position
         // held outside the strategy must not turn it into a cover or an add.
         if target.entry.is_none() {
@@ -250,17 +268,14 @@ impl Snapshot {
             target.command.order_init.time_in_force != TimeInForce::Ioc || self.peers.is_empty(),
             "working order during targeted IOC"
         );
+        self.opening = target.opening.take();
         self.derivative_target = Some(target);
         Ok(())
     }
 
-    fn opening(&self) -> Option<&DerivativeOpening> {
-        self.derivative_target.as_ref()?.opening.as_ref()
-    }
-
     fn verify_queued_opening(&self, expected: Option<&DerivativeOpening>) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.opening() == expected,
+            self.opening.as_ref() == expected,
             "queued IOC opening changed before dispatch"
         );
         Ok(())
@@ -268,7 +283,7 @@ impl Snapshot {
 
     fn verify(&self, cut: &ClassCut) -> anyhow::Result<()> {
         cut.verify_evidence(&self.state)?;
-        if let Some(opening) = self.opening() {
+        if let Some(opening) = self.opening.as_ref() {
             opening.verify(&cut.orders, &cut.facts)?;
         }
 
@@ -877,6 +892,10 @@ impl ClassExecutionClient {
                 snapshot.peers.is_empty() || (entry.is_none() && release.is_none()),
                 "linked class order requires exclusive admission"
             );
+
+            if let Some(order) = &entry {
+                snapshot.opening = DerivativeOpening::for_reduction(&cache, order, cmd.ts_init)?;
+            }
             (release, entry, submission_time(cmd, &order, release)?)
         };
 
@@ -1595,6 +1614,46 @@ mod tests {
             }
             assert!(opening.verify(reports, &[changed]).is_err(), "{change}");
         }
+    }
+
+    #[rstest::rstest]
+    fn standalone_derivative_reduction_rejects_reopened_position(
+        #[values(false, true)] option: bool,
+    ) {
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(
+            &mut cache,
+            &instrument,
+            adapter.id,
+            adapter.account,
+            OrderSide::Sell,
+            1,
+        );
+        let exit = cache.try_order_owned(&cmd.client_order_id).unwrap();
+        let entry = class_reduction_entry(
+            &exit,
+            &cache,
+            adapter.id,
+            adapter.account,
+            cmd.position_id.unwrap(),
+        )
+        .unwrap();
+        assert!(DerivativeOpening::for_reduction(&cache, &entry, 13.into()).is_err());
+        let opening = DerivativeOpening::for_reduction(&cache, &entry, 14.into())
+            .unwrap()
+            .unwrap();
+        let queued = DerivativeTarget::resolve(&cache, adapter.id, adapter.account, &cmd).unwrap();
+        assert_eq!(Some(opening), queued.opening);
     }
 
     #[rstest::rstest]
