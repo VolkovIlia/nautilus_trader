@@ -105,7 +105,7 @@ impl IssBondBoard {
     }
 
     /// Attach a complete RUB amortization schedule from an authenticated ISS response.
-    /// Requires a partial repayment on the future settlement date.
+    /// Verify outstanding principal through settlement and any partial repayment due that day.
     ///
     /// # Errors
     /// Returns an error if identity, dates, principal or repayment amounts disagree.
@@ -129,7 +129,7 @@ impl IssBondBoard {
                 && bytes.len() <= MAX_PAGE_BYTES
                 && received >= self.received_at()
                 && today == date(self.received_at())?
-                && today < row.settlement
+                && today <= row.settlement
                 && row.currency == Currency::RUB()
                 && row.nominal_currency == row.currency,
             "invalid ISS amortization evidence"
@@ -154,7 +154,9 @@ impl IssBondBoard {
                 ],
             "invalid ISS amortization columns"
         );
-        let first = table.data.first().context("missing ISS amortization")?;
+        let [first, _, ..] = table.data.as_slice() else {
+            anyhow::bail!("expected multiple ISS principal payments");
+        };
         let initial = exact_number(first.get(5).context("missing initial principal")?)?;
         anyhow::ensure!(
             initial > Decimal::ZERO
@@ -211,14 +213,20 @@ impl IssBondBoard {
             );
             payments.push((day.to_string(), amount.normalize().to_string()));
             prior = Some(day);
-            if day > today && after.is_none() {
-                anyhow::ensure!(
-                    day == row.settlement && outstanding == row.nominal && amount < outstanding,
-                    "expected partial principal repayment at settlement"
-                );
-                after = Some(outstanding - amount);
-            } else if day > row.settlement && next.is_none() {
-                next = Some(midnight(day)?);
+            if day > today && next.is_none() {
+                if after.is_none() {
+                    anyhow::ensure!(
+                        outstanding == row.nominal && day >= row.settlement,
+                        "unverified principal before settlement"
+                    );
+                }
+
+                if day == row.settlement {
+                    anyhow::ensure!(amount < outstanding, "final repayment at settlement");
+                    after = Some(outstanding - amount);
+                } else {
+                    next = Some(midnight(day)?);
+                }
             }
             outstanding -= amount;
         }
@@ -232,17 +240,21 @@ impl IssBondBoard {
             digest(bytes),
             received,
         ))?);
-        let boundary = midnight(row.settlement)?;
-        let after = after.context("missing principal transition")?;
+        let settlement_nominal = after.unwrap_or(row.nominal);
         anyhow::ensure!(
-            row.settlement_nominal.is_none_or(|value| value == after),
+            row.settlement_nominal
+                .is_none_or(|value| value == settlement_nominal),
             "ISS settlement principal conflicts with amortization"
         );
-        let mut terms = vec![
-            row.publication(&hash, received, row.nominal, received, Some(boundary)),
-            row.publication(&hash, received, after, boundary, next),
-        ];
-        terms[1].supersedes = Some(terms[0].id.clone());
+        let terms = if let Some(after) = after {
+            let boundary = midnight(row.settlement)?;
+            let previous = row.publication(&hash, received, row.nominal, received, Some(boundary));
+            let mut successor = row.publication(&hash, received, after, boundary, next);
+            successor.supersedes = Some(previous.id.clone());
+            vec![previous, successor]
+        } else {
+            vec![row.publication(&hash, received, row.nominal, received, next)]
+        };
         TermsBook::new(terms.clone())?;
         self.schedules.insert(
             id,
@@ -256,7 +268,8 @@ impl IssBondBoard {
         Ok(self)
     }
 
-    /// Native terms before and after the repayment, bounded by the next payment.
+    /// One interval through settlement, or two if principal changes at settlement.
+    /// Both forms expire at the next payment after settlement.
     #[must_use]
     pub fn amortization_terms(&self, id: InstrumentId) -> Option<&[DatedTerms]> {
         self.schedules.get(&id).map(|s| s.terms.as_slice())
@@ -375,6 +388,41 @@ mod tests {
             book.resolve(id, terms[1].effective_to.unwrap(), at)
                 .is_err()
         );
+
+        let later = |date: &str, face: u64, payments: Value| {
+            let mut board = board.clone();
+            board["securities"]["data"][0][7] = json!(face);
+            board["securities"]["data"][0][10] = json!(date);
+            let mut data = payments;
+            for r in data.as_array_mut().unwrap() {
+                r[4] = json!(face);
+            }
+            let response = json!({"amortizations":{
+                "columns":["isin","name","issuevalue","amortdate","facevalue","initialfacevalue","faceunit","valueprc","value","value_rub","data_source","secid","primary_boardid"],
+                "data":data
+            }});
+            IssBondBoard::from_response(&serde_json::to_vec(&board).unwrap(), boundary, "TQCB")?
+                .with_amortization(id, &serde_json::to_vec(&response).unwrap(), boundary)
+        };
+
+        for date in ["1970-01-04", "1970-01-05"] {
+            let updated = later(date, 500, rows.clone()).unwrap();
+            assert_eq!(updated.payment_digest(id), verified.payment_digest(id));
+            let active = updated.amortization_terms(id).unwrap();
+            assert_eq!(active.len(), 1);
+            let active = &active[0];
+            assert_eq!(active.effective_from, boundary);
+            assert_eq!(active.effective_to, terms[1].effective_to);
+            assert_eq!(active.money, terms[1].money);
+            assert!(active.supersedes.is_none());
+            let book = TermsBook::new(vec![active.clone()]).unwrap();
+            let expiry = active.effective_to.unwrap();
+            assert!(book.resolve(id, expiry, boundary).is_err());
+            assert!(book.resolve(id, boundary, at).is_err());
+        }
+        assert!(later("1970-01-05", 600, rows.clone()).is_err());
+        assert!(later("1970-02-04", 500, rows.clone()).is_err());
+        assert!(later("1970-01-05", 1000, json!([payment("1970-02-04", 100)])).is_err());
 
         for malformed in [
             json!([current, final_payment]),

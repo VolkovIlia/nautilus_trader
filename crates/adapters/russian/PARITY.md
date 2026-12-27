@@ -1187,8 +1187,8 @@ A production FX estimate must confirm zero RUB interest separately.
 Missing fields, nonzero amounts with an empty currency code and
 conflicting currency codes remain invalid.
 
-When a RUB issue repays part of its principal on the future settlement
-date, attach its ISS schedule before discovery. The original board
+For a RUB issue with multiple principal repayments, attach its full
+ISS schedule before discovery. The original board
 remains unchanged. Use the resulting dated terms with the quote.
 If the schedule was received after a cached bond definition, use the
 fresh bond returned by `bond_mark` for that valuation. A later schedule
@@ -1205,8 +1205,8 @@ terms_json = board.amortization_terms_json(instrument_id)
 amounts = bond.consideration_nanos(terms_json, quote_json, bond.lot_size)
 ```
 
-Use a TQCB instrument ID with a payment due on the board settlement
-date. Rust exposes `MoexIssClient::bond_amortization` and
+Use a TQCB issue with a complete RUB amortization schedule.
+Rust exposes `MoexIssClient::bond_amortization` and
 `IssBondBoard::amortization_terms`. For replay, `with_amortization`
 accepts the instrument ID, authenticated ISS bondization response
 with metadata disabled and all rows requested, and its receipt time.
@@ -1214,7 +1214,15 @@ The schedule must reconcile to the current face amount, initial
 principal, final maturity and complete repayment in RUB. The broker
 must confirm the reduced nominal and settlement accrual. The native
 terms cover the interval from receipt until the next payment after
-settlement. This mark does not establish entitlement to cash or post
+settlement. A partial repayment on the future settlement date creates
+two intervals. Between repayments, or once the board already reflects
+a payment on the observation date, the result contains one interval.
+The remaining principal must equal initial principal less every payment
+through the observation date. Refresh the board and schedule after
+a payment. The provider can reuse the selection when the schedule and
+broker principal still agree. A payment strictly between observation
+and settlement, or final redemption at settlement, blocks the mark.
+This mark does not establish entitlement to cash or post
 a payment to the portfolio. Execution restrictions remain in force.
 
 For a current indicative mark, provide a clean price in percent. The

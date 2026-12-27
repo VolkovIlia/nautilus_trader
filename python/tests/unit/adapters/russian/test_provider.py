@@ -10144,6 +10144,34 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
     )
     with pytest.raises(ValueError, match="broker principal schedule identity mismatch"):
         other.bond_mark(item, bad, Decimal(99), board=checked)
+    # On the next board the reduction is already reflected in the face amount.
+    # The same provider must not apply it a second time.
+    at = after["effective_from"]
+    reference = [code, "TQCB", code, "8", 10, 0.01, "A", 500, "SUR", 0, "1970-01-03", "SUR"]
+    raw = json.dumps({"securities": {"columns": BOND_COLUMNS, "data": [reference]}}).encode()
+    next_board = MoexBondBoard.from_response(raw, at, "TQCB")
+    updated = json.loads(data)
+    for payment in updated["amortizations"]["data"]:
+        payment[4] = 500
+    next_board = next_board.with_amortization(item, json.dumps(updated).encode(), at)
+    next_terms = next_board.amortization_terms_json(item)
+    assert next_terms is not None
+    (current,) = json.loads(next_terms)
+    assert current["money"] == after["money"]
+    assert current["effective_to"] == after["effective_to"]
+    later = json.loads(json.dumps(snapshot))
+    later.update(started_at=at, reference_at=at + 1, available_at=at + 2)
+    later["calendar"]["accruedInterests"][0]["date"] = "1970-01-03T00:00:00Z"
+    with pytest.raises(ValueError, match="unavailable or expired"):
+        provider.bond_mark(item, json.dumps(later), Decimal(99), board=checked)
+    marked, next_quote = provider.bond_mark(item, json.dumps(later), Decimal(99), board=next_board)
+    assert json.loads(next_quote)["terms_id"] == current["id"]
+    assert marked.consideration_nanos(next_terms, next_quote, Decimal(10)) == (
+        4_950_000_000_000,
+        0,
+        4_950_000_000_000,
+    )
+
     snapshot["calendar"]["accruedInterests"][0]["nominal"]["units"] = "600"
     with pytest.raises(ValueError, match="accrual date or nominal mismatch"):
         provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)

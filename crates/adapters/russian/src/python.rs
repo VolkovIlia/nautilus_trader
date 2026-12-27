@@ -300,7 +300,7 @@ impl PyMoexHistoryClient {
         })
     }
 
-    /// Verify a RUB principal repayment on the board settlement date.
+    /// Verify RUB principal through settlement against the complete repayment schedule.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
     fn bond_amortization<'py>(
         &self,
@@ -527,7 +527,7 @@ impl PyMoexBondBoard {
         Ok(Self { inner })
     }
 
-    /// Native dated terms for the principal transition, if attached.
+    /// Return one interval or two for a settlement repayment, if a schedule is attached.
     fn amortization_terms_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
         self.inner
             .amortization_terms(instrument_id)

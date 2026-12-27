@@ -372,7 +372,9 @@ impl IssBondBoard {
                 && self.listing(id)?.settlement >= day(at)?
                 && self
                     .amortization_terms(id)
-                    .is_none_or(|t| t[0].available_at <= at && at < t[1].effective_from),
+                    .is_none_or(|terms| terms.first().is_some_and(|first| {
+                        first.available_at <= at && first.effective_to.is_some_and(|end| at < end)
+                    })),
             "unavailable or expired ISS settlement date"
         );
         Ok(())
@@ -497,8 +499,9 @@ impl TBankInstrumentUniverse {
             );
             let scheduled = board
                 .amortization_terms(id)
+                .and_then(|terms| terms.last())
                 .context("missing amortization terms")?;
-            let QuoteConvention::CleanPercent { nominal, .. } = scheduled[1].money.quotation else {
+            let QuoteConvention::CleanPercent { nominal, .. } = scheduled.money.quotation else {
                 anyhow::bail!("missing principal quotation");
             };
             nominal
@@ -803,10 +806,11 @@ impl TBankInstrumentUniverse {
         };
         let (book, terms_id, evidence) = if let Some(schedule) = schedule {
             let dated = TermsBook::new(schedule)?;
+            let current = dated.resolve(instrument, at, at)?;
             let successor = dated.resolve(instrument, settlement_at, at)?;
             anyhow::ensure!(
                 successor.money == terms.money
-                    && (settlement_at == at || successor.effective_from == settlement_at),
+                    && (current.id == successor.id || successor.effective_from == settlement_at),
                 "broker settlement principal mismatch"
             );
             let evidence = serde_json::to_vec(&(evidence, &successor.source_sha256))?;
