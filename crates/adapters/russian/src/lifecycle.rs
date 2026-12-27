@@ -202,6 +202,30 @@ fn option_delivery(
     // The reference expiry can be a date at midnight, while lastTradeDate has a time
     const DAY_NS: u64 = 86_400_000_000_000;
 
+    anyhow::ensure!(
+        row.get("tradesInfo").is_none()
+            && row
+                .get("childOperations")
+                .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty)),
+        "option expiration contains additional executions or operations"
+    );
+
+    if let Some(fee) = row.get("commission") {
+        anyhow::ensure!(
+            fee["currency"]
+                .as_str()
+                .is_some_and(|code| code.is_empty() || code.eq_ignore_ascii_case("rub"))
+                && integer(&fee["units"])? == 0
+                && fee
+                    .get("nano")
+                    .map(integer)
+                    .transpose()?
+                    .unwrap_or_default()
+                    == 0,
+            "ambiguous option expiration commission"
+        );
+    }
+
     let manifest = &verified.manifest;
     let reference = &verified.source["instrument"];
     let last_trade = timestamp(&reference["lastTradeDate"])?;
@@ -507,9 +531,25 @@ mod tests {
             .unwrap();
         assert_eq!(delivery.close.close_price.as_decimal(), expected_price);
         assert_eq!(delivery.signed_qty, Decimal::from(3));
+        let mut explicit = row;
+        explicit["commission"] = json!({"currency":"","units":"0","nano":0});
+        explicit["childOperations"] = json!([]);
+        let posting = parse(InstrumentFamily::Option, &explicit).unwrap();
+        assert_eq!(
+            posting.amount_nanos,
+            amount.parse::<i128>().unwrap() * 1_000_000_000
+        );
+        assert_eq!(
+            posting.delivery.unwrap().close.close_price.as_decimal(),
+            expected_price
+        );
     }
 
     #[rstest]
+    #[case("commission", json!({"currency":"rub","units":"0","nano":-1}))]
+    #[case("commission", json!({"currency":"usd","units":"0"}))]
+    #[case("childOperations", json!([{}]))]
+    #[case("tradesInfo", json!({"trades":[]}))]
     #[case("quantityDone", json!("1"))]
     #[case("quantityRest", json!("1"))]
     #[case("date", json!("2026-12-16T15:59:59Z"))]

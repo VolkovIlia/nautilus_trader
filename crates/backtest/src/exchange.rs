@@ -71,7 +71,7 @@ use nautilus_model::{
         AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
         PositionEvent,
     },
-    financial::PostedVariationMargin,
+    financial::{PostedOptionCash, PostedVariationMargin},
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::{FuturesContract, Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -1058,14 +1058,17 @@ impl SimulatedExchange {
         let [module] = self.modules.as_slice() else {
             anyhow::bail!("isolated futures wallet requires one module");
         };
-        let statement = module.pending_variation_margin(self.clock.borrow().timestamp_ns())?;
-        self.apply_wallet_with_statement(update, statement)
+        let at = self.clock.borrow().timestamp_ns();
+        let statement = module.pending_variation_margin(at)?;
+        let option_cash = module.pending_option_cash(at)?;
+        self.apply_wallet_with_statement(update, statement, option_cash)
     }
 
     pub(crate) fn apply_wallet_with_statement(
         &self,
         update: &IsolatedFuturesWalletUpdate,
         statement: Option<PostedVariationMargin>,
+        option_cash: Option<PostedOptionCash>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.frozen_account
@@ -1223,15 +1226,21 @@ impl SimulatedExchange {
         let mut balances = vec![balance];
         balances.extend(after_foreign.iter().copied());
         let at = self.clock.borrow().timestamp_ns();
-        let info = statement.map(|payments| {
-            Params::new(
-                [(
-                    PostedVariationMargin::KEY.to_owned(),
-                    payments.encode(update.account, currency, at),
-                )]
-                .into(),
-            )
-        });
+        let mut entries = Vec::new();
+        if let Some(payments) = statement {
+            entries.push((
+                PostedVariationMargin::KEY.to_owned(),
+                payments.encode(update.account, currency, at),
+            ));
+        }
+
+        if let Some(payments) = option_cash {
+            entries.push((
+                PostedOptionCash::KEY.to_owned(),
+                payments.encode(update.account, currency, at),
+            ));
+        }
+        let info = (!entries.is_empty()).then(|| Params::new(entries.into_iter().collect()));
         exec_client.generate_account_state(balances, margins, true, at, info)?;
         // generate_account_state dispatches through Portfolio; verify that the
         // cache actually accepted it before acknowledging the financial journal.

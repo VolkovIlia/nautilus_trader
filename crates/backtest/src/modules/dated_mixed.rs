@@ -47,8 +47,8 @@ use nautilus_model::{
         ExactMoney, FinancialAction, FinancialEvent, FinancialPosition, FinancialProjection,
         FinancialScope, FuturesCashMarginStatus, FuturesClearingSchedule, FuturesClearingSession,
         FuturesOrderIntent, FuturesOrderReservations, FxMarginMark, OptionKind, PositionTreatment,
-        PostedVariationMargin, PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead,
-        RightKind, Side, TerminalSettlement, TermsBook, VariationFormula,
+        PostedOptionCash, PostedVariationMargin, PublishedBondQuote, QuantityUnit, QuoteConvention,
+        RecoveryHead, RightKind, Side, TerminalSettlement, TermsBook, VariationFormula,
     },
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Bond, Instrument, InstrumentAny},
@@ -3241,7 +3241,7 @@ impl DatedMixedModule {
         at: UnixNanos,
     ) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
         self.runtime_recovery_statement(bytes, digest, revision, at)
-            .map(|(wallet, _)| wallet)
+            .map(|(wallet, _, _)| wallet)
     }
 
     pub(crate) fn runtime_recovery_statement(
@@ -3250,7 +3250,11 @@ impl DatedMixedModule {
         digest: &str,
         revision: u64,
         at: UnixNanos,
-    ) -> anyhow::Result<(IsolatedFuturesWalletUpdate, PostedVariationMargin)> {
+    ) -> anyhow::Result<(
+        IsolatedFuturesWalletUpdate,
+        PostedVariationMargin,
+        PostedOptionCash,
+    )> {
         let state = self.state.try_borrow()?;
         anyhow::ensure!(
             !state.opened
@@ -3286,6 +3290,9 @@ impl DatedMixedModule {
                 maintenance,
             },
             statement,
+            ledger
+                .projection
+                .posted_option_cash(self.opening.currency, at)?,
         ))
     }
 
@@ -7571,6 +7578,17 @@ impl SimulationModule for DatedMixedModule {
             .context("missing staged clearing wallet")?;
         next.projection
             .posted_variation_margin(self.opening.currency, at)
+            .map(Some)
+    }
+
+    fn pending_option_cash(&self, at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
+        let state = self.state.try_borrow()?;
+        let next = state
+            .pending
+            .as_ref()
+            .context("missing staged option wallet")?;
+        next.projection
+            .posted_option_cash(self.opening.currency, at)
             .map(Some)
     }
 

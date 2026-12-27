@@ -50,8 +50,8 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
         CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection,
-        FuturesOrderReservations, PostedVariationMargin, ReportedBondIncome, ReportedBondValuation,
-        ReportedDividendIncome, TermsBook,
+        FuturesOrderReservations, PostedOptionCash, PostedVariationMargin, ReportedBondIncome,
+        ReportedBondValuation, ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -1927,6 +1927,26 @@ impl Portfolio {
     #[must_use]
     pub fn bond_mark_values(&self, account_id: &AccountId) -> Option<(Money, Money)> {
         self.bond_marks(*account_id, None)
+    }
+
+    /// Return signed cash option settlement before fees, in billionths of
+    /// the returned currency. A settled zero is distinct from an unknown contract.
+    #[must_use]
+    pub fn posted_option_cash(
+        &self,
+        account_id: &AccountId,
+        instrument_id: InstrumentId,
+    ) -> Option<(Currency, i128)> {
+        let cache = self.cache.borrow();
+        let account = cache.account(account_id)?;
+        let event = account.events_ref().last()?;
+
+        if event.account_id != *account_id || account.id() != *account_id {
+            return None;
+        }
+        let (currency, statement) =
+            PostedOptionCash::resolve(event, self.clock.borrow().timestamp_ns())?;
+        Some((currency, statement.amount_nanos(instrument_id)?))
     }
 
     /// Return signed clearing payments already included in the wallet, in

@@ -6685,6 +6685,20 @@ operation history, order stages, holdings, collateral and RUB balance.
 The original fill observation times survive these updates. New trades,
 backdated corrections and unexplained cash changes block reconciliation.
 
+For cash-settled options use Rust `Portfolio::posted_option_cash(&account_id, instrument_id)`
+or Python `portfolio.posted_option_cash(account_id, instrument_id)`. Both return
+the currency and signed cumulative nanounits before settlement fees. Premium
+payments and earlier clearing payments remain separate. For a margined option,
+the terminal amount reflects the remaining difference from its clearing basis.
+A confirmed zero payout is distinct from `None` for missing evidence or physical
+delivery. The amount already affects the wallet. Do not add it to cash or PnL.
+
+Dated futures and mixed replay publish this value on settlement. T-Bank sandbox
+recovery requires a complete long option expiration, matched quantity and
+confirmed broker operations. Embedded trades, additional operations or a
+nonzero commission on the expiration prevent recognition. The production
+observer does not settle expired options.
+
 In dated futures and mixed replay and on reconciled T-Bank futures accounts,
 call Rust `Portfolio::posted_variation_margin(&account_id, instrument_id)` or
 Python `portfolio.posted_variation_margin(account_id, instrument_id=None)`.

@@ -2544,6 +2544,135 @@ def test_option_premium_terms_value_open_position_and_close_in_engine_and_node(
         node.dispose()
 
 
+@pytest.mark.parametrize(
+    ("action", "price", "cash"),
+    [("Exercise", "267", 15), ("Lapse", "271", 0)],
+)
+@pytest.mark.parametrize("mixed", [False, True])
+def test_posted_option_cash_uses_provider_terms_once(
+    action: str,
+    price: str,
+    cash: int,
+    mixed: bool,
+) -> None:
+    """
+    Distinguish an explicit zero payout from missing settlement evidence.
+    """
+    option = _premium_option_listing() | {"basicAssetSize": {"units": "5"}}
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    terms = json.loads(provider.option_premium_terms_json)
+    instrument = provider.mappings[0][0]
+    expiry = 31_536_000_000_000_000
+
+    identity = {"position_id": "put", "instrument": str(instrument), "terms_id": option["uid"]}
+
+    fill = {
+        **identity,
+        "id": "open",
+        "source_sha256": "b" * 64,
+        "at": expiry - 1,
+        "cutoff": expiry,
+        "treatment": "PremiumOption",
+        "delta": "1",
+        "price": "1",
+        "commission": {"currency": "RUB", "amount_nanos": 1_000_000_000},
+    }
+
+    contract = {
+        "kind": "Put",
+        "style": "European",
+        "action": action,
+        "decision_at": expiry,
+        "cutoff": expiry,
+        "strike": option["strikePrice"]["units"],
+        "settlement_price": price,
+        "units_per_contract": option["basicAssetSize"]["units"],
+        "underlying_point_value": "1",
+        "exercise_fee_per_contract": "0",
+    }
+
+    settlement = {
+        "at": expiry,
+        "available_at": expiry,
+        "source_sha256": terms[0]["source_sha256"],
+        "instruction": {
+            **identity,
+            "authorization_id": "exchange",
+            "settlement_at": expiry,
+            "mode": "Cash",
+            "settlement_fee_per_contract": "2",
+            "contract": {"Option": contract},
+            "delivery": None,
+        },
+    }
+
+    replay = {
+        "venue": "MOEX",
+        "dataset": "put-settlement",
+        "opening_cash_nanos": "1000000000000",
+        "terms": terms,
+    }
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        if mixed:
+            trade = {
+                **identity,
+                "treatment": fill["treatment"],
+                "trade_id": fill["id"],
+                "delta": fill["delta"],
+                "price": fill["price"],
+                "commission": fill["commission"],
+                "accrued_per_bond": None,
+            }
+
+            event = {
+                "scope": {
+                    "dataset": replay["dataset"],
+                    "environment": "backtest",
+                    "account": "MOEX-001",
+                },
+                "event_id": "open",
+                "source_sha256": fill["source_sha256"],
+                "effective_at": fill["at"],
+                "available_at": fill["at"],
+                "sequence": 1,
+                "expected_revision": 0,
+                "action": {"Fill": trade},
+            }
+
+            replay.update(
+                schema="nautilus-historical-mixed-replay/v1",
+                actions=[{"financial": event}, {"settle_derivative": settlement}],
+                samples=[{"at": expiry + 1, "marks": []}],
+                max_mark_age_ns=0,
+            )
+            engine.add_historical_mixed_replay_json(json.dumps(replay))
+        else:
+            replay.update(
+                schema="nautilus-historical-futures-replay/v1",
+                fills=[],
+                sessions=[],
+                option_fills=[fill],
+                option_settlements=[settlement],
+            )
+            engine.add_historical_futures_replay_json(json.dumps(replay))
+
+        engine.run(start=expiry - 2, end=expiry + 1)
+        account = AccountId("MOEX-001")
+        rub = Currency.from_str("RUB")
+        assert engine.portfolio.posted_option_cash(account, instrument) == (rub, cash * 10**9)
+        assert (
+            engine.portfolio.posted_option_cash(account, InstrumentId.from_str("OTHER.MOEX"))
+            is None
+        )
+        assert engine.portfolio.posted_variation_margin(account, instrument) is None
+        wallet = engine.portfolio.account(account_id=account).last_event.balances[0]
+        assert wallet.total == Money(1_000 - 5 - 1 - 2 + cash, rub)
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["production", "sandbox"])
 async def test_derivative_preview_validates_batch_before_io(environment: str) -> None:

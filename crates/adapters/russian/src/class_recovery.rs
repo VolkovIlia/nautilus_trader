@@ -15,7 +15,8 @@ use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
     financial::{
-        DatedTerms, PostedVariationMargin, QuantityUnit, ReportedBondValuation, TermsBook,
+        DatedTerms, PostedOptionCash, PostedVariationMargin, QuantityUnit, ReportedBondValuation,
+        TermsBook,
     },
     identifiers::{AccountId, InstrumentId, VenueOrderId},
     reports::{
@@ -350,6 +351,7 @@ pub(crate) struct ClassCut {
     bond: Option<Value>,
     futures_margin: Option<FuturesMarginObservation>,
     posted_margin: Option<PostedVariationMargin>,
+    option_cash: Option<PostedOptionCash>,
     opening_info: Option<Params>,
 }
 
@@ -387,6 +389,13 @@ impl ClassCut {
         if let Some(statement) = &self.posted_margin {
             info.push((
                 PostedVariationMargin::KEY.to_owned(),
+                statement.encode(account, Currency::RUB(), self.at),
+            ));
+        }
+
+        if let Some(statement) = &self.option_cash {
+            info.push((
+                PostedOptionCash::KEY.to_owned(),
                 statement.encode(account, Currency::RUB(), self.at),
             ));
         }
@@ -1171,6 +1180,7 @@ impl ClassScope {
             evidence: BTreeMap::new(),
             bond: None,
             posted_margin: None,
+            option_cash: None,
             opening_info: None,
             futures_margin: None,
         })
@@ -1466,6 +1476,7 @@ impl ClassScope {
         let mut deposits = Vec::new();
         let mut evidence = BTreeMap::new();
         let mut deliveries = BTreeMap::new();
+        let mut option_cash = PostedOptionCash::default();
 
         for (id, row) in &operations.rows {
             if matched_ids.contains(id) {
@@ -1520,6 +1531,7 @@ impl ClassScope {
                         deliveries.insert(instrument, expiration).is_none(),
                         "duplicate option expiration for {instrument}"
                     );
+                    option_cash.record(instrument, posting.amount_nanos)?;
                 }
                 evidence.insert(format!("operation:{id}"), posting.evidence);
             }
@@ -1802,6 +1814,7 @@ impl ClassScope {
             deliveries,
             evidence,
             posted_margin: None,
+            option_cash: None,
             opening_info: None,
             futures_margin,
         };
@@ -1818,6 +1831,10 @@ impl ClassScope {
             )
             .await?;
             operations.verify_derivative_operations(confirmed)?;
+
+            if !cut.deliveries.is_empty() {
+                cut.option_cash = Some(option_cash);
+            }
 
             if self.account_type() == AccountType::Margin {
                 let event = cut.account_state(account, self);
@@ -4668,6 +4685,7 @@ mod tests {
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
             bond: None,
             posted_margin: None,
+            option_cash: None,
             opening_info: None,
             futures_margin: None,
         };

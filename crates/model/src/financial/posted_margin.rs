@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Cumulative clearing payments already reflected in an account wallet.
+//! Cumulative derivative payments already reflected in an account wallet.
 
 use std::collections::BTreeMap;
 
@@ -74,17 +74,12 @@ impl PostedVariationMargin {
     /// Bind the statement to the account, currency and observation timestamp.
     #[must_use]
     pub fn encode(&self, account: AccountId, currency: Currency, at: UnixNanos) -> Value {
-        let entries: BTreeMap<_, _> = self
-            .attributed
-            .iter()
-            .map(|(id, amount)| (id.to_string(), amount.to_string()))
-            .collect();
         json!({
             "account": account,
             "currency": currency.code.as_str(),
             "observed_at": at,
             "unallocated_nanos": self.unallocated.to_string(),
-            "instruments": entries,
+            "instruments": encode_amounts(&self.attributed),
         })
     }
 
@@ -92,44 +87,119 @@ impl PostedVariationMargin {
     #[must_use]
     pub fn resolve(event: &AccountState, now: UnixNanos) -> Option<(Currency, Self)> {
         let value = event.info.as_ref()?.get(Self::KEY)?;
-        let currency = event
-            .balances
-            .iter()
-            .find(|wallet| value["currency"] == wallet.currency.code.as_str())?
-            .currency;
-
-        if !event.is_reported
-            || event.ts_event > event.ts_init
-            || event.account_type != AccountType::Margin
-            || event.ts_event > now
-            || value["account"] != event.account_id.to_string()
-            || event.base_currency.is_some_and(|base| base != currency)
-            || value["observed_at"].as_u64()? != event.ts_event.as_u64()
-            || event
-                .balances
-                .iter()
-                .filter(|wallet| wallet.currency == currency)
-                .count()
-                != 1
-        {
+        if event.account_type != AccountType::Margin {
             return None;
         }
-        let mut result = Self::default();
-        result
-            .record(None, value["unallocated_nanos"].as_str()?.parse().ok()?)
-            .ok()?;
-        for (key, amount) in value["instruments"].as_object()? {
-            let id = key.parse::<InstrumentId>().ok()?;
-            if id.to_string() != *key {
-                return None;
-            }
-            result
-                .record(Some(id), amount.as_str()?.parse().ok()?)
-                .ok()?;
-        }
+        let currency = statement_currency(event, value, now)?;
+        let result = Self {
+            unallocated: value["unallocated_nanos"].as_str()?.parse().ok()?,
+            attributed: parse_amounts(value)?,
+        };
         result.amount_nanos(None)?;
         Some((currency, result))
     }
+}
+
+/// Signed cash at option settlement before fees. For margined options
+/// this excludes the clearing basis already settled or carried into expiry.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostedOptionCash {
+    amounts: BTreeMap<InstrumentId, i128>,
+}
+
+impl PostedOptionCash {
+    /// Key for cumulative option cash settlement by instrument.
+    pub const KEY: &'static str = "nautilus.posted_option_cash.v1";
+
+    /// Add a confirmed settlement, retaining explicit zero payments.
+    ///
+    /// # Errors
+    /// Returns an error if the signed amount exceeds the nanounit range.
+    pub fn record(&mut self, instrument: InstrumentId, amount_nanos: i128) -> anyhow::Result<()> {
+        let amount = self.amounts.entry(instrument).or_default();
+        *amount = amount
+            .checked_add(amount_nanos)
+            .context("option settlement overflow")?;
+        Ok(())
+    }
+
+    /// Return the signed sum for a settled contract, including explicit zero.
+    #[must_use]
+    pub fn amount_nanos(&self, instrument: InstrumentId) -> Option<i128> {
+        self.amounts.get(&instrument).copied()
+    }
+
+    /// Bind the statement to its source wallet and observation.
+    #[must_use]
+    pub fn encode(&self, account: AccountId, currency: Currency, at: UnixNanos) -> Value {
+        json!({
+            "account": account,
+            "currency": currency.code.as_str(),
+            "observed_at": at,
+            "instruments": encode_amounts(&self.amounts),
+        })
+    }
+
+    /// Validate the complete cash settlement statement against the reported wallet.
+    #[must_use]
+    pub fn resolve(event: &AccountState, now: UnixNanos) -> Option<(Currency, Self)> {
+        if !matches!(event.account_type, AccountType::Margin | AccountType::Cash) {
+            return None;
+        }
+        let value = event.info.as_ref()?.get(Self::KEY)?;
+        let currency = statement_currency(event, value, now)?;
+        Some((
+            currency,
+            Self {
+                amounts: parse_amounts(value)?,
+            },
+        ))
+    }
+}
+
+fn encode_amounts(amounts: &BTreeMap<InstrumentId, i128>) -> BTreeMap<String, String> {
+    amounts
+        .iter()
+        .map(|(id, amount)| (id.to_string(), amount.to_string()))
+        .collect()
+}
+
+fn parse_amounts(value: &Value) -> Option<BTreeMap<InstrumentId, i128>> {
+    let mut amounts = BTreeMap::new();
+
+    for (key, amount) in value["instruments"].as_object()? {
+        let id = key.parse::<InstrumentId>().ok()?;
+        if id.to_string() != *key {
+            return None;
+        }
+        amounts.insert(id, amount.as_str()?.parse().ok()?);
+    }
+    Some(amounts)
+}
+
+fn statement_currency(event: &AccountState, value: &Value, now: UnixNanos) -> Option<Currency> {
+    let currency = event
+        .balances
+        .iter()
+        .find(|wallet| value["currency"] == wallet.currency.code.as_str())?
+        .currency;
+
+    if !event.is_reported
+        || event.ts_event > event.ts_init
+        || event.ts_event > now
+        || value["account"] != event.account_id.to_string()
+        || event.base_currency.is_some_and(|base| base != currency)
+        || value["observed_at"].as_u64()? != event.ts_event.as_u64()
+        || event
+            .balances
+            .iter()
+            .filter(|wallet| wallet.currency == currency)
+            .count()
+            != 1
+    {
+        return None;
+    }
+    Some(currency)
 }
 
 #[cfg(test)]
@@ -188,6 +258,66 @@ mod tests {
             let mut changed = row.clone();
             changed[field] = value;
             assert!(PostedVariationMargin::resolve(&attach(changed), now).is_none());
+        }
+    }
+
+    #[rstest]
+    fn posted_option_cash_preserves_zero_and_rejects_corruption(
+        #[values(AccountType::Cash, AccountType::Margin)] kind: AccountType,
+    ) {
+        let account = AccountId::from("SIM-001");
+        let currency = Currency::RUB();
+        let now = UnixNanos::from(20_u64);
+        let total = Money::from("100 RUB");
+        let wallet = AccountBalance::new(total, Money::zero(currency), total);
+        let event = AccountState::new(
+            account,
+            kind,
+            vec![wallet],
+            vec![],
+            true,
+            UUID4::new(),
+            now,
+            now,
+            Some(currency),
+        );
+        let call = InstrumentId::from("CALL.MOEX");
+        let put = InstrumentId::from("PUT.MOEX");
+        let mut statement = PostedOptionCash::default();
+        statement.record(call, 0).unwrap();
+        statement.record(put, -16).unwrap();
+        statement.record(put, 5).unwrap();
+        assert!(statement.record(put, i128::MIN).is_err());
+        assert_eq!(statement.amount_nanos(put), Some(-11));
+        assert_eq!(statement.amount_nanos(call), Some(0));
+        assert_eq!(
+            statement.amount_nanos(InstrumentId::from("OTHER.MOEX")),
+            None
+        );
+        let row = statement.encode(account, currency, now);
+        let attach = |value| {
+            event.clone().with_info(Some(Params::new(
+                [(PostedOptionCash::KEY.to_owned(), value)].into(),
+            )))
+        };
+        let state = attach(row.clone());
+        assert_eq!(
+            PostedOptionCash::resolve(&state, now),
+            Some((currency, statement))
+        );
+        assert!(PostedOptionCash::resolve(&state, 19.into()).is_none());
+        assert!(PostedOptionCash::resolve(&event, now).is_none());
+        assert!(PostedVariationMargin::resolve(&state, now).is_none());
+
+        for (field, value) in [
+            ("account", json!("SIM-002")),
+            ("currency", json!("USD")),
+            ("observed_at", json!(19)),
+            ("instruments", json!({"CALL.MOEX":"0", "PUT.MOEX":"0.5"})),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(PostedOptionCash::resolve(&attach(changed), now).is_none());
         }
     }
 

@@ -45,7 +45,7 @@ use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::OrderMatchingEngine;
 use nautilus_model::{
     data::Data,
-    financial::PostedVariationMargin,
+    financial::{PostedOptionCash, PostedVariationMargin},
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::InstrumentAny,
     types::{Currency, Money},
@@ -96,6 +96,10 @@ impl SimulationModule for SimulationModuleAny {
         at: UnixNanos,
     ) -> anyhow::Result<Option<PostedVariationMargin>> {
         self.module().pending_variation_margin(at)
+    }
+
+    fn pending_option_cash(&self, at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
+        self.module().pending_option_cash(at)
     }
 
     fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -181,6 +185,10 @@ impl SimulationModule for SimulationModuleHandle {
         at: UnixNanos,
     ) -> anyhow::Result<Option<PostedVariationMargin>> {
         self.0.pending_variation_margin(at)
+    }
+
+    fn pending_option_cash(&self, at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
+        self.0.pending_option_cash(at)
     }
 
     fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -376,6 +384,14 @@ pub trait SimulationModule {
         &self,
         _at: UnixNanos,
     ) -> anyhow::Result<Option<PostedVariationMargin>> {
+        Ok(None)
+    }
+
+    /// Return cumulative cash option payments for the pending wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the settlement is not yet available.
+    fn pending_option_cash(&self, _at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
         Ok(None)
     }
 

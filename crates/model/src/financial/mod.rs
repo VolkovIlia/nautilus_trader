@@ -47,7 +47,7 @@ pub use futures_risk::{
     FuturesOrderReservations, FxMarginMark, RecoveryHead,
 };
 pub use position::{FinancialPosition, PositionEffects, PositionTreatment};
-pub use posted_margin::PostedVariationMargin;
+pub use posted_margin::{PostedOptionCash, PostedVariationMargin};
 pub use projection::{
     CashAuthority, CashReason, DeferredOptionFill, DeferredPremium, FeeCorrection, FinancialAction,
     FinancialEvent, FinancialProjection, FinancialReceipt, FinancialScope, PendingBondFill,

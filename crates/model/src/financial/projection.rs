@@ -500,6 +500,7 @@ pub struct FinancialProjection {
     fx_cash_flows: HashMap<Currency, i128>,
     // Rebuilt from accepted cash receipts during recovery.
     transfers: HashMap<Currency, (i128, UnixNanos)>,
+    option_cash: HashMap<Currency, (super::PostedOptionCash, UnixNanos)>,
     // Only cash applied by clearing events. Other realized effects, including
     // closing fills and fees, must never be reported as clearing payments.
     posted_margin: HashMap<Currency, (super::PostedVariationMargin, UnixNanos)>,
@@ -666,6 +667,7 @@ impl FinancialProjection {
             corporate_losses: HashMap::new(),
             fx_cash_flows: HashMap::new(),
             transfers: HashMap::new(),
+            option_cash: HashMap::new(),
             posted_margin: HashMap::new(),
             rights: HashSet::new(),
             receipts: HashMap::new(),
@@ -935,6 +937,26 @@ impl FinancialProjection {
                 currency: *currency,
                 amount_nanos: *amount_nanos,
             })
+    }
+
+    /// Return confirmed cash option settlements before fees for this wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is missing, broker owned or contains unpublished payments.
+    pub fn posted_option_cash(
+        &self,
+        currency: Currency,
+        at: UnixNanos,
+    ) -> anyhow::Result<super::PostedOptionCash> {
+        anyhow::ensure!(
+            self.authority == CashAuthority::Calculated && self.balances.contains_key(&currency),
+            "expected calculated option wallet"
+        );
+        let Some((statement, published)) = self.option_cash.get(&currency) else {
+            return Ok(super::PostedOptionCash::default());
+        };
+        anyhow::ensure!(*published <= at, "unpublished option settlement");
+        Ok(statement.clone())
     }
 
     /// Return the cumulative clearing payments for a calculated wallet.
@@ -1313,6 +1335,7 @@ impl FinancialProjection {
         let mut trade = None;
         let mut reported = None;
         let mut claim = None;
+        let mut option_cash = None;
         let mut premium = None;
         let mut corporate_add = None;
         let mut corporate_remove = None;
@@ -2881,6 +2904,27 @@ impl FinancialProjection {
                         terms_id: instruction.terms_id.clone(),
                     },
                 ));
+
+                if self.authority == CashAuthority::Calculated
+                    && instruction.mode == super::SettlementMode::Cash
+                    && matches!(instruction.contract, super::TerminalContract::Option { .. })
+                {
+                    let currency = terminal_cash.currency;
+                    let (mut statement, published) =
+                        self.option_cash.get(&currency).cloned().unwrap_or_default();
+                    let gross = terminal_cash
+                        .amount_nanos
+                        .checked_add(amounts.fee)
+                        .context("option cash before fees overflow")?;
+                    statement.record(instruction.instrument, gross)?;
+                    option_cash = Some((
+                        currency,
+                        (
+                            statement,
+                            published.max(event.available_at).max(event.effective_at),
+                        ),
+                    ));
+                }
                 let mut cash = vec![terminal_cash];
 
                 if let Some(delivery) = &instruction.delivery {
@@ -3305,6 +3349,7 @@ impl FinancialProjection {
         if let Some((currency, loss)) = corporate_loss {
             self.corporate_losses.insert(currency, loss);
         }
+        self.option_cash.extend(option_cash);
         self.posted_margin.extend(clearing);
         self.transfers.extend(transfer);
         self.fx_cash_flows.extend(fx_staged);
@@ -5085,12 +5130,46 @@ mod tests {
             action: FinancialAction::SettleDerivative(instruction),
             ..base
         };
+        let mut cash = p.clone();
+        let mut settlement = terminal.clone();
+        let FinancialAction::SettleDerivative(contract) = &mut settlement.action else {
+            unreachable!();
+        };
+        contract.mode = SettlementMode::Cash;
+        contract.delivery = None;
+        contract.settlement_fee_per_contract = Decimal::ONE;
+        let paid = cash.apply(&book, settlement.clone()).unwrap();
+        assert_eq!(cash.apply(&book, settlement).unwrap(), paid);
+        assert_eq!(cash.balance(rub()), Some(1_034_000_000_000));
+        assert!(cash.posted_option_cash(rub(), 3.into()).is_err());
+        let statement = cash.posted_option_cash(rub(), 4.into()).unwrap();
+        assert_eq!(statement.amount_nanos(id()), Some(40_000_000_000));
+        let archive = super::super::capture_financial_archive(&cash, &book).unwrap();
+        let (restored, _) = super::super::restore_financial_archive(
+            &archive.bytes,
+            &archive.blake3,
+            &scope(),
+            CashAuthority::Calculated,
+            archive.revision,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.posted_option_cash(rub(), 4.into()).unwrap(),
+            statement
+        );
+
         let receipt = p.apply(&book, terminal).unwrap();
         assert_eq!(
             receipt.calculated_effects,
             vec![money(rub(), 0), money(rub(), -200_000_000_000)]
         );
         assert_eq!(p.balance(rub()), Some(795_000_000_000));
+        assert_eq!(
+            p.posted_option_cash(rub(), 4.into())
+                .unwrap()
+                .amount_nanos(id()),
+            None
+        );
         assert_eq!(p.position("opt").unwrap().realized(rub()), -5_000_000_000);
         let delivered = p.position("delivered").unwrap();
         assert_eq!(delivered.quantity(), Decimal::from(2));

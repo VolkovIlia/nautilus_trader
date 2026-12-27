@@ -44,8 +44,8 @@ use nautilus_model::{
         FinancialProjection, FinancialScope, FuturesCashMarginStatus, FuturesClearingResult,
         FuturesClearingSchedule, FuturesClearingSession, FuturesCollateral, FuturesOrderIntent,
         FuturesOrderReservations, OptionKind, PhysicalDelivery, PositionTreatment,
-        PostedVariationMargin, PremiumFunding, QuantityUnit, QuoteConvention, SettlementMode, Side,
-        TerminalContract, TerminalSettlement, TermsBook, VariationFormula,
+        PostedOptionCash, PostedVariationMargin, PremiumFunding, QuantityUnit, QuoteConvention,
+        SettlementMode, Side, TerminalContract, TerminalSettlement, TermsBook, VariationFormula,
     },
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::FuturesContract,
@@ -3493,6 +3493,17 @@ impl SimulationModule for DatedFuturesClearingModule {
             .context("missing staged clearing wallet")?;
         next.projection
             .posted_variation_margin(self.opening.currency, at)
+            .map(Some)
+    }
+
+    fn pending_option_cash(&self, at: UnixNanos) -> anyhow::Result<Option<PostedOptionCash>> {
+        let state = self.state.try_borrow()?;
+        let next = state
+            .pending
+            .as_ref()
+            .context("missing staged option wallet")?;
+        next.projection
+            .posted_option_cash(self.opening.currency, at)
             .map(Some)
     }
 

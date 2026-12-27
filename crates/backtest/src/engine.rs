@@ -1080,7 +1080,7 @@ impl BacktestEngine {
                 && exchange.borrow().contains_module(&handle),
             "mixed runtime does not belong to this engine"
         );
-        let (update, statement) = runtime
+        let (update, statement, option_cash) = runtime
             .module
             .runtime_recovery_statement(bytes, digest, revision, at)?;
         self.with_queued_callbacks(|engine| {
@@ -1102,7 +1102,11 @@ impl BacktestEngine {
                 {
                     let venue = exchange.try_borrow_mut()?;
                     venue.set_clock_time(at);
-                    venue.apply_wallet_with_statement(&update, Some(statement))?;
+                    venue.apply_wallet_with_statement(
+                        &update,
+                        Some(statement),
+                        Some(option_cash),
+                    )?;
                 }
                 runtime
                     .module
@@ -9026,6 +9030,14 @@ mod tests {
                 Some(premium_value.as_str())
             );
             assert_eq!(report["open_options"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                engine
+                    .kernel
+                    .portfolio
+                    .borrow()
+                    .posted_option_cash(&AccountId::from("MOEX-001"), instrument),
+                None
+            );
 
             if payment_at != 0 {
                 let pending = payment_at > 4;
@@ -9098,6 +9110,22 @@ mod tests {
                 let wire: serde_json::Value =
                     serde_json::from_str(&engine.futures_run_reports_json().unwrap()).unwrap();
                 let report = &wire["accounts"][0];
+                let payoff = if lapse { 0 } else { 70 };
+                let basis = if margined { 30 } else { 0 };
+                let settlement = (payoff - basis) * if short { -1 } else { 1 };
+                let account = AccountId::from("MOEX-001");
+                {
+                    let portfolio = engine.kernel.portfolio.borrow();
+                    assert_eq!(
+                        portfolio.posted_option_cash(&account, instrument),
+                        Some((currency, money(settlement).amount_nanos))
+                    );
+                    assert_eq!(
+                        portfolio.posted_variation_margin(&account, Some(instrument)),
+                        margined
+                            .then(|| (currency, money(if short { -10 } else { 10 }).amount_nanos))
+                    );
+                }
                 let expected = money(expected_cash).amount_nanos.to_string();
                 let pending = payment_at > end;
                 let cash = if pending {

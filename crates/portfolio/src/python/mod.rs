@@ -374,6 +374,19 @@ impl PyPortfolio {
         }
     }
 
+    /// Return currency and signed cash option settlement in nanounits before fees.
+    /// No value is returned until the contract has a confirmed settlement.
+    #[pyo3(name = "posted_option_cash")]
+    fn py_posted_option_cash(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+    ) -> Option<(Currency, i128)> {
+        self.0
+            .borrow()
+            .posted_option_cash(&account_id, instrument_id)
+    }
+
     /// Return currency and signed nanounits of posted variation margin, including
     /// unallocated payments only when querying the whole account.
     #[pyo3(name = "posted_variation_margin", signature = (account_id, instrument_id=None))]
