@@ -15,6 +15,8 @@
 
 //! Provides a `SimulatedExchange` venue for backtesting on historical data.
 
+mod bond_observation;
+
 use std::{
     cell::{Cell, RefCell},
     cmp::Reverse,
@@ -1513,7 +1515,9 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDeltas(Box::new(deltas.clone())))?;
+        if self.prepare_market_observation(&Data::BookDeltas(Box::new(deltas.clone())))? {
+            return Ok(());
+        }
 
         if let Some((id, module)) = &self.futures_replay {
             anyhow::ensure!(
@@ -1538,7 +1542,9 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_order_book_depth(&mut self, depth: &OrderBookDepth) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::BookDepth(Box::new(depth.clone())))?;
+        if self.prepare_market_observation(&Data::BookDepth(Box::new(depth.clone())))? {
+            return Ok(());
+        }
         self.dispatch_market_data(depth.instrument_id, |matching_engine| {
             matching_engine.process_order_book_depth(depth)?;
             Ok(())
@@ -1564,7 +1570,9 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_quote_tick(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::Quote(*quote))?;
+        if self.prepare_market_observation(&Data::Quote(*quote))? {
+            return Ok(());
+        }
         self.dispatch_market_data(quote.instrument_id, |matching_engine| {
             matching_engine.process_quote_tick(quote);
             Ok(())
@@ -1577,7 +1585,9 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) -> anyhow::Result<()> {
-        self.pre_process_modules(&Data::Trade(*trade))?;
+        if self.prepare_market_observation(&Data::Trade(*trade))? {
+            return Ok(());
+        }
         self.dispatch_market_data(trade.instrument_id, |matching_engine| {
             matching_engine.process_trade_tick(trade);
             Ok(())
@@ -1603,7 +1613,9 @@ impl SimulatedExchange {
             );
         }
 
-        self.pre_process_modules(&Data::Bar(bar))?;
+        if self.prepare_market_observation(&Data::Bar(bar))? {
+            return Ok(());
+        }
         self.dispatch_market_data(bar.instrument_id(), |matching_engine| {
             matching_engine.process_bar(&bar);
             Ok(())

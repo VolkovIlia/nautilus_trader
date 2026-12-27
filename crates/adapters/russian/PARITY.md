@@ -2750,11 +2750,22 @@ to preserve the snapshot boundaries across catalog chunks.
 ### Session closes
 
 A bond registered through `BacktestEngine.add_instrument` or loaded by
-`BacktestNode` can receive status changes and dated `EndOfSession` prices
-without creating a generic matching engine. These observations cannot settle
-principal, trigger a coupon or provide liquidity. Orders still require a
-dated financial route. Settlement and expiry records cannot substitute for
-a session close.
+`BacktestNode` can receive status changes, dated `EndOfSession` prices,
+quotes, trades, external bars and full L2 images. The strategy and cache
+receive native observations at their recorded availability time. The
+simulated exchange checks event chronology, price precision, tick size
+and whole lots for market data. A zero-volume bar is allowed.
+
+For L2 deltas use a complete snapshot batch with an initial CLEAR and
+one ADD per level. Keep the snapshot flag on every row and F_LAST only
+on the final row. Use `batch_deltas=True` when reading delta rows from
+Parquet. A timestamped CLEAR alone can empty the book. Individual
+incremental deltas still require a dedicated execution route.
+
+Observations do not supply generic matching liquidity, settle principal
+or trigger coupons. Orders require a dated financial route. The dedicated
+L3 route retains ownership of its executable deltas. Settlement and expiry
+records cannot substitute for a session close.
 
 Subscribe with `self.subscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`
 and consume `on_instrument_close` on a standard strategy. Release it with

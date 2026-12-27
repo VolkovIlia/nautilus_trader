@@ -3481,6 +3481,160 @@ def _observation_bond() -> Bond:
     return item
 
 
+def _bond_observation_engine(item: Bond) -> BacktestEngine:
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    engine.add_venue(
+        venue=item.id.venue,
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.CASH,
+        book_type=BookType.L2_MBP,
+        starting_balances=[Money.from_str("20000 RUB")],
+        fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+    )
+    engine.add_instrument(item)
+    return engine
+
+
+def test_bond_observation_market_data_reaches_strategy_without_liquidity() -> None:
+    """
+    Preserve prices and availability while withholding generic bond execution.
+    """
+    item = _observation_bond()
+    bid = Price.from_str("99.25")
+    ask = Price.from_str("99.30")
+    size = Quantity.from_int(20)
+    bar_type = BarType.from_str(f"{item.id}-1-MINUTE-LAST-EXTERNAL")
+    quote = QuoteTick(item.id, bid, ask, size, size, 150, 160)
+    trade = TradeTick(item.id, ask, size, AggressorSide.BUY, TradeId("OBS"), 160, 170)
+    bar = Bar(bar_type, bid, ask, bid, ask, size, 170, 180)
+
+    depth = OrderBookDepth(
+        item.id,
+        [BookOrder(OrderSide.BUY, bid, size, 0)],
+        [BookOrder(OrderSide.SELL, ask, size, 0)],
+        [0],
+        [0],
+        RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+        0,
+        180,
+        190,
+    )
+
+    book = OrderBook(item.id, BookType.L2_MBP)
+    book.apply_depth(depth)
+    full = book.to_deltas(190, 200)
+    empty = OrderBook(item.id, BookType.L2_MBP).to_deltas(200, 210)
+    seen = []
+    levels = []
+    denials = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(item.id)
+            self.subscribe_trades(item.id)
+            self.subscribe_bars(bar_type)
+            self.subscribe_book_depth(item.id, BookType.L2_MBP, depth=10)
+            self.subscribe_book_deltas(item.id, BookType.L2_MBP, depth=10, managed=True)
+
+        def on_quote(self, event: QuoteTick) -> None:
+            seen.append((event, self.clock.timestamp_ns()))
+            self.submit_order(
+                self.order_factory.limit(
+                    item.id,
+                    OrderSide.BUY,
+                    size,
+                    ask,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+        def on_order_denied(self, event) -> None:
+            denials.append(event.reason)
+
+        def on_trade(self, event: TradeTick) -> None:
+            seen.append((event, self.clock.timestamp_ns()))
+
+        def on_bar(self, event: Bar) -> None:
+            seen.append((event, self.clock.timestamp_ns()))
+
+        def on_book_depth(self, event: OrderBookDepth) -> None:
+            seen.append((event, self.clock.timestamp_ns()))
+
+        def on_book_deltas(self, event: OrderBookDeltas) -> None:
+            assert event.is_snapshot
+            assert event.instrument_id == item.id
+            current = self.cache.order_book(item.id)
+            assert current is not None
+            levels.append(
+                (current.best_bid_price(), current.best_ask_price(), self.clock.timestamp_ns()),
+            )
+
+    engine = _bond_observation_engine(item)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        for row in [quote, trade, bar, depth, full, empty]:
+            engine.add_data([row])
+        engine.run()
+        assert seen == [(row, row.ts_init) for row in [quote, trade, bar, depth]]
+        assert levels == [(bid, ask, 200), (None, None, 210)]
+        assert denials == ["Bond order requires explicit dated financial routing"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("price", "off tick"),
+        ("size", "whole lots"),
+        ("future", "observation time"),
+        ("cross", "crossed bond quote"),
+        ("partial", "initial clear"),
+        ("early_last", "inconsistent bond snapshot"),
+        ("time", "inconsistent bond snapshot"),
+    ],
+)
+def test_bond_observation_rejects_bad_market_data_before_cache(fault: str, reason: str) -> None:
+    """
+    Reject invalid bond prices, quantities, clocks and incomplete snapshot batches.
+    """
+    item = _observation_bond()
+    bid = Price.from_str("99.26" if fault == "price" else "99.25")
+    ask = bid if fault == "cross" else Price.from_str("99.30")
+    size = Quantity.from_int(11 if fault == "size" else 10)
+    event = 211 if fault == "future" else 200
+    engine = _bond_observation_engine(item)
+    try:
+        if fault in {"partial", "early_last", "time"}:
+            flags = RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value
+
+            level = OrderBookDelta(
+                item.id,
+                BookAction.ADD,
+                BookOrder(OrderSide.BUY, bid, size, 0),
+                flags,
+                0,
+                event,
+                210,
+            )
+
+            rows = [level]
+            if fault == "time":
+                rows.insert(0, OrderBookDelta.clear(item.id, 0, 199, 210))
+
+            if fault == "early_last":
+                rows.insert(0, OrderBook(item.id, BookType.L2_MBP).to_deltas(event, 210).deltas[0])
+            engine.add_data([OrderBookDeltas(item.id, rows)])
+        else:
+            engine.add_data([QuoteTick(item.id, bid, ask, size, size, event, 210)])
+        with pytest.raises(RuntimeError, match=reason):
+            engine.run()
+        assert engine.cache.quote(item.id) is None
+        assert engine.cache.order_book(item.id) is None
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize(
     ("kind", "at"),
     [
