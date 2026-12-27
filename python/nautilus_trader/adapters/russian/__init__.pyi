@@ -604,6 +604,15 @@ class TBankHistoryClient:
         broker_fx_account: str | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def discover_bond_board(
+        self,
+        board: MoexBondBoard,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        *,
+        bond_terms_json: str | None = None,
+        broker_fx_account: str | None = None,
+        max_fx_age_ns: int | None = None,
+    ) -> typing.Awaitable[tuple[TBankInstrumentProvider, MoexBondBoard]]: ...
     def bond_accrual_snapshot(
         self,
         provider: TBankInstrumentProvider,

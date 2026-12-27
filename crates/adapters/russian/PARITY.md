@@ -1187,9 +1187,12 @@ A production FX estimate must confirm zero RUB interest separately.
 Missing fields, nonzero amounts with an empty currency code and
 conflicting currency codes remain invalid.
 
-For a RUB issue with multiple principal repayments, attach its full
-ISS schedule before discovery. The original board
-remains unchanged. Use the resulting dated terms with the quote.
+For RUB bonds flagged as amortizing by the broker, board discovery
+automatically retrieves the full ISS payment schedule for each selected
+issue. A supplied schedule is checked and reused. Use `discover_bond_board`
+when the caller also needs the resulting board for a settlement mark.
+The original Python board remains unchanged. Use the returned board
+for both the accrual snapshot and the dated terms.
 If the schedule was received after a cached bond definition, use the
 fresh bond returned by `bond_mark` for that valuation. A later schedule
 cannot validate a definition at an earlier time.
@@ -1197,8 +1200,8 @@ cannot validate a definition at an earlier time.
 ```python
 iss = MoexHistoryClient()
 board = await iss.bond_board("TQCB")
-board = await iss.bond_amortization(board, instrument_id)
-provider = await client.moex_board_bonds(board, [instrument_id])
+instrument_id = InstrumentId.from_str("RU000A105RF6-TQCB.MOEX")
+provider, board = await client.discover_bond_board(board, [instrument_id])
 snapshot = await client.bond_accrual_snapshot(provider, instrument_id, board=board)
 bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"), board=board)
 terms_json = board.amortization_terms_json(instrument_id)
@@ -1206,8 +1209,15 @@ amounts = bond.consideration_nanos(terms_json, quote_json, bond.lot_size)
 ```
 
 Use a TQCB issue with a complete RUB amortization schedule.
-Rust exposes `MoexIssClient::bond_amortization` and
-`IssBondBoard::amortization_terms`. For replay, `with_amortization`
+Rust exposes `TBankClient::discover_bond_board`,
+`TBankClient::discover_bond_board_with_broker_fx`,
+`MoexIssClient::bond_amortization` and `IssBondBoard::amortization_terms`.
+Python accepts the same optional `broker_fx_account` and `max_fx_age_ns`
+pair on both discovery methods. Fetching schedules counts against that
+age budget. Provider-only discovery through
+`moex_board_bonds` applies the same checks, including with broker FX
+estimates. Rediscover an old selection if it recorded an amortizing
+RUB bond as unchanged. For replay, `with_amortization`
 accepts the instrument ID, authenticated ISS bondization response
 with metadata disabled and all rows requested, and its receipt time.
 The schedule must reconcile to the current face amount, initial

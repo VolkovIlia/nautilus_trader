@@ -372,6 +372,19 @@ async def test_bond_board_preserves_denomination_and_requires_a_known_settlement
         await TBankHistoryClient("sandbox", "test-token").moex_board_bonds(board, [item])
 
     client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="expired ISS settlement date"):
+        await client.discover_bond_board(board, [item])
+    with pytest.raises(RuntimeError, match="expired ISS settlement date"):
+        await client.discover_bond_board(
+            board,
+            [item],
+            broker_fx_account="account",
+            max_fx_age_ns=120_000_000_000,
+        )
+    with pytest.raises(ValueError, match="broker_fx_account"):
+        client.discover_bond_board(board, [item], max_fx_age_ns=120_000_000_000)
+    with pytest.raises(ValueError, match="expected value"):
+        client.discover_bond_board(board, [item], bond_terms_json="bad")
     with pytest.raises(ValueError, match="broker_fx_account"):
         client.moex_board_bonds(board, [item], broker_fx_account="account")
     with pytest.raises(ValueError, match="broker_fx_account"):

@@ -1967,17 +1967,43 @@ impl PyTBankHistoryClient {
         let terms =
             parse_discovery_terms(bond_terms_json, broker_fx_account.as_deref(), max_fx_age_ns)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let universe = if let Some((account, age)) = broker_fx_account.zip(max_fx_age_ns) {
-                client
-                    .moex_board_bonds_with_broker_fx(&selection, &instrument_ids, &account, age)
-                    .await
-            } else {
-                client
-                    .moex_board_bonds(&selection, &instrument_ids, terms)
-                    .await
-            }
-            .map_err(to_pyruntime_err)?;
-            Ok(PyTBankInstrumentProvider { universe })
+            let (provider, _) = discover_board(
+                &client,
+                selection,
+                &instrument_ids,
+                terms,
+                broker_fx_account.zip(max_fx_age_ns),
+            )
+            .await?;
+            Ok(provider)
+        })
+    }
+
+    /// Discover bonds and return the provider and board with verified RUB payment schedules.
+    #[pyo3(signature=(board,instrument_ids,*,bond_terms_json=None,broker_fx_account=None,max_fx_age_ns=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[TBankInstrumentProvider, MoexBondBoard]]", imports = ("typing",)))]
+    fn discover_bond_board<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexBondBoard,
+        instrument_ids: Vec<InstrumentId>,
+        bond_terms_json: Option<&str>,
+        broker_fx_account: Option<String>,
+        max_fx_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let selection = board.inner.clone();
+        let terms =
+            parse_discovery_terms(bond_terms_json, broker_fx_account.as_deref(), max_fx_age_ns)?;
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            discover_board(
+                &client,
+                selection,
+                &instrument_ids,
+                terms,
+                broker_fx_account.zip(max_fx_age_ns),
+            )
+            .await
         })
     }
 
@@ -6184,6 +6210,28 @@ fn parse_exposure_limits(
         .map(serde_json::from_str::<CashExposureLimits>)
         .transpose()
         .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))
+}
+
+async fn discover_board(
+    client: &TBankClient,
+    board: crate::moex::IssBondBoard,
+    ids: &[InstrumentId],
+    terms: Vec<DatedTerms>,
+    fx: Option<(String, u64)>,
+) -> PyResult<(PyTBankInstrumentProvider, PyMoexBondBoard)> {
+    let (universe, inner) = match fx {
+        Some((account, age)) => {
+            client
+                .discover_bond_board_with_broker_fx(board, ids, &account, age)
+                .await
+        }
+        None => client.discover_bond_board(board, ids, terms).await,
+    }
+    .map_err(to_pyruntime_err)?;
+    Ok((
+        PyTBankInstrumentProvider { universe },
+        PyMoexBondBoard { inner },
+    ))
 }
 
 fn parse_discovery_terms(

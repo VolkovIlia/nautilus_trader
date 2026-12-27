@@ -195,6 +195,23 @@ impl TBankClient {
         ids: &[InstrumentId],
         terms: Vec<DatedTerms>,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let (provider, _) = self.discover_bond_board(board.clone(), ids, terms).await?;
+        Ok(provider)
+    }
+
+    /// Discover a bond selection and return the board with verified RUB repayment schedules.
+    /// Use the returned board for settlement snapshots and marks. Existing schedules are
+    /// verified against the broker without downloading them again.
+    ///
+    /// # Errors
+    /// Returns an error if a required schedule is unavailable or conflicts with the listing,
+    /// broker reference, settlement calendar or supplied terms.
+    pub async fn discover_bond_board(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        terms: Vec<DatedTerms>,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, IssBondBoard)> {
         let start = get_atomic_clock_realtime().get_time_ns();
         let selections = board.bond_selection(ids, start)?;
         let rows = self.moex_listings(&selections, true).await?;
@@ -202,9 +219,10 @@ impl TBankClient {
         anyhow::ensure!(at >= start, "bond discovery clock regression");
         let mut provider =
             TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, at, terms)?;
-        self.check_board_rows(&mut provider, board, &selections, &rows, start)
+        let board = self
+            .check_board_rows(&mut provider, board, &selections, &rows, start)
             .await?;
-        Ok(provider)
+        Ok((provider, board))
     }
 
     /// Discover a checked ISS bond selection using bounded read-only broker FX estimates.
@@ -218,23 +236,49 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
+        let (provider, _) = self
+            .discover_bond_board_with_broker_fx(board.clone(), ids, account, max_age_ns)
+            .await?;
+        Ok(provider)
+    }
+
+    /// Return the verified board and provider under one broker FX observation budget.
+    ///
+    /// # Errors
+    /// Returns an error if reference data, schedules, rates or the age budget fail validation.
+    pub async fn discover_bond_board_with_broker_fx(
+        &self,
+        board: IssBondBoard,
+        ids: &[InstrumentId],
+        account: &str,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, IssBondBoard)> {
         let selections = board.bond_selection(ids, get_atomic_clock_realtime().get_time_ns())?;
-        self.bounded_bond_fx(&selections, account, max_age_ns, Some(board))
-            .await
+        let (provider, verified) = self
+            .bounded_bond_fx(&selections, account, max_age_ns, Some(board))
+            .await?;
+        Ok((provider, verified.context("missing verified ISS board")?))
     }
 
     pub(super) async fn check_board_rows(
         &self,
         provider: &mut TBankInstrumentUniverse,
-        board: &IssBondBoard,
+        mut board: IssBondBoard,
         selections: &[(InstrumentFamily, InstrumentId)],
         rows: &[(InstrumentFamily, Value)],
         start: UnixNanos,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<IssBondBoard> {
         anyhow::ensure!(selections.len() == rows.len(), "incomplete bond selection");
         let book = provider.current_book();
         let mut calendars = Vec::with_capacity(rows.len());
         for ((_, id), (_, row)) in selections.iter().zip(rows) {
+            if board.needs_schedule(*id, row)? {
+                board = self
+                    .iss_client()
+                    .await?
+                    .bond_amortization(board, *id)
+                    .await?;
+            }
             let listing = board.listing(*id)?;
             let calendar = if board.needs_calendar(listing, row) {
                 let uid = &provider.manifest(id)?.mapping.uid;
@@ -254,17 +298,17 @@ impl TBankClient {
         );
 
         for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
-            provider.check_board_bond(board, *id, row, at, &book, calendar.as_ref())?;
+            provider.check_board_bond(&board, *id, row, at, &book, calendar.as_ref())?;
             let listing = board.listing(*id)?;
             if listing.nominal_currency == listing.currency {
                 provider
                     .iss_rub_bonds
-                    .insert(*id, RubPrincipal::from_board(board, listing));
+                    .insert(*id, RubPrincipal::from_board(&board, listing));
             } else {
                 provider.iss_fx_bonds.insert(*id);
             }
         }
-        Ok(())
+        Ok(board)
     }
 
     async fn accrual_calendar(&self, uid: &str, date: Date) -> anyhow::Result<Value> {
@@ -365,6 +409,31 @@ impl TBankClient {
 }
 
 impl IssBondBoard {
+    fn needs_schedule(&self, id: InstrumentId, source: &Value) -> anyhow::Result<bool> {
+        let listing = self.listing(id)?;
+        if listing.currency != Currency::RUB() || listing.nominal_currency != listing.currency {
+            return Ok(false);
+        }
+        let amortizing = match source.get("amortizationFlag") {
+            Some(Value::Bool(flag)) => *flag,
+            None => false,
+            _ => anyhow::bail!("invalid amortization flag for {id}"),
+        };
+
+        if !amortizing && listing.indexed == Some(false) && !source["initialNominal"].is_null() {
+            let initial = live_instruments::money(&source["initialNominal"], listing.currency)?;
+            anyhow::ensure!(
+                initial == listing.nominal,
+                "broker principal schedule identity mismatch for {id}"
+            );
+        }
+        anyhow::ensure!(
+            !amortizing || listing.indexed != Some(true),
+            "combined indexation and amortization unsupported for {id}"
+        );
+        Ok(amortizing && self.amortization_terms(id).is_none())
+    }
+
     fn needs_calendar(&self, listing: &BondListing, source: &Value) -> bool {
         self.amortization_terms(listing.id).is_some() || needs_zero_calendar(listing, source)
     }
@@ -495,6 +564,10 @@ impl TBankInstrumentUniverse {
                 "ISS principal schedule changed for {id}"
             );
         }
+        anyhow::ensure!(
+            !board.needs_schedule(id, source)?,
+            "broker terms conflict with ISS bond {id}: missing amortization schedule"
+        );
         let terms = book.resolve(id, at, at)?;
         let QuoteConvention::CleanPercent {
             nominal,
@@ -900,6 +973,52 @@ mod tests {
             "data":[row]
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn rub_amortization_cannot_be_loaded_as_unchanged_principal() {
+        let (mut universe, id, snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let mut row = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "SUR",
+            0,
+            "1970-01-03",
+            "SUR"
+        ]);
+        let original = board(&row, at);
+        let mut reference = snapshot.reference["instrument"].clone();
+        reference["amortizationFlag"] = json!(false);
+        assert!(!original.needs_schedule(id, &reference).unwrap());
+        reference["amortizationFlag"] = json!("true");
+        assert!(original.needs_schedule(id, &reference).is_err());
+        reference["amortizationFlag"] = json!(true);
+        assert!(original.needs_schedule(id, &reference).unwrap());
+        universe.iss_rub_bonds.insert(id, RubPrincipal::Unchanged);
+        let saved = universe.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        let err = restored
+            .check_board_bond(
+                &original,
+                id,
+                &reference,
+                at,
+                &restored.current_book(),
+                Some(&snapshot.calendar),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("missing amortization schedule"));
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+
+        row[8] = json!("USD");
+        assert!(!board(&row, at).needs_schedule(id, &reference).unwrap());
     }
 
     #[rstest::rstest]

@@ -35,8 +35,10 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
-        self.bounded_bond_fx(selections, account, max_age_ns, None)
-            .await
+        let (universe, _) = self
+            .bounded_bond_fx(selections, account, max_age_ns, None)
+            .await?;
+        Ok(universe)
     }
 
     pub(super) async fn bounded_bond_fx(
@@ -44,8 +46,8 @@ impl TBankClient {
         selections: &[(InstrumentFamily, InstrumentId)],
         account: &str,
         max_age_ns: u64,
-        board: Option<&IssBondBoard>,
-    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        board: Option<IssBondBoard>,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<IssBondBoard>)> {
         segment(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -64,8 +66,8 @@ impl TBankClient {
         selections: &[(InstrumentFamily, InstrumentId)],
         account: &str,
         max_age_ns: u64,
-        board: Option<&IssBondBoard>,
-    ) -> anyhow::Result<TBankInstrumentUniverse> {
+        board: Option<IssBondBoard>,
+    ) -> anyhow::Result<(TBankInstrumentUniverse, Option<IssBondBoard>)> {
         let clock = get_atomic_clock_realtime();
         let start = clock.get_time_ns();
         let end = start
@@ -129,12 +131,16 @@ impl TBankClient {
         let mut universe =
             TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, now, terms)?;
         universe.broker_fx_environment = has_fx.then_some(environment);
-        if let Some(board) = board {
-            self.check_board_rows(&mut universe, board, selections, &rows, start)
+        let verified_board = if let Some(board) = board {
+            let checked = self
+                .check_board_rows(&mut universe, board, selections, &rows, start)
                 .await?;
             anyhow::ensure!(clock.get_time_ns() < end, "bond FX selection expired");
-        }
-        Ok(universe)
+            Some(checked)
+        } else {
+            None
+        };
+        Ok((universe, verified_board))
     }
 }
 
