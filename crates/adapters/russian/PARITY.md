@@ -5736,8 +5736,27 @@ the client publishes the account.
 Model tests cover three interleaved orders in both futures-first and
 options-first sequences, including two partial orders alongside one
 completed purchase. Recovery from the restored cache then processes a
-canceled remainder and a second execution on the other contract. Live
-restart acceptance and production contract dispatch remain outstanding.
+canceled remainder and a second execution on the other contract.
+
+The production-node test `production_derivative_group_postgres_restart`
+runs four fresh LiveNode instances against the same isolated PostgreSQL
+database. It supplies model broker responses to startup reconciliation
+and delegates order identity and fee capabilities to the T-Bank adapter.
+It checks the restored cache before reconciliation, then verifies order
+links, position quantities, trade identities, fees and the RUB wallet.
+The first two runs have four trades and two pending fees. The last two
+have five trades with final fees. Broker transport and real dispatch
+remain outside this test.
+
+Run this opt-in test with the project schema in a fresh disposable
+`nautilus_moex_test` database on `127.0.0.1`. Set `POSTGRES_HOST`,
+`POSTGRES_PORT`, `POSTGRES_DATABASE`, `POSTGRES_USERNAME` and
+`POSTGRES_PASSWORD` for that database. The test persists synthetic
+records and requires a fresh database for another run.
+
+```bash
+cargo test -p nautilus-russian --features production-node --lib production_derivative_group_postgres_restart -- --ignored
+```
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

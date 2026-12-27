@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::Context;
 #[cfg(test)]
-pub(crate) use derivative::tests::check_local_contract_replay;
+pub(crate) use derivative::tests::{check_local_contract_replay, contract_replay_snapshot};
 use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{

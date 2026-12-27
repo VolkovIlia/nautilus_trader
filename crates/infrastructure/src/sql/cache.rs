@@ -353,6 +353,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_full_recovery_waits_for_queued_definitions_before_reading_currencies() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        pool.close().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: None,
+        };
+        database.add_currency(&Currency::RUB()).unwrap();
+        let mut read = database.load_full_recovery();
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WriteCommand::Query(DatabaseQuery::AddCurrency(_)))
+        ));
+        let Ok(WriteCommand::Drain(ready)) = rx.try_recv() else {
+            panic!("Expected recovery to wait behind the currency write");
+        };
+        assert!(read.as_mut().poll(&mut context).is_pending());
+        // Losing the writer before acknowledgement must abort the read.
+        drop(ready);
+        let Err(e) = read.await else {
+            panic!("Recovery succeeded after losing the writer");
+        };
+        assert!(e.is::<tokio::sync::oneshot::error::RecvError>());
+    }
+
+    #[tokio::test]
     async fn test_recovery_read_drains_predecessors_without_clearing_failure() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
@@ -378,6 +411,32 @@ mod tests {
         assert!(receiver.await.unwrap().is_err());
         assert!(buffer.commands.is_empty());
         assert!(buffer.first_write_failure.is_some());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_postgres_cache_close_from_current_thread_waits_for_nautilus_writer() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy_with(PgConnectOptions::new().host("127.0.0.1").port(1));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (done, mut completed) = tokio::sync::oneshot::channel();
+
+        let handle = get_runtime().spawn(async move {
+            assert!(matches!(
+                rx.recv().await,
+                Some(WriteCommand::Query(DatabaseQuery::Close))
+            ));
+            done.send(()).unwrap();
+        });
+        let mut database = PostgresCacheDatabase {
+            pool,
+            trader_id: TraderId::from("TRADER-001"),
+            tx: DatabaseWriter(tx, Arc::default()),
+            write_failed: Arc::default(),
+            handle: Some(handle),
+        };
+        database.close().unwrap();
+        completed.try_recv().unwrap();
+        assert!(database.pool.is_closed());
     }
 
     #[tokio::test]
@@ -835,6 +894,12 @@ impl PostgresCacheDatabase {
     }
 
     async fn load_full_recovery_snapshot(&self) -> anyhow::Result<CacheRecovery> {
+        // Orders and positions can reference instruments still queued on this
+        // writer. Drain before registering currencies and reading definitions,
+        // which must themselves be available before financial replay.
+        let (ready, drained) = tokio::sync::oneshot::channel();
+        self.tx.send(WriteCommand::Drain(ready))?;
+        drained.await?;
         let mut cache = self.load_nonfinancial_cache().await?;
         let (reply, receiver) = tokio::sync::oneshot::channel();
         self.tx.send(WriteCommand::ReadRecovery(reply))?;
@@ -957,6 +1022,7 @@ enum WriteCommand {
         batch: ExecutionFactBatch,
         reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     },
+    Drain(tokio::sync::oneshot::Sender<()>),
     ReadRecovery(tokio::sync::oneshot::Sender<anyhow::Result<FinancialRecoveryRows>>),
     Flush(tokio::sync::oneshot::Sender<anyhow::Result<()>>),
 }
@@ -965,7 +1031,8 @@ impl WriteCommand {
     fn is_recovery_control(&self) -> bool {
         matches!(
             self,
-            Self::ReadRecovery(_)
+            Self::Drain(_)
+                | Self::ReadRecovery(_)
                 | Self::Flush(_)
                 | Self::FeeSettlement { .. }
                 | Self::PositionFeeSettlement { .. }
@@ -1384,6 +1451,11 @@ async fn handle_query(
             acknowledge_settlement(buffer, reply, result);
             return ControlFlow::Continue(());
         }
+        WriteCommand::Drain(reply) => {
+            drain_buffer(pool, trader_id, buffer).await;
+            let _ = reply.send(());
+            return ControlFlow::Continue(());
+        }
         WriteCommand::ReadRecovery(reply) => {
             // A recovery read must follow all previously admitted writes.
             // Reading canonical state is allowed even after a write failure,
@@ -1464,14 +1536,14 @@ impl CacheDatabaseAdapter for PostgresCacheDatabase {
         }
 
         log_task_awaiting("cache-write");
-        tokio::task::block_in_place(|| {
-            get_runtime().block_on(async {
-                if let Err(e) = handle.await {
-                    log::error!("Error awaiting task 'cache-write': {e:?}");
-                }
-                log::debug!("Closing connection pool");
-                self.pool.close().await;
-            });
+        // The writer runs on the Nautilus runtime. LiveNode owners can
+        // close the cache from a separate current-thread Tokio runtime.
+        block_on_nautilus_with(|| async {
+            if let Err(e) = handle.await {
+                log::error!("Error awaiting task 'cache-write': {e:?}");
+            }
+            log::debug!("Closing connection pool");
+            self.pool.close().await;
         });
         log::debug!("Closed");
         Ok(())
@@ -2539,6 +2611,7 @@ async fn drain_buffer(pool: &PgPool, trader_id: &TraderId, buffer: &mut WriteBuf
             WriteCommand::ExecutionFacts { .. } => {
                 unreachable!("execution fact admission runs before buffering")
             }
+            WriteCommand::Drain(_) => unreachable!("Drain runs before buffering"),
             WriteCommand::ReadRecovery(_) => unreachable!("ReadRecovery runs before buffering"),
             WriteCommand::Flush(_) => unreachable!("Flush runs before buffering"),
         };

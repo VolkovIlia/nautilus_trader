@@ -1,0 +1,424 @@
+//! Replay verified broker cuts through LiveNode without an HTTP connection.
+
+use std::path::Path;
+
+use nautilus_common::{
+    cache::{CacheConfig, database::CacheDatabaseFactory},
+    enums::Environment as NodeEnvironment,
+    factories::{ClientConfig, ExecutionClientFactory},
+};
+use nautilus_infrastructure::sql::cache::PostgresCacheConfig;
+use nautilus_live::{config::LiveExecutionEngineConfig, node::LiveNode};
+
+use super::*;
+use crate::execution_client::{
+    TBankProductionExecutionConfig, TBankProductionExecutionFactory, TBankReconciliationConfig,
+};
+
+#[derive(Debug)]
+struct ReplayFactory {
+    state: AccountState,
+    status: ExecutionMassStatus,
+    prior: Prior,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Prior {
+    Initialized,
+    Partial,
+    Settled,
+}
+
+impl ExecutionClientFactory for ReplayFactory {
+    fn name(&self) -> &str {
+        TBankProductionExecutionFactory.name()
+    }
+    fn config_type(&self) -> &str {
+        TBankProductionExecutionFactory.config_type()
+    }
+    fn requires_live_risk_checks(&self) -> bool {
+        true
+    }
+    fn requires_order_retention_on_command_timeout(&self) -> bool {
+        true
+    }
+
+    fn create(
+        &self,
+        trader: TraderId,
+        name: &str,
+        config: &dyn ClientConfig,
+        cache: CacheView,
+        clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn ExecutionClient>> {
+        let adapter =
+            TBankProductionExecutionFactory.create(trader, name, config, cache.clone(), clock)?;
+        Ok(Box::new(ReplayClient {
+            adapter,
+            cache,
+            prior: self.prior,
+            state: self.state.clone(),
+            status: self.status.clone(),
+            connected: false,
+        }))
+    }
+}
+
+struct ReplayClient {
+    adapter: Box<dyn ExecutionClient>,
+    cache: CacheView,
+    prior: Prior,
+    state: AccountState,
+    status: ExecutionMassStatus,
+    connected: bool,
+}
+
+#[async_trait(?Send)]
+impl ExecutionClient for ReplayClient {
+    fn client_id(&self) -> ClientId {
+        self.adapter.client_id()
+    }
+    fn account_id(&self) -> AccountId {
+        self.adapter.account_id()
+    }
+    fn venue(&self) -> Venue {
+        self.adapter.venue()
+    }
+    fn oms_type(&self) -> OmsType {
+        self.adapter.oms_type()
+    }
+    fn get_account(&self) -> Option<AccountAny> {
+        self.adapter.get_account()
+    }
+    fn is_connected(&self) -> bool {
+        self.connected
+    }
+    fn start(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn connect(&mut self) -> anyhow::Result<()> {
+        // Inspect the database projection before the node sees any broker
+        // response. A fresh replay alone could mask lost persistent state.
+        let cache = self.cache.try_borrow()?;
+        let facts = cache.load_execution_fact_deltas()?;
+        let (count, pending) = match self.prior {
+            Prior::Initialized => (0, 0),
+            Prior::Partial => (4, 2),
+            Prior::Settled => (5, 0),
+        };
+        assert_eq!(facts.len(), count);
+        assert_eq!(
+            facts
+                .iter()
+                .filter(|(_, row)| row.commission == FillCommission::Unknown)
+                .count(),
+            pending
+        );
+
+        for report in self.status.order_reports().values() {
+            let id = report.client_order_id.unwrap();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(cache.client_id(&id), Some(&self.client_id()));
+
+            if self.prior == Prior::Initialized {
+                assert_eq!(order.status(), OrderStatus::Initialized);
+                assert!(cache.position_id(&id).is_none());
+            } else {
+                let target = order.position_id().unwrap();
+                assert_eq!(cache.position_id(&id), Some(&target));
+                let position = cache.position(&target).unwrap();
+                let mut seen = 0;
+
+                for (client, fact) in &facts {
+                    if fact.client_order_id == Some(id) {
+                        assert_eq!(*client, self.client_id());
+                        assert!(position.events.iter().any(
+                            |fill| fill.client_order_id == id && fill.trade_id == fact.trade_id
+                        ));
+                        seen += 1;
+                    }
+                }
+                assert!(seen > 0);
+                assert_eq!(order.trade_ids().len(), seen);
+            }
+        }
+        self.connected = true;
+        Ok(())
+    }
+    async fn disconnect(&mut self) -> anyhow::Result<()> {
+        self.connected = false;
+        Ok(())
+    }
+    fn generate_account_state(
+        &self,
+        _: Vec<AccountBalance>,
+        _: Vec<MarginBalance>,
+        _: bool,
+        _: UnixNanos,
+        _: Option<Params>,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("unexpected account generation")
+    }
+    fn requires_authoritative_fills(&self) -> bool {
+        self.adapter.requires_authoritative_fills()
+    }
+    fn requires_durable_execution_facts(&self) -> bool {
+        self.adapter.requires_durable_execution_facts()
+    }
+    fn retain_unresolved_submissions(&self) -> bool {
+        self.adapter.retain_unresolved_submissions()
+    }
+    fn supports_deferred_futures_fill(&self, instrument: InstrumentId) -> bool {
+        self.adapter.supports_deferred_futures_fill(instrument)
+    }
+    fn supports_deferred_margin_option_fill(&self, instrument: InstrumentId) -> bool {
+        self.adapter
+            .supports_deferred_margin_option_fill(instrument)
+    }
+    fn retained_direct_submission(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderSubmitted>> {
+        self.adapter.retained_direct_submission(order, report)
+    }
+    fn retained_original_acceptance(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<Option<OrderAccepted>> {
+        self.adapter.retained_original_acceptance(order, report)
+    }
+    async fn generate_retained_execution_recovery(
+        &self,
+    ) -> anyhow::Result<Option<RetainedExecutionRecovery>> {
+        Ok(Some(RetainedExecutionRecovery {
+            orders: Some(self.status.order_reports().into_values().collect()),
+            facts: self.status.execution_facts().to_vec(),
+            option_deliveries: Vec::new(),
+        }))
+    }
+    async fn generate_startup_cash_state(&self) -> anyhow::Result<Option<AccountState>> {
+        Ok(Some(self.state.clone()))
+    }
+    async fn generate_recovered_mass_status(
+        &self,
+        _: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        Ok(Some(self.status.clone()))
+    }
+}
+
+pub(crate) fn restart(
+    path: &Path,
+    scope: &ClassScope,
+    original: &Cache,
+    state: AccountState,
+    status: ExecutionMassStatus,
+) {
+    assert_eq!(
+        std::env::var("POSTGRES_DATABASE").as_deref(),
+        Ok("nautilus_moex_test")
+    );
+    assert_eq!(std::env::var("POSTGRES_HOST").as_deref(), Ok("127.0.0.1"));
+    let copy = path.with_file_name("live.jsonl");
+    std::fs::copy(path, &copy).unwrap();
+    let config = TBankProductionExecutionConfig {
+        reconciliation: TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "fixture".into(),
+            journal_path: copy,
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: scope.instruments().to_vec(),
+        },
+        instrument: scope.instrument(),
+        terms: scope.book.ordered_versions(),
+        max_age_ns: 30_000_000_000,
+        additional_instruments: scope.instruments()[1..]
+            .iter()
+            .map(|item| item.manifest.mapping.instrument)
+            .collect(),
+    };
+    let orders: Vec<_> = status
+        .order_reports()
+        .values()
+        .map(|row| {
+            original
+                .try_order_owned(&row.client_order_id.unwrap())
+                .unwrap()
+        })
+        .collect();
+    let initial = status
+        .execution_facts()
+        .iter()
+        .any(|row| row.commission == FillCommission::Unknown);
+
+    // A new owner thread also gives each node a fresh message bus and clock.
+    for attempt in 0..2 {
+        let config = config.clone();
+        let state = state.clone();
+        let status = status.clone();
+        let orders = orders.clone();
+
+        let prior = match (initial, attempt) {
+            (true, 0) => Prior::Initialized,
+            (false, 1) => Prior::Settled,
+            _ => Prior::Partial,
+        };
+
+        std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_node(config, orders, state, status, prior));
+        })
+        .join()
+        .unwrap();
+    }
+}
+
+async fn run_node(
+    config: TBankProductionExecutionConfig,
+    orders: Vec<OrderAny>,
+    state: AccountState,
+    status: ExecutionMassStatus,
+    prior: Prior,
+) {
+    let trader = orders[0].trader_id();
+    let db = PostgresCacheConfig::default();
+
+    if prior == Prior::Initialized {
+        seed_cache(&db, &config, &orders, &state, status.client_id).await;
+    }
+
+    let mut node = LiveNode::builder(trader, NodeEnvironment::Live)
+        .unwrap()
+        .with_delay_post_stop_secs(0)
+        .with_exec_engine_config(LiveExecutionEngineConfig {
+            load_cache: true,
+            reconciliation: true,
+            ..Default::default()
+        })
+        .with_cache_database_factory(Box::new(db))
+        .add_exec_client(
+            Some(status.client_id.to_string()),
+            Box::new(ReplayFactory {
+                state: state.clone(),
+                status: status.clone(),
+                prior,
+            }),
+            Box::new(config),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.start().await.unwrap();
+    check_recovery(&node.kernel().cache().borrow(), &state, &status);
+    node.stop().await.unwrap();
+}
+
+async fn seed_cache(
+    db: &PostgresCacheConfig,
+    config: &TBankProductionExecutionConfig,
+    orders: &[OrderAny],
+    state: &AccountState,
+    client: ClientId,
+) {
+    let trader = orders[0].trader_id();
+    let mut writer = db
+        .create(trader, UUID4::new(), CacheConfig::default())
+        .await
+        .unwrap();
+    assert!(
+        writer
+            .load_full_recovery()
+            .await
+            .unwrap()
+            .cache
+            .orders
+            .is_empty()
+    );
+    writer.add_currency(&Currency::RUB()).unwrap();
+
+    for item in &config.reconciliation.instruments {
+        let id = item.manifest.mapping.instrument;
+        let instrument = if item.manifest.family == InstrumentFamily::Future {
+            InstrumentAny::FuturesContract(tests::replay_future(id))
+        } else {
+            InstrumentAny::OptionContract(tests::replay_option(id))
+        };
+        writer.add_instrument(&instrument).unwrap();
+    }
+    writer
+        .add_account(&AccountAny::from(state.clone()))
+        .unwrap();
+    for order in orders {
+        writer.add_order(order, Some(client)).unwrap();
+    }
+    let loaded = writer.load_full_recovery().await.unwrap();
+    assert_eq!(loaded.cache.orders.len(), 3);
+    assert_eq!(loaded.cache.instruments.len(), 2);
+    writer.close().unwrap();
+}
+
+fn check_recovery(cache: &Cache, state: &AccountState, status: &ExecutionMassStatus) {
+    assert_eq!(
+        cache.load_execution_fact_deltas().unwrap().len(),
+        status.execution_facts().len()
+    );
+
+    for report in status.order_reports().values() {
+        let id = report.client_order_id.unwrap();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(cache.client_id(&id), Some(&status.client_id));
+        assert_eq!(order.status(), report.order_status);
+        assert_eq!(order.filled_qty(), report.filled_qty);
+        let target = order.position_id().unwrap();
+        assert_eq!(cache.position_id(&id), Some(&target));
+        assert!(
+            cache
+                .orders_for_position(&target)
+                .iter()
+                .any(|o| o.client_order_id() == id)
+        );
+        let position = cache.position(&target).unwrap();
+        let facts: Vec<_> = status
+            .execution_facts()
+            .iter()
+            .filter(|fact| fact.instrument_id == report.instrument_id)
+            .collect();
+        assert_eq!(position.events.len(), facts.len());
+        assert_eq!(
+            position.signed_qty,
+            status.position_reports()[&report.instrument_id][0].signed_decimal_qty
+        );
+
+        for fact in facts {
+            let fill = position
+                .events
+                .iter()
+                .find(|f| f.trade_id == fact.trade_id)
+                .unwrap();
+            assert_eq!(Some(fill.client_order_id), fact.client_order_id);
+            assert_eq!(fill.last_qty, fact.last_qty);
+            assert_eq!(fill.last_px, fact.last_px);
+            assert_eq!(
+                fill.commission,
+                match fact.commission {
+                    FillCommission::Final(fee) => Some(fee),
+                    FillCommission::Unknown => None,
+                    _ => panic!("unexpected commission estimate"),
+                }
+            );
+        }
+    }
+    assert_eq!(
+        cache.account(&state.account_id).unwrap().balances()[&Currency::RUB()],
+        state.balances[0]
+    );
+}

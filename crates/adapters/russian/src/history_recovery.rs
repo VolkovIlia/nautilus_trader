@@ -2345,17 +2345,27 @@ pub(crate) mod tests {
         messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports},
     };
     use nautilus_model::{
-        financial::ExactMoney, identifiers::Symbol, instruments::Equity, types::Currency,
+        financial::ExactMoney, identifiers::Symbol, instruments::Equity,
+        reports::ExecutionMassStatus, types::Currency,
     };
     use serde_json::json;
 
     use super::*;
+
+    pub(crate) type GroupSnapshot = fn(
+        &std::path::Path,
+        &crate::class_recovery::ClassScope,
+        &Cache,
+        AccountState,
+        ExecutionMassStatus,
+    );
 
     pub(crate) fn verify_group_execution(
         path: &std::path::Path,
         class: &crate::class_recovery::ClassScope,
         cache: &Cache,
         rows: &[(UUID4, Value)],
+        snapshot: Option<GroupSnapshot>,
     ) {
         use nautilus_common::messages::execution::GenerateFillReports;
 
@@ -2613,7 +2623,7 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read(path).unwrap(), durable);
             assert_eq!(journal.pending().len(), if terminal { 0 } else { 2 });
             let replay = |prior| {
-                crate::class_recovery::check_local_contract_replay(
+                crate::class_recovery::contract_replay_snapshot(
                     path,
                     class,
                     &journal,
@@ -2622,7 +2632,12 @@ pub(crate) mod tests {
                     prior,
                 )
             };
-            let retained = replay(cache);
+            let (retained, state, status) = replay(cache);
+
+            if let Some(record) = snapshot {
+                record(path, class, cache, state, status);
+            }
+
             if let Some(prior) = &restored {
                 replay(prior);
             }

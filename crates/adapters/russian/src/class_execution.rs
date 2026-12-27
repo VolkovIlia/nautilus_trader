@@ -77,6 +77,9 @@ mod delivery;
 mod derivative;
 mod submission;
 
+#[cfg(all(test, feature = "production-node"))]
+pub(crate) mod postgres;
+
 // A failed submission may still have reached the broker. Keep the
 // original request fenced until the node has applied a fresh broker cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -7624,15 +7624,26 @@ mod tests {
     fn production_derivative_group_replays_day_purchases(
         #[values(false, true)] option_first: bool,
     ) {
-        verify_contract_group_purchases(option_first, 10);
+        verify_contract_group_purchases(option_first, 10, None);
     }
 
     #[rstest::rstest]
     fn production_derivative_group_recovers_executions(#[values(false, true)] option_first: bool) {
-        verify_contract_group_purchases(option_first, 5);
+        verify_contract_group_purchases(option_first, 5, None);
     }
 
-    fn verify_contract_group_purchases(option_first: bool, lot_size: u32) {
+    #[cfg(feature = "production-node")]
+    #[rstest::rstest]
+    #[ignore = "requires an empty, isolated PostgreSQL database named nautilus_moex_test"]
+    fn production_derivative_group_postgres_restart() {
+        verify_contract_group_purchases(false, 5, Some(crate::class_execution::postgres::restart));
+    }
+
+    fn verify_contract_group_purchases(
+        option_first: bool,
+        lot_size: u32,
+        snapshot: Option<crate::history_recovery::tests::GroupSnapshot>,
+    ) {
         use nautilus_model::{
             enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
         };
@@ -7820,7 +7831,9 @@ mod tests {
 
         if lot_size == 5 {
             drop(journal);
-            crate::history_recovery::tests::verify_group_execution(&path, &scope, &cache, &rows);
+            crate::history_recovery::tests::verify_group_execution(
+                &path, &scope, &cache, &rows, snapshot,
+            );
             return;
         }
         history.as_of = (at.as_u64() + 90).into();

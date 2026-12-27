@@ -1801,7 +1801,8 @@ fn verify_flat_margin(
 pub(super) mod tests {
     use nautilus_common::cache::Cache;
     use nautilus_model::{
-        enums::AvgPxReconciliation, identifiers::ClientId, orders::Order, types::MarginBalance,
+        enums::AvgPxReconciliation, identifiers::ClientId, orders::Order,
+        reports::ExecutionMassStatus, types::MarginBalance,
     };
 
     use super::*;
@@ -1815,6 +1816,17 @@ pub(super) mod tests {
         fills: &[FillReport],
         cache: &Cache,
     ) -> Cache {
+        contract_replay_snapshot(path, scope, journal, history, fills, cache).0
+    }
+
+    pub(crate) fn contract_replay_snapshot(
+        path: &std::path::Path,
+        scope: &ClassScope,
+        journal: &OrderJournal,
+        history: &ReconciledSpotHistory,
+        fills: &[FillReport],
+        cache: &Cache,
+    ) -> (Cache, AccountState, ExecutionMassStatus) {
         let account = Environment::Production
             .account_id(&history.account)
             .unwrap();
@@ -2111,6 +2123,7 @@ pub(super) mod tests {
         journal
             .verify_recovery_batch(cache, client, trader, scope.instruments(), &cut.orders)
             .unwrap();
+        let state = cut.account_state(account, scope);
         let (status, opening) = scope.mass_status(client, account, cut).unwrap();
         assert!(opening.is_empty());
         assert_eq!(status.execution_facts().len(), count);
@@ -2119,7 +2132,7 @@ pub(super) mod tests {
             status.position_reports()[&scope.instrument()][0].signed_decimal_qty,
             units
         );
-        retained
+        (retained, state, status)
     }
 
     #[rstest::rstest]
