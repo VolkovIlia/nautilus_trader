@@ -10558,6 +10558,78 @@ def test_indexed_bond_uses_only_confirmed_settlement_nominal(face: str) -> None:
         provider.bond_mark(item, json.dumps(snapshot), Decimal(100), board=board)
 
 
+def test_indexed_bond_with_future_repayments_requires_verified_schedule() -> None:
+    """
+    Limit indexation to settlement and never infer a repayment at that date.
+    """
+    _, data = _amortizing_board()
+    schedule = json.loads(data)
+    payments = schedule["amortizations"]["data"]
+    for payment, day in zip(payments, ["1970-02-01", "1970-03-01", "1971-01-01"], strict=True):
+        payment[3] = day
+        payment[4] = 1100
+
+    code = "RU000A105RF6"
+    columns = [*BOND_COLUMNS, "FACEVALUEONSETTLEDATE", "FACEVALUE_TYPE"]
+    reference = [code, "TQCB", code, "8", 10, 0.01, "A", 1100, "SUR", 2, "1970-01-02", "SUR"]
+    listing = [*reference, 1101, ISS_INDEXED_NOMINAL]
+    source = json.dumps({"securities": {"columns": columns, "data": [listing]}}).encode()
+    board = MoexBondBoard.from_response(source, 80, "TQCB")
+    item = board.listings[0][0]
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": code,
+        "isin": code,
+        "classCode": "TQCB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "indexedNominalFlag": True,
+        "amortizationFlag": True,
+        "initialNominal": {"currency": "rub", "units": "1000"},
+        "nominal": {"currency": "rub", "units": "1101"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+        "aciValue": {"currency": "rub", "units": "2"},
+    }
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+
+    snapshot = {
+        "environment": "Sandbox",
+        "uid": row["uid"],
+        "started_at": 100,
+        "reference_at": 101,
+        "available_at": 102,
+        "reference": {"instrument": row},
+        "calendar": {
+            "accruedInterests": [
+                {
+                    "date": "1970-01-02T00:00:00Z",
+                    "nominal": {"units": "1101"},
+                    "value": {"units": "2"},
+                },
+            ],
+        },
+    }
+
+    raw = json.dumps(snapshot)
+    with pytest.raises(ValueError, match="missing amortization schedule"):
+        provider.bond_mark(item, raw, Decimal(100), board=board)
+    checked = board.with_amortization(item, json.dumps(schedule).encode(), 90)
+    bond, quote = provider.bond_mark(item, raw, Decimal(100), board=checked)
+    terms = checked.indexed_terms_json(item)
+    assert checked.amortization_terms_json(item) is None
+    assert bond.consideration_nanos(terms, quote, Decimal(10)) == (
+        11_010_000_000_000,
+        20_000_000_000,
+        11_030_000_000_000,
+    )
+    payments[-1][3] = "1971-01-02"
+    wrong = board.with_amortization(item, json.dumps(schedule).encode(), 90)
+    with pytest.raises(ValueError, match="indexed payment identity mismatch"):
+        provider.bond_mark(item, raw, Decimal(100), board=wrong)
+    payments[0][3] = "1970-01-02"
+    with pytest.raises(ValueError, match="unverified indexed payment"):
+        board.with_amortization(item, json.dumps(schedule).encode(), 90)
+
+
 def test_indexed_bond_position_reprices_without_principal_income() -> None:
     """
     Realize only the index movement on a commission-free trade at par.

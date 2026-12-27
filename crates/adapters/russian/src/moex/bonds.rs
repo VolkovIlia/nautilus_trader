@@ -62,6 +62,7 @@ pub struct BondListing {
 /// Board reference in exchange order with a unique lookup by native ID.
 #[derive(Clone, Debug)]
 pub struct IssBondBoard {
+    pub(super) indexed_schedules: HashMap<InstrumentId, super::amortization::IndexedSchedule>,
     pub(super) schedules: HashMap<InstrumentId, super::amortization::Schedule>,
     listings: Vec<BondListing>,
     index: HashMap<InstrumentId, usize>,
@@ -232,6 +233,7 @@ impl IssBondBoard {
             "missing selected ISS bond"
         );
         Ok(Self {
+            indexed_schedules: HashMap::new(),
             schedules: HashMap::new(),
             listings,
             index,
@@ -447,6 +449,77 @@ mod tests {
         assert!(attach(700, json!(900)).is_err());
         assert!(attach(900, json!(900)).is_err());
         assert!(attach(1000, json!(1000)).is_err());
+    }
+
+    #[rstest::rstest]
+    fn indexed_schedule_excludes_payments_through_settlement() {
+        let board = parse(&indexed(), 100).unwrap();
+        let id = board.listings()[0].id;
+        let attach = |rows: Value| {
+            let response = json!({"amortizations":{
+                "columns":["isin","name","issuevalue","amortdate","facevalue","initialfacevalue","faceunit","valueprc","value","value_rub","data_source","secid","primary_boardid"],
+                "data":rows
+            }});
+            board.clone().with_amortization(
+                id,
+                &serde_json::to_vec(&response).unwrap(),
+                101_u64.into(),
+            )
+        };
+        let maturity = json!([
+            "RU000A0ZYZ26",
+            "test",
+            10000,
+            "1971-01-01",
+            1786.33,
+            1000,
+            "RUB",
+            178.63,
+            1786.33,
+            1786.33,
+            "maturity",
+            "SU52002RMFS1",
+            "TQOB"
+        ]);
+        let single = attach(json!([maturity])).unwrap();
+        assert!(single.amortization_terms(id).is_none());
+        let terms = single.indexed_terms(id).unwrap();
+        assert_eq!(terms[0].available_at, UnixNanos::from(101_u64));
+        assert_eq!(
+            terms[1].effective_to,
+            board.indexed_terms(id).unwrap()[1].effective_to
+        );
+        let mut first = maturity.clone();
+        first[3] = json!("1970-01-03");
+        first[7] = json!(50);
+        first[8] = json!(500);
+        first[9] = json!(500);
+        first[10] = json!("amortization");
+        let mut last = first.clone();
+        last[3] = maturity[3].clone();
+        let verified = attach(json!([first, last])).unwrap();
+        assert_ne!(verified.indexed_schedule(id), single.indexed_schedule(id));
+
+        for (index, invalid) in [
+            (0, json!("RU000A0ZYZ27")),
+            (3, json!("1970-01-02")),
+            (3, last[3].clone()),
+            (4, json!(1786.54)),
+            (5, json!(999)),
+            (6, json!("USD")),
+            (7, json!(49)),
+            (8, json!(499)),
+            (9, Value::Null),
+            (10, json!("maturity")),
+            (12, json!("TQCB")),
+        ] {
+            let mut changed = first.clone();
+            changed[index] = invalid;
+            assert!(attach(json!([changed, last])).is_err());
+        }
+        assert!(attach(json!([first])).is_err());
+        assert!(attach(json!([last, first])).is_err());
+        assert!(attach(json!([maturity, maturity])).is_err());
     }
 
     #[rstest::rstest]

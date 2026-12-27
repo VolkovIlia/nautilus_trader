@@ -38,6 +38,7 @@ use crate::{
 pub(super) enum RubPrincipal {
     Unchanged,
     Indexed,
+    IndexedSchedule { payments_sha256: String },
     Amortization { payments_sha256: String },
 }
 
@@ -45,6 +46,10 @@ impl RubPrincipal {
     fn from_board(board: &IssBondBoard, listing: &BondListing) -> Self {
         if let Some(hash) = board.payment_digest(listing.id) {
             Self::Amortization {
+                payments_sha256: hash.to_owned(),
+            }
+        } else if let Some((_, _, _, hash)) = board.indexed_schedule(listing.id) {
+            Self::IndexedSchedule {
                 payments_sha256: hash.to_owned(),
             }
         } else if listing.indexed == Some(true) {
@@ -294,6 +299,34 @@ fn check_accrual_value(
         "calendar and converted bond accrual disagree"
     );
     Ok(())
+}
+
+fn check_publication_calendar(
+    listing: &BondListing,
+    source: &Value,
+    calendar: &Value,
+) -> anyhow::Result<()> {
+    let nominal = if listing.indexed == Some(true) {
+        listing
+            .settlement_nominal
+            .context("missing indexed settlement principal")?
+    } else {
+        listing.nominal
+    };
+    let row = accrual_day(
+        calendar,
+        listing.settlement,
+        listing.nominal_currency,
+        nominal,
+    )?;
+    check_accrual_value(
+        row,
+        &source["aciValue"],
+        listing.nominal_currency,
+        listing.currency,
+        listing.accrued,
+        true,
+    )
 }
 
 fn confirm_zero_calendar(listing: &BondListing, calendar: &Value) -> anyhow::Result<()> {
@@ -658,10 +691,10 @@ impl IssBondBoard {
                 "broker principal schedule identity mismatch for {id}"
             );
         }
-        anyhow::ensure!(
-            !amortizing || listing.indexed != Some(true),
-            "combined indexation and amortization unsupported for {id}"
-        );
+
+        if listing.indexed == Some(true) {
+            return Ok(amortizing && self.indexed_schedule(id).is_none());
+        }
         Ok((amortizing || reduced) && self.amortization_terms(id).is_none())
     }
 
@@ -695,6 +728,9 @@ impl IssBondBoard {
         anyhow::ensure!(
             self.received_at() <= at
                 && self.listing(id)?.settlement >= day(at)?
+                && self
+                    .indexed_schedule(id)
+                    .is_none_or(|(_, _, received, _)| received <= at)
                 && self
                     .amortization_terms(id)
                     .is_none_or(|terms| terms.first().is_some_and(|first| {
@@ -935,7 +971,10 @@ impl TBankInstrumentUniverse {
                 for id in ids {
                     if matches!(
                         self.iss_rub_bonds.get(&id),
-                        Some(RubPrincipal::Amortization { .. })
+                        Some(
+                            RubPrincipal::Amortization { .. }
+                                | RubPrincipal::IndexedSchedule { .. }
+                        )
                     ) {
                         board = iss.bond_amortization(board, id).await?;
                     }
@@ -957,32 +996,22 @@ impl TBankInstrumentUniverse {
             .await?;
         let mapping = &verified.manifest.mapping;
         let id = mapping.instrument;
-        if self.iss_fx_bonds.contains(&id) {
-            let listing = boards
-                .get(ticker_and_board(&id)?.1)
-                .context("missing ISS board during FX publication")?
-                .listing(id)?;
-            let source = &verified.source["instrument"];
-            // Blank zero references already required a strict calendar check.
-            if !needs_zero_calendar(listing, source) {
-                let calendar = client
-                    .accrual_calendar(&mapping.uid, listing.settlement)
-                    .await?;
-                let row = accrual_day(
-                    &calendar,
-                    listing.settlement,
-                    listing.nominal_currency,
-                    listing.nominal,
-                )?;
-                check_accrual_value(
-                    row,
-                    &source["aciValue"],
-                    listing.nominal_currency,
-                    listing.currency,
-                    listing.accrued,
-                    true,
-                )?;
-            }
+        if !self.iss_fx_bonds.contains(&id) && !self.iss_rub_bonds.contains_key(&id) {
+            return Ok(());
+        }
+        let board = boards
+            .get(ticker_and_board(&id)?.1)
+            .context("missing ISS board during bond publication")?;
+        let listing = board.listing(id)?;
+        let source = &verified.source["instrument"];
+        // Amortization and blank foreign zeroes already required the dated
+        // calendar during refresh. Never combine two reads for the same issue.
+        if !board.needs_calendar(listing, source) {
+            let calendar = client
+                .accrual_calendar(&mapping.uid, listing.settlement)
+                .await?;
+            check_publication_calendar(listing, source, &calendar)
+                .with_context(|| format!("invalid settlement calendar for {id}"))?;
         }
         Ok(())
     }
@@ -1054,6 +1083,15 @@ impl TBankInstrumentUniverse {
             anyhow::bail!("bond terms required");
         };
         let expected_nominal = if row.indexed == Some(true) {
+            if let Some((initial, maturity, _, _)) = board.indexed_schedule(id) {
+                anyhow::ensure!(
+                    source["amortizationFlag"] == true
+                        && live_instruments::money(&source["initialNominal"], Currency::RUB())?
+                            == initial
+                        && broker_date(&source["maturityDate"])? == maturity,
+                    "indexed payment identity mismatch for {id}"
+                );
+            }
             anyhow::ensure!(
                 source["indexedNominalFlag"] == true
                     && row.nominal_currency == Currency::RUB()
@@ -1610,6 +1648,51 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn publication_calendar_uses_settlement_principal_and_exact_accrual() {
+        let (_, id, snapshot) = bond_snapshot();
+        let data = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "SUR",
+            0,
+            "1970-01-02",
+            "SUR"
+        ]);
+        let board = board(&data, snapshot.available_at);
+        let mut listing = board.listing(id).unwrap().clone();
+        let source = &snapshot.reference["instrument"];
+        let check = |listing: &BondListing, calendar: &Value| {
+            check_publication_calendar(listing, source, calendar)
+        };
+        check(&listing, &snapshot.calendar).unwrap();
+        for (field, invalid) in [
+            ("date", json!("1970-01-03T00:00:00Z")),
+            ("nominal", json!({"units":"999"})),
+            ("nominal", json!({"currency":"usd","units":"1000"})),
+            ("value", json!({"nano":1})),
+            ("value", json!({"currency":"usd","nano":0})),
+            ("value", json!({})),
+        ] {
+            let mut changed = snapshot.calendar.clone();
+            changed["accruedInterests"][0][field] = invalid;
+            assert!(check(&listing, &changed).is_err());
+        }
+        listing.indexed = Some(true);
+        assert!(check(&listing, &snapshot.calendar).is_err());
+        listing.settlement_nominal = Some(Decimal::new(100_025, 2));
+        assert!(check(&listing, &snapshot.calendar).is_err());
+        let mut dated = snapshot.calendar;
+        dated["accruedInterests"][0]["nominal"]["nano"] = json!(250_000_000);
+        check(&listing, &dated).unwrap();
+    }
+
+    #[rstest::rstest]
     fn settlement_accrual_matches_all_three_sources_without_relabeling_today() {
         let (universe, id, mut snapshot) = bond_snapshot();
         let at = snapshot.available_at;
@@ -1829,6 +1912,9 @@ mod tests {
         for principal in [
             RubPrincipal::Unchanged,
             RubPrincipal::Indexed,
+            RubPrincipal::IndexedSchedule {
+                payments_sha256: "c".repeat(64),
+            },
             RubPrincipal::Amortization {
                 payments_sha256: "a".repeat(64),
             },

@@ -30,6 +30,93 @@ pub(super) struct Schedule {
     terms: Vec<DatedTerms>,
 }
 
+// A future repayment does not establish a cash amount at today's index.
+// Retain only the evidence needed to exclude payments through settlement.
+#[derive(Clone, Debug)]
+pub(super) struct IndexedSchedule {
+    initial: Decimal,
+    maturity: Date,
+    received: UnixNanos,
+    payments_sha256: String,
+}
+
+fn indexed_schedule(
+    listing: &BondListing,
+    table: &Table,
+    initial: Decimal,
+    received: UnixNanos,
+) -> anyhow::Result<IndexedSchedule> {
+    let (ticker, board) = listing
+        .id
+        .symbol
+        .as_str()
+        .rsplit_once('-')
+        .context("missing board")?;
+    let mut previous = listing.settlement;
+    let mut remaining = initial;
+    let mut payments = Vec::new();
+
+    for row in &table.data {
+        anyhow::ensure!(
+            row.len() == table.columns.len()
+                && row[0] == listing.isin
+                && row[6] == "RUB"
+                && row[11] == ticker
+                && row[12] == board
+                && exact_number(&row[4])? == listing.nominal
+                && exact_number(&row[5])? == initial,
+            "invalid indexed repayment identity"
+        );
+        let date = row[3]
+            .as_str()
+            .context("missing indexed repayment date")?
+            .parse::<Date>()?;
+        let amount = exact_number(&row[8])?;
+        let percent = exact_number(&row[7])?;
+        anyhow::ensure!(
+            date > previous
+                && row[3] == date.to_string()
+                && amount > Decimal::ZERO
+                && amount.scale() <= 9
+                && amount <= Decimal::from(1_000_000_000_000_u64)
+                && exact_number(&row[9])? == amount
+                && percent > Decimal::ZERO
+                && percent.scale() <= 6
+                && percent <= Decimal::from(1_000_000_u64)
+                && matches_percentage(initial, amount, percent),
+            "unverified indexed payment through settlement"
+        );
+
+        if row[10] == "maturity" {
+            anyhow::ensure!(
+                table.data.len() == 1 && amount == listing.nominal,
+                "invalid indexed maturity"
+            );
+            // The projected maturity amount moves with the index.
+            remaining = Decimal::ZERO;
+        } else {
+            anyhow::ensure!(
+                row[10] == "amortization" && table.data.len() > 1 && amount <= remaining,
+                "invalid indexed installment"
+            );
+            remaining -= amount;
+            payments.push((date.to_string(), amount.normalize().to_string()));
+        }
+        previous = date;
+    }
+    anyhow::ensure!(remaining.is_zero(), "incomplete indexed repayment schedule");
+    Ok(IndexedSchedule {
+        initial,
+        maturity: previous,
+        received,
+        payments_sha256: digest(&serde_json::to_vec(&(
+            initial.normalize().to_string(),
+            previous.to_string(),
+            payments,
+        ))?),
+    })
+}
+
 // ISS can publish the percentage to two decimal places even when the
 // RUB payment is exact to the kopeck. Compare by cross multiplication.
 // Either adjacent hundredth is valid at an exact midpoint.
@@ -37,7 +124,7 @@ fn matches_percentage(mut initial: Decimal, mut amount: Decimal, mut percent: De
     let rounded = initial.normalize().scale() <= 2
         && amount.normalize().scale() <= 2
         && percent.normalize().scale() <= 2;
-    // The validated bounds give at most 10^21 nanorubles and 10^8
+    // The validated bounds give at most 10^21 nanorubles and 10^12
     // millionths of a percent. Their product fits in i128.
     initial.rescale(9);
     amount.rescale(9);
@@ -108,11 +195,21 @@ impl IssBondBoard {
             .settlement_nominal
             .filter(|v| *v > Decimal::ZERO)
             .context("missing indexed settlement principal")?;
-        let received = self.received_at();
+        let schedule = self.indexed_schedules.get(&id);
+        let received = schedule.map_or(self.received_at(), |entry| entry.received);
         let boundary = midnight(row.settlement)?;
         let end = midnight(row.settlement.tomorrow()?)?;
         anyhow::ensure!(received < end, "expired indexed settlement date");
-        let hash = digest(&serde_json::to_vec(&(self.source_sha256(), received))?);
+        let hash = if let Some(entry) = schedule {
+            digest(&serde_json::to_vec(&(
+                self.source_sha256(),
+                self.received_at(),
+                received,
+                &entry.payments_sha256,
+            ))?)
+        } else {
+            digest(&serde_json::to_vec(&(self.source_sha256(), received))?)
+        };
         let mut terms = Vec::new();
         if received < boundary {
             terms.push(row.publication(&hash, received, row.nominal, received, Some(boundary)));
@@ -124,6 +221,8 @@ impl IssBondBoard {
 
     /// Attach a complete RUB amortization schedule from an authenticated ISS response.
     /// Verify outstanding principal through settlement and any partial repayment due that day.
+    /// Indexed bonds require all payments strictly after settlement and retain
+    /// only bounded indexation terms, never a projected cash entitlement.
     ///
     /// # Errors
     /// Returns an error if identity, dates, principal or repayment amounts disagree.
@@ -142,7 +241,7 @@ impl IssBondBoard {
         };
         let today = date(received)?;
         anyhow::ensure!(
-            row.indexed != Some(true)
+            !self.indexed_schedules.contains_key(&id)
                 && !self.schedules.contains_key(&id)
                 && bytes.len() <= MAX_PAGE_BYTES
                 && received >= self.received_at()
@@ -180,6 +279,13 @@ impl IssBondBoard {
                 && initial <= Decimal::from(1_000_000_000_000_u64),
             "unsupported principal precision"
         );
+
+        if row.indexed == Some(true) {
+            let schedule = indexed_schedule(row, &table, initial, received)?;
+            self.indexed_schedules.insert(id, schedule);
+            self.indexed_terms(id)?;
+            return Ok(self);
+        }
         let (ticker, board) = id
             .symbol
             .as_str()
@@ -319,6 +425,19 @@ impl IssBondBoard {
     // Compare economic revisions independently of receipt times and unrelated ISS fields.
     pub(crate) fn payment_digest(&self, id: InstrumentId) -> Option<&str> {
         self.schedules.get(&id).map(|s| s.payments_sha256.as_str())
+    }
+
+    pub(crate) fn indexed_schedule(
+        &self,
+        id: InstrumentId,
+    ) -> Option<(Decimal, Date, UnixNanos, &str)> {
+        let entry = self.indexed_schedules.get(&id)?;
+        Some((
+            entry.initial,
+            entry.maturity,
+            entry.received,
+            &entry.payments_sha256,
+        ))
     }
 
     pub(crate) fn amortization_identity(

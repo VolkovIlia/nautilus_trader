@@ -1105,6 +1105,23 @@ new rates. Each board response must be at most 120 seconds old at
 publication and from the same Moscow day. The broker FX expiry still
 applies independently. Non-board catalogs keep their existing load path.
 
+Before publishing a board-backed definition, the provider verifies the
+broker calendar for the ISS settlement date, including fixed and indexed
+RUB principal. Indexed bonds require the settlement nominal even when the
+displayed face value differs. Amortizing issues and foreign bonds with a
+blank zero use the calendar already checked during the same refresh.
+
+When the broker also flags an indexed issue as amortizing, use
+`discover_bond_board` and retain the returned board. Discovery and refresh
+require an ISS schedule containing only future dates strictly after
+settlement. The original nominal and maturity must match the broker.
+A single projected redemption must equal the displayed face value.
+Multiple installments must cover the initial nominal exactly. The provider
+pins dates and contractual installments across refreshes. Use
+`indexed_terms_json` for these issues. No projected payment creates income
+or extends coverage beyond the settlement day. A payment at or before
+settlement requires separate evidence and is currently rejected.
+
 For RUB principal, the provider also retains whether the original
 board showed indexation, a verified partial repayment or unchanged
 principal. Each refresh of an attached amortization schedule retrieves

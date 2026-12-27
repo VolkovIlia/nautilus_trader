@@ -179,7 +179,9 @@ impl TBankInstrumentUniverse {
                     .context("missing ISS RUB bond catalog")?;
                 let money = book.resolve(id, *at, *at)?.money;
 
-                if let accrual::RubPrincipal::Amortization { payments_sha256 } = &principal {
+                if let accrual::RubPrincipal::Amortization { payments_sha256 }
+                | accrual::RubPrincipal::IndexedSchedule { payments_sha256 } = &principal
+                {
                     anyhow::ensure!(
                         payments_sha256.len() == 64
                             && payments_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
