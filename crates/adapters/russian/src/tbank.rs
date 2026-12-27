@@ -1349,6 +1349,7 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
             | "GetFuturesMargin"
             | "CurrencyBy"
             | "OptionBy"
+            | "GetBondEvents"
             | "GetAccruedInterests",
         ) => (RequestClass::Reference, true),
         ("InstrumentsService", method)
@@ -3215,6 +3216,7 @@ mod tests {
             ("OrdersService", "GetOrderPrice"),
             ("InstrumentsService", "BondBy"),
             ("InstrumentsService", "GetAccruedInterests"),
+            ("InstrumentsService", "GetBondEvents"),
             ("InstrumentsService", "Bonds"),
         ] {
             assert!(retry_read_transport(service, method, false, 0, &dropped));

@@ -55,7 +55,7 @@ impl RubPrincipal {
     }
 }
 
-/// Retain both responses together. Authenticate archived inputs before replay.
+/// Retain the broker responses together. Authenticate archived inputs before replay.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BondAccrualSnapshot {
     environment: Environment,
@@ -65,6 +65,70 @@ pub struct BondAccrualSnapshot {
     available_at: UnixNanos,
     reference: Value,
     calendar: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redemption: Option<Value>,
+}
+
+#[derive(Clone, Copy)]
+struct BoardCalendars<T> {
+    accrual: Option<T>,
+    redemption: Option<T>,
+}
+
+impl BoardCalendars<Value> {
+    fn as_ref(&self) -> BoardCalendars<&Value> {
+        BoardCalendars {
+            accrual: self.accrual.as_ref(),
+            redemption: self.redemption.as_ref(),
+        }
+    }
+}
+
+fn payment_date(source: &Value, maturity: Date) -> anyhow::Result<Date> {
+    let date = source["maturityDate"]
+        .as_str()
+        .and_then(|s| s.strip_suffix("T00:00:00Z"))
+        .context("missing broker maturity date")?
+        .parse::<Date>()?;
+    anyhow::ensure!(
+        source["maturityDate"] == format!("{date}T00:00:00Z") && date >= maturity,
+        "broker principal schedule identity mismatch"
+    );
+    Ok(date)
+}
+
+fn check_redemption(
+    uid: &str,
+    maturity: Date,
+    payment: Date,
+    amount: Decimal,
+    response: Option<&Value>,
+) -> anyhow::Result<()> {
+    if payment == maturity {
+        anyhow::ensure!(response.is_none(), "unexpected redemption evidence");
+        return Ok(());
+    }
+
+    let events = response
+        .and_then(|r| r["events"].as_array())
+        .context("missing redemption evidence")?;
+    let [event] = events.as_slice() else {
+        anyhow::bail!("expected a single redemption event");
+    };
+    anyhow::ensure!(
+        payment > maturity
+            && event["instrumentId"] == uid
+            && event["eventType"] == "EVENT_TYPE_MTY"
+            && matches!(event["operationType"].as_str(), Some("OM" | "CM"))
+            && event["execution"] == "E"
+            && event["defaultDate"].is_null()
+            && event["realPayDate"].is_null()
+            && event["eventDate"] == format!("{maturity}T00:00:00Z")
+            && event["payDate"] == format!("{payment}T00:00:00Z")
+            && live_instruments::money(&event["payOneBond"], Currency::RUB())? == amount,
+        "broker redemption event conflicts with ISS schedule"
+    );
+    Ok(())
 }
 
 struct ReconciledBond {
@@ -279,20 +343,14 @@ impl TBankClient {
                     .bond_amortization(board, *id)
                     .await?;
             }
-            let listing = board.listing(*id)?;
-            let calendar = if board.needs_calendar(listing, row) {
-                let uid = &provider.manifest(id)?.mapping.uid;
-                Some(self.accrual_calendar(uid, listing.settlement).await?)
-            } else {
-                None
-            };
-            calendars.push(calendar);
+            let uid = &provider.manifest(id)?.mapping.uid;
+            calendars.push(self.board_calendars(uid, &board, *id, row).await?);
         }
         let at = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(
             at >= start
                 && day(at)? == day(start)?
-                && (calendars.iter().all(Option::is_none)
+                && (calendars.iter().all(|c| c.accrual.is_none())
                     || at.as_u64() - start.as_u64() <= 120_000_000_000),
             "invalid board discovery chronology"
         );
@@ -309,6 +367,46 @@ impl TBankClient {
             }
         }
         Ok(board)
+    }
+
+    async fn board_calendars(
+        &self,
+        uid: &str,
+        board: &IssBondBoard,
+        id: InstrumentId,
+        source: &Value,
+    ) -> anyhow::Result<BoardCalendars<Value>> {
+        let listing = board.listing(id)?;
+        let accrual = if board.needs_calendar(listing, source) {
+            Some(self.accrual_calendar(uid, listing.settlement).await?)
+        } else {
+            None
+        };
+        let mut redemption = None;
+
+        if let Some((_, maturity, _)) = board.amortization_identity(id) {
+            let payment = payment_date(source, maturity)?;
+            if payment > maturity {
+                // The event and the scheduled cash payment can fall on different days.
+                redemption = Some(
+                    self.post(
+                        "InstrumentsService",
+                        "GetBondEvents",
+                        json!({
+                            "instrumentId":uid,
+                            "type":"EVENT_TYPE_MTY",
+                            "from":format!("{maturity}T00:00:00Z"),
+                            "to":format!("{payment}T23:59:59Z"),
+                        }),
+                    )
+                    .await?,
+                );
+            }
+        }
+        Ok(BoardCalendars {
+            accrual,
+            redemption,
+        })
     }
 
     async fn accrual_calendar(&self, uid: &str, date: Date) -> anyhow::Result<Value> {
@@ -370,30 +468,32 @@ impl TBankClient {
         provider.check_listing(&verified)?;
         let source = &verified.source["instrument"];
         let uid = manifest.mapping.uid.clone();
-        let calendar = if let Some(board) = board {
-            let listing = board.listing(instrument)?;
-            let check = |calendar| {
-                provider.check_board_bond(
-                    board,
-                    instrument,
-                    source,
-                    verified.observed_at,
-                    &book,
-                    calendar,
-                )
+        let (calendar, redemption) = if let Some(board) = board {
+            let calendars = self
+                .board_calendars(&uid, board, instrument, source)
+                .await?;
+            provider.check_board_bond(
+                board,
+                instrument,
+                source,
+                verified.observed_at,
+                &book,
+                calendars.as_ref(),
+            )?;
+            let calendar = match calendars.accrual {
+                Some(calendar) => calendar,
+                None => {
+                    self.accrual_calendar(&uid, board.listing(instrument)?.settlement)
+                        .await?
+                }
             };
-
-            if board.needs_calendar(listing, source) {
-                let calendar = self.accrual_calendar(&uid, listing.settlement).await?;
-                check(Some(&calendar))?;
-                calendar
-            } else {
-                check(None)?;
-                self.accrual_calendar(&uid, listing.settlement).await?
-            }
+            (calendar, calendars.redemption)
         } else {
-            self.accrual_calendar(&uid, day(verified.observed_at)?)
-                .await?
+            (
+                self.accrual_calendar(&uid, day(verified.observed_at)?)
+                    .await?,
+                None,
+            )
         };
         provider.retain_live_details([&verified])?;
         Ok(BondAccrualSnapshot {
@@ -404,6 +504,7 @@ impl TBankClient {
             available_at: clock.get_time_ns(),
             reference: verified.source,
             calendar,
+            redemption,
         })
     }
 }
@@ -525,17 +626,10 @@ impl TBankInstrumentUniverse {
         let board = boards
             .get(code)
             .context("missing ISS board during bond refresh")?;
-        let listing = board.listing(id)?;
         let source = &verified.source["instrument"];
-        let calendar = if board.needs_calendar(listing, source) {
-            Some(
-                client
-                    .accrual_calendar(&mapping.uid, listing.settlement)
-                    .await?,
-            )
-        } else {
-            None
-        };
+        let calendar = client
+            .board_calendars(&mapping.uid, board, id, source)
+            .await?;
         self.check_board_bond(
             board,
             id,
@@ -554,8 +648,13 @@ impl TBankInstrumentUniverse {
         source: &Value,
         at: UnixNanos,
         book: &TermsBook,
-        calendar: Option<&Value>,
+        calendars: BoardCalendars<&Value>,
     ) -> anyhow::Result<ExactMoney> {
+        let calendar = calendars.accrual;
+        anyhow::ensure!(
+            calendars.redemption.is_none() || board.amortization_identity(id).is_some(),
+            "unexpected redemption evidence"
+        );
         board.check_date(id, at)?;
         let row = board.listing(id)?;
         if let Some(principal) = self.iss_rub_bonds.get(&id) {
@@ -587,14 +686,20 @@ impl TBankInstrumentUniverse {
             row.settlement_nominal
                 .filter(|v| *v > Decimal::ZERO)
                 .context("missing indexed settlement principal")?
-        } else if let Some((initial, maturity)) = board.amortization_identity(id) {
+        } else if let Some((initial, maturity, final_amount)) = board.amortization_identity(id) {
             anyhow::ensure!(
                 source["amortizationFlag"] == true
-                    && source["maturityDate"] == format!("{maturity}T00:00:00Z")
                     && live_instruments::money(&source["initialNominal"], Currency::RUB())?
                         == initial,
                 "broker principal schedule identity mismatch"
             );
+            check_redemption(
+                &self.manifest(&id)?.mapping.uid,
+                maturity,
+                payment_date(source, maturity)?,
+                final_amount,
+                calendars.redemption,
+            )?;
             let scheduled = board
                 .amortization_terms(id)
                 .and_then(|terms| terms.last())
@@ -843,7 +948,10 @@ impl TBankInstrumentUniverse {
                 &snapshot.reference["instrument"],
                 at,
                 &book,
-                Some(&snapshot.calendar),
+                BoardCalendars {
+                    accrual: Some(&snapshot.calendar),
+                    redemption: snapshot.redemption.as_ref(),
+                },
             )?;
             let settlement = board.listing(instrument)?.settlement;
             let settlement_at = if settlement == date {
@@ -958,6 +1066,7 @@ mod tests {
             reference_at: (midnight - 1).into(),
             available_at: midnight.into(),
             reference: json!({"instrument":row}),
+            redemption: None,
             calendar: json!({"accruedInterests":[{
                 "date":"1970-01-02T00:00:00Z",
                 "nominal":{"units":"1000"},
@@ -973,6 +1082,47 @@ mod tests {
             "data":[row]
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn delayed_redemption_requires_the_exact_final_event() {
+        let maturity = "2028-11-12".parse::<Date>().unwrap();
+        let payment = maturity.tomorrow().unwrap();
+        let amount = Decimal::from(340);
+        let event = json!({
+            "instrumentId":"uid","eventType":"EVENT_TYPE_MTY","operationType":"OM",
+            "execution":"E","eventDate":"2028-11-12T00:00:00Z","payDate":"2028-11-13T00:00:00Z",
+            "payOneBond":{"currency":"rub","units":"340"}
+        });
+        let response = json!({"events":[event]});
+        let verify = |data: &Value| check_redemption("uid", maturity, payment, amount, Some(data));
+        verify(&response).unwrap();
+        check_redemption("uid", maturity, maturity, amount, None).unwrap();
+        assert!(check_redemption("uid", maturity, maturity, amount, Some(&response)).is_err());
+        assert!(check_redemption("uid", maturity, payment, amount, None).is_err());
+        assert!(payment_date(&json!({"maturityDate":"2028-11-11T00:00:00Z"}), maturity).is_err());
+        assert!(verify(&json!({"events":[]})).is_err());
+        assert!(verify(&json!({"events":[event,event]})).is_err());
+
+        for (key, wrong) in [
+            ("instrumentId", json!("other")),
+            ("eventType", json!("EVENT_TYPE_CPN")),
+            ("operationType", json!("OA")),
+            ("execution", json!("cancelled")),
+            ("defaultDate", json!("2028-10-12T00:00:00Z")),
+            ("realPayDate", json!("2028-11-13T00:00:00Z")),
+            ("eventDate", event["payDate"].clone()),
+            ("payDate", event["eventDate"].clone()),
+            ("payOneBond", json!({"currency":"usd","units":"340"})),
+            (
+                "payOneBond",
+                json!({"currency":"rub","units":"340","nano":1}),
+            ),
+        ] {
+            let mut bad = response.clone();
+            bad["events"][0][key] = wrong;
+            assert!(verify(&bad).is_err());
+        }
     }
 
     #[rstest::rstest]
@@ -1011,7 +1161,10 @@ mod tests {
                 &reference,
                 at,
                 &restored.current_book(),
-                Some(&snapshot.calendar),
+                BoardCalendars {
+                    accrual: Some(&snapshot.calendar),
+                    redemption: snapshot.redemption.as_ref(),
+                },
             )
             .unwrap_err();
         assert!(err.to_string().contains("missing amortization schedule"));

@@ -25,6 +25,7 @@ struct Response {
 pub(super) struct Schedule {
     initial: Decimal,
     maturity: Date,
+    final_amount: Decimal,
     payments_sha256: String,
     terms: Vec<DatedTerms>,
 }
@@ -187,6 +188,7 @@ impl IssBondBoard {
         let mut payments = Vec::with_capacity(table.data.len());
         let mut payment_count = 0;
         let mut outstanding = initial;
+        let mut final_amount = None;
         let mut prior = None;
         let mut next = None;
         let mut after = None;
@@ -263,6 +265,9 @@ impl IssBondBoard {
                 }
             }
             outstanding -= amount;
+            if outstanding.is_zero() {
+                final_amount = Some(amount);
+            }
         }
         anyhow::ensure!(
             payment_count >= 2 && outstanding.is_zero() && next.is_some(),
@@ -295,6 +300,7 @@ impl IssBondBoard {
             Schedule {
                 initial,
                 maturity: prior.context("missing maturity")?,
+                final_amount: final_amount.context("missing final repayment")?,
                 payments_sha256: digest(&serde_json::to_vec(&payments)?),
                 terms,
             },
@@ -314,8 +320,13 @@ impl IssBondBoard {
         self.schedules.get(&id).map(|s| s.payments_sha256.as_str())
     }
 
-    pub(crate) fn amortization_identity(&self, id: InstrumentId) -> Option<(Decimal, Date)> {
-        self.schedules.get(&id).map(|s| (s.initial, s.maturity))
+    pub(crate) fn amortization_identity(
+        &self,
+        id: InstrumentId,
+    ) -> Option<(Decimal, Date, Decimal)> {
+        self.schedules
+            .get(&id)
+            .map(|s| (s.initial, s.maturity, s.final_amount))
     }
 }
 

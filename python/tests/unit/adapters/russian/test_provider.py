@@ -10186,6 +10186,36 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
     )
     with pytest.raises(ValueError, match="broker principal schedule identity mismatch"):
         other.bond_mark(item, bad, Decimal(99), board=checked)
+    # A payment later than the final ISS date needs separate broker evidence.
+    deferred = json.loads(json.dumps(snapshot))
+    reference = deferred["reference"]["instrument"]
+    reference["maturityDate"] = "1971-01-04T00:00:00Z"
+    delayed = TBankInstrumentProvider.from_listings(json.dumps([["bond", reference]]), 100)
+    with pytest.raises(ValueError, match="missing redemption evidence"):
+        delayed.bond_mark(item, json.dumps(deferred), Decimal(99), board=checked)
+
+    event = {
+        "instrumentId": row["uid"],
+        "eventType": "EVENT_TYPE_MTY",
+        "operationType": "CM",
+        "execution": "E",
+        "eventDate": row["maturityDate"],
+        "payDate": reference["maturityDate"],
+        "payOneBond": {"currency": "rub", "units": "500"},
+    }
+
+    deferred["redemption"] = {"events": [event]}
+    fresh, priced = delayed.bond_mark(item, json.dumps(deferred), Decimal(99), board=checked)
+    assert fresh.consideration_nanos(terms, priced, Decimal(10)) == (
+        4_950_000_000_000,
+        0,
+        4_950_000_000_000,
+    )
+    assert json.loads(priced)["terms_id"] == after["id"]
+    event["payDate"] = "1971-01-03T00:00:00Z"
+    with pytest.raises(ValueError, match="redemption event conflicts"):
+        delayed.bond_mark(item, json.dumps(deferred), Decimal(99), board=checked)
+
     # On the next board the reduction is already reflected in the face amount.
     # The same provider must not apply it a second time.
     at = after["effective_from"]

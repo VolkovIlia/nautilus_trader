@@ -1222,8 +1222,19 @@ accepts the instrument ID, authenticated ISS bondization response
 with metadata disabled and all rows requested, and its receipt time.
 The schedule must reconcile to the current face amount, initial
 principal, final maturity and complete repayment in RUB. The broker
-must confirm the reduced nominal and settlement accrual. The native
-terms cover the interval from receipt until the next payment after
+must confirm the reduced nominal and settlement accrual.
+
+When the broker maturity follows the last ISS repayment, the provider
+requests a single `EVENT_TYPE_MTY` through `GetBondEvents` across both dates.
+The event date must match ISS and the scheduled payment date must match
+the broker maturity. The instrument UID, final repayment type and exact
+RUB amount per bond must agree. Missing or ambiguous evidence, defaults,
+and earlier broker maturities block publication. For these delayed payments
+the accrual snapshot retains the broker response in `redemption`. Replay
+checks it again. The ISS schedule still bounds the terms. A later payment
+date neither extends trading nor establishes a cash credit.
+
+The native terms cover the interval from receipt until the next payment after
 settlement. A partial repayment on the future settlement date creates
 two intervals. Between repayments, or once the board already reflects
 a payment on the observation date, the result contains one interval.
