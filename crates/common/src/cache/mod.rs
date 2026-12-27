@@ -232,6 +232,7 @@ pub struct Cache {
     yield_curves: AHashMap<String, YieldCurve>,
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
+    reported_bond_accounts: AHashMap<ClientId, AccountId>,
     netting_reduction_clients: AHashSet<ClientId>,
     client_stream_checks: AHashMap<ClientId, ExecutionStreamCheck>,
     client_release_checks: AHashMap<ClientId, OrderReleaseCheck>,
@@ -355,6 +356,7 @@ impl Cache {
             yield_curves: AHashMap::new(),
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
+            reported_bond_accounts: AHashMap::new(),
             netting_reduction_clients: AHashSet::new(),
             client_stream_checks: AHashMap::new(),
             client_release_checks: AHashMap::new(),
@@ -492,6 +494,34 @@ impl Cache {
     #[must_use]
     pub fn account_id_for_client(&self, client_id: &ClientId) -> Option<&AccountId> {
         self.client_accounts.get(client_id)
+    }
+
+    /// Keep the wallet used for bond admission for the lifetime of the risk routes.
+    /// This binding survives client deregistration, just like the pricing callbacks.
+    ///
+    /// # Errors
+    /// Returns an error if the registered client or a previous binding uses another account.
+    pub fn bind_reported_bond_account(
+        &mut self,
+        client: ClientId,
+        account: AccountId,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.account_id_for_client(&client) == Some(&account)
+                && self
+                    .reported_bond_accounts
+                    .get(&client)
+                    .is_none_or(|id| *id == account),
+            "reported bond client {client} has no matching account registration"
+        );
+        self.reported_bond_accounts.insert(client, account);
+        Ok(())
+    }
+
+    /// Returns the wallet used by the registered bond pricing callbacks.
+    #[must_use]
+    pub fn reported_bond_account(&self, client: &ClientId) -> Option<&AccountId> {
+        self.reported_bond_accounts.get(client)
     }
 
     /// Iterates over registered execution clients and their account IDs in arbitrary order.

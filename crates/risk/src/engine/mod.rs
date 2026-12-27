@@ -25,6 +25,7 @@ use config::RiskEngineConfig;
 use indexmap::IndexMap;
 use nautilus_common::{
     cache::Cache,
+    clients::ExecutionClient,
     clock::Clock,
     logging::{CMD, EVT, RECV},
     messages::{
@@ -77,20 +78,16 @@ pub type BondSubmitRoute = Rc<dyn Fn(&mut RiskEngine, &SubmitOrder) -> anyhow::R
 pub type BondListEconomics =
     Rc<dyn Fn(&SubmitOrderList) -> anyhow::Result<Vec<BondOrderEconomics>>>;
 
-struct ReportedBondList {
-    client: ClientId,
-    account: AccountId,
-    economics: BondListEconomics,
-}
-
 /// Reprice the complete replacement from current broker terms.
 pub type BondModifyEconomics =
     Rc<dyn Fn(&ModifyOrder, &OrderAny) -> anyhow::Result<BondOrderEconomics>>;
 
-struct ReportedBondModification {
-    client: ClientId,
+#[derive(Clone)]
+struct ReportedBondRoute {
     account: AccountId,
-    economics: BondModifyEconomics,
+    submit: Option<BondSubmitRoute>,
+    list: Option<BondListEconomics>,
+    modify: Option<BondModifyEconomics>,
 }
 
 /// Synchronous admission of independent orders against one mixed account.
@@ -137,8 +134,7 @@ pub struct RiskEngine {
     reservations: Vec<Reservation>,
     cash_fees: AHashMap<Venue, MakerTakerFeeModel>,
     bond_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
-    bond_modify_routes: AHashMap<InstrumentId, ReportedBondModification>,
-    bond_list_routes: AHashMap<InstrumentId, ReportedBondList>,
+    reported_bond_routes: AHashMap<InstrumentId, AHashMap<ClientId, ReportedBondRoute>>,
     futures_submit_routes: AHashMap<InstrumentId, BondSubmitRoute>,
     mixed_submit_routes: AHashMap<InstrumentId, MixedSubmissionsRoute>,
     mixed_modify_routes: AHashMap<InstrumentId, MixedModificationsRoute>,
@@ -199,8 +195,7 @@ impl RiskEngine {
             reservations: Vec::new(),
             cash_fees: AHashMap::new(),
             bond_submit_routes: AHashMap::new(),
-            bond_modify_routes: AHashMap::new(),
-            bond_list_routes: AHashMap::new(),
+            reported_bond_routes: AHashMap::new(),
             futures_submit_routes: AHashMap::new(),
             mixed_submit_routes: AHashMap::new(),
             mixed_modify_routes: AHashMap::new(),
@@ -643,12 +638,19 @@ impl RiskEngine {
         map
     }
 
-    fn handle_command(&mut self, command: TradingCommand) {
+    fn handle_command(&mut self, mut command: TradingCommand) {
         if self.config.debug {
             log::debug!("{CMD}{RECV} {command}");
         }
 
         self.release_reservations();
+
+        if !self.reported_bond_routes.is_empty()
+            && let Err(e) = self.bind_reported_bond_command(&mut command)
+        {
+            self.deny_command(command, &format!("Reported bond route rejected: {e}"));
+            return;
+        }
 
         // A verified exit can tolerate an unavailable writer, but it still
         // needs current broker streams. Check before bypass and reservations.
@@ -707,7 +709,7 @@ impl RiskEngine {
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.is_bond_instrument(instrument)
-                && !self.bond_submit_routes.contains_key(&instrument)
+                && !self.has_bond_submit_route(instrument)
                 && !self.has_mixed_submit_route(instrument),
             "invalid or duplicate bond submit route"
         );
@@ -718,6 +720,163 @@ impl RiskEngine {
     #[must_use]
     pub fn has_bond_submit_route(&self, instrument: InstrumentId) -> bool {
         self.bond_submit_routes.contains_key(&instrument)
+            || self.reported_bond_routes.contains_key(&instrument)
+    }
+
+    /// Bind a broker's submissions, lists and modifications for all its reported bonds.
+    ///
+    /// # Errors
+    /// Returns an error if the account is unregistered, an issue is incompatible,
+    /// the owner is duplicated or a simulated route conflicts.
+    pub fn register_reported_bond_client(
+        &mut self,
+        client: Rc<dyn ExecutionClient>,
+    ) -> anyhow::Result<()> {
+        let id = client.client_id();
+        let account = client.account_id();
+        let instruments = client.reported_bond_instruments();
+        if instruments.is_empty() {
+            return Ok(());
+        }
+        let mut seen = AHashSet::new();
+
+        for &instrument in &instruments {
+            anyhow::ensure!(
+                seen.insert(instrument)
+                    && self.is_bond_instrument(instrument)
+                    && client.handles_order_venue(instrument.venue)
+                    && !self.bond_submit_routes.contains_key(&instrument)
+                    && !self.has_mixed_submit_route(instrument)
+                    && self
+                        .reported_bond_routes
+                        .get(&instrument)
+                        .is_none_or(|routes| {
+                            !routes.contains_key(&id)
+                                && routes.values().all(|route| route.account != account)
+                        }),
+                "invalid or conflicting reported bond route for {id} on {instrument}"
+            );
+        }
+
+        self.cache
+            .try_borrow_mut()?
+            .bind_reported_bond_account(id, account)?;
+        let submit = Rc::clone(&client);
+        let list = Rc::clone(&client);
+        let route = ReportedBondRoute {
+            account,
+            submit: Some(Rc::new(move |risk, cmd| {
+                let economics = submit.reported_bond_order_economics(cmd)?;
+                risk.submit_reported_bond(cmd, id, account, economics)
+            })),
+            list: Some(Rc::new(move |cmd| list.reported_bond_list_economics(cmd))),
+            modify: Some(Rc::new(move |cmd, order| {
+                client.reported_bond_modify_economics(cmd, order)
+            })),
+        };
+
+        for instrument in instruments {
+            self.reported_bond_routes
+                .entry(instrument)
+                .or_default()
+                .insert(id, route.clone());
+        }
+        Ok(())
+    }
+
+    // Resolve ownership before stream checks, pricing or rate reservation. The
+    // execution engine must see the same client, even when the caller omitted it.
+    fn bind_reported_bond_command(&self, command: &mut TradingCommand) -> anyhow::Result<()> {
+        if matches!(command, TradingCommand::QueryAccount(_)) {
+            return Ok(());
+        }
+        let instrument = command.instrument_id();
+        let Some(routes) = self.reported_bond_routes.get(&instrument) else {
+            return Ok(());
+        };
+        let cache = self.cache.try_borrow()?;
+        let mut selected = command.client_id();
+        let mut bind = |id: &ClientOrderId| -> anyhow::Result<ClientId> {
+            let client = *cache.client_id(id).context("missing cached bond client")?;
+            let route = routes.get(&client).context("unknown bond client")?;
+            let order = cache.order(id).context("missing cached bond order")?;
+            anyhow::ensure!(
+                selected.is_none_or(|requested| requested == client)
+                    && order.instrument_id() == instrument
+                    && order
+                        .account_id()
+                        .is_none_or(|account| account == route.account)
+                    && (route.submit.is_none()
+                        || cache.account_id_for_client(&client) == Some(&route.account)),
+                "bond client or account ownership mismatch"
+            );
+            selected = Some(client);
+            Ok(client)
+        };
+
+        match command {
+            TradingCommand::SubmitOrder(cmd) => cmd.client_id = Some(bind(&cmd.client_order_id)?),
+            TradingCommand::SubmitOrderList(cmd) => {
+                for id in &cmd.order_list.client_order_ids {
+                    bind(id)?;
+                }
+                cmd.client_id = selected;
+            }
+            TradingCommand::ModifyOrder(cmd) => cmd.client_id = Some(bind(&cmd.client_order_id)?),
+            TradingCommand::ModifyOrders(cmd) => {
+                for change in &cmd.modifies {
+                    anyhow::ensure!(
+                        change.client_id == cmd.client_id,
+                        "inconsistent bond modification client"
+                    );
+                    bind(&change.client_order_id)?;
+                }
+                cmd.client_id = selected;
+                for change in &mut cmd.modifies {
+                    change.client_id = selected;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn reported_bond_route(
+        &self,
+        instrument: InstrumentId,
+        client: Option<ClientId>,
+    ) -> anyhow::Result<&ReportedBondRoute> {
+        client
+            .and_then(|id| self.reported_bond_routes.get(&instrument)?.get(&id))
+            .context("missing reported bond client route")
+    }
+
+    // The standalone registration API attaches callbacks to a single
+    // caller-supplied submit route. Never merge it with a live client.
+    fn standalone_bond_route(
+        &mut self,
+        instrument: InstrumentId,
+        client: ClientId,
+        account: AccountId,
+    ) -> anyhow::Result<&mut ReportedBondRoute> {
+        anyhow::ensure!(
+            self.bond_submit_routes.contains_key(&instrument),
+            "missing standalone bond submit route"
+        );
+        let routes = self.reported_bond_routes.entry(instrument).or_default();
+        anyhow::ensure!(
+            routes.is_empty()
+                || routes
+                    .get(&client)
+                    .is_some_and(|route| route.account == account),
+            "conflicting standalone bond client"
+        );
+        Ok(routes.entry(client).or_insert(ReportedBondRoute {
+            account,
+            submit: None,
+            list: None,
+            modify: None,
+        }))
     }
 
     /// Register an explicit dated futures submission route; generic futures
@@ -1001,7 +1160,9 @@ impl RiskEngine {
             self.throttler_submit.try_reserve(1),
             "exceeded bond order submission rate"
         );
-        Self::send_to_execution(TradingCommand::SubmitOrder(command.clone()));
+        let mut routed = command.clone();
+        routed.client_id = Some(client_id);
+        Self::send_to_execution(TradingCommand::SubmitOrder(routed));
         Ok(())
     }
 
@@ -1016,33 +1177,24 @@ impl RiskEngine {
         account: AccountId,
         economics: BondListEconomics,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.has_bond_submit_route(instrument)
-                && !self.bond_list_routes.contains_key(&instrument),
-            "invalid or duplicate reported bond list route"
-        );
-        self.bond_list_routes.insert(
-            instrument,
-            ReportedBondList {
-                client,
-                account,
-                economics,
-            },
-        );
+        let route = self.standalone_bond_route(instrument, client, account)?;
+        anyhow::ensure!(route.list.is_none(), "duplicate reported bond list route");
+        route.list = Some(economics);
         Ok(())
     }
 
     fn admit_reported_bond_list(&mut self, command: &SubmitOrderList) -> anyhow::Result<()> {
-        let route = self
-            .bond_list_routes
-            .get(&command.instrument_id)
-            .ok_or_else(|| anyhow::anyhow!("missing reported bond list route"))?;
+        let client = command.client_id.context("missing bond client")?;
+        let route = self.reported_bond_route(command.instrument_id, Some(client))?;
+        let economics = route
+            .list
+            .as_ref()
+            .context("missing reported bond list route")?;
         let list = &command.order_list;
         list.validate()?;
         anyhow::ensure!(
             self.trading_state == TradingState::Active
                 && command.ts_init <= self.clock.borrow().timestamp_ns()
-                && command.client_id.is_none_or(|id| id == route.client)
                 && self.is_bond_instrument(command.instrument_id)
                 && list.instrument_id == command.instrument_id
                 && list.strategy_id == command.strategy_id
@@ -1082,7 +1234,7 @@ impl RiskEngine {
                 );
             }
         }
-        let amounts = (route.economics)(command)?;
+        let amounts = economics(command)?;
         anyhow::ensure!(
             amounts.len() == list.len(),
             "incomplete bond list valuation"
@@ -1093,13 +1245,7 @@ impl RiskEngine {
             .zip(amounts)
             .map(|(init, amount)| (init.client_order_id, init.quantity, init.price, amount))
             .collect();
-        self.check_reported_bonds(
-            command.instrument_id,
-            route.client,
-            route.account,
-            &orders,
-            false,
-        )?;
+        self.check_reported_bonds(command.instrument_id, client, route.account, &orders, false)?;
         anyhow::ensure!(
             self.throttler_submit.try_reserve(orders.len()),
             "exceeded bond order submission rate"
@@ -1298,19 +1444,12 @@ impl RiskEngine {
         account: AccountId,
         economics: BondModifyEconomics,
     ) -> anyhow::Result<()> {
+        let route = self.standalone_bond_route(instrument, client, account)?;
         anyhow::ensure!(
-            self.has_bond_submit_route(instrument)
-                && !self.bond_modify_routes.contains_key(&instrument),
-            "invalid or duplicate bond modification route"
+            route.modify.is_none(),
+            "duplicate reported bond modify route"
         );
-        self.bond_modify_routes.insert(
-            instrument,
-            ReportedBondModification {
-                client,
-                account,
-                economics,
-            },
-        );
+        route.modify = Some(economics);
         Ok(())
     }
 
@@ -1321,10 +1460,12 @@ impl RiskEngine {
         let first = commands
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty reported bond modification batch"))?;
-        let route = self
-            .bond_modify_routes
-            .get(&first.instrument_id)
-            .ok_or_else(|| anyhow::anyhow!("missing broker bond route"))?;
+        let client = first.client_id.context("missing bond client")?;
+        let route = self.reported_bond_route(first.instrument_id, Some(client))?;
+        let economics = route
+            .modify
+            .as_ref()
+            .context("missing reported bond modify route")?;
         let mut orders = Vec::with_capacity(commands.len());
 
         for command in commands {
@@ -1334,7 +1475,7 @@ impl RiskEngine {
                 .try_order_owned(&command.client_order_id)?;
             anyhow::ensure!(
                 command.ts_init <= self.clock.borrow().timestamp_ns()
-                    && command.client_id.is_none_or(|id| id == route.client)
+                    && command.client_id.is_none_or(|id| id == client)
                     && command.instrument_id == order.instrument_id()
                     && command.trader_id == order.trader_id()
                     && command.strategy_id == order.strategy_id()
@@ -1383,16 +1524,10 @@ impl RiskEngine {
                 command.client_order_id,
                 quantity,
                 Some(price),
-                (route.economics)(command, &order)?,
+                economics(command, &order)?,
             ));
         }
-        self.check_reported_bonds(
-            first.instrument_id,
-            route.client,
-            route.account,
-            &orders,
-            true,
-        )?;
+        self.check_reported_bonds(first.instrument_id, client, route.account, &orders, true)?;
         anyhow::ensure!(
             self.throttler_modify.try_reserve(orders.len()),
             "exceeded bond modification rate"
@@ -1881,7 +2016,17 @@ impl RiskEngine {
         }
 
         if self.is_bond_instrument(command.instrument_id) {
-            if let Some(route) = self.bond_submit_routes.get(&command.instrument_id).cloned() {
+            if let Some(route) = self
+                .bond_submit_routes
+                .get(&command.instrument_id)
+                .cloned()
+                .or_else(|| {
+                    self.reported_bond_route(command.instrument_id, command.client_id)
+                        .ok()?
+                        .submit
+                        .clone()
+                })
+            {
                 if let Err(e) = route(self, &command) {
                     self.deny_command(
                         TradingCommand::SubmitOrder(command),
@@ -2222,7 +2367,10 @@ impl RiskEngine {
             return;
         }
 
-        if self.bond_list_routes.contains_key(&command.instrument_id) {
+        if self
+            .reported_bond_routes
+            .contains_key(&command.instrument_id)
+        {
             if let Err(e) = self.admit_reported_bond_list(&command) {
                 self.deny_command(
                     TradingCommand::SubmitOrderList(command),
@@ -2361,7 +2509,10 @@ impl RiskEngine {
     }
 
     fn handle_modify_order(&mut self, command: ModifyOrder) {
-        if self.bond_modify_routes.contains_key(&command.instrument_id) {
+        if self
+            .reported_bond_routes
+            .contains_key(&command.instrument_id)
+        {
             if self.validate_reported_bond_modify(&command) {
                 Self::send_to_execution(TradingCommand::ModifyOrder(command));
             }
@@ -2448,7 +2599,10 @@ impl RiskEngine {
     }
 
     fn handle_batch_modify_orders(&mut self, command: BatchModifyOrders) {
-        if self.bond_modify_routes.contains_key(&command.instrument_id) {
+        if self
+            .reported_bond_routes
+            .contains_key(&command.instrument_id)
+        {
             let mut ids = AHashSet::new();
             let mut requests = AHashSet::new();
             requests.insert(command.command_id);

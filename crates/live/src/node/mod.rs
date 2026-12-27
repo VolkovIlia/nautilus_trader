@@ -1036,40 +1036,10 @@ impl LiveNode {
                 cache.add_account(opening.account)?;
             }
 
-            for instrument in bond_client.reported_bond_instruments() {
-                let mut risk = self.kernel.risk_engine.borrow_mut();
-                if !risk.has_bond_submit_route(instrument) {
-                    let list_client = bond_client.clone();
-                    let modification_client = bond_client.clone();
-                    let bond_client = bond_client.clone();
-                    risk.register_bond_submit_route(
-                        instrument,
-                        std::rc::Rc::new(move |risk, cmd| {
-                            let economics = bond_client.reported_bond_order_economics(cmd)?;
-                            risk.submit_reported_bond(
-                                cmd,
-                                bond_client.client_id(),
-                                bond_client.account_id(),
-                                economics,
-                            )
-                        }),
-                    )?;
-                    risk.register_reported_bond_list_route(
-                        instrument,
-                        list_client.client_id(),
-                        list_client.account_id(),
-                        std::rc::Rc::new(move |cmd| list_client.reported_bond_list_economics(cmd)),
-                    )?;
-                    risk.register_reported_bond_modify_route(
-                        instrument,
-                        modification_client.client_id(),
-                        modification_client.account_id(),
-                        std::rc::Rc::new(move |cmd, order| {
-                            modification_client.reported_bond_modify_economics(cmd, order)
-                        }),
-                    )?;
-                }
-            }
+            self.kernel
+                .risk_engine
+                .borrow_mut()
+                .register_reported_bond_client(std::rc::Rc::new(bond_client))?;
 
             // A refreshed retained-order journal is useful evidence, but
             // cannot replace complete broker account reconciliation.
@@ -4260,7 +4230,7 @@ mod tests {
         };
 
         #[derive(Debug)]
-        struct BondClient(Vec<InstrumentId>);
+        struct BondClient(Vec<InstrumentId>, ClientId, AccountId);
 
         #[async_trait::async_trait(?Send)]
         impl ExecutionClient for BondClient {
@@ -4268,10 +4238,10 @@ mod tests {
                 true
             }
             fn client_id(&self) -> ClientId {
-                ClientId::from("BONDS")
+                self.1
             }
             fn account_id(&self) -> AccountId {
-                AccountId::from("BONDS-001")
+                self.2
             }
             fn venue(&self) -> Venue {
                 Venue::from("MOEX")
@@ -4371,7 +4341,13 @@ mod tests {
                 .add_bond_definition(bond, &book)
                 .unwrap();
         }
-        let client = LiveExecutionClient::new(Box::new(BondClient(ids[..2].to_vec())));
+        let primary = ClientId::from("BONDS");
+        let secondary = ClientId::from("SECOND");
+        let client = LiveExecutionClient::new(Box::new(BondClient(
+            ids[..2].to_vec(),
+            primary,
+            AccountId::from("BONDS-001"),
+        )));
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(ids[1])
             .order_list_id(OrderListId::from("BOND-LIST"))
@@ -4404,11 +4380,76 @@ mod tests {
             .register_client(Box::new(client.clone()))
             .unwrap();
         node.exec_clients.push(client);
+        let second = LiveExecutionClient::new(Box::new(BondClient(
+            vec![ids[1]],
+            secondary,
+            AccountId::from("SECOND-001"),
+        )));
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(second.clone()))
+            .unwrap();
+        node.exec_clients.push(second);
         node.perform_startup_reconciliation().await.unwrap();
         let risk = node.kernel.risk_engine.borrow();
         assert!(risk.has_bond_submit_route(ids[0]));
         assert!(risk.has_bond_submit_route(ids[1]));
         assert!(!risk.has_bond_submit_route(ids[2]));
+        drop(risk);
+
+        let mut engine = node.kernel.exec_engine.borrow_mut();
+        engine.set_default_client(primary).unwrap();
+        let submit = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        node.kernel
+            .cache
+            .borrow_mut()
+            .add_order(order, None, Some(secondary), false)
+            .unwrap();
+        let mut batch = list;
+        assert!(
+            engine
+                .find_client_for_command(&TradingCommand::SubmitOrderList(batch.clone()))
+                .is_none()
+        );
+        batch.client_id = None;
+        let commands = [
+            TradingCommand::SubmitOrder(submit),
+            TradingCommand::SubmitOrderList(batch),
+        ];
+
+        for cmd in &commands {
+            assert_eq!(
+                engine.find_client_for_command(cmd).unwrap().client_id,
+                secondary
+            );
+        }
+        engine.deregister_client(secondary).unwrap();
+        for cmd in &commands {
+            assert!(engine.find_client_for_command(cmd).is_none());
+        }
+
+        for (account, expected) in [("SECOND-002", None), ("SECOND-001", Some(secondary))] {
+            let replacement = BondClient(vec![ids[1]], secondary, AccountId::from(account));
+            engine.register_client(Box::new(replacement)).unwrap();
+
+            for cmd in &commands {
+                assert_eq!(
+                    engine
+                        .find_client_for_command(cmd)
+                        .map(|adapter| adapter.client_id),
+                    expected
+                );
+            }
+            engine.deregister_client(secondary).unwrap();
+        }
     }
 
     struct ExternalIngressLogCapture {

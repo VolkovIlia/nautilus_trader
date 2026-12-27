@@ -4341,6 +4341,204 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn reported_bond_routes_bind_each_order_to_its_own_wallet(
+        #[values(true, false)] reverse: bool,
+    ) {
+        use nautilus_common::{
+            messages::execution::{BatchModifyOrders, TradingCommand},
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (dir, first, cache, list, mut config) =
+            fixture(true, OrderSide::Buy, Money::from("100 RUB"));
+        let instrument = list.instrument_id;
+        let first_id = first.id;
+        let id = ClientId::from("SECOND");
+        let account = AccountId::from("TBANK_SANDBOX-second");
+        let cash = Money::from("5000 RUB");
+        let state = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![AccountBalance::new(
+                cash,
+                Money::zero(Currency::RUB()),
+                cash,
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(Currency::RUB()),
+        );
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::from(state))
+            .unwrap();
+        cache.borrow_mut().add_client_account(id, account);
+        config.reconciliation.journal_path = dir.path().join("second.jsonl");
+        config.reconciliation.broker_account = "second".into();
+        drop(OrderJournal::create(&config.reconciliation.journal_path, "second").unwrap());
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let second = ClassExecutionClient::new(
+            id,
+            list.trader_id,
+            CacheView::new(cache.clone()),
+            clock.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap();
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk =
+            RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache.clone());
+        let mut clients: [Rc<dyn ExecutionClient>; 2] = [Rc::new(first), Rc::new(second)];
+        if reverse {
+            clients.reverse();
+        }
+
+        for client in clients {
+            risk.register_reported_bond_client(client.clone()).unwrap();
+            assert!(risk.register_reported_bond_client(client).is_err());
+        }
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let (handler, events) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+        msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+
+        // The first account cannot use the second wallet to fund its list.
+        risk.execute(TradingCommand::SubmitOrderList(list.clone()));
+        assert!(execution.get_messages().is_empty());
+        assert_eq!(events.get_messages().len(), 2);
+
+        let make = |name: &str| {
+            let mut builder = OrderTestBuilder::new(OrderType::Limit);
+            builder
+                .instrument_id(instrument)
+                .client_order_id(ClientOrderId::from(name))
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(2))
+                .price(Price::from("100.00"));
+            builder
+        };
+        let single = make("solo").build();
+        let mut submit = SubmitOrder::from_order(
+            &single,
+            single.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        cache
+            .borrow_mut()
+            .add_order(single, None, Some(id), true)
+            .unwrap();
+        risk.execute(TradingCommand::SubmitOrder(submit.clone()));
+        assert!(
+            matches!(execution.get_messages().as_slice(), [TradingCommand::SubmitOrder(sent)] if sent.client_id == Some(id))
+        );
+        submit.client_id = Some(first_id);
+        risk.execute(TradingCommand::SubmitOrder(submit));
+        assert_eq!(execution.get_messages().len(), 1);
+        assert_eq!(events.get_messages().len(), 3);
+
+        let orders = ["third", "fourth"].map(|name| {
+            make(name)
+                .order_list_id(OrderListId::from("SECOND-PAIR"))
+                .build()
+        });
+        let second_list = SubmitOrderList::new(
+            list.trader_id,
+            None,
+            list.strategy_id,
+            OrderList::from_orders(&orders, 11.into()),
+            orders
+                .iter()
+                .map(|order| order.init_event().clone())
+                .collect(),
+            None,
+            None,
+            None,
+            UUID4::new(),
+            11.into(),
+            None,
+        );
+
+        for order in orders {
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(id), true)
+                .unwrap();
+        }
+        cache
+            .borrow_mut()
+            .add_order_list(second_list.order_list.clone())
+            .unwrap();
+        risk.execute(TradingCommand::SubmitOrderList(second_list));
+        assert!(
+            matches!(execution.get_messages().last(), Some(TradingCommand::SubmitOrderList(sent)) if sent.client_id == Some(id))
+        );
+
+        let mut native = make("replace").build();
+        native
+            .apply(TestOrderEventStubs::submitted(&native, account))
+            .unwrap();
+        native
+            .apply(TestOrderEventStubs::accepted(
+                &native,
+                account,
+                VenueOrderId::from("working"),
+            ))
+            .unwrap();
+        let change = ModifyOrder::new(
+            native.trader_id(),
+            None,
+            native.strategy_id(),
+            instrument,
+            native.client_order_id(),
+            native.venue_order_id(),
+            Some(Quantity::from(1)),
+            None,
+            None,
+            UUID4::new(),
+            12.into(),
+            None,
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_order(native, None, Some(id), false)
+            .unwrap();
+        risk.execute(TradingCommand::ModifyOrder(change.clone()));
+        assert!(
+            matches!(execution.get_messages().last(), Some(TradingCommand::ModifyOrder(sent)) if sent.client_id == Some(id))
+        );
+        risk.execute(TradingCommand::ModifyOrders(BatchModifyOrders::new(
+            change.trader_id,
+            None,
+            change.strategy_id,
+            instrument,
+            vec![change],
+            UUID4::new(),
+            12.into(),
+            None,
+            None,
+        )));
+        assert!(
+            matches!(execution.get_messages().last(), Some(TradingCommand::ModifyOrders(sent)) if sent.client_id == Some(id) && sent.modifies[0].client_id == Some(id))
+        );
+        assert_eq!(execution.get_messages().len(), 4);
+    }
+
+    #[rstest::rstest]
     #[case("4010.00 RUB", 2004, 12, false)]
     #[case("4010.01 RUB", 2003, 12, false)]
     #[case("4010.01 RUB", 2004, 12, true)]

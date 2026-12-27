@@ -5626,7 +5626,23 @@ impl ExecutionEngine {
             Ok(())
         };
 
+        // A broker bond was valued against a specific wallet. Never fall
+        // back to a venue default if that client disappears after admission.
+        let bond = !matches!(command, TradingCommand::QueryAccount(_))
+            && matches!(
+                cache.instrument(&command.instrument_id()),
+                Some(InstrumentAny::Bond(_))
+            );
+
         match command {
+            TradingCommand::SubmitOrder(cmd) if bond => {
+                check_order(cmd.client_order_id, cmd.client_id)?;
+            }
+            TradingCommand::SubmitOrderList(cmd) if bond => {
+                for &id in &cmd.order_list.client_order_ids {
+                    check_order(id, cmd.client_id)?;
+                }
+            }
             TradingCommand::ModifyOrder(cmd) => check_order(cmd.client_order_id, None)?,
             TradingCommand::CancelOrder(cmd) => check_order(cmd.client_order_id, None)?,
             TradingCommand::QueryOrder(cmd) => check_order(cmd.client_order_id, None)?,
@@ -5641,6 +5657,17 @@ impl ExecutionEngine {
                 }
             }
             _ => {}
+        }
+
+        if bond
+            && let Some(client) = selected
+            && let Some(account) = cache.reported_bond_account(&client)
+        {
+            anyhow::ensure!(
+                cache.account_id_for_client(&client) == Some(account),
+                "reported bond execution account changed for {client}"
+            );
+            retained = true;
         }
         Ok(selected.filter(|_| retained))
     }

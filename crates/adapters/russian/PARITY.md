@@ -2373,9 +2373,18 @@ Broker execution and process restart of this specific cycle remain unverified.
 ### Broker-reported bond orders
 
 The execution client lists each tradable issue through
-`reported_bond_instruments`. LiveNode registers RiskEngine submission and replacement
-routes per issue. Clients without a replacement quote refuse the change. Clients implementing the original single-issue method inherit a
-one-element list. ExecutionEngine checks settlement ownership by account and
+`reported_bond_instruments`. LiveNode registers the full set of RiskEngine
+routes for each client together. Different accounts may trade the same
+issue. RiskEngine binds submissions, lists and changes to the execution
+client recorded for each cached order before checking stream readiness
+or requesting a valuation. A conflicting client, missing owner or group
+spanning clients is rejected. An omitted client ID uses the recorded owner.
+If the owner disconnects and is deregistered before dispatch, ExecutionEngine
+refuses the submission even when a default client is available. Registering
+the same client ID with a different wallet cannot redirect pending bond
+orders. The wallet binding lasts as long as the pricing callbacks.
+Clients without a replacement quote refuse the change. Clients implementing
+the original single-issue method inherit a one-element list. ExecutionEngine checks settlement ownership by account and
 instrument when processing fills or cancellations. The T-Bank production
 client keeps reconciliation coverage for verified bonds outside the current
 order scope.
