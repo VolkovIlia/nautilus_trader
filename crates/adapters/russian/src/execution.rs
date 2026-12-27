@@ -498,7 +498,7 @@ impl SandboxOrderClient {
         self.bonds
             .as_ref()
             .context("missing production bond reference service")?
-            .current(id, at, command_at)
+            .for_order(id, at, command_at)
     }
 
     fn verify_bond_reference(
@@ -1984,6 +1984,7 @@ impl SandboxOrderClient {
         let mut active = std::collections::HashSet::new();
         let mut reserved = std::collections::HashMap::<_, i64>::new();
         let mut buys = Vec::new();
+        let mut bond_buys = Vec::new();
         let mut active_cuts = Vec::new();
         // Membership alone is insufficient: an order may execute further
         // without leaving GetOrders. Refresh before and after the wallet cut.
@@ -2035,14 +2036,11 @@ impl SandboxOrderClient {
                     .context("reserved security quantity overflow")?;
             } else {
                 anyhow::ensure!(order.side() == OrderSide::Buy, "unsupported recovery side");
-                let reference;
-                let current = if order.production_bond_nominal().is_some() {
-                    reference = self.bond_reference(order.instrument(), now(), None)?;
-                    &reference
+                if order.production_bond_nominal().is_some() {
+                    bond_buys.push(id);
                 } else {
-                    instrument
-                };
-                buys.push((id, order.remaining_spot_buy_notional(obs, current)?));
+                    buys.push((id, order.remaining_spot_buy_notional(obs, instrument)?));
+                }
             }
         }
         anyhow::ensure!(
@@ -2090,13 +2088,9 @@ impl SandboxOrderClient {
             "active broker inventory changed during recovery"
         );
         self.verify_no_stops().await?;
+        let checked_at = now();
         crate::accounts::verify_recovery_wallet_components(
-            &before,
-            &left,
-            &after,
-            &right,
-            now(),
-            max_age_ns,
+            &before, &left, &after, &right, checked_at, max_age_ns,
         )?;
         self.journal.verify_private_recovery_inventory()?;
         financial_source.verify_inventory(&self.journal, &after, true)?;
@@ -2119,6 +2113,28 @@ impl SandboxOrderClient {
             sum.checked_add(m.amount_nanos)
                 .context("blocked cash overflow")
         })?;
+
+        for id in bond_buys {
+            let references = self
+                .bonds
+                .as_ref()
+                .context("missing production bond reference service")?;
+            let order = self
+                .journal
+                .order(id)
+                .context("missing retained bond buy")?;
+            let observation = self
+                .journal
+                .latest(id)
+                .context("missing retained bond observation")?;
+            let remaining = references.buy_reservation(
+                order,
+                observation,
+                before.positions_window.started_at,
+                checked_at,
+            )?;
+            buys.push((id, remaining));
+        }
 
         if buys.len() > 1 {
             crate::recovery::verify_aggregate_buy_reservation(&buys, blocked)?;

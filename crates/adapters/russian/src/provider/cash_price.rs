@@ -13,7 +13,6 @@ use rust_decimal::Decimal;
 
 use super::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument};
 use crate::{
-    lifecycle::timestamp,
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionOrderPreviewRequest, verify_cash_price,
@@ -135,10 +134,9 @@ fn bond_nominal(
         "cash price requires an explicitly non-indexed nominal"
     );
     let face = item.production_bond_history_nominal()?;
+    item.require_bond_window(at, at)?;
     anyhow::ensure!(
-        timestamp(&row["placementDate"])? <= at
-            && at < timestamp(&row["maturityDate"])?
-            && terms.id == item.terms_id
+        terms.id == item.terms_id
             && terms.money.quotation
                 == (QuoteConvention::CleanPercent {
                     nominal: face,

@@ -490,6 +490,25 @@ fn verify(
 }
 
 impl VerifiedInstrument {
+    // A cash quote or order must remain inside the dated issue's life.
+    // Recovery and cancellation can outlive this interval.
+    pub(crate) fn require_bond_window(
+        &self,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let row = &self.source["instrument"];
+        anyhow::ensure!(
+            self.manifest.family == InstrumentFamily::Bond
+                && row["perpetualFlag"] == false
+                && crate::lifecycle::timestamp(&row["placementDate"])? <= start
+                && start <= end
+                && end < crate::lifecycle::timestamp(&row["maturityDate"])?,
+            "outside dated bond lifetime"
+        );
+        Ok(())
+    }
+
     pub(crate) fn require_derivative_window(&self, at: UnixNanos) -> anyhow::Result<()> {
         if matches!(
             self.manifest.family,

@@ -28,7 +28,7 @@ use nautilus_model::{financial::TermsBook, identifiers::InstrumentId, types::Cur
 use rust_decimal::Decimal;
 
 use crate::{
-    orders::PreparedOrder,
+    orders::{BrokerOrderObservation, PreparedOrder},
     production_cash::ProductionOrderPreview,
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::TBankClient,
@@ -139,7 +139,15 @@ impl BondReferences {
                 "bond reference moved backwards"
             );
 
-            if prior.instrument.bond_accrued()? == accrued {
+            let previous = prior.instrument.observed_at;
+            let unchanged = prior.instrument.bond_accrued()? == accrued;
+            anyhow::ensure!(
+                unchanged || previous < next.observed_at,
+                "conflicting bond interest at the same observation time"
+            );
+            // Equal values on either side of an expired reference do not
+            // establish continuous coverage for an in-flight command.
+            if unchanged && next.observed_at.as_u64() - previous.as_u64() <= self.max_age_ns {
                 changed_at = prior.changed_at;
             }
         }
@@ -153,7 +161,32 @@ impl BondReferences {
         Ok(())
     }
 
-    pub(crate) fn current(
+    pub(crate) fn for_order(
+        &self,
+        id: InstrumentId,
+        at: UnixNanos,
+        command_at: Option<UnixNanos>,
+    ) -> anyhow::Result<VerifiedInstrument> {
+        let instrument = self.current(id, at, command_at)?;
+        instrument.require_bond_window(command_at.unwrap_or(at), at)?;
+        instrument.production_bond_order_nominal()?;
+        Ok(instrument)
+    }
+
+    // Only the remaining quantity is reserved. The reference must cover
+    // both wallet observations, including the operations replay between them.
+    pub(crate) fn buy_reservation(
+        &self,
+        order: &PreparedOrder,
+        observation: &BrokerOrderObservation,
+        start: UnixNanos,
+        end: UnixNanos,
+    ) -> anyhow::Result<i128> {
+        let reference = self.current(order.instrument(), end, Some(start))?;
+        order.remaining_spot_buy_notional(observation, &reference)
+    }
+
+    fn current(
         &self,
         id: InstrumentId,
         at: UnixNanos,
@@ -205,6 +238,110 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn bond_admission_requires_a_continuous_reference_and_live_issue() {
+        let references = BondReferences {
+            rows: Arc::default(),
+            max_age_ns: 10,
+        };
+        let (mut original, _) = crate::orders::tests::bond_fixture();
+        let id = original.manifest.mapping.instrument;
+        original.source["instrument"]["placementDate"] = json!("1970-01-01T00:00:00.000000012Z");
+        original.source["instrument"]["maturityDate"] = json!("1970-01-01T00:00:00.000000030Z");
+        references.update(&original, original.clone()).unwrap();
+        assert!(
+            references
+                .for_order(id, 12.into(), Some(12.into()))
+                .is_err()
+        );
+        original.source["instrument"]["indexedNominalFlag"] = json!(false);
+        references.update(&original, original.clone()).unwrap();
+        assert!(
+            references
+                .for_order(id, 12.into(), Some(11.into()))
+                .is_err()
+        );
+        references
+            .for_order(id, 12.into(), Some(12.into()))
+            .unwrap();
+        let mut next = original.clone();
+        next.observed_at = 21.into();
+        references.update(&original, next.clone()).unwrap();
+        assert!(
+            references
+                .for_order(id, 22.into(), Some(19.into()))
+                .is_err()
+        );
+        references
+            .for_order(id, 29.into(), Some(21.into()))
+            .unwrap();
+        assert!(
+            references
+                .for_order(id, 30.into(), Some(21.into()))
+                .is_err()
+        );
+        assert!(references.for_order(id, 30.into(), None).is_err());
+        references.current(id, 30.into(), None).unwrap();
+        next.source["instrument"]["aciValue"]["units"] = json!("3");
+        assert!(references.update(&original, next).is_err());
+    }
+
+    #[rstest::rstest]
+    fn partial_bond_buy_reservation_requires_stable_accrual_through_wallet_replay() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::OrderSide, identifiers::ClientOrderId};
+
+        let references = BondReferences {
+            rows: Arc::default(),
+            max_age_ns: 10,
+        };
+        let (issue, terms) = crate::orders::tests::bond_fixture();
+        references.update(&issue, issue.clone()).unwrap();
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("BOND-RESERVE"),
+            &issue,
+            &terms,
+            OrderSide::Buy,
+            crate::orders::OrderInstruction::LimitDay,
+            Decimal::from(3),
+            Some(Decimal::from(90)),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(Decimal::from(1000))
+        .unwrap();
+        let partial = BrokerOrderObservation::decode(&order, json!({
+            "orderId":"venue","orderRequestId":order.request_id().to_string(),"instrumentUid":"uid",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"3","lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY",
+            "orderType":"ORDER_TYPE_LIMIT","stages":[
+                {"tradeId":"one","executionTime":"1970-01-01T00:00:00.000000012Z","quantity":"1",
+                 "price":{"currency":"rub","units":"900","nano":0}}
+            ]
+        }), 13.into()).unwrap();
+        let reserve = |start: u64, end: u64| {
+            references.buy_reservation(&order, &partial, start.into(), end.into())
+        };
+        let mut next = issue.clone();
+        next.observed_at = 19.into();
+        references.update(&issue, next.clone()).unwrap();
+        assert_eq!(reserve(14, 21).unwrap(), 1_804_000_000_000);
+        next.observed_at = 22.into();
+        next.source["instrument"]["aciValue"]["units"] = json!("0");
+        references.update(&issue, next.clone()).unwrap();
+        assert!(reserve(14, 23).is_err());
+        assert_eq!(reserve(22, 23).unwrap(), 1_800_000_000_000);
+        next.observed_at = 24.into();
+        next.source["instrument"]["aciValue"]["units"] = json!("2");
+        references.update(&issue, next).unwrap();
+        assert!(reserve(14, 25).is_err());
+        assert_eq!(reserve(24, 34).unwrap(), 1_804_000_000_000);
+        assert!(reserve(24, 35).is_err());
+    }
 
     #[rstest::rstest]
     fn refresh_tracks_accrued_changes_per_issue_and_rejects_stale_terms() {

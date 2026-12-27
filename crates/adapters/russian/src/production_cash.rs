@@ -640,6 +640,7 @@ impl TBankClient {
         )?;
 
         if instrument.manifest.family == InstrumentFamily::Bond {
+            instrument.require_bond_window(started_at, at)?;
             order =
                 order.with_production_bond_nominal(instrument.production_bond_order_nominal()?)?;
         }
@@ -652,17 +653,26 @@ impl TBankClient {
             .production_order_estimate(&order, request.funding, max_lots)
             .await?;
 
-        if instrument.manifest.family == InstrumentFamily::Bond {
-            crate::production_bonds::verify_accrued(instrument, &order, &preview)?;
-        }
-
         if let Some(cut) = &cut {
             verify_cash_coverage(cut, &order, &preview)?;
             self.production_no_orders(account).await?;
         }
+        let bond = instrument.manifest.family == InstrumentFamily::Bond;
+        if bond {
+            crate::production_bonds::verify_accrued(instrument, &order, &preview)?;
+            let refreshed = instrument.refreshed(self, book).await?;
+            crate::production_bonds::verify_accrued(&refreshed, &order, &preview)?;
+        }
+        let end = now();
+        if bond {
+            instrument.require_bond_window(started_at, end)?;
+        }
         anyhow::ensure!(
-            now().as_u64().saturating_sub(started_at.as_u64()) <= max_age_ns,
-            "production order preview exceeded the freshness budget"
+            end.as_u64()
+                .checked_sub(started_at.as_u64())
+                .is_some_and(|age| age <= max_age_ns)
+                && book.resolve(request.instrument_id, end, end)?.id == terms.id,
+            "production order preview exceeded the freshness budget or changed terms"
         );
         Ok(preview)
     }

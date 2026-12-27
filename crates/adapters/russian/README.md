@@ -653,6 +653,18 @@ during the private connection. Missing or stale data and changes in accrued
 interest during admission prevent submission. A purchase estimate must agree
 with the accrued interest for the whole quantity. The remaining reserve after
 a partial fill covers the unfilled quantity at the dirty limit.
+Recovery checks that the same accrued interest remained available from
+the first wallet observation through the final order and balance checks.
+A reset or an expired reference during that interval invalidates the
+comparison even if a later refresh restores the previous amount. Repeat
+reconciliation with fresh observations before relying on the reserve.
+
+New production bond orders and replacements must stay within the issue's
+lifetime from command creation through admission. Placement is inclusive
+and maturity is exclusive. Recovery and cancellation of retained orders
+remain independent of this lifetime check. The funded order preview also
+compares accrued interest before and after the broker price request.
+
 The history cut stores verified coupon postings separately from trades.
 The running node checks for coupon credits and refreshes the reported cash
 balance after verifying the operation history. A calendar entry supplies
