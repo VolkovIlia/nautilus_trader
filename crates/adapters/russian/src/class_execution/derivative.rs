@@ -1951,10 +1951,30 @@ impl TBankProductionExecutionConfig {
                     .production_inventory
                     .as_deref()
                     .context("missing production derivative inventory")?;
-                client.require_quiet_derivative_account(account).await?;
+                after.verify_convergence(current, clock(), self.max_age_ns, self.max_age_ns)?;
                 plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
+                plan.confirm_prices(
+                    &client,
+                    batch,
+                    scope.instruments(),
+                    &scope.book,
+                    &mut previews,
+                    (account, self.max_age_ns),
+                )
+                .await?;
+                let priced_at = clock();
+                let final_inventory = client
+                    .account_observation(account, scope.instruments())
+                    .await?;
+                let withdrawal = client.account_withdrawal(account).await?;
+                client.require_quiet_derivative_account(account).await?;
                 let statuses = plan
-                    .confirm_statuses(&client, scope.instruments(), &scope.book, cut.at)
+                    .confirm_statuses(
+                        &client,
+                        scope.instruments(),
+                        &scope.book,
+                        withdrawal.window.received_at,
+                    )
                     .await?;
                 let access = client.account_access(account).await?;
                 let end = clock();
@@ -1966,7 +1986,24 @@ impl TBankProductionExecutionConfig {
                             .is_some_and(|age| age <= self.max_age_ns),
                     "stale derivative profile preview"
                 );
-                after.verify_convergence(current, end, self.max_age_ns, self.max_age_ns)?;
+                current.verify_convergence(
+                    &final_inventory,
+                    end,
+                    self.max_age_ns,
+                    self.max_age_ns,
+                )?;
+                let balance = final_inventory.derivative_balance(
+                    scope.instruments(),
+                    &withdrawal,
+                    end,
+                    self.max_age_ns,
+                )?;
+                anyhow::ensure!(
+                    cut.at <= priced_at
+                        && priced_at <= final_inventory.positions_window.started_at
+                        && cut.balances.as_slice() == [balance],
+                    "derivative wallet or chronology changed after repricing"
+                );
 
                 for preview in &mut previews {
                     let status = statuses
@@ -1986,7 +2023,7 @@ impl TBankProductionExecutionConfig {
                 }
                 risk.check_portfolio(
                     scope.instruments(),
-                    &[&before, &after, current],
+                    &[&before, &after, current, &final_inventory],
                     plan.projections(),
                     history.transfers.as_deref(),
                     fees,

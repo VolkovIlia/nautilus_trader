@@ -6465,8 +6465,12 @@ limit price, commission and debit separately, including when purchases of
 different contracts alternate. IOC and tuple-based estimates require
 distinct contracts.
 
-The production estimate uses
-the observer journal and grants no trading authority. Neither call
+The production execution configuration prices every limit again after
+reconciling the observer journal. Each commission and required debit must
+match exactly. The lower of the two broker capacities at each price must
+cover all planned lots on that contract. A final account and withdrawal
+check confirms the wallet and collateral. The daily loss check includes
+the last portfolio valuation. An estimate grants no trading authority. Neither call
 reserves order IDs or sends orders. Sandbox reconciliation can append
 verified evidence for earlier fills. Check each estimate's
 `exchange_limit_orders` flag separately. The broker may price an order

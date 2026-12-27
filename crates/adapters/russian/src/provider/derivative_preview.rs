@@ -100,6 +100,27 @@ impl PreviewPosition {
         Ok(())
     }
 
+    // A lower capacity at any one price must still cover every purchase
+    // of this contract. Never credit an increase during reconciliation.
+    fn confirm_quote(
+        &self,
+        preview: &mut DerivativeOrderPreview,
+        capacity: i64,
+        required: Money,
+        fee: Money,
+    ) -> anyhow::Result<()> {
+        let limit = preview.max_lots.min(capacity);
+        anyhow::ensure!(
+            self.lots > 0
+                && self.lots <= limit
+                && preview.required_cash == required
+                && preview.commission == fee,
+            "derivative capacity, debit or commission changed during reconciliation"
+        );
+        preview.max_lots = limit;
+        Ok(())
+    }
+
     fn extend(
         &mut self,
         held: i64,
@@ -158,6 +179,56 @@ impl PreviewPlan {
         self.positions
             .iter()
             .map(|(&id, row)| (id, row.held, row.projected))
+    }
+
+    // The operation history can take longer to read than the original
+    // quotes. Rebuild every limit with the refreshed contract and the
+    // actual holding, never the projected result of a previous leg.
+    pub(crate) async fn confirm_prices(
+        &self,
+        client: &TBankClient,
+        batch: &DerivativeBatch<'_>,
+        listings: &[VerifiedInstrument],
+        book: &TermsBook,
+        previews: &mut [DerivativeOrderPreview],
+        (account, max_age_ns): (&str, u64),
+    ) -> anyhow::Result<()> {
+        let account_id = client.scoped_account(account)?;
+        anyhow::ensure!(
+            previews.len() == batch.requests.len(),
+            "incomplete derivative estimates"
+        );
+
+        for (index, preview) in previews.iter_mut().enumerate() {
+            let id = preview.instrument_id;
+            let position = self
+                .positions
+                .get(&id)
+                .context("missing derivative projection")?;
+            let item = listings
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == id)
+                .context("missing derivative preview listing")?;
+            let at = get_atomic_clock_realtime().get_time_ns();
+            item.require_derivative_window(at)?;
+            position.verify_permissions(item)?;
+            let terms = book.resolve(id, at, at)?;
+            let order =
+                batch.prepare(index, account, item, terms, position.held, (at, max_age_ns))?;
+            anyhow::ensure!(
+                preview.account_id == account_id
+                    && order.side() == preview.side
+                    && order.lots() == preview.lots,
+                "derivative preview order changed"
+            );
+            let capacity = priced_capacity(client, &order, terms).await?;
+            let increasing = position.projected.unsigned_abs() > position.held.unsigned_abs();
+            let (required, fee) = client
+                .derivative_cost(item, terms, &order, increasing)
+                .await?;
+            position.confirm_quote(preview, capacity, required, fee)?;
+        }
+        Ok(())
     }
 
     // Exchange status does not carry the directional permissions from
@@ -821,6 +892,64 @@ impl TBankClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[rstest::rstest]
+    #[case::purchase(0, 10, 20)]
+    #[case::cover(-30, -20, -10)]
+    #[case::sale(30, 20, 10)]
+    fn derivative_preview_confirms_each_quote_against_aggregate_lots(
+        #[case] held: i64,
+        #[case] first: i64,
+        #[case] next: i64,
+    ) {
+        let mut position = PreviewPosition::new(held);
+        let lots = if held == 0 { 1 } else { 2 };
+        if held == 0 {
+            position.extend(held, first, 1, 4).unwrap();
+        }
+        let (prior, projected) = position
+            .extend(held, if held == 0 { first } else { next }, lots, 4)
+            .unwrap();
+        assert_eq!(projected, next);
+        let cost = Money::from("1.01 RUB");
+        let fee = Money::from("0.01 RUB");
+        let mut row = DerivativeOrderPreview {
+            account_id: crate::tbank::Environment::Production
+                .account_id("account")
+                .unwrap(),
+            instrument_id: InstrumentId::from("CONTRACT.MOEX"),
+            side: if next > held {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            },
+            lots,
+            max_lots: 4,
+            position_units: prior,
+            projected_units: projected,
+            required_cash: cost,
+            remaining_cash: Money::from("10 RUB"),
+            commission: fee,
+            exchange_limit_orders: true,
+            observed_at: 20.into(),
+        };
+
+        for (limit, debit, commission) in [
+            (1, cost, fee),
+            (2, Money::from("1.02 RUB"), fee),
+            (2, cost, Money::from("0.02 RUB")),
+        ] {
+            assert!(
+                position
+                    .confirm_quote(&mut row, limit, debit, commission)
+                    .is_err()
+            );
+            assert_eq!(row.max_lots, 4);
+        }
+        position.confirm_quote(&mut row, 2, cost, fee).unwrap();
+        position.confirm_quote(&mut row, 5, cost, fee).unwrap();
+        assert_eq!(row.max_lots, 2);
+    }
 
     #[rstest::rstest]
     fn interleaved_day_preview_binds_status_and_position_to_each_contract() {
