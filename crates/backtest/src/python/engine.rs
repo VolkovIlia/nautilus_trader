@@ -2758,6 +2758,9 @@ def check_mixed_portfolio(portfolio):
     assert clean_value.as_decimal() == marks[1] - 5
     assert accrued.as_decimal() == 5
     assert portfolio.bond_mark_values(other_account) is None
+    assert portfolio.bond_mark_values(mixed_account, instrument_id=instruments[1]) == (clean_value, accrued)
+    assert portfolio.bond_mark_values(mixed_account, instruments[0]) is None
+    assert portfolio.bond_mark_values(other_account, instruments[1]) is None
     equity = portfolio.equity(venue=mixed_venue)
     assert equity == portfolio.equity(account_id=mixed_account)
     assert equity[reporting_currency].as_decimal() * 10**9 == int(expected_equity)
@@ -2859,6 +2862,16 @@ strategy = MixedStrategy(type("Cfg", (), {"strategy_id": "PY-MIX-001"})())
             assert_eq!(
                 final_sample["instrument_values"]["FUT.MOEX"]["realized_nanos"],
                 "99000000000"
+            );
+            let issue = &final_sample["instrument_values"]["BOND.MOEX"];
+            assert_eq!(issue["settled_bond_clean_nanos"], clean);
+            assert_eq!(issue["settled_bond_accrued_nanos"], "5000000000");
+            assert_eq!(issue["pending_bond_clean_nanos"], "0");
+            assert_eq!(issue["pending_bond_accrued_nanos"], "0");
+            assert!(
+                final_sample["instrument_values"]["FUT.MOEX"]
+                    .get("settled_bond_clean_nanos")
+                    .is_none()
             );
             let mut sample = engine.0.mixed_run_reports().remove(0).samples.remove(1);
             let mut legacy = serde_json::to_value(&sample).unwrap();

@@ -52,7 +52,7 @@ class Portfolio:
         target_currency: model.Currency | None = None,
     ) -> dict | None: ...
     def bond_mark_values(
-        self, account_id: model.AccountId
+        self, account_id: model.AccountId, instrument_id: model.InstrumentId | None = None
     ) -> tuple[model.Money, model.Money] | None: ...
     def mark_values(
         self, venue: model.Venue | None = None, account_id: model.AccountId | None = None

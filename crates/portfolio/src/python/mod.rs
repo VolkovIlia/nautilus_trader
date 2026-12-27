@@ -345,9 +345,18 @@ impl PyPortfolio {
     }
 
     /// Return clean bond value and accrued interest, or None without a complete valuation.
-    #[pyo3(name = "bond_mark_values")]
-    fn py_bond_mark_values(&self, account_id: AccountId) -> Option<(Money, Money)> {
-        self.0.borrow().bond_mark_values(&account_id)
+    /// Supply an instrument ID for one issue, including signed unsettled trades.
+    #[pyo3(name = "bond_mark_values", signature = (account_id, instrument_id=None))]
+    fn py_bond_mark_values(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+    ) -> Option<(Money, Money)> {
+        let portfolio = self.0.borrow();
+        match instrument_id {
+            Some(id) => portfolio.bond_mark_values_for_instrument(&account_id, &id),
+            None => portfolio.bond_mark_values(&account_id),
+        }
     }
 
     #[pyo3(name = "mark_values", signature = (venue=None, account_id=None))]

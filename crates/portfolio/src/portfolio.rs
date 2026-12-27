@@ -108,6 +108,8 @@ struct PortfolioState {
     calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
     dated_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
     calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
+    isolated_bond_values:
+        AHashMap<AccountId, BTreeMap<InstrumentId, crate::mixed::MixedBondValues>>,
     dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
     mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
@@ -378,6 +380,7 @@ impl PortfolioState {
             calculated_transfers: BTreeMap::new(),
             dated_transfers: AHashMap::new(),
             calculated_dividends: AHashMap::new(),
+            isolated_bond_values: AHashMap::new(),
             dated_bond_values: AHashMap::new(),
             mixed_instrument_values: AHashMap::new(),
             dated_futures_observation_accounts: AHashMap::new(),
@@ -423,6 +426,7 @@ impl PortfolioState {
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
         self.mixed_instrument_values.clear();
+        self.isolated_bond_values.clear();
         self.dated_bond_values.clear();
         self.dated_snapshot_revisions.clear();
         // Explicit account registration is configuration retained across backtest resets.
@@ -1091,6 +1095,14 @@ impl Portfolio {
         state
             .dated_bond_values
             .insert(account_id, (exact.currency, exact.bond_values));
+        state.isolated_bond_values.insert(
+            account_id,
+            exact
+                .exposures
+                .iter()
+                .map(|entry| (entry.instrument, entry.bond_values))
+                .collect(),
+        );
         drop(state);
         drop(account);
         drop(cache);
@@ -1836,34 +1848,59 @@ impl Portfolio {
     /// for the whole account, including legacy marks without a breakdown.
     #[must_use]
     pub fn bond_mark_values(&self, account_id: &AccountId) -> Option<(Money, Money)> {
+        self.bond_marks(*account_id, None)
+    }
+
+    /// Return clean value and accrued interest for one issue in a complete account mark.
+    /// Legacy snapshots without issue attribution and unknown issues return `None`.
+    #[must_use]
+    pub fn bond_mark_values_for_instrument(
+        &self,
+        account_id: &AccountId,
+        instrument_id: &InstrumentId,
+    ) -> Option<(Money, Money)> {
+        self.bond_marks(*account_id, Some(instrument_id))
+    }
+
+    fn bond_marks(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<&InstrumentId>,
+    ) -> Option<(Money, Money)> {
         let now = self.clock.borrow().timestamp_ns();
         let state = self.inner.borrow();
-        let (currency, clean, accrued) = if state.bond_snapshot_accounts.contains(account_id)
-            || state.mixed_snapshot_accounts.contains(account_id)
+        let (currency, clean, accrued) = if state.bond_snapshot_accounts.contains(&account_id)
+            || state.mixed_snapshot_accounts.contains(&account_id)
         {
-            let snapshot = state.current_dated_snapshot(*account_id, now)?;
+            let snapshot = state.current_dated_snapshot(account_id, now)?;
 
             if snapshot.is_stale {
                 return None;
             }
-            let &(currency, marks) = state.dated_bond_values.get(account_id)?;
-            (
-                currency,
-                marks
-                    .settled_clean_nanos
-                    .checked_add(marks.pending_clean_nanos)?,
-                marks
-                    .settled_accrued_nanos
-                    .checked_add(marks.pending_accrued_nanos)?,
-            )
+            let &(currency, total) = state.dated_bond_values.get(&account_id)?;
+            let marks = match instrument_id {
+                None => total,
+                Some(id) if state.bond_snapshot_accounts.contains(&account_id) => {
+                    *state.isolated_bond_values.get(&account_id)?.get(id)?
+                }
+                Some(id) => {
+                    state
+                        .mixed_instrument_values
+                        .get(&account_id)?
+                        .get(id)?
+                        .bond_values?
+                }
+            };
+            let (clean, accrued) = marks.net()?;
+            (currency, clean, accrued)
         } else {
             let cache = self.cache.borrow();
-            let account = cache.account(account_id)?;
+            let account = cache.account(&account_id)?;
             let event = account.events_ref().last()?;
 
             if account.calculated_account_state()
                 || !event.is_reported
-                || event.account_id != *account_id
+                || event.account_id != account_id
             {
                 return None;
             }
@@ -1874,10 +1911,11 @@ impl Portfolio {
             };
             let mut seen = AHashSet::new();
             let currency = event.base_currency?;
+            let mut selected = None;
             let mut clean = 0_i128;
             let mut accrued = 0_i128;
 
-            for position in cache.positions(None, None, None, Some(account_id), None) {
+            for position in cache.positions(None, None, None, Some(&account_id), None) {
                 if position.instrument_class != InstrumentClass::Bond {
                     continue;
                 }
@@ -1887,14 +1925,22 @@ impl Portfolio {
                     return None;
                 }
                 let interest = row.accrued_mark?;
-                clean = clean.checked_add(row.dirty_mark?.checked_sub(interest)?)?;
+                let principal = row.dirty_mark?.checked_sub(interest)?;
+                if instrument_id == Some(&row.instrument) {
+                    selected = Some((currency, principal, interest));
+                }
+                clean = clean.checked_add(principal)?;
                 accrued = accrued.checked_add(interest)?;
             }
 
             if seen.is_empty() || seen.len() != expected {
                 return None;
             }
-            (currency, clean, accrued)
+
+            match instrument_id {
+                Some(_) => selected?,
+                None => (currency, clean, accrued),
+            }
         };
         let money = |nanos| {
             Money::from_decimal_exact(Decimal::try_from_i128_with_scale(nanos, 9).ok()?, currency)
@@ -7060,8 +7106,17 @@ mod tests {
             portfolio.bond_mark_values(&account_id),
             Some((Money::from("2376 RUB"), Money::from("5.94 RUB")))
         );
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&account_id, &instrument),
+            portfolio.bond_mark_values(&account_id)
+        );
         clock.borrow_mut().set_time(31.into());
         assert_eq!(portfolio.bond_mark_values(&account_id), None);
+        assert!(
+            portfolio
+                .bond_mark_values_for_instrument(&account_id, &instrument)
+                .is_none()
+        );
         assert!(portfolio.unrealized_pnl(&instrument).is_none());
         assert!(
             portfolio
@@ -7524,6 +7579,10 @@ mod tests {
             portfolio.bond_mark_values(&account_id),
             Some((Money::from("1600 RUB"), Money::from("30 RUB")))
         );
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&account_id, &instrument),
+            portfolio.bond_mark_values(&account_id)
+        );
         assert_eq!(portfolio.snapshots(&account_id).len(), 2);
         assert_eq!(
             portfolio.build_snapshot(&account_id).unwrap().total_equity,
@@ -7938,6 +7997,7 @@ mod tests {
         );
         let mut event = mk_snapshot(0);
         let id = AccountId::from("MOEX-001");
+        let instrument = InstrumentId::from("OFZ.MOEX");
         event.account_id = id;
         event.account_type = AccountType::Margin;
         event.total_equity = vec![Money::from("100 RUB")];
@@ -7966,6 +8026,27 @@ mod tests {
             portfolio.bond_mark_values(&id),
             Some((Money::from("40 RUB"), Money::from("1 RUB")))
         );
+        assert!(
+            portfolio
+                .bond_mark_values_for_instrument(&id, &instrument)
+                .is_none()
+        );
+        {
+            let mut state = portfolio.inner.borrow_mut();
+            let values = state.dated_bond_values[&id].1;
+            state.mixed_instrument_values.entry(id).or_default().insert(
+                instrument,
+                MixedInstrumentValue {
+                    signed_notional_nanos: 41_000_000_000,
+                    bond_values: Some(values),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&id, &instrument),
+            portfolio.bond_mark_values(&id)
+        );
         assert!(portfolio.build_snapshot(&id).is_some());
         assert_eq!(
             portfolio.equity(&id.get_issuer(), None)[&Currency::RUB()],
@@ -7977,6 +8058,11 @@ mod tests {
             .mixed_position_revisions
             .insert(id, ("dataset".into(), 2));
         assert_eq!(portfolio.bond_mark_values(&id), None);
+        assert!(
+            portfolio
+                .bond_mark_values_for_instrument(&id, &instrument)
+                .is_none()
+        );
         assert!(portfolio.build_snapshot(&id).is_none());
         assert!(portfolio.equity(&id.get_issuer(), None).is_empty());
         assert_eq!(portfolio.snapshots(&id).len(), 1);

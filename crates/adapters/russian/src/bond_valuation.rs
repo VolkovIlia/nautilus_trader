@@ -805,6 +805,22 @@ mod tests {
                 Money::from_str_exact("9.000000001 RUB").unwrap()
             ))
         );
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&account, &a),
+            priced.then(|| (
+                Money::from("500 RUB"),
+                Money::from_str_exact("4.000000001 RUB").unwrap()
+            ))
+        );
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&account, &b),
+            priced.then(|| (Money::from("511 RUB"), Money::from("5 RUB")))
+        );
+        assert!(
+            portfolio
+                .bond_mark_values_for_instrument(&account, &InstrumentId::from("C.MOEX"))
+                .is_none()
+        );
         let snapshot = portfolio.build_snapshot(&account).unwrap();
         assert_eq!(snapshot.is_stale, !priced);
         assert_eq!(snapshot.realized_pnls, vec![Money::from("8 RUB")]);

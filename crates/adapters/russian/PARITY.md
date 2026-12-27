@@ -1897,6 +1897,16 @@ includes signed pending trades at a current simulation sample. A stale
 sample, a subsequent fill or a legacy sample without components makes
 the breakdown unavailable. Broker accounts require a reconciled position
 and a current mark for every bond. Amounts retain sub-kopeck precision.
+
+For one issue, use `self.portfolio.bond_mark_values(account_id, instrument_id)`
+in Python or `Portfolio::bond_mark_values_for_instrument` in Rust. This reads
+the same account observation, without requesting a new broker price. The
+instrument filter still requires complete account evidence. Unknown issues
+and older snapshots without instrument attribution return `None`. Mixed
+reports retain the settled and signed pending clean and accrued components
+in each marked bond's `instrument_values` row. A detached coupon receivable
+remains separate from accrued interest.
+
 `equity`
 includes the financial result of futures without adding their notional.
 The report stores `instrument_values` as decimal strings in RUB nanounits.

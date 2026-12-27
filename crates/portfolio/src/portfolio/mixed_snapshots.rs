@@ -167,8 +167,12 @@ fn snapshot(
             && sample.bond_values_reconcile()
             && sample.pnls_reconcile()
             && sample.instrument_values.as_ref().is_none_or(|rows| {
-                rows.keys()
-                    .all(|id| id.venue == sample.account.get_issuer())
+                rows.iter().all(|(id, row)| {
+                    id.venue == sample.account.get_issuer()
+                        && (row.bond_values.is_none() || marks.iter().any(|mark| {
+                            matches!(mark, MixedMark::Bond(m) if m.quote.instrument == *id)
+                        }))
+                })
             }),
         "invalid mixed snapshot currency, bond values or PnL"
     );

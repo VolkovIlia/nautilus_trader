@@ -54,10 +54,37 @@ pub struct MixedBondValues {
     pub pending_accrued_nanos: i128,
 }
 
+impl MixedBondValues {
+    pub(crate) fn net(self) -> Option<(i128, i128)> {
+        Some((
+            self.settled_clean_nanos
+                .checked_add(self.pending_clean_nanos)?,
+            self.settled_accrued_nanos
+                .checked_add(self.pending_accrued_nanos)?,
+        ))
+    }
+
+    pub(crate) fn accumulate(&mut self, values: Self) -> anyhow::Result<()> {
+        add(&mut self.settled_clean_nanos, values.settled_clean_nanos)?;
+        add(
+            &mut self.settled_accrued_nanos,
+            values.settled_accrued_nanos,
+        )?;
+        add(&mut self.pending_clean_nanos, values.pending_clean_nanos)?;
+        add(
+            &mut self.pending_accrued_nanos,
+            values.pending_accrued_nanos,
+        )
+    }
+}
+
 /// Trade-date exposure and cumulative PnL across cycles, in reporting-currency nanounits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MixedInstrumentValue {
+    /// Present only for valued bonds in samples with issue-level attribution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_values: Option<MixedBondValues>,
     /// Signed mark value, including dirty bond value and derivative notional.
     pub signed_notional_nanos: i128,
     pub realized_nanos: i128,
@@ -123,6 +150,29 @@ impl MixedAccountSnapshot {
     /// Check the marked dirty totals when the checkpoint provides their components.
     #[must_use]
     pub fn bond_values_reconcile(&self) -> bool {
+        if let Some(rows) = &self.instrument_values {
+            let mut total = MixedBondValues::default();
+            let mut attributed = false;
+
+            for row in rows.values() {
+                if let Some(values) = row.bond_values {
+                    attributed = true;
+
+                    if values
+                        .net()
+                        .and_then(|(clean, accrued)| clean.checked_add(accrued))
+                        != Some(row.signed_notional_nanos)
+                        || total.accumulate(values).is_err()
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            if attributed && self.bond_values != Some(total) {
+                return false;
+            }
+        }
         self.bond_values.is_none_or(|values| {
             values
                 .settled_clean_nanos
@@ -350,7 +400,6 @@ pub fn value_account_with_inventory(
         .into_values()
         .filter(|reserve| reserve.amount_nanos != 0)
         .collect();
-    let mut bonds = MixedBondValues::default();
     let mut out = MixedAccountSnapshot {
         bond_values: None,
         account,
@@ -405,6 +454,7 @@ pub fn value_account_with_inventory(
                 let value = m
                     .bond
                     .consideration(book, &m.quote, qty, QuantityUnit::Native)?;
+                let bonds = contribution.bond_values.get_or_insert_default();
                 add(
                     &mut bonds.settled_clean_nanos,
                     exact(value.clean, currency)?,
@@ -495,6 +545,8 @@ pub fn value_account_with_inventory(
                 sub(0, value)
             }
         };
+        let contribution = pnls.entry(fill.quote.instrument).or_default();
+        let bonds = contribution.bond_values.get_or_insert_default();
         add(
             &mut bonds.pending_clean_nanos,
             signed_value(mark_value.clean)?,
@@ -503,7 +555,6 @@ pub fn value_account_with_inventory(
             &mut bonds.pending_accrued_nanos,
             signed_value(mark_value.accrued)?,
         )?;
-        let contribution = pnls.entry(fill.quote.instrument).or_default();
         let signed = signed_value(mark_value.dirty()?)?;
         let consideration = exact(
             fill.quote
@@ -569,6 +620,10 @@ pub fn value_account_with_inventory(
     let totals = pnl_totals(&pnls, out.corporate_losses_nanos)?;
     out.realized_nanos = totals.realized_nanos;
     out.unrealized_nanos = totals.unrealized_nanos;
+    let mut bonds = MixedBondValues::default();
+    for values in pnls.values().filter_map(|row| row.bond_values) {
+        bonds.accumulate(values)?;
+    }
     out.instrument_values = Some(pnls);
     let mut fx_flows: Vec<_> = projection.fx_cash_flows().collect();
     fx_flows.sort_unstable_by(|a, b| a.currency.code.as_str().cmp(b.currency.code.as_str()));
@@ -1018,6 +1073,31 @@ mod tests {
             0,
         )
         .unwrap();
+        assert!(marked.bond_values_reconcile());
+        assert_eq!(
+            marked.instrument_values.as_ref().unwrap()[&bond].bond_values,
+            marked.bond_values
+        );
+        let mut changed = marked.clone();
+        let row = changed
+            .instrument_values
+            .as_mut()
+            .unwrap()
+            .get_mut(&bond)
+            .unwrap();
+        let components = row.bond_values.as_mut().unwrap();
+        components.pending_clean_nanos += 1;
+        components.pending_accrued_nanos -= 1;
+        assert!(!changed.bond_values_reconcile());
+        let mut legacy = marked.clone();
+        legacy
+            .instrument_values
+            .as_mut()
+            .unwrap()
+            .get_mut(&bond)
+            .unwrap()
+            .bond_values = None;
+        assert!(legacy.bond_values_reconcile());
         let components = marked.bond_values.unwrap();
         assert_eq!(
             components.pending_clean_nanos,
@@ -1133,6 +1213,8 @@ mod tests {
         assert_eq!(settled.equity_nanos, before.equity_nanos);
         assert_eq!(settled.pending_bond_cash_nanos, 0);
         let at_settlement = &settled.instrument_values.as_ref().unwrap()[&bond];
+        assert_eq!(at_settlement.bond_values, settled.bond_values);
+        assert!(settled.bond_values_reconcile());
         assert_eq!(
             at_settlement.realized_nanos + at_settlement.unrealized_nanos,
             at_trade.realized_nanos + at_trade.unrealized_nanos

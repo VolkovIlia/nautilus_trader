@@ -40,6 +40,8 @@ pub struct BondMark {
 /// Exact per-instrument values; unsettled trades are separate from title.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BondExposure {
+    /// Components of the settled and unsettled marks for this issue.
+    pub bond_values: crate::mixed::MixedBondValues,
     pub instrument: InstrumentId,
     pub settled_quantity: Decimal,
     pub unsettled_delta: Decimal,
@@ -89,6 +91,7 @@ fn exact(value: ExactMoney, currency: Currency) -> anyhow::Result<i128> {
 }
 fn exposure(id: InstrumentId) -> BondExposure {
     BondExposure {
+        bond_values: crate::mixed::MixedBondValues::default(),
         instrument: id,
         settled_quantity: Decimal::ZERO,
         unsettled_delta: Decimal::ZERO,
@@ -156,7 +159,6 @@ pub fn value_account(
         );
     }
     let mut values = BTreeMap::new();
-    let mut bond_values = crate::mixed::MixedBondValues::default();
     let mut used = HashSet::new();
 
     for (position_id, position) in projection.positions() {
@@ -175,12 +177,12 @@ pub fn value_account(
             .bond
             .consideration(book, &mark.quote, qty, QuantityUnit::Native)?;
         let value = exact(amounts.dirty()?, currency)?;
-        bond_values.settled_clean_nanos = add(
-            bond_values.settled_clean_nanos,
+        entry.bond_values.settled_clean_nanos = add(
+            entry.bond_values.settled_clean_nanos,
             exact(amounts.clean, currency)?,
         )?;
-        bond_values.settled_accrued_nanos = add(
-            bond_values.settled_accrued_nanos,
+        entry.bond_values.settled_accrued_nanos = add(
+            entry.bond_values.settled_accrued_nanos,
             exact(amounts.accrued, currency)?,
         )?;
         entry.settled_quantity = entry
@@ -218,10 +220,14 @@ pub fn value_account(
             }
         };
         let marked = signed(amounts.dirty()?)?;
-        bond_values.pending_clean_nanos =
-            add(bond_values.pending_clean_nanos, signed(amounts.clean)?)?;
-        bond_values.pending_accrued_nanos =
-            add(bond_values.pending_accrued_nanos, signed(amounts.accrued)?)?;
+        entry.bond_values.pending_clean_nanos = add(
+            entry.bond_values.pending_clean_nanos,
+            signed(amounts.clean)?,
+        )?;
+        entry.bond_values.pending_accrued_nanos = add(
+            entry.bond_values.pending_accrued_nanos,
+            signed(amounts.accrued)?,
+        )?;
         let consideration = exact(
             pending
                 .quote
@@ -265,7 +271,9 @@ pub fn value_account(
     let mut realized = coupon_realized;
     let mut unrealized = coupon_unrealized;
 
+    let mut bond_values = crate::mixed::MixedBondValues::default();
     for entry in values.values() {
+        bond_values.accumulate(entry.bond_values)?;
         equity = add(
             equity,
             add(

@@ -2836,7 +2836,17 @@ impl DatedMixedModule {
                 computed.bond_values = None;
             }
 
-            if last.instrument_values.is_none() {
+            if let Some(rows) = &last.instrument_values {
+                // Older instrument rows predate the clean/accrued split. Compare
+                // every supplied component if even one issue has attribution.
+                if rows.values().all(|row| row.bond_values.is_none())
+                    && let Some(values) = &mut computed.instrument_values
+                {
+                    for row in values.values_mut() {
+                        row.bond_values = None;
+                    }
+                }
+            } else {
                 computed.instrument_values = None;
             }
             anyhow::ensure!(
