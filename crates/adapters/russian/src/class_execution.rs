@@ -1027,7 +1027,15 @@ fn delivery_sale_entry(
                     && reserved >= Decimal::ZERO),
         "delivery sale requires an owned netting position"
     );
-    class_position_entry(order, cache, client, account, target).map(Some)
+    class_position_entry(
+        order,
+        cache,
+        client,
+        account,
+        target,
+        order.quantity().as_decimal(),
+    )
+    .map(Some)
 }
 
 fn class_reduction_entry(
@@ -1038,7 +1046,14 @@ fn class_reduction_entry(
     target: PositionId,
 ) -> anyhow::Result<OrderAny> {
     anyhow::ensure!(cached.is_reduce_only(), "expected reduce-only class order");
-    class_position_entry(cached, cache, client, account, target)
+    class_position_entry(
+        cached,
+        cache,
+        client,
+        account,
+        target,
+        cached.quantity().as_decimal(),
+    )
 }
 
 fn class_position_entry(
@@ -1047,6 +1062,7 @@ fn class_position_entry(
     client: ClientId,
     account: AccountId,
     target: PositionId,
+    required: Decimal,
 ) -> anyhow::Result<OrderAny> {
     let position = cache.position(&target).context("class target missing")?;
     let entry = cache.try_order_owned(&position.opening_order_id)?;
@@ -1061,7 +1077,8 @@ fn class_position_entry(
             && position.strategy_id == cached.strategy_id()
             && position.account_id == account
             && position.instrument_id == cached.instrument_id()
-            && position.quantity >= cached.quantity()
+            && required > Decimal::ZERO
+            && position.quantity.as_decimal() >= required
             && entry.is_closed()
             && entry.order_side() != cached.order_side()
             && entry.account_id() == Some(account)
@@ -1426,6 +1443,59 @@ fn scoped_units(
     Ok(balance.total.as_decimal())
 }
 
+// Run after execution recovery. Before replay, the position can still
+// include units already closed by a broker fill.
+fn verify_resting_derivative_exits(
+    cache: &Cache,
+    client: ClientId,
+    account: AccountId,
+    reports: &[OrderStatusReport],
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<()> {
+    let mut reserved = HashMap::new();
+
+    for report in reports
+        .iter()
+        .filter(|row| row.reduce_only && row.order_status.is_open())
+    {
+        let id = report
+            .client_order_id
+            .context("missing working reduction ID")?;
+        let order = cache.try_order_owned(&id)?;
+        let target =
+            nautilus_common::cache::netting_position_id(order.instrument_id(), order.strategy_id());
+        anyhow::ensure!(
+            order.is_reduce_only()
+                && cache.client_id(&id) == Some(&client)
+                && cache.position_id(&id) == Some(&target)
+                && order
+                    .position_id()
+                    .is_none_or(|position| position == target)
+                && !order.strategy_id().is_external()
+                && cache.resolve_oms_type(order.strategy_id(), Some(client)) == OmsType::Netting,
+            "working derivative reduction lost its netting route"
+        );
+        // A pending replacement can have a different size in the cache.
+        // Reserve the broker's remaining quantity across all live exits.
+        let leaves = report
+            .quantity
+            .as_decimal()
+            .checked_sub(report.filled_qty.as_decimal())
+            .filter(|value| *value > Decimal::ZERO)
+            .context("invalid working derivative remainder")?;
+        let total = reserved.entry(target).or_insert(Decimal::ZERO);
+        *total = total
+            .checked_add(leaves)
+            .context("derivative exit quantity overflow")?;
+        let entry = class_position_entry(&order, cache, client, account, target, *total)?;
+        verify_class_entry(&entry, reports)?;
+        submission::DerivativeOpening::for_reduction(cache, &entry, order.ts_init())?
+            .context("missing working derivative opening")?
+            .verify(reports, facts)?;
+    }
+    Ok(())
+}
+
 fn native_inventory(
     cache: &CacheView,
     scope: &ClassScope,
@@ -1448,6 +1518,10 @@ fn native_inventory(
             _ => None,
         },
     )?;
+
+    if scope.is_derivative() {
+        verify_resting_derivative_exits(&cache, client, account, &cut.orders, &cut.facts)?;
+    }
 
     if let InventoryCheck::ObserverStartup(reports) = check {
         anyhow::ensure!(

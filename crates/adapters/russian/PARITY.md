@@ -5711,7 +5711,11 @@ dispatch, every opening trade must match the broker report and final
 commission, including fees settled later in the position. Single-contract
 reductions and replacements also verify these trades. A replacement checks
 the opening against the original order creation time so a later position
-under the same ID cannot satisfy the check. The durable
+under the same ID cannot satisfy the check. After execution replay the
+native account check repeats the opening verification for resting exits.
+It sums their unfilled quantities per netting position and rejects a total
+above the remaining holding. Canceled remainders release that capacity.
+The durable
 queue keeps the original target and reduce-only flag. If the
 position expires while waiting, the exit cannot proceed. An unconfirmed
 dispatch stops the queue until reconciliation. The adapter enforces the

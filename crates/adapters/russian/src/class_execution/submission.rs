@@ -1617,6 +1617,148 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::short_future(OrderSide::Buy, false)]
+    #[case::long_future(OrderSide::Sell, false)]
+    #[case::long_option(OrderSide::Sell, true)]
+    fn restored_derivative_exits_share_only_the_remaining_position(
+        #[case] side: OrderSide,
+        #[case] option: bool,
+    ) {
+        use nautilus_model::{enums::LiquiditySide, identifiers::TradeId};
+
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(&mut cache, &instrument, client, account, side, 1);
+        let target = cmd.position_id.unwrap();
+        let opening = DerivativeTarget::resolve(&cache, client, account, &cmd)
+            .unwrap()
+            .opening
+            .unwrap();
+        let fill = &opening.fills[0];
+        let entry = OrderStatusReport::new(
+            account,
+            id,
+            Some(fill.client_order_id),
+            fill.venue_order_id,
+            Some(fill.order_side),
+            OrderType::Limit,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            fill.last_qty,
+            fill.last_qty,
+            10.into(),
+            fill.ts_event,
+            20.into(),
+            None,
+        )
+        .with_price(fill.last_px);
+        let fact = ExecutionFillFact {
+            account_id: account,
+            instrument_id: id,
+            venue_order_id: fill.venue_order_id,
+            trade_id: fill.trade_id,
+            order_side: fill.order_side,
+            last_qty: fill.last_qty,
+            last_px: fill.last_px,
+            commission: FillCommission::Final(fill.commission.unwrap()),
+            liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: Some(fill.client_order_id),
+            venue_position_id: None,
+            ts_event: fill.ts_event,
+            ts_init: 20.into(),
+        };
+        let mut add_exit = |name: &str, at: u64, size: u64| {
+            let venue = VenueOrderId::from(name);
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(id)
+                .client_order_id(ClientOrderId::from(name))
+                .side(side)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(size))
+                .price(Price::from("100.00"))
+                .ts_init(at.into())
+                .reduce_only(true)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(&order, account, venue))
+                .unwrap();
+            cache
+                .add_order(order.clone(), Some(target), Some(client), false)
+                .unwrap();
+            OrderStatusReport::new(
+                account,
+                id,
+                Some(order.client_order_id()),
+                venue,
+                Some(side),
+                OrderType::Limit,
+                TimeInForce::Day,
+                OrderStatus::Accepted,
+                order.quantity(),
+                Quantity::from(0),
+                22.into(),
+                22.into(),
+                23.into(),
+                None,
+            )
+            .with_price(order.price().unwrap())
+            .with_reduce_only(true)
+        };
+        let mut first = add_exit("FIRST", 20, 2);
+        let mut second = add_exit("SECOND", 21, 1);
+        let stale = add_exit("STALE", 13, 1);
+        let verify = |cache: &Cache, exits: &[OrderStatusReport], facts: &[ExecutionFillFact]| {
+            let mut reports = vec![entry.clone()];
+            reports.extend_from_slice(exits);
+            verify_resting_derivative_exits(cache, client, account, &reports, facts)
+        };
+        let facts = std::slice::from_ref(&fact);
+        verify(&cache, std::slice::from_ref(&first), facts).unwrap();
+        assert!(verify(&cache, &[stale], facts).is_err());
+        assert!(verify(&cache, std::slice::from_ref(&first), &[]).is_err());
+        assert!(verify(&cache, &[first.clone(), second.clone()], facts).is_err());
+
+        let order = cache
+            .try_order_owned(&first.client_order_id.unwrap())
+            .unwrap();
+        let event = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::from("CLOSE")),
+            Some(target),
+            order.price(),
+            Some(Quantity::from(1)),
+            None,
+            Some(Money::from("0.01 RUB")),
+            Some(24.into()),
+            Some(account),
+        );
+        cache.update_order(&event).unwrap();
+        let mut position = cache.position(&target).unwrap().clone();
+        position.apply(&event.into());
+        cache.update_position(&position).unwrap();
+        first.order_status = OrderStatus::PartiallyFilled;
+        first.filled_qty = Quantity::from(1);
+        assert!(verify(&cache, &[first.clone(), second.clone()], facts).is_err());
+        second.order_status = OrderStatus::Canceled;
+        verify(&cache, &[first, second], facts).unwrap();
+    }
+
+    #[rstest::rstest]
     fn standalone_derivative_reduction_rejects_reopened_position(
         #[values(false, true)] option: bool,
     ) {
