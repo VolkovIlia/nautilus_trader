@@ -24,6 +24,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::execution::reports::retain_order_status_reports;
 use nautilus_model::{
     enums::{OrderSide, OrderStatus},
+    events::OrderSubmitted,
     financial::TermsBook,
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -1163,6 +1164,46 @@ impl QueueWriter {
     }
 }
 
+/// Native path that produced the initial broker request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmissionSource {
+    /// The journal has no native submission event for this order.
+    Unknown,
+    Direct,
+    OrderEmulator,
+    OrderList,
+    BracketEntry,
+}
+
+/// One original submission and its current journal routing. A retained
+/// event can precede both publication to the engine and the broker RPC.
+#[derive(Clone, Debug)]
+pub struct OrderSubmission {
+    pub client_order_id: ClientOrderId,
+    pub instrument_id: InstrumentId,
+    pub initial_request_id: UUID4,
+    /// Last confirmed revision, or the initial request before any confirmed change.
+    pub request_id: UUID4,
+    /// A prepared replacement whose broker outcome is still unknown.
+    pub pending_replacement_id: Option<UUID4>,
+    pub source: SubmissionSource,
+    pub order_list_id: Option<OrderListId>,
+    pub submitted: Option<OrderSubmitted>,
+}
+
+impl OrderSubmission {
+    /// The original `OrderReleased` event ID only for a local emulator release.
+    #[must_use]
+    pub fn release_id(&self) -> Option<UUID4> {
+        if self.source == SubmissionSource::OrderEmulator {
+            self.submitted?.causation_id
+        } else {
+            None
+        }
+    }
+}
+
 /// Durable intents for one explicit broker scope, locked for the owner's lifetime.
 /// The file must reside in an existing, trusted, private local directory.
 pub struct OrderJournal {
@@ -1757,6 +1798,62 @@ impl OrderJournal {
         Ok(income.dividends.to_vec())
     }
 
+    /// Read one row per local order, including requests without a broker reply.
+    /// Rows follow current request ID order. A queued command without an
+    /// admitted submission and an external opening order have no row.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, the scope differs or replay fails.
+    pub fn read_order_submissions(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+    ) -> anyhow::Result<Vec<OrderSubmission>> {
+        Self::read_scoped(path, account, production_instrument)?.order_submissions()
+    }
+
+    /// Return the original event and current request for each local order.
+    ///
+    /// # Errors
+    /// Returns an error if a retained request cannot be traced to its submission.
+    pub fn order_submissions(&self) -> anyhow::Result<Vec<OrderSubmission>> {
+        self.requests()
+            .into_iter()
+            .map(|id| self.order_submission(id))
+            .collect()
+    }
+
+    fn order_submission(&self, request_id: UUID4) -> anyhow::Result<OrderSubmission> {
+        let initial = self.submission_intent(request_id)?;
+        let (source, order_list_id, submitted) = if let Some(event) = initial.release_submission() {
+            (SubmissionSource::OrderEmulator, None, Some(event))
+        } else if let Some(event) = initial.direct_submission() {
+            (SubmissionSource::Direct, None, Some(event))
+        } else if let Some((list, event)) = initial.list_submission() {
+            (SubmissionSource::OrderList, Some(list), Some(event))
+        } else if let Some(entry) = &initial.bracket_submission {
+            (
+                SubmissionSource::BracketEntry,
+                Some(entry.list),
+                Some(entry.event),
+            )
+        } else {
+            (SubmissionSource::Unknown, None, None)
+        };
+        Ok(OrderSubmission {
+            client_order_id: initial.client_order_id(),
+            instrument_id: initial.instrument(),
+            initial_request_id: initial.request_id(),
+            request_id,
+            pending_replacement_id: self
+                .unconfirmed_replacement
+                .filter(|pending| self.replacement_target(*pending) == Some(request_id)),
+            source,
+            order_list_id,
+            submitted,
+        })
+    }
+
     /// Read validated derivative admission decisions as a JSON array in request ID order.
     /// Includes pending submissions. Older or unprofiled orders have no decision record.
     /// A decision is not evidence that the broker received or executed the order.
@@ -1773,15 +1870,35 @@ impl OrderJournal {
             client_order_id: ClientOrderId,
             instrument_id: InstrumentId,
             side: OrderSide,
+            initial_request_id: UUID4,
+            source: SubmissionSource,
+            release_id: Option<UUID4>,
             admission: &'a DerivativeAdmission,
         }
 
         let journal = Self::read_scoped(path, account, production_instrument)?;
+        // A chain of revisions shares a single native submission.
+        let origins: HashMap<_, _> = journal
+            .order_submissions()?
+            .into_iter()
+            .map(|row| {
+                (
+                    row.client_order_id,
+                    (row.initial_request_id, row.source, row.release_id()),
+                )
+            })
+            .collect();
         let mut rows = Vec::new();
 
         for entry in journal.entries.values() {
             if let Some(admission) = entry.admission.as_deref() {
+                let &(initial_request_id, source, release_id) = origins
+                    .get(&entry.order.client_order_id())
+                    .context("missing derivative submission")?;
                 rows.push(Decision {
+                    initial_request_id,
+                    source,
+                    release_id,
                     client_order_id: entry.order.client_order_id(),
                     instrument_id: entry.order.instrument(),
                     side: entry.order.side(),
@@ -8513,7 +8630,16 @@ mod tests {
         j.admit_submit(order.clone()).unwrap();
         assert!(j.admit_submit(order.clone()).is_err());
         assert_eq!(j.pending(), vec![order.request_id()]);
+        assert!(OrderJournal::read_order_submissions(&path, order.account(), None).is_err());
         drop(j);
+        let rows = OrderJournal::read_order_submissions(&path, order.account(), None).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, SubmissionSource::Unknown);
+        assert_eq!(rows[0].submitted, None);
+        assert_eq!(rows[0].release_id(), None);
+        assert_eq!(rows[0].request_id, order.request_id());
+        assert_eq!(rows[0].initial_request_id, order.request_id());
+        assert_eq!(rows[0].pending_replacement_id, None);
         let mut j = OrderJournal::reopen(&path, order.account()).unwrap();
         assert_eq!(j.order(order.request_id()), Some(&order));
         assert!(j.admit_submit(order.clone()).is_err());

@@ -53,6 +53,7 @@ __all__ = [
     "TBankOptionOrderPremium",
     "TBankOrderJournal",
     "TBankOrderPreview",
+    "TBankOrderSubmission",
     "TBankProductionExecutionClientConfig",
     "TBankProductionExecutionClientFactory",
     "TBankSandboxAccount",

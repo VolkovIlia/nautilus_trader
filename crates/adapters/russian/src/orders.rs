@@ -4895,6 +4895,15 @@ pub(crate) mod tests {
         assert!(duplicated.validate().is_err());
         assert_eq!(prepared.retained_event(parent).unwrap(), Some(event));
         journal.admit_submit(prepared).unwrap();
+        let rows = journal.order_submissions().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].source,
+            crate::order_journal::SubmissionSource::BracketEntry
+        );
+        assert_eq!(rows[0].order_list_id, parent.order_list_id());
+        assert_eq!(rows[0].submitted, Some(event));
+        assert_eq!(rows[0].release_id(), None);
         let submitted = OrderEventAny::Submitted(event);
         cache.borrow_mut().update_order(&submitted).unwrap();
         let accepted = TestOrderEventStubs::accepted(parent, account, VenueOrderId::from("V-1"));

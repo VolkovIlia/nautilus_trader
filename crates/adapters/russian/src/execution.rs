@@ -4692,6 +4692,13 @@ mod tests {
             obs.observed_at = (at + 3).into();
             owner.journal.observe(obs.clone()).unwrap();
             owner.journal.confirm_replace(id).unwrap();
+            let rows = owner.journal.order_submissions().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].request_id, id);
+            assert_eq!(rows[0].pending_replacement_id, None);
+            assert_eq!(rows[0].initial_request_id, command.command_id);
+            assert_eq!(rows[0].submitted, Some(submitted));
+            assert_eq!(rows[0].release_id(), Some(release.event_id));
             assert!(owner.journal.verify_working_limits(&[id]).is_err());
             let updates = retained_replacement_updates(&owner.journal, id, &cached).unwrap();
             assert_eq!(updates.len(), 1);
@@ -6711,6 +6718,14 @@ mod tests {
         assert!(journal.unconfirmed_replacement().is_none());
         assert_eq!(journal.pending(), vec![peer]);
         assert_eq!(journal.request_for_client(client), Some(target));
+        let rows = journal.order_submissions().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.pending_replacement_id.is_none()));
+        assert!(
+            rows.iter()
+                .all(|row| row.request_id == row.initial_request_id)
+        );
+        assert!(rows.iter().all(|row| row.request_id != request));
         assert_eq!(journal.request_for_venue("V1"), Some(peer));
     }
 
@@ -7718,6 +7733,16 @@ mod tests {
                 .unwrap();
             drop(journal);
             journal = OrderJournal::reopen(&path, "account").unwrap();
+            let submissions = journal.order_submissions().unwrap();
+            assert_eq!(submissions.len(), 1);
+            let row = &submissions[0];
+            assert_eq!(row.submitted, Some(event));
+            assert_eq!(row.initial_request_id, cmd.command_id);
+            assert_eq!(row.request_id, target);
+            assert_eq!(row.pending_replacement_id, Some(request));
+            assert_eq!(row.order_list_id, list.then_some(list_id));
+            assert!(event.causation_id.is_some());
+            assert_eq!(row.release_id(), None);
             assert_eq!(journal.unconfirmed_replacement(), Some(request));
             assert_eq!(journal.replacement_target(request), Some(target));
             assert!(journal.requires_derivative_admission(request));
@@ -7779,6 +7804,9 @@ mod tests {
         .unwrap();
         assert_eq!(rows.len(), 4);
         for row in rows {
+            assert_eq!(row["initial_request_id"], cmd.command_id.to_string());
+            assert_eq!(row["source"], if list { "order_list" } else { "direct" });
+            assert!(row["release_id"].is_null());
             let admission = &row["admission"];
             assert_eq!(admission["submission"], event.event_id.to_string());
             if admission["request"] == cmd.command_id.to_string() {

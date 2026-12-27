@@ -22,10 +22,11 @@ use nautilus_core::{
 use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
     enums::OrderSide,
-    events::{AccountState, OrderInitialized},
+    events::{AccountState, OrderInitialized, OrderSubmitted},
     financial::{DatedTerms, TermsBook},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, Venue,
+        VenueOrderId,
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
@@ -58,7 +59,7 @@ use crate::{
     history_cache::HistoryCache,
     market::{MarketMapping, TradeHistory, TradingStatus},
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
-    order_journal::{OpeningOrderCoverage, OrderJournal},
+    order_journal::{OpeningOrderCoverage, OrderJournal, OrderSubmission, SubmissionSource},
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
         ProductionOrderPreviewRequest,
@@ -4373,6 +4374,73 @@ impl PyTBankVariationMarginPosting {
     }
 }
 
+/// Native submission provenance, independent of broker acceptance or execution.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankOrderSubmission",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankOrderSubmission {
+    inner: OrderSubmission,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankOrderSubmission {
+    #[getter]
+    fn client_order_id(&self) -> ClientOrderId {
+        self.inner.client_order_id
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn initial_request_id(&self) -> UUID4 {
+        self.inner.initial_request_id
+    }
+
+    #[getter]
+    fn request_id(&self) -> UUID4 {
+        self.inner.request_id
+    }
+
+    #[getter]
+    fn pending_replacement_id(&self) -> Option<UUID4> {
+        self.inner.pending_replacement_id
+    }
+
+    #[getter]
+    fn source(&self) -> &'static str {
+        match self.inner.source {
+            SubmissionSource::Unknown => "unknown",
+            SubmissionSource::Direct => "direct",
+            SubmissionSource::OrderEmulator => "order_emulator",
+            SubmissionSource::OrderList => "order_list",
+            SubmissionSource::BracketEntry => "bracket_entry",
+        }
+    }
+
+    #[getter]
+    fn order_list_id(&self) -> Option<OrderListId> {
+        self.inner.order_list_id
+    }
+
+    #[getter]
+    fn submitted(&self) -> Option<OrderSubmitted> {
+        self.inner.submitted
+    }
+
+    /// Only a local emulator release has an `OrderReleased` event ID.
+    #[getter]
+    fn release_id(&self) -> Option<UUID4> {
+        self.inner.release_id()
+    }
+}
+
 /// Offline T-Bank journal queries without a broker connection or token.
 /// Each call exclusively locks an existing journal and releases it on return.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
@@ -4489,6 +4557,24 @@ impl PyTBankOrderJournal {
                         .collect()
                 })
                 .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read one row per local submission in current request ID order.
+    /// Includes requests without a broker reply and retains the original event across replacements.
+    fn read_order_submissions(&self, py: Python<'_>) -> PyResult<Vec<PyTBankOrderSubmission>> {
+        py.detach(|| {
+            OrderJournal::read_order_submissions(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+            )
+            .map(|rows| {
+                rows.into_iter()
+                    .map(|inner| PyTBankOrderSubmission { inner })
+                    .collect()
+            })
+            .map_err(to_pyruntime_err)
         })
     }
 
@@ -6586,6 +6672,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankVariationMarginPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;
+    m.add_class::<PyTBankOrderSubmission>()?;
     m.add_class::<PyTBankProductionExecutionClientConfig>()?;
     m.add_class::<PyTBankProductionExecutionClientFactory>()?;
     m.add_class::<TBankSandboxExecutionClientConfig>()?;

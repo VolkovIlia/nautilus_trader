@@ -3681,6 +3681,26 @@ mod tests {
         let mut journal = OrderJournal::create(&path, "account").unwrap();
         journal.admit_derivative(prepared, proof).unwrap();
         drop(journal);
+        let submissions = OrderJournal::read_order_submissions(&path, "account", None).unwrap();
+        assert_eq!(submissions.len(), 1);
+        let row = &submissions[0];
+        assert_eq!(
+            row.source,
+            crate::order_journal::SubmissionSource::OrderEmulator
+        );
+        assert_eq!(row.submitted, Some(event));
+        assert_eq!(row.release_id(), Some(cause));
+        let decisions: Vec<serde_json::Value> = serde_json::from_str(
+            &OrderJournal::read_derivative_admissions_json(&path, "account", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0]["source"], "order_emulator");
+        assert_eq!(decisions[0]["release_id"], cause.to_string());
+        assert_eq!(
+            decisions[0]["initial_request_id"],
+            wire.command_id.to_string()
+        );
         let reopened = OrderJournal::reopen(&path, "account").unwrap();
         adapter.scope.check_class_journal(&reopened).unwrap();
         verify_class_reductions(

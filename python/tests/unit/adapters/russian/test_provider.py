@@ -46,6 +46,7 @@ from nautilus_trader.adapters.russian import TBankDividendPosting
 from nautilus_trader.adapters.russian import TBankHistoryClient
 from nautilus_trader.adapters.russian import TBankInstrumentProvider
 from nautilus_trader.adapters.russian import TBankOrderJournal
+from nautilus_trader.adapters.russian import TBankOrderSubmission
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankTradeHistory
@@ -10515,6 +10516,82 @@ def test_offline_journal_dividends_preserve_signed_tax_and_account_scope(tmp_pat
     assert path.read_bytes() == data
 
 
+@pytest.mark.parametrize(
+    ("field", "source"),
+    [
+        ("direct_submission", "direct"),
+        ("release_submission", "order_emulator"),
+        (None, "unknown"),
+    ],
+)
+def test_offline_order_submission_source_before_broker_reply(
+    tmp_path: Path,
+    field: str | None,
+    source: str,
+) -> None:
+    """
+    Distinguish an initialization UUID from a release before any broker observation.
+    """
+    path = tmp_path / "source.jsonl"
+    journal = TBankOrderJournal(path, "demo")
+    TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]").create_journal()
+    request = UUID4()
+    cause = UUID4()
+    event_id = UUID4()
+
+    order = {
+        "account": "demo",
+        "request_id": str(request),
+        "client_order_id": "BUY-1",
+        "instrument": "SBER-TQBR.MOEX",
+        "uid": "sber",
+        "terms_id": "terms",
+        "side": "BUY",
+        "instruction": "LimitDay",
+        "lots": 1,
+        "lot_size": 10,
+        "price_unit": "Currency",
+        "native_price": "100.25",
+        "price_precision": 2,
+        "size_precision": 0,
+        "price_nanos": 100_250_000_000,
+        "prepared_at": 1,
+    }
+
+    if field is not None:
+        order[field] = {
+            "type": "OrderSubmitted",
+            "trader_id": "TESTER-001",
+            "strategy_id": "TEST-001",
+            "instrument_id": order["instrument"],
+            "client_order_id": order["client_order_id"],
+            "account_id": "TBANK_SANDBOX-demo",
+            "event_id": str(event_id),
+            "ts_event": 2,
+            "ts_init": 2,
+            "causation_id": str(cause),
+        }
+    with path.open("ab") as stream:
+        stream.write(json.dumps({"Submit": order}, separators=(",", ":")).encode() + b"\n")
+    before = path.read_bytes()
+    (row,) = journal.read_order_submissions()
+    assert isinstance(row, TBankOrderSubmission)
+    assert row.source == source
+    assert row.initial_request_id == row.request_id == request
+    assert row.pending_replacement_id is None
+    assert row.order_list_id is None
+    assert str(row.instrument_id) == order["instrument"]
+    assert str(row.client_order_id) == order["client_order_id"]
+    assert row.release_id == (cause if source == "order_emulator" else None)
+    if field is None:
+        assert row.submitted is None
+    else:
+        assert row.submitted is not None
+        assert row.submitted.event_id == event_id
+        assert row.submitted.causation_id == cause
+    assert path.read_bytes() == before
+
+
 def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
     """
     Query a closed journal without a token and reject mismatched or truncated records.
@@ -10532,6 +10609,9 @@ def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
         assert journal.read_order_status_reports() == []
         assert journal.read_order_status_reports(open_only=True) == []
         assert journal.read_fill_reports() == []
+        assert journal.read_order_submissions() == []
+        with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+            TBankOrderJournal(path, "other").read_order_submissions()
         assert json.loads(journal.read_derivative_admissions_json()) == []
         with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
             TBankOrderJournal(path, "other").read_derivative_admissions_json()
@@ -10555,6 +10635,8 @@ def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
         journal.read_order_status_reports()
     with pytest.raises(RuntimeError, match="truncated journal tail"):
         journal.read_derivative_admissions_json()
+    with pytest.raises(RuntimeError, match="truncated journal tail"):
+        journal.read_order_submissions()
     assert path.read_bytes() == original[:-1]
 
 

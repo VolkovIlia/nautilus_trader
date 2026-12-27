@@ -3867,6 +3867,34 @@ When the execution client connects, it checks locally active orders without
 an account filter. A release can be durable before the first account event.
 An explicit client route takes priority. A release without a route affects
 each configured client covering that instrument for the same trader.
+To inspect a live strategy order, use `order.is_emulated()` while the
+trigger depends on the running node. The broader `is_active_local()` flag
+also covers initialized and released orders. A local stop cannot monitor
+prices while the node is offline.
+
+With the node stopped, call `TBankOrderJournal.read_order_submissions()`
+in Python or `OrderJournal::read_order_submissions` in Rust. An existing
+Rust owner can call `order_submissions()` under its current lock. Each row
+describes one local order, including submissions without a broker reply.
+External opening history and commands still waiting for admission have
+no row. The original `submitted` event may precede the broker RPC.
+
+The Python source names are `direct`, `order_emulator`, `order_list`,
+`bracket_entry` and `unknown`. Only `order_emulator` exposes a `release_id`.
+A direct order can also have a causation ID from its initialization.
+A legacy record without an event returns `unknown` and no `submitted` event.
+An admitted list member or bracket entry retains its `order_list_id`.
+
+```python
+for row in journal.read_order_submissions():
+    print(row.client_order_id, row.source, row.release_id)
+    print(row.initial_request_id, row.request_id, row.pending_replacement_id)
+```
+
+A confirmed replacement changes `request_id` and keeps the original event.
+A replacement awaiting confirmation appears separately in
+`pending_replacement_id`. An abandoned attempt never becomes current.
+
 For a new local release the T-Bank journal stores the exact `OrderSubmitted`
 event with the release UUID as its cause. The broker request body is unchanged.
 On startup, `ExecutionEngine` checks the original event, the client route,
@@ -5484,7 +5512,9 @@ a broker acknowledgement or a fill.
 
 With the node stopped, call `TBankOrderJournal.read_derivative_admissions_json()`
 in Python or `OrderJournal::read_derivative_admissions_json` in Rust. Each row
-contains the client order ID, instrument ID, side and admission. The funding
+contains the client order ID, instrument ID, side and admission.
+The fields `initial_request_id`, `source` and `release_id` refer to the
+original submission across all revisions. The funding
 fields `held` and `projected` are signed native units. The decimal strings
 `debit`, `queue_debit` and `remaining` are RUB. Working orders can overlap
 the current queue, so the two debits are checked separately. Equity is the
