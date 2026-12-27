@@ -216,6 +216,10 @@ pub(crate) async fn terminal_operation_stages(
 ) -> anyhow::Result<Vec<BrokerFillStage>> {
     let (operation, fee_debit) =
         sandbox_operation_and_fee(client, order, observation, max_pages).await?;
+
+    if let Some(row) = &fee_debit {
+        crate::accounts::ListingEvidence::deserialize(row)?.check(verified)?;
+    }
     let expected_fee = observation
         .actual_commission
         .context("executed fee unavailable")?;
@@ -381,6 +385,9 @@ pub(crate) async fn terminal_costs(
     )
     .await?;
     let (operation, debit) = verified_terminal_operation(order, observation, stages, rows)?;
+    if let Some(row) = &debit {
+        crate::accounts::ListingEvidence::deserialize(row)?.check(verified)?;
+    }
 
     if production
         && verified.manifest.family == crate::provider::InstrumentFamily::Fund
@@ -404,6 +411,7 @@ pub(crate) async fn terminal_costs(
             let mut query = order.query_body();
             query["orderDate"] = json!(date.to_datetime_utc().to_string());
             let raw = client.order_state(query).await?;
+            crate::accounts::ListingEvidence::deserialize(&raw)?.check(verified)?;
             if order.is_cash_immediate_limit() {
                 order.verify_immediate_limit(&raw, client.environment())?;
             }

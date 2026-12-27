@@ -466,11 +466,23 @@ pub fn sandbox_settlement(
         order.matches_listing(verified),
         "sandbox settlement listing changed"
     );
+    check_listing_and_debit(verified, &operation, fee_debit)?;
     SandboxSettlementEvidence::new(verified, terms, operation, fee_debit)?.settlement(
         account,
         order,
         observation,
     )
+}
+
+pub(crate) fn check_listing_and_debit(
+    verified: &VerifiedInstrument,
+    operation: &Value,
+    debit: Option<&Value>,
+) -> anyhow::Result<()> {
+    for row in std::iter::once(operation).chain(debit) {
+        crate::accounts::ListingEvidence::deserialize(row)?.check(verified)?;
+    }
+    Ok(())
 }
 
 // Retain the broker inputs, not generated report IDs. The live and offline
@@ -1061,6 +1073,7 @@ pub(crate) fn working_spot_stages(
     debit: Option<&Value>,
 ) -> anyhow::Result<Vec<BrokerFillStage>> {
     observation.validate_retained(order)?;
+    check_listing_and_debit(verified, &operation, debit)?;
     let op: Operation = serde_json::from_value(operation)?;
     anyhow::ensure!(
         observation.status == BrokerOrderStatus::Partial
@@ -1214,6 +1227,7 @@ pub(crate) fn match_terminal_costs_at_precision(
         obs.status.is_terminal() && obs.lots_executed > 0,
         "terminal filled prefix required"
     );
+    crate::accounts::ListingEvidence::deserialize(&operation)?.check(verified)?;
     let (operation_id, bond_cash, actual) = verify_spot_operation(
         order,
         obs,
@@ -1303,6 +1317,7 @@ pub(crate) fn audit_sandbox_commission(
             ),
         "commission audit requires a terminal sandbox share or fund execution"
     );
+    check_listing_and_debit(verified, &operation, debit)?;
     let op = serde_json::from_value(operation)?;
     let mut stages = spot_operation_trades(order, observation, &op)?;
     stages
@@ -2148,6 +2163,22 @@ mod tests {
                 .is_err()
         );
 
+        for field in ["ticker", "classCode", "figi", "instrumentType"] {
+            let mut other = debit.clone();
+            other[field] = json!("foreign");
+            assert!(
+                journal
+                    .retain_working_spot_operation(id, &verified, op.clone(), Some(&other))
+                    .is_err()
+            );
+            let mut other = op.clone();
+            other[field] = json!("foreign");
+            assert!(
+                journal
+                    .retain_working_spot_operation(id, &verified, other, Some(&debit))
+                    .is_err()
+            );
+        }
         let mut wrong_position = debit.clone();
         wrong_position["positionUid"] = json!("foreign");
         assert!(
@@ -2269,7 +2300,7 @@ mod tests {
             "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BROKER_FEE",
             "payment":operation["commission"]
         });
-        let check = |op, fee| {
+        let check = |op, fee: Option<&Value>| {
             audit_sandbox_commission(&order, &observation, &verified, op, fee, true, None)
         };
         let (audit, stages) = check(operation.clone(), Some(&debit)).unwrap();
@@ -2288,6 +2319,11 @@ mod tests {
                 .is_err()
         );
         assert!(check(operation.clone(), None).is_err());
+        for field in ["ticker", "classCode", "figi", "instrumentType"] {
+            let mut other = debit.clone();
+            other[field] = json!("foreign");
+            assert!(check(operation.clone(), Some(&other)).is_err());
+        }
         let mut wrong = debit.clone();
         wrong["payment"]["nano"] = json!(-7_830_500);
         assert!(check(operation.clone(), Some(&wrong)).is_err());
@@ -2333,6 +2369,12 @@ mod tests {
         assert_eq!(stages.len(), 1);
         assert_eq!(stages[0].trade_id, "confirmed-trade");
         assert_eq!(stages[0].lots, 2);
+
+        for field in ["ticker", "classCode", "figi", "instrumentType"] {
+            let mut other = operation.clone();
+            other[field] = json!("foreign");
+            assert!(sandbox_operation_stages(&order, &observation, &verified, other).is_err());
+        }
         let mut foreign = operation;
         foreign["id"] = json!("foreign");
         assert!(sandbox_operation_stages(&order, &observation, &verified, foreign).is_err());

@@ -125,6 +125,7 @@ impl ClassOperations {
             debit,
         )?;
         let terms = book.resolve(order.instrument(), order.prepared_at(), order.prepared_at())?;
+        reports::check_listing_and_debit(verified, operation, debit)?;
         reports::SandboxSettlementEvidence::new(verified, terms, operation.clone(), debit)
     }
 }
@@ -2513,6 +2514,27 @@ mod tests {
         });
         let debit = json!({"parentOperationId":"venue","brokerAccountId":"account","type":"OPERATION_TYPE_BROKER_FEE",
             "state":"OPERATION_STATE_EXECUTED","payment":{"currency":"rub","units":"-1"}});
+        let book = TermsBook::new(vec![terms.clone()]).unwrap();
+        let prove = |trade: Value, mut fee: Value| {
+            fee["id"] = json!("fee");
+            ClassOperations::new("account", vec![fee, trade])?.proof(
+                &verified,
+                &book,
+                &order,
+                &partial,
+                14.into(),
+            )
+        };
+        prove(operation.clone(), debit.clone()).unwrap();
+
+        for field in ["ticker", "classCode", "figi", "instrumentType"] {
+            let mut other = debit.clone();
+            other[field] = json!("foreign");
+            assert!(prove(operation.clone(), other).is_err());
+            let mut other = operation.clone();
+            other[field] = json!("foreign");
+            assert!(prove(other, debit.clone()).is_err());
+        }
         let proof = reports::SandboxSettlementEvidence::new(
             &verified,
             &terms,

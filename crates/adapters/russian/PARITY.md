@@ -5657,6 +5657,11 @@ variation margin and option expiration must have a verified fill at
 or before the posting time, even if the operation names the instrument.
 The broker can post cash after the position has closed. An option
 expiration still requires matching open units and delivery evidence.
+For instrument postings, partial fills and terminal costs, the broker's
+ticker, board, family and FIGI must agree with the verified listing when
+supplied. This includes the separate fee debit. Account-level variation
+margin requires the complete unscoped cash record and remains unattributed
+to any individual contract.
 
 Within one cash account, trade numbers are scoped to the instrument.
 The same number on a share and a fund or on two bond issues identifies

@@ -709,6 +709,7 @@ impl SandboxOrderClient {
                 .actual_commission
                 .context("executed fee unavailable")?;
 
+            crate::reports::check_listing_and_debit(verified, &raw, debit.as_ref())?;
             crate::reports::verify_fee_debit_scope(
                 order,
                 &observation.venue_order_id,

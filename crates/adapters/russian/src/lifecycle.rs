@@ -25,6 +25,7 @@ use nautilus_model::{
     types::{Currency, Price},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
@@ -160,6 +161,7 @@ pub(crate) fn posting(
                     .is_none_or(|id| id == "" || id == manifest.position_uid.as_str()),
             "T-Bank lifecycle instrument identity mismatch"
         );
+        crate::accounts::ListingEvidence::deserialize(row)?.check(verified)?;
         Some(manifest.mapping.instrument)
     };
     let mut amount = money(&row["payment"], Currency::RUB())?;
@@ -441,6 +443,10 @@ mod tests {
     #[case("brokerAccountId", json!("foreign"))]
     #[case("instrumentUid", json!("foreign"))]
     #[case("positionUid", json!("foreign"))]
+    #[case("classCode", json!("TQBR"))]
+    #[case("ticker", json!("SBER"))]
+    #[case("instrumentType", json!("share"))]
+    #[case("figi", json!("other"))]
     #[case("state", json!("OPERATION_STATE_PROGRESS"))]
     #[case("date", json!("2026-12-14T00:00:00Z"))]
     #[case("payment", json!({"currency": "usd", "units": "1", "nano": 0}))]
