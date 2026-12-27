@@ -2917,8 +2917,7 @@ impl ExecutionClient for ClassExecutionClient {
                     .await?;
 
                 if active.is_empty()
-                    && cmd.venue_order_id.is_some()
-                    && cmd.client_order_id.is_none()
+                    && (cmd.venue_order_id.is_some() || cmd.client_order_id.is_some())
                     && owner.journal().rest_spot_baseline().is_some()
                 {
                     return Ok(self

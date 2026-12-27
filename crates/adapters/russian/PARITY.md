@@ -6880,7 +6880,12 @@ executions through `generate_order_status_report` and
 configuration methods `derivative_order_status_report` and
 `derivative_order_status_reports` perform the same verification. The latter
 selects later executions by default. Pass `include_opening=True` in Python
-to include opening orders. Use the venue ID for a later external order.
+to include opening orders. For a later executed order, supply the venue ID
+or pass the exact broker request ID as `client_order_id` if the original
+response was lost. When both IDs are supplied, they must identify the same
+verified operation. The returned external report keeps its client ID empty.
+The request key selects a report without assigning it to a local strategy.
+An absent execution does not establish that an order was never received.
 
 ```python
 later = await execution.derivative_order_status_reports()

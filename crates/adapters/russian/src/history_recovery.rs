@@ -2277,7 +2277,9 @@ fn spot_ledger(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::messages::execution::GenerateOrderStatusReports;
+    use nautilus_common::messages::execution::{
+        GenerateOrderStatusReport, GenerateOrderStatusReports,
+    };
     use nautilus_model::{
         financial::ExactMoney, identifiers::Symbol, instruments::Equity, types::Currency,
     };
@@ -3514,9 +3516,45 @@ mod tests {
         assert_eq!(single[0].venue_order_id, venue);
         assert_eq!(single[0].ts_last, end);
         assert_eq!(single[0].ts_init, end);
+        let by_request = |current: &ReconciledSpotHistory, key: &str, venue, instrument| {
+            let cmd = GenerateOrderStatusReport::new(
+                UUID4::new(),
+                end,
+                instrument,
+                Some(ClientOrderId::from(key)),
+                venue,
+                None,
+                None,
+            );
+            funded.subsequent_order_by_request(current, scope.instruments, scope.account, &cmd)
+        };
+        let instrument = Some(later[0].instrument_id);
+        for target in [None, Some(venue)] {
+            let mut found = by_request(history, request, target, instrument).unwrap();
+            assert!(found.client_order_id.is_none());
+            found.report_id = single[0].report_id;
+            assert_eq!(found, single[0]);
+        }
+        assert!(by_request(history, "unknown", Some(venue), instrument).is_err());
+        assert!(by_request(history, request, Some(VenueOrderId::from("other")), None).is_err());
+        assert!(
+            by_request(
+                history,
+                request,
+                None,
+                Some(InstrumentId::from("OTHER.MOEX"))
+            )
+            .is_err()
+        );
+        let mut duplicate = history.clone();
+        duplicate
+            .orders
+            .insert("duplicate".into(), history.orders["buy"].clone());
+        assert!(by_request(&duplicate, request, None, None).is_err());
         let mut missing = history.clone();
         missing.executions[0].opening = None;
         assert!(select(&missing, query, venue).is_err());
+        assert!(by_request(&missing, request, None, None).is_err());
         assert!(
             select(&missing, query, VenueOrderId::from("unknown"))
                 .unwrap()

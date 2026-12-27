@@ -775,14 +775,22 @@ impl ClassScope {
     ) -> anyhow::Result<OrderStatusReport> {
         let venue = match owner.journal().opening_order(cmd)? {
             Some((_, order)) => order.venue_order_id,
-            None => {
-                anyhow::ensure!(
-                    cmd.client_order_id.is_none(),
-                    "unknown derivative client order ID"
+            None if cmd.client_order_id.is_some() => {
+                let prior = owner
+                    .journal()
+                    .rest_spot_baseline()
+                    .context("verified derivative opening required")?;
+                let (scope, current, _) = self.observer_report_snapshot(owner, retained).await?;
+                return prior.subsequent_order_by_request(
+                    &current,
+                    scope.instruments(),
+                    owner.account_id()?,
+                    cmd,
                 );
-                cmd.venue_order_id
-                    .context("missing derivative venue order ID")?
             }
+            None => cmd
+                .venue_order_id
+                .context("missing derivative venue order ID")?,
         };
         let batch = GenerateOrderStatusReports::new(
             cmd.command_id,
@@ -1503,13 +1511,23 @@ impl ClassExecutionClient {
         .await
         .context("observer order query timed out")??;
         let cache = self.cache.try_borrow()?;
-        ObserverRoutes {
+        let routes = ObserverRoutes {
             cache: &cache,
             client: self.id,
             trader: self.trader,
             account: self.account,
+        };
+        routes.verify_orders(&reports)?;
+
+        if let ObserverOrderQuery::Single(cmd) = query
+            && let Some(request) = cmd.client_order_id
+            && let [report] = reports.as_slice()
+            && report.client_order_id.is_none()
+        {
+            // The response intentionally has no local ID. Also check the
+            // lookup key itself for a collision after the asynchronous read.
+            routes.resolve(report.account_id, Some(request), report.venue_order_id)?;
         }
-        .verify_orders(&reports)?;
         Ok(reports)
     }
 
@@ -1741,7 +1759,7 @@ impl TBankProductionExecutionConfig {
     }
 
     /// Verify a single executed order on a quiet production derivatives account.
-    /// Later external orders require their venue ID. Opening orders retain their request IDs.
+    /// Later orders accept the exact broker request ID or venue ID and retain no local client ID.
     ///
     /// # Errors
     /// Returns an error if the identity, order terms or account history cannot be verified.

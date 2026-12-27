@@ -6339,7 +6339,7 @@ impl PyTBankProductionExecutionClientConfig {
     }
 
     /// Verify one executed order on a quiet derivatives account with the node stopped.
-    /// Use the venue order ID for a trade after the opening observation.
+    /// For a later trade, supply its venue ID or the exact broker request ID as `client_order_id`.
     #[pyo3(signature = (venue_order_id=None, *, client_order_id=None, instrument_id=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[nautilus_trader.model.OrderStatusReport]", imports = ("typing", "nautilus_trader.model")))]
     fn derivative_order_status_report<'py>(

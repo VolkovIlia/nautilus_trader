@@ -1,6 +1,6 @@
 //! Production accounts can be observed without inventing historical derivative fills.
 
-use nautilus_common::messages::execution::GenerateOrderStatusReports;
+use nautilus_common::messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports};
 use nautilus_model::enums::OrderStatus;
 
 use super::*;
@@ -195,6 +195,56 @@ impl ReconciledSpotHistory {
         }
         anyhow::ensure!(baseline.is_empty(), "missing derivative opening execution");
         Ok(later)
+    }
+
+    // A lost submission response can leave the caller with only the broker
+    // request key. Use it to select a verified operation, never as proof
+    // of local ownership. The ordinary coverage checks still apply.
+    pub(crate) fn subsequent_order_by_request(
+        &self,
+        current: &Self,
+        instruments: &[VerifiedInstrument],
+        account: AccountId,
+        cmd: &GenerateOrderStatusReport,
+    ) -> anyhow::Result<OrderStatusReport> {
+        let request = cmd
+            .client_order_id
+            .context("missing derivative request ID")?;
+        current.validate_opening_orders()?;
+        let order = current
+            .orders
+            .values()
+            .find(|row| row.request_id == request.as_str())
+            .context("unknown derivative client order ID")?;
+        anyhow::ensure!(
+            cmd.params.is_none()
+                && cmd
+                    .venue_order_id
+                    .is_none_or(|id| id == order.venue_order_id),
+            "conflicting derivative request and venue identity"
+        );
+        let batch = GenerateOrderStatusReports::new(
+            cmd.command_id,
+            cmd.ts_init,
+            false,
+            cmd.instrument_id,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut reports = self.subsequent_order_reports(
+            current,
+            instruments,
+            account,
+            &batch,
+            Some(order.venue_order_id),
+        )?;
+        anyhow::ensure!(
+            reports.len() == 1 && reports[0].client_order_id.is_none(),
+            "missing or ambiguous external derivative execution"
+        );
+        Ok(reports.remove(0))
     }
 
     pub(crate) fn subsequent_order_reports(
