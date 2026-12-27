@@ -817,6 +817,28 @@ pub(crate) struct MixedStrategyEvidence {
     settlements: BTreeMap<(InstrumentId, UnixNanos), (UnixNanos, MixedBondSettlementEvidence)>,
 }
 
+// A native quantity increment can be one share even when orders must
+// cover a full exchange lot. A dated lot cannot override the listing.
+fn check_native_order_grid(definition: &InstrumentAny, terms: &DatedTerms) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        definition.id() == terms.instrument
+            && definition.settlement_currency() == terms.money.currency
+            && definition.price_increment().as_decimal() == terms.money.price_increment
+            && definition.size_increment().as_decimal() == terms.money.quantity_increment,
+        "mixed runtime treatment or native definition mismatch"
+    );
+
+    if definition.id().venue.as_str() == "MOEX" {
+        anyhow::ensure!(
+            definition
+                .lot_size()
+                .is_some_and(|lot| lot.as_decimal() == terms.money.lot_size),
+            "dated MOEX lot size differs from native definition"
+        );
+    }
+    Ok(())
+}
+
 // A premium quote is per underlying unit on MOEX. The order and position
 // quantity is in contracts, so the monetary tick must include the multiplier.
 fn check_premium_option_terms(
@@ -3331,6 +3353,25 @@ impl DatedMixedModule {
             "unpublished recovered notifications"
         );
         self.validate_runtime_mirrors(&ledger, &package.orders, &package.lists)?;
+
+        // The recovered definitions are supplied separately from the digest-bound
+        // ledger. Validate working reservations before restoring the wallet.
+        if self.venue.as_str() == "MOEX"
+            && let Some(mirror) = self.runtime_cache.try_borrow()?.as_ref()
+        {
+            let cache = mirror.cache.try_borrow()?;
+
+            for intent in ledger.runtime_orders.values() {
+                let definition = cache
+                    .instrument(&intent.instrument)
+                    .context("missing recovered mixed definition")?;
+                let terms = self
+                    .book
+                    .get(&intent.terms_id)
+                    .context("missing recovered mixed order terms")?;
+                check_native_order_grid(definition, terms)?;
+            }
+        }
         Ok((package, ledger, samples, next_sample, published))
     }
 
@@ -4713,6 +4754,7 @@ impl DatedMixedModule {
                 MixedRuntimeTreatment::Cash(_) => false,
             };
             let terms = self.book.resolve(command.instrument_id, at, at)?;
+            check_native_order_grid(definition, terms)?;
 
             if matches!(
                 treatment,
@@ -4746,10 +4788,7 @@ impl DatedMixedModule {
                 compatible
                     && definition.ts_init() <= at
                     && definition.activation_ns().is_none_or(|start| start <= at)
-                    && definition.expiration_ns().is_none_or(|end| expiry <= end)
-                    && terms.money.currency == definition.settlement_currency()
-                    && terms.money.price_increment == definition.price_increment().as_decimal()
-                    && terms.money.quantity_increment == definition.size_increment().as_decimal(),
+                    && definition.expiration_ns().is_none_or(|end| expiry <= end),
                 "mixed runtime treatment or native definition mismatch"
             );
             released = modification.is_none() && cached.status() == OrderStatus::Released;

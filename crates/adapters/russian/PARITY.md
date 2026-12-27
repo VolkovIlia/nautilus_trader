@@ -1853,6 +1853,13 @@ clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
 
+For MOEX orders, the native definition and the dated terms must agree
+on settlement currency, price tick, quantity increment and exchange lot.
+A quantity increment of one share can coexist with a ten-share lot.
+Use native units for the order quantity. The admission check also applies
+to replacements and emulator releases. Recovery checks the definition
+against the terms of each working reservation before restoring the wallet.
+
 For a locally emulated DAY or GTD limit, supply the trigger feed separately
 from executable depth. For example, use `emulation_trigger=TriggerType.BID_ASK`
 with `strategy.order_factory.limit_if_touched` and add native quotes for the

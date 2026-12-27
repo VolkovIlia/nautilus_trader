@@ -2460,6 +2460,117 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+@pytest.mark.parametrize(("lot", "quantity"), [(1, 1), (1, 10), (10, 1), (10, 10)])
+def test_mixed_share_order_lot_and_recovery(lot: int, quantity: int) -> None:
+    """
+    Check the exchange lot on submission and recovery of a working order.
+    """
+    provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    terms = json.loads(provider.snapshot_json())["selection"]["terms"]
+    terms[0]["money"]["lot_size"] = str(lot)
+
+    policy = {
+        "instrument": str(equity.id),
+        "at": 101,
+        "fee_per_unit": {"currency": "RUB", "amount_nanos": 0},
+        "source_sha256": "b" * 64,
+        "max_age_ns": 10,
+    }
+
+    replay = {
+        "schema": "nautilus-mixed-strategy-replay/v1",
+        "strategy_id": "LOTS-001",
+        "instruments": [{"instrument": str(equity.id), "treatment": "stock"}],
+        "historical": {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "lot",
+            "opening_cash_nanos": "20000000000000",
+            "terms": terms,
+            "actions": [
+                {"enable_auto_match": policy},
+                {"market_delta": OrderBookDelta.clear(equity.id, 1, 102, 102).to_dict()},
+            ],
+            "samples": [{"at": at, "marks": []} for at in (104, 110)],
+            "max_mark_age_ns": 0,
+        },
+    }
+
+    wire = json.dumps(replay)
+
+    class LotProbe(Strategy):
+        def on_start(self) -> None:
+            self.denied = []
+            self.accepted = []
+            self.expired = []
+
+            if self.clock.timestamp_ns() < 103:
+                self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, _event) -> None:
+            self.submit_order(
+                self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(quantity),
+                    Price.from_str("10.00"),
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=109,
+                ),
+            )
+
+        def on_order_denied(self, event) -> None:
+            self.denied.append(event.reason)
+
+        def on_order_accepted(self, event) -> None:
+            self.accepted.append(event.instrument_id)
+
+        def on_order_expired(self, event) -> None:
+            self.expired.append(event.instrument_id)
+
+    config = StrategyConfig(strategy_id=StrategyId("LOTS-001"))
+    original = LotProbe(config)
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [equity])
+        engine.request_mixed_strategy_checkpoint(104)
+        engine.add_strategy(original)
+        engine.run(start=100, end=110)
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+        expected = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    if lot != 10 or quantity != 10:
+        assert original.accepted == original.expired == []
+        assert len(original.denied) == 1
+        reason = "lot size" if lot != 10 else "invalid dated cash order economics"
+        assert reason in original.denied[0]
+        return
+
+    assert original.accepted == original.expired == [equity.id]
+    assert original.denied == []
+    _, (changed,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE | {"lot": 1}]), 100)
+    revision = json.loads(checkpoint)["revision"]
+
+    for definition in (changed, equity):
+        resumed = LotProbe(config)
+        engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+        try:
+            engine.add_strategy(resumed)
+            args = (wire, [definition], checkpoint, digest, revision, 104, 110)
+            if definition is changed:
+                with pytest.raises(ValueError, match="lot size"):
+                    engine.run_recovered_mixed_strategy_json(*args)
+            else:
+                engine.run_recovered_mixed_strategy_json(*args)
+                assert resumed.accepted == []
+                assert resumed.expired == [equity.id]
+                assert json.loads(engine.mixed_run_reports_json()) == expected
+        finally:
+            engine.dispose()
+
+
 @pytest.mark.parametrize("boundary", [104, 105])
 @pytest.mark.parametrize("managed", [False, True])
 def test_option_premium_checkpoint_restores_l2_observations(
