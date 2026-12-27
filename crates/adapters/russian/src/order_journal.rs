@@ -7350,6 +7350,29 @@ mod tests {
         verify_contract_factory(&path, item.clone(), terms.clone(), native.trader_id());
         if lot_size == 10 {
             verify_unfilled_contract_recovery(&path, &order, tif);
+            let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+            let mut history = journal.rest_spot_baseline().unwrap().clone();
+            history.as_of = (at.as_u64() + 20).into();
+            let mut verified = item.clone();
+            verified.manifest.expected_activation = Some(1.into());
+            verified.manifest.expected_expiry = Some((at.as_u64() + 1_000).into());
+            let class = crate::class_recovery::ClassScope {
+                verified,
+                book: std::sync::Arc::new(TermsBook::new(vec![terms.clone()]).unwrap()),
+                listings: std::sync::Arc::default(),
+                max_short_lots: None,
+                asset_wallet: None,
+                max_age_ns: 1_000,
+                max_pages: 1,
+            };
+            crate::class_recovery::check_local_contract_replay(
+                &path,
+                &class,
+                &journal,
+                &history,
+                &[],
+                &cache,
+            );
         } else {
             crate::history_recovery::tests::verify_local_contract_settlement(
                 &path,

@@ -44,6 +44,18 @@ impl DerivativeOpening {
         Self::capture(cache, entry).map(Some)
     }
 
+    pub(super) fn recovered_purchase(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
+        let opening = Self::capture(cache, entry)?;
+        let position = cache
+            .position(&entry.position_id().context("missing contract position")?)
+            .context("missing contract purchase")?;
+        anyhow::ensure!(
+            position.events == opening.fills,
+            "recovered position events differ from the original contract fills"
+        );
+        Ok(opening)
+    }
+
     fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
         let target = entry.position_id().context("missing derivative position")?;
         let position = cache

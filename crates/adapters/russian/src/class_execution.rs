@@ -797,6 +797,21 @@ impl ClassExecutionClient {
     }
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
+        if self.local_contract_recovery {
+            let owner = self
+                .owner()?
+                .try_lock()
+                .context("contract recovery lane busy")?;
+            let cache = self.cache.try_borrow()?;
+            verify_contract_applied(
+                &cache,
+                owner.journal(),
+                self.trader,
+                self.id,
+                self.account,
+                cut,
+            )?;
+        }
         let native = native_inventory(
             &self.cache,
             &self.scope,
@@ -1250,7 +1265,7 @@ pub(crate) fn verify_contract_replay(
     client: ClientId,
     account: AccountId,
     cut: &ClassCut,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<OrderAny>> {
     verify_class_reductions(cache, journal, trader, client, account)?;
     let [report] = cut.orders.as_slice() else {
         anyhow::bail!("expected a single recovered contract order");
@@ -1271,13 +1286,47 @@ pub(crate) fn verify_contract_replay(
         .cloned()
         .map(ExecutionFillFact::into_final_report)
         .collect::<anyhow::Result<Vec<_>>>()?;
-    crate::recovery::verify_report_prefix_with(
+    let complete = crate::recovery::verify_report_prefix_with(
         &order,
         trader,
         report,
         &fills,
         |actual, expected| crate::recovery::match_fill_with_cache(cache, actual, expected),
     )?;
+    Ok(complete.then_some(order))
+}
+
+// A compatible prefix permits replay, but only a complete order and its
+// original netting position permit publication of the broker wallet.
+fn verify_contract_applied(
+    cache: &Cache,
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+    cut: &ClassCut,
+) -> anyhow::Result<()> {
+    let order = verify_contract_replay(cache, journal, trader, client, account, cut)?
+        .context("production contract replay incomplete")?;
+
+    if !order.filled_qty().is_zero() {
+        let target =
+            nautilus_common::cache::netting_position_id(order.instrument_id(), order.strategy_id());
+        let position = cache
+            .position(&target)
+            .context("missing recovered contract position")?;
+        anyhow::ensure!(
+            order.position_id() == Some(target)
+                && cache.position_id(&order.client_order_id()) == Some(&target)
+                && position.opening_order_id == order.client_order_id()
+                && position.account_id == account
+                && position.instrument_id == order.instrument_id()
+                && position.signed_qty == order.filled_qty().as_decimal(),
+            "recovered contract position differs from local purchase"
+        );
+        submission::DerivativeOpening::recovered_purchase(cache, &order)?
+            .verify(&cut.orders, &cut.facts)?;
+    }
     Ok(())
 }
 
@@ -2048,6 +2097,20 @@ impl LifecyclePoll {
             "class admission changed"
         );
 
+        if cut.production_inventory.is_some()
+            && self.scope.is_derivative()
+            && !owner.journal().requests().is_empty()
+        {
+            let cache = self.cache.try_borrow()?;
+            verify_contract_applied(
+                &cache,
+                owner.journal(),
+                self.trader,
+                self.client_id,
+                self.account,
+                cut,
+            )?;
+        }
         let accepted_at = if let ClassAdmission::Recovering(request) = admission {
             let journal = owner.journal();
             journal.require_consistent_executions()?;
@@ -5224,7 +5287,7 @@ fn send(sender: &EventSender<ExecutionEvent>, event: ExecutionEvent) -> anyhow::
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_model::instruments::{FuturesContract, OptionContract};
     use serde_json::json;
 
@@ -8454,6 +8517,131 @@ mod tests {
             .ts_init(2.into())
             .build()
             .unwrap()
+    }
+
+    pub(crate) fn check_contract_engine(
+        path: &std::path::Path,
+        scope: &ClassScope,
+        journal: &crate::order_journal::OrderJournal,
+        original: &Cache,
+        cut: &ClassCut,
+    ) {
+        use nautilus_common::{clock::VirtualClock, factories::ExecutionClientFactory};
+        use nautilus_execution::engine::ExecutionEngine;
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let report = &cut.orders[0];
+        let client = ClientId::from("TBANK");
+        let account = report.account_id;
+        let id = report.client_order_id.unwrap();
+        let order = original.try_order_owned(&id).unwrap();
+        let trader = order.trader_id();
+        let instrument = scope.instrument();
+        let contract = if scope.verified.manifest.family == InstrumentFamily::Future {
+            InstrumentAny::FuturesContract(replay_future(instrument))
+        } else {
+            InstrumentAny::OptionContract(replay_option(instrument))
+        };
+        let mut cache = Cache::default();
+        cache.add_instrument(contract.clone()).unwrap();
+        cache
+            .add_account(AccountAny::from(cut.account_state(account, scope)))
+            .unwrap();
+        cache.add_client_account(client, account);
+        cache.set_strategy_oms_type(order.strategy_id(), OmsType::Netting);
+        cache.add_order(order, None, Some(client), false).unwrap();
+        let cache = Rc::new(RefCell::new(cache));
+        let applied =
+            || verify_contract_applied(&cache.borrow(), journal, trader, client, account, cut);
+        assert!(applied().is_err());
+
+        let copy = path.with_file_name("engine.jsonl");
+        std::fs::copy(path, &copy).unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: copy.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![scope.verified.clone()],
+            },
+            instrument,
+            terms: scope.book.ordered_versions(),
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let adapter = TBankProductionExecutionFactory
+            .create(
+                trader,
+                "TBANK",
+                &config,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+            )
+            .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(adapter).unwrap();
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &cut.orders, &cut.facts)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, cut.facts.clone())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &cut.orders)
+                .unwrap();
+            applied().unwrap();
+            let cache = cache.borrow();
+            let native = cache.order(&id).unwrap();
+            assert_eq!(native.status(), report.order_status);
+            assert_eq!(native.trade_ids().len(), cut.facts.len());
+            if cut.facts.is_empty() {
+                assert!(
+                    cache
+                        .positions(None, None, None, Some(&account), None)
+                        .is_empty()
+                );
+            } else {
+                let position = cache.position(cache.position_id(&id).unwrap()).unwrap();
+                assert_eq!(position.events.len(), cut.facts.len());
+                assert_eq!(position.signed_qty, cut.units);
+            }
+        }
+
+        if !cut.facts.is_empty() {
+            let mut inconsistent = {
+                let cache = cache.borrow();
+                cache
+                    .position(cache.position_id(&id).unwrap())
+                    .unwrap()
+                    .clone()
+            };
+            inconsistent.events[0].commission = Some(Money::zero(Currency::RUB()));
+            cache
+                .borrow_mut()
+                .replace_position(&inconsistent, OmsType::Netting, false, false)
+                .unwrap();
+            assert!(applied().is_err());
+
+            let mut position = Position::new(&contract, inconsistent.events[0].clone());
+            for event in &inconsistent.events[1..] {
+                position.apply(event);
+            }
+            cache
+                .borrow_mut()
+                .replace_position(&position, OmsType::Netting, false, false)
+                .unwrap();
+            assert!(applied().is_err());
+        }
+        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(copy).unwrap());
     }
 
     fn replay_working_order(

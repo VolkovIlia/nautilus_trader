@@ -1281,6 +1281,7 @@ pub(super) mod tests {
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
 
     pub(crate) fn check_local_contract_replay(
+        path: &std::path::Path,
         scope: &ClassScope,
         journal: &OrderJournal,
         history: &ReconciledSpotHistory,
@@ -1298,7 +1299,11 @@ pub(super) mod tests {
             .direct_submission()
             .unwrap()
             .trader_id;
-        let units = history.positions[&scope.instrument()];
+        let units = history
+            .positions
+            .get(&scope.instrument())
+            .copied()
+            .unwrap_or_default();
         let at = history.as_of.as_u64();
         let window = |offset: u64| ObservationWindow {
             started_at: (at + offset).into(),
@@ -1311,16 +1316,26 @@ pub(super) mod tests {
         };
         let cash = json!({"currency":"rub","units":(history.cash_nanos / 1_000_000_000).to_string(),
             "nano":history.cash_nanos % 1_000_000_000});
-        let positions = json!({"accountId":"account","money":[cash],
+        let mut positions = json!({"accountId":"account","money":[cash],
             "blocked":[{"currency":"rub","units":"0"}],(key):[{"instrumentUid":"uid","positionUid":"pos",
             "balance":units.to_string()}]});
-        let portfolio = json!({"accountId":"account","positions":[
+        let mut portfolio = json!({"accountId":"account","positions":[
             {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
             "ticker":"RUB000UTSTOM","currentPrice":{"currency":"rub","units":"1"},
             "quantity":cash,"blockedLots":{"units":"0"}},
             {"instrumentUid":"uid","positionUid":"pos","instrumentType":kind,
             "quantity":{"units":units.to_string()}}
         ],"totalVarMargin":{"currency":"rub","units":"0"}});
+
+        if fills.is_empty() {
+            positions[key] = json!([]);
+            for field in ["totalAmountShares", "totalAmountBonds", "totalAmountEtf"] {
+                portfolio[field] = json!({"currency":"rub","units":"0"});
+            }
+            portfolio["totalAmountCurrencies"] = cash.clone();
+            portfolio["totalAmountPortfolio"] = cash;
+            portfolio["positions"].as_array_mut().unwrap().pop();
+        }
         let inventory = crate::production_cash::decode_derivative_inventory(
             "account",
             positions,
@@ -1345,11 +1360,14 @@ pub(super) mod tests {
             .observed_derivative_cut(audit, history.as_of, (at + 8).into())
             .unwrap();
         cut.attach_contract_opening(scope, history, None).unwrap();
-        let mut wrong = fills.to_vec();
-        wrong[0].commission = Money::zero(Currency::RUB());
-        assert!(cut.bind_local_contract(journal, account, &wrong).is_err());
-        assert!(cut.bind_local_contract(journal, account, &[]).is_err());
-        assert_eq!(cut.opening.len(), fills.len());
+
+        if !fills.is_empty() {
+            let mut wrong = fills.to_vec();
+            wrong[0].commission = Money::zero(Currency::RUB());
+            assert!(cut.bind_local_contract(journal, account, &wrong).is_err());
+            assert!(cut.bind_local_contract(journal, account, &[]).is_err());
+            assert_eq!(cut.opening.len(), fills.len());
+        }
         cut.bind_local_contract(journal, account, fills).unwrap();
         assert!(cut.opening.is_empty());
         assert_eq!(cut.facts.len(), fills.len());
@@ -1359,8 +1377,9 @@ pub(super) mod tests {
                 cache, journal, trader, route, account, &cut,
             )
         };
-        verify(client).unwrap();
+        assert!(verify(client).unwrap().is_none());
         assert!(verify(ClientId::from("OTHER")).is_err());
+        crate::class_execution::tests::check_contract_engine(path, scope, journal, cache, &cut);
         journal
             .verify_recovery_batch(cache, client, trader, scope.instruments(), &cut.orders)
             .unwrap();

@@ -2474,7 +2474,7 @@ pub(crate) mod tests {
                 max_pages: 1,
             };
             crate::class_recovery::check_local_contract_replay(
-                &class, &journal, &history, &fills, cache,
+                path, &class, &journal, &history, &fills, cache,
             );
             history.as_of = (history.as_of.as_u64() + 1).into();
             let repeated = journal.retain_contract_execution(history.clone()).unwrap();

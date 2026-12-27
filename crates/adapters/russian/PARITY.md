@@ -5681,6 +5681,14 @@ An empty operations list needs separate broker confirmation of rejection
 or cancellation. The same split applies to `refresh_derivative_state()`
 and subsequent status queries. Recovery does not enable new submissions.
 
+Before publishing cash after replay or a later account poll, the client
+requires the terminal native order and matching execution history. A
+purchase must have its original netting position, including each fill and
+its final commission. A matching net quantity alone is insufficient.
+The model tests register the production factory with ExecutionEngine and
+repeat the acceptance, execution and terminal recovery sequence for DAY
+and IOC orders. Live broker restart acceptance is still outstanding.
+
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
 submission event. On replay it checks the account, strategy, authorized
