@@ -6933,6 +6933,19 @@ impl OrderJournal {
 
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
+        // Every live status query rechecks the broker. Keep the original
+        // terminal timestamp and avoid appending identical confirmations.
+        if let Record::UnfilledProductionContract { observation, .. } = &record
+            && observation.status.is_terminal()
+            && let Some(prior) = self.latest(observation.request_id)
+        {
+            let mut original = observation.clone();
+            original.observed_at = prior.observed_at;
+            if original == *prior {
+                return Ok(());
+            }
+        }
+
         // A full sandbox refresh polls terminal orders on every preview
         // and restart. Keep the receipt time in memory when the entire
         // observation except for that time is already durable.
@@ -7101,7 +7114,7 @@ impl OrderJournal {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::enums::TimeInForce;
+    use nautilus_model::{enums::TimeInForce, financial::DatedTerms};
 
     use super::*;
     use crate::orders::tests::prepared;
@@ -7334,16 +7347,19 @@ mod tests {
             Some(event)
         );
         let original = std::fs::read_to_string(&path).unwrap();
+        verify_contract_factory(&path, item.clone(), terms.clone(), native.trader_id());
         if lot_size == 10 {
             verify_unfilled_contract_recovery(&path, &order, tif);
         } else {
             crate::history_recovery::tests::verify_local_contract_settlement(
                 &path,
                 &item,
-                &TermsBook::new(vec![terms]).unwrap(),
+                &TermsBook::new(vec![terms.clone()]).unwrap(),
                 &order,
+                &cache,
             );
         }
+        verify_contract_factory(&path, item, terms, native.trader_id());
         let without_receipt = original
             .lines()
             .filter(|row| !row.contains("DirectAdmission"))
@@ -7351,6 +7367,57 @@ mod tests {
             .join("\n");
         std::fs::write(&path, without_receipt + "\n").unwrap();
         assert!(OrderJournal::reopen_scoped(&path, "account", anchor).is_err());
+    }
+
+    fn verify_contract_factory(
+        path: &Path,
+        item: VerifiedInstrument,
+        terms: DatedTerms,
+        trader: TraderId,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{
+            cache::CacheView, clock::VirtualClock, factories::ExecutionClientFactory,
+        };
+
+        use crate::execution_client::{
+            TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+            TBankReconciliationConfig,
+        };
+
+        let mut config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: path.into(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: vec![item],
+            },
+            instrument: terms.instrument,
+            terms: vec![terms],
+            max_age_ns: 30_000_000_000,
+            additional_instruments: vec![],
+        };
+        let create = |config: &TBankProductionExecutionConfig| {
+            TBankProductionExecutionFactory.create(
+                trader,
+                "TBANK",
+                config,
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+        };
+        let before = std::fs::read(path).unwrap();
+        let client = create(&config).unwrap();
+        assert!(client.requires_durable_execution_facts());
+        assert!(!client.settles_contract_expirations());
+        assert!(create(&config).is_err());
+        drop(client);
+        config.reconciliation.instruments[0].manifest.position_uid = "foreign".into();
+        assert!(create(&config).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
     fn verify_unfilled_contract_recovery(path: &Path, order: &PreparedOrder, tif: TimeInForce) {
@@ -7442,7 +7509,18 @@ mod tests {
             assert!(owner.record_order_state(id, new, at).is_err());
             row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_REJECTED");
         }
-        owner.record_order_state(id, row, at).unwrap();
+        let terminal = owner.record_order_state(id, row.clone(), at).unwrap();
+        drop(owner);
+        let before = std::fs::read(path).unwrap();
+        let mut owner = reopen();
+        let later = UnixNanos::from(at.as_u64() + 1);
+        assert_eq!(
+            owner.record_order_state(id, row.clone(), later).unwrap(),
+            terminal
+        );
+        row["initialSecurityPrice"]["nano"] = json!(250_000_001);
+        assert!(owner.record_order_state(id, row, later).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
         drop(owner);
         assert!(reopen().journal().pending().is_empty());
         let reports =
@@ -7461,8 +7539,9 @@ mod tests {
         assert!(!data.contains("ignored broker text"));
         let changed = data.replace(r#""nano":250000000"#, r#""nano":250000001"#);
         assert_ne!(changed, data);
-        std::fs::write(path, changed).unwrap();
-        assert!(OrderJournal::reopen_scoped(path, "account", anchor).is_err());
+        let broken = path.with_file_name("broken-unfilled.jsonl");
+        std::fs::write(&broken, changed).unwrap();
+        assert!(OrderJournal::reopen_scoped(&broken, "account", anchor).is_err());
     }
 
     #[rstest::rstest]

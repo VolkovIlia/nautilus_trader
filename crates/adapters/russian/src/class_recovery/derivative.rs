@@ -389,6 +389,73 @@ impl ClassCut {
         self.opening_info.is_some()
     }
 
+    // The full broker ledger initially labels every fill as opening inventory.
+    // Move only the verified local execution into the engine's replay batch.
+    pub(crate) fn bind_local_contract(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        fills: &[FillReport],
+    ) -> anyhow::Result<()> {
+        let id = journal.production_contract_request()?;
+        let order = journal
+            .order(id)
+            .context("missing local contract request")?;
+        let obs = journal
+            .latest(id)
+            .context("missing local contract status")?;
+        let report = reports::order_report(account, order, obs)?;
+        anyhow::ensure!(
+            self.orders.is_empty()
+                && self.facts.is_empty()
+                && obs.status.is_terminal()
+                && self.units == report.filled_qty.as_decimal()
+                && order.side() == OrderSide::Buy
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.account_id == account),
+            "expected one terminal production contract purchase from flat inventory"
+        );
+        let facts: Vec<_> = fills.iter().map(fact).collect();
+        let mut expected = crate::recovery::broker_fact_prefix(&report, &facts)?;
+        for row in self
+            .opening
+            .iter()
+            .filter(|row| row.venue_order_id == report.venue_order_id)
+        {
+            let local = expected
+                .remove(&row.trade_id)
+                .context("unexpected local contract trade")?;
+            let mut broker = row.clone();
+            anyhow::ensure!(
+                broker
+                    .client_order_id
+                    .is_some_and(|client| client.as_str() == id.as_str()),
+                "contract trade belongs to another request"
+            );
+            broker.client_order_id = local.client_order_id;
+            broker.ts_init = local.ts_init;
+            anyhow::ensure!(
+                broker == *local,
+                "local contract fill differs from verified ledger"
+            );
+        }
+        anyhow::ensure!(
+            expected.is_empty(),
+            "local contract fills missing from broker ledger"
+        );
+        self.opening
+            .retain(|row| row.venue_order_id != report.venue_order_id);
+
+        if let Some(first) = self.opening.first() {
+            self.opening_at = first.ts_init;
+        }
+        self.local_units = self.units;
+        self.facts = facts;
+        self.orders.push(report);
+        Ok(())
+    }
+
     fn attach_contract_opening(
         &mut self,
         scope: &ClassScope,
@@ -782,6 +849,45 @@ impl ClassScope {
         Ok((history, cut, reports))
     }
 
+    pub(super) async fn local_contract_cut(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+        account: AccountId,
+    ) -> anyhow::Result<ClassCut> {
+        let id = owner.journal().production_contract_request()?;
+        let order = owner
+            .journal()
+            .order(id)
+            .context("missing local contract intent")?;
+        anyhow::ensure!(
+            order.instrument() == self.instrument() && order.matches_listing(&self.verified),
+            "production contract differs from retained listing"
+        );
+        let (history, mut cut, _) = self
+            .verified_contract_history(client, owner, &HashSet::new())
+            .await?;
+        let opening = owner
+            .journal()
+            .rest_spot_baseline()
+            .context("missing local contract opening")?;
+        let fills = if opening.observer_new_orders(&history)?.is_empty() {
+            // An empty operations response alone cannot resolve a lost acknowledgement.
+            let state = owner.recover(id).await?;
+            anyhow::ensure!(
+                state.status.is_terminal() && state.lots_executed == 0,
+                "unresolved production contract order"
+            );
+            Vec::new()
+        } else {
+            owner.retain_contract_execution(history)?
+        };
+        owner.journal().verify_private_recovery_inventory()?;
+        cut.bind_local_contract(owner.journal(), account, &fills)?;
+        cut.require_fresh(clock(), self.max_age_ns)?;
+        Ok(cut)
+    }
+
     pub(crate) async fn working_observer_cut(
         &self,
         client: &TBankClient,
@@ -1167,11 +1273,106 @@ fn verify_flat_margin(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use nautilus_common::cache::Cache;
     use nautilus_model::{enums::AvgPxReconciliation, identifiers::ClientId, types::MarginBalance};
 
     use super::*;
     use crate::accounts::{AccountAccess, ObservationWindow, decode};
+
+    pub(crate) fn check_local_contract_replay(
+        scope: &ClassScope,
+        journal: &OrderJournal,
+        history: &ReconciledSpotHistory,
+        fills: &[FillReport],
+        cache: &Cache,
+    ) {
+        let account = Environment::Production
+            .account_id(&history.account)
+            .unwrap();
+        let client = ClientId::from("TBANK");
+        let id = journal.production_contract_request().unwrap();
+        let trader = journal
+            .order(id)
+            .unwrap()
+            .direct_submission()
+            .unwrap()
+            .trader_id;
+        let units = history.positions[&scope.instrument()];
+        let at = history.as_of.as_u64();
+        let window = |offset: u64| ObservationWindow {
+            started_at: (at + offset).into(),
+            received_at: (at + offset + 1).into(),
+        };
+        let (key, kind) = if scope.verified.manifest.family == InstrumentFamily::Future {
+            ("futures", "futures")
+        } else {
+            ("options", "option")
+        };
+        let cash = json!({"currency":"rub","units":(history.cash_nanos / 1_000_000_000).to_string(),
+            "nano":history.cash_nanos % 1_000_000_000});
+        let positions = json!({"accountId":"account","money":[cash],
+            "blocked":[{"currency":"rub","units":"0"}],(key):[{"instrumentUid":"uid","positionUid":"pos",
+            "balance":units.to_string()}]});
+        let portfolio = json!({"accountId":"account","positions":[
+            {"instrumentUid":"rub","positionUid":"rub-pos","instrumentType":"currency",
+            "ticker":"RUB000UTSTOM","currentPrice":{"currency":"rub","units":"1"},
+            "quantity":cash,"blockedLots":{"units":"0"}},
+            {"instrumentUid":"uid","positionUid":"pos","instrumentType":kind,
+            "quantity":{"units":units.to_string()}}
+        ],"totalVarMargin":{"currency":"rub","units":"0"}});
+        let inventory = crate::production_cash::decode_derivative_inventory(
+            "account",
+            positions,
+            portfolio,
+            scope.instruments(),
+            (window(4), window(6)),
+            None,
+        )
+        .unwrap();
+        let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
+        let audit = ProductionCashAudit {
+            access: AccountAccess {
+                account: "account".into(),
+                full_access: false,
+                opened_at: Some(history.opened_at),
+                window: window(2),
+            },
+            balance,
+            inventory,
+        };
+        let mut cut = scope
+            .observed_derivative_cut(audit, history.as_of, (at + 8).into())
+            .unwrap();
+        cut.attach_contract_opening(scope, history, None).unwrap();
+        let mut wrong = fills.to_vec();
+        wrong[0].commission = Money::zero(Currency::RUB());
+        assert!(cut.bind_local_contract(journal, account, &wrong).is_err());
+        assert!(cut.bind_local_contract(journal, account, &[]).is_err());
+        assert_eq!(cut.opening.len(), fills.len());
+        cut.bind_local_contract(journal, account, fills).unwrap();
+        assert!(cut.opening.is_empty());
+        assert_eq!(cut.facts.len(), fills.len());
+        assert!(cut.bind_local_contract(journal, account, fills).is_err());
+        let verify = |route| {
+            crate::class_execution::verify_contract_replay(
+                cache, journal, trader, route, account, &cut,
+            )
+        };
+        verify(client).unwrap();
+        assert!(verify(ClientId::from("OTHER")).is_err());
+        journal
+            .verify_recovery_batch(cache, client, trader, scope.instruments(), &cut.orders)
+            .unwrap();
+        let (status, opening) = scope.mass_status(client, account, cut).unwrap();
+        assert!(opening.is_empty());
+        assert_eq!(status.execution_facts().len(), fills.len());
+        assert_eq!(status.order_reports().len(), 1);
+        assert_eq!(
+            status.position_reports()[&scope.instrument()][0].signed_decimal_qty,
+            units
+        );
+    }
 
     #[rstest::rstest]
     #[case(false)]

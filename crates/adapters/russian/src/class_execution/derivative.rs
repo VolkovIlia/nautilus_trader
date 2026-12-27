@@ -1537,7 +1537,7 @@ impl ClassExecutionClient {
         report_ids: &HashSet<&str>,
         query: Option<ObserverOrderQuery<'_>>,
     ) -> anyhow::Result<Option<(ClassCut, Vec<OrderStatusReport>)>> {
-        if !self.observes_production_derivative() {
+        if !self.observes_production_derivative() || self.local_contract_recovery {
             return Ok(None);
         }
         let prior = {
@@ -1726,6 +1726,28 @@ impl TBankProductionExecutionConfig {
             result.verified = listings[0].clone();
         }
         Ok(result)
+    }
+
+    pub(super) fn derivative_reconciliation_owner(&self) -> anyhow::Result<SandboxOrderClient> {
+        let owner = self.contract_journal_owner()?;
+        let journal = owner.journal();
+        if journal.requests().is_empty() {
+            ClassScope::check_observer_journal(journal, self.instrument)?;
+        } else {
+            let id = journal.production_contract_request()?;
+            anyhow::ensure!(
+                journal
+                    .order(id)
+                    .is_some_and(|order| order.instrument() == self.instrument
+                        && self
+                            .reconciliation
+                            .instruments
+                            .iter()
+                            .any(|item| order.matches_listing(item))),
+                "missing local contract listing"
+            );
+        }
+        Ok(owner)
     }
 
     pub(super) fn derivative_observer(&self) -> anyhow::Result<SandboxOrderClient> {
@@ -2109,7 +2131,7 @@ impl TBankProductionExecutionConfig {
     /// Verify a production derivative account without starting a node.
     ///
     /// Include every security and contract. The first scoped ID must be a derivative.
-    /// The unlocked journal must belong to the first scoped contract and contain no local orders.
+    /// The unlocked journal may contain one local contract purchase with a terminal broker outcome.
     /// The returned mass status covers the observation time only.
     ///
     /// # Errors
@@ -2120,7 +2142,7 @@ impl TBankProductionExecutionConfig {
     ) -> anyhow::Result<(AccountState, ExecutionMassStatus)> {
         let config = &self.reconciliation;
         let mut scope = self.derivative_scope()?;
-        let mut owner = self.derivative_observer()?;
+        let mut owner = self.derivative_reconciliation_owner()?;
         let account = owner.account_id()?;
         let client = TBankClient::new(
             Environment::Production,

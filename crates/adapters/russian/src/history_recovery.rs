@@ -2277,8 +2277,9 @@ fn spot_ledger(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use nautilus_common::messages::execution::{
-        GenerateOrderStatusReport, GenerateOrderStatusReports,
+    use nautilus_common::{
+        cache::Cache,
+        messages::execution::{GenerateOrderStatusReport, GenerateOrderStatusReports},
     };
     use nautilus_model::{
         financial::ExactMoney, identifiers::Symbol, instruments::Equity, types::Currency,
@@ -2292,6 +2293,7 @@ pub(crate) mod tests {
         item: &VerifiedInstrument,
         book: &TermsBook,
         order: &crate::orders::PreparedOrder,
+        cache: &Cache,
     ) {
         use nautilus_common::messages::execution::GenerateFillReports;
 
@@ -2461,6 +2463,18 @@ pub(crate) mod tests {
                 } else {
                     crate::orders::BrokerOrderStatus::Cancelled
                 }
+            );
+            let class = crate::class_recovery::ClassScope {
+                verified: item.clone(),
+                book: std::sync::Arc::new(TermsBook::new(book.ordered_versions()).unwrap()),
+                listings: std::sync::Arc::default(),
+                max_short_lots: None,
+                asset_wallet: None,
+                max_age_ns: 1_000,
+                max_pages: 1,
+            };
+            crate::class_recovery::check_local_contract_replay(
+                &class, &journal, &history, &fills, cache,
             );
             history.as_of = (history.as_of.as_u64() + 1).into();
             let repeated = journal.retain_contract_execution(history.clone()).unwrap();

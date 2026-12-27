@@ -9,6 +9,8 @@ use std::{
 };
 
 use anyhow::Context;
+#[cfg(test)]
+pub(crate) use derivative::tests::check_local_contract_replay;
 use nautilus_common::clients::ClientConnectionIssue;
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
@@ -1200,6 +1202,14 @@ impl ClassScope {
         );
 
         if owner.environment() == crate::tbank::Environment::Production && self.is_derivative() {
+            if !owner.journal().requests().is_empty() {
+                return tokio::time::timeout(
+                    std::time::Duration::from_nanos(self.max_age_ns),
+                    Box::pin(self.local_contract_cut(client, owner, account)),
+                )
+                .await
+                .context("production contract recovery timed out")?;
+            }
             self.check_derivative_journal(owner.journal())?;
             let (mut cut, update) = self
                 .production_derivative_cut(

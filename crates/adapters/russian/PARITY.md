@@ -5670,7 +5670,16 @@ principal. Option premiums use the admitted multiplier. Repeating recovery
 returns the original client order ID and timestamps without appending
 another fill. Further trades, changed evidence or missing terms prevent
 automatic reconciliation. Production contract dispatch remains disabled.
-The read-only observer still refuses a journal containing a local intent.
+The observer API still refuses a journal containing a local intent.
+
+The standard production execution factory recognizes the same journal on
+LiveNode restart. The original account, cached contract, strategy route
+and order are required. On a quiet account the client reconciles the
+terminal outcome, moves local fills out of opening inventory and gives
+ExecutionEngine the original order status and final execution facts.
+An empty operations list needs separate broker confirmation of rejection
+or cancellation. The same split applies to `refresh_derivative_state()`
+and subsequent status queries. Recovery does not enable new submissions.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

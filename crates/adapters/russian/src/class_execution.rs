@@ -142,6 +142,7 @@ pub(crate) struct ClassExecutionClient {
     derivative_mode: DerivativeMode,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
+    local_contract_recovery: bool,
     delivery_enabled: bool,
     interrupted_releases: Rc<RefCell<crate::recovery::InterruptedReleases>>,
     admission: Arc<ClassGate>,
@@ -544,7 +545,7 @@ impl ClassExecutionClient {
         let book = &scope.book;
         let derivative_recovery = matches!(mode, ClassMode::DerivativeRecovery(_));
         let owner = match mode {
-            ClassMode::ProductionDerivative(config) => config.derivative_observer()?,
+            ClassMode::ProductionDerivative(config) => config.derivative_reconciliation_owner()?,
             ClassMode::ProductionDelivery(config) => {
                 let anchor = config.instrument;
                 anyhow::ensure!(
@@ -618,6 +619,8 @@ impl ClassExecutionClient {
             cache,
             node_clock,
             client,
+            local_contract_recovery: matches!(mode, ClassMode::ProductionDerivative(_))
+                && !owner.journal().requests().is_empty(),
             admission_writer: owner.journal().admission_writer(),
             owner: Some(Arc::new(tokio::sync::Mutex::new(owner))),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
@@ -1187,9 +1190,10 @@ fn verify_class_reductions(
         if matches!(
             intent.family(),
             Some(InstrumentFamily::Future | InstrumentFamily::Option)
-        ) && journal
-            .latest(request)
-            .is_none_or(|state| !state.status.is_terminal())
+        ) && (journal.is_production_contract(request)
+            || journal
+                .latest(request)
+                .is_none_or(|state| !state.status.is_terminal()))
         {
             verify_derivative_inventory(
                 cache,
@@ -1234,6 +1238,46 @@ fn verify_class_reductions(
             );
         }
     }
+    Ok(())
+}
+
+// A terminal broker report can arrive before the first native submission
+// event. Project that event on a copy, then check every already applied fill.
+pub(crate) fn verify_contract_replay(
+    cache: &Cache,
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    client: ClientId,
+    account: AccountId,
+    cut: &ClassCut,
+) -> anyhow::Result<()> {
+    verify_class_reductions(cache, journal, trader, client, account)?;
+    let [report] = cut.orders.as_slice() else {
+        anyhow::bail!("expected a single recovered contract order");
+    };
+    let id = report
+        .client_order_id
+        .context("missing local contract identity")?;
+    let mut order = cache.try_order_owned(&id)?;
+    let submitted = crate::recovery::retained_submission(journal, &order, report)?
+        .context("missing original contract submission")?;
+
+    if order.status() == OrderStatus::Initialized {
+        order.apply(OrderEventAny::Submitted(submitted))?;
+    }
+    let fills = cut
+        .facts
+        .iter()
+        .cloned()
+        .map(ExecutionFillFact::into_final_report)
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    crate::recovery::verify_report_prefix_with(
+        &order,
+        trader,
+        report,
+        &fills,
+        |actual, expected| crate::recovery::match_fill_with_cache(cache, actual, expected),
+    )?;
     Ok(())
 }
 
@@ -1557,7 +1601,10 @@ fn native_inventory(
             &cut.orders,
         )?;
     } else {
-        if scope.is_derivative() && cut.production_inventory.is_some() && !cut.orders.is_empty() {
+        if scope.is_derivative()
+            && cut.production_inventory.is_some()
+            && cut.orders.iter().any(|row| row.order_status.is_open())
+        {
             let retained =
                 crate::provider::ReconciledDays::capture_owned(&cache, trader, client, account)?;
             anyhow::ensure!(
@@ -1879,7 +1926,9 @@ impl LifecyclePoll {
                         owner.try_lock().context("sandbox order lane busy")?
                     };
 
-                    if let Some(prior) = observer {
+                    if let Some(prior) = observer
+                        && owner.journal().requests().is_empty()
+                    {
                         // A quiet account still needs its normal wallet cut.
                         // Never infer that cut from a list of working orders.
                         if !prior.is_empty()
@@ -2652,7 +2701,18 @@ impl ExecutionClient for ClassExecutionClient {
 
         let working = self.retained_purchase_cut(&owner).await?;
         let baseline = owner.journal().rest_spot_baseline();
-        if self.observes_production_derivative() {
+
+        if self.local_contract_recovery {
+            let cache = self.cache.try_borrow()?;
+            anyhow::ensure!(
+                cache.account(&self.account).is_some(),
+                "original contract account missing"
+            );
+            let cached = cache
+                .instrument(&self.scope.instrument())
+                .context("original contract missing")?;
+            check_retained_derivative(cached, &native[0])?;
+        } else if self.observes_production_derivative() {
             self.scope.check_derivative_journal(owner.journal())?;
             if baseline.is_some() && working.is_none() {
                 self.scope
@@ -2909,6 +2969,32 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
 
+        if self.local_contract_recovery {
+            let mut owner = self.owner()?.lock().await;
+            let cut = self.cut_with_owner(&mut owner).await?;
+            if let Some((execution, broker)) = owner.journal().opening_order(cmd)? {
+                let item = self.scope.listing(execution.instrument_id)?;
+                return execution
+                    .opening
+                    .as_ref()
+                    .context("missing opening order terms")?
+                    .report(self.account, execution, broker, item, cut.opening_at)
+                    .map(Some);
+            }
+            owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
+            let report = cut
+                .orders
+                .into_iter()
+                .next()
+                .context("missing local contract report")?;
+            anyhow::ensure!(
+                cmd.instrument_id
+                    .is_none_or(|id| id == report.instrument_id),
+                "local contract query mismatch"
+            );
+            return Ok(Some(report));
+        }
+
         if self.observes_production_derivative() {
             let owner = self.owner()?.lock().await;
             if owner.journal().opening_order(cmd)?.is_none() {
@@ -2974,6 +3060,15 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
+        if self.local_contract_recovery {
+            reports::validate_order_query(cmd)?;
+            let mut owner = self.owner()?.lock().await;
+            self.cut_with_owner(&mut owner).await?;
+            return owner
+                .journal()
+                .retained_order_status_reports_with_opening(cmd, self.scope.instruments());
+        }
+
         if self.client.environment() == Environment::Production {
             if cmd.open_only {
                 reports::validate_order_query(cmd)?;
@@ -3069,7 +3164,10 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
-        if self.observes_production_derivative() && !self.has_observer_orders()? {
+        if self.observes_production_derivative()
+            && !self.local_contract_recovery
+            && !self.has_observer_orders()?
+        {
             return self.live_observer_fills(&cmd).await;
         }
         let mut cut = self.cut().await?;
@@ -3089,7 +3187,7 @@ impl ExecutionClient for ClassExecutionClient {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_position_query(cmd, self.scope.instruments())?;
 
-        if self.observes_production_derivative() {
+        if self.observes_production_derivative() && !self.local_contract_recovery {
             return self.live_observer_positions(cmd).await;
         }
         self.scope
@@ -3126,7 +3224,18 @@ impl ExecutionClient for ClassExecutionClient {
         }
         let cache = self.cache.try_borrow()?;
 
-        if !self.observes_production_derivative() {
+        if self.local_contract_recovery {
+            verify_contract_replay(
+                &cache,
+                owner.journal(),
+                self.trader,
+                self.id,
+                self.account,
+                &cut,
+            )?;
+        }
+
+        if !self.observes_production_derivative() || self.local_contract_recovery {
             owner.journal().verify_recovery_batch(
                 &cache,
                 self.id,
@@ -3228,7 +3337,7 @@ impl ExecutionClient for ClassExecutionClient {
             "class query cache identity mismatch"
         );
 
-        if self.observes_production_derivative() {
+        if self.observes_production_derivative() && !self.local_contract_recovery {
             self.check_report_scope(Some(cmd.instrument_id))?;
             anyhow::ensure!(
                 self.admission.state() == ClassAdmission::Ready
@@ -4804,6 +4913,18 @@ async fn publish_order(
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
     let request = publication.request();
+    if owner.journal().is_production_contract(request) {
+        let ClassPublication::Query(_, cached) = publication else {
+            anyhow::bail!("production contract recovery is read-only");
+        };
+        let mut cut = scope
+            .reconcile(client, owner, account, ClassRefresh::Full)
+            .await?;
+        let report = cut.orders.pop().context("missing local contract report")?;
+        crate::recovery::retained_submission(owner.journal(), &cached, &report)?
+            .context("missing local contract submission")?;
+        return publish_confirmed_order(id, report, cut.facts, sender);
+    }
     let resting = owner
         .journal()
         .order(request)
