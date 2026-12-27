@@ -397,6 +397,16 @@ impl ClassCut {
         account: AccountId,
         fills: &[FillReport],
     ) -> anyhow::Result<()> {
+        self.bind_contract_facts(journal, account, fills.iter().map(fact).collect(), false)
+    }
+
+    fn bind_contract_facts(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        facts: Vec<ExecutionFillFact>,
+        partial: bool,
+    ) -> anyhow::Result<()> {
         let id = journal.production_contract_request()?;
         let order = journal
             .order(id)
@@ -408,15 +418,18 @@ impl ClassCut {
         anyhow::ensure!(
             self.orders.is_empty()
                 && self.facts.is_empty()
-                && obs.status.is_terminal()
+                && (if partial {
+                    obs.status == BrokerOrderStatus::Partial
+                } else {
+                    obs.status.is_terminal()
+                })
                 && self.units == report.filled_qty.as_decimal()
                 && order.side() == OrderSide::Buy
                 && order
                     .direct_submission()
                     .is_some_and(|event| event.account_id == account),
-            "expected one terminal production contract purchase from flat inventory"
+            "expected one production contract purchase from flat inventory"
         );
-        let facts: Vec<_> = fills.iter().map(fact).collect();
         let mut expected = crate::recovery::broker_fact_prefix(&report, &facts)?;
         for row in self
             .opening
@@ -433,6 +446,7 @@ impl ClassCut {
                     .is_some_and(|client| client.as_str() == id.as_str()),
                 "contract trade belongs to another request"
             );
+
             broker.client_order_id = local.client_order_id;
             broker.ts_init = local.ts_init;
             anyhow::ensure!(
@@ -947,17 +961,21 @@ impl ClassScope {
         start: UnixNanos,
     ) -> anyhow::Result<ClassCut> {
         let id = owner.journal().production_contract_request()?;
+        let partial = listed.status == BrokerOrderStatus::Partial;
         anyhow::ensure!(
             listed.request_id == id
-                && listed.status == BrokerOrderStatus::New
+                && (partial || listed.status == BrokerOrderStatus::New)
                 && listed.order_date.is_some(),
-            "expected one unfilled local DAY purchase"
+            "expected one working local DAY purchase"
         );
-        let initial = owner.recover(id).await?;
-        anyhow::ensure!(
-            same_working_order(&initial, listed),
-            "working contract changed before pricing"
-        );
+
+        if !partial {
+            let initial = owner.recover(id).await?;
+            anyhow::ensure!(
+                same_working_order(&initial, listed),
+                "working contract changed before pricing"
+            );
+        }
         let journal = owner.journal();
         let order = journal.order(id).context("missing contract intent")?;
         let item = self.verified.refreshed(client, &self.book).await?;
@@ -971,7 +989,7 @@ impl ClassScope {
         let (amount, fee) = Self::purchase_cost(
             client,
             order,
-            order.lots(),
+            order.lots() - listed.lots_executed,
             &item,
             terms,
             &mut HashMap::new(),
@@ -980,39 +998,63 @@ impl ClassScope {
         let mut reserve = PurchaseReserve::default();
         reserve.add(id.as_str(), item.manifest.family, amount, fee)?;
         let fee = crate::execution::money_nanos(fee)?;
-        journal.verify_working_contract_charge(reserve.total, fee)?;
+        if !partial {
+            journal.verify_working_contract_charge(reserve.total, fee)?;
+        }
         let opening = journal
             .rest_spot_baseline()
             .context("missing working contract opening")?;
         let scope = self.contract_history(journal.account(), opening.opened_at)?;
-        let (current, _, _) = client
-            .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
-            .await?;
+        let current = if partial {
+            client
+                .read_partial_contract(&scope, self.max_pages, order, &listed.venue_order_id)
+                .await?
+        } else {
+            let (current, _, _) = client
+                .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+                .await?;
+            anyhow::ensure!(
+                !opening.verify_observer_refresh(&current)?,
+                "working contract ledger changed"
+            );
+            current
+        };
         journal.verify_spot_income(&current)?;
-        anyhow::ensure!(
-            !opening.verify_observer_refresh(&current)?,
-            "working contract ledger changed"
-        );
         let (mut cut, update) = self
-            .production_derivative_cut(client, journal.account(), Some(opening), Some(&reserve))
+            .production_derivative_cut(client, journal.account(), Some(&current), Some(&reserve))
             .await?;
         anyhow::ensure!(update.is_none(), "cash changed with working contract");
         journal.preserve_opening_time(&mut cut.opening);
         if let Some(first) = cut.opening.first() {
             cut.opening_at = first.ts_init;
         }
-        let confirmed = owner.recover(id).await?;
+
+        if !partial {
+            let confirmed = owner.recover(id).await?;
+            anyhow::ensure!(
+                same_working_order(&confirmed, listed),
+                "working contract state changed"
+            );
+        }
         let active =
             crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
                 .await?;
         anyhow::ensure!(
-            same_working_order(&initial, &confirmed)
-                && matches!(active.as_slice(), [row] if same_working_order(row, listed)),
+            matches!(active.as_slice(), [row] if same_working_order(row, listed)),
             "working contract changed during wallet observation"
         );
         owner.verify_no_stops().await?;
-        owner.journal().verify_private_recovery_inventory()?;
-        cut.bind_working_contract(owner.journal(), account, listed, &reserve, fee)?;
+        if partial {
+            owner
+                .journal()
+                .verify_partial_contract(&current, &active[0])?;
+            let facts = owner.retain_partial_contract(current, listed)?;
+            owner.journal().verify_private_recovery_inventory()?;
+            cut.bind_contract_facts(owner.journal(), account, facts, true)?;
+        } else {
+            owner.journal().verify_private_recovery_inventory()?;
+            cut.bind_working_contract(owner.journal(), account, listed, &reserve, fee)?;
+        }
         let end = clock();
         cut.require_fresh(end, self.max_age_ns)?;
         cut.started_at = start;
@@ -1420,7 +1462,7 @@ pub(super) mod tests {
         history: &ReconciledSpotHistory,
         fills: &[FillReport],
         cache: &Cache,
-    ) {
+    ) -> Cache {
         let account = Environment::Production
             .account_id(&history.account)
             .unwrap();
@@ -1460,20 +1502,42 @@ pub(super) mod tests {
             "quantity":{"units":units.to_string()}}
         ],"totalVarMargin":{"currency":"rub","units":"0"}});
 
-        if fills.is_empty() {
+        if units.is_zero() {
             positions[key] = json!([]);
             for field in ["totalAmountShares", "totalAmountBonds", "totalAmountEtf"] {
                 portfolio[field] = json!({"currency":"rub","units":"0"});
             }
             portfolio["totalAmountCurrencies"] = cash.clone();
-            portfolio["totalAmountPortfolio"] = cash;
+            portfolio["totalAmountPortfolio"] = cash.clone();
             portfolio["positions"].as_array_mut().unwrap().pop();
         }
         let state = journal.latest(id).unwrap();
-        let working = state.status == BrokerOrderStatus::New;
+        let partial = state.status == BrokerOrderStatus::Partial;
+        let working = state.status == BrokerOrderStatus::New || partial;
         let mut reserve = PurchaseReserve::default();
 
-        if working {
+        let guarantee = if partial && scope.verified.manifest.family == InstrumentFamily::Future {
+            10
+        } else {
+            0
+        };
+
+        if partial {
+            let free = history.cash_nanos - 12_510_000_000;
+            positions["money"][0] = json!({"currency":"rub","units":(free/1_000_000_000).to_string(),"nano":free%1_000_000_000});
+            positions["blocked"][0] =
+                json!({"currency":"rub","units":(12+guarantee).to_string(),"nano":510_000_000});
+            portfolio["positions"][0]["blockedLots"] =
+                json!({"units":(12+guarantee).to_string(),"nano":510_000_000});
+            reserve
+                .add(
+                    id.as_str(),
+                    scope.verified.manifest.family,
+                    Money::from("12.50 RUB"),
+                    Money::from("0.01 RUB"),
+                )
+                .unwrap();
+        } else if working {
             positions["money"][0] = json!({"currency":"rub","units":"74","nano":990_000_000});
             positions["blocked"][0] = json!({"currency":"rub","units":"25","nano":10_000_000});
             portfolio["positions"][0]["blockedLots"] = json!({"units":"25","nano":10_000_000});
@@ -1486,6 +1550,8 @@ pub(super) mod tests {
                 )
                 .unwrap();
         }
+        let withdrawal = json!({"money":[cash],"blocked":positions["blocked"],
+            "blockedGuarantee":[{"currency":"rub","units":guarantee.to_string()}]});
         let inventory = crate::production_cash::decode_derivative_inventory(
             "account",
             positions,
@@ -1495,7 +1561,25 @@ pub(super) mod tests {
             working.then_some(reserve.total),
         )
         .unwrap();
-        let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
+        let balance = if working {
+            use crate::accounts::WithdrawalObservation;
+            let check = |value| {
+                let read = WithdrawalObservation::decode(value, window(7)).unwrap();
+                inventory.priced_derivative_balance(
+                    scope.instruments(),
+                    &read,
+                    reserve.total,
+                    (at + 8).into(),
+                    scope.max_age_ns,
+                )
+            };
+            let mut changed = withdrawal.clone();
+            changed["blockedGuarantee"][0]["nano"] = json!(1);
+            assert!(check(changed).is_err());
+            check(withdrawal).unwrap()
+        } else {
+            inventory.recovery_cash_balance(history.cash_nanos).unwrap()
+        };
         let audit = ProductionCashAudit {
             access: AccountAccess {
                 account: "account".into(),
@@ -1520,7 +1604,18 @@ pub(super) mod tests {
             assert_eq!(cut.opening.len(), fills.len());
         }
 
-        if working {
+        let count = if partial {
+            state.stages.len()
+        } else {
+            fills.len()
+        };
+
+        if partial {
+            let facts = reports::partial_contract_facts(account, journal.order(id).unwrap(), state)
+                .unwrap();
+            cut.bind_contract_facts(journal, account, facts, true)
+                .unwrap();
+        } else if working {
             let mut wrong = state.clone();
             wrong.venue_order_id = "other".into();
             assert!(
@@ -1543,7 +1638,7 @@ pub(super) mod tests {
             cut.bind_local_contract(journal, account, fills).unwrap();
         }
         assert!(cut.opening.is_empty());
-        assert_eq!(cut.facts.len(), fills.len());
+        assert_eq!(cut.facts.len(), count);
         assert!(cut.bind_local_contract(journal, account, fills).is_err());
         let verify = |route| {
             crate::class_execution::verify_contract_replay(
@@ -1552,18 +1647,20 @@ pub(super) mod tests {
         };
         assert!(verify(client).unwrap().is_none());
         assert!(verify(ClientId::from("OTHER")).is_err());
-        crate::class_execution::tests::check_contract_engine(path, scope, journal, cache, &cut);
+        let retained =
+            crate::class_execution::tests::check_contract_engine(path, scope, journal, cache, &cut);
         journal
             .verify_recovery_batch(cache, client, trader, scope.instruments(), &cut.orders)
             .unwrap();
         let (status, opening) = scope.mass_status(client, account, cut).unwrap();
         assert!(opening.is_empty());
-        assert_eq!(status.execution_facts().len(), fills.len());
+        assert_eq!(status.execution_facts().len(), count);
         assert_eq!(status.order_reports().len(), 1);
         assert_eq!(
             status.position_reports()[&scope.instrument()][0].signed_decimal_qty,
             units
         );
+        retained
     }
 
     #[rstest::rstest]

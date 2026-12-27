@@ -184,6 +184,11 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    PartialProductionContract {
+        observation: BrokerOrderObservation,
+        listed: Box<BrokerOrderObservation>,
+        history: Box<ReconciledSpotHistory>,
+    },
     SettledProductionContract {
         observation: BrokerOrderObservation,
         matched: Box<MatchedCosts>,
@@ -2696,6 +2701,18 @@ impl OrderJournal {
                     .fills
             } else if let Some(costs) = &entry.costs {
                 crate::reports::fill_reports(account, order, obs, costs)?
+            } else if self.is_production_contract(id)
+                && obs.status == crate::orders::BrokerOrderStatus::Partial
+                && (local_terms.contains_key(&id) || inventory.contains_key(&order.instrument()))
+            {
+                if let Some(item) = inventory.get(&order.instrument()) {
+                    anyhow::ensure!(
+                        order.matches_listing(item) && order.terms_id() == item.terms_id,
+                        "partial contract listing changed"
+                    );
+                }
+                facts.extend(self.partial_contract_facts(id)?);
+                continue;
             } else if let Some(terms) = local_terms.get(&id) {
                 let family = order.family().context("missing retained family")?;
                 let spot = matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund)
@@ -5139,6 +5156,24 @@ impl OrderJournal {
         &self,
         history: &ReconciledSpotHistory,
     ) -> anyhow::Result<(BrokerOrderObservation, MatchedCosts)> {
+        let (obs, matched) = self.contract_progress(history, None)?;
+        Ok((obs, matched.context("missing terminal contract costs")?))
+    }
+
+    pub(crate) fn verify_partial_contract(
+        &self,
+        history: &ReconciledSpotHistory,
+        listed: &BrokerOrderObservation,
+    ) -> anyhow::Result<()> {
+        self.contract_progress(history, Some(listed))?;
+        Ok(())
+    }
+
+    fn contract_progress(
+        &self,
+        history: &ReconciledSpotHistory,
+        working: Option<&BrokerOrderObservation>,
+    ) -> anyhow::Result<(BrokerOrderObservation, Option<MatchedCosts>)> {
         let id = self.production_contract_request()?;
         let entry = &self.entries[&id];
         let opening = self
@@ -5152,7 +5187,33 @@ impl OrderJournal {
                 .admission
                 .as_deref()
                 .context("missing derivative admission")?,
+            working,
         )?;
+
+        if let Some(listed) = working {
+            listed.validate_retained(&entry.order)?;
+        }
+
+        if let Some(prior) = &entry.latest {
+            crate::reports::verify_execution_prefix_extension(&prior.stages, &obs.stages)?;
+            // With unchanged volume the broker can cancel the remainder,
+            // but cannot replace the posted premium or fee operation.
+            if prior.status == crate::orders::BrokerOrderStatus::Partial
+                && prior.lots_executed == obs.lots_executed
+            {
+                let retained = entry
+                    .contract_execution
+                    .as_deref()
+                    .context("missing partial contract ledger")?;
+                anyhow::ensure!(
+                    history
+                        .executions
+                        .iter()
+                        .any(|row| retained.matches_opening(row, false)),
+                    "partial contract execution evidence changed"
+                );
+            }
+        }
         self.validate_observation(&obs, None)?;
         anyhow::ensure!(
             self.private_states
@@ -5177,13 +5238,45 @@ impl OrderJournal {
         Ok((obs, matched))
     }
 
+    pub(crate) fn retain_partial_contract(
+        &mut self,
+        history: ReconciledSpotHistory,
+        listed: &BrokerOrderObservation,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let (observation, _) = self.contract_progress(&history, Some(listed))?;
+        let id = observation.request_id;
+        self.commit(Record::PartialProductionContract {
+            observation,
+            listed: Box::new(listed.clone()),
+            history: Box::new(history),
+        })?;
+        self.partial_contract_facts(id)
+    }
+
+    fn partial_contract_facts(&self, id: UUID4) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        anyhow::ensure!(
+            self.production_contract_request()? == id,
+            "unexpected contract request"
+        );
+        let entry = &self.entries[&id];
+        let obs = entry
+            .latest
+            .as_ref()
+            .context("missing contract observation")?;
+        crate::reports::partial_contract_facts(self.report_account()?, &entry.order, obs)
+    }
+
     pub(crate) fn retain_contract_execution(
         &mut self,
         history: ReconciledSpotHistory,
     ) -> anyhow::Result<Vec<FillReport>> {
         let (mut observation, matched) = self.contract_settlement(&history)?;
         let entry = &self.entries[&observation.request_id];
-        if let Some(prior) = &entry.contract_execution {
+        if entry.costs.is_some() {
+            let prior = entry
+                .contract_execution
+                .as_deref()
+                .context("missing settled contract execution")?;
             observation.observed_at = entry
                 .terminal_at
                 .context("missing first terminal timestamp")?;
@@ -5848,6 +5941,22 @@ impl OrderJournal {
                     "cannot abandon replacement while original is unresolved"
                 );
             }
+            Record::PartialProductionContract {
+                observation,
+                listed,
+                history,
+            } => {
+                let (obs, matched) = self.contract_progress(history, Some(listed))?;
+                anyhow::ensure!(
+                    obs == *observation && matched.is_none(),
+                    "invalid partial contract evidence"
+                );
+                crate::reports::partial_contract_facts(
+                    self.report_account()?,
+                    &self.entries[&obs.request_id].order,
+                    &obs,
+                )?;
+            }
             Record::SettledProductionContract {
                 observation,
                 matched,
@@ -5857,7 +5966,7 @@ impl OrderJournal {
                 let entry = &self.entries[&obs.request_id];
                 anyhow::ensure!(
                     entry.costs.is_none()
-                        && entry.contract_execution.is_none()
+                        && entry.terminal_at.is_none()
                         && obs == *observation
                         && costs == **matched,
                     "invalid or duplicate contract settlement"
@@ -6344,6 +6453,24 @@ impl OrderJournal {
         }
     }
 
+    fn install_contract_execution(
+        &mut self,
+        observation: BrokerOrderObservation,
+        history: ReconciledSpotHistory,
+    ) {
+        let id = observation.request_id;
+        let execution = history
+            .executions
+            .into_iter()
+            .find(|row| row.operation_id == observation.venue_order_id)
+            .expect("validated contract execution");
+        self.install_observation(observation, None);
+        self.entries
+            .get_mut(&id)
+            .expect("validated contract order")
+            .contract_execution = Some(Box::new(execution));
+    }
+
     fn install_observation(&mut self, mut obs: BrokerOrderObservation, total: Option<i128>) {
         self.aliases
             .insert(obs.venue_order_id.clone(), obs.request_id);
@@ -6527,14 +6654,18 @@ impl OrderJournal {
                 history,
             } => {
                 let id = observation.request_id;
-                self.install_observation(observation, None);
-                let entry = self.entries.get_mut(&id).expect("validated contract order");
-                entry.contract_execution = history
-                    .executions
-                    .into_iter()
-                    .find(|row| row.operation_id == matched.operation_id)
-                    .map(Box::new);
-                entry.costs = Some(*matched);
+                self.install_contract_execution(observation, *history);
+                self.entries
+                    .get_mut(&id)
+                    .expect("validated contract order")
+                    .costs = Some(*matched);
+            }
+            Record::PartialProductionContract {
+                observation,
+                history,
+                ..
+            } => {
+                self.install_contract_execution(observation, *history);
             }
             Record::Observe(obs)
             | Record::UnfilledProductionContract {
@@ -6948,7 +7079,8 @@ impl OrderJournal {
         self.validate(&record)?;
         // Every live status query rechecks the broker. Keep the original
         // receipt timestamp and avoid appending identical confirmations.
-        if let Record::UnfilledProductionContract { observation, .. } = &record
+        if let Record::UnfilledProductionContract { observation, .. }
+        | Record::PartialProductionContract { observation, .. } = &record
             && let Some(prior) = self.latest(observation.request_id)
         {
             let mut original = observation.clone();
@@ -7004,6 +7136,9 @@ impl OrderJournal {
         let bytes = self.append(&record)?;
         let changed = match &record {
             Record::Observe(obs)
+            | Record::PartialProductionContract {
+                observation: obs, ..
+            }
             | Record::SettledProductionContract {
                 observation: obs, ..
             }

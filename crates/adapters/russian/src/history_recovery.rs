@@ -789,6 +789,20 @@ impl ReconciledSpotHistory {
                 .orders
                 .get(&execution.operation_id)
                 .context("missing historical order")?;
+
+            if execution
+                .opening
+                .as_ref()
+                .is_some_and(|terms| terms.is_partial())
+            {
+                ordered.extend(
+                    execution
+                        .trades
+                        .iter()
+                        .map(|trade| (trade, execution, order, None)),
+                );
+                continue;
+            }
             let weights: Vec<_> = execution
                 .trades
                 .iter()
@@ -803,7 +817,7 @@ impl ReconciledSpotHistory {
                     .trades
                     .iter()
                     .zip(fees)
-                    .map(|(trade, fee)| (trade, execution, order, fee)),
+                    .map(|(trade, fee)| (trade, execution, order, Some(fee))),
             );
         }
         ordered.sort_unstable_by_key(|(trade, execution, _, _)| {
@@ -838,10 +852,14 @@ impl ReconciledSpotHistory {
                 qty.as_decimal() == units && price.as_decimal() == exact,
                 "inexact historical fill"
             );
-            let fee = NativeMoney::from_decimal_exact(
-                Decimal::try_from_i128_with_scale(fee_nanos, 9)?,
-                Currency::RUB(),
-            )?;
+            let commission = if let Some(nanos) = fee_nanos {
+                FillCommission::Final(NativeMoney::from_decimal_exact(
+                    Decimal::try_from_i128_with_scale(nanos, 9)?,
+                    Currency::RUB(),
+                )?)
+            } else {
+                FillCommission::Unknown
+            };
             let fact = ExecutionFillFact {
                 account_id,
                 instrument_id: execution.instrument_id,
@@ -850,7 +868,7 @@ impl ReconciledSpotHistory {
                 order_side: execution.side,
                 last_qty: qty,
                 last_px: price,
-                commission: FillCommission::Final(fee),
+                commission,
                 liquidity_side: LiquiditySide::NoLiquiditySide,
                 client_order_id: Some(ClientOrderId::new_checked(&order.request_id)?),
                 venue_position_id: None,
@@ -1740,6 +1758,51 @@ impl ContractHistory<'_> {
         row: &Value,
         raw: Value,
     ) -> anyhow::Result<HistoricalSpotOrder> {
+        self.verify_contract_order(execution, row, raw, false)
+    }
+
+    pub(crate) fn verify_partial(
+        &self,
+        execution: &mut HistoricalSpotExecution,
+        row: &Value,
+        raw: &Value,
+        local: &crate::orders::PreparedOrder,
+    ) -> anyhow::Result<HistoricalSpotOrder> {
+        let item = self.listing(execution)?;
+        anyhow::ensure!(
+            self.environment == Environment::Production
+                && raw["executionReportStatus"] == "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                && raw["timeInForce"] == "TIME_IN_FORCE_DAY"
+                && raw["orderRequestId"] == local.request_id().as_str()
+                && raw.get("accountId").is_none_or(|id| id == local.account())
+                && raw
+                    .get("priceType")
+                    .is_none_or(|kind| kind == &local.query_body()["priceType"])
+                && local.account() == self.account.get_issuers_id()
+                && local.instruction() == crate::orders::OrderInstruction::LimitDay
+                && local.matches_listing(item)
+                && execution.contract.is_some(),
+            "partial contract state differs from local DAY purchase"
+        );
+        let at = local.prepared_at();
+        local.verify_class_limit(raw, self.book.resolve(local.instrument(), at, at)?)?;
+        let broker = self.verify_contract_order(execution, row, raw.clone(), true)?;
+        let mut terms = execution
+            .opening
+            .clone()
+            .context("missing contract terms")?;
+        terms.confirm_state(execution, &broker, item, raw, true)?;
+        execution.opening = Some(terms);
+        Ok(broker)
+    }
+
+    fn verify_contract_order(
+        &self,
+        execution: &HistoricalSpotExecution,
+        row: &Value,
+        raw: Value,
+        partial: bool,
+    ) -> anyhow::Result<HistoricalSpotOrder> {
         let item = self.listing(execution)?;
 
         let contract = matches!(
@@ -1758,7 +1821,7 @@ impl ContractHistory<'_> {
             item,
             raw,
             self.environment == Environment::Production,
-            false,
+            partial,
             contract.then_some(self.book),
         )?;
         anyhow::ensure!(
@@ -2318,6 +2381,9 @@ pub(crate) mod tests {
             book,
         };
 
+        let mut partial_cache = None;
+        let mut partial_journal = None;
+
         for filled in [1_i64, 2] {
             std::fs::write(path, &original).unwrap();
             let mut journal = open();
@@ -2385,6 +2451,16 @@ pub(crate) mod tests {
                 100_000_000_000 - fee - if future { 0 } else { payment }
             );
 
+            let class = crate::class_recovery::ClassScope {
+                verified: item.clone(),
+                book: std::sync::Arc::new(TermsBook::new(book.ordered_versions()).unwrap()),
+                listings: std::sync::Arc::default(),
+                max_short_lots: None,
+                asset_wallet: None,
+                max_age_ns: 1_000,
+                max_pages: 1,
+            };
+
             if order.instruction() == crate::orders::OrderInstruction::LimitDay {
                 let mut new = wire.clone();
                 new["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_NEW");
@@ -2395,6 +2471,127 @@ pub(crate) mod tests {
                 journal.observe_unfilled_contract(id, new, at).unwrap();
                 drop(journal);
                 journal = open();
+            }
+
+            if filled == 1 && order.instruction() == crate::orders::OrderInstruction::LimitDay {
+                let mut active = wire.clone();
+                active["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+                let mut current = scope
+                    .replay((at.as_u64() + 50).into(), rows.clone())
+                    .unwrap();
+                let execution = &mut current.executions[0];
+                assert!(scope.verify(execution, &rows[1], active.clone()).is_err());
+                for (field, value) in [
+                    ("accountId", json!("foreign")),
+                    ("orderRequestId", json!("unknown")),
+                    ("priceType", json!("PRICE_TYPE_UNSPECIFIED")),
+                    ("timeInForce", json!("TIME_IN_FORCE_FILL_AND_KILL")),
+                    ("stages", json!([])),
+                    ("executedCommission", money(fee + 1)),
+                    ("executedOrderPrice", money(payment + 1)),
+                ] {
+                    let mut bad = active.clone();
+                    bad[field] = value;
+                    assert!(
+                        scope
+                            .verify_partial(execution, &rows[1], &bad, order)
+                            .is_err(),
+                        "{field}"
+                    );
+                }
+                let confirmed = scope
+                    .verify_partial(execution, &rows[1], &active, order)
+                    .unwrap();
+                current
+                    .orders
+                    .insert(execution.operation_id.clone(), confirmed);
+                let terms = book.resolve(order.instrument(), at, at).unwrap();
+                let listed = crate::orders::BrokerOrderObservation::decode_listed_derivative(
+                    order,
+                    active,
+                    terms,
+                    current.as_of,
+                )
+                .unwrap();
+                let mut wrong = listed.clone();
+                wrong.stages[0].trade_id = "other".into();
+                assert!(
+                    journal
+                        .retain_partial_contract(current.clone(), &wrong)
+                        .is_err()
+                );
+                assert!(journal.retain_contract_execution(current.clone()).is_err());
+                let facts = journal
+                    .retain_partial_contract(current.clone(), &listed)
+                    .unwrap();
+                assert_eq!(facts.len(), 1);
+                assert_eq!(facts[0].commission, FillCommission::Unknown);
+                assert_eq!(facts[0].last_qty.as_decimal(), Decimal::from(5));
+                assert_eq!(facts[0].last_px.as_decimal(), Decimal::new(12, 1));
+                drop(journal);
+                let bytes = std::fs::read(path).unwrap();
+                let query =
+                    GenerateFillReports::new(UUID4::new(), at, None, None, None, None, None, None);
+                assert!(OrderJournal::read_fill_reports(path, "account", anchor, &query).is_err());
+                assert_eq!(
+                    OrderJournal::read_execution_facts(
+                        path,
+                        "account",
+                        anchor,
+                        &query,
+                        scope.instruments,
+                        false
+                    )
+                    .unwrap(),
+                    facts
+                );
+                journal = open();
+                current.as_of = (at.as_u64() + 51).into();
+                assert_eq!(
+                    journal
+                        .retain_partial_contract(current.clone(), &listed)
+                        .unwrap(),
+                    facts
+                );
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                let mut changed = current.clone();
+                changed.executions[0].contract.as_mut().unwrap().fee_id = Some("changed".into());
+                assert!(journal.retain_partial_contract(changed, &listed).is_err());
+                let mut changed = history.clone();
+                changed.executions[0].contract.as_mut().unwrap().fee_id = Some("changed".into());
+                assert!(journal.retain_contract_execution(changed).is_err());
+                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                partial_journal = Some(bytes);
+                partial_cache = Some(crate::class_recovery::check_local_contract_replay(
+                    path,
+                    &class,
+                    &journal,
+                    &current,
+                    &[],
+                    cache,
+                ));
+            }
+
+            if filled == 2
+                && let Some(prefix) = &partial_journal
+            {
+                let prior_path = path.with_file_name("progress.jsonl");
+                std::fs::write(&prior_path, prefix).unwrap();
+                let mut prior =
+                    OrderJournal::reopen_scoped(&prior_path, "account", anchor).unwrap();
+                let fills = prior.retain_contract_execution(history.clone()).unwrap();
+                assert_eq!(fills.len(), 2);
+                drop(prior);
+                let prior = OrderJournal::reopen_scoped(&prior_path, "account", anchor).unwrap();
+                assert!(prior.pending().is_empty());
+                crate::class_recovery::check_local_contract_replay(
+                    &prior_path,
+                    &class,
+                    &prior,
+                    &history,
+                    &fills,
+                    partial_cache.as_ref().unwrap(),
+                );
             }
             let pending = std::fs::read(path).unwrap();
 
@@ -2464,18 +2661,15 @@ pub(crate) mod tests {
                     crate::orders::BrokerOrderStatus::Cancelled
                 }
             );
-            let class = crate::class_recovery::ClassScope {
-                verified: item.clone(),
-                book: std::sync::Arc::new(TermsBook::new(book.ordered_versions()).unwrap()),
-                listings: std::sync::Arc::default(),
-                max_short_lots: None,
-                asset_wallet: None,
-                max_age_ns: 1_000,
-                max_pages: 1,
-            };
             crate::class_recovery::check_local_contract_replay(
                 path, &class, &journal, &history, &fills, cache,
             );
+
+            if let Some(prior) = &partial_cache {
+                crate::class_recovery::check_local_contract_replay(
+                    path, &class, &journal, &history, &fills, prior,
+                );
+            }
             history.as_of = (history.as_of.as_u64() + 1).into();
             let repeated = journal.retain_contract_execution(history.clone()).unwrap();
             assert_eq!(repeated[0].ts_init, fills[0].ts_init);

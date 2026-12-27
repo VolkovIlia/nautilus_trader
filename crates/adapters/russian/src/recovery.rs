@@ -818,8 +818,21 @@ pub(crate) fn match_fill_with_cache(
     actual: &OrderFilled,
     expected: &FillReport,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        inspect_fill_with_cache(cache, actual, expected)?,
+        "deferred position fee is still unknown"
+    );
+    Ok(())
+}
+
+pub(crate) fn inspect_fill_with_cache(
+    cache: &Cache,
+    actual: &OrderFilled,
+    expected: &FillReport,
+) -> anyhow::Result<bool> {
     if actual.commission.is_some() {
-        return match_fill(actual, expected);
+        match_fill(actual, expected)?;
+        return Ok(true);
     }
     let account = cache
         .account(&actual.account_id)
@@ -864,7 +877,7 @@ pub(crate) fn match_fill_with_cache(
             "deferred option fee requires one original netting fill"
         );
     }
-    verify_deferred_position_fragments(actual, expected, fragments)
+    inspect_deferred_position_fragments(actual, expected, fragments)
 }
 
 /// Capture the complete retained account order scope on the core thread.

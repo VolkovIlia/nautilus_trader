@@ -1772,6 +1772,29 @@ pub(crate) fn sandbox_class_facts(
     pending_stage_facts(account, order, obs, stages, family, terms)
 }
 
+pub(crate) fn partial_contract_facts(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+) -> anyhow::Result<Vec<ExecutionFillFact>> {
+    anyhow::ensure!(
+        obs.status == BrokerOrderStatus::Partial
+            && order.instruction() == OrderInstruction::LimitDay
+            && order
+                .direct_submission()
+                .is_some_and(|event| event.account_id == account)
+            && matches!(
+                order.family(),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            ),
+        "unexpected partial contract source"
+    );
+    verify_execution_prefix(order, obs, &obs.stages)?;
+    stage_facts(account, order, obs, &obs.stages, &HashMap::new(), |stage| {
+        order.native_stage_quote(stage.price)
+    })
+}
+
 pub(crate) fn pending_stage_facts(
     account: AccountId,
     order: &PreparedOrder,

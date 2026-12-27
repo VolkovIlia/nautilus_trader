@@ -17,6 +17,8 @@ pub(crate) struct OpeningTerms {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfirmedOrder {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    partial: bool,
     time_in_force: Option<TimeInForce>,
     limit_nanos: Option<i128>,
 }
@@ -131,6 +133,17 @@ impl OpeningTerms {
         verified: &VerifiedInstrument,
         state: &Value,
     ) -> anyhow::Result<()> {
+        self.confirm_state(execution, order, verified, state, false)
+    }
+
+    pub(super) fn confirm_state(
+        &mut self,
+        execution: &HistoricalSpotExecution,
+        order: &HistoricalSpotOrder,
+        verified: &VerifiedInstrument,
+        state: &Value,
+        partial: bool,
+    ) -> anyhow::Result<()> {
         let mapping = &verified.manifest.mapping;
         let units = |field: &str| -> anyhow::Result<i64> {
             integer(&state[field])?
@@ -145,12 +158,18 @@ impl OpeningTerms {
             "opening order quantity, instrument or timestamp mismatch"
         );
         anyhow::ensure!(
-            match state["executionReportStatus"].as_str() {
-                Some("EXECUTION_REPORT_STATUS_FILL") => self.requested_units == filled,
-                Some("EXECUTION_REPORT_STATUS_CANCELLED") => self.requested_units > filled,
-                _ => false,
+            if partial {
+                state["executionReportStatus"] == "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                    && self.requested_units > filled
+                    && state["timeInForce"] == "TIME_IN_FORCE_DAY"
+            } else {
+                match state["executionReportStatus"].as_str() {
+                    Some("EXECUTION_REPORT_STATUS_FILL") => self.requested_units == filled,
+                    Some("EXECUTION_REPORT_STATUS_CANCELLED") => self.requested_units > filled,
+                    _ => false,
+                }
             },
-            "inconsistent terminal opening order status"
+            "inconsistent opening order status"
         );
         anyhow::ensure!(
             state["timeInForce"].is_null() || state["timeInForce"].is_string(),
@@ -197,15 +216,21 @@ impl OpeningTerms {
                 None
             };
         self.confirmed = Some(ConfirmedOrder {
+            partial,
             time_in_force,
             limit_nanos,
         });
         self.validate(execution, order)
     }
 
+    pub(super) fn is_partial(&self) -> bool {
+        self.confirmed.as_ref().is_some_and(|state| state.partial)
+    }
+
     pub(super) fn verify_local_limit(
         &self,
         order: &crate::orders::PreparedOrder,
+        partial: bool,
     ) -> anyhow::Result<()> {
         let terms = self
             .confirmed
@@ -213,7 +238,8 @@ impl OpeningTerms {
             .context("missing verified contract order terms")?;
         let limit = terms.limit_nanos.context("missing broker contract limit")?;
         anyhow::ensure!(
-            terms.time_in_force == Some(order.instruction().native_type().1)
+            terms.partial == partial
+                && terms.time_in_force == Some(order.instruction().native_type().1)
                 && order.native_price() == Some(Decimal::try_from_i128_with_scale(limit, 9)?),
             "executed contract instruction or limit differs from admission"
         );
@@ -261,6 +287,10 @@ impl OpeningTerms {
             .confirmed
             .as_ref()
             .context("opening order terms unavailable")?;
+        anyhow::ensure!(
+            !state.partial,
+            "active contract cannot be reported as opening inventory"
+        );
         let requested_units = self.requested_units;
         let filled = Self::filled(execution)?;
         let status = if filled == requested_units {

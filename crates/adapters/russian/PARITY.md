@@ -5696,8 +5696,16 @@ Both the total and the fee must match the original risk decision. The
 broker block, available balance and margin are reconciled before publication.
 The native client order ID stays distinct from the broker request UUID.
 A later terminal outcome must reach the execution engine before the client
-can publish released funds. Active partial fills and concurrent local
-contract orders still require separate reconciliation.
+can publish released funds.
+
+For one partially filled DAY purchase, both active-list reads must agree
+with the individual order state and operation history. Only the remaining
+lots are priced for the reserve. The account reflects the confirmed debit,
+while individual trade commissions remain unknown until terminal settlement.
+Use retained execution facts to inspect those trades. Final fill reports
+require settlement. Recovery checks the earlier trades before applying any
+additional executions or final fees. Concurrent local contract orders and
+live restart acceptance remain outstanding.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

@@ -392,9 +392,10 @@ impl ReconciledSpotHistory {
         opening: &Self,
         order: &crate::orders::PreparedOrder,
         admission: &crate::production_risk::DerivativeAdmission,
+        working: Option<&crate::orders::BrokerOrderObservation>,
     ) -> anyhow::Result<(
         crate::orders::BrokerOrderObservation,
-        crate::reports::MatchedCosts,
+        Option<crate::reports::MatchedCosts>,
     )> {
         use nautilus_model::{enums::OrderType, financial::ExactMoney};
 
@@ -433,11 +434,22 @@ impl ReconciledSpotHistory {
                 && order.native_units(order.lots())? == terms.requested_units,
             "contract operation differs from local submission"
         );
+
+        if let Some(listed) = working {
+            anyhow::ensure!(
+                listed.status == BrokerOrderStatus::Partial
+                    && listed.request_id == order.request_id()
+                    && order.instruction() == crate::orders::OrderInstruction::LimitDay
+                    && listed.order_date == Some(broker.placed_at)
+                    && listed.venue_order_id == execution.operation_id,
+                "partial execution differs from listed DAY order"
+            );
+        }
         execution
             .opening
             .as_ref()
             .context("missing historical order terms")?
-            .verify_local_limit(order)?;
+            .verify_local_limit(order, working.is_some())?;
 
         if terms.family == InstrumentFamily::Option {
             let multiplier = terms
@@ -450,19 +462,13 @@ impl ReconciledSpotHistory {
             );
             admission.verify_option_debit(multiplier)?;
         }
-        let weights: Vec<_> = execution
-            .trades
-            .iter()
-            .map(|trade| (trade.id.as_str(), trade.units))
-            .collect();
-        let fees = allocate_execution_commission(execution.commission_nanos, &weights)?;
         let rub = |amount_nanos| ExactMoney {
             currency: Currency::RUB(),
             amount_nanos,
         };
         let mut lots = 0_i64;
-        let mut costs = Vec::with_capacity(fees.len());
-        for (trade, fee) in execution.trades.iter().zip(fees) {
+        let mut stages = Vec::with_capacity(execution.trades.len());
+        for trade in &execution.trades {
             let stage = BrokerFillStage {
                 trade_id: trade.id.to_string(),
                 lots: trade.units / i64::from(terms.lot_size),
@@ -472,19 +478,14 @@ impl ReconciledSpotHistory {
             lots = lots
                 .checked_add(stage.lots)
                 .context("contract lot overflow")?;
-            costs.push(AllocatedTradeCost {
-                stage,
-                commission: rub(fee),
-            });
+            stages.push(stage);
         }
-        costs.sort_unstable_by(|a, b| {
-            (a.stage.execution_at, &a.stage.trade_id)
-                .cmp(&(b.stage.execution_at, &b.stage.trade_id))
-        });
-        let observation = BrokerOrderObservation {
+        let mut observation = BrokerOrderObservation {
             request_id: order.request_id(),
             venue_order_id: broker.venue_order_id.to_string(),
-            status: if lots == order.lots() {
+            status: if working.is_some() {
+                BrokerOrderStatus::Partial
+            } else if lots == order.lots() {
                 BrokerOrderStatus::Filled
             } else {
                 BrokerOrderStatus::Cancelled
@@ -492,15 +493,73 @@ impl ReconciledSpotHistory {
             lots_requested: order.lots(),
             lots_executed: lots,
             actual_commission: Some(rub(execution.commission_nanos)),
-            stages: costs.iter().map(|cost| cost.stage.clone()).collect(),
+            stages,
             observed_at: self.as_of,
             order_date: Some(broker.placed_at),
         };
+
+        if let Some(listed) = working {
+            anyhow::ensure!(
+                lots > 0
+                    && lots < order.lots()
+                    && listed.lots_executed == lots
+                    && listed.lots_requested == order.lots()
+                    && listed
+                        .actual_commission
+                        .is_none_or(|fee| Some(fee) == observation.actual_commission),
+                "listed order and partial contract ledger disagree"
+            );
+            let trades: HashMap<_, _> = observation
+                .stages
+                .iter()
+                .map(|trade| (&trade.trade_id, trade))
+                .collect();
+
+            for stage in &listed.stages {
+                anyhow::ensure!(
+                    trades.get(&stage.trade_id).is_some_and(|trade| {
+                        trade.price == stage.price
+                            && trade.lots == stage.lots
+                            && crate::orders::operation_trade_time_matches(
+                                trade.execution_at,
+                                stage.execution_at,
+                                true,
+                            )
+                    }),
+                    "listed contract trade differs from ledger"
+                );
+            }
+            observation.stages.sort_unstable_by(|a, b| {
+                (a.execution_at, &a.trade_id).cmp(&(b.execution_at, &b.trade_id))
+            });
+            return Ok((observation, None));
+        }
+
+        let weights: Vec<_> = execution
+            .trades
+            .iter()
+            .map(|trade| (trade.id.as_str(), trade.units))
+            .collect();
+        let fees = allocate_execution_commission(execution.commission_nanos, &weights)?;
+        let mut costs: Vec<_> = observation
+            .stages
+            .into_iter()
+            .zip(fees)
+            .map(|(stage, fee)| AllocatedTradeCost {
+                stage,
+                commission: rub(fee),
+            })
+            .collect();
+        costs.sort_unstable_by(|a, b| {
+            (a.stage.execution_at, &a.stage.trade_id)
+                .cmp(&(b.stage.execution_at, &b.stage.trade_id))
+        });
+        observation.stages = costs.iter().map(|cost| cost.stage.clone()).collect();
         let matched = MatchedCosts {
             operation_id: execution.operation_id.clone(),
             costs,
             bond_cash: None,
         };
-        Ok((observation, matched))
+        Ok((observation, Some(matched)))
     }
 }

@@ -45,7 +45,8 @@ impl DerivativeOpening {
     }
 
     pub(super) fn recovered_purchase(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
-        let opening = Self::capture(cache, entry)?;
+        let opening =
+            Self::capture_position(cache, entry, entry.status() == OrderStatus::PartiallyFilled)?;
         let position = cache
             .position(&entry.position_id().context("missing contract position")?)
             .context("missing contract purchase")?;
@@ -57,6 +58,10 @@ impl DerivativeOpening {
     }
 
     fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
+        Self::capture_position(cache, entry, false)
+    }
+
+    fn capture_position(cache: &Cache, entry: &OrderAny, partial: bool) -> anyhow::Result<Self> {
         let target = entry.position_id().context("missing derivative position")?;
         let position = cache
             .position(&target)
@@ -77,7 +82,7 @@ impl DerivativeOpening {
                         settled.commission = fragment.commission;
                     }
                     anyhow::ensure!(
-                        settled.commission.is_some()
+                        settled.commission.is_none() == partial
                             && &settled == *fragment
                             && settled.position_id == Some(target)
                             && settled.client_order_id == entry.client_order_id()

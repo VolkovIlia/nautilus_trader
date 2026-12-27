@@ -2131,7 +2131,7 @@ impl TBankProductionExecutionConfig {
     /// Verify a production derivative account without starting a node.
     ///
     /// Include every security and contract. The first scoped ID must be a derivative.
-    /// The unlocked journal may contain one local purchase, either an unfilled DAY or a terminal order.
+    /// The unlocked journal may contain one local purchase, either a working DAY or a terminal order.
     /// The returned mass status covers the observation time only.
     ///
     /// # Errors

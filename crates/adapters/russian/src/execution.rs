@@ -1643,6 +1643,14 @@ impl SandboxOrderClient {
         Ok((cut, facts))
     }
 
+    pub(crate) fn retain_partial_contract(
+        &mut self,
+        history: crate::history_recovery::ReconciledSpotHistory,
+        listed: &BrokerOrderObservation,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        self.journal.retain_partial_contract(history, listed)
+    }
+
     pub(crate) fn retain_contract_execution(
         &mut self,
         history: crate::history_recovery::ReconciledSpotHistory,

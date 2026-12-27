@@ -5683,7 +5683,7 @@ impl TBankSandboxExecutionClientConfig {
         })
     }
 
-    /// Read confirmed journal executions, preserving unknown spot commissions.
+    /// Read confirmed journal executions, preserving unknown commissions.
     /// Include verified pre-journal trades only when explicitly requested.
     #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
     fn retained_execution_facts(
@@ -6267,7 +6267,7 @@ impl PyTBankProductionExecutionClientConfig {
         )
     }
 
-    /// Read confirmed journal executions, preserving unknown spot commissions.
+    /// Read confirmed journal executions, preserving unknown commissions.
     /// Include verified pre-journal trades only when explicitly requested.
     #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None, *, include_opening=false))]
     fn retained_execution_facts(
@@ -6544,7 +6544,7 @@ impl PyTBankProductionExecutionClientConfig {
 
     /// Reconcile a production derivative account with the node stopped.
     /// Returns account state and mass status. A local contract journal also recovers
-    /// an unfilled DAY purchase and its reserve, or a terminal order and confirmed fills.
+    /// a working DAY purchase, confirmed trades and remaining reserve, or a terminal order and confirmed fills.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
     fn refresh_derivative_state<'py>(
         &self,

@@ -339,6 +339,45 @@ impl TBankClient {
         UnixNanos,
         Vec<OrderStatusReport>,
     )> {
+        self.contract_orders(scope, max_pages, selected, report_ids, None)
+            .await
+    }
+
+    pub(crate) async fn read_partial_contract(
+        &self,
+        scope: &history_recovery::ContractHistory<'_>,
+        max_pages: usize,
+        order: &crate::orders::PreparedOrder,
+        venue: &str,
+    ) -> anyhow::Result<history_recovery::ReconciledSpotHistory> {
+        let (history, _, _) = self
+            .contract_orders(
+                scope,
+                max_pages,
+                None,
+                Some(&HashSet::new()),
+                Some((order, venue)),
+            )
+            .await?;
+        anyhow::ensure!(
+            history.orders.contains_key(venue),
+            "missing active contract operation"
+        );
+        Ok(history)
+    }
+
+    async fn contract_orders(
+        &self,
+        scope: &history_recovery::ContractHistory<'_>,
+        max_pages: usize,
+        selected: Option<&VerifiedInstrument>,
+        report_ids: Option<&HashSet<&str>>,
+        partial: Option<(&crate::orders::PreparedOrder, &str)>,
+    ) -> anyhow::Result<(
+        history_recovery::ReconciledSpotHistory,
+        UnixNanos,
+        Vec<OrderStatusReport>,
+    )> {
         let account = scope.account.get_issuers_id();
         let read = |through| async move {
             let rows =
@@ -367,6 +406,14 @@ impl TBankClient {
             let row = operations
                 .get(&execution.operation_id)
                 .context("missing derivative operation")?;
+
+            if let Some((local, venue)) = partial
+                && venue == execution.operation_id
+            {
+                let order = scope.verify_partial(execution, row, &raw, local)?;
+                history.orders.insert(execution.operation_id.clone(), order);
+                continue;
+            }
             let order = scope.verify(execution, row, raw.clone())?;
             // Standalone fill reads can verify executions even when an archived
             // order lacks a native point limit. Journal owners retain terms
@@ -600,7 +647,7 @@ impl AccountObservation {
         Ok(orders)
     }
 
-    fn priced_derivative_balance(
+    pub(crate) fn priced_derivative_balance(
         &self,
         verified: &[VerifiedInstrument],
         withdrawal: &WithdrawalObservation,
