@@ -514,6 +514,16 @@ impl DerivativeAdmission {
         Ok(())
     }
 
+    pub(crate) fn verify_working_charge(&self, total: i128, fee: i128) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitDay
+                && self.funding.debit == Decimal::try_from_i128_with_scale(total, 9)?
+                && self.funding.fees_nanos == fee,
+            "working contract cost differs from admitted funding"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_option_debit(&self, multiplier: Decimal) -> anyhow::Result<()> {
         let premium = self
             .price

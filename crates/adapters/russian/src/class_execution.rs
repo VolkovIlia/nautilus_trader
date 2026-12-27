@@ -797,21 +797,14 @@ impl ClassExecutionClient {
     }
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
-        if self.local_contract_recovery {
-            let owner = self
-                .owner()?
-                .try_lock()
-                .context("contract recovery lane busy")?;
-            let cache = self.cache.try_borrow()?;
-            verify_contract_applied(
-                &cache,
-                owner.journal(),
-                self.trader,
-                self.id,
-                self.account,
-                cut,
-            )?;
-        }
+        let owner = self
+            .local_contract_recovery
+            .then(|| {
+                self.owner()?
+                    .try_lock()
+                    .context("contract recovery lane busy")
+            })
+            .transpose()?;
         let native = native_inventory(
             &self.cache,
             &self.scope,
@@ -819,7 +812,9 @@ impl ClassExecutionClient {
             self.trader,
             self.client_id(),
             cut,
-            InventoryCheck::Current,
+            owner.as_ref().map_or(InventoryCheck::Current, |owner| {
+                InventoryCheck::LocalContract(owner.journal())
+            }),
         )?;
 
         if require_cash {
@@ -842,6 +837,7 @@ impl ClassExecutionClient {
 
     fn lifecycle_poll(&self, sender: EventSender<ExecutionEvent>) -> anyhow::Result<LifecyclePoll> {
         Ok(LifecyclePoll {
+            local_contract_recovery: self.local_contract_recovery,
             cache: self.cache.clone(),
             owner: Arc::downgrade(self.owner()?),
             client: self.client.clone(),
@@ -1309,6 +1305,17 @@ fn verify_contract_applied(
     let order = verify_contract_replay(cache, journal, trader, client, account, cut)?
         .context("production contract replay incomplete")?;
 
+    if order.status() == OrderStatus::Accepted {
+        let venue = order
+            .venue_order_id()
+            .context("missing working contract venue")?;
+        anyhow::ensure!(
+            cache.venue_order_id(&order.client_order_id()) == Some(&venue)
+                && cache.client_order_id(&venue) == Some(&order.client_order_id()),
+            "working contract venue mapping differs from cache"
+        );
+    }
+
     if !order.filled_qty().is_zero() {
         let target =
             nautilus_common::cache::netting_position_id(order.instrument_id(), order.strategy_id());
@@ -1415,6 +1422,7 @@ fn verify_class_working_orders(
 
 #[derive(Clone, Copy)]
 enum InventoryCheck<'a> {
+    LocalContract(&'a crate::order_journal::OrderJournal),
     Current,
     ObserverStartup(&'a [OrderStatusReport]),
     RetainedPurchases,
@@ -1650,7 +1658,9 @@ fn native_inventory(
             &cut.orders,
         )?;
     } else {
-        if scope.is_derivative()
+        if let InventoryCheck::LocalContract(journal) = check {
+            verify_contract_applied(&cache, journal, trader, client, account, cut)?;
+        } else if scope.is_derivative()
             && cut.production_inventory.is_some()
             && cut.orders.iter().any(|row| row.order_status.is_open())
         {
@@ -1826,6 +1836,7 @@ type PendingLifecycleCut = (
 );
 
 struct LifecyclePoll {
+    local_contract_recovery: bool,
     cache: CacheView,
     owner: std::sync::Weak<tokio::sync::Mutex<SandboxOrderClient>>,
     client: TBankClient,
@@ -1935,6 +1946,7 @@ impl LifecyclePoll {
         };
         let observer = if self.client.environment() == Environment::Production
             && self.scope.is_derivative()
+            && !self.local_contract_recovery
             && admission == ClassAdmission::Ready
         {
             let cache = self.cache.try_borrow()?;
@@ -2097,19 +2109,42 @@ impl LifecyclePoll {
             "class admission changed"
         );
 
-        if cut.production_inventory.is_some()
-            && self.scope.is_derivative()
-            && !owner.journal().requests().is_empty()
-        {
+        if self.local_contract_recovery {
             let cache = self.cache.try_borrow()?;
-            verify_contract_applied(
+
+            if verify_contract_replay(
                 &cache,
                 owner.journal(),
                 self.trader,
                 self.client_id,
                 self.account,
                 cut,
-            )?;
+            )?
+            .is_none()
+            {
+                let report = &cut.orders[0];
+                let id = report
+                    .client_order_id
+                    .context("missing working contract owner")?;
+                anyhow::ensure!(
+                    !report.order_status.is_open()
+                        && cache.try_order(&id)?.status() == OrderStatus::Accepted,
+                    "unexpected working contract transition"
+                );
+                // The next poll verifies the engine has applied the terminal
+                // order and all trades before releasing the cash reservation.
+                recover_submission(
+                    &cache,
+                    self.trader,
+                    self.client_id,
+                    self.account,
+                    report,
+                    cut.facts.clone(),
+                    &self.sender,
+                )?;
+                self.next.set(0);
+                return Ok(());
+            }
         }
         let accepted_at = if let ClassAdmission::Recovering(request) = admission {
             let journal = owner.journal();
@@ -2229,7 +2264,9 @@ impl LifecyclePoll {
             self.trader,
             self.client_id,
             cut,
-            if accepted_at.is_none() {
+            if self.local_contract_recovery {
+                InventoryCheck::LocalContract(owner.journal())
+            } else if accepted_at.is_none() {
                 InventoryCheck::PendingDelivery
             } else {
                 InventoryCheck::Current
@@ -3314,7 +3351,8 @@ impl ExecutionClient for ClassExecutionClient {
             self.account,
             &cut.orders,
             &cut.facts,
-            (!self.observes_production_derivative()).then_some(owner.journal()),
+            (!self.observes_production_derivative() || self.local_contract_recovery)
+                .then_some(owner.journal()),
         )?;
 
         if self.scope.is_derivative() {
@@ -8599,6 +8637,20 @@ pub(crate) mod tests {
                 .recover_retained_order_terminal(client, &cut.orders)
                 .unwrap();
             applied().unwrap();
+            let native_account = native_inventory(
+                &CacheView::new(cache.clone()),
+                scope,
+                account,
+                trader,
+                client,
+                cut,
+                InventoryCheck::LocalContract(journal),
+            )
+            .unwrap();
+            assert_eq!(
+                native_account.balances().get(&Currency::RUB()),
+                Some(&cut.balances[0])
+            );
             let cache = cache.borrow();
             let native = cache.order(&id).unwrap();
             assert_eq!(native.status(), report.order_status);

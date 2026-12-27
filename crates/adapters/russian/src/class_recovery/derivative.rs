@@ -456,6 +456,45 @@ impl ClassCut {
         Ok(())
     }
 
+    fn bind_working_contract(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        listed: &BrokerOrderObservation,
+        reserve: &PurchaseReserve,
+        fee: i128,
+    ) -> anyhow::Result<()> {
+        let id = journal.production_contract_request()?;
+        let order = journal.order(id).context("missing contract purchase")?;
+        let state = journal
+            .latest(id)
+            .context("missing working contract state")?;
+        journal.verify_working_contract_charge(reserve.total, fee)?;
+        let [balance] = self.balances.as_slice() else {
+            anyhow::bail!("expected a single contract wallet");
+        };
+        anyhow::ensure!(
+            self.orders.is_empty()
+                && self.facts.is_empty()
+                && self.units.is_zero()
+                && state.status == BrokerOrderStatus::New
+                && state.lots_executed == 0
+                && order.side() == OrderSide::Buy
+                && order.instruction() == OrderInstruction::LimitDay
+                && order
+                    .direct_submission()
+                    .is_some_and(|event| event.account_id == account)
+                && same_working_order(state, listed)
+                && reserve.requests.len() == 1
+                && reserve.requests.contains(id.as_str())
+                && crate::execution::money_nanos(balance.locked)? == reserve.total,
+            "working contract order or reserve differs from broker"
+        );
+        self.orders
+            .push(reports::order_report(account, order, state)?);
+        Ok(())
+    }
+
     fn attach_contract_opening(
         &mut self,
         scope: &ClassScope,
@@ -864,6 +903,17 @@ impl ClassScope {
             order.instrument() == self.instrument() && order.matches_listing(&self.verified),
             "production contract differs from retained listing"
         );
+        let start = clock();
+        let active =
+            crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
+                .await?;
+
+        if let [listed] = active.as_slice() {
+            return self
+                .working_contract_cut(client, owner, account, listed, start)
+                .await;
+        }
+        anyhow::ensure!(active.is_empty(), "ambiguous local contract inventory");
         let (history, mut cut, _) = self
             .verified_contract_history(client, owner, &HashSet::new())
             .await?;
@@ -885,6 +935,89 @@ impl ClassScope {
         owner.journal().verify_private_recovery_inventory()?;
         cut.bind_local_contract(owner.journal(), account, &fills)?;
         cut.require_fresh(clock(), self.max_age_ns)?;
+        Ok(cut)
+    }
+
+    async fn working_contract_cut(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+        account: AccountId,
+        listed: &BrokerOrderObservation,
+        start: UnixNanos,
+    ) -> anyhow::Result<ClassCut> {
+        let id = owner.journal().production_contract_request()?;
+        anyhow::ensure!(
+            listed.request_id == id
+                && listed.status == BrokerOrderStatus::New
+                && listed.order_date.is_some(),
+            "expected one unfilled local DAY purchase"
+        );
+        let initial = owner.recover(id).await?;
+        anyhow::ensure!(
+            same_working_order(&initial, listed),
+            "working contract changed before pricing"
+        );
+        let journal = owner.journal();
+        let order = journal.order(id).context("missing contract intent")?;
+        let item = self.verified.refreshed(client, &self.book).await?;
+        let at = clock();
+        item.require_derivative_window(at)?;
+        let terms = self.book.resolve(self.instrument(), at, at)?;
+        anyhow::ensure!(
+            order.matches_listing(&item) && terms.id == order.terms_id(),
+            "working contract terms changed"
+        );
+        let (amount, fee) = Self::purchase_cost(
+            client,
+            order,
+            order.lots(),
+            &item,
+            terms,
+            &mut HashMap::new(),
+        )
+        .await?;
+        let mut reserve = PurchaseReserve::default();
+        reserve.add(id.as_str(), item.manifest.family, amount, fee)?;
+        let fee = crate::execution::money_nanos(fee)?;
+        journal.verify_working_contract_charge(reserve.total, fee)?;
+        let opening = journal
+            .rest_spot_baseline()
+            .context("missing working contract opening")?;
+        let scope = self.contract_history(journal.account(), opening.opened_at)?;
+        let (current, _, _) = client
+            .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+            .await?;
+        journal.verify_spot_income(&current)?;
+        anyhow::ensure!(
+            !opening.verify_observer_refresh(&current)?,
+            "working contract ledger changed"
+        );
+        let (mut cut, update) = self
+            .production_derivative_cut(client, journal.account(), Some(opening), Some(&reserve))
+            .await?;
+        anyhow::ensure!(update.is_none(), "cash changed with working contract");
+        journal.preserve_opening_time(&mut cut.opening);
+        if let Some(first) = cut.opening.first() {
+            cut.opening_at = first.ts_init;
+        }
+        let confirmed = owner.recover(id).await?;
+        let active =
+            crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
+                .await?;
+        anyhow::ensure!(
+            same_working_order(&initial, &confirmed)
+                && matches!(active.as_slice(), [row] if same_working_order(row, listed)),
+            "working contract changed during wallet observation"
+        );
+        owner.verify_no_stops().await?;
+        owner.journal().verify_private_recovery_inventory()?;
+        cut.bind_working_contract(owner.journal(), account, listed, &reserve, fee)?;
+        let end = clock();
+        cut.require_fresh(end, self.max_age_ns)?;
+        cut.started_at = start;
+        cut.at = end;
+        cut.require_fresh(end, self.max_age_ns)?;
         Ok(cut)
     }
 
@@ -1336,13 +1469,30 @@ pub(super) mod tests {
             portfolio["totalAmountPortfolio"] = cash;
             portfolio["positions"].as_array_mut().unwrap().pop();
         }
+        let state = journal.latest(id).unwrap();
+        let working = state.status == BrokerOrderStatus::New;
+        let mut reserve = PurchaseReserve::default();
+
+        if working {
+            positions["money"][0] = json!({"currency":"rub","units":"74","nano":990_000_000});
+            positions["blocked"][0] = json!({"currency":"rub","units":"25","nano":10_000_000});
+            portfolio["positions"][0]["blockedLots"] = json!({"units":"25","nano":10_000_000});
+            reserve
+                .add(
+                    id.as_str(),
+                    scope.verified.manifest.family,
+                    Money::from("25 RUB"),
+                    Money::from("0.01 RUB"),
+                )
+                .unwrap();
+        }
         let inventory = crate::production_cash::decode_derivative_inventory(
             "account",
             positions,
             portfolio,
             scope.instruments(),
             (window(4), window(6)),
-            None,
+            working.then_some(reserve.total),
         )
         .unwrap();
         let balance = inventory.recovery_cash_balance(history.cash_nanos).unwrap();
@@ -1359,7 +1509,8 @@ pub(super) mod tests {
         let mut cut = scope
             .observed_derivative_cut(audit, history.as_of, (at + 8).into())
             .unwrap();
-        cut.attach_contract_opening(scope, history, None).unwrap();
+        cut.attach_contract_opening(scope, history, working.then_some(&reserve))
+            .unwrap();
 
         if !fills.is_empty() {
             let mut wrong = fills.to_vec();
@@ -1368,7 +1519,29 @@ pub(super) mod tests {
             assert!(cut.bind_local_contract(journal, account, &[]).is_err());
             assert_eq!(cut.opening.len(), fills.len());
         }
-        cut.bind_local_contract(journal, account, fills).unwrap();
+
+        if working {
+            let mut wrong = state.clone();
+            wrong.venue_order_id = "other".into();
+            assert!(
+                cut.bind_working_contract(journal, account, &wrong, &reserve, 10_000_000)
+                    .is_err()
+            );
+            assert!(
+                cut.bind_working_contract(journal, account, state, &reserve, 10_000_001)
+                    .is_err()
+            );
+            reserve.total += 1;
+            assert!(
+                cut.bind_working_contract(journal, account, state, &reserve, 10_000_000)
+                    .is_err()
+            );
+            reserve.total -= 1;
+            cut.bind_working_contract(journal, account, state, &reserve, 10_000_000)
+                .unwrap();
+        } else {
+            cut.bind_local_contract(journal, account, fills).unwrap();
+        }
         assert!(cut.opening.is_empty());
         assert_eq!(cut.facts.len(), fills.len());
         assert!(cut.bind_local_contract(journal, account, fills).is_err());

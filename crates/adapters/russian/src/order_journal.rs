@@ -5122,6 +5122,19 @@ impl OrderJournal {
         Ok(id)
     }
 
+    pub(crate) fn verify_working_contract_charge(
+        &self,
+        total: i128,
+        fee: i128,
+    ) -> anyhow::Result<()> {
+        let request = self.production_contract_request()?;
+        self.entries[&request]
+            .admission
+            .as_deref()
+            .context("missing working contract admission")?
+            .verify_working_charge(total, fee)
+    }
+
     fn contract_settlement(
         &self,
         history: &ReconciledSpotHistory,
@@ -6934,9 +6947,8 @@ impl OrderJournal {
     fn commit(&mut self, record: Record) -> anyhow::Result<()> {
         self.validate(&record)?;
         // Every live status query rechecks the broker. Keep the original
-        // terminal timestamp and avoid appending identical confirmations.
+        // receipt timestamp and avoid appending identical confirmations.
         if let Record::UnfilledProductionContract { observation, .. } = &record
-            && observation.status.is_terminal()
             && let Some(prior) = self.latest(observation.request_id)
         {
             let mut original = observation.clone();
@@ -7349,10 +7361,6 @@ mod tests {
         let original = std::fs::read_to_string(&path).unwrap();
         verify_contract_factory(&path, item.clone(), terms.clone(), native.trader_id());
         if lot_size == 10 {
-            verify_unfilled_contract_recovery(&path, &order, tif);
-            let journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
-            let mut history = journal.rest_spot_baseline().unwrap().clone();
-            history.as_of = (at.as_u64() + 20).into();
             let mut verified = item.clone();
             verified.manifest.expected_activation = Some(1.into());
             verified.manifest.expected_expiry = Some((at.as_u64() + 1_000).into());
@@ -7365,14 +7373,20 @@ mod tests {
                 max_age_ns: 1_000,
                 max_pages: 1,
             };
-            crate::class_recovery::check_local_contract_replay(
-                &path,
-                &class,
-                &journal,
-                &history,
-                &[],
-                &cache,
-            );
+            let replay = |journal: &OrderJournal| {
+                let mut history = journal.rest_spot_baseline().unwrap().clone();
+                history.as_of = (at.as_u64() + 20).into();
+                crate::class_recovery::check_local_contract_replay(
+                    &path,
+                    &class,
+                    journal,
+                    &history,
+                    &[],
+                    &cache,
+                );
+            };
+            verify_unfilled_contract_recovery(&path, &order, tif, &class.book, replay);
+            replay(&OrderJournal::reopen_scoped(&path, "account", anchor).unwrap());
         } else {
             crate::history_recovery::tests::verify_local_contract_settlement(
                 &path,
@@ -7443,7 +7457,13 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 
-    fn verify_unfilled_contract_recovery(path: &Path, order: &PreparedOrder, tif: TimeInForce) {
+    fn verify_unfilled_contract_recovery(
+        path: &Path,
+        order: &PreparedOrder,
+        tif: TimeInForce,
+        book: &TermsBook,
+        replay: impl Fn(&OrderJournal),
+    ) {
         use nautilus_model::enums::OrderStatus;
         use serde_json::json;
 
@@ -7519,7 +7539,35 @@ mod tests {
         let mut new = row.clone();
         new["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_NEW");
         if tif == TimeInForce::Day {
-            owner.record_order_state(id, new, at).unwrap();
+            let observed = owner.record_order_state(id, new.clone(), at).unwrap();
+            let decode = |rows| {
+                crate::reconciliation::decode_derivative_orders(
+                    &json!({"orders":rows}),
+                    owner.journal(),
+                    book,
+                    at,
+                )
+            };
+            assert_eq!(decode(vec![new.clone()]).unwrap(), vec![observed]);
+            assert!(decode(vec![new.clone(), new.clone()]).is_err());
+            for (field, value) in [
+                ("accountId", json!("foreign")),
+                ("orderRequestId", json!(UUID4::new().to_string())),
+                ("orderId", json!("foreign")),
+                (
+                    "initialSecurityPrice",
+                    json!({"units":"1","currency":"rub","nano":1}),
+                ),
+            ] {
+                let mut changed = new.clone();
+                changed[field] = value;
+                assert!(decode(vec![changed]).is_err(), "{field}");
+            }
+            let accepted = std::fs::read(path).unwrap();
+            owner
+                .record_order_state(id, new, UnixNanos::from(at.as_u64() + 1))
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), accepted);
             drop(owner);
             owner = reopen();
             let reports = owner
@@ -7528,6 +7576,7 @@ mod tests {
                 .unwrap();
             assert_eq!(reports[0].order_status, OrderStatus::Accepted);
             assert_eq!(owner.journal().pending(), vec![id]);
+            replay(owner.journal());
         } else {
             assert!(owner.record_order_state(id, new, at).is_err());
             row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_REJECTED");

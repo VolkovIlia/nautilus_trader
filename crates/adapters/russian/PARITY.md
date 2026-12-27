@@ -5682,12 +5682,22 @@ or cancellation. The same split applies to `refresh_derivative_state()`
 and subsequent status queries. Recovery does not enable new submissions.
 
 Before publishing cash after replay or a later account poll, the client
-requires the terminal native order and matching execution history. A
+requires the corresponding native order and matching execution history. A
 purchase must have its original netting position, including each fill and
 its final commission. A matching net quantity alone is insufficient.
 The model tests register the production factory with ExecutionEngine and
 repeat the acceptance, execution and terminal recovery sequence for DAY
 and IOC orders. Live broker restart acceptance is still outstanding.
+
+For a single unfilled local DAY purchase, the same startup path requires
+matching individual and active-list observations around the wallet reads.
+The reserve includes futures guarantee or option premium plus commission.
+Both the total and the fee must match the original risk decision. The
+broker block, available balance and margin are reconciled before publication.
+The native client order ID stays distinct from the broker request UUID.
+A later terminal outcome must reach the execution engine before the client
+can publish released funds. Active partial fills and concurrent local
+contract orders still require separate reconciliation.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

@@ -555,7 +555,7 @@ pub(crate) async fn active_derivative_orders(
     )
 }
 
-fn decode_derivative_orders(
+pub(crate) fn decode_derivative_orders(
     raw: &Value,
     journal: &OrderJournal,
     book: &TermsBook,
@@ -574,6 +574,14 @@ fn decode_derivative_orders(
         let order = journal
             .order(request)
             .context("unknown active derivative order")?;
+
+        if journal.is_production_contract(request) {
+            anyhow::ensure!(
+                row.get("accountId")
+                    .is_none_or(|value| value == order.account()),
+                "listed production contract account mismatch"
+            );
+        }
         let prepared = order.prepared_at();
         let terms = book.resolve(order.instrument(), prepared, prepared)?;
         let listed =
