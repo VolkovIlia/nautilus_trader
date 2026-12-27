@@ -397,6 +397,14 @@ the entire active inventory. A broker instruction that contradicts the
 journal still fails. The sandbox omitted time in force on both REST reads
 for two simultaneous futures purchases.
 
+If a DAY submission was recorded but its first acknowledgement was lost,
+the active reader requires both lists and two matching individual states
+for that request. A partial execution then requires complete trade evidence
+even for a status query. Recovery requires the retained listing and rejects
+unresolved replacements and unbound private events. The observation leaves
+the submission pending in the journal. Only execution client reconciliation
+can advance the durable order state.
+
 ```python
 journal = TBankOrderJournal(journal_path, account)
 reports = await client.active_derivative_order_reports(provider, account, journal=journal)

@@ -4459,16 +4459,51 @@ impl OrderJournal {
     /// Reject unresolved external private orders and trades before new admission.
     /// Observation alone never authorizes automatic adoption of an external order.
     pub(crate) fn verify_private_inventory(&self) -> anyhow::Result<()> {
-        self.verify_private_inventory_inner(false)
+        self.verify_private_inventory_inner(false, None)
     }
 
     /// Check refreshed retained orders, including active partial executions.
     /// This does not grant order admission or settle unknown commissions.
     pub(crate) fn verify_private_recovery_inventory(&self) -> anyhow::Result<()> {
-        self.verify_private_inventory_inner(true)
+        self.verify_private_inventory_inner(true, None)
     }
 
-    fn verify_private_inventory_inner(&self, allow_partial: bool) -> anyhow::Result<()> {
+    // Only the active DAY reader may supply broker evidence for a lost
+    // acknowledgement. Never make these observations durable or admissible.
+    pub(crate) fn verify_active_derivative_inventory(
+        &self,
+        recovered: &HashMap<UUID4, BrokerOrderObservation>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.unconfirmed_replacement.is_none(),
+            "unresolved replacement"
+        );
+
+        for (id, obs) in recovered {
+            let order = self.order(*id).context("unknown active request")?;
+            anyhow::ensure!(
+                obs.request_id == *id
+                    && self.latest(*id).is_none()
+                    && !obs.status.is_terminal()
+                    && order.listing.is_some()
+                    && order.instruction() == OrderInstruction::LimitDay
+                    && matches!(
+                        order.family(),
+                        Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                    ),
+                "invalid recovered derivative acknowledgement"
+            );
+            self.validate_listed_order(obs)?;
+            crate::reports::verify_execution_prefix(order, obs, &obs.stages)?;
+        }
+        self.verify_private_inventory_inner(true, Some(recovered))
+    }
+
+    fn verify_private_inventory_inner(
+        &self,
+        allow_partial: bool,
+        recovered: Option<&HashMap<UUID4, BrokerOrderObservation>>,
+    ) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
         anyhow::ensure!(
             self.private_states
@@ -4485,6 +4520,11 @@ impl OrderJournal {
 
         for (id, entry) in &self.entries {
             if self.abandoned_replacements.contains(id) {
+                continue;
+            }
+            // Unbound private state and trades were rejected above. The
+            // complete independent broker state was validated by the reader.
+            if recovered.is_some_and(|orders| orders.contains_key(id)) {
                 continue;
             }
             let obs = entry

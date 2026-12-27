@@ -767,7 +767,10 @@ impl TBankClient {
                 "active order journal account or environment mismatch"
             );
             journal.require_consistent_executions()?;
-            journal.verify_private_recovery_inventory()?;
+            anyhow::ensure!(
+                journal.unconfirmed_replacement().is_none(),
+                "unresolved replacement"
+            );
         }
         provider.check_position_scope()?;
         provider.check_derivative_inventory()?;
@@ -817,6 +820,7 @@ impl TBankClient {
                 "active orders differ from pending journal requests"
             );
         }
+        let mut recovered = HashMap::new();
         let mut verified = HashMap::new();
         let mut confirmed = Vec::with_capacity(first.len());
         let mut executions = HashMap::new();
@@ -851,14 +855,41 @@ impl TBankClient {
                 "active order state changed"
             );
 
-            if with_trades {
+            let mut lost_ack = false;
+
+            if let Some(journal) = journal {
+                let request = journal
+                    .request_for_client(listed.request)
+                    .context("missing active request")?;
+
+                if journal.latest(request).is_none() {
+                    let order = journal
+                        .order(request)
+                        .context("missing derivative intent")?;
+                    let observation = BrokerOrderObservation::decode_listed_derivative(
+                        order,
+                        state.clone(),
+                        terms,
+                        now(),
+                    )?;
+                    anyhow::ensure!(
+                        recovered.insert(request, observation).is_none(),
+                        "duplicate recovered request"
+                    );
+                    lost_ack = true;
+                }
+            }
+
+            // Even a status-only read must confirm every trade before it
+            // can reconstruct an acknowledgement missing from the journal.
+            if with_trades || lost_ack {
                 let trades = ActiveTrades::read(&listed, account_id, &state, terms, false, now())?;
                 trades.verify(&ActiveTrades::read(
                     &listed, account_id, row, terms, true, first_at,
                 )?)?;
                 executions.insert(listed.venue, trades);
             }
-            confirmed.push(listed);
+            confirmed.push((listed, lost_ack));
         }
 
         // The live engine follows an open-only omission with a targeted
@@ -882,8 +913,8 @@ impl TBankClient {
         }
         // Re-read after the first pass across the whole account. Equal lot
         // totals alone cannot rule out a changed trade ID or execution price.
-        for order in &confirmed {
-            if !with_trades || order.filled.is_zero() {
+        for (order, lost_ack) in &confirmed {
+            if !*lost_ack && (!with_trades || order.filled.is_zero()) {
                 continue;
             }
             let item = &verified[&order.instrument];
@@ -912,7 +943,7 @@ impl TBankClient {
         let mut facts = Vec::new();
         let mut seen = HashSet::new();
 
-        for order in &confirmed {
+        for (order, lost_ack) in &confirmed {
             let item = &verified[&order.instrument];
             let terms = book.resolve(order.instrument, end, end)?;
             anyhow::ensure!(
@@ -929,7 +960,7 @@ impl TBankClient {
                 "active order list changed"
             );
 
-            if with_trades {
+            if with_trades || *lost_ack {
                 let trades = executions
                     .remove(&order.venue)
                     .context("missing active trade evidence")?;
@@ -945,9 +976,13 @@ impl TBankClient {
                 trades.append(&mut facts, &mut seen, end)?;
             }
         }
+
+        if let Some(journal) = journal {
+            journal.verify_active_derivative_inventory(&recovered)?;
+        }
         let mut reports: Vec<_> = confirmed
             .iter()
-            .map(|order| order.report(account_id, end))
+            .map(|(order, _)| order.report(account_id, end))
             .collect();
 
         for prior in missing {
@@ -1981,6 +2016,94 @@ mod tests {
         assert!(decode(&row).is_err());
         drop(retained);
         assert_eq!(std::fs::read(&path).unwrap(), prior);
+    }
+
+    #[rstest::rstest]
+    fn lost_derivative_acknowledgement_needs_independent_complete_evidence(
+        #[values(true, false)] future: bool,
+        #[values(true, false)] partial: bool,
+    ) {
+        use nautilus_core::UUID4;
+
+        use crate::orders::PreparedOrder;
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        let mut row = state();
+        let currency = if future {
+            item.manifest.family = InstrumentFamily::Future;
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+            row["initialSecurityPrice"]["currency"] = json!("pt.");
+            "pt."
+        } else {
+            item.manifest.family = InstrumentFamily::Option;
+            "rub"
+        };
+        let request = UUID4::new();
+        let client = ClientOrderId::from("native");
+        let order = PreparedOrder::prepare(
+            "account",
+            request,
+            client,
+            &item,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(125, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lost-ack");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        drop(journal);
+
+        let prior = std::fs::read(&path).unwrap();
+        let journal = OrderJournal::read_scoped(&path, "account", None).unwrap();
+        let empty = HashMap::new();
+        assert!(journal.verify_private_recovery_inventory().is_err());
+        assert!(journal.verify_active_derivative_inventory(&empty).is_err());
+        row["orderRequestId"] = json!(request.to_string());
+        row.as_object_mut().unwrap().remove("timeInForce");
+        if partial {
+            row["lotsExecuted"] = json!("1");
+            row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_PARTIALLYFILL");
+            row["stages"] = json!([{"tradeId":"one","quantity":"1","executionTime":"1970-01-01T00:00:00.000000013Z",
+                "price":{"currency":currency,"units":"1","nano":260_000_000}}]);
+        }
+        let limit =
+            ActiveLimit::decode(&row, &item, &terms, false, 16.into(), Some(&journal), None)
+                .unwrap();
+        assert_eq!(limit.request, client);
+        let obs = BrokerOrderObservation::decode_listed_derivative(&order, row, &terms, 16.into())
+            .unwrap();
+        let verify = |id, observation| {
+            journal.verify_active_derivative_inventory(&HashMap::from([(id, observation)]))
+        };
+        verify(request, obs.clone()).unwrap();
+        assert!(verify(UUID4::new(), obs.clone()).is_err());
+        let mut invalid = obs.clone();
+        invalid.lots_requested += 1;
+        assert!(verify(request, invalid).is_err());
+
+        if partial {
+            let mut sparse = obs.clone();
+            sparse.stages.clear();
+            assert!(verify(request, sparse).is_err());
+        }
+        let mut terminal = obs;
+        terminal.status = crate::orders::BrokerOrderStatus::Cancelled;
+        assert!(verify(request, terminal).is_err());
+        assert_eq!(journal.pending(), vec![request]);
+        assert!(journal.latest(request).is_none());
+        assert!(journal.verify_private_inventory().is_err());
+        assert!(journal.verify_private_recovery_inventory().is_err());
+        drop(journal);
+        assert_eq!(std::fs::read(path).unwrap(), prior);
     }
 
     #[rstest::rstest]
