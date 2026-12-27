@@ -5789,6 +5789,7 @@ struct PyTBankProductionExecutionClientConfig {
     max_reprice_book_age_ns: Option<u64>,
     execution: TBankProductionExecutionConfig,
     risk: Option<ProductionCashRisk>,
+    contract_cancellation: Option<crate::production_risk::ProductionDerivativeRisk>,
     exposure_limits: Option<CashExposureLimits>,
     max_working_orders: usize,
     max_working_orders_per_instrument: usize,
@@ -5796,6 +5797,38 @@ struct PyTBankProductionExecutionClientConfig {
     allow_immediate_limits: bool,
     allow_delivery_fok: bool,
     allow_delivery_ioc: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn check_cancellation_policy(
+    execution: TBankProductionExecutionConfig,
+    risk: &crate::production_risk::ProductionDerivativeRisk,
+) {
+    let observer = PyTBankProductionExecutionClientConfig {
+        execution,
+        max_list_age_ns: None,
+        max_reprice_book_age_ns: None,
+        risk: None,
+        contract_cancellation: None,
+        exposure_limits: None,
+        max_working_orders: 1,
+        max_working_orders_per_instrument: 1,
+        allow_order_lists: false,
+        allow_immediate_limits: false,
+        allow_delivery_fok: false,
+        allow_delivery_ioc: false,
+    };
+    let profile = serde_json::to_string(risk).unwrap();
+    let policy = observer.with_derivative_cancellation(&profile).unwrap();
+    assert!(observer.contract_cancellation.is_none());
+    assert_eq!(policy.contract_cancellation.as_ref(), Some(risk));
+    assert!(policy.authorized_strategy_id().is_none());
+    assert!(policy.with_derivative_cancellation(&profile).is_err());
+    let mut foreign = risk.clone();
+    foreign.profile.broker_account = "other".into();
+    let invalid = serde_json::to_string(&foreign).unwrap();
+    assert!(observer.with_derivative_cancellation(&invalid).is_err());
+    assert!(observer.with_derivative_cancellation("{}").is_err());
 }
 
 impl PyTBankProductionExecutionClientConfig {
@@ -5931,6 +5964,7 @@ impl PyTBankProductionExecutionClientConfig {
                 max_reprice_book_age_ns,
                 execution,
                 risk,
+                contract_cancellation: None,
                 exposure_limits,
                 max_working_orders,
                 max_working_orders_per_instrument,
@@ -6480,6 +6514,25 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Permit cancellation of local futures and option DAY orders under their original limits.
+    /// New orders and replacements remain disabled.
+    fn with_derivative_cancellation(&self, risk_profile_json: &str) -> PyResult<Self> {
+        if self.risk.is_some() || self.contract_cancellation.is_some() {
+            return Err(to_pyvalue_err("production order policy already configured"));
+        }
+        let risk = serde_json::from_str::<crate::production_risk::ProductionDerivativeRisk>(
+            risk_profile_json,
+        )
+        .map_err(|_| to_pyvalue_err("invalid production derivative profile"))?;
+        self.execution
+            .clone()
+            .with_derivative_cancellation(risk.clone())
+            .map_err(to_pyvalue_err)?;
+        let mut config = self.clone();
+        config.contract_cancellation = Some(risk);
+        Ok(config)
+    }
+
     /// Estimate independent IOC limit orders from native initialization events in native units.
     /// Requires a stopped node. No broker order is submitted or reserved.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankDerivativeOrderPreview]]", imports = ("typing",)))]
@@ -6777,6 +6830,12 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "TBankProductionExecutionClientConfig".to_owned(),
             |py, config| {
                 let config = config.extract::<PyTBankProductionExecutionClientConfig>(py)?;
+                if let Some(risk) = config.contract_cancellation {
+                    return config
+                        .execution
+                        .with_derivative_cancellation(risk)
+                        .map_err(to_pyvalue_err);
+                }
                 let execution: Box<dyn ClientConfig> =
                     match (config.risk, config.max_reprice_book_age_ns) {
                         (Some(risk), None)

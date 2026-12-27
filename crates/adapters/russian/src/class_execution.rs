@@ -3770,6 +3770,13 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
+        if self.local_contract_recovery {
+            anyhow::ensure!(
+                self.admission.state() == ClassAdmission::Ready
+                    && self.derivative_mode == DerivativeMode::CancelOnly,
+                "production contract cancellation unavailable"
+            );
+        }
         let scoped_cancel = self.derivative_cancel_profile.is_some();
         anyhow::ensure!(
             (scoped_cancel || !self.submission_disabled())
@@ -3858,19 +3865,37 @@ impl ClassExecutionClient {
                         );
                         vec![ClassPublication::Query(request, cached)]
                     }
-                    ClassOrderAction::Cancel(commands, dispatch, snapshots) => {
-                        if let Some(snapshots) = snapshots
-                            && let Err(e) = scope.validate_derivative_cancels(&owner, &snapshots)
+                    ClassOrderAction::Cancel(commands, dispatch, mut snapshots) => {
+                        if let Some(ref snapshots) = snapshots
+                            && let Err(e) =
+                                scope.validate_derivative_cancels(&owner, snapshots, clock())
                         {
                             dispatch.deny(owner.journal(), None, &sender)?;
                             return Err(e);
                         }
-                        dispatch
+                        let targets = dispatch
                             .cancel_orders(&mut owner, commands, &sender)
-                            .await?
-                            .into_iter()
-                            .map(ClassPublication::Cancel)
-                            .collect()
+                            .await?;
+                        let mut publications = Vec::with_capacity(targets.len());
+                        for target in targets {
+                            if owner.journal().is_production_contract(target) {
+                                let order = owner
+                                    .journal()
+                                    .order(target)
+                                    .context("missing canceled contract")?;
+                                let cached = snapshots
+                                    .as_mut()
+                                    .and_then(|rows| rows.remove(&order.client_order_id()))
+                                    .context("missing contract cancellation snapshot")?;
+                                // Reconcile the entire ledger before publishing a canceled
+                                // remainder or any trades that raced the cancellation.
+                                publications
+                                    .push(ClassPublication::Query(target, Box::new(cached)));
+                            } else {
+                                publications.push(ClassPublication::Cancel(target));
+                            }
+                        }
+                        publications
                     }
                 };
 
@@ -8725,6 +8750,33 @@ pub(crate) mod tests {
             .ts_init(2.into())
             .build()
             .unwrap()
+    }
+
+    pub(crate) fn check_production_cancel_targets(
+        owner: &SandboxOrderClient,
+        scope: &ClassScope,
+        cache: &Cache,
+        at: UnixNanos,
+    ) {
+        let journal = owner.journal();
+        let mut snapshots = HashMap::new();
+
+        for request in journal.pending() {
+            let client = journal.order(request).unwrap().client_order_id();
+            snapshots.insert(client, cache.try_order_owned(&client).unwrap());
+        }
+        assert_eq!(snapshots.len(), 2);
+        scope
+            .validate_derivative_cancels(owner, &snapshots, at)
+            .unwrap();
+        let closed = journal.production_contract_requests().unwrap()[2];
+        let client = journal.order(closed).unwrap().client_order_id();
+        snapshots.insert(client, cache.try_order_owned(&client).unwrap());
+        assert!(
+            scope
+                .validate_derivative_cancels(owner, &snapshots, at)
+                .is_err()
+        );
     }
 
     pub(crate) fn check_contract_engine(

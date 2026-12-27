@@ -2366,6 +2366,7 @@ pub(crate) mod tests {
         cache: &Cache,
         rows: &[(UUID4, Value)],
         snapshot: Option<GroupSnapshot>,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
     ) {
         use nautilus_common::messages::execution::GenerateFillReports;
 
@@ -2633,6 +2634,22 @@ pub(crate) mod tests {
                 )
             };
             let (retained, state, status) = replay(cache);
+
+            if !terminal {
+                let partial: Vec<_> = (0..2)
+                    .map(|i| {
+                        let (id, raw, _) = &wires[&format!("venue-{i}")];
+                        (*id, raw.clone())
+                    })
+                    .collect();
+                crate::execution::tests::check_contract_cancellation(
+                    path,
+                    class,
+                    risk,
+                    &partial,
+                    Some(&retained),
+                );
+            }
 
             if let Some(record) = snapshot {
                 record(path, class, cache, state, status);

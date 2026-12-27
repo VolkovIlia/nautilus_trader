@@ -5131,6 +5131,25 @@ impl OrderJournal {
             )
     }
 
+    pub(crate) fn verify_contract_cancellation(
+        &self,
+        target: UUID4,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        anyhow::ensure!(
+            self.is_production_contract(target),
+            "expected a local production contract"
+        );
+        let entry = &self.entries[&target];
+        entry
+            .admission
+            .as_deref()
+            .context("missing contract cancellation authority")?
+            .verify_cancellation(&entry.order, risk, at)
+    }
+
     pub(crate) fn production_contract_requests(&self) -> anyhow::Result<Vec<UUID4>> {
         self.require_consistent_executions()?;
         let mut ids = self.requests();
@@ -7829,10 +7848,12 @@ mod tests {
             max_pages: 1,
         };
 
+        crate::execution::tests::check_contract_cancellation(&path, &scope, &risk, &rows, None);
+
         if lot_size == 5 {
             drop(journal);
             crate::history_recovery::tests::verify_group_execution(
-                &path, &scope, &cache, &rows, snapshot,
+                &path, &scope, &cache, &rows, snapshot, &risk,
             );
             return;
         }

@@ -142,7 +142,15 @@ pub struct SandboxOrderClient {
     client: TBankClient,
     bonds: Option<BondReferences>,
     class_terms: Option<Arc<TermsBook>>,
+    contract_cancellation: Option<ContractCancellation>,
     risk: Option<crate::production_risk::ProductionAdmissionRisk>,
+}
+
+#[derive(Debug)]
+struct ContractCancellation {
+    risk: crate::production_risk::ProductionDerivativeRisk,
+    terms: Arc<TermsBook>,
+    max_age_ns: u64,
 }
 
 #[derive(Deserialize)]
@@ -423,6 +431,7 @@ impl SandboxOrderClient {
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
+            contract_cancellation: None,
         })
     }
 
@@ -448,6 +457,7 @@ impl SandboxOrderClient {
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
+            contract_cancellation: None,
         })
     }
 
@@ -484,6 +494,7 @@ impl SandboxOrderClient {
             require_exchange_session: false,
             max_reprice_book_age_ns: None,
             class_terms: None,
+            contract_cancellation: None,
         })
     }
 
@@ -3878,7 +3889,128 @@ impl SandboxOrderClient {
         Ok(observations)
     }
 
+    pub(crate) fn enable_contract_cancellation(
+        &mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+        terms: Arc<TermsBook>,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.environment() == Environment::Production
+                && self.contract_cancellation.is_none()
+                && self.risk.is_none()
+                && max_age_ns > 0,
+            "invalid production cancellation policy"
+        );
+        let mut matched = false;
+
+        for id in self.journal.production_contract_requests()? {
+            let order = self.journal.order(id).context("missing local contract")?;
+            if order.instruction() == crate::orders::OrderInstruction::LimitDay
+                && risk.profile.limits.contains_key(&order.instrument())
+            {
+                self.journal
+                    .verify_contract_cancellation(id, &risk, order.prepared_at())?;
+                matched = true;
+            }
+        }
+        anyhow::ensure!(matched, "expected local production DAY contracts");
+        self.contract_cancellation = Some(ContractCancellation {
+            risk,
+            terms,
+            max_age_ns,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn verify_cancel_authority(
+        &self,
+        target: UUID4,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let policy = self
+            .contract_cancellation
+            .as_ref()
+            .context("production contract cancellation disabled")?;
+        self.journal
+            .verify_contract_cancellation(target, &policy.risk, at)
+    }
+
+    // A status probe can confirm a matching working remainder but cannot
+    // settle new executions. Only full reconciliation advances these trades.
+    fn verify_contract_cancel_state(
+        &self,
+        target: UUID4,
+        raw: serde_json::Value,
+        received: UnixNanos,
+        access: &crate::accounts::AccountAccess,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.verify_cancel_authority(target, at)?;
+        let policy = self
+            .contract_cancellation
+            .as_ref()
+            .context("missing cancellation policy")?;
+        let order = self
+            .journal
+            .order(target)
+            .context("missing contract order")?;
+        let prior = self
+            .journal
+            .latest(target)
+            .context("missing working contract")?;
+        access
+            .window
+            .validate(at, policy.max_age_ns, policy.max_age_ns)?;
+        anyhow::ensure!(
+            access.full_access
+                && access.account == order.account()
+                && access.opened_at
+                    == Some(
+                        self.journal
+                            .rest_spot_baseline()
+                            .context("missing contract opening")?
+                            .opened_at
+                    )
+                && access.window.received_at <= received
+                && received <= at
+                && raw.get("accountId").is_none_or(|id| id == order.account())
+                && raw
+                    .get("priceType")
+                    .is_none_or(|kind| kind == order.price_unit().wire()),
+            "contract cancellation access, account or price unit changed"
+        );
+        let prepared = order.prepared_at();
+        let terms = policy
+            .terms
+            .resolve(order.instrument(), prepared, prepared)?;
+        let mut current =
+            BrokerOrderObservation::decode_listed_derivative(order, raw, terms, received)?;
+
+        if current.actual_commission.is_none()
+            && current.status == crate::orders::BrokerOrderStatus::Partial
+        {
+            current.actual_commission = prior.actual_commission;
+        }
+        self.journal.validate_cancel_observation(&current)?;
+        current.observed_at = prior.observed_at;
+        anyhow::ensure!(
+            &current == prior && current.order_date.is_some(),
+            "working contract changed before cancellation"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn active_for_cancel(&mut self, request_id: UUID4) -> anyhow::Result<bool> {
+        if self.journal.is_production_contract(request_id) {
+            self.verify_cancel_authority(request_id, now())?;
+            return Ok(!self
+                .journal
+                .latest(request_id)
+                .context("missing contract observation")?
+                .status
+                .is_terminal());
+        }
         let (raw, at) = self.read_order_state(request_id, false).await?;
         self.check_cancel_state(request_id, raw, at)
     }
@@ -4316,7 +4448,7 @@ impl SandboxOrderClient {
         crate::reconciliation::active_requests(&self.client, self.journal.account()).await
     }
 
-    /// Submit one cancellation for an observed active sandbox order. The
+    /// Submit one cancellation for an authorized active order. The
     /// cancellation acknowledgement is not a terminal order observation.
     ///
     /// # Errors
@@ -4328,12 +4460,21 @@ impl SandboxOrderClient {
             .order(target)
             .context("unknown cancel target")?
             .clone();
-        let at = now();
-        self.journal.admit_cancel(request_id, target, at)?;
-        let raw = self
-            .client
-            .reserve_order()
-            .await
+        let (slot, at) = if self.journal.is_production_contract(target) {
+            self.verify_cancel_authority(target, now())?;
+            let access = self.account_access().await?;
+            let (raw, received) = self.read_contract_state(target).await?;
+            let slot = self.client.reserve_order().await;
+            let at = now();
+            self.verify_contract_cancel_state(target, raw, received, &access, at)?;
+            self.journal.admit_cancel(request_id, target, at)?;
+            (slot, at)
+        } else {
+            let at = now();
+            self.journal.admit_cancel(request_id, target, at)?;
+            (self.client.reserve_order().await, at)
+        };
+        let raw = slot
             .apply(&self.client, OrderRequest::Cancel, order.cancel_body())
             .await
             .context("T-Bank cancel outcome unknown; recover original request")?;
@@ -4350,11 +4491,180 @@ impl SandboxOrderClient {
 }
 
 #[cfg(test)]
-mod tests {
-    use nautilus_model::enums::TimeInForce;
+pub(crate) mod tests {
+    use nautilus_common::cache::Cache;
+    use nautilus_model::{enums::TimeInForce, identifiers::TraderId};
 
     use super::*;
     use crate::orders::OrderInstruction;
+
+    pub(crate) fn check_contract_cancellation(
+        path: &Path,
+        scope: &crate::class_recovery::ClassScope,
+        risk: &crate::production_risk::ProductionDerivativeRisk,
+        rows: &[(UUID4, serde_json::Value)],
+        cache: Option<&Cache>,
+    ) {
+        use std::{cell::RefCell, rc::Rc};
+
+        use nautilus_common::{
+            cache::CacheView, clock::VirtualClock, factories::ExecutionClientFactory,
+        };
+
+        use crate::{
+            accounts::{AccountAccess, ObservationWindow},
+            execution_client::{
+                TBankProductionExecutionConfig, TBankProductionExecutionFactory,
+                TBankReconciliationConfig,
+            },
+        };
+
+        let copy = path.with_file_name("cancel.jsonl");
+        std::fs::copy(path, &copy).unwrap();
+        let config = TBankProductionExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "fixture".into(),
+                journal_path: copy.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: scope.instruments().to_vec(),
+            },
+            instrument: scope.instrument(),
+            additional_instruments: scope.instruments()[1..]
+                .iter()
+                .map(|item| item.manifest.mapping.instrument)
+                .collect(),
+            terms: scope.book.ordered_versions(),
+            max_age_ns: scope.max_age_ns,
+        };
+        #[cfg(feature = "python")]
+        crate::python::check_cancellation_policy(config.clone(), risk);
+
+        let mut wrong = risk.clone();
+        wrong.profile.broker_account = "other".into();
+        assert!(config.clone().with_derivative_cancellation(wrong).is_err());
+        let policy = config.with_derivative_cancellation(risk.clone()).unwrap();
+        let adapter = TBankProductionExecutionFactory
+            .create(
+                TraderId::from("TESTER-001"),
+                "TBANK",
+                policy.as_ref(),
+                CacheView::new(Rc::new(RefCell::new(Cache::default()))),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .unwrap();
+        assert!(!adapter.requires_netting_reduction_target());
+        drop(adapter);
+        let open = || {
+            SandboxOrderClient::reopen_production(
+                &copy,
+                "account",
+                "fixture".into(),
+                1,
+                scope.instrument(),
+                None,
+            )
+            .unwrap()
+        };
+        let mut owner = open();
+        let base = owner
+            .journal
+            .latest(rows[0].0)
+            .unwrap()
+            .observed_at
+            .as_u64()
+            + 40;
+        let at = (base + 4).into();
+        let access = AccountAccess {
+            account: "account".into(),
+            full_access: true,
+            opened_at: Some(owner.journal.rest_spot_baseline().unwrap().opened_at),
+            window: ObservationWindow {
+                started_at: base.into(),
+                received_at: (base + 1).into(),
+            },
+        };
+        assert!(owner.verify_cancel_authority(rows[0].0, at).is_err());
+        let mut altered = risk.clone();
+        altered.max_batch_debit_rub_nanos += 1;
+        assert!(
+            owner
+                .enable_contract_cancellation(altered, scope.book.clone(), scope.max_age_ns)
+                .is_err()
+        );
+        owner
+            .enable_contract_cancellation(risk.clone(), scope.book.clone(), scope.max_age_ns)
+            .unwrap();
+
+        if let Some(cache) = cache {
+            crate::class_execution::tests::check_production_cancel_targets(
+                &owner, scope, cache, at,
+            );
+        }
+
+        for (target, raw) in rows {
+            let check = |value, access: &AccountAccess, at| {
+                owner.verify_contract_cancel_state(*target, value, (base + 3).into(), access, at)
+            };
+            check(raw.clone(), &access, at).unwrap();
+            let mut denied = access.clone();
+            denied.full_access = false;
+            assert!(check(raw.clone(), &denied, at).is_err());
+            assert!(check(raw.clone(), &access, (base + scope.max_age_ns + 1).into()).is_err());
+            let mut changed = risk.clone();
+            changed.max_batch_debit_rub_nanos += 1;
+            assert!(
+                owner
+                    .journal
+                    .verify_contract_cancellation(*target, &changed, at)
+                    .is_err()
+            );
+            assert!(
+                owner
+                    .verify_cancel_authority(*target, (base + 86_400_000_000_000).into())
+                    .is_err()
+            );
+
+            for field in [
+                "orderId",
+                "instrumentUid",
+                "accountId",
+                "priceType",
+                "orderRequestId",
+                "executionReportStatus",
+            ] {
+                let mut changed = raw.clone();
+                changed[field] = serde_json::json!("foreign");
+                assert!(check(changed, &access, at).is_err(), "{field}");
+            }
+
+            if cache.is_some() {
+                let mut changed = raw.clone();
+                changed["stages"][0]["tradeId"] = serde_json::json!("unrelated");
+                assert!(check(changed, &access, at).is_err());
+            }
+        }
+        assert_eq!(std::fs::read(path).unwrap(), std::fs::read(&copy).unwrap());
+        let target = rows[0].0;
+        let command = UUID4::new();
+        owner.journal.admit_cancel(command, target, at).unwrap();
+        drop(owner);
+        let mut owner = open();
+        assert!(owner.journal.has_cancel_intent(target));
+        assert!(
+            owner
+                .journal
+                .admit_cancel(UUID4::new(), target, at)
+                .is_err()
+        );
+        assert!(
+            owner
+                .journal
+                .validate_cancel_identity(command, rows[1].0)
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     fn new_cash_day_limit_requires_exact_broker_price(

@@ -5675,7 +5675,7 @@ Futures consideration establishes the execution value without debiting
 principal. Option premiums use the admitted multiplier. Repeating recovery
 returns the original client order ID and timestamps without appending
 another fill. Further trades, changed evidence or missing terms prevent
-automatic reconciliation. Production contract dispatch remains disabled.
+automatic reconciliation. New production contract submissions remain disabled.
 The observer API still refuses a journal containing a local intent.
 
 The standard production execution factory recognizes the same journal on
@@ -5737,6 +5737,22 @@ Model tests cover three interleaved orders in both futures-first and
 options-first sequences, including two partial orders alongside one
 completed purchase. Recovery from the restored cache then processes a
 canceled remainder and a second execution on the other contract.
+
+For a local production DAY purchase, pass the configuration returned by
+`config.with_derivative_cancellation(risk)?` in Rust or
+`config.with_derivative_cancellation(risk_profile_json)` in Python to the
+standard execution factory. This enables ordinary strategy cancellation
+only. New submissions and replacements remain disabled. The factory
+requires retained local admission under the original limits. An external
+order observed in account history cannot supply that authority.
+
+At dispatch the adapter checks the trading day, strategy, cache ownership,
+account access and a fresh broker response against the retained order,
+limit, remaining quantity and executions. It records the cancellation
+intent before sending it. A missing reply does not authorize another send.
+Full reconciliation determines the outcome and accounts for any fills
+that raced the cancellation. Tests use model histories for working and
+partially filled orders. Real contract cancellation remains unverified.
 
 The production-node test `production_derivative_group_postgres_restart`
 runs four fresh LiveNode instances against the same isolated PostgreSQL

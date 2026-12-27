@@ -4065,6 +4065,18 @@ impl DeliveryPolicy {
 }
 
 #[derive(Debug)]
+struct ContractCancellationConfig {
+    execution: TBankProductionExecutionConfig,
+    risk: crate::production_risk::ProductionDerivativeRisk,
+}
+
+impl ClientConfig for ContractCancellationConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Debug)]
 struct ProfiledProductionConfig {
     delivery: DeliveryPolicy,
     max_reprice_book_age_ns: Option<u64>,
@@ -4355,6 +4367,35 @@ impl TBankProductionExecutionConfig {
         Ok(Box::new(config))
     }
 
+    /// Authorize cancellation of locally admitted production DAY contracts.
+    /// The original derivative limits and trading day must match at dispatch.
+    /// This does not enable submission or replacement.
+    ///
+    /// # Errors
+    /// Returns an error if the account, instrument scope or derivative profile is invalid.
+    pub fn with_derivative_cancellation(
+        self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Box<dyn ClientConfig>> {
+        let scope = self.derivative_scope()?;
+        risk.validate_scope(
+            &self.reconciliation.broker_account,
+            risk.profile.strategy_id,
+            scope.instruments(),
+        )?;
+        anyhow::ensure!(
+            risk.profile
+                .limits
+                .keys()
+                .all(|id| *id == self.instrument || self.additional_instruments.contains(id)),
+            "cancellation profile outside production contract scope"
+        );
+        Ok(Box::new(ContractCancellationConfig {
+            execution: self,
+            risk,
+        }))
+    }
+
     /// Binds immutable operator limits. Plain configurations permit recovery and cancellation only.
     #[must_use]
     pub fn with_risk(
@@ -4561,6 +4602,11 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         let (config, list_age_ns) = list_age_config(config);
+        let cancellation = config.as_any().downcast_ref::<ContractCancellationConfig>();
+        let config: &dyn ClientConfig = match cancellation {
+            Some(policy) => &policy.execution,
+            None => config,
+        };
         let (config, risk, reprice, delivery) =
             if let Some(profiled) = config.as_any().downcast_ref::<ProfiledProductionConfig>() {
                 (
@@ -4607,8 +4653,19 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
                 clock,
                 crate::class_execution::ClassMode::ProductionDerivative(config),
             )?;
+
+            if let Some(policy) = cancellation {
+                return Ok(Box::new(
+                    client.with_contract_cancellation(policy.risk.clone())?,
+                ));
+            }
             return Ok(Box::new(client));
         }
+
+        anyhow::ensure!(
+            cancellation.is_none(),
+            "expected production derivative inventory"
+        );
 
         if inventory
             .iter()

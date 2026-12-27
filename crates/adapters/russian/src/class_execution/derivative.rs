@@ -559,6 +559,27 @@ impl ClassScope {
 }
 
 impl ClassExecutionClient {
+    pub(crate) fn with_contract_cancellation(
+        mut self,
+        risk: crate::production_risk::ProductionDerivativeRisk,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.observes_production_derivative()
+                && self.local_contract_recovery
+                && self.submission_disabled(),
+            "production contract cancellation requires a local recovery journal"
+        );
+        let profile = risk.profile.clone();
+        self.owner()?.try_lock()?.enable_contract_cancellation(
+            risk,
+            Arc::clone(&self.scope.book),
+            self.scope.max_age_ns,
+        )?;
+        self.derivative_cancel_profile = Some(profile);
+        self.derivative_mode = DerivativeMode::CancelOnly;
+        Ok(self)
+    }
+
     pub(super) fn check_cancel_profile(
         profile: &crate::production_risk::ProductionCashRisk,
         commands: &[CancelOrder],
@@ -569,7 +590,7 @@ impl ClassExecutionClient {
                 .all(|cmd| cmd.strategy_id == profile.strategy_id
                     && profile.limits.contains_key(&cmd.instrument_id)
                     && cmd.venue_order_id.is_some()),
-            "sandbox cancellation requires an authorized contract, strategy and venue"
+            "cancellation requires an authorized contract, strategy and venue"
         );
         Ok(())
     }
@@ -580,6 +601,7 @@ impl ClassScope {
         &self,
         owner: &SandboxOrderClient,
         snapshots: &HashMap<ClientOrderId, OrderAny>,
+        at: UnixNanos,
     ) -> anyhow::Result<()> {
         for (&client, cached) in snapshots {
             let request = owner.retained_request(Some(client), cached.venue_order_id())?;
@@ -588,6 +610,24 @@ impl ClassScope {
                 .order(request)
                 .context("missing retained derivative order")?;
             let journal = owner.journal();
+            if owner.environment() == Environment::Production {
+                owner.verify_cancel_authority(request, at)?;
+                let state = journal
+                    .latest(request)
+                    .context("missing working contract")?;
+                let report = reports::order_report(owner.account_id()?, order, state)?;
+                let facts = journal.contract_group_facts(request)?;
+                anyhow::ensure!(
+                    report.order_status.is_open()
+                        && crate::recovery::verify_unsettled_fact_prefix(
+                            cached,
+                            cached.trader_id(),
+                            &report,
+                            &facts
+                        )?,
+                    "production cancellation requires the confirmed working remainder"
+                );
+            }
             let intent = journal.submission_intent(request)?;
             let authorized = if let Some(event) = intent.release_submission() {
                 journal.verify_class_reservation(request)?;
@@ -607,7 +647,7 @@ impl ClassScope {
                     && Decimal::from(order.native_units(order.lots())?)
                         == cached.quantity().as_decimal()
                     && authorized,
-                "sandbox cancellation requires the original admitted DAY order"
+                "cancellation requires the original admitted DAY order"
             );
         }
         Ok(())
@@ -1691,7 +1731,7 @@ impl ClassExecutionClient {
 }
 
 impl TBankProductionExecutionConfig {
-    pub(super) fn derivative_scope(&self) -> anyhow::Result<ClassScope> {
+    pub(crate) fn derivative_scope(&self) -> anyhow::Result<ClassScope> {
         let config = &self.reconciliation;
         let inventory = config
             .instruments
@@ -3352,6 +3392,7 @@ mod tests {
             scope.validate_derivative_cancels(
                 &owner,
                 &HashMap::from([(order.client_order_id(), order.clone())]),
+                clock(),
             )
         };
         assert!(check(&native).is_err());

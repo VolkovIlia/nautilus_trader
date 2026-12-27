@@ -5033,14 +5033,19 @@ mod tests {
             let owner = owner.try_lock().unwrap();
             adapter
                 .scope
-                .validate_derivative_cancels(&owner, &HashMap::from([(id, native.clone())]))
+                .validate_derivative_cancels(
+                    &owner,
+                    &HashMap::from([(id, native.clone())]),
+                    clock(),
+                )
                 .unwrap();
             assert!(
                 adapter
                     .scope
                     .validate_derivative_cancels(
                         &owner,
-                        &HashMap::from([(ClientOrderId::from("wrong"), native)])
+                        &HashMap::from([(ClientOrderId::from("wrong"), native)]),
+                        clock()
                     )
                     .is_err()
             );
