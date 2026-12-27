@@ -534,6 +534,36 @@ fn next_order(
     }
 }
 
+// Inspect the original stop both before the emulator consumes the trigger
+// and after the outgoing limit has been verified against the cache.
+pub(super) fn standalone_contract_stop(cache: &Cache, order: &OrderAny) -> bool {
+    use nautilus_model::enums::OrderType;
+
+    let [OrderEventAny::Initialized(stop), ..] = order.events_ref() else {
+        return false;
+    };
+    stop.order_type == OrderType::StopLimit
+        && stop.emulation_trigger.is_some()
+        && stop
+            .trigger_instrument_id
+            .is_none_or(|id| id == order.instrument_id())
+        && stop.time_in_force == TimeInForce::Ioc
+        && stop.order_side == OrderSide::Buy
+        && stop.order_list_id.is_none()
+        && stop.contingency_type.is_none()
+        && stop.parent_order_id.is_none()
+        && stop.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+        && stop.exec_algorithm_id.is_none()
+        && stop.exec_algorithm_params.is_none()
+        && stop.exec_spawn_id.is_none()
+        && stop.display_qty.is_none()
+        && !stop.reconciliation
+        && !stop.reduce_only
+        && !stop.post_only
+        && !stop.quote_quantity
+        && cache.position_id(&order.client_order_id()).is_none()
+}
+
 impl ClassExecutionClient {
     pub(super) fn list_commands(&self, cmd: &SubmitOrderList) -> anyhow::Result<Vec<SubmitOrder>> {
         let cache = self.cache.try_borrow()?;
@@ -701,8 +731,13 @@ impl ClassExecutionClient {
             )?;
 
             anyhow::ensure!(
-                !self.scope.multiple_contracts() || release.is_none(),
-                "linked derivative IOC disabled"
+                !self.scope.multiple_contracts()
+                    || release.is_none()
+                    || mode == DerivativeMode::Ioc
+                        && standalone_contract_stop(&cache, &order)
+                        && PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?
+                            == OrderInstruction::LimitIoc,
+                "expected a standalone derivative IOC buy stop"
             );
 
             if release.is_none() {
@@ -3358,6 +3393,299 @@ mod tests {
             serde_json::json!(date);
         let error = adapter.reported_bond_list_economics(&cmd).unwrap_err();
         assert!(error.to_string().contains("outside dated bond lifetime"));
+    }
+
+    #[rstest::rstest]
+    fn contract_stop_uses_selected_window_and_profile(
+        #[values(false, true)] future: bool,
+        #[values(DerivativeMode::Ioc, DerivativeMode::DayAndIoc)] mode: DerivativeMode,
+    ) {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_execution::order_emulator::emulator::OrderEmulator;
+        use nautilus_model::{data::QuoteTick, enums::TriggerType};
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (dir, first, cache, _, mut config) =
+            fixture(false, OrderSide::Buy, Money::from("5000 RUB"));
+        let client = first.id;
+        let account = first.account;
+        drop(first);
+        let total = Money::from("50000 RUB");
+        cache.borrow_mut().add_client_account(client, account);
+        cache
+            .borrow_mut()
+            .update_account_state(&AccountState::new(
+                account,
+                AccountType::Margin,
+                vec![
+                    AccountBalance::new_checked(total, Money::zero(Currency::RUB()), total)
+                        .unwrap(),
+                ],
+                vec![],
+                true,
+                UUID4::new(),
+                2.into(),
+                2.into(),
+                Some(Currency::RUB()),
+            ))
+            .unwrap();
+        let option_id = add_option_contract(&mut config);
+        let index = usize::from(!future);
+        let id = config.terms[index].instrument;
+        let at = clock();
+        let target = &mut config.reconciliation.instruments[index];
+        target.observed_at = at;
+        target.source = serde_json::json!({"instrument":{
+            "firstTradeDate":"1970-01-01T00:00:00Z",
+            "lastTradeDate":"2098-01-01T00:00:00Z",
+            "expirationDate":"2099-01-01T00:00:00Z",
+        }});
+        let instrument = if future {
+            InstrumentAny::FuturesContract(crate::class_execution::tests::replay_future(id))
+        } else {
+            InstrumentAny::OptionContract(crate::class_execution::tests::replay_option(id))
+        };
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        let stop = |kind, side, tif, qty: u64| {
+            OrderTestBuilder::new(kind)
+                .instrument_id(id)
+                .side(side)
+                .time_in_force(tif)
+                .quantity(Quantity::from(qty))
+                .trigger_price(Price::from("100.00"))
+                .price(Price::from("100.25"))
+                .emulation_trigger(TriggerType::BidAsk)
+                .build()
+        };
+        let order = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 1);
+        let (mut profile, _, _) = crate::production_risk::tests::setup();
+        profile.strategy_id = order.strategy_id();
+        let seconds = at.as_u64() / 1_000_000_000;
+        profile.day_start_secs = seconds - (seconds + 10_800) % 86_400;
+        profile.limits.insert(
+            option_id,
+            profile.limits[&config.terms[0].instrument].clone(),
+        );
+        let policy = crate::production_risk::ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 100,
+            min_free_rub_nanos: 10,
+        };
+        let mut adapter = ClassExecutionClient::new(
+            client,
+            order.trader_id(),
+            CacheView::new(cache.clone()),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap()
+        .with_order_policy(None, Some(policy.clone()), mode, true, None)
+        .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        let check = adapter.order_release_check().unwrap();
+        assert!(check(&cache.borrow(), &order));
+        for other in [
+            stop(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Ioc, 1),
+            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Day, 1),
+            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 21),
+        ] {
+            assert!(!check(&cache.borrow(), &other));
+        }
+        let original = Arc::clone(&adapter.scope.listings);
+        Arc::make_mut(&mut adapter.scope.listings)[index].source["instrument"]["lastTradeDate"] =
+            serde_json::json!("1971-01-01T00:00:00Z");
+        assert!(!adapter.order_release_check().unwrap()(
+            &cache.borrow(),
+            &order
+        ));
+        adapter.scope.listings = original;
+        let cmd = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        cache
+            .borrow_mut()
+            .set_order_release_check(client, Some(check));
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client), false)
+            .unwrap();
+        let mut time = VirtualClock::new();
+        time.advance_time(12.into(), true);
+        let time: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(time));
+        let portfolio = Portfolio::new(time.clone(), cache.clone(), None);
+        let risk = Rc::new(RefCell::new(RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio,
+            time.clone(),
+            cache.clone(),
+        )));
+        RiskEngine::register_msgbus_handlers(&risk);
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let mut emulator = OrderEmulator::new(time, cache.clone());
+        emulator.handle_submit_order(&cmd);
+        let tick = QuoteTick::new(
+            id,
+            Price::from("99.99"),
+            Price::from("100.00"),
+            Quantity::from(2),
+            Quantity::from(2),
+            12.into(),
+            12.into(),
+        );
+        cache.borrow_mut().add_quote(tick).unwrap();
+        let busy = reserve_command(&adapter.commands).unwrap();
+        emulator.on_quote_tick(tick);
+        drop(busy);
+        let owner = adapter.owner().unwrap();
+        owner
+            .try_lock()
+            .unwrap()
+            .derivative_risk
+            .as_mut()
+            .unwrap()
+            .profile
+            .limits
+            .remove(&id);
+        emulator.on_quote_tick(tick);
+        assert!(execution.get_messages().is_empty());
+        assert_eq!(
+            cache.borrow().order(&cmd.client_order_id).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        let mut foreign = policy.clone();
+        foreign.profile.strategy_id = StrategyId::from("OTHER-001");
+        owner.try_lock().unwrap().derivative_risk = Some(foreign);
+        emulator.on_quote_tick(tick);
+        assert!(execution.get_messages().is_empty());
+        owner.try_lock().unwrap().derivative_risk = Some(policy.clone());
+        emulator.on_quote_tick(tick);
+        emulator.on_quote_tick(tick);
+        let commands = execution.get_messages();
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!(
+                "expected exactly one contract limit after risk admission, received {:?}",
+                cache
+                    .borrow()
+                    .order(&cmd.client_order_id)
+                    .unwrap()
+                    .last_event()
+            );
+        };
+        let snapshot = Snapshot::capture(&cache.borrow(), client, account, released).unwrap();
+        assert!(snapshot.peers.is_empty());
+        assert!(check_waiting(&cache.borrow(), client, released).is_err());
+        check_contract_stop_recovery(dir.path(), &config, &adapter, &cache, released, &policy);
+    }
+
+    fn check_contract_stop_recovery(
+        dir: &std::path::Path,
+        config: &TBankSandboxExecutionConfig,
+        adapter: &ClassExecutionClient,
+        cache: &RefCell<Cache>,
+        released: &SubmitOrder,
+        policy: &crate::production_risk::ProductionDerivativeRisk,
+    ) {
+        let index = config
+            .terms
+            .iter()
+            .position(|term| term.instrument == released.instrument_id)
+            .unwrap();
+        let cached = cache
+            .borrow()
+            .try_order_owned(&released.client_order_id)
+            .unwrap();
+        assert!(standalone_contract_stop(&cache.borrow(), &cached));
+        let mut wire = released.clone();
+        let cause = crate::orders::resolve_local_release(
+            &mut wire,
+            &cached,
+            &cache.borrow(),
+            adapter.id,
+            Environment::Sandbox,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            submission_time(&wire, &cached, Some(cause)).unwrap(),
+            UnixNanos::from(12)
+        );
+        let at = clock();
+        let mut prepared = PreparedOrder::from_command(
+            "account",
+            &wire,
+            &config.reconciliation.instruments[index],
+            &config.terms[index],
+            at,
+            config.max_age_ns,
+        )
+        .unwrap();
+        let event = prepared.initial_submission_event(&wire, adapter.account, Some(cause), at);
+        let funding = DerivativeFunding {
+            held: 0,
+            projected: 1,
+            debit: Decimal::new(90, 9),
+            queue_debit: Decimal::new(90, 9),
+            remaining: Decimal::new(10, 9),
+            adjusted_equity_nanos: 902,
+            fees_nanos: 1,
+        };
+        let proof =
+            crate::production_risk::DerivativeAdmission::new(policy, &prepared, funding, at)
+                .unwrap();
+        let path = dir.join("ioc.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(prepared.clone()).unwrap();
+        assert!(adapter.scope.check_contract_pending(&journal).is_err());
+        let path = dir.join("profiled.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_derivative(prepared, proof).unwrap();
+        drop(journal);
+        let reopened = OrderJournal::reopen(&path, "account").unwrap();
+        adapter.scope.check_class_journal(&reopened).unwrap();
+        verify_class_reductions(
+            &cache.borrow(),
+            &reopened,
+            adapter.trader,
+            adapter.id,
+            adapter.account,
+        )
+        .unwrap();
+        let mut wrong = event;
+        wrong.causation_id = Some(UUID4::new());
+        assert!(
+            crate::recovery::verify_cash_release(
+                reopened.order(wire.command_id).unwrap(),
+                &cached,
+                wrong
+            )
+            .is_err()
+        );
+        assert_eq!(
+            reopened
+                .submission_intent(wire.command_id)
+                .unwrap()
+                .release_submission(),
+            Some(event)
+        );
+        assert_eq!(event.causation_id, Some(cause));
     }
 
     #[rstest::rstest]

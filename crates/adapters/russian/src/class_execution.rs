@@ -292,7 +292,13 @@ impl ClassScope {
                     supported
                         && (journal.submission_intent(*id)?.list_submission().is_none()
                             || journal.derivative_day_owner(order)?.is_some())
-                        && order.release_submission().is_none(),
+                        && (order.release_submission().is_none()
+                            || order.is_derivative_ioc()
+                                && order.side() == OrderSide::Buy
+                                && order.matches_listing(item)
+                                && order.reduction.is_none()
+                                && order.short_strategy.is_none()
+                                && journal.requires_derivative_admission(*id)),
                     "working orders require single-contract recovery"
                 );
             }
@@ -1134,7 +1140,17 @@ fn verify_class_reductions(
             "retained class reduction flag differs from cache"
         );
 
-        if let Some(event) = intent.retained_event(&order)? {
+        let retained = if let Some(event) = intent.release_submission()
+            && intent.is_derivative_ioc()
+            && journal.requires_derivative_admission(request)
+        {
+            crate::recovery::verify_cash_release(intent, &order, event)?;
+            Some(event)
+        } else {
+            intent.retained_event(&order)?
+        };
+
+        if let Some(event) = retained {
             anyhow::ensure!(
                 matches!(
                     intent.instruction(),
@@ -2111,26 +2127,35 @@ impl ExecutionClient for ClassExecutionClient {
         // A release requires exclusive admission. Check before the emulator
         // consumes the trigger. Submission still reserves the lane and checks
         // a fresh broker cut independently.
+        let contracts = Arc::clone(&self.scope.listings);
+        let client = self.id;
+        let multiple = self.scope.multiple_contracts();
         let enabled = self.client.environment() == Environment::Sandbox
             && !self.submission_disabled()
-            && !self.scope.multiple_contracts();
+            && (!multiple
+                || matches!(
+                    self.derivative_mode,
+                    DerivativeMode::Ioc | DerivativeMode::DayAndIoc
+                ));
         let account = self.account;
         let trader = self.trader;
         let admission = Arc::downgrade(&self.admission);
         let commands = Arc::downgrade(&self.commands);
         let owner = self.owner.as_ref().map_or_default(Arc::downgrade);
-        let instruments: HashSet<_> = self
+        let instruments: HashMap<_, _> = self
             .scope
             .instruments()
             .iter()
-            .map(|item| item.manifest.mapping.instrument)
+            .map(|item| {
+                let window = self.scope.is_derivative().then(|| {
+                    crate::provider::DerivativeTradingWindow::from_listing(
+                        &item.source["instrument"],
+                    )
+                    .ok()
+                });
+                (item.manifest.mapping.instrument, window)
+            })
             .collect();
-        let derivative = self.scope.is_derivative().then(|| {
-            crate::provider::DerivativeTradingWindow::from_listing(
-                &self.scope.verified.source["instrument"],
-            )
-            .ok()
-        });
         let bond = self
             .reported_bond_instrument()
             .map(|_| Arc::downgrade(&self.bond_reference));
@@ -2147,11 +2172,28 @@ impl ExecutionClient for ClassExecutionClient {
                 return false;
             }
 
+            let Some(derivative) = instruments.get(&order.instrument_id()) else {
+                return false;
+            };
+            let now = clock();
+
             if !enabled
-                || derivative
-                    .is_some_and(|window| window.is_none_or(|value| !value.contains(clock())))
+                || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
-                || !instruments.contains(&order.instrument_id())
+                || multiple
+                    && (!submission::standalone_contract_stop(cache, order)
+                        || cache.resolve_oms_type(order.strategy_id(), Some(client))
+                            != OmsType::Netting
+                        || cache
+                            .positions(
+                                None,
+                                Some(&order.instrument_id()),
+                                None,
+                                Some(&account),
+                                None,
+                            )
+                            .iter()
+                            .any(|position| position.signed_qty < Decimal::ZERO))
                 || !admission
                     .upgrade()
                     .is_some_and(|gate| gate.state() == ClassAdmission::Ready)
@@ -2174,6 +2216,24 @@ impl ExecutionClient for ClassExecutionClient {
                 return false;
             };
             let journal = owner.journal();
+
+            if multiple
+                && !owner.derivative_risk.as_ref().is_some_and(|risk| {
+                    risk.validate(journal.account(), order.strategy_id(), &contracts, now)
+                        .is_ok()
+                        && risk
+                            .profile
+                            .limits
+                            .get(&order.instrument_id())
+                            .is_some_and(|limit| {
+                                order.quantity().as_decimal()
+                                    <= Decimal::from(limit.max_order_units)
+                            })
+                })
+            {
+                return false;
+            }
+
             if journal.require_consistent_executions().is_err()
                 || !journal.pending().is_empty()
                 || journal
@@ -3683,6 +3743,10 @@ async fn prepare(
         "unsupported scoped sandbox limit instruction"
     );
 
+    anyhow::ensure!(
+        !released || !scope.multiple_contracts() || cut.units >= Decimal::ZERO,
+        "local derivative stop cannot cover a short position"
+    );
     mark_futures_short(&mut order, &verified, scope, cut, command.strategy_id)?;
     verify_class_peers(
         owner.journal(),

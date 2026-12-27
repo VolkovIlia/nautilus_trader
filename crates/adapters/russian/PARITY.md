@@ -5457,6 +5457,17 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
+With `with_derivative_ioc()` or `with_derivative_day_and_ioc()`, the native
+OrderEmulator can release a standalone sandbox buy stop-limit as an IOC
+limit on the same contract. The client checks that contract's trading
+window, the strategy's current Moscow-day profile and its order limit
+before consuming the trigger. A busy client or an unresolved order holds
+the trigger for another price update. Released orders require exclusive
+admission and never join the queue. The client checks the session and
+funding again before dispatch. Recovery requires the journaled derivative
+risk decision and the original release identity. The multi-contract route
+excludes local sells, DAY stops, targeted reductions and linked exits.
+
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
 submission event. On replay it checks the account, strategy, authorized
