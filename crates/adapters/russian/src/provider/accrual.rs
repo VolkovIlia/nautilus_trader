@@ -682,6 +682,161 @@ impl IssBondBoard {
     }
 }
 
+fn settlement_time(settlement: Date, at: UnixNanos) -> anyhow::Result<UnixNanos> {
+    let today = day(at)?;
+    anyhow::ensure!(settlement >= today, "expired ISS settlement date");
+    if settlement == today {
+        return Ok(at);
+    }
+    let midnight = settlement
+        .at(0, 0, 0, 0)
+        .to_zoned(TimeZone::get("Europe/Moscow")?)?
+        .timestamp();
+    Ok(UnixNanos::from(u64::try_from(midnight.as_nanosecond())?))
+}
+
+// Keep only the selected definition and its verified economics, never the full
+// board, broker credentials or a synthetic market price. Not part of snapshots.
+#[derive(Debug)]
+pub(super) struct BondPublication {
+    bond: Bond,
+    book: Arc<TermsBook>,
+    received: UnixNanos,
+    settlement: Date,
+    accrued: Decimal,
+    digest: String,
+}
+
+impl BondPublication {
+    pub(super) fn supersedes(&self, prior: &Self) -> bool {
+        self.bond.ts_init() > prior.bond.ts_init() && self.received >= prior.received
+    }
+
+    pub(super) fn new(
+        bond: &Bond,
+        board: &IssBondBoard,
+        book: &Arc<TermsBook>,
+        reference: &Value,
+    ) -> anyhow::Result<Self> {
+        let id = bond.id();
+        let row = board.listing(id)?;
+        let at = bond.ts_init();
+        board.check_date(id, at)?;
+        let settlement_at = settlement_time(row.settlement, at)?;
+        let dated = board.settlement_book(id, book, at, settlement_at)?;
+        bond.validate_definition(&dated)?;
+        let digest = evidence_digest(&serde_json::to_vec(&(
+            board.source_sha256(),
+            board.received_at(),
+            board.payment_digest(id),
+            reference,
+            at,
+        ))?);
+        Ok(Self {
+            bond: bond.clone(),
+            book: dated,
+            received: board.received_at(),
+            settlement: row.settlement,
+            accrued: row.accrued,
+            digest,
+        })
+    }
+
+    fn valuation(
+        &self,
+        bond: &Bond,
+        clean_percent: Decimal,
+        quantity: Decimal,
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        anyhow::ensure!(
+            &self.bond == bond
+                && max_age_ns > 0
+                && at >= bond.ts_init()
+                && at >= self.received
+                && at.as_u64() - self.received.as_u64() <= max_age_ns.min(120_000_000_000)
+                && day(at)? == day(self.received)?,
+            "stale or mismatched bond publication"
+        );
+        let settlement_at = settlement_time(self.settlement, at)?;
+        let terms = self.book.resolve(bond.id(), settlement_at, at)?;
+        let quote = PublishedBondQuote {
+            instrument: bond.id(),
+            terms_id: terms.id.clone(),
+            trade_at: at,
+            settlement_at,
+            available_at: bond.ts_init(),
+            accrual_source_sha256: self.digest.clone(),
+            clean_percent,
+            accrued_per_bond: self.accrued,
+        };
+        let value = bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?;
+        value.dirty()?;
+        Ok(value)
+    }
+}
+
+impl IssBondBoard {
+    fn settlement_book(
+        &self,
+        id: InstrumentId,
+        book: &Arc<TermsBook>,
+        at: UnixNanos,
+        settlement_at: UnixNanos,
+    ) -> anyhow::Result<Arc<TermsBook>> {
+        let schedule = if self.listing(id)?.indexed == Some(true) {
+            Some(self.indexed_terms(id)?)
+        } else {
+            self.amortization_terms(id).map(<[_]>::to_vec)
+        };
+        let Some(schedule) = schedule else {
+            return Ok(Arc::clone(book));
+        };
+        let dated = TermsBook::new(schedule)?;
+        let current = dated.resolve(id, at, at)?;
+        let successor = dated.resolve(id, settlement_at, at)?;
+        anyhow::ensure!(
+            successor.money == book.resolve(id, at, at)?.money
+                && (current.id == successor.id || successor.effective_from == settlement_at),
+            "broker settlement principal mismatch"
+        );
+        Ok(Arc::new(dated))
+    }
+}
+
+impl TBankInstrumentUniverse {
+    /// Value a RUB nominal bond from the latest successful ISS-backed provider load.
+    /// Uses the exact cached definition and individual securities. Age starts at
+    /// board receipt and is capped at two minutes and the Moscow day boundary.
+    ///
+    /// # Errors
+    /// Returns an error if the publication is absent, stale or superseded, or if
+    /// price, quantity or settlement falls outside the verified terms.
+    pub fn published_bond_valuation(
+        &self,
+        bond: &Bond,
+        clean_percent: Decimal,
+        quantity: Decimal,
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        let publications = self
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        let publication = publications
+            .get(&bond.id())
+            .context("missing live RUB bond publication")?;
+        publication.valuation(
+            bond,
+            clean_percent,
+            quantity,
+            get_atomic_clock_realtime().get_time_ns(),
+            max_age_ns,
+        )
+    }
+}
+
 impl TBankInstrumentUniverse {
     // One fresh public response per selected board. Never send broker credentials to ISS.
     pub(super) async fn refresh_boards(
@@ -1071,15 +1226,7 @@ impl TBankInstrumentUniverse {
                 },
             )?;
             let settlement = board.listing(instrument)?.settlement;
-            let settlement_at = if settlement == date {
-                at
-            } else {
-                let midnight = settlement
-                    .at(0, 0, 0, 0)
-                    .to_zoned(TimeZone::get("Europe/Moscow")?)?
-                    .timestamp();
-                UnixNanos::from(u64::try_from(midnight.as_nanosecond())?)
-            };
+            let settlement_at = settlement_time(settlement, at)?;
             (
                 settlement,
                 settlement_at,
@@ -1120,27 +1267,17 @@ impl TBankInstrumentUniverse {
                 || (matches_currency(value, terms.money.currency) && calendar == accrued_per_bond),
             "calendar and converted bond accrual disagree"
         );
-        let schedule = match board {
-            Some(board) if board.listing(instrument)?.indexed == Some(true) => {
-                Some(board.indexed_terms(instrument)?)
-            }
-            Some(board) => board.amortization_terms(instrument).map(<[_]>::to_vec),
-            None => None,
+        let dated = match board {
+            Some(board) => board.settlement_book(instrument, &book, at, settlement_at)?,
+            None => Arc::clone(&book),
         };
-        let (book, terms_id, evidence) = if let Some(schedule) = schedule {
-            let dated = TermsBook::new(schedule)?;
-            let current = dated.resolve(instrument, at, at)?;
+        let (book, terms_id, evidence) = if Arc::ptr_eq(&dated, &book) {
+            (book, verified.terms_id, evidence)
+        } else {
             let successor = dated.resolve(instrument, settlement_at, at)?;
-            anyhow::ensure!(
-                successor.money == terms.money
-                    && (current.id == successor.id || successor.effective_from == settlement_at),
-                "broker settlement principal mismatch"
-            );
             let evidence = serde_json::to_vec(&(evidence, &successor.source_sha256))?;
             let terms_id = successor.id.clone();
-            (Arc::new(dated), terms_id, evidence)
-        } else {
-            (book, verified.terms_id, evidence)
+            (dated, terms_id, evidence)
         };
         let quote = PublishedBondQuote {
             instrument,
@@ -1419,6 +1556,44 @@ mod tests {
             )
             .unwrap();
         assert_eq!(amount.dirty().unwrap().amount_nanos, 9_902_500_000_000);
+        let publication = BondPublication::new(
+            &bond,
+            &board(&row, at),
+            &universe.current_book(),
+            &snapshot.reference,
+        )
+        .unwrap();
+        let value = |now: u64, budget| {
+            publication.valuation(&bond, price, Decimal::TEN, now.into(), budget)
+        };
+        assert_eq!(value(at.as_u64() + 1, 1).unwrap(), amount);
+        assert!(value(at.as_u64(), 0).is_err());
+        assert!(value(at.as_u64() - 1, 1).is_err());
+        assert!(value(at.as_u64() + 2, 1).is_err());
+        assert!(value(at.as_u64() + 120_000_000_001, u64::MAX).is_err());
+        assert!(!publication.supersedes(&publication));
+        let mut later = snapshot.clone();
+        let next = UnixNanos::from(at.as_u64() + 1);
+        later.started_at = next;
+        later.reference_at = next;
+        later.available_at = next;
+        let (replacement, _) = universe
+            .bond_settlement_mark(id, &later, price, &board(&row, next))
+            .unwrap();
+        assert!(
+            publication
+                .valuation(&replacement, price, Decimal::TEN, next, 10)
+                .is_err()
+        );
+        let newer = BondPublication::new(
+            &replacement,
+            &board(&row, next),
+            &universe.current_book(),
+            &later.reference,
+        )
+        .unwrap();
+        assert!(newer.supersedes(&publication));
+        assert!(!publication.supersedes(&newer));
         assert!(universe.bond_mark(id, &snapshot, price).is_err());
         assert!(mark(&board(&row, (at.as_u64() + 1).into())).is_err());
         for (column, replacement) in [

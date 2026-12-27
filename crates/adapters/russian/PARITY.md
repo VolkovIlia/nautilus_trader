@@ -1220,6 +1220,30 @@ estimates. Rediscover an old selection if it recorded an amortizing
 RUB bond as unchanged. For replay, `with_amortization`
 accepts the instrument ID, authenticated ISS bondization response
 with metadata disabled and all rows requested, and its receipt time.
+
+After a successful ISS-backed RUB bond load, strategies can pass the native
+cached `Bond` to `TBankInstrumentUniverse::published_bond_valuation` (Python
+`provider.published_bond_valuation_nanos`) with a clean percent, quantity in
+securities and maximum age in nanoseconds. The provider shared with the data
+client retains verified settlement terms and accrued interest in memory.
+This requires no additional network call. The age starts at board receipt
+and cannot exceed 120 seconds or cross Moscow midnight. Reload instruments
+after expiry. A replaced definition or restored catalog needs a fresh matching
+publication. Indicative valuation does not authorize an order.
+
+For example, in a strategy using the same provider as the data client,
+value one board lot at a hypothetical clean price of 99 percent.
+
+```python
+bond = self.cache.instrument(instrument_id)
+clean, accrued, dirty = provider.published_bond_valuation_nanos(
+    bond,
+    Decimal("99"),
+    bond.lot_size,
+    max_age_ns=60_000_000_000,
+)
+```
+
 The schedule must reconcile to the current face amount, initial
 principal, final maturity and complete repayment in RUB. The broker
 must confirm the reduced nominal and settlement accrual.

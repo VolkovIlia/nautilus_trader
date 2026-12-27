@@ -2957,6 +2957,27 @@ impl PyTBankInstrumentProvider {
         ))
     }
 
+    /// Value a cached RUB bond using the latest verified provider publication.
+    /// Returns clean, accrued and dirty nanorubles for individual securities.
+    /// Age is measured from ISS board receipt and capped at two minutes.
+    fn published_bond_valuation_nanos(
+        &self,
+        bond: &Bond,
+        clean_percent: Decimal,
+        quantity: Decimal,
+        max_age_ns: u64,
+    ) -> PyResult<(i128, i128, i128)> {
+        let value = self
+            .universe
+            .published_bond_valuation(bond, clean_percent, quantity, max_age_ns)
+            .map_err(to_pyvalue_err)?;
+        Ok((
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
+        ))
+    }
+
     /// Reconcile both accrual sources and return a native bond and indicative quote JSON.
     #[pyo3(signature=(instrument_id,snapshot_json,clean_percent,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "tuple[nautilus_trader.model.Bond, str]", imports = ("nautilus_trader.model",)))]

@@ -10165,6 +10165,8 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
         provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=late)
 
     bond, quote = provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)
+    with pytest.raises(ValueError, match="missing live RUB bond publication"):
+        provider.published_bond_valuation_nanos(bond, Decimal(99), Decimal(10), 1_000_000_000)
     terms = checked.amortization_terms_json(item)
     assert terms is not None
     before, after = json.loads(terms)

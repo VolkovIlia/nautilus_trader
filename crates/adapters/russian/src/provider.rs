@@ -1081,6 +1081,7 @@ pub struct TBankInstrumentUniverse {
     securities: Arc<SecurityIndex>,
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
     live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
+    bond_publications: Arc<Mutex<HashMap<InstrumentId, accrual::BondPublication>>>,
     broker_fx_environment: Option<Environment>,
     iss_fx_bonds: HashSet<InstrumentId>,
     iss_rub_bonds: HashMap<InstrumentId, accrual::RubPrincipal>,
@@ -1182,6 +1183,7 @@ impl TBankInstrumentUniverse {
             positions,
             listing_details: HashMap::new(),
             live_details: Arc::default(),
+            bond_publications: Arc::default(),
             broker_fx_environment: None,
             iss_fx_bonds: HashSet::new(),
             iss_rub_bonds: HashMap::new(),
@@ -2064,9 +2066,42 @@ impl TBankInstrumentProvider {
         }
 
         validate_refresh(&self.store, staged.iter().map(|(_, item)| item))?;
+        let mut publications = Vec::new();
+
+        for (verified, item) in &staged {
+            if let InstrumentAny::Bond(bond) = item
+                && bond.currency() == Currency::RUB()
+                && bond.nominal_currency() == Currency::RUB()
+                && self.universe.iss_rub_bonds.contains_key(&bond.id())
+            {
+                let id = bond.id();
+                let code = ticker_and_board(&id)?.1;
+                let board = boards
+                    .get(code)
+                    .context("missing verified RUB bond board")?;
+                let publication =
+                    accrual::BondPublication::new(bond, board, &book, &verified.source)?;
+                publications.push((id, publication));
+            }
+        }
+        let mut retained = self
+            .universe
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        for (id, publication) in &publications {
+            anyhow::ensure!(
+                retained
+                    .get(id)
+                    .is_none_or(|old| publication.supersedes(old)),
+                "out-of-order bond publication"
+            );
+        }
         self.universe
             .retain_live_details(staged.iter().map(|(verified, _)| verified))?;
         self.universe.publish_bond_fx(&previous, book)?;
+        retained.extend(publications);
+        drop(retained);
 
         if ids.is_none() {
             self.store.clear();
