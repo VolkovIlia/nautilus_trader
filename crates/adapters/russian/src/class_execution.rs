@@ -7426,6 +7426,134 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn mixed_class_reconciliation_commits_partial_and_terminal_together(
+        #[values(true, false)] sparse: bool,
+    ) {
+        use nautilus_model::{financial::ExactMoney, reports::FillCommission};
+
+        use crate::{order_journal::OrderJournal, orders::BrokerOrderStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        let (option, premium, mut closed) = record_working_contract(
+            &mut journal,
+            InstrumentId::from("OPTION.MOEX"),
+            ClientOrderId::from("option"),
+            1,
+            InstrumentFamily::Option,
+        );
+        let (future, margin, mut partial) = record_working_contract(
+            &mut journal,
+            InstrumentId::from("FUTURE.MOEX"),
+            ClientOrderId::from("future"),
+            2,
+            InstrumentFamily::Future,
+        );
+        let working = vec![(partial.request_id, partial.stages.clone())];
+        if sparse {
+            partial.stages.clear();
+        }
+        closed.status = BrokerOrderStatus::Cancelled;
+        closed.actual_commission = Some(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 0,
+        });
+        journal.observe(closed.clone()).unwrap();
+        journal.observe(partial.clone()).unwrap();
+
+        let proof = |payment: &str| {
+            let row = serde_json::json!({
+                "id":"venue-option","brokerAccountId":"account","instrumentUid":"uid-option",
+                "positionUid":"position-option","state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_BUY",
+                "quantity":"3","quantityDone":"1","quantityRest":"2",
+                "commission":{"currency":"rub","units":"0"},"payment":{"currency":"rub","units":payment},
+                "tradesInfo":{"trades":[{"num":"trade-option","quantity":"1",
+                    "date":"1970-01-01T00:00:00.000000014Z","price":{"currency":"rub","units":"99"}}]}
+            });
+            vec![(
+                closed.request_id,
+                reports::SandboxSettlementEvidence::new(&option, &premium, row, None).unwrap(),
+            )]
+        };
+        let before = std::fs::read(&path).unwrap();
+        let mut invalid = working.clone();
+        invalid[0].1[0].lots = 1;
+        assert!(
+            journal
+                .retain_sandbox_reconciliation(invalid, proof("-99"))
+                .is_err()
+        );
+        assert!(
+            journal
+                .retain_sandbox_reconciliation(working.clone(), proof("-98"))
+                .is_err()
+        );
+        assert!(
+            journal
+                .retain_sandbox_reconciliation(working.clone(), vec![])
+                .is_err()
+        );
+        assert!(journal.retain_sandbox_settlements(proof("-99")).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(journal.stages(partial.request_id).unwrap(), partial.stages);
+        journal
+            .retain_sandbox_reconciliation(working.clone(), proof("-99"))
+            .unwrap();
+        drop(journal);
+
+        let after = std::fs::read(&path).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&after[before.len()..]).unwrap();
+        assert_eq!(
+            record["SandboxReconciliation"]["working"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            record["SandboxReconciliation"]["settlements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let mut journal = OrderJournal::reopen(&path, "account").unwrap();
+        journal
+            .retain_sandbox_reconciliation(working, proof("-99"))
+            .unwrap();
+        assert_eq!(journal.pending(), vec![partial.request_id]);
+        drop(journal);
+        assert_eq!(std::fs::read(&path).unwrap(), after);
+
+        let query =
+            GenerateFillReports::new(UUID4::new(), 30.into(), None, None, None, None, None, None);
+        let book = TermsBook::new(vec![premium, margin]).unwrap();
+        let facts = OrderJournal::read_sandbox_execution_facts(
+            &path,
+            "account",
+            &query,
+            &[option, future],
+            false,
+            &book,
+        )
+        .unwrap();
+        assert_eq!(facts.len(), 2);
+        let fee = |id: &str| {
+            facts
+                .iter()
+                .find(|f| f.trade_id.as_str() == id)
+                .unwrap()
+                .commission
+        };
+        assert_eq!(fee("trade-future"), FillCommission::Unknown);
+        assert_eq!(
+            fee("trade-option"),
+            FillCommission::Final(Money::zero(Currency::RUB()))
+        );
+    }
+
+    #[rstest::rstest]
     #[case(InstrumentFamily::Future)]
     #[case(InstrumentFamily::Option)]
     fn reconciled_partial_establishes_venue_before_facts(

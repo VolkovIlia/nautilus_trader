@@ -1843,10 +1843,7 @@ impl ClassScope {
             cut.require_fresh(clock(), self.max_age_ns)?;
         }
 
-        for (request, stages) in working_stages {
-            owner.retain_working_class_stages(request, stages)?;
-        }
-        owner.retain_class_settlements(settlements)?;
+        owner.retain_class_executions(working_stages, settlements)?;
         Ok(cut)
     }
 
@@ -2720,13 +2717,15 @@ mod tests {
             ));
         }
         owner
-            .retain_working_class_stages(request, stages.clone())
+            .retain_class_executions(vec![(request, stages.clone())], Vec::new())
             .unwrap();
         let bytes = std::fs::read(&path).unwrap();
-        owner.retain_working_class_stages(request, stages).unwrap();
+        owner
+            .retain_class_executions(vec![(request, stages)], Vec::new())
+            .unwrap();
         assert!(
             owner
-                .retain_working_class_stages(request, conflict)
+                .retain_class_executions(vec![(request, conflict)], Vec::new())
                 .is_err()
         );
         assert_eq!(std::fs::read(&path).unwrap(), bytes);

@@ -6122,7 +6122,12 @@ One reconciliation compares all previously confirmed executions before
 writing new settlement evidence. A single new execution uses the existing
 `SandboxSettlement` record. Multiple new executions share one
 `SandboxSettlements` record and one sync. Repeating the same reconciliation
-adds no settlement records. Broker observations are still journaled separately.
+adds no settlement records. With partially filled DAY orders, a single
+`SandboxReconciliation` record binds all working execution stages to the
+new terminal settlements from the same broker inventory. A working trade
+retains an unknown commission. A missing prefix or conflicting settlement
+rejects the entire batch before append. Broker observations are still
+journaled separately.
 A conflict leaves the previous confirmations intact. Offline reports reflect
 the last confirmed data and cannot establish that the latest online check passed.
 

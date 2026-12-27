@@ -209,6 +209,10 @@ enum Record {
     },
     SandboxSettlement(SettlementRow),
     SandboxSettlements(Vec<SettlementRow>),
+    SandboxReconciliation {
+        working: Vec<BrokerOrderObservation>,
+        settlements: Vec<SettlementRow>,
+    },
     // Additive v2 record: old readers fail closed on this unknown variant.
     ExecutionConflict(ExecutionConflictEvidence),
     RecheckedImmediateCancellation(Box<[BrokerOrderObservation; 2]>),
@@ -2708,7 +2712,7 @@ impl OrderJournal {
         &mut self,
         settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
     ) -> anyhow::Result<()> {
-        let mut fresh = self.fresh_settlements(settlements)?;
+        let mut fresh = self.fresh_settlements(settlements, &[])?;
         match fresh.len() {
             0 => Ok(()),
             1 => self.commit(Record::SandboxSettlement(fresh.remove(0))),
@@ -2716,13 +2720,51 @@ impl OrderJournal {
         }
     }
 
+    pub(crate) fn retain_sandbox_reconciliation(
+        &mut self,
+        prefixes: Vec<(UUID4, Vec<BrokerFillStage>)>,
+        settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
+    ) -> anyhow::Result<()> {
+        let mut working = Vec::with_capacity(prefixes.len());
+        let mut changed = false;
+
+        for (request, stages) in prefixes {
+            let entry = self
+                .entries
+                .get(&request)
+                .context("missing working order")?;
+            let mut observed = entry.latest.clone().context("missing working status")?;
+            changed |= entry.stages.len() != stages.len();
+            observed.stages = stages;
+            working.push(observed);
+        }
+        let settlements = self.fresh_settlements(settlements, &working)?;
+        changed |= !settlements.is_empty();
+        let record = Record::SandboxReconciliation {
+            working,
+            settlements,
+        };
+
+        if changed {
+            self.commit(record)
+        } else {
+            // An unchanged count can still conceal a substituted execution.
+            self.validate(&record)
+        }
+    }
+
     fn fresh_settlements(
         &self,
         settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
+        working: &[BrokerOrderObservation],
     ) -> anyhow::Result<Vec<SettlementRow>> {
         self.require_consistent_executions()?;
         let mut seen = HashSet::new();
         let mut fresh = Vec::new();
+
+        for obs in working {
+            anyhow::ensure!(seen.insert(obs.request_id), "duplicate working request");
+        }
 
         for (request_id, evidence) in settlements {
             anyhow::ensure!(seen.insert(request_id), "duplicate settlement request");
@@ -2776,7 +2818,7 @@ impl OrderJournal {
         mut self,
         settlements: Vec<(UUID4, SandboxSettlementEvidence)>,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let fresh = self.fresh_settlements(settlements)?;
+        let fresh = self.fresh_settlements(settlements, &[])?;
         self.validate_settlements(&fresh)?;
 
         for row in fresh {
@@ -2969,7 +3011,10 @@ impl OrderJournal {
         Ok(units > limit)
     }
 
-    fn validate_settlements(&self, rows: &[SettlementRow]) -> anyhow::Result<()> {
+    fn validate_settlements(
+        &self,
+        rows: &[SettlementRow],
+    ) -> anyhow::Result<HashSet<(InstrumentId, String)>> {
         self.require_consistent_executions()?;
         let account = self.report_account()?;
         let mut requests = HashSet::new();
@@ -3025,6 +3070,71 @@ impl OrderJournal {
                 );
             }
         }
+        Ok(trades)
+    }
+
+    fn validate_sandbox_reconciliation(
+        &self,
+        working: &[BrokerOrderObservation],
+        settlements: &[SettlementRow],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.production_instrument.is_none()
+                && self.unconfirmed_replacement.is_none()
+                && !working.is_empty(),
+            "invalid sandbox reconciliation scope"
+        );
+        let mut trades = self.validate_settlements(settlements)?;
+        let mut requests = HashSet::new();
+
+        for obs in working {
+            let id = obs.request_id;
+            let entry = self.entries.get(&id).context("unknown working request")?;
+            let prior = entry.latest.as_ref().context("missing working status")?;
+            anyhow::ensure!(
+                requests.insert(id)
+                    && self.clients.get(&entry.order.client_order_id()) == Some(&id)
+                    && entry.settlement.is_none()
+                    && entry.costs.is_none()
+                    && obs.status == crate::orders::BrokerOrderStatus::Partial
+                    && obs.observed_at == prior.observed_at
+                    && crate::class_recovery::same_working_order(prior, obs)
+                    && entry.order.instruction() == OrderInstruction::LimitDay
+                    && matches!(
+                        entry.order.family(),
+                        Some(
+                            InstrumentFamily::Future
+                                | InstrumentFamily::Option
+                                | InstrumentFamily::Bond
+                                | InstrumentFamily::Currency
+                        )
+                    ),
+                "invalid working sandbox execution"
+            );
+            self.validate_observation(obs, None)?;
+            crate::reports::verify_execution_prefix(&entry.order, obs, &obs.stages)?;
+            crate::reports::verify_execution_prefix_extension(
+                &self.stages(id).context("missing working stages")?,
+                &obs.stages,
+            )?;
+
+            for stage in &obs.stages {
+                anyhow::ensure!(
+                    trades.insert((entry.order.instrument(), stage.trade_id.clone())),
+                    "duplicate sandbox execution across orders"
+                );
+            }
+        }
+        requests.extend(settlements.iter().map(|row| row.request_id));
+        anyhow::ensure!(
+            self.clients.values().all(|id| {
+                let entry = &self.entries[id];
+                entry.latest.as_ref().is_some_and(|obs| {
+                    (obs.lots_executed > 0 && entry.settlement.is_none()) == requests.contains(id)
+                })
+            }),
+            "incomplete sandbox reconciliation"
+        );
         Ok(())
     }
 
@@ -5668,6 +5778,12 @@ impl OrderJournal {
                     .context("missing original execution conflict")?;
                 evidence.verify(review)?;
             }
+            Record::SandboxReconciliation {
+                working,
+                settlements,
+            } => {
+                self.validate_sandbox_reconciliation(working, settlements)?;
+            }
             Record::SandboxSettlement(row) => {
                 self.validate_settlements(std::slice::from_ref(row))?;
             }
@@ -6149,6 +6265,18 @@ impl OrderJournal {
                 executed_nanos,
             } => self.install_observation(observation, Some(executed_nanos)),
             Record::Observe(obs) => self.install_observation(obs, None),
+            Record::SandboxReconciliation {
+                working,
+                settlements,
+            } => {
+                for obs in working {
+                    self.install_observation(obs, None);
+                }
+
+                for row in settlements {
+                    self.install_settlement(row);
+                }
+            }
             Record::SandboxSettlement(row) => self.install_settlement(row),
             Record::SandboxSettlements(rows) => {
                 for row in rows {
