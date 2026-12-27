@@ -2851,6 +2851,33 @@ The age check runs at receipt. It cannot expire previously cached data or
 guarantee another update. Strategies using retained prices should check
 event time again at decision time and monitor socket state.
 
+## Current L2 book requests
+
+A T-Bank data client can return a current book as an `OrderBook`
+(`RequestBookSnapshot`), one `OrderBookDepth` (`RequestBookDepth`), or a complete
+L2 snapshot batch (`RequestBookDeltas`). Each request reads one instrument
+independently. Prices and sizes may change between calls.
+
+```python
+self.request_book_depth(
+    instrument_id, depth=10, client_id=TBANK_CLIENT_ID, params={"schema": "mbp"}
+)
+self.request_book_deltas(
+    instrument_id, client_id=TBANK_CLIENT_ID, params={"schema": "mbp", "depth": 10}
+)
+```
+
+With a catalog attached, specify `schema="mbp"` to route these two requests
+directly to the client. Omitting the schema retains normal catalog routing.
+The client accepts depths from 1 through 50, defaulting to 10. Omit date
+bounds and catalog writes. Only the depth request accepts a limit of one.
+Strategies receive the rows via `on_historical_book_depth` and
+`on_historical_book_deltas`. Replay the entire delta batch, including the
+initial CLEAR, to replace prior levels. Every row carries F_SNAPSHOT and
+the final row carries F_LAST, including for a timestamped empty book.
+Sequence zero indicates that no exchange sequence was supplied. These
+requests cannot recover intermediate changes between snapshots.
+
 ## Current best bids and offers
 
 Use a native `RequestQuotes` from Rust or `request_quotes` from a strategy

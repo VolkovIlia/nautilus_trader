@@ -3,6 +3,7 @@
 //! T-Bank clients can verify and publish instrument definitions on connection.
 //! Mapping-only clients retain the explicit preload contract.
 
+mod books;
 mod definitions;
 
 use std::{
@@ -34,7 +35,6 @@ use nautilus_model::{
     enums::BookType,
     financial::TermsBook,
     identifiers::{ClientId, InstrumentId, Venue},
-    orderbook::OrderBook,
 };
 
 use crate::{
@@ -1254,69 +1254,15 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
-        anyhow::ensure!(self.connected, "market client is disconnected");
-        anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");
-        anyhow::ensure!(
-            request.params.is_none(),
-            "provider-specific request params are unsupported"
-        );
-        let instrument = request.single_instrument_id()?;
-        let depth = request.depth.map_or(10, |n| n.get());
-        anyhow::ensure!((1..=50).contains(&depth), "snapshot depth must be 1..=50");
-        let Provider::TBank(client) = &self.provider else {
-            anyhow::bail!("MOEX ISS current book is unsupported");
-        };
-        let mapping = self.market_mapping(instrument)?;
-        let client = client.clone();
-        let sender = self.sender.clone();
-        let cancel = self.tasks.cancellation_token();
-        let client_id = request.client_id.unwrap_or(self.id);
+        self.request_current_book(books::Read::try_from(request)?)
+    }
 
-        self.tasks.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                result = client.order_book(&mapping, depth) => result,
-            };
+    fn request_book_depth(&self, request: RequestBookDepth) -> anyhow::Result<()> {
+        self.request_current_book(books::Read::try_from(request)?)
+    }
 
-            match result {
-                Ok(snapshot) if !cancel.is_cancelled() => {
-                    let mut book = OrderBook::new(instrument, BookType::L2_MBP);
-                    if let Err(e) = book.apply_depth(&snapshot.depth) {
-                        let _ = sender.send(DataEvent::RequestFailed(DataRequestFailed {
-                            request_id: request.request_id,
-                            reason: format!("T-Bank snapshot application failed: {e}"),
-                            response: None,
-                        }));
-                        return;
-                    }
-                    let response = DataResponse::Book(BookResponse::new(
-                        request.request_id,
-                        client_id,
-                        instrument,
-                        book,
-                        None,
-                        None,
-                        snapshot.depth.ts_init,
-                        request.params,
-                    ));
-
-                    if sender.send(DataEvent::Response(response)).is_err() {
-                        log::error!("market data receiver closed");
-                    }
-                }
-                Err(e) => {
-                    let failure = DataRequestFailed {
-                        request_id: request.request_id,
-                        reason: format!("T-Bank snapshot failed: {e:#}"),
-                        response: None,
-                    };
-                    let _ = sender.send(DataEvent::RequestFailed(failure));
-                }
-                _ => {}
-            }
-        })?;
-        Ok(())
+    fn request_book_deltas(&self, request: RequestBookDeltas) -> anyhow::Result<()> {
+        self.request_current_book(books::Read::try_from(request)?)
     }
 
     fn subscribe(&mut self, _cmd: SubscribeCustomData) -> anyhow::Result<()> {

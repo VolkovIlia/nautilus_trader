@@ -3854,6 +3854,84 @@ fn test_catalog_update_rejects_request_before_fetching(
 
 #[cfg(feature = "streaming")]
 #[rstest]
+fn test_book_schema_bypasses_catalog_without_injecting_dates(
+    #[values(false, true)] deltas: bool,
+    stub_msgbus: Rc<RefCell<MessageBus>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+) {
+    let _ = stub_msgbus;
+    let id = InstrumentId::from("AUD/USD.SIM");
+    let mut engine = DataEngine::new(data_engine_clock_at(3000), Rc::clone(&cache), None);
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache,
+        client_id,
+        id.venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+    let _directory = if deltas {
+        register_deltas_catalog_with_deltas(
+            &mut engine,
+            "deltas-schema",
+            &[split_delta(id, 1500)],
+            Some((1000, 2000)),
+        )
+    } else {
+        register_depth_catalog_with_depths(
+            &mut engine,
+            "depth-schema",
+            &[book_depth_at(id, 1500)],
+            Some((1000, 2000)),
+        )
+    };
+    let root = UUID4::new();
+    let params = Some(params_from_json(json!({"schema": "mbp"})));
+    let request = if deltas {
+        RequestCommand::BookDeltas(RequestBookDeltas::new(
+            id,
+            None,
+            None,
+            None,
+            Some(client_id),
+            root,
+            3000.into(),
+            params.clone(),
+        ))
+    } else {
+        RequestCommand::BookDepth(RequestBookDepth::new(
+            id,
+            None,
+            None,
+            None,
+            NonZeroUsize::new(10),
+            Some(client_id),
+            root,
+            3000.into(),
+            params.clone(),
+        ))
+    };
+    engine.execute_request(request).unwrap();
+    let observed = if deltas {
+        let requests = recorded_request_book_deltas(&recorder);
+        assert_eq!(requests.len(), 1);
+        let r = &requests[0];
+        (r.request_id, r.start, r.end, r.params.clone())
+    } else {
+        let requests = recorded_request_book_depth(&recorder);
+        assert_eq!(requests.len(), 1);
+        let r = &requests[0];
+        assert_eq!(r.depth, NonZeroUsize::new(10));
+        (r.request_id, r.start, r.end, r.params.clone())
+    };
+    assert_eq!(observed, (root, None, None, params));
+}
+
+#[cfg(feature = "streaming")]
+#[rstest]
 #[case::default(None)]
 #[case::explicit_default(Some("mbp-1"))]
 #[case::sampled(Some("bbo-1s"))]

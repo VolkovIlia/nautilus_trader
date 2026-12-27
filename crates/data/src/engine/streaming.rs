@@ -1303,7 +1303,10 @@ fn request_limit(request: &RequestCommand) -> Option<std::num::NonZeroUsize> {
 fn request_has_schema(request: &RequestCommand) -> bool {
     matches!(
         request,
-        RequestCommand::Quotes(_) | RequestCommand::Trades(_)
+        RequestCommand::Quotes(_)
+            | RequestCommand::Trades(_)
+            | RequestCommand::BookDepth(_)
+            | RequestCommand::BookDeltas(_)
     ) && request_params(request).is_some_and(|params| params.contains_key("schema"))
 }
 
