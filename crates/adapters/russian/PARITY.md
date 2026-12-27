@@ -4387,7 +4387,11 @@ UID alone must match a unique listing already in the selection. Account-level
 dividends and withholding without listing identifiers remain unattributed.
 Both discovery and cash replay reject income with conflicting board,
 ticker, family, FIGI or position evidence.
-It checks each trade listing against the current UID, position UID, family,
+Even with a preselected provider, recovery checks trade operations,
+their linked commission debits and order states against the same listing.
+An optional identifier can be omitted. A conflicting identifier prevents
+recovery even when cash, fees and quantities reconcile.
+Discovery checks each trade listing against the current UID, position UID, family,
 ticker, board and supplied FIGI. Incomplete pagination, delisted instruments
 without a current definition and changed identities prevent discovery.
 Keep the original provider snapshot for dated terms and expired contracts.

@@ -51,12 +51,42 @@ struct OperationIdentity {
     date: Timestamp,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(flatten)]
+    listing: ListingEvidence,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ListingEvidence {
     instrument_uid: Option<String>,
     position_uid: Option<String>,
     figi: Option<String>,
     ticker: Option<String>,
     class_code: Option<String>,
     instrument_type: Option<String>,
+}
+
+impl ListingEvidence {
+    // Operations, fees and order states can omit different fields. Check all
+    // supplied identifiers in addition to the required keys for each message.
+    pub(crate) fn check(&self, item: &VerifiedInstrument) -> anyhow::Result<()> {
+        let manifest = &item.manifest;
+        let agrees = |value: &Option<String>, expected: Option<&str>| {
+            value
+                .as_deref()
+                .is_none_or(|v| v.is_empty() || Some(v) == expected)
+        };
+        anyhow::ensure!(
+            agrees(&self.instrument_uid, Some(&manifest.mapping.uid))
+                && agrees(&self.position_uid, Some(&manifest.position_uid))
+                && agrees(&self.instrument_type, Some(family_name(manifest.family)))
+                && agrees(&self.ticker, Some(&manifest.ticker))
+                && agrees(&self.class_code, Some(&manifest.class_code))
+                && agrees(&self.figi, item.source["instrument"]["figi"].as_str()),
+            "broker evidence conflicts with the verified listing"
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn income_instrument<'a>(
@@ -77,9 +107,9 @@ impl OperationIdentity {
         let Some(item) = issue else {
             anyhow::ensure!(
                 !coupon
-                    && !supplied(&self.figi)
-                    && !supplied(&self.ticker)
-                    && !supplied(&self.class_code),
+                    && !supplied(&self.listing.figi)
+                    && !supplied(&self.listing.ticker)
+                    && !supplied(&self.listing.class_code),
                 "income lacks a broker identity"
             );
             return Ok(None);
@@ -93,17 +123,8 @@ impl OperationIdentity {
                 InstrumentFamily::Share | InstrumentFamily::Fund
             )
         };
-        anyhow::ensure!(
-            allowed
-                && (!supplied(&self.instrument_type)
-                    || self.instrument_type.as_deref() == Some(family_name(manifest.family)))
-                && (!supplied(&self.ticker) || self.ticker.as_ref() == Some(&manifest.ticker))
-                && (!supplied(&self.class_code)
-                    || self.class_code.as_ref() == Some(&manifest.class_code))
-                && (!supplied(&self.figi)
-                    || self.figi.as_deref() == item.source["instrument"]["figi"].as_str()),
-            "income conflicts with the verified listing"
-        );
+        anyhow::ensure!(allowed, "invalid income instrument family");
+        self.listing.check(item)?;
         Ok(Some(item))
     }
 
@@ -113,15 +134,21 @@ impl OperationIdentity {
         &self,
         instruments: &HashMap<&str, &'a VerifiedInstrument>,
     ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
-        let position = self.position_uid.as_deref().filter(|id| !id.is_empty());
-        if let Some(uid) = self.instrument_uid.as_deref().filter(|id| !id.is_empty()) {
+        let position = self
+            .listing
+            .position_uid
+            .as_deref()
+            .filter(|id| !id.is_empty());
+
+        if let Some(uid) = self
+            .listing
+            .instrument_uid
+            .as_deref()
+            .filter(|id| !id.is_empty())
+        {
             let issue = *instruments
                 .get(uid)
                 .context("unverified income instrument")?;
-            anyhow::ensure!(
-                position.is_none_or(|id| id == issue.manifest.position_uid),
-                "income position conflicts with instrument"
-            );
             return Ok(Some(issue));
         }
         let Some(position) = position else {
@@ -152,7 +179,11 @@ impl AccountHistory {
         let mut missing = Vec::new();
 
         for row in &self.income {
-            if let Some(uid) = row.instrument_uid.as_deref().filter(|id| !id.is_empty())
+            if let Some(uid) = row
+                .listing
+                .instrument_uid
+                .as_deref()
+                .filter(|id| !id.is_empty())
                 && known.insert(uid)
             {
                 segment(uid)?;
@@ -219,25 +250,31 @@ fn account_history(
         ) {
             continue;
         }
-        let ticker = op.ticker.context("missing historical ticker")?;
-        let board = op.class_code.context("missing historical board")?;
+        let ticker = op.listing.ticker.context("missing historical ticker")?;
+        let board = op.listing.class_code.context("missing historical board")?;
         let uid = op
+            .listing
             .instrument_uid
             .context("missing historical instrument UID")?;
-        let position = op.position_uid.context("missing historical position UID")?;
+        let position = op
+            .listing
+            .position_uid
+            .context("missing historical position UID")?;
+
         for field in [&ticker, &board, &uid, &position] {
             segment(field)?;
         }
         let id = format!("{ticker}-{board}.MOEX").parse::<InstrumentId>()?;
         let family = account_family(
-            &op.instrument_type
+            &op.listing
+                .instrument_type
                 .context("missing historical instrument family")?,
         )?;
         let item = TradedListing {
             family,
             uid,
             position,
-            figi: op.figi.filter(|s| !s.is_empty()),
+            figi: op.listing.figi.filter(|s| !s.is_empty()),
         };
 
         if let Some(prior) = listings.get(&id) {

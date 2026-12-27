@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 pub(crate) use self::{
     derivatives::contract_operations,
-    discovery::{account_family, income_instrument},
+    discovery::{ListingEvidence, account_family, income_instrument},
 };
 use crate::{
     class_recovery::{ClassReservation, WorkingReservations},

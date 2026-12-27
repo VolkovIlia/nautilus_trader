@@ -1338,6 +1338,11 @@ fn verify_order_totals(
         crate::reports::verify_production_fund_commission_waiver(&raw)?;
     }
     let contract_fok = contracts.is_some() && raw["timeInForce"] == "TIME_IN_FORCE_FILL_OR_KILL";
+    anyhow::ensure!(
+        execution.instrument_id == verified.manifest.mapping.instrument,
+        "historical order and execution refer to different listings"
+    );
+    crate::accounts::ListingEvidence::deserialize(&raw)?.check(verified)?;
     let order: OrderState = serde_json::from_value(raw)?;
     let direction = match execution.side {
         OrderSide::Buy => "ORDER_DIRECTION_BUY",
@@ -1906,7 +1911,7 @@ fn spot_ledger(
     let mut fees = HashMap::new();
     let by_id: HashMap<_, _> = instruments
         .iter()
-        .map(|v| (v.manifest.mapping.instrument, &v.manifest))
+        .map(|v| (v.manifest.mapping.instrument, v))
         .collect();
     anyhow::ensure!(
         by_id.len() == instruments.len(),
@@ -2024,9 +2029,8 @@ fn spot_ledger(
                     .context("fee parent missing")?;
                 let debit = (
                     payment,
-                    operation.instrument_uid,
-                    operation.position_uid,
-                    Some(operation.id),
+                    crate::accounts::ListingEvidence::deserialize(&raw)?,
+                    operation.id,
                 );
                 anyhow::ensure!(
                     payment < 0 && fees.insert(parent, debit).is_none(),
@@ -2041,6 +2045,7 @@ fn spot_ledger(
         let verified = instruments
             .get(operation.instrument_uid.as_deref().unwrap_or_default())
             .context("unverified historical trade instrument")?;
+        crate::accounts::ListingEvidence::deserialize(&raw)?.check(verified)?;
         let contract = contracts.filter(|_| {
             matches!(
                 verified.manifest.family,
@@ -2204,20 +2209,16 @@ fn spot_ledger(
     }
 
     for execution in &mut executions {
-        let (payment, uid, position, fee_id) =
-            fees.remove(&execution.operation_id).unwrap_or_default();
-        if let Some(contract) = &mut execution.contract {
-            contract.fee_id = fee_id;
-        }
-        let manifest = by_id[&execution.instrument_id];
-        anyhow::ensure!(
-            uid.as_deref()
-                .is_none_or(|id| id.is_empty() || id == manifest.mapping.uid)
-                && position
-                    .as_deref()
-                    .is_none_or(|id| id.is_empty() || id == manifest.position_uid),
-            "history fee instrument or position differs from its parent"
-        );
+        let payment = if let Some((payment, listing, fee_id)) = fees.remove(&execution.operation_id)
+        {
+            listing.check(by_id[&execution.instrument_id])?;
+            if let Some(contract) = &mut execution.contract {
+                contract.fee_id = Some(fee_id);
+            }
+            payment
+        } else {
+            0
+        };
         anyhow::ensure!(
             payment == -execution.commission_nanos,
             "history fee disagrees with broker debit"
@@ -2241,7 +2242,7 @@ fn spot_ledger(
         let first = executions
             .iter()
             .filter(|execution| {
-                let item = by_id[&execution.instrument_id];
+                let item = &by_id[&execution.instrument_id].manifest;
                 item.family == InstrumentFamily::Future
                     && (uid.is_empty() || item.mapping.uid == uid)
             })
@@ -5408,6 +5409,60 @@ mod tests {
         );
         history.executions[1].instrument_id = history.executions[0].instrument_id;
         assert!(history.validate_opening_orders().is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("instrumentUid", "share")]
+    #[case("positionUid", "position")]
+    #[case("ticker", "SBER")]
+    #[case("classCode", "TQBR")]
+    #[case("instrumentType", "share")]
+    #[case("figi", "FIGI")]
+    fn recovery_checks_trade_fee_and_order_against_listing(
+        #[case] field: &str,
+        #[case] expected: &str,
+    ) {
+        let (start, end, mut item, inventory, mut rows) = spot_fixture();
+        item.source = json!({"instrument": {"figi": "FIGI"}});
+        let recover = |rows| {
+            replay_production(
+                "account",
+                start,
+                end,
+                rows,
+                &inventory,
+                std::slice::from_ref(&item),
+            )
+        };
+        rows[1][field] = json!(expected);
+        rows[2][field] = json!(expected);
+        rows.reverse();
+        let history = recover(rows.clone()).unwrap();
+
+        for index in [0, 1] {
+            let mut changed = rows.clone();
+            changed[index][field] = json!("foreign");
+            assert!(recover(changed).is_err());
+        }
+        let mut order = json!({
+            "orderId": "buy", "orderRequestId": "request", "orderType": "ORDER_TYPE_MARKET",
+            "instrumentUid": "share", "direction": "ORDER_DIRECTION_BUY",
+            "executionReportStatus": "EXECUTION_REPORT_STATUS_FILL", "lotsExecuted": "1",
+            "lotsRequested": "1", "orderDate": "2026-01-02T10:00:00Z",
+            "executedOrderPrice": {"currency": "rub", "units": "100"},
+            "executedCommission": {"currency": "rub", "units": "3"},
+            "stages": [{"tradeId": "trade", "quantity": "1",
+                "executionTime": "2026-01-02T10:00:00Z",
+                "price": {"currency": "rub", "units": "10"}}]
+        });
+        let execution = &history.executions[0];
+        order[field] = json!(expected);
+        verify_order(execution, &item, order.clone(), true, false).unwrap();
+        let mut other = execution.clone();
+        other.instrument_id = InstrumentId::from("OTHER.MOEX");
+        assert!(verify_order(&other, &item, order.clone(), true, false).is_err());
+        order[field] = json!("foreign");
+        assert!(verify_order(execution, &item, order, true, false).is_err());
     }
 
     #[rstest::rstest]
