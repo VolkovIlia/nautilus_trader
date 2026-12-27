@@ -4636,6 +4636,31 @@ impl PyTBankOrderJournal {
         })
     }
 
+    /// Read local executions against the original provider, without broker access.
+    /// Bounds are inclusive. Pending fees remain None. Excludes opening history.
+    #[pyo3(signature = (provider, instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
+    fn read_execution_facts(
+        &self,
+        py: Python<'_>,
+        provider: &PyTBankInstrumentProvider,
+        instrument_id: Option<InstrumentId>,
+        venue_order_id: Option<VenueOrderId>,
+        start_ns: Option<u64>,
+        end_ns: Option<u64>,
+    ) -> PyResult<Vec<ExecutionFillFact>> {
+        let cmd = fill_query(instrument_id, venue_order_id, start_ns, end_ns);
+        py.detach(|| {
+            OrderJournal::read_local_execution_facts(
+                &self.path,
+                &self.account,
+                self.production_instrument,
+                &cmd,
+                &provider.universe,
+            )
+            .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Read final local fills with inclusive trade-time bounds. Excludes opening history.
     #[pyo3(signature = (instrument_id=None, venue_order_id=None, start_ns=None, end_ns=None))]
     fn read_fill_reports(

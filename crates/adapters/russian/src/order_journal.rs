@@ -50,7 +50,7 @@ use crate::{
     },
     private_stream::{PrivateOrderState, PrivateTrade, PrivateTradeBatch, execution_time_matches},
     production_risk::DerivativeAdmission,
-    provider::{InstrumentFamily, VerifiedInstrument},
+    provider::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument},
     reports::{MatchedCosts, SandboxSettlementEvidence},
 };
 
@@ -1286,6 +1286,13 @@ fn open_options() -> OpenOptions {
     options
 }
 
+#[derive(Clone, Copy)]
+enum FactScope<'a> {
+    Final,
+    Verified(&'a [VerifiedInstrument], bool, Option<&'a TermsBook>),
+    Local(&'a TBankInstrumentUniverse),
+}
+
 impl OrderJournal {
     fn empty(file: File, account: &str, production_instrument: Option<InstrumentId>) -> Self {
         Self {
@@ -2150,7 +2157,7 @@ impl OrderJournal {
         &self,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.execution_facts_for_scope(cmd, None, false, None)?
+        self.execution_facts_for_scope(cmd, FactScope::Final)?
             .into_iter()
             .map(ExecutionFillFact::into_final_report)
             .collect()
@@ -2167,7 +2174,7 @@ impl OrderJournal {
         cmd: &GenerateFillReports,
         instruments: &[crate::provider::VerifiedInstrument],
     ) -> anyhow::Result<Vec<FillReport>> {
-        self.execution_facts_for_scope(cmd, Some(instruments), true, None)?
+        self.execution_facts_for_scope(cmd, FactScope::Verified(instruments, true, None))?
             .into_iter()
             .map(ExecutionFillFact::into_final_report)
             .collect()
@@ -2385,12 +2392,8 @@ impl OrderJournal {
         instruments: &[crate::provider::VerifiedInstrument],
         include_opening: bool,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
-        Self::read_scoped(path, account, production_instrument)?.execution_facts_for_scope(
-            cmd,
-            Some(instruments),
-            include_opening,
-            None,
-        )
+        Self::read_scoped(path, account, production_instrument)?
+            .execution_facts_for_scope(cmd, FactScope::Verified(instruments, include_opening, None))
     }
 
     pub(crate) fn settled_delivery_facts(
@@ -2486,9 +2489,7 @@ impl OrderJournal {
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
         Self::read_scoped(path, account, None)?.execution_facts_for_scope(
             cmd,
-            Some(instruments),
-            include_opening,
-            Some(terms),
+            FactScope::Verified(instruments, include_opening, Some(terms)),
         )
     }
 
@@ -2527,13 +2528,29 @@ impl OrderJournal {
         Ok(inventory)
     }
 
+    /// Read local executions using the original dated catalog without broker access.
+    /// Pending commissions remain unknown. Opening history is excluded.
+    ///
+    /// # Errors
+    /// Returns an error if evidence is incomplete or a listing is missing or inconsistent.
+    pub fn read_local_execution_facts(
+        path: &Path,
+        account: &str,
+        production_instrument: Option<InstrumentId>,
+        cmd: &GenerateFillReports,
+        provider: &TBankInstrumentUniverse,
+    ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        Self::read_scoped(path, account, production_instrument)?
+            .execution_facts_for_scope(cmd, FactScope::Local(provider))
+    }
+
     fn execution_facts_for_scope(
         &self,
         cmd: &GenerateFillReports,
-        instruments: Option<&[crate::provider::VerifiedInstrument]>,
-        include_opening: bool,
-        terms: Option<&TermsBook>,
+        scope: FactScope<'_>,
     ) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        use crate::tbank::Environment;
+
         crate::reports::validate_fill_window(cmd)?;
         self.verify_private_recovery_inventory()?;
         anyhow::ensure!(
@@ -2543,6 +2560,31 @@ impl OrderJournal {
         let account = self.report_account()?;
         let mut facts = Vec::new();
 
+        let mut local_terms = HashMap::new();
+        let (instruments, include_opening, terms) = match scope {
+            FactScope::Final => (None, false, None),
+            FactScope::Verified(items, opening, book) => (Some(items), opening, book),
+            FactScope::Local(provider) => {
+                let environment = if let Some(anchor) = self.production_instrument {
+                    provider.position_uid(anchor)?;
+                    Environment::Production
+                } else {
+                    Environment::Sandbox
+                };
+
+                if let Some(id) = cmd.instrument_id {
+                    provider.position_uid(id)?;
+                }
+
+                for (id, entry) in &self.entries {
+                    local_terms.insert(
+                        *id,
+                        provider.retained_order_terms(&entry.order, environment)?,
+                    );
+                }
+                (None, false, None)
+            }
+        };
         let inventory = if let Some(instruments) = instruments {
             self.report_inventory(instruments, cmd.instrument_id)?
         } else {
@@ -2607,6 +2649,26 @@ impl OrderJournal {
                     .fills
             } else if let Some(costs) = &entry.costs {
                 crate::reports::fill_reports(account, order, obs, costs)?
+            } else if let Some(terms) = local_terms.get(&id) {
+                let family = order.family().context("missing retained family")?;
+                let spot = matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund)
+                    || family == InstrumentFamily::Bond
+                        && order.production_bond_nominal().is_some();
+                let private = self.private_trades_for(id)?;
+                anyhow::ensure!(
+                    (spot || self.production_instrument.is_none() && private.is_empty())
+                        && (order.instruction() != OrderInstruction::LimitFok
+                            || obs.lots_executed == order.lots()),
+                    "invalid pending execution source or quantity"
+                );
+                let stages = self.complete_execution_prefix(id)?;
+                if !private.is_empty() {
+                    crate::reports::verify_private_stage_coverage(order, &stages, &private)?;
+                }
+                facts.extend(crate::reports::pending_stage_facts(
+                    account, order, obs, &stages, family, terms,
+                )?);
+                continue;
             } else if let Some(verified) = inventory.get(&order.instrument()) {
                 if let Some(book) = terms
                     && matches!(
@@ -8579,6 +8641,84 @@ mod tests {
             .unwrap();
         assert_eq!(journal.complete_execution_prefix(id).unwrap(), vec![a, b]);
         assert!(journal.matched_costs(id).is_none());
+    }
+
+    #[rstest::rstest]
+    #[case::share(InstrumentFamily::Share)]
+    #[case::fund(InstrumentFamily::Fund)]
+    fn offline_catalog_execution_facts_check_identity_before_filters(
+        #[case] family: InstrumentFamily,
+    ) {
+        use nautilus_model::{financial::ExactMoney, reports::FillCommission, types::Currency};
+
+        use crate::orders::BrokerOrderStatus;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fills.jsonl");
+        let order = crate::orders::tests::prepared_for(family);
+        let id = order.request_id();
+        let account = order.account();
+        let mut journal = OrderJournal::create(&path, account).unwrap();
+        let cash = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let stage = BrokerFillStage {
+            trade_id: "one".into(),
+            lots: 1,
+            price: cash(100_250_000_000),
+            execution_at: 12.into(),
+        };
+        let partial = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 2,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![stage],
+            observed_at: 13.into(),
+            order_date: Some(11.into()),
+        };
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(partial).unwrap();
+        let mut cmd = GenerateFillReports::new(
+            UUID4::new(),
+            30.into(),
+            None,
+            None,
+            Some(13.into()),
+            None,
+            None,
+            None,
+        );
+        drop(journal);
+        let (verified, terms) = crate::orders::tests::fixture();
+        let read = |manifest, terms, cmd: &GenerateFillReports| {
+            let provider = TBankInstrumentUniverse::new(
+                vec![manifest],
+                Arc::new(TermsBook::new(vec![terms]).unwrap()),
+            )
+            .unwrap();
+            OrderJournal::read_local_execution_facts(&path, account, None, cmd, &provider)
+        };
+        let mut manifest = verified.manifest;
+        manifest.family = family;
+        assert!(
+            read(manifest.clone(), terms.clone(), &cmd)
+                .unwrap()
+                .is_empty()
+        );
+        let mut other = manifest.clone();
+        other.position_uid = "other".into();
+        assert!(read(other, terms.clone(), &cmd).is_err());
+        let mut changed = terms.clone();
+        changed.id = "different".into();
+        assert!(read(manifest.clone(), changed, &cmd).is_err());
+        cmd.start = Some(12.into());
+        let facts = read(manifest, terms, &cmd).unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].commission, FillCommission::Unknown);
     }
 
     #[rstest::rstest]

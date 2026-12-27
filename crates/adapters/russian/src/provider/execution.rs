@@ -96,6 +96,45 @@ impl TBankProductionExecutionConfig {
 }
 
 impl TBankInstrumentUniverse {
+    pub(crate) fn retained_order_terms(
+        &self,
+        order: &crate::orders::PreparedOrder,
+        environment: Environment,
+    ) -> anyhow::Result<&DatedTerms> {
+        let manifest = self.manifest(&order.instrument())?;
+        let mapping = &manifest.mapping;
+        let at = order.prepared_at();
+        let terms = self.book.resolve(order.instrument(), at, at)?;
+        anyhow::ensure!(
+            self.broker_fx_environment
+                .is_none_or(|env| env == environment)
+                && order.listing.is_some()
+                && order.matches_contract(&manifest.position_uid, terms.money.price_increment)
+                && order.family() == Some(manifest.family)
+                && order.uid() == mapping.uid
+                && order.price_precision() == mapping.price_precision
+                && order.size_precision() == mapping.size_precision
+                && order.native_units(1)? == i64::from(mapping.lot_size)
+                && terms.id == order.terms_id()
+                && terms.money.lot_size == rust_decimal::Decimal::from(mapping.lot_size)
+                && terms.money.currency == Currency::RUB(),
+            "retained order does not match provider contract"
+        );
+
+        if manifest.family == InstrumentFamily::Future {
+            order.verify_futures_tick(terms)?;
+        }
+
+        if let Some(expected) = order.production_bond_nominal() {
+            anyhow::ensure!(
+                matches!(terms.money.quotation, QuoteConvention::CleanPercent { nominal, nominal_currency, nominal_fx: None }
+                    if nominal == expected && nominal_currency == Currency::RUB()),
+                "retained bond nominal mismatch"
+            );
+        }
+        Ok(terms)
+    }
+
     #[cfg(feature = "python")]
     pub(crate) fn production_inventory(&self) -> &[super::InstrumentManifest] {
         &self.manifests

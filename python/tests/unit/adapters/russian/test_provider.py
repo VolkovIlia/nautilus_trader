@@ -12100,6 +12100,86 @@ def test_offline_order_submission_source_before_broker_reply(
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("market", [False, True])
+def test_offline_journal_partial_execution_from_saved_catalog(tmp_path: Path, market: bool) -> None:
+    """
+    Recover exact native quantities without inventing a final commission.
+    """
+    provider, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    saved = provider.snapshot_json()
+    path = tmp_path / "partial.jsonl"
+    TBankSandboxExecutionClientConfig("demo", "test-token", path, [], "[]").create_journal()
+    request = UUID4()
+
+    order = {
+        "account": "demo",
+        "request_id": str(request),
+        "client_order_id": "BUY-1",
+        "instrument": "SBER-TQBR.MOEX",
+        "uid": SHARE["uid"],
+        "terms_id": json.loads(saved)["selection"]["terms"][0]["id"],
+        "listing": {"position_uid": SHARE["positionUid"], "increment": "0.01"},
+        "side": "BUY",
+        "instruction": "LimitDay",
+        "lots": 2,
+        "lot_size": 10,
+        "family": "share",
+        "price_unit": "Currency",
+        "native_price": "100.25",
+        "price_precision": 2,
+        "size_precision": 0,
+        "price_nanos": 100_250_000_000,
+        "prepared_at": 101,
+    }
+
+    if market:
+        order.update(instruction="Market", native_price=None, price_nanos=None)
+
+    observation = {
+        "request_id": str(request),
+        "venue_order_id": "venue",
+        "status": "EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+        "lots_requested": 2,
+        "lots_executed": 1,
+        "actual_commission": None,
+        "stages": [
+            {
+                "trade_id": "one",
+                "lots": 1,
+                "price": {"currency": "RUB", "amount_nanos": 100_250_000_000},
+                "execution_at": 102,
+            },
+        ],
+        "observed_at": 103,
+        "order_date": 101,
+    }
+
+    with path.open("ab") as stream:
+        for record in [{"Submit": order}, {"Observe": observation}]:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    before = path.read_bytes()
+    journal = TBankOrderJournal(path, "demo")
+    restored = TBankInstrumentProvider.from_snapshot_json(saved)
+    (fact,) = journal.read_execution_facts(restored, equity.id, start_ns=102, end_ns=102)
+    assert str(fact.last_qty) == "10"
+    assert str(fact.last_px) == "100.25"
+    assert fact.commission is None
+    assert (
+        journal.read_execution_facts(restored, venue_order_id=fact.venue_order_id, start_ns=103)
+        == []
+    )
+    with pytest.raises(RuntimeError):
+        journal.read_fill_reports()
+    changed, _ = TBankInstrumentProvider.from_shares(
+        json.dumps([{**SHARE, "lot": 1}]),
+        100,
+    )
+    with pytest.raises(RuntimeError, match="retained order does not match provider contract"):
+        journal.read_execution_facts(changed, start_ns=103)
+    assert path.read_bytes() == before
+
+
 def test_offline_journal_queries_require_no_credentials(tmp_path: Path) -> None:
     """
     Query a closed journal without a token and reject mismatched or truncated records.

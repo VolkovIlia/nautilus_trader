@@ -7216,6 +7216,20 @@ mod tests {
         }
         journal.observe(partial.clone()).unwrap();
         drop(journal);
+        let mut manifest = scope.verified.manifest.clone();
+        if matches!(family, InstrumentFamily::Option | InstrumentFamily::Future) {
+            manifest.expected_activation = Some(1.into());
+            manifest.expected_expiry = Some(100.into());
+            manifest.expected_underlying_units = Some(Decimal::ONE);
+        }
+        let provider =
+            crate::provider::TBankInstrumentUniverse::new(vec![manifest], scope.book.clone())
+                .unwrap();
+        let query =
+            GenerateFillReports::new(UUID4::new(), 15.into(), None, None, None, None, None, None);
+        let offline =
+            OrderJournal::read_local_execution_facts(&path, "account", None, &query, &provider)
+                .unwrap();
         let mut journal = OrderJournal::reopen(&path, "account").unwrap();
         partial.stages.clear();
         partial.observed_at = 15.into();
@@ -7223,6 +7237,11 @@ mod tests {
         let facts = journal
             .class_execution_facts(request, &scope.verified, &scope.book)
             .unwrap();
+        assert_eq!(offline.len(), 1);
+        assert_eq!(offline[0].trade_id, facts[0].trade_id);
+        assert_eq!(offline[0].last_px, facts[0].last_px);
+        assert_eq!(offline[0].last_qty, facts[0].last_qty);
+        assert_eq!(offline[0].commission, FillCommission::Unknown);
         assert_eq!(facts.len(), 1);
         assert_eq!(facts[0].commission, FillCommission::Unknown);
         assert_eq!(facts[0].last_px.as_decimal(), Decimal::from(99));

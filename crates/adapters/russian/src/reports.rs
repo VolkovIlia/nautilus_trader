@@ -1632,6 +1632,14 @@ pub fn verify_private_spot(
             && order.matches_listing(verified),
         "private spot comparison requires verified spot identity"
     );
+    verify_private_stage_coverage(order, stages, private)
+}
+
+pub(crate) fn verify_private_stage_coverage(
+    order: &PreparedOrder,
+    stages: &[BrokerFillStage],
+    private: &[crate::private_stream::PrivateTrade],
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         private.len() == stages.len() && !private.is_empty(),
         "private execution coverage incomplete"
@@ -1761,6 +1769,17 @@ pub(crate) fn sandbox_class_facts(
         "invalid sandbox class execution scope"
     );
 
+    pending_stage_facts(account, order, obs, stages, family, terms)
+}
+
+pub(crate) fn pending_stage_facts(
+    account: AccountId,
+    order: &PreparedOrder,
+    obs: &BrokerOrderObservation,
+    stages: &[BrokerFillStage],
+    family: InstrumentFamily,
+    terms: &DatedTerms,
+) -> anyhow::Result<Vec<ExecutionFillFact>> {
     if family == InstrumentFamily::Future {
         order.verify_futures_tick(terms)?;
     } else {
@@ -1773,14 +1792,18 @@ pub(crate) fn sandbox_class_facts(
             let wire = Decimal::try_from_i128_with_scale(stage.price.amount_nanos, 9)?;
             sandbox_native_price(wire, stage.price.currency.code.as_str(), family, terms)?
         };
+        let within_limit = match order.native_price() {
+            Some(limit) => match order.side() {
+                OrderSide::Buy => native <= limit,
+                OrderSide::Sell => native >= limit,
+            },
+            None => {
+                order.instruction() == OrderInstruction::Market
+                    && matches!(family, InstrumentFamily::Share | InstrumentFamily::Fund)
+            }
+        };
         anyhow::ensure!(
-            native.checked_rem(terms.money.price_increment) == Some(Decimal::ZERO)
-                && order
-                    .native_price()
-                    .is_some_and(|limit| match order.side() {
-                        OrderSide::Buy => native <= limit,
-                        OrderSide::Sell => native >= limit,
-                    }),
+            native.checked_rem(terms.money.price_increment) == Some(Decimal::ZERO) && within_limit,
             "class trade outside price grid or order limit"
         );
 

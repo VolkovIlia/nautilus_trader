@@ -985,6 +985,14 @@ class TBankOrderJournal:
         end_ns: int | None = None,
         open_only: bool = False,
     ) -> list[model.OrderStatusReport]: ...
+    def read_execution_facts(
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId | None = None,
+        venue_order_id: model.VenueOrderId | None = None,
+        start_ns: int | None = None,
+        end_ns: int | None = None,
+    ) -> list[model.ExecutionFillFact]: ...
     def read_fill_reports(
         self,
         instrument_id: model.InstrumentId | None = None,

@@ -4975,9 +4975,14 @@ orders = journal.read_order_status_reports(instrument_id=instrument_id)
 fills = journal.read_fill_reports(instrument_id=instrument_id)
 ```
 
-The reader only returns local journal orders and settled fills.
-Use the verified execution configuration for opening history or
-execution facts with pending commissions.
+For a partial fill, use `journal.read_execution_facts(provider, instrument_id=instrument_id)`
+or Rust `OrderJournal::read_local_execution_facts`. Restore the original
+provider with `TBankInstrumentProvider.from_snapshot_json`. The reader checks
+every local order against the listing and terms at submission before applying
+filters. Legacy orders without listing details and incomplete execution
+prefixes cannot establish this evidence. A pending commission is `None` in
+Python and `FillCommission::Unknown` in Rust. Only settled trades can produce
+final fill reports. Opening history requires the verified execution configuration.
 
 Cash bulk fill queries require a verified opening baseline and reconciliation
 of subsequent trades. Venue-specific queries identify local orders from
