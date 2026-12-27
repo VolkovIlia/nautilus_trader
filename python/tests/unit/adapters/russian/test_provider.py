@@ -542,6 +542,23 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
     expected = marked.consideration_nanos(terms, mark_json, Decimal(10))
     assert indicative() == expected
 
+    conflict = MoexBondBoard.from_response(
+        raw.replace(b"1970-01-01", b"1970-01-02").replace(b"180.5", b"180.499999999"),
+        99,
+        "TQCB",
+    )
+    with pytest.raises(ValueError, match="broker accrual conflicts with ISS bond") as e:
+        provider.bond_fx_valuation_nanos(
+            instrument_id,
+            json.dumps(nominal),
+            Decimal(99),
+            Decimal(10),
+            board=conflict,
+        )
+    assert f"{instrument_id} on 1970-01-02" in str(e.value)
+    assert "broker 180.5 RUB, ISS 180.499999999 RUB at 90.25 RUB/USD" in str(e.value)
+    assert indicative() == expected
+
     for price, quantity in [("0", "10"), ("99.001", "10"), ("99", "-1"), ("99", "0.5")]:
         with pytest.raises(ValueError, match=r"positive price and quantity|explicit rounding"):
             indicative(price, quantity)

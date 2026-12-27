@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Display,
     sync::Arc,
 };
 
@@ -73,6 +74,38 @@ pub struct BondAccrualSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     redemption: Option<Value>,
 }
+
+#[derive(Debug)]
+struct AccrualConflict {
+    id: InstrumentId,
+    settlement: Date,
+    broker: Decimal,
+    iss: Decimal,
+    currency: Currency,
+    fx: Option<(Currency, Decimal)>,
+}
+
+impl Display for AccrualConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "broker accrual conflicts with ISS bond {} on {}: broker {} {}, ISS {} {}",
+            self.id,
+            self.settlement,
+            self.broker.normalize(),
+            self.currency,
+            self.iss.normalize(),
+            self.currency,
+        )?;
+
+        if let Some((nominal, rate)) = self.fx {
+            write!(f, " at {} {}/{nominal}", rate.normalize(), self.currency)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AccrualConflict {}
 
 #[derive(Clone, Copy)]
 struct BoardCalendars<T> {
@@ -497,17 +530,7 @@ impl TBankClient {
             "invalid board discovery chronology"
         );
 
-        for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
-            provider.check_board_bond(&board, *id, row, at, &book, calendar.as_ref())?;
-            let listing = board.listing(*id)?;
-            if listing.nominal_currency == listing.currency {
-                provider
-                    .iss_rub_bonds
-                    .insert(*id, RubPrincipal::from_board(&board, listing));
-            } else {
-                provider.iss_fx_bonds.insert(*id);
-            }
-        }
+        provider.validate_board_selection(&board, selections, rows, &calendars, at, &book)?;
         Ok(board)
     }
 
@@ -1047,6 +1070,42 @@ impl TBankInstrumentUniverse {
         Ok(())
     }
 
+    fn validate_board_selection(
+        &mut self,
+        board: &IssBondBoard,
+        selections: &[(InstrumentFamily, InstrumentId)],
+        rows: &[(InstrumentFamily, Value)],
+        calendars: &[BoardCalendars<Value>],
+        at: UnixNanos,
+        book: &TermsBook,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            selections.len() == rows.len() && rows.len() == calendars.len(),
+            "incomplete bond selection"
+        );
+        let mut conflicts = Vec::new();
+        let mut listings = Vec::with_capacity(rows.len());
+        for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
+            match self.check_board_bond(board, *id, row, at, book, calendar.as_ref()) {
+                Ok(_) => listings.push(board.listing(*id)?),
+                Err(e) if e.is::<AccrualConflict>() => conflicts.push(e.to_string()),
+                Err(e) => return Err(e),
+            }
+        }
+        anyhow::ensure!(conflicts.is_empty(), "{}", conflicts.join("; "));
+
+        // Publish principal requirements only after the entire selection agrees.
+        for listing in listings {
+            if listing.nominal_currency == listing.currency {
+                self.iss_rub_bonds
+                    .insert(listing.id, RubPrincipal::from_board(board, listing));
+            } else {
+                self.iss_fx_bonds.insert(listing.id);
+            }
+        }
+        Ok(())
+    }
+
     fn check_board_bond(
         &self,
         board: &IssBondBoard,
@@ -1182,9 +1241,17 @@ impl TBankInstrumentUniverse {
                 Some(row.accrued),
             )?
         };
+        let broker = Decimal::try_from_i128_with_scale(accrued.amount_nanos, 9)?;
         anyhow::ensure!(
-            Decimal::try_from_i128_with_scale(accrued.amount_nanos, 9)? == row.accrued,
-            "broker accrual conflicts with ISS bond {id}"
+            broker == row.accrued,
+            AccrualConflict {
+                id,
+                settlement: row.settlement,
+                broker,
+                iss: row.accrued,
+                currency: row.currency,
+                fx: nominal_fx.map(|rate| (nominal_currency, rate)),
+            }
         );
         Ok(accrued)
     }
@@ -1463,11 +1530,84 @@ mod tests {
     }
 
     fn board(row: &Value, received: UnixNanos) -> IssBondBoard {
+        board_rows(std::slice::from_ref(row), received)
+    }
+
+    fn board_rows(rows: &[Value], received: UnixNanos) -> IssBondBoard {
         let data = json!({"securities":{
             "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS","FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID"],
-            "data":[row]
+            "data":rows
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn board_selection_reports_all_accrual_conflicts_before_publication() {
+        let (_, _, snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let mut rows = Vec::new();
+        let mut selections = Vec::new();
+        let mut listings = Vec::new();
+
+        for (ticker, isin, nano) in [
+            ("SBER", "RU0009029540", 0),
+            ("GAZP", "RU0007661625", 1),
+            ("LKOH", "RU0009024277", 123_456_789),
+        ] {
+            let mut source = snapshot.reference["instrument"].clone();
+            source["ticker"] = json!(ticker);
+            source["uid"] = json!(ticker);
+            source["positionUid"] = json!(format!("position-{ticker}"));
+            source["isin"] = json!(isin);
+            source["aciValue"]["nano"] = json!(nano);
+            rows.push((InstrumentFamily::Bond, source));
+            let id = InstrumentId::from(format!("{ticker}-TQBR.MOEX").as_str());
+            selections.push((InstrumentFamily::Bond, id));
+            listings.push(json!([
+                ticker,
+                "TQBR",
+                isin,
+                "3",
+                10,
+                0.01,
+                "A",
+                1000,
+                "SUR",
+                0,
+                "1970-01-03",
+                "SUR"
+            ]));
+        }
+        let mut provider = TBankInstrumentUniverse::from_listings(&rows, 10_u64.into()).unwrap();
+        let book = provider.current_book();
+        let calendars = vec![
+            BoardCalendars {
+                accrual: None,
+                redemption: None
+            };
+            rows.len()
+        ];
+        let board = board_rows(&listings, at);
+        let err = provider
+            .validate_board_selection(&board, &selections, &rows, &calendars, at, &book)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("GAZP-TQBR.MOEX on 1970-01-03: broker 0.000000001 RUB, ISS 0 RUB"),
+            "{err}"
+        );
+        assert!(
+            err.contains("LKOH-TQBR.MOEX on 1970-01-03: broker 0.123456789 RUB, ISS 0 RUB"),
+            "{err}"
+        );
+        assert!(provider.iss_rub_bonds.is_empty());
+        listings[1][9] = json!(0.000000001);
+        listings[2][9] = json!(0.123456789);
+        let corrected = board_rows(&listings, at);
+        provider
+            .validate_board_selection(&corrected, &selections, &rows, &calendars, at, &book)
+            .unwrap();
+        assert_eq!(provider.iss_rub_bonds.len(), 3);
     }
 
     #[rstest::rstest]

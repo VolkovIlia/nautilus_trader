@@ -1132,6 +1132,13 @@ if it matches the denominated broker reference and the independent FX
 conversion matches ISS accrued interest exactly. Explicit currency
 tags must agree. The native quote always carries RUB accrued interest.
 
+Board discovery validates the whole selection before recording principal
+requirements. If broker and ISS accrued interest differ, the error lists
+each conflicting instrument in selection order with the settlement date,
+both amounts per bond in settlement currency and the conversion rate when
+applicable. Even a difference below one kopeck rejects the selection.
+Missing evidence, invalid terms and transport errors stop discovery immediately.
+
 To value a position at capture FX when the rate expires before settlement,
 use Rust `TBankInstrumentUniverse::bond_fx_valuation` or the Python method
 below. The example uses an indicative clean price and one individual bond.
