@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Cumulative settled dividend income for a broker-owned cash account.
+//! Cumulative settled securities income for a broker-owned cash account.
 
 use std::collections::BTreeMap;
 
@@ -123,6 +123,86 @@ impl ReportedDividendIncome {
     }
 
     /// Returns the net amount explicitly attributed to this instrument.
+    #[must_use]
+    pub fn for_instrument(&self, instrument: InstrumentId) -> Option<Money> {
+        self.instruments.get(&instrument.to_string()).copied()
+    }
+}
+
+/// Posted bond income for issues without any execution in the reported history.
+/// Issues with executions include their income in the reconciled position instead.
+#[derive(Clone, Debug)]
+pub struct ReportedBondIncome {
+    pub venue: Venue,
+    pub net: Money,
+    instruments: BTreeMap<String, Money>,
+}
+
+impl ReportedBondIncome {
+    /// Key for coupon credits without a corresponding position history.
+    pub const KEY: &'static str = "nautilus.reported_bond_income.v1";
+
+    /// Encode positive coupon payments attributed to specific issues.
+    ///
+    /// # Errors
+    /// Returns an error if credits are empty or invalid, the account is inconsistent or totals overflow.
+    pub fn encode(
+        event: &AccountState,
+        venue: Venue,
+        payments: impl IntoIterator<Item = (InstrumentId, i128)>,
+    ) -> anyhow::Result<Value> {
+        let mut totals = BTreeMap::<InstrumentId, i128>::new();
+
+        for (instrument, amount) in payments {
+            anyhow::ensure!(amount > 0, "nonpositive coupon payment");
+            let total = totals.entry(instrument).or_default();
+            *total = total
+                .checked_add(amount)
+                .context("coupon income overflow")?;
+        }
+        anyhow::ensure!(!totals.is_empty(), "missing coupon payments");
+        ReportedDividendIncome::encode(
+            event,
+            venue,
+            totals.into_iter().map(|(id, amount)| (Some(id), amount)),
+        )
+    }
+
+    /// Check account, currency, time and separation from position-based income.
+    #[must_use]
+    pub fn resolve(event: &AccountState, now: UnixNanos) -> Option<Self> {
+        let info = event.info.as_ref()?;
+        let value = info.get(Self::KEY)?;
+        let income = ReportedDividendIncome::decode(event, value, now)?;
+        if value["unallocated_nanos"] != "0" || income.instruments.is_empty() {
+            return None;
+        }
+        let valuations = info.get(super::ReportedBondValuation::KEY);
+
+        for (id, amount) in &income.instruments {
+            if amount.as_decimal() <= Decimal::ZERO {
+                return None;
+            }
+
+            if let Some(rows) = valuations {
+                let overlap = match rows.get("instruments") {
+                    Some(map) => map.as_object()?.contains_key(id),
+                    None => rows["instrument"].as_str()? == id,
+                };
+
+                if overlap {
+                    return None;
+                }
+            }
+        }
+        Some(Self {
+            venue: income.venue,
+            net: income.net,
+            instruments: income.instruments,
+        })
+    }
+
+    /// Returns the cumulative credit for an issue without execution history.
     #[must_use]
     pub fn for_instrument(&self, instrument: InstrumentId) -> Option<Money> {
         self.instruments.get(&instrument.to_string()).copied()

@@ -53,7 +53,7 @@ pub use projection::{
 };
 pub use replay::{FinancialArchive, capture_financial_archive, restore_financial_archive};
 pub use reported_bond::{ReportedBondHistory, ReportedBondTrade, ReportedBondValuation};
-pub use reported_dividend::ReportedDividendIncome;
+pub use reported_dividend::{ReportedBondIncome, ReportedDividendIncome};
 pub use reported_transfer::ReportedCashTransfers;
 pub use terminal::{
     DeliveryConvention, DeliveryTarget, ExerciseAction, ExerciseStyle, OptionKind,

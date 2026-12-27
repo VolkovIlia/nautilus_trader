@@ -18,7 +18,8 @@ use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderFilled},
     financial::{
-        QuantityUnit, QuoteConvention, ReportedCashTransfers, ReportedDividendIncome, TermsBook,
+        QuantityUnit, QuoteConvention, ReportedBondIncome, ReportedCashTransfers,
+        ReportedDividendIncome, TermsBook,
     },
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, Venue, VenueOrderId,
@@ -443,6 +444,28 @@ impl ReconciledSpotHistory {
                 })
                 .collect();
             info.insert(BOND_COUPON_INFO.to_owned(), Value::Array(coupons).into());
+
+            // A coupon may be the only confirmed operation for an issue. Exclude
+            // every traded issue, even a closed position or a fill awaiting fees.
+            // Its reconciled bond basis already owns all income for that issue.
+            let traded: HashSet<_> = self
+                .executions
+                .iter()
+                .map(|row| row.instrument_id)
+                .collect();
+            let mut credits = self
+                .bond_coupons
+                .iter()
+                .filter(|row| !traded.contains(&row.instrument_id))
+                .map(|row| (row.instrument_id, row.amount_nanos))
+                .peekable();
+
+            if credits.peek().is_some() {
+                let mut statement = event.clone();
+                statement.info = Some(Params::from_shared(info.clone()));
+                let value = ReportedBondIncome::encode(&statement, Venue::from("MOEX"), credits)?;
+                info.insert(ReportedBondIncome::KEY.to_owned(), value.into());
+            }
         }
 
         if self.dividends.is_empty() {

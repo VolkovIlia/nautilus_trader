@@ -10,7 +10,8 @@ use nautilus_model::{
     events::AccountState,
     financial::{
         ExactMoney, FinancialPosition, MarginRates, MoneyTerms, PositionTreatment, QuantityUnit,
-        QuoteConvention, ReportedBondHistory, ReportedBondValuation, ReportedDividendIncome,
+        QuoteConvention, ReportedBondHistory, ReportedBondIncome, ReportedBondValuation,
+        ReportedDividendIncome,
     },
     reports::{ExecutionFillFact, FillCommission, FillReport},
     types::{AccountBalance, Currency},
@@ -232,7 +233,10 @@ pub(crate) fn renew_marks(
     // A mark renewal carries confirmed income forward without certifying a fresh cash query.
     let mut info = prior.info.as_ref().map_or_default(Params::to_shared_map);
     info.retain(|key, _| {
-        key == BOND_COUPON_INFO || key == DIVIDEND_INFO || key == ReportedDividendIncome::KEY
+        key == ReportedBondIncome::KEY
+            || key == BOND_COUPON_INFO
+            || key == DIVIDEND_INFO
+            || key == ReportedDividendIncome::KEY
     });
     info.insert(
         ReportedBondValuation::KEY.to_owned(),
@@ -528,6 +532,91 @@ mod tests {
     };
 
     #[rstest]
+    fn bond_coupon_without_fills_survives_account_restore_without_creating_a_trade() {
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
+        let (mut issue, _) = crate::orders::tests::bond_fixture();
+        let id = InstrumentId::from("OFZ.MOEX");
+        issue.manifest.mapping.instrument = id;
+        let verified = [issue];
+        let window = ObservationWindow {
+            started_at: 20.into(),
+            received_at: 21.into(),
+        };
+        let inventory = decode(
+            "account",
+            json!({"accountId":"account","money":[rub(1012)],"securities":[]}),
+            json!({"accountId":"account","positions":[],"totalAmountShares":rub(0),
+                "totalAmountEtf":rub(0),"totalAmountCurrencies":rub(1012),
+                "totalAmountBonds":rub(0),"totalAmountPortfolio":rub(1012)}),
+            &verified,
+            (window, window),
+        )
+        .unwrap();
+        let operations = vec![
+            json!({"id":"deposit","type":"OPERATION_TYPE_INPUT","payment":rub(1000),
+                "brokerAccountId":"account","state":"OPERATION_STATE_EXECUTED",
+                "date":"1970-01-01T00:00:00.000000003Z"}),
+            json!({"id":"coupon","type":"OPERATION_TYPE_COUPON","payment":rub(12),
+                "brokerAccountId":"account","state":"OPERATION_STATE_EXECUTED",
+                "positionUid":"pos","date":"1970-01-01T00:00:00.000000014Z"}),
+        ];
+        let history = replay_production(
+            "account",
+            1.into(),
+            19.into(),
+            operations,
+            &inventory,
+            &verified,
+        )
+        .unwrap();
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let mut event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![inventory.recovery_cash_balance(history.cash_nanos).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            22.into(),
+            22.into(),
+            Some(Currency::RUB()),
+        );
+        history.attach_cash_postings(&mut event).unwrap();
+        history
+            .attach_bond_values(&mut event, &verified, &inventory, 10, &[])
+            .unwrap();
+        let event: AccountState =
+            serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        for conflicting in [
+            json!({"instrument":"OFZ.MOEX"}),
+            json!({"instruments":{"OFZ.MOEX":{}}}),
+        ] {
+            let mut changed = event.clone();
+            let mut info = event.info.as_ref().unwrap().to_shared_map();
+            info.insert(ReportedBondValuation::KEY.to_owned(), conflicting.into());
+            changed.info = Some(Params::from_shared(info));
+            assert!(ReportedBondIncome::resolve(&changed, changed.ts_event).is_none());
+        }
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(event, false, false)))
+            .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(25.into());
+        let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
+        assert_eq!(portfolio.total_pnl(&id), Some(Money::from("12 RUB")));
+        let snapshot = portfolio.build_snapshot(&account).unwrap();
+        assert!(!snapshot.is_stale);
+        assert_eq!(snapshot.total_equity, vec![Money::from("1012 RUB")]);
+        assert_eq!(snapshot.realized_pnls, vec![Money::from("12 RUB")]);
+        assert!(
+            portfolio
+                .recorded_realized_pnl_amounts(Currency::RUB())
+                .is_empty()
+        );
+    }
+
+    #[rstest]
     fn floating_bond_replays_partial_sale_and_coupon_in_portfolio() {
         let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
         let (mut issue, terms) = crate::orders::tests::bond_fixture();
@@ -811,6 +900,13 @@ mod tests {
             .unwrap();
         let event: AccountState =
             serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        assert!(
+            !event
+                .info
+                .as_ref()
+                .unwrap()
+                .contains_key(ReportedBondIncome::KEY)
+        );
         let coupons = json!([{
             "operation_id":"coupon","instrument_id":"A.MOEX","ts_event":10,
             "amount_nanos":"10000000000"

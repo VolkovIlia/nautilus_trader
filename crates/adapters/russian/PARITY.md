@@ -4842,7 +4842,12 @@ identifies one issue. A position UID must resolve uniquely when the instrument
 UID is absent. An unknown or conflicting instrument UID blocks recovery.
 The same credits appear under `tbank.bond_coupons.v1` in reported
 `AccountState.info`. Deduplicate snapshots by operation ID. The amounts
-already contribute to bond income. A calendar date or an accrued interest
+already contribute to bond income. For an issue with no executions in the
+reconciled history, the account also carries `nautilus.reported_bond_income.v1`.
+Portfolio includes that income in realized and total PnL without creating a
+position, recording a trade close or adding cash again. Any execution for
+the issue, including a closed cycle or a fill awaiting final fees, reserves
+its income for the position valuation. A calendar date or an accrued interest
 payment on a trade cannot establish receipt of a coupon.
 
 Rust exposes `OrderJournal::read_dividend_postings` and

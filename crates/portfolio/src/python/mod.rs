@@ -642,7 +642,7 @@ impl PyPortfolio {
             && (account_issued_under_venue
                 || account_has_venue_position
                 || portfolio
-                    .dividend_venues(Some(account_id))
+                    .income_venues(Some(account_id))
                     .is_some_and(|venues| venues.contains(venue)))
         {
             return Ok(());
@@ -671,8 +671,8 @@ impl PyPortfolio {
         for venue in self
             .0
             .borrow()
-            .dividend_venues(account_id)
-            .ok_or_else(|| to_pyruntime_err("invalid reported dividend income"))?
+            .income_venues(account_id)
+            .ok_or_else(|| to_pyruntime_err("invalid reported securities income"))?
         {
             if !venues.contains(&venue) {
                 venues.push(venue);
@@ -1191,6 +1191,66 @@ mod tests {
                 .extract::<f64>()
                 .unwrap();
             assert!((total - 10.0).abs() < 1e-12);
+        });
+    }
+
+    #[rstest]
+    fn test_python_bond_income_without_positions_and_dividend_overlap() {
+        use nautilus_core::Params;
+        use nautilus_model::{
+            financial::{ReportedBondIncome, ReportedDividendIncome},
+            identifiers::InstrumentId,
+        };
+
+        Python::initialize();
+        let venue = Venue::from("SIM");
+        let account = AccountId::from("BROKER-003");
+        let id = InstrumentId::from("BOND.SIM");
+        let currency = Currency::USD();
+        let mut state = cash_account_state(account, Money::zero(currency));
+        let coupons =
+            ReportedBondIncome::encode(&state, venue, [(id, 3_000_000_000), (id, 2_000_000_000)])
+                .unwrap();
+        assert!(ReportedBondIncome::encode(&state, venue, [(id, -1)]).is_err());
+        let dividend =
+            ReportedDividendIncome::encode(&state, venue, [(None, 7_000_000_000)]).unwrap();
+        let info = Params::new(
+            [
+                (ReportedBondIncome::KEY.to_owned(), coupons),
+                (ReportedDividendIncome::KEY.to_owned(), dividend),
+            ]
+            .into(),
+        );
+        state.info = Some(info);
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        portfolio.update_account(&state);
+        assert!(portfolio.recorded_realized_pnl_amounts(currency).is_empty());
+        let portfolio = PyPortfolio::from_rc(Rc::new(RefCell::new(portfolio)));
+        Python::attach(|py| {
+            assert_eq!(
+                portfolio.py_total_pnl(id, None, Some(account), None),
+                Some(Money::from("5.00 USD"))
+            );
+
+            for filter in [None, Some(venue)] {
+                let total = portfolio
+                    .py_total_pnls(py, filter, Some(account), None)
+                    .unwrap();
+                assert_eq!(
+                    total
+                        .bind(py)
+                        .get_item(currency)
+                        .unwrap()
+                        .unwrap()
+                        .extract::<Money>()
+                        .unwrap(),
+                    Money::from("12.00 USD")
+                );
+            }
         });
     }
 
