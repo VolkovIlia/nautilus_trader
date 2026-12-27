@@ -777,7 +777,7 @@ impl TBankClient {
             );
             let instrument = self.verify_instrument(manifest, book).await?;
             if manifest.family == InstrumentFamily::Bond {
-                instrument.production_bond_nominal()?;
+                instrument.production_bond_history_nominal()?;
             }
             let at = now();
             let terms = book.resolve(manifest.mapping.instrument, at, at)?;

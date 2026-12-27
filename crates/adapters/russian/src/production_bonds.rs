@@ -60,7 +60,10 @@ impl BondReferences {
         };
         let bonds = instruments
             .iter()
-            .filter(|item| item.manifest.family == InstrumentFamily::Bond)
+            .filter(|item| {
+                item.manifest.family == InstrumentFamily::Bond
+                    && item.production_bond_nominal().is_ok()
+            })
             .cloned()
             .collect::<Vec<_>>();
 

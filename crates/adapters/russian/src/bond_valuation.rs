@@ -335,7 +335,12 @@ impl ReconciledSpotHistory {
                 );
                 fill.ts_event = actual.ts_event;
 
-                if !matches!(actual.commission, FillCommission::Final(_)) {
+                if let FillCommission::Final(fee) = actual.commission {
+                    anyhow::ensure!(
+                        fee.currency == fill.commission.currency && fee == fill.commission,
+                        "retained bond commission conflicts with confirmed history"
+                    );
+                } else {
                     pending.insert(fill.instrument_id);
                 }
             }
@@ -433,7 +438,7 @@ impl ReconciledSpotHistory {
                 )?,
                 margin: MarginRates::default(),
                 quotation: QuoteConvention::CleanPercent {
-                    nominal: issue.production_bond_nominal()?,
+                    nominal: issue.production_bond_history_nominal()?,
                     nominal_currency: currency,
                     nominal_fx: None,
                 },
@@ -519,6 +524,136 @@ mod tests {
         accounts::{ObservationWindow, decode},
         history_recovery::{HistoricalSpotOrder, replay_production},
     };
+
+    #[rstest]
+    fn floating_bond_replays_partial_sale_and_coupon_in_portfolio() {
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
+        let (mut issue, terms) = crate::orders::tests::bond_fixture();
+        issue.source["instrument"]["floatingCouponFlag"] = json!(true);
+        issue.source["instrument"]["indexedNominalFlag"] = json!(false);
+        issue.source["instrument"]["aciValue"] = rub(27);
+        let id = terms.instrument;
+        let book = TermsBook::new(vec![terms]).unwrap();
+        let bond = Bond::new(
+            id,
+            id.symbol,
+            1.into(),
+            100.into(),
+            2.into(),
+            2.into(),
+            2,
+            &book,
+        )
+        .unwrap();
+        let verified = [issue];
+        let mut operations = vec![
+            json!({"id":"deposit","type":"OPERATION_TYPE_INPUT","payment":rub(10000),
+                   "date":"1970-01-01T00:00:00.000000003Z"}),
+            json!({"id":"coupon","type":"OPERATION_TYPE_COUPON","payment":rub(12),
+                   "instrumentUid":"uid","positionUid":"pos","date":"1970-01-01T00:00:00.000000014Z"}),
+        ];
+
+        for (order, side, qty, price, accrued, payment, at) in [
+            ("first", "BUY", "2", 500, 4, -1004, 10),
+            ("second", "BUY", "2", 510, 6, -1026, 11),
+            ("sale", "SELL", "1", 520, 4, 524, 12),
+        ] {
+            let date = format!("1970-01-01T00:00:00.0000000{at}Z");
+            operations.push(
+                json!({"id":order,"type":format!("OPERATION_TYPE_{side}"),"date":date,
+                "instrumentUid":"uid","positionUid":"pos","quantity":qty,"quantityDone":qty,
+                "commission":rub(-1),"payment":rub(payment),"accruedInt":rub(accrued),
+                "tradesInfo":{"trades":[{"num":format!("trade-{order}"),
+                "quantity":qty,"price":rub(price),"date":date}]}}),
+            );
+            operations.push(
+                json!({"id":format!("fee-{order}"),"parentOperationId":order,
+                "type":"OPERATION_TYPE_BROKER_FEE","date":date,"payment":rub(-1)}),
+            );
+        }
+
+        for op in &mut operations {
+            op["brokerAccountId"] = json!("account");
+            op["state"] = json!("OPERATION_STATE_EXECUTED");
+        }
+        let window = ObservationWindow {
+            started_at: 20.into(),
+            received_at: 21.into(),
+        };
+        let inventory = decode("account",
+            json!({"accountId":"account","money":[rub(8503)],"securities":[
+                {"instrumentUid":"uid","positionUid":"pos","balance":"3"}]}),
+            json!({"accountId":"account","positions":[{"instrumentUid":"uid","positionUid":"pos",
+                "instrumentType":"bond","quantity":{"units":"3"},"currentPrice":rub(530),"currentNkd":rub(5)}],
+                "totalAmountShares":rub(0),"totalAmountEtf":rub(0),"totalAmountCurrencies":rub(8503),
+                "totalAmountBonds":rub(1605),"totalAmountPortfolio":rub(10108)}),
+            &verified,(window,window)).unwrap();
+        let mut history = replay_production(
+            "account",
+            1.into(),
+            19.into(),
+            operations,
+            &inventory,
+            &verified,
+        )
+        .unwrap();
+
+        for order in ["first", "second", "sale"] {
+            history.orders.insert(
+                order.into(),
+                HistoricalSpotOrder {
+                    venue_order_id: VenueOrderId::from(order),
+                    request_id: format!("request-{order}"),
+                    order_type: OrderType::Limit,
+                    placed_at: 9.into(),
+                },
+            );
+        }
+        let account = AccountId::from("TBANK_PRODUCTION-account");
+        let mut event = AccountState::new(
+            account,
+            AccountType::Cash,
+            vec![inventory.recovery_cash_balance(history.cash_nanos).unwrap()],
+            vec![],
+            true,
+            UUID4::new(),
+            22.into(),
+            22.into(),
+            Some(Currency::RUB()),
+        );
+        let facts = history.opening_execution_facts(account, &verified).unwrap();
+        history
+            .attach_bond_values(&mut event, &verified, &inventory, 10, &facts)
+            .unwrap();
+        let instruments = HashMap::from([(id, InstrumentAny::Bond(bond.clone()))]);
+        let positions = history
+            .native_positions_for_account(account, TraderId::from("TEST-001"), &instruments)
+            .unwrap();
+        assert_eq!(positions.len(), 1);
+        let value = ReportedBondValuation::resolve(&event, &positions[0], 25.into()).unwrap();
+        // Three of four securities remain at the average dirty cost of 507.50.
+        assert_eq!(value.remaining_dirty_basis, 1_522_500_000_000);
+        let mut cache = Cache::new(None, None);
+        cache
+            .add_account(AccountAny::Cash(CashAccount::new(event, false, false)))
+            .unwrap();
+        cache.add_instrument(InstrumentAny::Bond(bond)).unwrap();
+        cache
+            .add_position_without_order(&positions[0], OmsType::Netting)
+            .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        clock.borrow_mut().set_time(25.into());
+        let mut portfolio = Portfolio::new(clock, Rc::new(RefCell::new(cache)), None);
+        assert_eq!(
+            portfolio.bond_mark_values_for_instrument(&account, &id),
+            Some((Money::from("1590 RUB"), Money::from("15 RUB")))
+        );
+        let snapshot = portfolio.build_snapshot(&account).unwrap();
+        assert!(!snapshot.is_stale);
+        assert_eq!(snapshot.total_equity, vec![Money::from("10108 RUB")]);
+        assert_eq!(snapshot.realized_pnls, vec![Money::from("25.50 RUB")]);
+        assert_eq!(snapshot.unrealized_pnls, vec![Money::from("82.50 RUB")]);
+    }
 
     #[rstest]
     #[case::clean(1011, true, false)]
@@ -677,6 +812,14 @@ mod tests {
             assert_eq!(observed.info, event.info);
         }
         let pending_issue = facts[0].instrument_id;
+        let mut conflicting = event.clone();
+        facts[0].commission = FillCommission::Final(Money::from("1.01 RUB"));
+        assert!(
+            history
+                .attach_bond_values(&mut conflicting, &verified, &inventory, 10, &facts)
+                .is_err()
+        );
+        assert_eq!(conflicting.info, event.info);
         facts[0].commission = FillCommission::Unknown;
         let mut partial = event.clone();
         history

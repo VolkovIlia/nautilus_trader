@@ -494,7 +494,7 @@ then checks the listing board and ticker. Identical rows across overlapping
 reports count once. Conflicting rows or one order spanning different
 instruments or sides fail reconciliation. The evidence digest is independent
 of task order and preserves earlier values for globally unique trade numbers.
-For fixed RUB bonds the report price must be a percentage of the verified
+For fixed-nominal RUB bonds the report price must be a percentage of the verified
 nominal. Each trade must reconcile the clean amount, accrued interest and
 total payment. A complete order must also exhaust the operation's clean
 and accrued amounts separately.
@@ -512,7 +512,7 @@ retained = execution_config.retained_fill_reports(include_opening=True)
 ```
 
 The Rust method is `TBankProductionExecutionConfig::reconcile_opening_fills`.
-For shares, funds and fixed RUB bonds include all previously traded listings,
+For shares, funds and fixed-nominal RUB bonds include all previously traded listings,
 even if only one is in order scope. Currency and metal accounts require a
 complete delivery scope. Derivative inventories retain the contract observer
 requirements. The broker account must have no working orders or stops.
@@ -603,7 +603,16 @@ order and position limits. Each lot must contain one security. The selected
 bonds require fixed coupons, a fixed RUB nominal and no amortization.
 Order previews, submissions and replacements require an explicit
 `indexedNominalFlag=false` even if current and initial nominal values
-agree. This additional check does not apply to historical reconciliation.
+agree. Fixed-coupon history can still replay legacy references without this flag.
+
+For reconciliation only, the inventory can also include floating-coupon bonds
+with an explicit `indexedNominalFlag=false`, unchanged RUB principal, one security
+per lot, no amortization and a finite term. Keep these issues outside the
+trading scope. The client takes accrued interest from each executed operation,
+coupon credits from separate payments and current accrued interest from the
+portfolio observation. It never projects coupon rates or uses today's reference
+accrual to reconstruct an earlier payment.
+
 Nautilus uses clean percentage prices for
 orders and positions, including `max_price` and `min_sell_price` in the
 production cycle. The adapter sends the clean RUB equivalent to the

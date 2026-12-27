@@ -1396,7 +1396,7 @@ fn verify_order_totals(
                 } else {
                     clean_bond_quote(
                         stage.price.rub_nanos(false)?,
-                        verified.production_bond_nominal()?,
+                        verified.production_bond_history_nominal()?,
                     )?
                 }
             } else {
@@ -2033,7 +2033,7 @@ fn spot_ledger(
         });
         traded_contract |= contract.is_some();
         let bond_nominal = if production && verified.manifest.family == InstrumentFamily::Bond {
-            Some(verified.production_bond_nominal()?)
+            Some(verified.production_bond_history_nominal()?)
         } else {
             None
         };
@@ -2269,7 +2269,11 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
-    fn production_bond_replays_dirty_settlement_and_executed_coupon_separately() {
+    #[case::fixed(false)]
+    #[case::floating(true)]
+    fn production_bond_replays_dirty_settlement_and_executed_coupon_separately(
+        #[case] floating: bool,
+    ) {
         use nautilus_model::{
             financial::ExactMoney,
             reports::{ExecutionFillFact, FillCommission},
@@ -2290,6 +2294,12 @@ mod tests {
             "nominal": money("1000", 0), "initialNominal": money("1000", 0),
             "floatingCouponFlag": false, "amortizationFlag": false, "perpetualFlag": false
         }});
+
+        if floating {
+            verified.source["instrument"]["floatingCouponFlag"] = json!(true);
+            verified.source["instrument"]["indexedNominalFlag"] = json!(false);
+            verified.source["instrument"]["aciValue"] = money("27", 0);
+        }
         let date =
             |text: &str| try_datetime_to_unix_nanos(text.parse::<Timestamp>().unwrap()).unwrap();
         let open = date("2026-12-10T00:00:00Z");

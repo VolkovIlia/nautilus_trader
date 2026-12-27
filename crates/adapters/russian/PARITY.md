@@ -3924,6 +3924,13 @@ price increment and the submitted limit. The signed RUB payment must equal
 the sum of price times native quantity, including accrued interest for
 production bonds. Fees are reconciled separately.
 
+For floating-coupon issues with a verified unchanged, non-indexed RUB nominal,
+the cash client can recover holdings and value them in Portfolio from confirmed
+operations. Order admission still requires a fixed coupon. A synthetic replay
+covers two purchases, a partial sale, three fees and a coupon credit. Each
+retained final fee must match the commission allocated to that trade. A pending
+fee defers valuation of the affected issue.
+
 For terminal share, fund and production bond fills, the client reads the
 account operations for the order interval, including commissions. A fee
 row can arrive before its parent, on another page or without an instrument

@@ -597,7 +597,7 @@ fn reconcile_bond_trade(
     match (instrument.manifest.family, row.bond_cash, remaining) {
         (InstrumentFamily::Bond, Some(cash), Some(balance)) => {
             let units = i128::from(row.units);
-            let nominal = instrument.production_bond_nominal()?;
+            let nominal = instrument.production_bond_history_nominal()?;
             anyhow::ensure!(
                 cash.clean_nanos % units == 0
                     && crate::history_recovery::clean_bond_quote(
@@ -942,6 +942,7 @@ mod tests {
 
     #[rstest::rstest]
     #[case("valid", true)]
+    #[case("floating", true)]
     #[case("wrong nominal", false)]
     #[case("wrong price unit", false)]
     #[case("missing accrued", false)]
@@ -977,6 +978,11 @@ mod tests {
 
         match change {
             "valid" => {}
+            "floating" => {
+                reference["floatingCouponFlag"] = json!(true);
+                reference["indexedNominalFlag"] = json!(false);
+                reference["aciValue"] = json!({"currency":"rub","units":"27"});
+            }
             "wrong nominal" => {
                 reference["nominal"]["units"] = json!("500");
                 reference["initialNominal"]["units"] = json!("500");

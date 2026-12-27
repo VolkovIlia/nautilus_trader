@@ -2884,6 +2884,7 @@ impl ExecutionClient for TBankReconciliationClient {
             .filter(|row| {
                 row.manifest.family == InstrumentFamily::Bond
                     && scope.contains(&row.manifest.mapping.instrument)
+                    && row.production_bond_nominal().is_ok()
             })
             .map(|row| row.manifest.mapping.instrument)
             .collect()
@@ -4156,7 +4157,7 @@ impl TBankProductionExecutionConfig {
                     for original in &config.instruments {
                         let current = original.refreshed(&client, &book).await?;
                         if current.manifest.family == InstrumentFamily::Bond {
-                            current.production_bond_nominal()?;
+                            current.production_bond_history_nominal()?;
                         }
                         instruments.push(current);
                     }
@@ -4625,7 +4626,11 @@ impl ExecutionClientFactory for TBankProductionExecutionFactory {
             .iter()
             .filter(|row| row.manifest.family == InstrumentFamily::Bond)
         {
-            bond.production_bond_nominal()?;
+            if risk.is_some() && scope.contains(&bond.manifest.mapping.instrument) {
+                bond.production_bond_nominal()?;
+            } else {
+                bond.production_bond_history_nominal()?;
+            }
         }
         let mut owner = SandboxOrderClient::reopen_production(
             &broker.journal_path,
@@ -5771,14 +5776,14 @@ mod tests {
         let mut instruments = Vec::new();
 
         for symbol in ["FIRST.MOEX", "SECOND.MOEX", "RETAINED.MOEX", "SHARE.MOEX"] {
-            let (mut verified, _) = crate::orders::tests::fixture();
+            let (mut verified, _) = if symbol == "SHARE.MOEX" {
+                crate::orders::tests::fixture()
+            } else {
+                crate::orders::tests::bond_fixture()
+            };
             verified.manifest.mapping.instrument = InstrumentId::from(symbol);
             verified.manifest.mapping.uid = symbol.into();
             verified.manifest.position_uid = format!("position-{symbol}");
-
-            if symbol != "SHARE.MOEX" {
-                verified.manifest.family = InstrumentFamily::Bond;
-            }
             instruments.push(verified);
         }
         let inventory = instruments
@@ -5820,6 +5825,10 @@ mod tests {
         assert!(client.reports_bond_settlement(second));
         assert!(client.reports_bond_settlement(retained));
         assert!(!client.reports_bond_settlement(share));
+        client.instruments[1].source["instrument"]["floatingCouponFlag"] = serde_json::json!(true);
+        client.instruments[1].source["instrument"]["indexedNominalFlag"] = serde_json::json!(false);
+        assert_eq!(client.reported_bond_instruments(), vec![first]);
+        assert!(client.reports_bond_settlement(second));
         assert!(!client.reports_bond_settlement(InstrumentId::from("UNKNOWN.MOEX")));
     }
 

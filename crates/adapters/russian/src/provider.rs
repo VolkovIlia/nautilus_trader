@@ -562,11 +562,27 @@ impl VerifiedInstrument {
 
     pub(crate) fn production_bond_nominal(&self) -> anyhow::Result<Decimal> {
         anyhow::ensure!(
+            self.source["instrument"]["floatingCouponFlag"] == false,
+            "production bond requires fixed coupons"
+        );
+        self.production_bond_history_nominal()
+    }
+
+    // Historical accrual and coupon credits come from executed operations.
+    // Floating coupons need explicit evidence that principal is not indexed.
+    pub(crate) fn production_bond_history_nominal(&self) -> anyhow::Result<Decimal> {
+        anyhow::ensure!(
             self.manifest.family == InstrumentFamily::Bond,
             "bond reference required"
         );
         let row = &self.source["instrument"];
-        for field in ["floatingCouponFlag", "perpetualFlag", "amortizationFlag"] {
+        anyhow::ensure!(
+            row["floatingCouponFlag"] == false
+                || (row["floatingCouponFlag"] == true && row["indexedNominalFlag"] == false),
+            "unsupported production bond coupon or indexation"
+        );
+
+        for field in ["perpetualFlag", "amortizationFlag"] {
             anyhow::ensure!(row[field] == false, "production bond requires fixed terms");
         }
         let currency = Currency::RUB();
@@ -2626,6 +2642,37 @@ pub(crate) mod tests {
         assert_eq!(reference.production_bond_order_nominal().unwrap(), nominal);
         reference.source["instrument"]["amortizationFlag"] = json!(true);
         assert!(reference.production_bond_order_nominal().is_err());
+    }
+
+    #[rstest::rstest]
+    fn floating_coupon_requires_unchanged_non_indexed_principal_for_history_only() {
+        let (mut reference, _) = crate::orders::tests::bond_fixture();
+        reference.source["instrument"]["floatingCouponFlag"] = json!(true);
+        assert!(reference.production_bond_history_nominal().is_err());
+        reference.source["instrument"]["indexedNominalFlag"] = json!(false);
+        assert_eq!(
+            reference.production_bond_history_nominal().unwrap(),
+            Decimal::from(1000)
+        );
+        assert!(reference.production_bond_nominal().is_err());
+        assert!(reference.production_bond_order_nominal().is_err());
+
+        for (field, value) in [
+            ("indexedNominalFlag", json!(true)),
+            ("indexedNominalFlag", json!("false")),
+            ("floatingCouponFlag", Value::Null),
+            ("floatingCouponFlag", json!("true")),
+            ("amortizationFlag", json!(true)),
+            ("perpetualFlag", json!(true)),
+            ("nominal", json!({"currency":"rub","units":"900"})),
+            ("nominal", json!({"currency":"usd","units":"1000"})),
+        ] {
+            let mut changed = reference.clone();
+            changed.source["instrument"][field] = value;
+            assert!(changed.production_bond_history_nominal().is_err());
+        }
+        reference.manifest.mapping.lot_size = 2;
+        assert!(reference.production_bond_history_nominal().is_err());
     }
 
     #[rstest::rstest]

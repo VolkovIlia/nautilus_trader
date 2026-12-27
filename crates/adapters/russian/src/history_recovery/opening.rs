@@ -171,29 +171,31 @@ impl OpeningTerms {
             (OrderType::Limit, None | Some("TIME_IN_FORCE_UNSPECIFIED")) => None,
             _ => anyhow::bail!("opening order time in force unavailable or inconsistent"),
         };
-        let limit_nanos = if order.order_type == OrderType::Limit
-            && !state["initialSecurityPrice"].is_null()
-        {
-            let wire = Money::deserialize(&state["initialSecurityPrice"])?;
-            let nanos = if verified.manifest.family == InstrumentFamily::Future {
-                anyhow::ensure!(
-                    wire.currency.eq_ignore_ascii_case("pt."),
-                    "missing futures point limit"
-                );
-                wire.value.decimal()?.mantissa()
-            } else if execution.bond_cash.is_some() {
-                if wire.currency.eq_ignore_ascii_case("pt.") {
+        let limit_nanos =
+            if order.order_type == OrderType::Limit && !state["initialSecurityPrice"].is_null() {
+                let wire = Money::deserialize(&state["initialSecurityPrice"])?;
+                let nanos = if verified.manifest.family == InstrumentFamily::Future {
+                    anyhow::ensure!(
+                        wire.currency.eq_ignore_ascii_case("pt."),
+                        "missing futures point limit"
+                    );
                     wire.value.decimal()?.mantissa()
+                } else if execution.bond_cash.is_some() {
+                    if wire.currency.eq_ignore_ascii_case("pt.") {
+                        wire.value.decimal()?.mantissa()
+                    } else {
+                        clean_bond_quote(
+                            wire.rub_nanos(false)?,
+                            verified.production_bond_history_nominal()?,
+                        )?
+                    }
                 } else {
-                    clean_bond_quote(wire.rub_nanos(false)?, verified.production_bond_nominal()?)?
-                }
+                    wire.rub_nanos(false)?
+                };
+                Some(nanos)
             } else {
-                wire.rub_nanos(false)?
+                None
             };
-            Some(nanos)
-        } else {
-            None
-        };
         self.confirmed = Some(ConfirmedOrder {
             time_in_force,
             limit_nanos,
