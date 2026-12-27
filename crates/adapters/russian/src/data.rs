@@ -148,6 +148,28 @@ fn writes_catalog(params: Option<&Params>) -> bool {
     params.and_then(|p| p.get_bool("update_catalog")) == Some(true)
 }
 
+fn validate_quote_request(request: &RequestQuotes) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        request.start.is_none()
+            && request.end.is_none()
+            && request
+                .limit
+                .is_none_or(|limit| request.instrument_ids.len() == 1 && limit.get() == 1),
+        "T-Bank only supplies current quotes without historical bounds"
+    );
+
+    if let Some(params) = &request.params {
+        for (key, value) in params {
+            anyhow::ensure!(
+                matches!((key.as_str(), value.as_str()), ("schema", Some("bbo")))
+                    || (key == "update_catalog" && value.as_bool() == Some(false)),
+                "unsupported current quote parameter: {key}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn completed_history(response: DataResponse) -> DataEvent {
     DataEvent::ResponseEnvelope(DataResponseEnvelope::new(response, true, None))
 }
@@ -1079,6 +1101,61 @@ impl DataClient for RussianHistoryDataClient {
                     let _ = sender.send(DataEvent::RequestFailed(failure));
                 },
                 _ => {}
+            }
+        })?;
+        Ok(())
+    }
+
+    fn request_quotes(&self, request: RequestQuotes) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.connected && request.client_id.is_none_or(|id| id == self.id),
+            "invalid quote request routing"
+        );
+        anyhow::ensure!(self.tasks.len() < 4, "market request admission exhausted");
+        validate_quote_request(&request)?;
+        let Provider::TBank(client) = &self.provider else {
+            anyhow::bail!("MOEX ISS current quotes are unsupported");
+        };
+        let mappings = request
+            .instrument_ids
+            .iter()
+            .map(|&id| self.market_mapping(id))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        crate::market::validate_snapshot_batch(&mappings)?;
+        let client = client.clone();
+        let sender = self.sender.clone();
+        let cancel = self.tasks.cancellation_token();
+        let client_id = self.id;
+        self.tasks.spawn_named("tbank-quote-request", async move {
+            let result = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                result = client.current_quotes(&mappings) => result,
+            };
+
+            if cancel.is_cancelled() {
+                return;
+            }
+            let event = match result {
+                Ok((init, quotes)) => completed_history(DataResponse::Quotes(QuotesResponse::new(
+                    request.request_id,
+                    client_id,
+                    request.instrument_ids,
+                    quotes,
+                    None,
+                    None,
+                    init,
+                    request.params,
+                ))),
+                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
+                    request_id: request.request_id,
+                    reason: format!("T-Bank current quotes failed: {e:#}"),
+                    response: None,
+                }),
+            };
+
+            if sender.send(event).is_err() {
+                log::error!("quote response receiver closed");
             }
         })?;
         Ok(())
@@ -2081,6 +2158,40 @@ mod tests {
         ));
         assert!(client.subscribe_instruments(venue).is_err());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest::rstest]
+    fn current_quote_requests_reject_history_and_catalog_writes() {
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let mut request =
+            RequestQuotes::new(id, None, None, None, None, UUID4::new(), 10.into(), None);
+        validate_quote_request(&request).unwrap();
+        request.params = Some(serde_json::from_value(json!({"schema":"bbo"})).unwrap());
+        request.limit = std::num::NonZeroUsize::new(1);
+        validate_quote_request(&request).unwrap();
+        request.limit = std::num::NonZeroUsize::new(2);
+        assert!(validate_quote_request(&request).is_err());
+        request.limit = std::num::NonZeroUsize::new(1);
+        request
+            .instrument_ids
+            .push(InstrumentId::from("GAZP-TQBR.MOEX"));
+        assert!(validate_quote_request(&request).is_err());
+        request.limit = None;
+        validate_quote_request(&request).unwrap();
+        request.start = Some(Timestamp::UNIX_EPOCH);
+        assert!(validate_quote_request(&request).is_err());
+        request.end = request.start.take();
+        assert!(validate_quote_request(&request).is_err());
+        request.end = None;
+        for params in [
+            json!({"schema":"trades"}),
+            json!({"update_catalog":true}),
+            json!({"schema":"bbo", "unknown":true}),
+            json!({"schema":1}),
+        ] {
+            request.params = Some(serde_json::from_value(params).unwrap());
+            assert!(validate_quote_request(&request).is_err());
+        }
     }
 
     #[rstest::rstest]

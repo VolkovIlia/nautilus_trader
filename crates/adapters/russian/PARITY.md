@@ -2851,6 +2851,32 @@ The age check runs at receipt. It cannot expire previously cached data or
 guarantee another update. Strategies using retained prices should check
 event time again at decision time and monitor socket state.
 
+## Current best bids and offers
+
+Use a native `RequestQuotes` from Rust or `request_quotes` from a strategy
+to obtain one two-sided quote per configured instrument. The `bbo` schema
+routes the request to the client even when a historical catalog is registered.
+
+```python
+self.request_quotes(
+    [self.share_id, self.fund_id],
+    client_id=self.data_client_id,
+    params={"schema": "bbo"},
+)
+```
+
+The client reads level one in request order for up to 16 instruments.
+Each quote retains its exchange timestamp and native quantities. The
+batch shares one availability time after the last read. The books are
+observed sequentially. If configured, `max_book_age_ns` applies both
+at receipt and at batch completion. A missing side, invalid book or
+stale member fails the entire request without a partial response.
+
+Leave both time bounds unset. Only a single instrument accepts a limit
+of one. The response follows the standard request callbacks, including
+`on_historical_quotes`. It does not subscribe the strategy to live quotes.
+Historical ranges and catalog write-back are unsupported for this snapshot.
+
 ## Live transport events
 
 The T-Bank data client publishes gRPC transport changes through

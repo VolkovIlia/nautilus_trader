@@ -581,6 +581,35 @@ fn decode_book_at(
     native_snapshot(mapping, bids, asks, depth, event, received)
 }
 
+// A sequential REST batch becomes available only after its last read. A
+// previously fresh first book may have aged out while reading the others.
+fn quote_batch(
+    snapshots: Vec<MarketSnapshot>,
+    now: UnixNanos,
+    limit: Option<NonZeroU64>,
+) -> anyhow::Result<Vec<QuoteTick>> {
+    snapshots
+        .into_iter()
+        .map(|snapshot| {
+            let mut quote = snapshot.quote.context("missing two-sided book")?;
+            anyhow::ensure!(
+                quote.ts_event <= quote.ts_init && quote.ts_init <= now,
+                "clock moved backwards during quote request"
+            );
+
+            if let Some(limit) = limit {
+                anyhow::ensure!(
+                    now.as_u64() - quote.ts_event.as_u64() <= limit.get(),
+                    "stale T-Bank quote for {} at batch completion",
+                    quote.instrument_id
+                );
+            }
+            quote.ts_init = now;
+            Ok(quote)
+        })
+        .collect()
+}
+
 // Shared REST/gRPC snapshot boundary; provider sequence and order counts are absent.
 pub(crate) fn native_snapshot(
     mapping: &MarketMapping,
@@ -861,6 +890,25 @@ impl TBankClient {
         let snapshot = self.current_book_image(mapping, depth).await?;
         snapshot.check_age(self.max_book_age_ns)?;
         Ok(snapshot)
+    }
+
+    pub(crate) async fn current_quotes(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<(UnixNanos, Vec<QuoteTick>)> {
+        validate_snapshot_batch(mappings)?;
+        let mut snapshots = Vec::with_capacity(mappings.len());
+        for mapping in mappings {
+            let snapshot = self.order_book(mapping, 1).await?;
+            anyhow::ensure!(
+                snapshot.quote.is_some(),
+                "missing two-sided book for {}",
+                mapping.instrument
+            );
+            snapshots.push(snapshot);
+        }
+        let now = get_atomic_clock_realtime().get_time_ns();
+        Ok((now, quote_batch(snapshots, now, self.max_book_age_ns)?))
     }
 
     // Idle comparison checks identity, levels and timestamps even if no price
@@ -1590,6 +1638,39 @@ pub(crate) mod tests {
                 .quote
                 .is_none()
         );
+    }
+
+    #[rstest::rstest]
+    fn current_quote_batch_retains_exchange_time_and_checks_age_at_completion() {
+        let mut second = mapping();
+        second.instrument = InstrumentId::from("SECOND.MOEX");
+        second.uid = "second".into();
+        let now = UnixNanos::from(received().as_u64() + 1_000_000_000);
+        let mut other = book();
+        other["instrumentUid"] = json!("second");
+        other["orderbookTs"] = json!("2025-02-03T07:00:01Z");
+        let batch = || {
+            vec![
+                decode_book(book(), &mapping(), 2, received()).unwrap(),
+                decode_book(other.clone(), &second, 2, now).unwrap(),
+            ]
+        };
+        let quotes = quote_batch(batch(), now, NonZeroU64::new(2_000_000_000)).unwrap();
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0].instrument_id, mapping().instrument);
+        assert_eq!(quotes[1].instrument_id, second.instrument);
+        assert_eq!(quotes[0].bid_size.as_decimal(), Decimal::from(30));
+        assert_eq!(quotes[1].ask_size.as_decimal(), Decimal::from(20));
+        assert_eq!(
+            quotes[0].ts_event.as_u64() + 1_000_000_000,
+            quotes[1].ts_event.as_u64()
+        );
+        assert!(quotes.iter().all(|q| q.ts_init == now));
+        assert!(quote_batch(batch(), now, NonZeroU64::new(1_999_999_999)).is_err());
+        assert!(quote_batch(batch(), received(), None).is_err());
+        let mut incomplete = batch();
+        incomplete[1].quote = None;
+        assert!(quote_batch(incomplete, now, None).is_err());
     }
 
     #[rstest::rstest]
