@@ -19,6 +19,8 @@ struct Entry {
     manifest: InstrumentManifest,
     catalog: Option<(UnixNanos, ListingDetails)>,
     live_pin: Option<ListingDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    iss_rub_principal: Option<accrual::RubPrincipal>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +47,7 @@ impl TBankInstrumentUniverse {
         let mut terms = Vec::new();
         let mut environment = None;
         let mut iss_fx_bonds = HashSet::new();
+        let mut iss_rub_bonds = HashMap::new();
 
         for &(catalog, ids) in catalogs {
             let selected = catalog.select(ids, None)?;
@@ -73,6 +76,10 @@ impl TBankInstrumentUniverse {
                 if catalog.iss_fx_bonds.contains(&id) {
                     iss_fx_bonds.insert(id);
                 }
+
+                if let Some(principal) = catalog.iss_rub_bonds.get(&id) {
+                    iss_rub_bonds.insert(id, principal.clone());
+                }
                 terms.extend(book.publications(id).cloned());
                 manifests.push(manifest.clone());
             }
@@ -82,6 +89,7 @@ impl TBankInstrumentUniverse {
         let mut universe = Self::from_selection(manifests, book, details)?;
         universe.broker_fx_environment = environment;
         universe.iss_fx_bonds = iss_fx_bonds;
+        universe.iss_rub_bonds = iss_rub_bonds;
         Ok(universe)
     }
 
@@ -104,12 +112,19 @@ impl TBankInstrumentUniverse {
                     manifest: manifest.clone(),
                     catalog: self.listing_details.get(&id).cloned(),
                     live_pin: pins.get(&id).cloned(),
+                    iss_rub_principal: self.iss_rub_bonds.get(&id).cloned(),
                 }
             })
             .collect();
         drop(pins);
         let selection = Snapshot {
-            version: if self.iss_fx_bonds.is_empty() { 1 } else { 2 },
+            version: if !self.iss_rub_bonds.is_empty() {
+                3
+            } else if !self.iss_fx_bonds.is_empty() {
+                2
+            } else {
+                1
+            },
             iss_fx_bonds: self
                 .manifests
                 .iter()
@@ -133,8 +148,15 @@ impl TBankInstrumentUniverse {
         let Archive { selection, sha256 } = serde_json::from_str(snapshot)?;
         anyhow::ensure!(
             matches!(
-                (selection.version, selection.iss_fx_bonds.is_empty()),
-                (1, true) | (2, false)
+                (
+                    selection.version,
+                    selection.iss_fx_bonds.is_empty(),
+                    selection
+                        .entries
+                        .iter()
+                        .any(|entry| entry.iss_rub_principal.is_some())
+                ),
+                (1, true, false) | (2, false, false) | (3, _, true)
             ),
             "unsupported provider snapshot version"
         );
@@ -146,9 +168,33 @@ impl TBankInstrumentUniverse {
         let mut manifests = Vec::with_capacity(selection.entries.len());
         let mut details = HashMap::new();
         let mut pins = HashMap::new();
+        let mut iss_rub_bonds = HashMap::new();
 
         for entry in selection.entries {
             let id = entry.manifest.mapping.instrument;
+            if let Some(principal) = entry.iss_rub_principal {
+                let (at, _) = entry
+                    .catalog
+                    .as_ref()
+                    .context("missing ISS RUB bond catalog")?;
+                let money = book.resolve(id, *at, *at)?.money;
+
+                if let accrual::RubPrincipal::Amortization { payments_sha256 } = &principal {
+                    anyhow::ensure!(
+                        payments_sha256.len() == 64
+                            && payments_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "invalid ISS repayment digest"
+                    );
+                }
+                anyhow::ensure!(
+                    entry.manifest.family == InstrumentFamily::Bond
+                        && money.currency == Currency::RUB()
+                        && matches!(money.quotation, QuoteConvention::CleanPercent { nominal_currency, nominal_fx: None, .. } if nominal_currency == money.currency),
+                    "invalid ISS RUB bond selection"
+                );
+                iss_rub_bonds.insert(id, principal);
+            }
+
             if let Some((at, listing)) = entry.catalog {
                 book.resolve(id, at, at)?;
 
@@ -184,6 +230,7 @@ impl TBankInstrumentUniverse {
                 "invalid ISS FX bond selection"
             );
         }
+        universe.iss_rub_bonds = iss_rub_bonds;
         universe.live_details = Arc::new(Mutex::new(pins));
         universe.broker_fx_environment = selection.broker_fx_environment;
         Ok(universe)

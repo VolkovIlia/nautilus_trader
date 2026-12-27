@@ -1088,7 +1088,7 @@ A mismatch rejects the selection. Supply both broker arguments together
 and omit `bond_terms_json`. Neither the account nor refresh permission
 is retained in the catalog.
 
-Foreign nominal bonds selected through `moex_board_bonds` retain the
+Bonds selected through `moex_board_bonds` retain the
 requirement to check ISS during native instrument loads, definition
 subscriptions and broker inventory verification. Each batch reads a
 fresh public ISS response per selected board before verifying the
@@ -1098,11 +1098,19 @@ new rates. Each board response must be at most 120 seconds old at
 publication and from the same Moscow day. The broker FX expiry still
 applies independently. Non-board catalogs keep their existing load path.
 
-Provider snapshots containing these instruments use version 2. The
-requirement survives composition and restart. Version 1 archives remain
-readable and lack evidence of board selection. Rediscover those bonds
-through `moex_board_bonds` to enable the checks. Restoring a snapshot
-does not by itself request live data or grant FX refresh access.
+For RUB principal, the provider also retains whether the original
+board showed indexation, a verified partial repayment or unchanged
+principal. Each refresh of an attached amortization schedule retrieves
+the current ISS payments. The provider compares every payment date and
+amount, ignoring changes in display names and receipt timestamps.
+Changed payments, a missing transition or a changed principal type
+require rediscovery. No cash movement follows from a reference refresh.
+
+Version 3 snapshots retain these RUB checks, including in mixed catalogs.
+Version 2 retains only the original foreign nominal checks. Version 1
+has no board evidence. All three remain readable. Rediscover earlier
+selections through `moex_board_bonds` to enable missing checks. Restoring
+a snapshot does not request live data or grant FX refresh access.
 
 The result uses the ISS settlement day's accrual and returns RUB
 nanounits at the snapshot time. It does not publish a settlement quote
@@ -1182,6 +1190,9 @@ conflicting currency codes remain invalid.
 When a RUB issue repays part of its principal on the future settlement
 date, attach its ISS schedule before discovery. The original board
 remains unchanged. Use the resulting dated terms with the quote.
+If the schedule was received after a cached bond definition, use the
+fresh bond returned by `bond_mark` for that valuation. A later schedule
+cannot validate a definition at an earlier time.
 
 ```python
 iss = MoexHistoryClient()

@@ -25,6 +25,7 @@ struct Response {
 pub(super) struct Schedule {
     initial: Decimal,
     maturity: Date,
+    payments_sha256: String,
     terms: Vec<DatedTerms>,
 }
 
@@ -166,6 +167,7 @@ impl IssBondBoard {
             .as_str()
             .rsplit_once('-')
             .context("missing board")?;
+        let mut payments = Vec::with_capacity(table.data.len());
         let mut outstanding = initial;
         let mut prior = None;
         let mut next = None;
@@ -207,6 +209,7 @@ impl IssBondBoard {
                             .context("principal overflow")?,
                 "inconsistent ISS amortization schedule"
             );
+            payments.push((day.to_string(), amount.normalize().to_string()));
             prior = Some(day);
             if day > today && after.is_none() {
                 anyhow::ensure!(
@@ -246,6 +249,7 @@ impl IssBondBoard {
             Schedule {
                 initial,
                 maturity: prior.context("missing maturity")?,
+                payments_sha256: digest(&serde_json::to_vec(&payments)?),
                 terms,
             },
         );
@@ -256,6 +260,11 @@ impl IssBondBoard {
     #[must_use]
     pub fn amortization_terms(&self, id: InstrumentId) -> Option<&[DatedTerms]> {
         self.schedules.get(&id).map(|s| s.terms.as_slice())
+    }
+
+    // Compare economic revisions independently of receipt times and unrelated ISS fields.
+    pub(crate) fn payment_digest(&self, id: InstrumentId) -> Option<&str> {
+        self.schedules.get(&id).map(|s| s.payments_sha256.as_str())
     }
 
     pub(crate) fn amortization_identity(&self, id: InstrumentId) -> Option<(Decimal, Date)> {
@@ -337,6 +346,18 @@ mod tests {
         };
         let rows = json!([previous, current, final_payment]);
         let verified = attach(rows.clone()).unwrap();
+        let mut renamed = rows.clone();
+        renamed[1][1] = json!("renamed");
+        let same = attach(renamed).unwrap();
+        assert_eq!(verified.payment_digest(id), same.payment_digest(id));
+        let revised = attach(json!([
+            previous,
+            current,
+            payment("1970-01-20", 20),
+            payment("1970-02-04", 30),
+        ]))
+        .unwrap();
+        assert_ne!(verified.payment_digest(id), revised.payment_digest(id));
         let terms = verified.amortization_terms(id).unwrap();
         let boundary = midnight("1970-01-04".parse().unwrap()).unwrap();
         assert_eq!(terms[0].effective_to, Some(boundary));

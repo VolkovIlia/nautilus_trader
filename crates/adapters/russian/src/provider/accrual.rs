@@ -1,7 +1,7 @@
 //! Reconcile one day's broker accrual with the independently denominated bond reference.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Arc,
 };
 
@@ -32,6 +32,28 @@ use crate::{
     moex::{BondListing, IssBondBoard},
     tbank::{Environment, Quotation, TBankClient, evidence_digest},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) enum RubPrincipal {
+    Unchanged,
+    Indexed,
+    Amortization { payments_sha256: String },
+}
+
+impl RubPrincipal {
+    fn from_board(board: &IssBondBoard, listing: &BondListing) -> Self {
+        if let Some(hash) = board.payment_digest(listing.id) {
+            Self::Amortization {
+                payments_sha256: hash.to_owned(),
+            }
+        } else if listing.indexed == Some(true) {
+            Self::Indexed
+        } else {
+            Self::Unchanged
+        }
+    }
+}
 
 /// Retain both responses together. Authenticate archived inputs before replay.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -213,7 +235,11 @@ impl TBankClient {
         for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
             provider.check_board_bond(board, *id, row, at, &book, calendar.as_ref())?;
             let listing = board.listing(*id)?;
-            if listing.nominal_currency != listing.currency {
+            if listing.nominal_currency == listing.currency {
+                provider
+                    .iss_rub_bonds
+                    .insert(*id, RubPrincipal::from_board(board, listing));
+            } else {
                 provider.iss_fx_bonds.insert(*id);
             }
         }
@@ -360,20 +386,28 @@ impl TBankInstrumentUniverse {
         client: &TBankClient,
         manifests: &[&InstrumentManifest],
     ) -> anyhow::Result<HashMap<String, IssBondBoard>> {
-        let mut codes = BTreeSet::new();
+        let mut codes = BTreeMap::<&str, Vec<InstrumentId>>::new();
 
         for manifest in manifests {
             let id = &manifest.mapping.instrument;
-            if self.iss_fx_bonds.contains(id) {
-                codes.insert(ticker_and_board(id)?.1);
+            let principal = self.iss_rub_bonds.get(id);
+            if self.iss_fx_bonds.contains(id) || principal.is_some() {
+                let schedules = codes.entry(ticker_and_board(id)?.1).or_default();
+                if matches!(principal, Some(RubPrincipal::Amortization { .. })) {
+                    schedules.push(*id);
+                }
             }
         }
         let mut boards = HashMap::new();
 
         if !codes.is_empty() {
             let iss = client.iss_client().await?;
-            for code in codes {
-                boards.insert(code.to_owned(), iss.bond_board(code).await?);
+            for (code, schedules) in codes {
+                let mut board = iss.bond_board(code).await?;
+                for id in schedules {
+                    board = iss.bond_amortization(board, id).await?;
+                }
+                boards.insert(code.to_owned(), board);
             }
         }
         Ok(boards)
@@ -388,13 +422,13 @@ impl TBankInstrumentUniverse {
     ) -> anyhow::Result<()> {
         let mapping = &verified.manifest.mapping;
         let id = mapping.instrument;
-        if !self.iss_fx_bonds.contains(&id) {
+        if !self.iss_fx_bonds.contains(&id) && !self.iss_rub_bonds.contains_key(&id) {
             return Ok(());
         }
         let (_, code) = ticker_and_board(&id)?;
         let board = boards
             .get(code)
-            .context("missing ISS board during FX refresh")?;
+            .context("missing ISS board during bond refresh")?;
         let listing = board.listing(id)?;
         let source = &verified.source["instrument"];
         let calendar = if needs_zero_calendar(listing, source) {
@@ -428,6 +462,12 @@ impl TBankInstrumentUniverse {
     ) -> anyhow::Result<ExactMoney> {
         board.check_date(id, at)?;
         let row = board.listing(id)?;
+        if let Some(principal) = self.iss_rub_bonds.get(&id) {
+            anyhow::ensure!(
+                *principal == RubPrincipal::from_board(board, row),
+                "ISS principal schedule changed for {id}"
+            );
+        }
         let terms = book.resolve(id, at, at)?;
         let QuoteConvention::CleanPercent {
             nominal,
@@ -956,6 +996,69 @@ mod tests {
         row[10] = json!("1971-01-01");
         snapshot.calendar["accruedInterests"][0]["date"] = json!("1971-01-01T00:00:00Z");
         assert!(value(&snapshot, &row).is_err());
+    }
+
+    #[tokio::test]
+    async fn rub_board_refresh_retains_principal_policy_and_rejects_missing_schedule() {
+        let (mut universe, id, snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let row = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "SUR",
+            0,
+            "1970-01-03",
+            "SUR"
+        ]);
+        let boards = HashMap::from([("TQBR".to_owned(), board(&row, at))]);
+        let verified = universe
+            .archived_reference(id, snapshot.reference, at)
+            .unwrap();
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+
+        for principal in [
+            RubPrincipal::Unchanged,
+            RubPrincipal::Indexed,
+            RubPrincipal::Amortization {
+                payments_sha256: "a".repeat(64),
+            },
+        ] {
+            universe.iss_rub_bonds.insert(id, principal.clone());
+            let saved = universe.snapshot_json().unwrap();
+            let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+            let combined =
+                TBankInstrumentUniverse::from_catalogs(&[(&restored, Some(&[id]))]).unwrap();
+            assert_eq!(combined.snapshot_json().unwrap(), saved);
+            assert_eq!(combined.iss_rub_bonds[&id], principal);
+            let book = combined.current_book();
+            assert!(
+                combined
+                    .check_refresh_accrual(&client, &HashMap::new(), &verified, &book)
+                    .await
+                    .is_err()
+            );
+            let result = combined
+                .check_refresh_accrual(&client, &boards, &verified, &book)
+                .await;
+
+            if principal == RubPrincipal::Unchanged {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("principal schedule changed")
+                );
+            }
+            assert_eq!(combined.snapshot_json().unwrap(), saved);
+        }
     }
 
     #[tokio::test]

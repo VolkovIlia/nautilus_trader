@@ -1083,6 +1083,7 @@ pub struct TBankInstrumentUniverse {
     live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
     broker_fx_environment: Option<Environment>,
     iss_fx_bonds: HashSet<InstrumentId>,
+    iss_rub_bonds: HashMap<InstrumentId, accrual::RubPrincipal>,
     fx_refresh: Option<Arc<bond_fx::BondFxRefresh>>,
 }
 
@@ -1183,6 +1184,7 @@ impl TBankInstrumentUniverse {
             live_details: Arc::default(),
             broker_fx_environment: None,
             iss_fx_bonds: HashSet::new(),
+            iss_rub_bonds: HashMap::new(),
             fx_refresh: None,
         })
     }
