@@ -676,7 +676,10 @@ qualified symbol in a family, mixed discovery uses the corresponding
 ticker and board lookup. It checks the returned family, ticker, board and
 venue before loading the definition. This also applies to groups of
 up to sixteen qualified shares (including the default weekly catalog),
-eight bonds or eight options per family.
+eight bonds or eight options per family. For funds, currencies and
+futures, the provider also looks up a single ticker on up to eight boards
+directly. For example, selecting both `SBMX-TQBR.MOEX` and `SBMX-TQTF.MOEX`
+requests two separate fund definitions. Each retains its own trading flags.
 `moex_shares` follows the same selection policy and returns native equities
 in request order. Each direct lookup observes the broker independently.
 The provider is returned only after all selected definitions pass validation.
@@ -915,6 +918,15 @@ checks using the same selection share that evidence. A failed batch adds
 no new details. Historical replay uses the retained response and dated
 terms independently. Reconstructing the selection starts a new verification
 scope, so this check alone cannot detect revisions across process restarts.
+
+After a successful live refresh, explicit selections also expose the verified
+FIGI and any previously missing ISIN through `figi`, `isin`, `id_by_figi`,
+`id_by_isin` and `matching_ids`. These lookups cover the identifiers known
+at the time of the query. Refresh all relevant listings before resolving a
+security across boards. Use the board or the broker UID when multiple
+listings share a security identifier. Restoring a provider snapshot restores
+the same lookup results. Loading an archived reference alone never publishes
+a live identity.
 
 Archived definitions can be rebuilt with
 `provider.load_reference(id, response_json, observed_at_ns)` at the recorded

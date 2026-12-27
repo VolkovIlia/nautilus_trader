@@ -18,7 +18,7 @@ mod snapshot;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 pub use accrual::BondAccrualSnapshot;
@@ -711,14 +711,25 @@ fn ticker_and_board(id: &InstrumentId) -> anyhow::Result<(&str, &str)> {
 
 impl InstrumentFamily {
     fn direct_lookup(self, ids: &[InstrumentId]) -> bool {
-        // Small share, bond and option selections avoid downloading tens of thousands
-        // of unrelated listings. Never split a family across lookup methods.
-        let limit = match self {
-            Self::Share => 16,
-            Self::Bond | Self::Option => 8,
-            _ => 1,
-        };
-        !ids.is_empty() && ids.len() <= limit && ids.iter().all(|id| ticker_and_board(id).is_ok())
+        // A single ticker can have distinct UIDs and permissions across boards.
+        // Resolve small groups directly, without mixing catalog and direct rows.
+        let limit = if self == Self::Share { 16 } else { 8 };
+        if ids.is_empty() || ids.len() > limit {
+            return false;
+        }
+        let one_ticker = !matches!(self, Self::Share | Self::Bond | Self::Option);
+        let mut ticker = None;
+
+        for id in ids {
+            let Ok((symbol, _)) = ticker_and_board(id) else {
+                return false;
+            };
+
+            if one_ticker && *ticker.get_or_insert(symbol) != symbol {
+                return false;
+            }
+        }
+        true
     }
 
     fn checked_listing(self, id: &InstrumentId, mut source: Value) -> anyhow::Result<Value> {
@@ -1136,6 +1147,27 @@ struct SecurityIndex {
     position_uids: HashMap<String, Vec<usize>>,
 }
 
+// A live definition is immutable once published. The gate makes a group of
+// publications visible together, while the cells let callers borrow strings
+// for the lifetime of the selection without holding the gate.
+#[derive(Debug, Default)]
+struct LiveListings {
+    gate: Mutex<()>,
+    slots: Vec<OnceLock<Box<ListingDetails>>>,
+}
+
+impl LiveListings {
+    fn lock(&self) -> anyhow::Result<MutexGuard<'_, ()>> {
+        self.gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("T-Bank live reference lock poisoned"))
+    }
+
+    fn get(&self, index: usize) -> Option<&ListingDetails> {
+        self.slots.get(index)?.get().map(Box::as_ref)
+    }
+}
+
 /// Ordered, explicit T-Bank instrument selection and independent dated terms.
 ///
 /// This configuration contains no credentials. Each data client uses its own
@@ -1149,7 +1181,7 @@ pub struct TBankInstrumentUniverse {
     catalog: Arc<InstrumentCatalog>,
     securities: Arc<SecurityIndex>,
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
-    live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
+    live_details: Arc<LiveListings>,
     bond_publications: Arc<Mutex<HashMap<InstrumentId, accrual::BondPublication>>>,
     broker_fx_environment: Option<Environment>,
     iss_fx_bonds: HashSet<InstrumentId>,
@@ -1185,6 +1217,14 @@ impl TBankInstrumentUniverse {
             })
             .collect();
         let mut universe = Self::with_identities(manifests, book, identities)?;
+        if details.is_empty() {
+            universe.live_details = Arc::new(LiveListings {
+                slots: (0..universe.manifests.len())
+                    .map(|_| OnceLock::new())
+                    .collect(),
+                ..LiveListings::default()
+            });
+        }
         universe.listing_details = details;
         Ok(universe)
     }
@@ -1505,19 +1545,51 @@ impl TBankInstrumentUniverse {
                 Ok((item.manifest.mapping.instrument, details))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let mut retained = self
-            .live_details
-            .lock()
-            .map_err(|_| anyhow::anyhow!("T-Bank live reference lock poisoned"))?;
+        self.commit_live_details(staged, commit)
+    }
 
-        for (id, current) in &staged {
+    fn commit_live_details(
+        &self,
+        staged: Vec<(InstrumentId, ListingDetails)>,
+        commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _guard = self.live_details.lock()?;
+        let mut seen = HashSet::new();
+        let mut additions = Vec::new();
+
+        for (id, current) in staged {
+            let manifest = self.manifest(&id)?;
+            let index = self.positions[&id];
+            anyhow::ensure!(seen.insert(index), "duplicate live reference for {id}");
+
+            if let Some(figi) = &current.figi {
+                segment(figi)?;
+            }
+
+            if let Some(isin) = current.isin.as_deref().filter(|v| !v.is_empty()) {
+                segment(isin)?;
+            }
             anyhow::ensure!(
-                retained.get(id).is_none_or(|previous| previous == current),
+                manifest
+                    .isin
+                    .as_ref()
+                    .is_none_or(|v| Some(v) == current.isin.as_ref())
+                    && self
+                        .live_details
+                        .get(index)
+                        .is_none_or(|previous| previous == &current),
                 "broker definition conflicts with previous live reference for {id}"
             );
+
+            if self.live_details.get(index).is_none() {
+                additions.push((index, current));
+            }
         }
         commit()?;
-        retained.extend(staged);
+
+        for (index, current) in additions {
+            self.live_details.slots[index].get_or_init(|| Box::new(current));
+        }
         Ok(())
     }
 
@@ -1804,12 +1876,35 @@ impl TBankInstrumentUniverse {
         self.id_by_uid(&self.catalog.by_ticker(ticker, board)?.uid)
     }
 
-    /// Resolves a FIGI captured during listing discovery within this selection.
+    /// Resolves a FIGI from discovery or a verified live definition.
     ///
     /// # Errors
     /// Returns an error if the FIGI is absent or ambiguous.
     pub fn id_by_figi(&self, figi: &str, board: Option<&str>) -> anyhow::Result<InstrumentId> {
+        if self.listing_details.is_empty() {
+            return self.resolve_live_identity("figi", figi, board);
+        }
         self.id_by_uid(&self.catalog.by_figi(figi, board)?.uid)
+    }
+
+    fn resolve_live_identity(
+        &self,
+        field: &str,
+        value: &str,
+        board: Option<&str>,
+    ) -> anyhow::Result<InstrumentId> {
+        let mut filters = HashMap::from([(field.to_owned(), value.to_owned())]);
+        if let Some(code) = board {
+            filters.insert("class_code".into(), code.to_owned());
+        }
+        let matches = self.matching_ids(&filters)?;
+        let kind = field.to_ascii_uppercase();
+
+        match matches.as_slice() {
+            [id] => Ok(*id),
+            [] => anyhow::bail!("unknown {kind}"),
+            _ => anyhow::bail!("ambiguous {kind}, use instrument UID"),
+        }
     }
 
     fn resolve_security(
@@ -1838,6 +1933,9 @@ impl TBankInstrumentUniverse {
     /// # Errors
     /// Returns an error if no listing or multiple listings match, even on the same board.
     pub fn id_by_isin(&self, isin: &str, board: Option<&str>) -> anyhow::Result<InstrumentId> {
+        if self.listing_details.is_empty() {
+            return self.resolve_live_identity("isin", isin, board);
+        }
         self.resolve_security(self.securities.isins.get(isin), board, "ISIN")
     }
 
@@ -1857,12 +1955,37 @@ impl TBankInstrumentUniverse {
         )
     }
 
-    /// Returns the optional ISIN from the selected manifest.
+    fn listing_isin<'a>(&'a self, manifest: &'a InstrumentManifest) -> Option<&'a str> {
+        manifest.isin.as_deref().or_else(|| {
+            self.live_details
+                .get(self.positions[&manifest.mapping.instrument])?
+                .isin
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        })
+    }
+
+    fn listing_figi(&self, id: InstrumentId) -> Option<&str> {
+        self.listing_details
+            .get(&id)
+            .map(|(_, details)| details)
+            .or_else(|| self.live_details.get(self.positions[&id]))?
+            .figi
+            .as_deref()
+    }
+
+    /// Returns the ISIN from the manifest or its first verified live definition.
     ///
     /// # Errors
     /// Returns an error if the native ID is unconfigured.
     pub fn isin(&self, id: InstrumentId) -> anyhow::Result<Option<&str>> {
-        Ok(self.manifest(&id)?.isin.as_deref())
+        let manifest = self.manifest(&id)?;
+        let _guard = self
+            .listing_details
+            .is_empty()
+            .then(|| self.live_details.lock())
+            .transpose()?;
+        Ok(self.listing_isin(manifest))
     }
 
     /// Returns the broker position UID from the selected manifest.
@@ -1878,8 +2001,13 @@ impl TBankInstrumentUniverse {
     /// # Errors
     /// Returns an error if the native ID is unconfigured.
     pub fn figi(&self, id: InstrumentId) -> anyhow::Result<Option<&str>> {
-        let row = self.catalog.by_uid(&self.manifest(&id)?.mapping.uid)?;
-        Ok(row.figi.as_deref().filter(|s| !s.is_empty()))
+        self.manifest(&id)?;
+        let _guard = self
+            .listing_details
+            .is_empty()
+            .then(|| self.live_details.lock())
+            .transpose()?;
+        Ok(self.listing_figi(id))
     }
 
     /// Native identity, broker UID, precision and lot size in selection order.
@@ -1984,6 +2112,9 @@ impl TBankInstrumentUniverse {
                 _ => anyhow::bail!("unsupported T-Bank instrument filter: {key}"),
             }
         }
+        let _guard = (self.listing_details.is_empty() && (isin.is_some() || figi.is_some()))
+            .then(|| self.live_details.lock())
+            .transpose()?;
         let matches = |m: &InstrumentManifest| {
             family.is_none_or(|f| f == m.family)
                 && board.is_none_or(|v| v == &m.class_code)
@@ -1991,13 +2122,8 @@ impl TBankInstrumentUniverse {
                 && exchange.is_none_or(|v| v == &m.exchange)
                 && uid.is_none_or(|v| v == &m.mapping.uid)
                 && position_uid.is_none_or(|v| v == &m.position_uid)
-                && isin.is_none_or(|v| m.isin.as_ref() == Some(v))
-                && figi.is_none_or(|v| {
-                    self.listing_details
-                        .get(&m.mapping.instrument)
-                        .and_then(|(_, listing)| listing.figi.as_ref())
-                        == Some(v)
-                })
+                && isin.is_none_or(|v| self.listing_isin(m) == Some(v.as_str()))
+                && figi.is_none_or(|v| self.listing_figi(m.mapping.instrument) == Some(v.as_str()))
         };
         let Some(ids) = ids else {
             return Ok(self.manifests.iter().filter(|m| matches(m)).collect());
@@ -2461,10 +2587,83 @@ pub(crate) mod tests {
         .unwrap();
         let rejected = universe.retain_with_commit([&item], || anyhow::bail!("commit failed"));
         assert!(rejected.is_err());
-        assert!(universe.live_details.lock().unwrap().is_empty());
+        assert!(universe.live_details.get(0).is_none());
         item.source["instrument"]["assetUid"] = json!("new");
         universe.retain_live_details([&item]).unwrap();
-        assert_eq!(universe.live_details.lock().unwrap().len(), 1);
+        assert!(universe.live_details.get(0).is_some());
+    }
+
+    #[rstest::rstest]
+    fn manifest_live_identifiers_follow_committed_boards_and_snapshot() {
+        let mut first = listing();
+        first["figi"] = json!("BBG004730N88");
+        let mut other = first.clone();
+        other["uid"] = json!("other");
+        other["classCode"] = json!("TQTF");
+        let (catalog, equities) =
+            TBankInstrumentUniverse::from_shares(vec![other.clone(), first.clone()], 10.into())
+                .unwrap();
+        let ids = [equities[0].id, equities[1].id];
+        let mut manifests = catalog.manifests;
+        for manifest in &mut manifests {
+            manifest.isin = None;
+        }
+        let universe = TBankInstrumentUniverse::new(manifests, catalog.book).unwrap();
+        let worker = universe.clone();
+        let references = [other, first]
+            .into_iter()
+            .zip(&universe.manifests)
+            .map(|(row, manifest)| {
+                manifest
+                    .verify_reference(json!({"instrument":row}), &universe.book, 11.into())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let filters = HashMap::from([
+            ("figi".to_owned(), "BBG004730N88".to_owned()),
+            ("isin".to_owned(), "RU0009029540".to_owned()),
+        ]);
+        assert!(
+            universe
+                .retain_live_details([&references[0], &references[0]])
+                .is_err()
+        );
+        let mut invalid = references[1].clone();
+        invalid.source["instrument"]["figi"] = json!("bad figi");
+        assert!(
+            universe
+                .retain_live_details([&references[0], &invalid])
+                .is_err()
+        );
+        assert!(worker.matching_ids(&filters).unwrap().is_empty());
+        assert!(worker.isin(ids[0]).unwrap().is_none());
+        assert!(worker.figi(ids[0]).unwrap().is_none());
+        universe
+            .retain_live_details(references.iter().rev())
+            .unwrap();
+        let saved = universe.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        for selection in [&worker, &restored] {
+            assert_eq!(selection.snapshot_json().unwrap(), saved);
+            assert_eq!(selection.matching_ids(&filters).unwrap(), ids);
+            assert!(selection.id_by_figi("BBG004730N88", None).is_err());
+            assert!(selection.id_by_isin("RU0009029540", None).is_err());
+            for (id, board) in ids.into_iter().zip(["TQTF", "TQBR"]) {
+                assert_eq!(selection.figi(id).unwrap(), Some("BBG004730N88"));
+                assert_eq!(selection.isin(id).unwrap(), Some("RU0009029540"));
+                assert_eq!(
+                    selection.id_by_figi("BBG004730N88", Some(board)).unwrap(),
+                    id
+                );
+                assert_eq!(
+                    selection.id_by_isin("RU0009029540", Some(board)).unwrap(),
+                    id
+                );
+            }
+        }
+        invalid.source["instrument"]["figi"] = json!("changed");
+        assert!(worker.retain_live_details([&invalid]).is_err());
+        assert_eq!(universe.snapshot_json().unwrap(), saved);
     }
 
     #[rstest::rstest]
@@ -3189,6 +3388,22 @@ pub(crate) mod tests {
         assert!(!family.direct_lookup(&ids));
         ids[limit - 1] = InstrumentId::from("UNQUALIFIED.MOEX");
         assert!(!family.direct_lookup(&ids[..limit]));
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Fund)]
+    #[case(InstrumentFamily::Currency)]
+    #[case(InstrumentFamily::Future)]
+    fn direct_lookup_groups_only_qualified_boards_of_one_ticker(#[case] family: InstrumentFamily) {
+        let mut ids: Vec<_> = (0..9)
+            .map(|i| InstrumentId::from(format!("ASSET-TOM-B{i}.MOEX").as_str()))
+            .collect();
+        assert!(family.direct_lookup(&ids[..8]));
+        assert!(!family.direct_lookup(&ids));
+        ids[1] = InstrumentId::from("ASSET-TOD-B1.MOEX");
+        assert!(!family.direct_lookup(&ids[..2]));
+        ids[1] = InstrumentId::from("ASSET.MOEX");
+        assert!(!family.direct_lookup(&ids[..2]));
     }
 
     #[rstest::rstest]

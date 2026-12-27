@@ -99,10 +99,7 @@ impl TBankInstrumentUniverse {
     /// # Errors
     /// Returns an error if live references cannot be read or the selection cannot be encoded.
     pub fn snapshot_json(&self) -> anyhow::Result<String> {
-        let pins = self
-            .live_details
-            .lock()
-            .map_err(|_| anyhow::anyhow!("T-Bank live reference lock poisoned"))?;
+        let pins = self.live_details.lock()?;
         let entries = self
             .manifests
             .iter()
@@ -111,7 +108,7 @@ impl TBankInstrumentUniverse {
                 Entry {
                     manifest: manifest.clone(),
                     catalog: self.listing_details.get(&id).cloned(),
-                    live_pin: pins.get(&id).cloned(),
+                    live_pin: self.live_details.get(self.positions[&id]).cloned(),
                     iss_rub_principal: self.iss_rub_bonds.get(&id).cloned(),
                 }
             })
@@ -233,7 +230,9 @@ impl TBankInstrumentUniverse {
             );
         }
         universe.iss_rub_bonds = iss_rub_bonds;
-        universe.live_details = Arc::new(Mutex::new(pins));
+        if !pins.is_empty() {
+            universe.commit_live_details(pins.into_iter().collect(), || Ok(()))?;
+        }
         universe.broker_fx_environment = selection.broker_fx_environment;
         Ok(universe)
     }
