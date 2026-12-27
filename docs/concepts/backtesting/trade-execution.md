@@ -49,6 +49,11 @@ it rejects the order before matching, even when the current quote crosses its li
 An order whose deadline falls beyond the backtest end remains subject
 to the strategy's usual stop behavior.
 
+For locally emulated orders, enable `manage_gtd_expiry` in the strategy to
+cancel at the deadline without waiting for a trigger. With that option disabled,
+the emulator still checks the original deadline before release. A late trigger
+cancels the local order before conversion to a market order.
+
 ## Trade-driven matching
 
 The engine temporarily moves its matching references to the trade price:

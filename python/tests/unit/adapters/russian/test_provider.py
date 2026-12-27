@@ -2618,6 +2618,83 @@ def test_native_moex_gtd_arrival_deadline(delay: int, crossing: bool) -> None:
         engine.dispose()
 
 
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("at", [106, 107, 108])
+@pytest.mark.parametrize("touched", [False, True])
+def test_native_moex_gtd_local_market_release(managed: bool, at: int, touched: bool) -> None:
+    """
+    Never turn an expired local GTD instruction into a new GTC market order.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+
+    class TriggerProbe(Strategy):
+        def on_start(self) -> None:
+            self.events = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, event) -> None:
+            if event.name != "buy":
+                return
+
+            create = (
+                self.order_factory.market_if_touched if touched else self.order_factory.stop_market
+            )
+            self.submit_order(
+                create(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    trigger_price=Price.from_str("10.00"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=107,
+                ),
+            )
+
+        def on_order_emulated(self, event: OrderEmulated) -> None:
+            self.events.append(("held", event.ts_event))
+
+        def on_order_released(self, event: OrderReleased) -> None:
+            self.events.append(("released", event.ts_event))
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            self.events.append(("filled", event.ts_event))
+
+        def on_order_canceled(self, event) -> None:
+            self.events.append(("canceled", event.ts_event))
+
+    strategy = TriggerProbe(
+        StrategyConfig(strategy_id=StrategyId("TRIGGER-001"), manage_gtd_expiry=managed),
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("1000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10)
+        bid = Price.from_str("9.99")
+        ask = Price.from_str("10.00")
+        engine.add_data([QuoteTick(equity.id, bid, ask, size, size, at, at)])
+        engine.run(start=100, end=110)
+        account = engine.cache.account_for_venue(equity.id.venue)
+        assert account.balance_total(rub).as_decimal() == (900 if at <= 107 else 1000)
+        if at <= 107:
+            assert strategy.events == [("held", 103), ("released", at), ("filled", at)]
+        else:
+            assert strategy.events == [("held", 103), ("canceled", 107 if managed else at)]
+    finally:
+        engine.dispose()
+
+
 def _moex_fills(
     equity: Equity,
     data: list[Bar | QuoteTick],

@@ -851,7 +851,7 @@ impl OrderEmulator {
             .order_owned(&client_order_id)
             .expect("order must exist in cache");
 
-        if order.is_closed() {
+        if order.is_closed() || self.cancel_if_expired(&order) {
             return;
         }
 
@@ -1757,6 +1757,24 @@ impl OrderEmulator {
                 .is_some_and(|qty| qty.is_positive())
     }
 
+    // The strategy's GTD timer is optional. Check the original deadline
+    // before transforming a held GTD stop into a GTC market order.
+    fn cancel_if_expired(&mut self, order: &OrderAny) -> bool {
+        if matches!(
+            order.status(),
+            OrderStatus::Initialized | OrderStatus::Emulated
+        ) && order
+            .expire_time()
+            .is_some_and(|expiry| self.clock.borrow().timestamp_ns() > expiry)
+        {
+            let actions = self.manager.cancel_order(order);
+            self.dispatch_manager_actions(actions);
+            return true;
+        }
+
+        false
+    }
+
     fn release_order(&mut self, client_order_id: ClientOrderId, release_type: ReleaseType) {
         let kind = match release_type {
             ReleaseType::Limit => "limit",
@@ -1767,6 +1785,10 @@ impl OrderEmulator {
             log::error!("Cannot fill {kind} order: order {client_order_id} not found in cache");
             return;
         };
+
+        if self.cancel_if_expired(&order) {
+            return;
+        }
 
         if self.config.require_closed_oto_parent && !self.oto_parent_ready(&order) {
             return;
@@ -5702,6 +5724,59 @@ mod tests {
             OrderType::Limit => emulator.fill_limit_order(client_order_id),
             _ => emulator.fill_market_order(client_order_id),
         }
+    }
+
+    #[rstest]
+    fn test_expired_gtd_stop_cannot_release_after_restart(
+        instrument: CryptoPerpetual,
+        #[values(false, true)] restart: bool,
+    ) {
+        let (clock, cache, emulator) = create_emulator();
+        let risk_commands = register_risk_command_handler("RiskEngine.queue_execute.expired_gtd");
+        add_instrument_to_cache(&cache, &instrument);
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(1))
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(UnixNanos::from(100))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let id = order.client_order_id();
+        submit_to_emulator(&cache, &emulator, &instrument, &order);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Emulated
+        );
+
+        set_trigger_time(&clock, 101);
+
+        if restart {
+            emulator.borrow_mut().on_reset();
+            emulator.borrow_mut().on_start().unwrap();
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::Canceled
+            );
+        }
+
+        emulator
+            .borrow_mut()
+            .on_quote_tick(create_quote_tick(&instrument, "5100.00", "5101.00"));
+
+        let cache = cache.borrow();
+        let cached = cache.order(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Canceled);
+        assert_eq!(cached.order_type(), OrderType::StopMarket);
+        assert_eq!(cached.time_in_force(), TimeInForce::Gtd);
+        assert!(
+            !emulator
+                .borrow()
+                .get_submit_order_commands()
+                .contains_key(&id)
+        );
+        assert!(risk_commands.get_messages().is_empty());
     }
 
     #[rstest]
