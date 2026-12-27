@@ -69,7 +69,9 @@ from nautilus_trader.execution import StaticLatencyModel
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveNodeBuilder
 from nautilus_trader.live import LiveNodeConfig
+from nautilus_trader.model import AccountBalance
 from nautilus_trader.model import AccountId
+from nautilus_trader.model import AccountState
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
@@ -91,6 +93,7 @@ from nautilus_trader.model import InstrumentCloseType
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import InstrumentStatus
 from nautilus_trader.model import LimitOrder
+from nautilus_trader.model import MarginAccount
 from nautilus_trader.model import MarketStatusAction
 from nautilus_trader.model import Money
 from nautilus_trader.model import NautilusDataType
@@ -9838,6 +9841,100 @@ def test_sandbox_timeout_retries_only_observations(
         with pytest.raises(module["URLError"]):
             read(Transport(), "SandboxService", method, {})
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("issuer", "prefix"),
+    [("TBANK_SANDBOX", "operation:"), ("TBANK_PRODUCTION", "")],
+)
+def test_variation_margin_from_reported_state(issuer: str, prefix: str) -> None:
+    """
+    Expose signed clearing without assigning account payments to a contract.
+    """
+    total = Money.from_str("100 RUB")
+    wallet = AccountBalance(total, Money.from_str("0 RUB"), total)
+    account = AccountId(f"{issuer}-demo")
+    instrument = InstrumentId.from_str("SRH7-SPBFUT.MOEX")
+    key = "tbank.lifecycle.v1"
+
+    def state(info: dict, *, reported: bool = True) -> AccountState:
+        return AccountState(
+            account,
+            AccountType.MARGIN,
+            [wallet],
+            [],
+            reported,
+            UUID4(),
+            20,
+            21,
+            Currency.from_str("RUB"),
+            info,
+        )
+
+    credit = {
+        "amount_nanos": "10000000001",
+        "closed_quantity": None,
+        "instrument_id": None,
+        "ts_event": 12,
+        "type": "OPERATION_TYPE_ACCRUING_VARMARGIN",
+    }
+
+    debit = {
+        **credit,
+        "amount_nanos": "-9",
+        "instrument_id": str(instrument),
+        "ts_event": 13,
+        "type": "OPERATION_TYPE_WRITING_OFF_VARMARGIN",
+    }
+
+    expiry = {
+        **credit,
+        "type": "OPERATION_TYPE_OPTION_EXPIRATION",
+        "instrument_id": "SR280CM7-SPBOPT.MOEX",
+        "closed_quantity": "1",
+    }
+
+    rows = {prefix + "z": credit, prefix + "a": debit, prefix + "o": expiry}
+    read = TBankVariationMarginPosting.from_account_state
+    event = state({key: rows})
+    retained = MarginAccount(event, calculate_account_state=False).last_event
+    assert retained is not None
+    for snapshot in (event, retained, AccountState.from_dict(event.to_dict())):
+        first, second = read(snapshot)
+        assert (first.operation_id, first.instrument_id, first.amount_nanos) == (
+            "a",
+            instrument,
+            -9,
+        )
+        assert (second.operation_id, second.instrument_id, second.amount_nanos) == (
+            "z",
+            None,
+            10_000_000_001,
+        )
+        assert (first.ts_event, second.ts_event) == (13, 12)
+        assert snapshot.balances[0].total == total
+
+    assert read(state({key: {}})) == []
+    with pytest.raises(RuntimeError):
+        read(state({key: {prefix: credit}}))
+    with pytest.raises(RuntimeError):
+        read(state({key: {prefix + "o": expiry | {"closed_quantity": "0"}}}))
+    with pytest.raises(RuntimeError):
+        read(AccountState.from_dict(event.to_dict() | {"account_id": "OTHER-demo"}))
+    with pytest.raises(RuntimeError):
+        read(state({}))
+    with pytest.raises(RuntimeError):
+        read(state({key: rows}, reported=False))
+
+    for change in (
+        {"amount_nanos": "-1"},
+        {"ts_event": 21},
+        {"type": "unknown"},
+        {"instrument_id": "OTHER.TEST"},
+        {"closed_quantity": "1"},
+    ):
+        with pytest.raises(RuntimeError):
+            read(state({key: {**rows, prefix + "z": credit | change}}))
 
 
 def test_offline_journal_variation_margin_checks_cash_and_identity(tmp_path: Path) -> None:

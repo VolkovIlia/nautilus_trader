@@ -399,7 +399,7 @@ impl ClassCut {
             &[],
         )?;
 
-        if !evidence.is_empty() {
+        if !evidence.is_empty() || state.account_type == AccountType::Margin {
             let mut info = state.info.as_ref().map_or_default(Params::to_shared_map);
             info.insert(ACCOUNT_EVIDENCE.to_owned(), json!(evidence).into());
             state.info = Some(Params::from_shared(info));
@@ -1526,7 +1526,12 @@ mod tests {
         assert_eq!(state.balances[0].total.as_decimal(), Decimal::from(100));
         assert!(ReportedCashTransfers::resolve(&state).unwrap().is_some());
         cut.verify_evidence(&state).unwrap();
+
         if scope.verified.manifest.family == InstrumentFamily::Future {
+            assert_eq!(
+                history_recovery::VariationMarginPosting::from_account_state(&state).unwrap(),
+                history.variation_margin_postings().unwrap()
+            );
             cut.evidence.clear();
             assert!(cut.verify_evidence(&state).is_err());
         }
@@ -1773,6 +1778,8 @@ mod tests {
             )
             .unwrap();
         assert!(!cut.has_verified_opening());
+        let read = history_recovery::VariationMarginPosting::from_account_state;
+        assert!(read(&cut.account_state(account, &scope)).is_err());
         let mut incorrect = retained.clone();
         incorrect.transfers.as_mut().unwrap()[0].amount_nanos += 1;
         incorrect.cash_nanos += 1;
@@ -1799,6 +1806,11 @@ mod tests {
         assert!(cut.has_verified_opening());
         assert!(cut.opening.is_empty() && cut.orders.is_empty() && cut.facts.is_empty());
         let state = cut.account_state(account, &scope);
+        if family == InstrumentFamily::Future {
+            assert!(read(&state).unwrap().is_empty());
+        } else {
+            assert!(read(&state).is_err());
+        }
         assert_eq!(state.balances[0].free, cash);
         assert!(
             state

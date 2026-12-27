@@ -373,7 +373,11 @@ impl ClassCut {
 
     pub(crate) fn account_state(&self, account: AccountId, scope: &ClassScope) -> AccountState {
         let mut info = Vec::new();
-        if !self.evidence.is_empty() {
+        // An empty reconciled ledger is distinct from an inventory-only snapshot.
+        if !self.evidence.is_empty()
+            || (scope.account_type() == AccountType::Margin
+                && account.get_issuer().as_str() == "TBANK_SANDBOX")
+        {
             info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
         }
 

@@ -1,5 +1,7 @@
 //! Append-only cash movements on a verified derivatives account.
 
+use nautilus_model::enums::AccountType;
+
 use super::*;
 
 /// A confirmed signed RUB variation margin posting, in billionths of a ruble.
@@ -13,6 +15,77 @@ pub struct VariationMarginPosting {
 }
 
 impl VariationMarginPosting {
+    /// Read posted variation margin from a reconciled T-Bank account event.
+    /// The caller supplies the reported event. This projection does not authenticate
+    /// its source or infer postings from changes to the wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the account, lifecycle record or signed payment is invalid.
+    pub fn from_account_state(event: &AccountState) -> anyhow::Result<Vec<Self>> {
+        let sandbox = match event.account_id.get_issuer().as_str() {
+            "TBANK_SANDBOX" => true,
+            "TBANK_PRODUCTION" => false,
+            _ => anyhow::bail!("expected a T-Bank account"),
+        };
+        anyhow::ensure!(
+            event.is_reported
+                && event.account_type == AccountType::Margin
+                && event.base_currency == Some(Currency::RUB())
+                && matches!(event.balances.as_slice(), [wallet] if wallet.currency == Currency::RUB())
+                && event.ts_event <= event.ts_init,
+            "invalid reported margin account"
+        );
+        let rows = event
+            .info
+            .as_ref()
+            .and_then(|info| info.get(crate::lifecycle::ACCOUNT_EVIDENCE))
+            .context("missing lifecycle evidence")?
+            .as_object()
+            .context("invalid lifecycle evidence")?;
+        let mut result = Vec::new();
+
+        for (key, row) in rows {
+            let id = if sandbox {
+                key.strip_prefix("operation:")
+                    .context("invalid sandbox lifecycle operation")?
+            } else {
+                key.as_str()
+            };
+            anyhow::ensure!(
+                !id.is_empty() && id.trim() == id,
+                "invalid lifecycle operation ID"
+            );
+
+            if row["type"] == "OPERATION_TYPE_OPTION_EXPIRATION" {
+                let instrument = InstrumentId::deserialize(&row["instrument_id"])?;
+                let quantity = <Decimal as Deserialize>::deserialize(&row["closed_quantity"])?;
+                anyhow::ensure!(
+                    instrument.venue.as_str() == "MOEX"
+                        && quantity > Decimal::ZERO
+                        && quantity.fract().is_zero()
+                        && row["ts_event"]
+                            .as_u64()
+                            .is_some_and(|at| (1..=event.ts_event.as_u64()).contains(&at))
+                        && row["amount_nanos"]
+                            .as_str()
+                            .is_some_and(|v| v.parse::<i128>().is_ok_and(|amount| amount >= 0)),
+                    "invalid option expiration in clearing evidence"
+                );
+                continue;
+            }
+            let posting = Self::parse(id, row, UnixNanos::from(1_u64), event.ts_event)?;
+            anyhow::ensure!(
+                posting
+                    .instrument_id
+                    .is_none_or(|id| id.venue.as_str() == "MOEX"),
+                "foreign clearing instrument"
+            );
+            result.push(posting);
+        }
+        result.sort_unstable_by(|a, b| a.operation_id.cmp(&b.operation_id));
+        Ok(result)
+    }
+
     fn decode(
         id: &str,
         row: &Value,
@@ -20,6 +93,22 @@ impl VariationMarginPosting {
         from: UnixNanos,
         through: UnixNanos,
     ) -> anyhow::Result<Self> {
+        let posting = Self::parse(id, row, from, through)?;
+        let legacy = history.legacy_contract_opening();
+        anyhow::ensure!(
+            history.executions.iter().any(|execution| {
+                posting
+                    .instrument_id
+                    .is_none_or(|id| id == execution.instrument_id)
+                    && execution.permits_variation_margin(legacy)
+                    && execution.trades.iter().any(|trade| trade.at <= posting.at)
+            }),
+            "invalid contract clearing posting"
+        );
+        Ok(posting)
+    }
+
+    fn parse(id: &str, row: &Value, from: UnixNanos, through: UnixNanos) -> anyhow::Result<Self> {
         let at = UnixNanos::from(row["ts_event"].as_u64().context("missing clearing time")?);
         let amount_nanos = row["amount_nanos"]
             .as_str()
@@ -27,17 +116,11 @@ impl VariationMarginPosting {
             .parse::<i128>()?;
         let instrument_id =
             serde_json::from_value::<Option<InstrumentId>>(row["instrument_id"].clone())?;
-        let legacy = history.legacy_contract_opening();
         anyhow::ensure!(
             !id.trim().is_empty()
                 && (from..=through).contains(&at)
                 && row.get("closed_quantity").is_some_and(Value::is_null)
                 && row.get("instrument_id").is_some()
-                && history.executions.iter().any(|execution| {
-                    instrument_id.is_none_or(|id| id == execution.instrument_id)
-                        && execution.permits_variation_margin(legacy)
-                        && execution.trades.iter().any(|trade| trade.at <= at)
-                })
                 && match row["type"].as_str() {
                     Some("OPERATION_TYPE_ACCRUING_VARMARGIN") => amount_nanos > 0,
                     Some("OPERATION_TYPE_WRITING_OFF_VARMARGIN") => amount_nanos < 0,

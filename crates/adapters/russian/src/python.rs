@@ -22,7 +22,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{Bar, BarType, InstrumentClose, QuoteTick, TradeTick},
     enums::OrderSide,
-    events::OrderInitialized,
+    events::{AccountState, OrderInitialized},
     financial::{DatedTerms, TermsBook},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TraderId, Venue, VenueOrderId,
@@ -4322,6 +4322,14 @@ struct PyTBankVariationMarginPosting {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankVariationMarginPosting {
+    /// Project signed RUB clearing postings in operation ID order from an account event.
+    #[staticmethod]
+    fn from_account_state(event: &AccountState) -> PyResult<Vec<Self>> {
+        crate::history_recovery::VariationMarginPosting::from_account_state(event)
+            .map(|rows| rows.into_iter().map(|inner| Self { inner }).collect())
+            .map_err(to_pyruntime_err)
+    }
+
     #[getter]
     fn operation_id(&self) -> &str {
         &self.inner.operation_id

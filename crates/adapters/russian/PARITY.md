@@ -6685,6 +6685,17 @@ operation history, order stages, holdings, collateral and RUB balance.
 The original fill observation times survive these updates. New trades,
 backdated corrections and unexplained cash changes block reconciliation.
 
+For a reconciled futures account in either environment, use
+`VariationMarginPosting::from_account_state(&event)` in Rust or
+`TBankVariationMarginPosting.from_account_state(event)` in Python.
+These return the cumulative postings ordered by broker operation ID.
+They exclude option expiration payments and preserve unallocated margin.
+Use the latest event for a given account. Summing successive events would
+count the same payments more than once. Posted amounts already affect cash.
+An explicit empty ledger returns an empty list. A balance snapshot without
+lifecycle evidence, including older events with no recorded ledger, raises
+an error. The caller must supply a trusted event.
+
 Read a closed journal with Rust `OrderJournal::read_variation_margin` or
 Python `TBankOrderJournal(path, account, production_instrument=anchor).read_variation_margin()`.
 Results are ordered by operation ID. Amounts are signed RUB nanounits.
