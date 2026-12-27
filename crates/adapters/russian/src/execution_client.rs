@@ -16,7 +16,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::{CacheView, ExecutionStreamCheck, OrderReleaseCheck},
+    cache::{Cache, CacheView, ExecutionStreamCheck, OrderReleaseCheck},
     clients::{
         ClientConnectionIssue, ExecutionClient, ExecutionStartupAccount, PrivateStreamStage,
         RetainedExecutionRecovery, UndispatchedOrderList,
@@ -534,6 +534,22 @@ pub(crate) fn confirmed_updates(
             Ok(update)
         })
         .collect()
+}
+
+pub(crate) fn validate_modify_inventory(
+    cache: &Cache,
+    account: AccountId,
+    commands: &[ModifyOrder],
+) -> anyhow::Result<()> {
+    for id in cache.iter_client_order_ids_inflight(None, None, None, Some(&account)) {
+        let order = cache.order(&id).context("missing in-flight order")?;
+        anyhow::ensure!(
+            commands.iter().any(|cmd| cmd.client_order_id == id
+                && order.has_only_pending_command(OrderStatus::PendingUpdate, cmd.command_id)),
+            "unresolved replacement peer or competing command"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_modify_batch(batch: &BatchModifyOrders) -> anyhow::Result<()> {

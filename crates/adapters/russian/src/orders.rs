@@ -1911,10 +1911,10 @@ impl PreparedOrder {
                 && command.venue_order_id.is_some()
                 && command.venue_order_id == cached.venue_order_id()
                 && cached.filled_qty().is_zero()
-                && matches!(
-                    cached.status(),
-                    OrderStatus::Accepted | OrderStatus::PendingUpdate
-                ),
+                && !cached.has_pending_cancel_command()
+                && (cached.status() == OrderStatus::Accepted
+                    || cached
+                        .has_only_pending_command(OrderStatus::PendingUpdate, command.command_id)),
             "unsupported cash replacement target"
         );
         let quantity = command.quantity.unwrap_or(cached.quantity());
@@ -6927,6 +6927,7 @@ pub(crate) mod tests {
     fn reported_bond_replacement_checks_dirty_limit_ownership_and_batch_scope() {
         use nautilus_common::messages::execution::BatchModifyOrders;
         use nautilus_model::{
+            events::OrderPendingUpdate,
             financial::{QuantityUnit, TermsBook},
             identifiers::VenueOrderId,
             instruments::{Bond, bond::BondOrderEconomics},
@@ -7168,7 +7169,7 @@ pub(crate) mod tests {
             .set_execution_stream_check(client, Some(Box::new(|| false)));
         first.command_id = UUID4::new();
         second.command_id = UUID4::new();
-        risk.execute(batch(vec![first, second]));
+        risk.execute(batch(vec![first.clone(), second.clone()]));
         assert_eq!(execution.get_messages().len(), 4);
         let denied = events.get_messages();
         assert_eq!(denied.len(), 15);
@@ -7180,6 +7181,38 @@ pub(crate) mod tests {
                     .contains("Execution streams not ready")
             );
         }
+
+        cache.borrow_mut().set_execution_stream_check(client, None);
+
+        for cmd in [&mut first, &mut second] {
+            cmd.command_id = UUID4::new();
+            let mut marker = OrderPendingUpdate::new(
+                cmd.trader_id,
+                cmd.strategy_id,
+                cmd.instrument_id,
+                cmd.client_order_id,
+                Some(account),
+                UUID4::new(),
+                cmd.ts_init,
+                cmd.ts_init,
+                false,
+                cmd.venue_order_id,
+            );
+            marker.causation_id = Some(cmd.command_id);
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::PendingUpdate(marker))
+                .unwrap();
+        }
+        // Neither another request for the same order nor a subset can
+        // claim the reservations of the pending batch.
+        let mut unrelated = second.clone();
+        unrelated.command_id = UUID4::new();
+        risk.execute(batch(vec![first.clone(), unrelated]));
+        risk.execute(TradingCommand::ModifyOrder(first.clone()));
+        assert_eq!(execution.get_messages().len(), 4);
+        risk.execute(batch(vec![first, second]));
+        assert_eq!(execution.get_messages().len(), 5);
     }
 
     #[rstest::rstest]
@@ -7363,6 +7396,24 @@ pub(crate) mod tests {
             let prepare = |command: &ModifyOrder| {
                 original.prepare_replacement(command, &native, &verified, &terms, at.into(), 10)
             };
+            let mut unrelated = cmd.clone();
+            unrelated.command_id = UUID4::new();
+            assert!(prepare(&unrelated).is_err());
+            let mut concurrent = native.clone();
+            let mut marker = pending;
+            marker.event_id = UUID4::new();
+            marker.causation_id = Some(unrelated.command_id);
+            concurrent
+                .apply(OrderEventAny::PendingUpdate(marker))
+                .unwrap();
+
+            for change in [&cmd, &unrelated] {
+                assert!(
+                    original
+                        .prepare_replacement(change, &concurrent, &verified, &terms, at.into(), 10)
+                        .is_err()
+                );
+            }
             let mut bad = cmd.clone();
             bad.quantity = Some(if bond {
                 Quantity::from("1.5")

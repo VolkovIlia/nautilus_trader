@@ -76,6 +76,10 @@ impl Snapshot {
         let native = cache
             .account(&account)
             .context("native class account missing")?;
+        anyhow::ensure!(
+            !cache.has_orders_inflight(None, None, None, Some(&account), None),
+            "unresolved class submission peer"
+        );
         let mut peers = Vec::new();
 
         for peer in cache.orders_open_refs(None, None, None, Some(&account), None) {
@@ -3641,6 +3645,46 @@ mod tests {
             .submit_reported_bond(&command, adapter.id, adapter.account, economics)
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::same_account(true)]
+    #[case::other_account(false)]
+    fn reported_bond_submission_checks_inflight_peers(#[case] same_account: bool) {
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (_dir, adapter, cache, list, _) =
+            fixture(true, OrderSide::Buy, Money::from("5000 RUB"));
+        let mut commands = adapter.list_commands(&list).unwrap();
+        let command = commands.remove(0);
+        let peer = cache
+            .borrow()
+            .try_order_owned(&commands[0].client_order_id)
+            .unwrap();
+        let account = if same_account {
+            adapter.account
+        } else {
+            AccountId::from("TBANK_SANDBOX-other")
+        };
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(&peer, account))
+            .unwrap();
+        let snapshot = Snapshot::capture(&cache.borrow(), adapter.id, adapter.account, &command);
+        assert_eq!(snapshot.is_err(), same_account);
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let economics = adapter.reported_bond_order_economics(&command).unwrap();
+        let result = risk.submit_reported_bond(&command, adapter.id, adapter.account, economics);
+        if same_account {
+            assert!(result.unwrap_err().to_string().contains("unresolved peer"));
+        } else {
+            result.unwrap();
+        }
     }
 
     #[rstest::rstest]

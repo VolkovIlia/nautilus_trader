@@ -242,6 +242,14 @@ impl OrderAny {
         self.core().has_pending_command(kind, command_id)
     }
 
+    /// Returns whether this command is the only unresolved request on the order.
+    /// A legacy request without an identifier also prevents exclusive ownership.
+    #[must_use]
+    pub fn has_only_pending_command(&self, kind: OrderStatus, command_id: UUID4) -> bool {
+        self.status() == kind
+            && self.core().pending_commands.as_slice() == [(kind, Some(command_id))]
+    }
+
     /// Assigns the order to the list identified by `id`.
     ///
     /// # Panics

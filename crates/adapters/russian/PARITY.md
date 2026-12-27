@@ -1962,6 +1962,14 @@ submission must match the initialized order in the native cache. After local
 emulation it must match the transformed order at release. Cancellation
 and reconciliation remain available after maturity.
 
+An unresolved submission, modification or cancellation on the same account
+blocks a new broker-reported bond order or list. A replacement can proceed
+with its own pending updates when each target has only the matching command.
+A partial batch cannot reuse another target's reservation. The T-Bank cash
+and class clients check the account again before scheduling a replacement.
+The class client also checks the remaining commands after each confirmed
+change. An order on another account does not block this check.
+
 For one issue, use `self.portfolio.bond_mark_values(account_id, instrument_id)`
 in Python or `Portfolio::bond_mark_values_for_instrument` in Rust. This reads
 the same account observation, without requesting a new broker price. The

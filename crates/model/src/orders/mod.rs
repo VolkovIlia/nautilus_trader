@@ -5301,6 +5301,9 @@ mod tests {
             OrderStatus::PendingUpdate
         };
 
+        assert!(!order.has_only_pending_command(OrderStatus::PendingUpdate, first));
+        assert!(!order.has_only_pending_command(second_kind, second));
+
         let deny_first = OrderEventAny::ModifyDenied(
             OrderModifyDeniedSpec::builder().causation_id(first).build(),
         );
@@ -5363,6 +5366,9 @@ mod tests {
             restored.has_pending_cancel_command(),
             order.has_pending_cancel_command()
         );
+        let remaining_id = if first_denied_first { second } else { first };
+        assert!(order.has_only_pending_command(remaining_status, remaining_id));
+        assert!(restored.has_only_pending_command(remaining_status, remaining_id));
         restored.apply(second_event.clone()).unwrap();
         order.apply(second_event).unwrap();
 

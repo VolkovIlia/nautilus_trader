@@ -52,6 +52,7 @@ impl TBankReconciliationClient {
             self.interrupted_releases
                 .try_borrow()?
                 .require_clear(&cache, self.account)?;
+            validate_modify_inventory(&cache, self.account, &commands)?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
             anyhow::ensure!(
                 order.trader_id() == cmd.trader_id
@@ -490,9 +491,7 @@ fn verify_member(cmd: &ModifyOrder, order: &OrderAny) -> anyhow::Result<()> {
             && order.trader_id() == cmd.trader_id
             && cmd.venue_order_id.is_some()
             && order.venue_order_id() == cmd.venue_order_id
-            && order.is_pending_update()
-            && order.has_pending_command(OrderStatus::PendingUpdate, cmd.command_id)
-            && !order.has_pending_cancel_command()
+            && order.has_only_pending_command(OrderStatus::PendingUpdate, cmd.command_id)
             && order.filled_qty().is_zero()
             && !order.is_reduce_only()
             && order.exec_algorithm_id().is_none()
@@ -577,6 +576,16 @@ mod tests {
             assert!(verify_member(&invalid, order).is_err());
             commands.push(cmd);
         }
+        let account = pair.snapshots[0].1.account_id().unwrap();
+        let mut cache = Cache::default();
+        for (_, order) in &pair.snapshots {
+            cache.add_order(order.clone(), None, client, false).unwrap();
+        }
+        validate_modify_inventory(&cache, account, &commands).unwrap();
+        assert!(validate_modify_inventory(&cache, account, &commands[..1]).is_err());
+        let mut unrelated = commands.clone();
+        unrelated[0].command_id = UUID4::new();
+        assert!(validate_modify_inventory(&cache, account, &unrelated).is_err());
         let first = &commands[0];
         let mut batch = BatchModifyOrders::new(
             first.trader_id,

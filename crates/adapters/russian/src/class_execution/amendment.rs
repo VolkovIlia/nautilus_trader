@@ -36,9 +36,7 @@ impl Snapshot {
                     && order.venue_order_id().is_some()
                     && order.venue_order_id() == cmd.venue_order_id
                     && order.filled_qty().is_zero()
-                    && !order.has_pending_cancel_command()
-                    && order.is_pending_update()
-                    && order.has_pending_command(OrderStatus::PendingUpdate, cmd.command_id),
+                    && order.has_only_pending_command(OrderStatus::PendingUpdate, cmd.command_id),
                 "class modification differs from pending native request"
             );
 
@@ -57,6 +55,8 @@ impl Snapshot {
             }
             group.push(order);
         }
+
+        crate::execution_client::validate_modify_inventory(cache, account, commands)?;
 
         for peer in cache.orders_open_refs(None, None, None, Some(&account), None) {
             let id = peer.client_order_id();
@@ -1129,5 +1129,21 @@ mod tests {
         assert_eq!(revised.request_id(), second.command_id);
         assert_eq!(revised.lots(), lots);
         assert_eq!(next.group[1].venue_order_id(), update.venue_order_id);
+
+        let mut peer = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .client_order_id(ClientOrderId::from("unconfirmed"))
+            .side(side)
+            .quantity(Quantity::from(1))
+            .price(Price::from("100.00"))
+            .time_in_force(TimeInForce::Day)
+            .build();
+        peer.apply(TestOrderEventStubs::submitted(&peer, account))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(peer, None, Some(client), false)
+            .unwrap();
+        assert!(Snapshot::capture(&cache.borrow(), client, account, &commands[1..]).is_err());
     }
 }

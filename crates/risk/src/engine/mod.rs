@@ -1162,6 +1162,19 @@ impl RiskEngine {
         Ok(value)
     }
 
+    fn bond_cash_available(free: Money) -> anyhow::Result<ExactMoney> {
+        let mut nanos = free.as_decimal();
+        nanos.rescale(9);
+        anyhow::ensure!(
+            nanos.scale() == 9 && nanos == free.as_decimal(),
+            "inexact reported bond wallet"
+        );
+        Ok(ExactMoney {
+            currency: free.currency,
+            amount_nanos: nanos.mantissa(),
+        })
+    }
+
     fn check_reported_bonds(
         &self,
         instrument_id: InstrumentId,
@@ -1197,6 +1210,14 @@ impl RiskEngine {
         let balance = account
             .balance(Some(currency))
             .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?;
+        // Submitted peers can consume either cash or securities before their
+        // reservations appear in the broker wallet.
+        let mut inflight =
+            cache.iter_client_order_ids_inflight(None, None, None, Some(&account_id));
+        anyhow::ensure!(
+            inflight.all(|id| replacing && orders.iter().any(|entry| entry.0 == id)),
+            "unresolved peer on reported bond account"
+        );
         // Only a sole working order can reuse its own block.
         let working = cache.orders_open_refs(None, None, None, Some(&account_id), None);
         let free = if replacing
@@ -1209,21 +1230,14 @@ impl RiskEngine {
         } else {
             balance.free
         };
-        let mut nanos = free.as_decimal();
-        nanos.rescale(9);
-        anyhow::ensure!(
-            nanos.scale() == 9 && nanos == free.as_decimal(),
-            "inexact reported bond wallet"
-        );
-        let mut cash = ExactMoney {
-            currency,
-            amount_nanos: nanos.mantissa(),
-        };
+        let mut cash = Self::bond_cash_available(free)?;
         let mut title: Decimal = cache
             .positions_open(None, Some(&instrument_id), None, Some(&account_id), None)
             .iter()
-            .map(|position| position.signed_qty)
-            .sum();
+            .try_fold(Decimal::ZERO, |total, position| {
+                total.checked_add(position.signed_qty)
+            })
+            .context("bond position quantity overflow")?;
 
         for peer in working {
             if peer.instrument_id() == instrument_id
@@ -1330,10 +1344,11 @@ impl RiskEngine {
                     && order.order_type() == OrderType::Limit
                     && order.time_in_force() == TimeInForce::Day
                     && order.filled_qty().is_zero()
-                    && matches!(
-                        order.status(),
-                        OrderStatus::Accepted | OrderStatus::PendingUpdate
-                    )
+                    && (order.status() == OrderStatus::Accepted
+                        || order.has_only_pending_command(
+                            OrderStatus::PendingUpdate,
+                            command.command_id
+                        ))
                     && command.trigger_price.is_none()
                     && command.params.is_none(),
                 "invalid reported bond replacement target"
