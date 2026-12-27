@@ -665,6 +665,14 @@ and maturity is exclusive. Recovery and cancellation of retained orders
 remain independent of this lifetime check. The funded order preview also
 compares accrued interest before and after the broker price request.
 
+For a covered production bond sale, the execution client checks the broker's
+estimate of net proceeds against the clean amount plus total accrued interest
+less commission. Each replacement needs its own estimate, even when reducing
+the quantity. After waiting for an order slot, the client verifies that the
+estimate still matches the request and current accrued interest before it
+records the intent. Estimated proceeds do not increase buying power.
+Cancellation does not require an estimate.
+
 The history cut stores verified coupon postings separately from trades.
 The running node checks for coupon credits and refreshes the reported cash
 balance after verifying the operation history. A calendar entry supplies

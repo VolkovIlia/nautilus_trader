@@ -22,14 +22,19 @@ use std::{
 };
 
 use anyhow::Context;
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_live::task::TaskGroup;
-use nautilus_model::{financial::TermsBook, identifiers::InstrumentId, types::Currency};
+use nautilus_model::{
+    enums::OrderSide,
+    financial::TermsBook,
+    identifiers::InstrumentId,
+    types::{Currency, Money},
+};
 use rust_decimal::Decimal;
 
 use crate::{
     orders::{BrokerOrderObservation, PreparedOrder},
-    production_cash::ProductionOrderPreview,
+    production_cash::{ProductionOrderPreview, verify_cash_price},
     provider::{InstrumentFamily, VerifiedInstrument},
     tbank::TBankClient,
 };
@@ -209,21 +214,84 @@ impl BondReferences {
     }
 }
 
+// A sale is covered by title. Its indicative proceeds must never enter
+// the purchase budget or finance another order.
+#[derive(Debug)]
+pub(crate) struct BondSaleQuote {
+    request: UUID4,
+    instrument: InstrumentId,
+    prepared_at: UnixNanos,
+    clean_limit: i128,
+    lots: i64,
+    accrued: Money,
+}
+
+impl BondSaleQuote {
+    pub(crate) fn checked(
+        order: &PreparedOrder,
+        response: serde_json::Value,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            order.side() == OrderSide::Sell && order.production_bond_nominal().is_some(),
+            "expected a production bond sale"
+        );
+        let price = verify_cash_price(order, response)?;
+        Ok(Self {
+            request: order.request_id(),
+            instrument: order.instrument(),
+            prepared_at: order.prepared_at(),
+            clean_limit: order.cash_price_nanos()?.context("missing sale limit")?,
+            lots: price.lots,
+            accrued: price
+                .accrued_interest
+                .context("missing quoted accrued interest")?,
+        })
+    }
+
+    pub(crate) fn verify(
+        &self,
+        order: &PreparedOrder,
+        references: &BondReferences,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            order.side() == OrderSide::Sell
+                && order.request_id() == self.request
+                && order.instrument() == self.instrument
+                && order.prepared_at() == self.prepared_at
+                && order.cash_price_nanos()? == Some(self.clean_limit),
+            "bond sale quote belongs to another request"
+        );
+        let reference = references.for_order(self.instrument, at, Some(self.prepared_at))?;
+        verify_quoted_interest(&reference, order, self.lots, self.accrued)
+    }
+}
+
 pub(crate) fn verify_accrued(
     instrument: &VerifiedInstrument,
     order: &PreparedOrder,
     quote: &ProductionOrderPreview,
 ) -> anyhow::Result<()> {
-    let accrued = instrument.bond_accrued()?;
     let quoted = quote
         .accrued_interest
         .context("missing quoted accrued interest")?;
+    verify_quoted_interest(instrument, order, quote.lots, quoted)
+}
+
+fn verify_quoted_interest(
+    instrument: &VerifiedInstrument,
+    order: &PreparedOrder,
+    lots: i64,
+    quoted: Money,
+) -> anyhow::Result<()> {
+    let accrued = instrument.bond_accrued()?;
     anyhow::ensure!(
         order.matches_listing(instrument)
+            && order.terms_id() == instrument.terms_id
             && order.production_bond_nominal() == Some(instrument.production_bond_nominal()?)
             && accrued >= Decimal::ZERO
             && quoted.currency == Currency::RUB()
-            && quote.lots == order.lots()
+            && lots == order.lots()
             && quoted.as_decimal()
                 == accrued
                     .checked_mul(Decimal::from(order.native_units(order.lots())?))
@@ -238,6 +306,90 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn bond_sale_quote_is_bound_to_revision_and_live_interest() {
+        use nautilus_model::identifiers::ClientOrderId;
+
+        let references = BondReferences {
+            rows: Arc::default(),
+            max_age_ns: 10,
+        };
+        let (mut issue, terms) = crate::orders::tests::bond_fixture();
+        let row = &mut issue.source["instrument"];
+        row["indexedNominalFlag"] = json!(false);
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["maturityDate"] = json!("1970-01-01T00:00:00.000000100Z");
+        references.update(&issue, issue.clone()).unwrap();
+        let prepare = |id, side, quantity: i64, price: i64, at: u64| {
+            PreparedOrder::prepare(
+                "account",
+                id,
+                ClientOrderId::from("BOND-SELL"),
+                &issue,
+                &terms,
+                side,
+                crate::orders::OrderInstruction::LimitDay,
+                Decimal::from(quantity),
+                Some(Decimal::from(price)),
+                at.into(),
+                10,
+            )
+            .unwrap()
+            .with_production_bond_nominal(Decimal::from(1000))
+            .unwrap()
+        };
+        let request = UUID4::new();
+        let original = prepare(request, OrderSide::Sell, 3, 90, 11);
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string(),"nano":0});
+        let response = |lots: i64, principal: i64, accrued: i64, net: i64| {
+            json!({
+                "lotsRequested":lots.to_string(), "initialOrderAmount":rub(principal),
+                "executedCommission":rub(1), "totalOrderAmount":rub(net),
+                "extraBond":{"aciValue":rub(accrued)}
+            })
+        };
+        let value = response(3, 2700, 6, 2705);
+        let quote = BondSaleQuote::checked(&original, value).unwrap();
+        quote.verify(&original, &references, 12.into()).unwrap();
+        assert!(quote.verify(&original, &references, 21.into()).is_err());
+        let revised = prepare(UUID4::new(), OrderSide::Sell, 2, 91, 13);
+        revised.validate_replacement(&original).unwrap();
+        assert!(quote.verify(&revised, &references, 14.into()).is_err());
+
+        for other in [
+            prepare(UUID4::new(), OrderSide::Sell, 3, 90, 11),
+            prepare(request, OrderSide::Sell, 2, 90, 11),
+            prepare(request, OrderSide::Sell, 3, 91, 11),
+            prepare(request, OrderSide::Sell, 3, 90, 12),
+            prepare(request, OrderSide::Buy, 3, 90, 11),
+        ] {
+            assert!(quote.verify(&other, &references, 14.into()).is_err());
+        }
+
+        for wrong in [
+            response(2, 2700, 6, 2705),
+            response(3, 2701, 6, 2706),
+            response(3, 2700, 6, 2707),
+        ] {
+            assert!(BondSaleQuote::checked(&original, wrong).is_err());
+        }
+        let wrong = BondSaleQuote::checked(&original, response(3, 2700, 2, 2701)).unwrap();
+        assert!(wrong.verify(&original, &references, 14.into()).is_err());
+        let replacement = BondSaleQuote::checked(&revised, response(2, 1820, 4, 1823)).unwrap();
+        replacement
+            .verify(&revised, &references, 14.into())
+            .unwrap();
+        let mut reset = issue.clone();
+        reset.observed_at = 15.into();
+        reset.source["instrument"]["aciValue"]["units"] = json!("0");
+        references.update(&issue, reset).unwrap();
+        assert!(
+            replacement
+                .verify(&revised, &references, 16.into())
+                .is_err()
+        );
+    }
 
     #[rstest::rstest]
     fn bond_admission_requires_a_continuous_reference_and_live_issue() {

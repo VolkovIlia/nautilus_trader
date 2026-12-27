@@ -32,7 +32,7 @@ use crate::{
     execution_client::DeliveryPolicy,
     order_journal::{FinancialSource, OrderJournal},
     orders::{BrokerFillStage, BrokerOrderObservation, PreparedOrder},
-    production_bonds::BondReferences,
+    production_bonds::{BondReferences, BondSaleQuote},
     production_cash::ProductionOrderPreview,
     production_risk::{DerivativeAdmission, DerivativeFunding, PurchaseBudget, PurchaseCost},
     tbank::{Environment, OrderRequest, OrderSlot, TBankClient},
@@ -203,15 +203,36 @@ pub(crate) enum SubmissionRisk<'a> {
 pub(crate) struct DispatchSlot {
     slot: OrderSlot,
     command: Option<(UnixNanos, u64)>,
+    bond_sale: Option<Box<BondSaleQuote>>,
 }
 
 impl DispatchSlot {
-    fn verify(self, client: &TBankClient, at: UnixNanos) -> anyhow::Result<OrderSlot> {
-        self.slot.verify(client)?;
+    fn verify(
+        self,
+        owner: &SandboxOrderClient,
+        order: &PreparedOrder,
+        at: UnixNanos,
+    ) -> anyhow::Result<OrderSlot> {
+        use crate::production_risk::AdmissionDenied;
+
+        self.slot.verify(&owner.client)?;
 
         if let Some((start, age)) = self.command {
-            crate::orders::command_time_left(start, at, age)
-                .context(crate::production_risk::AdmissionDenied::Stale)?;
+            crate::orders::command_time_left(start, at, age).context(AdmissionDenied::Stale)?;
+        }
+
+        if owner.requires_bond_sale_quote(order) {
+            let quote = self.bond_sale.context(AdmissionDenied::Risk)?;
+            let references = owner.bonds.as_ref().context(AdmissionDenied::Risk)?;
+            anyhow::ensure!(
+                owner.journal.account() == order.account(),
+                AdmissionDenied::Risk
+            );
+            quote
+                .verify(order, references, at)
+                .context(AdmissionDenied::Risk)?;
+        } else {
+            anyhow::ensure!(self.bond_sale.is_none(), AdmissionDenied::Risk);
         }
         Ok(self.slot)
     }
@@ -3030,6 +3051,12 @@ impl SandboxOrderClient {
         Ok(())
     }
 
+    fn requires_bond_sale_quote(&self, order: &PreparedOrder) -> bool {
+        self.environment() == Environment::Production
+            && order.production_bond_nominal().is_some()
+            && order.side() == OrderSide::Sell
+    }
+
     pub(crate) async fn reserve_dispatch(
         &self,
         order: &PreparedOrder,
@@ -3050,12 +3077,33 @@ impl SandboxOrderClient {
                 None => Ok(wait),
             }
         };
+        // Quote both an initial sale and every replacement before reserving
+        // the execution lane. Recheck the reference after pacing, before journaling.
+        let bond_sale = if self.requires_bond_sale_quote(order) {
+            anyhow::ensure!(
+                self.risk.is_some() && self.journal.account() == order.account(),
+                AdmissionDenied::Risk
+            );
+            let response =
+                tokio::time::timeout(remaining(now())?, self.client.cash_price_response(order))
+                    .await
+                    .context(AdmissionDenied::Stale)??;
+            Some(Box::new(
+                BondSaleQuote::checked(order, response).context(AdmissionDenied::Risk)?,
+            ))
+        } else {
+            None
+        };
         let slot = tokio::time::timeout(remaining(now())?, self.client.reserve_order())
             .await
             .context(AdmissionDenied::Stale)?;
         // A new publication may supersede an otherwise unexpired version.
         remaining(now())?;
-        Ok(DispatchSlot { slot, command })
+        Ok(DispatchSlot {
+            slot,
+            command,
+            bond_sale,
+        })
     }
 
     // The callback may dispatch a native Submitted event only after durable
@@ -3079,7 +3127,7 @@ impl SandboxOrderClient {
             }
         };
         let at = now();
-        let slot = slot.verify(&self.client, at)?;
+        let slot = slot.verify(self, &order, at)?;
         order
             .dispatch_time_left(at, max_age_ns, self.class_terms.as_deref())
             .context(crate::production_risk::AdmissionDenied::Stale)?;
@@ -3648,7 +3696,7 @@ impl SandboxOrderClient {
     ) -> anyhow::Result<UUID4> {
         self.apply_short_consent(&revised, &mut body)?;
         let at = now();
-        let slot = slot.verify(&self.client, at)?;
+        let slot = slot.verify(self, &revised, at)?;
         self.admit_replacement(target, revised, reduction, funding, at)?;
         // The reply can be lost after the mutation. Recovery reads both retained
         // identities and never repeats this RPC.
@@ -6838,6 +6886,86 @@ mod tests {
             .unwrap()
             .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn missing_bond_sale_quote_blocks_submit_and_replace_before_journaling() {
+        use crate::production_risk::AdmissionDenied;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("bond.journal");
+        let (mut verified, terms) = crate::orders::tests::bond_fixture();
+        let instrument = terms.instrument;
+        drop(OrderJournal::create_scoped(&path, "account", Some(instrument)).unwrap());
+        let mut owner = SandboxOrderClient::reopen_production(
+            &path,
+            "account",
+            "fixture".into(),
+            1,
+            instrument,
+            None,
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let at = now();
+        verified.observed_at = at;
+        let age = 30_000_000_000;
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("SALE"),
+            &verified,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            3.into(),
+            Some(90.into()),
+            at,
+            age,
+        )
+        .unwrap()
+        .with_production_bond_nominal(1000.into())
+        .unwrap();
+        assert!(owner.requires_bond_sale_quote(&order));
+        assert!(
+            owner
+                .reserve_dispatch(&order, age, None, None)
+                .await
+                .is_err()
+        );
+        let slot = DispatchSlot {
+            slot: owner.client.reserve_order().await,
+            command: None,
+            bond_sale: None,
+        };
+        let err = owner
+            .submit_after_admission(order.clone(), age, Some(slot), None, || {
+                panic!("unquoted sale reached publication")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<AdmissionDenied>(),
+            Some(AdmissionDenied::Risk)
+        ));
+        let slot = DispatchSlot {
+            slot: owner.client.reserve_order().await,
+            command: None,
+            bond_sale: None,
+        };
+        let err = owner
+            .dispatch_replacement(UUID4::new(), order, serde_json::json!({}), None, slot, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<AdmissionDenied>(),
+            Some(AdmissionDenied::Risk)
+        ));
+        assert!(owner.journal().requests().is_empty());
+        drop(owner);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let journal = OrderJournal::reopen_scoped(&path, "account", Some(instrument)).unwrap();
+        assert!(journal.requests().is_empty());
     }
 
     #[tokio::test]
