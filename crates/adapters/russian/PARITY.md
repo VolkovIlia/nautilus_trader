@@ -2839,6 +2839,15 @@ stream immediately. All book consumers sharing the client have one such
 retry per five seconds. The retry still counts against the same three attempts.
 Stale or malformed images and larger regressions retain normal delays.
 
+A locked or crossed book closes the current RPC without publishing the
+image. For this failure, an acknowledged snapshot timeout or a failed
+idle check, the book supervisor checks the instrument's trading status.
+During a confirmed auction or exchange pause it polls every 30 seconds
+without consuming reconnect attempts. It then requires a new subscription
+acknowledgement and a valid snapshot. Other failures, including a failed
+status lookup, retain bounded retries. Candle subscriptions keep their
+own pause policy. One-shot requests still reject locked or crossed books.
+
 Across reconnects, idle checks compare against the last stream image.
 A repeated two-sided quote with the same exchange time, prices and sizes
 does not trigger another strategy callback. Changed levels at the same

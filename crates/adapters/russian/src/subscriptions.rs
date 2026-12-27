@@ -37,7 +37,7 @@ use self::snapshot::{Kind, Observation};
 use crate::{
     BarMapping,
     grpc::{Interrupted, RegressedBook, SnapshotTimeout},
-    market::{MarketMapping, MarketSnapshot},
+    market::{CrossedBook, MarketMapping, MarketSnapshot},
     market_stream::{MarketObservation, ObservationTimeout, Selection, interval},
     tbank::TBankClient,
 };
@@ -800,7 +800,7 @@ async fn candle_pause(
         return Ok(false);
     }
     let market = MarketMapping::from_bar(*mapping, uid)?;
-    wait_for_exchange(client, &market).await
+    wait_for_exchange(client, &market, PausePolicy::Candles).await
 }
 
 async fn run_trade_batch(
@@ -1367,13 +1367,30 @@ fn publish_snapshot(
     true
 }
 
-async fn wait_for_exchange(client: &TBankClient, mapping: &MarketMapping) -> anyhow::Result<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PausePolicy {
+    Candles,
+    Book,
+}
+
+impl PausePolicy {
+    fn paused(self, status: &str) -> bool {
+        exchange_paused(status)
+            || (self == Self::Book && exchange_action(status) == MarketStatusAction::Cross)
+    }
+}
+
+async fn wait_for_exchange(
+    client: &TBankClient,
+    mapping: &MarketMapping,
+    policy: PausePolicy,
+) -> anyhow::Result<bool> {
     let mut paused = false;
 
     loop {
         let status = client.trading_status(mapping).await?;
 
-        if !exchange_paused(&status.source_status) {
+        if !policy.paused(&status.source_status) {
             return Ok(paused);
         }
 
@@ -1528,7 +1545,9 @@ async fn run(
                                 Err(e) => e.context("T-Bank idle book verification failed"),
                             }
                         }
-                        Err(e) if e.is::<SnapshotTimeout>() => e,
+                        // Do not publish auction crosses or spend the retry budget
+                        // while the broker confirms a non-continuous session.
+                        Err(e) if e.is::<SnapshotTimeout>() || e.is::<CrossedBook>() => e,
                         Err(e) => {
                             regression = e.downcast_ref::<RegressedBook>().map(|gap| gap.0);
                             log::warn!(
@@ -1553,7 +1572,7 @@ async fn run(
                     let result = tokio::select! {
                         biased;
                         () = cancel.cancelled() => return,
-                        result = wait_for_exchange(&client, &mapping) => result,
+                        result = wait_for_exchange(&client, &mapping, PausePolicy::Book) => result,
                     };
 
                     match result {
@@ -2407,6 +2426,33 @@ mod tests {
         assert!(state.admit(&snapshot(12), Consumer::Depth).unwrap());
         state.state = Readiness::Released;
         assert!(state.admit(&snapshot(13), Consumer::Depth).is_err());
+    }
+
+    #[rstest::rstest]
+    fn book_gap_waits_only_for_confirmed_auction_or_exchange_pause() {
+        for phase in [
+            "OPENING_AUCTION_PERIOD",
+            "CLOSING_AUCTION",
+            "DISCRETE_AUCTION",
+            "DARK_POOL_AUCTION",
+        ] {
+            let status = format!("SECURITY_TRADING_STATUS_{phase}");
+            assert!(PausePolicy::Book.paused(&status));
+            assert!(!PausePolicy::Candles.paused(&status));
+        }
+
+        for policy in [PausePolicy::Candles, PausePolicy::Book] {
+            assert!(policy.paused("SECURITY_TRADING_STATUS_BREAK_IN_TRADING"));
+            for phase in [
+                "NORMAL_TRADING",
+                "TRADING_AT_CLOSING_AUCTION_PRICE",
+                "OPENING_PERIOD",
+                "UNSPECIFIED",
+                "UNKNOWN",
+            ] {
+                assert!(!policy.paused(&format!("SECURITY_TRADING_STATUS_{phase}")));
+            }
+        }
     }
 
     #[rstest::rstest]

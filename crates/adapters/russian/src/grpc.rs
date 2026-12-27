@@ -761,6 +761,29 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(101)]
+    #[case(102)]
+    fn locked_or_crossed_book_requires_a_new_acknowledgement(#[case] bid: i64) {
+        let now = UnixNanos::from(11_000_000_000_u64);
+        let mut gate = Gate::new(mapping(), 1);
+        gate.accept(ack(), now).unwrap();
+        let mut image = book();
+        image.book.as_mut().unwrap().bids[0].price = Some(wire::Quotation {
+            units: bid,
+            nano: 0,
+        });
+        let error = gate.accept(image, now).unwrap_err();
+        assert!(error.is::<crate::market::CrossedBook>());
+        assert!(gate.failed && gate.identity.is_none());
+        assert!(gate.accept(book(), now).is_err());
+        assert!(gate.last_event.is_none());
+
+        let mut replacement = Gate::new(mapping(), 1);
+        replacement.accept(ack(), now).unwrap();
+        assert!(replacement.accept(book(), now).unwrap().is_some());
+    }
+
+    #[rstest::rstest]
     #[case("age")]
     #[case("quantity")]
     #[case("identity")]

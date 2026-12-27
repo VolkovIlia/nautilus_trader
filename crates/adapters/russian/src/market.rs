@@ -8,6 +8,7 @@ mod trades;
 
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Display,
     num::NonZeroU64,
 };
 
@@ -610,6 +611,15 @@ fn quote_batch(
         .collect()
 }
 
+#[derive(Debug)]
+pub(crate) struct CrossedBook;
+
+impl Display for CrossedBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("crossed or locked order book")
+    }
+}
+
 // Shared REST/gRPC snapshot boundary; provider sequence and order counts are absent.
 pub(crate) fn native_snapshot(
     mapping: &MarketMapping,
@@ -634,7 +644,7 @@ pub(crate) fn native_snapshot(
     );
     let quote = match (bids.first(), asks.first()) {
         (Some(bid), Some(ask)) => {
-            anyhow::ensure!(bid.price < ask.price, "crossed or locked order book");
+            anyhow::ensure!(bid.price < ask.price, CrossedBook);
             Some(QuoteTick::new_checked(
                 mapping.instrument,
                 bid.price,
