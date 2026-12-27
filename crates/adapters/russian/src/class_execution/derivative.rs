@@ -1772,7 +1772,7 @@ impl TBankProductionExecutionConfig {
         )
     }
 
-    /// Recover one locally admitted terminal futures or option execution with the node stopped.
+    /// Recover a local futures or option execution or a group of DAY purchases with the node stopped.
     /// Verifies the quiet account and retains the complete settlement before returning native fills.
     /// This method never sends an order.
     ///
@@ -1780,13 +1780,18 @@ impl TBankProductionExecutionConfig {
     /// Returns an error if history is incomplete or conflicting, orders are active or ownership is ambiguous.
     pub async fn recover_derivative_fills(&self) -> anyhow::Result<Vec<FillReport>> {
         let mut scope = self.derivative_scope()?;
-        let mut owner = self.contract_journal_owner()?;
-        let id = owner.journal().production_contract_request()?;
+        let mut owner = self.derivative_reconciliation_owner()?;
+        let requests = owner.journal().production_contract_requests()?;
         let (client, _) = owner.private_transport();
         tokio::time::timeout(
             Duration::from_nanos(self.max_age_ns),
             Box::pin(async {
                 scope.refresh_reconciliation_listings(&client).await?;
+                let [id] = requests[..] else {
+                    return scope
+                        .recover_contract_group(&client, &mut owner, &requests)
+                        .await;
+                };
                 let order = owner
                     .journal()
                     .order(id)

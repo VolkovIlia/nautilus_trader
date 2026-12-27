@@ -5657,9 +5657,15 @@ native order status. An IOC cannot become a resting order.
 With the node stopped, call `recover_derivative_fills()` on
 `TBankProductionExecutionConfig` in Rust or
 `TBankProductionExecutionClientConfig` in Python to reconcile a single
-locally admitted contract on a quiet account. Recovery requires one new
-terminal order with complete execution stages, matching limit and time
-in force, stable operations and reconciled cash, positions and collateral.
+locally admitted contract or a group of DAY purchases on a quiet account.
+For a group, recovery uses the live client's group reconciliation, requires
+the original account opening date and compares two inventory snapshots.
+Both active order lists must be empty and every request must be terminal.
+Orders without trades require separate broker confirmation and produce no
+fills. The result contains only local trades in ledger order, with final
+commissions. For a single contract recovery requires a new terminal trade.
+Both paths verify execution stages, limit, time in force, stable operations,
+cash, positions and collateral.
 A partial execution requires confirmation of cancellation of the remainder.
 An order state alone cannot establish settlement.
 

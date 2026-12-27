@@ -6454,7 +6454,7 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
-    /// Reconcile one locally submitted production contract on a quiet account with the node stopped.
+    /// Reconcile a local production contract or a group of DAY purchases on a quiet account with the node stopped.
     /// Retains verified trades and fees in the journal. Never submits an order.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
     fn recover_derivative_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {

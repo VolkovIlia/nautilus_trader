@@ -433,6 +433,34 @@ impl ClassCut {
         self.opening_info.is_some()
     }
 
+    fn verify_quiet_inventory(
+        &self,
+        before: &AccountObservation,
+        now: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<()> {
+        before.verify_convergence(
+            self.production_inventory
+                .as_ref()
+                .context("missing production inventory")?,
+            now,
+            max_age_ns,
+            max_age_ns,
+        )
+    }
+
+    fn settled_contract_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+        anyhow::ensure!(
+            !self.orders.is_empty() && self.orders.iter().all(|row| row.order_status.is_closed()),
+            "active orders prevent contract settlement"
+        );
+        self.facts
+            .iter()
+            .cloned()
+            .map(ExecutionFillFact::into_final_report)
+            .collect()
+    }
+
     // The full broker ledger initially labels every fill as opening inventory.
     // Move only the verified local execution into the engine's replay batch.
     pub(crate) fn bind_local_contract(
@@ -1027,14 +1055,7 @@ impl ClassScope {
             .production_derivative_cut(client, owner.journal().account(), Some(&history), None)
             .await?;
         anyhow::ensure!(update.is_none(), "cash changed during opening verification");
-        inventory.verify_convergence(
-            cut.production_inventory
-                .as_ref()
-                .context("missing production inventory")?,
-            clock(),
-            self.max_age_ns,
-            self.max_age_ns,
-        )?;
+        cut.verify_quiet_inventory(&inventory, clock(), self.max_age_ns)?;
         cut.started_at = started_at;
         cut.require_fresh(clock(), self.max_age_ns)?;
         owner.journal().preserve_opening_time(&mut cut.opening);
@@ -1050,7 +1071,7 @@ impl ClassScope {
         let requests = owner.journal().production_contract_requests()?;
         if requests.len() > 1 {
             return self
-                .contract_group_cut(client, owner, account, &requests)
+                .contract_group_cut(client, owner, account, &requests, None)
                 .await;
         }
         let id = owner.journal().production_contract_request()?;
@@ -1097,6 +1118,42 @@ impl ClassScope {
         Ok(cut)
     }
 
+    pub(crate) async fn recover_contract_group(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+        requests: &[UUID4],
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let start = clock();
+        let account = owner.account_id()?;
+        let journal = owner.journal();
+        let opening = journal
+            .rest_spot_baseline()
+            .context("missing contract opening")?;
+        anyhow::ensure!(
+            client.environment() == Environment::Production
+                && self.is_derivative()
+                && requests.len() > 1
+                && requests == journal.production_contract_requests()?,
+            "expected production contract group"
+        );
+        owner.verify_no_stops().await?;
+        let access = client.account_access(journal.account()).await?;
+        anyhow::ensure!(
+            access.opened_at == Some(opening.opened_at),
+            "contract account opening changed"
+        );
+        let before = client
+            .account_observation(journal.account(), self.instruments())
+            .await?;
+        let mut cut = self
+            .contract_group_cut(client, owner, account, requests, Some(&before))
+            .await?;
+        cut.started_at = start;
+        cut.require_fresh(clock(), self.max_age_ns)?;
+        cut.settled_contract_fills()
+    }
+
     // Price each outstanding purchase against its own incremental risk
     // decision. An unchanged aggregate block cannot prove the split.
     async fn contract_group_cut(
@@ -1105,11 +1162,16 @@ impl ClassScope {
         owner: &mut SandboxOrderClient,
         account: AccountId,
         requests: &[UUID4],
+        quiet_inventory: Option<&AccountObservation>,
     ) -> anyhow::Result<ClassCut> {
         let start = clock();
         let active =
             crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
                 .await?;
+        anyhow::ensure!(
+            quiet_inventory.is_none() || active.is_empty(),
+            "active orders prevent contract settlement"
+        );
         let journal = owner.journal();
         let opening = journal
             .rest_spot_baseline()
@@ -1209,6 +1271,14 @@ impl ClassScope {
         let confirmed =
             crate::reconciliation::active_derivative_orders(client, journal, &self.book).await?;
         owner.verify_no_stops().await?;
+
+        if let Some(before) = quiet_inventory {
+            anyhow::ensure!(
+                confirmed.is_empty(),
+                "active orders during contract settlement"
+            );
+            cut.verify_quiet_inventory(before, clock(), self.max_age_ns)?;
+        }
         let final_rows = journal.contract_group_progress(&history, &confirmed, unfilled)?;
         anyhow::ensure!(
             progress
@@ -1959,6 +2029,39 @@ pub(super) mod tests {
             reserve.total -= 1;
             cut.bind_contract_group(journal, account, &requests, &reserve)
                 .unwrap();
+
+            if active.is_empty() {
+                let mut before = cut.production_inventory.as_deref().unwrap().clone();
+                let now = (at + 8).into();
+                assert!(
+                    cut.verify_quiet_inventory(&before, now, scope.max_age_ns)
+                        .is_err()
+                );
+                before.positions_window = window(0);
+                before.portfolio_window = window(2);
+                cut.verify_quiet_inventory(&before, now, scope.max_age_ns)
+                    .unwrap();
+                before.money[0].amount_nanos += 1;
+                assert!(
+                    cut.verify_quiet_inventory(&before, now, scope.max_age_ns)
+                        .is_err()
+                );
+                let recovered = cut.settled_contract_fills().unwrap();
+                assert_eq!(recovered.len(), count);
+                for (report, expected) in recovered.iter().zip(&cut.facts) {
+                    assert_eq!(fact(report), *expected);
+                    assert!(report.client_order_id.is_some());
+                }
+
+                if let Some(first) = cut.facts.first_mut() {
+                    let commission = first.commission;
+                    first.commission = FillCommission::Unknown;
+                    assert!(cut.settled_contract_fills().is_err());
+                    cut.facts[0].commission = commission;
+                }
+            } else {
+                assert!(cut.settled_contract_fills().is_err());
+            }
         } else if partial {
             let facts = reports::partial_contract_facts(account, journal.order(id).unwrap(), state)
                 .unwrap();
