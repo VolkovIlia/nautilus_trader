@@ -63,7 +63,7 @@ use crate::{
         validate_cancel_batch, validate_cancel_targets,
     },
     live_instruments,
-    order_journal::QueueKind,
+    order_journal::{LocalContracts, QueueKind},
     orders::{OrderInstruction, PreparedOrder},
     production_risk::DerivativeFunding,
     provider::{InstrumentFamily, VerifiedInstrument},
@@ -145,8 +145,7 @@ pub(crate) struct ClassExecutionClient {
     derivative_mode: DerivativeMode,
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
-    local_contract_recovery: bool,
-    local_contract_days: HashSet<InstrumentId>,
+    local_contracts: LocalContracts,
     delivery_enabled: bool,
     interrupted_releases: Rc<RefCell<crate::recovery::InterruptedReleases>>,
     admission: Arc<ClassGate>,
@@ -615,22 +614,7 @@ impl ClassExecutionClient {
         if derivative_recovery {
             scope.check_retained_derivative(owner.journal())?;
         }
-        let local_contract_recovery = matches!(mode, ClassMode::ProductionDerivative(_))
-            && !owner.journal().requests().is_empty();
-        let mut local_contract_days = HashSet::new();
-
-        if local_contract_recovery {
-            for id in owner.journal().production_contract_requests()? {
-                let order = owner
-                    .journal()
-                    .order(id)
-                    .context("missing local contract order")?;
-
-                if order.instruction() == OrderInstruction::LimitDay {
-                    local_contract_days.insert(order.instrument());
-                }
-            }
-        }
+        let local_contracts = owner.journal().local_contracts();
         let client = TBankClient::new(owner.environment(), rc.token.clone(), rc.timeout_secs)?;
         Ok(Self {
             id,
@@ -639,8 +623,7 @@ impl ClassExecutionClient {
             cache,
             node_clock,
             client,
-            local_contract_recovery,
-            local_contract_days,
+            local_contracts,
             admission_writer: owner.journal().admission_writer(),
             owner: Some(Arc::new(tokio::sync::Mutex::new(owner))),
             bond_reference: Arc::new(RwLock::new(verified.clone())),
@@ -690,8 +673,8 @@ impl ClassExecutionClient {
         instrument: InstrumentId,
         family: InstrumentFamily,
     ) -> bool {
-        if self.local_contract_recovery {
-            return self.local_contract_days.contains(&instrument)
+        if self.local_contracts.active() {
+            return self.local_contracts.has_day(instrument)
                 && self
                     .scope
                     .listing(instrument)
@@ -825,7 +808,8 @@ impl ClassExecutionClient {
 
     fn native_cut(&self, cut: &ClassCut, require_cash: bool) -> anyhow::Result<()> {
         let owner = self
-            .local_contract_recovery
+            .local_contracts
+            .active()
             .then(|| {
                 self.owner()?
                     .try_lock()
@@ -864,7 +848,7 @@ impl ClassExecutionClient {
 
     fn lifecycle_poll(&self, sender: EventSender<ExecutionEvent>) -> anyhow::Result<LifecyclePoll> {
         Ok(LifecyclePoll {
-            local_contract_recovery: self.local_contract_recovery,
+            local_contracts: self.local_contracts.clone(),
             cache: self.cache.clone(),
             owner: Arc::downgrade(self.owner()?),
             client: self.client.clone(),
@@ -1371,10 +1355,25 @@ fn verify_contract_applied(
     client: ClientId,
     account: AccountId,
     cut: &ClassCut,
+    reserving: bool,
 ) -> anyhow::Result<()> {
     let mut positions = HashMap::new();
 
-    for order in verify_contract_replay(cache, journal, trader, client, account, cut)? {
+    let replay = verify_contract_replay(cache, journal, trader, client, account, cut)?;
+    for (order, report) in replay.into_iter().zip(&cut.orders) {
+        if reserving && order.is_none() && report.order_status == OrderStatus::Accepted {
+            let id = report
+                .client_order_id
+                .context("missing reservation client")?;
+            anyhow::ensure!(
+                report.filled_qty.is_zero()
+                    && cache.try_order(&id)?.status() == OrderStatus::Submitted
+                    && cache.venue_order_id(&id).is_none()
+                    && cache.client_order_id(&report.venue_order_id).is_none(),
+                "invalid contract reservation before acceptance"
+            );
+            continue;
+        }
         let order = order.context("production contract replay incomplete")?;
         if matches!(
             order.status(),
@@ -1528,6 +1527,7 @@ fn verify_class_working_orders(
 #[derive(Clone, Copy)]
 enum InventoryCheck<'a> {
     LocalContract(&'a crate::order_journal::OrderJournal),
+    ContractReservation(&'a crate::order_journal::OrderJournal),
     Current,
     ObserverStartup(&'a [OrderStatusReport]),
     RetainedPurchases,
@@ -1763,8 +1763,18 @@ fn native_inventory(
             &cut.orders,
         )?;
     } else {
-        if let InventoryCheck::LocalContract(journal) = check {
-            verify_contract_applied(&cache, journal, trader, client, account, cut)?;
+        if let InventoryCheck::LocalContract(journal)
+        | InventoryCheck::ContractReservation(journal) = check
+        {
+            verify_contract_applied(
+                &cache,
+                journal,
+                trader,
+                client,
+                account,
+                cut,
+                matches!(check, InventoryCheck::ContractReservation(_)),
+            )?;
         } else if scope.is_derivative()
             && cut.production_inventory.is_some()
             && cut.orders.iter().any(|row| row.order_status.is_open())
@@ -1941,7 +1951,7 @@ type PendingLifecycleCut = (
 );
 
 struct LifecyclePoll {
-    local_contract_recovery: bool,
+    local_contracts: LocalContracts,
     cache: CacheView,
     owner: std::sync::Weak<tokio::sync::Mutex<SandboxOrderClient>>,
     client: TBankClient,
@@ -2051,7 +2061,7 @@ impl LifecyclePoll {
         };
         let observer = if self.client.environment() == Environment::Production
             && self.scope.is_derivative()
-            && !self.local_contract_recovery
+            && !self.local_contracts.active()
             && admission == ClassAdmission::Ready
         {
             let cache = self.cache.try_borrow()?;
@@ -2150,6 +2160,7 @@ impl LifecyclePoll {
         let cache = self.cache.try_borrow()?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready
+                && !self.local_contracts.active()
                 && *prior
                     == crate::provider::ReconciledDays::capture_owned(
                         &cache,
@@ -2214,52 +2225,21 @@ impl LifecyclePoll {
             "class admission changed"
         );
 
-        if self.local_contract_recovery {
-            let cache = self.cache.try_borrow()?;
-
-            let replay = verify_contract_replay(
-                &cache,
+        if self.local_contracts.active() {
+            match publish_contract_replay(
+                &self.cache,
+                &self.scope,
                 owner.journal(),
-                self.trader,
-                self.client_id,
-                self.account,
+                (self.trader, self.client_id, self.account),
                 cut,
-            )?;
-
-            for (report, applied) in cut.orders.iter().zip(replay) {
-                if applied.is_some() {
-                    continue;
+                &self.sender,
+            )? {
+                ContractReplay::Published => {
+                    self.next.set(0);
+                    return Ok(());
                 }
-                let id = report
-                    .client_order_id
-                    .context("missing working contract owner")?;
-                let cached = cache.try_order(&id)?;
-                anyhow::ensure!(
-                    report.order_status != OrderStatus::Accepted
-                        && matches!(
-                            cached.status(),
-                            OrderStatus::Accepted
-                                | OrderStatus::PartiallyFilled
-                                | OrderStatus::Filled
-                                | OrderStatus::Canceled
-                        ),
-                    "unexpected working contract transition"
-                );
-                // Publish only the validated prefix. A subsequent poll must
-                // observe both the trades and any fee finalizations.
-                publish_contract_progress(
-                    self.client_id,
-                    &cached,
-                    report.clone(),
-                    cut.facts
-                        .iter()
-                        .filter(|fact| fact.venue_order_id == report.venue_order_id)
-                        .cloned()
-                        .collect(),
-                    &self.sender,
-                )?;
-                self.next.set(0);
-                return Ok(());
+                ContractReplay::Waiting => return Ok(()),
+                ContractReplay::Applied => {}
             }
         }
         let accepted_at = if let ClassAdmission::Recovering(request) = admission {
@@ -2380,7 +2360,7 @@ impl LifecyclePoll {
             self.trader,
             self.client_id,
             cut,
-            if self.local_contract_recovery {
+            if self.local_contracts.active() {
                 InventoryCheck::LocalContract(owner.journal())
             } else if accepted_at.is_none() {
                 InventoryCheck::PendingDelivery
@@ -2918,7 +2898,7 @@ impl ExecutionClient for ClassExecutionClient {
         let working = self.retained_purchase_cut(&owner).await?;
         let baseline = owner.journal().rest_spot_baseline();
 
-        if self.local_contract_recovery {
+        if self.local_contracts.active() {
             let cache = self.cache.try_borrow()?;
             anyhow::ensure!(
                 cache.account(&self.account).is_some(),
@@ -3196,9 +3176,9 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
+        let mut owner = self.owner()?.lock().await;
 
-        if self.local_contract_recovery {
-            let mut owner = self.owner()?.lock().await;
+        if self.local_contracts.active() {
             let cut = self.cut_with_owner(&mut owner).await?;
             if let Some((execution, broker)) = owner.journal().opening_order(cmd)? {
                 let item = self.scope.listing(execution.instrument_id)?;
@@ -3220,7 +3200,6 @@ impl ExecutionClient for ClassExecutionClient {
         }
 
         if self.observes_production_derivative() {
-            let owner = self.owner()?.lock().await;
             if owner.journal().opening_order(cmd)?.is_none() {
                 let active = self
                     .query_observer_limits(&owner, Some(ObserverOrderQuery::Single(cmd)))
@@ -3253,7 +3232,7 @@ impl ExecutionClient for ClassExecutionClient {
                 .pop());
         }
         anyhow::ensure!(cmd.params.is_none(), "unsupported class report parameters");
-        let mut owner = self.owner()?.lock().await;
+
         if (self.client.environment() == Environment::Production
             || self.scope.verified.manifest.family == InstrumentFamily::Currency)
             && owner.journal().opening_order(cmd)?.is_some()
@@ -3284,9 +3263,10 @@ impl ExecutionClient for ClassExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
         self.check_report_scope(cmd.instrument_id)?;
-        if self.local_contract_recovery {
+        let mut owner = self.owner()?.lock().await;
+
+        if self.local_contracts.active() {
             reports::validate_order_query(cmd)?;
-            let mut owner = self.owner()?.lock().await;
             self.cut_with_owner(&mut owner).await?;
             return owner
                 .journal()
@@ -3298,7 +3278,6 @@ impl ExecutionClient for ClassExecutionClient {
                 reports::validate_order_query(cmd)?;
 
                 if self.observes_production_derivative() {
-                    let mut owner = self.owner()?.lock().await;
                     let mut active = self.observer_limit_reports(&owner).await?;
 
                     active.retain(|row| row.order_status != OrderStatus::Canceled);
@@ -3308,17 +3287,15 @@ impl ExecutionClient for ClassExecutionClient {
                     active.retain(|row| cmd.instrument_id.is_none_or(|id| row.instrument_id == id));
                     return Ok(active);
                 }
-                self.cut().await?;
+                self.cut_with_owner(&mut owner).await?;
                 return Ok(Vec::new());
             }
 
             if self.observes_production_derivative() {
-                let owner = self.owner()?.lock().await;
                 return self
                     .live_observer_reports(&owner, ObserverOrderQuery::Batch(cmd))
                     .await;
             }
-            let mut owner = self.owner()?.lock().await;
             self.cut_with_owner(&mut owner).await?;
             let mut result = owner.journal().retained_order_status_reports(cmd)?;
             result.extend(
@@ -3336,7 +3313,6 @@ impl ExecutionClient for ClassExecutionClient {
             });
             return Ok(result);
         }
-        let mut owner = self.owner()?.lock().await;
         let mut local = cmd.clone();
         let include_opening = if let Some(params) = local.params.take() {
             anyhow::ensure!(
@@ -3388,13 +3364,14 @@ impl ExecutionClient for ClassExecutionClient {
     ) -> anyhow::Result<Vec<FillReport>> {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_fill_query(&cmd, self.scope.instruments())?;
+        let mut owner = self.owner()?.lock().await;
         if self.observes_production_derivative()
-            && !self.local_contract_recovery
+            && !self.local_contracts.active()
             && !self.has_observer_orders()?
         {
-            return self.live_observer_fills(&cmd).await;
+            return self.live_observer_fills(&owner, &cmd).await;
         }
-        let mut cut = self.cut().await?;
+        let mut cut = self.cut_with_owner(&mut owner).await?;
         anyhow::ensure!(
             !self.observes_production_derivative() || cut.has_verified_opening(),
             "derivative fill history unavailable"
@@ -3411,11 +3388,15 @@ impl ExecutionClient for ClassExecutionClient {
         self.check_report_scope(cmd.instrument_id)?;
         reports::validate_position_query(cmd, self.scope.instruments())?;
 
-        if self.observes_production_derivative() && !self.local_contract_recovery {
-            return self.live_observer_positions(cmd).await;
+        let mut owner = self.owner()?.lock().await;
+        if self.observes_production_derivative() && !self.local_contracts.active() {
+            return self.live_observer_positions(&mut owner, cmd).await;
         }
-        self.scope
-            .position_reports(self.account, &self.cut().await?, cmd.instrument_id)
+        self.scope.position_reports(
+            self.account,
+            &self.cut_with_owner(&mut owner).await?,
+            cmd.instrument_id,
+        )
     }
 
     async fn generate_retained_execution_facts(
@@ -3448,7 +3429,7 @@ impl ExecutionClient for ClassExecutionClient {
         }
         let cache = self.cache.try_borrow()?;
 
-        if self.local_contract_recovery {
+        if self.local_contracts.active() {
             verify_contract_replay(
                 &cache,
                 owner.journal(),
@@ -3459,7 +3440,7 @@ impl ExecutionClient for ClassExecutionClient {
             )?;
         }
 
-        if !self.observes_production_derivative() || self.local_contract_recovery {
+        if !self.observes_production_derivative() || self.local_contracts.active() {
             owner.journal().verify_recovery_batch(
                 &cache,
                 self.id,
@@ -3475,7 +3456,7 @@ impl ExecutionClient for ClassExecutionClient {
             self.account,
             &cut.orders,
             &cut.facts,
-            (!self.observes_production_derivative() || self.local_contract_recovery)
+            (!self.observes_production_derivative() || self.local_contracts.active())
                 .then_some(owner.journal()),
         )?;
 
@@ -3562,7 +3543,7 @@ impl ExecutionClient for ClassExecutionClient {
             "class query cache identity mismatch"
         );
 
-        if self.observes_production_derivative() && !self.local_contract_recovery {
+        if self.observes_production_derivative() && !self.local_contracts.active() {
             self.check_report_scope(Some(cmd.instrument_id))?;
             anyhow::ensure!(
                 self.admission.state() == ClassAdmission::Ready
@@ -3584,6 +3565,36 @@ impl ExecutionClient for ClassExecutionClient {
             .iter()
             .any(|held| submission_covers_query(held, self.account, &cmd, &cached))
         {
+            return Ok(());
+        }
+
+        if self.local_contracts.active()
+            && matches!(
+                cached.status(),
+                OrderStatus::Initialized | OrderStatus::Submitted
+            )
+        {
+            // The async order probe has no cache view. Let the lifecycle
+            // callback verify inventory before publishing the reservation.
+            self.check_report_scope(Some(cmd.instrument_id))?;
+            let owner = self
+                .owner()?
+                .try_lock()
+                .context("contract order lane busy")?;
+            let journal = owner.journal();
+            let request = journal
+                .request_for_client(cmd.client_order_id)
+                .context("missing local contract request")?;
+            anyhow::ensure!(
+                cmd.venue_order_id.is_none()
+                    && journal.is_production_contract(request)
+                    && journal
+                        .submission_intent(request)?
+                        .retained_event(&cached)?
+                        .is_some(),
+                "invalid contract submission query"
+            );
+            self.requested_at.set(Some(clock()));
             return Ok(());
         }
         anyhow::ensure!(
@@ -3770,7 +3781,7 @@ impl ClassExecutionClient {
         commands: Vec<CancelOrder>,
         dispatch: Dispatch,
     ) -> anyhow::Result<()> {
-        if self.local_contract_recovery {
+        if self.local_contracts.active() {
             anyhow::ensure!(
                 self.admission.state() == ClassAdmission::Ready
                     && self.derivative_mode == DerivativeMode::CancelOnly,
@@ -5450,6 +5461,111 @@ fn publish_resting_order(
     send(sender, event)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ContractReplay {
+    Applied,
+    Published,
+    Waiting,
+}
+
+// The broker can accept or fill a purchase before the native event channel
+// delivers its submission. Validate the entire cut before replaying a single
+// transition, then wait for the execution engine to apply it.
+fn publish_contract_replay(
+    view: &CacheView,
+    scope: &ClassScope,
+    journal: &crate::order_journal::OrderJournal,
+    (trader, client, account): (TraderId, ClientId, AccountId),
+    cut: &ClassCut,
+    sender: &EventSender<ExecutionEvent>,
+) -> anyhow::Result<ContractReplay> {
+    let cache = view.try_borrow()?;
+    let replay = verify_contract_replay(&cache, journal, trader, client, account, cut)?;
+    let mut resting = None;
+    let mut waiting = false;
+
+    for (report, applied) in cut.orders.iter().zip(replay) {
+        if applied.is_some() {
+            continue;
+        }
+        let id = report.client_order_id.context("missing contract owner")?;
+        let cached = cache.try_order_owned(&id)?;
+        if cached.status() == OrderStatus::Initialized {
+            let submitted = crate::recovery::retained_submission(journal, &cached, report)?
+                .context("missing durable contract submission")?;
+            send(
+                sender,
+                ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
+            )?;
+            return Ok(ContractReplay::Published);
+        }
+
+        if cached.status() == OrderStatus::PendingCancel
+            && report.order_status.is_open()
+            && cached.filled_qty() == report.filled_qty
+        {
+            // An unchanged working order does not resolve a cancellation.
+            waiting = true;
+            continue;
+        }
+
+        if report.order_status == OrderStatus::Accepted {
+            anyhow::ensure!(
+                cached.status() == OrderStatus::Submitted,
+                "unexpected contract acceptance"
+            );
+            resting = Some(report);
+            continue;
+        }
+        anyhow::ensure!(
+            matches!(
+                cached.status(),
+                OrderStatus::Submitted
+                    | OrderStatus::Accepted
+                    | OrderStatus::PendingCancel
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::Filled
+                    | OrderStatus::Canceled
+            ),
+            "unexpected working contract transition"
+        );
+        let facts = cut
+            .facts
+            .iter()
+            .filter(|fact| fact.venue_order_id == report.venue_order_id)
+            .cloned()
+            .collect();
+        publish_contract_progress(client, &cached, report.clone(), facts, sender)?;
+        return Ok(ContractReplay::Published);
+    }
+    drop(cache);
+
+    if waiting {
+        return Ok(ContractReplay::Waiting);
+    }
+
+    if let Some(report) = resting {
+        let native = native_inventory(
+            view,
+            scope,
+            account,
+            trader,
+            client,
+            cut,
+            InventoryCheck::ContractReservation(journal),
+        )?;
+        anyhow::ensure!(
+            native
+                .last_event()
+                .is_some_and(|last| last.ts_event <= cut.at),
+            "stale contract reservation"
+        );
+        publish_resting_order(report, None, cut.account_state(account, scope), sender)?;
+        return Ok(ContractReplay::Published);
+    }
+    Ok(ContractReplay::Applied)
+}
+
 fn publish_contract_progress(
     id: ClientId,
     cached: &OrderAny,
@@ -5457,6 +5573,18 @@ fn publish_contract_progress(
     facts: Vec<ExecutionFillFact>,
     sender: &EventSender<ExecutionEvent>,
 ) -> anyhow::Result<()> {
+    if cached.status() == OrderStatus::PendingCancel
+        && report.order_status.is_open()
+        && crate::recovery::verify_unsettled_fact_prefix(
+            cached,
+            cached.trader_id(),
+            &report,
+            &facts,
+        )?
+    {
+        return Ok(());
+    }
+
     if report.order_status == OrderStatus::PartiallyFilled {
         crate::recovery::verify_active_fact_prefix(cached, cached.trader_id(), &report, &facts)?;
         return crate::execution_client::publish_partial(
@@ -8779,6 +8907,167 @@ pub(crate) mod tests {
         );
     }
 
+    fn check_contract_publication(
+        scope: &ClassScope,
+        journal: &crate::order_journal::OrderJournal,
+        original: &Cache,
+        cut: &ClassCut,
+        (trader, client, account): (TraderId, ClientId, AccountId),
+    ) {
+        let mut cache = Cache::default();
+
+        for row in &cut.orders {
+            let native = original
+                .try_order_owned(&row.client_order_id.unwrap())
+                .unwrap();
+
+            if native.status() != OrderStatus::Initialized {
+                return;
+            }
+            cache.set_strategy_oms_type(native.strategy_id(), OmsType::Netting);
+            cache.add_order(native, None, Some(client), false).unwrap();
+        }
+        cache
+            .add_account(AccountAny::from(cut.account_state(account, scope)))
+            .unwrap();
+        cache.add_client_account(client, account);
+        let cache = Rc::new(RefCell::new(cache));
+        let view = CacheView::new(cache.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        let publish = |route| {
+            publish_contract_replay(
+                &view,
+                scope,
+                journal,
+                (trader, route, account),
+                cut,
+                &sender,
+            )
+        };
+        assert!(publish(ClientId::from("OTHER")).is_err());
+        assert!(rx.try_recv().is_err());
+
+        // The first event must be the exact original submission. A broker
+        // response must never synthesize another command or event identity.
+        assert_eq!(publish(client).unwrap(), ContractReplay::Published);
+        let ExecutionEvent::Order(OrderEventAny::Submitted(event)) = rx.try_recv().unwrap() else {
+            panic!("expected retained submission before broker progress");
+        };
+        let row = &cut.orders[0];
+        let id = row.client_order_id.unwrap();
+        let original = original.try_order_owned(&id).unwrap();
+        assert_eq!(
+            Some(event),
+            crate::recovery::retained_submission(journal, &original, row).unwrap()
+        );
+        assert!(rx.try_recv().is_err());
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Submitted(event))
+            .unwrap();
+
+        if cut
+            .orders
+            .iter()
+            .all(|report| report.order_status == OrderStatus::Accepted)
+        {
+            for _ in &cut.orders[1..] {
+                assert_eq!(publish(client).unwrap(), ContractReplay::Published);
+                let ExecutionEvent::Order(OrderEventAny::Submitted(event)) = rx.try_recv().unwrap()
+                else {
+                    panic!("expected another original submission");
+                };
+                cache
+                    .borrow_mut()
+                    .update_order(&OrderEventAny::Submitted(event))
+                    .unwrap();
+            }
+            assert_eq!(publish(client).unwrap(), ContractReplay::Published);
+            let ExecutionEvent::Account(state) = rx.try_recv().unwrap() else {
+                panic!("expected reservation before contract acceptance");
+            };
+            assert_eq!(state.balances, cut.balances);
+            let ExecutionEvent::Report(ExecutionReport::Order(accepted)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected working contract");
+            };
+            assert_eq!(*accepted, *cut.orders.last().unwrap());
+            assert!(rx.try_recv().is_err());
+        } else if row.order_status == OrderStatus::PartiallyFilled {
+            assert_eq!(publish(client).unwrap(), ContractReplay::Published);
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Order(_))
+            ));
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::Facts(_))
+            ));
+            assert!(rx.try_recv().is_err());
+        } else if cut.orders.len() == 1 && row.order_status.is_closed() {
+            assert_eq!(publish(client).unwrap(), ContractReplay::Published);
+
+            if !cut.facts.is_empty() {
+                assert!(matches!(
+                    rx.try_recv().unwrap(),
+                    ExecutionEvent::Report(ExecutionReport::Facts(_))
+                ));
+            }
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(_, _))
+            ));
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    fn check_pending_contract_cancel(
+        scope: &ClassScope,
+        journal: &crate::order_journal::OrderJournal,
+        cut: &ClassCut,
+        client: ClientId,
+        mut order: OrderAny,
+    ) {
+        use nautilus_model::events::OrderPendingCancel;
+
+        let report = &cut.orders[0];
+        let trader = order.trader_id();
+        let marker = OrderPendingCancel::new(
+            trader,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.account_id(),
+            UUID4::new(),
+            cut.at,
+            cut.at,
+            false,
+            order.venue_order_id(),
+        );
+        order.apply(OrderEventAny::PendingCancel(marker)).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        let sender = EventSender::from(tx);
+        publish_contract_progress(client, &order, report.clone(), cut.facts.clone(), &sender)
+            .unwrap();
+        let mut cache = Cache::default();
+        cache.set_strategy_oms_type(order.strategy_id(), OmsType::Netting);
+        cache.add_order(order, None, Some(client), false).unwrap();
+        assert_eq!(
+            publish_contract_replay(
+                &CacheView::new(Rc::new(RefCell::new(cache))),
+                scope,
+                journal,
+                (trader, client, report.account_id),
+                cut,
+                &sender,
+            )
+            .unwrap(),
+            ContractReplay::Waiting,
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
     pub(crate) fn check_contract_engine(
         path: &std::path::Path,
         scope: &ClassScope,
@@ -8844,6 +9133,7 @@ pub(crate) mod tests {
             assert!(rx.try_recv().is_err());
         }
         let trader = order.trader_id();
+        check_contract_publication(scope, journal, original, cut, (trader, client, account));
         let instrument = scope.instrument();
         let contract = if scope.verified.manifest.family == InstrumentFamily::Future {
             InstrumentAny::FuturesContract(replay_future(instrument))
@@ -8901,8 +9191,17 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let cache = Rc::new(RefCell::new(cache));
-        let applied =
-            || verify_contract_applied(&cache.borrow(), journal, trader, client, account, cut);
+        let applied = || {
+            verify_contract_applied(
+                &cache.borrow(),
+                journal,
+                trader,
+                client,
+                account,
+                cut,
+                false,
+            )
+        };
         assert!(applied().is_err());
 
         let copy = path.with_file_name("engine.jsonl");
@@ -8947,6 +9246,20 @@ pub(crate) mod tests {
             engine
                 .recover_retained_order_terminal(client, &cut.orders)
                 .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+            assert_eq!(
+                publish_contract_replay(
+                    &CacheView::new(cache.clone()),
+                    scope,
+                    journal,
+                    (trader, client, account),
+                    cut,
+                    &EventSender::from(tx),
+                )
+                .unwrap(),
+                ContractReplay::Applied
+            );
+            assert!(rx.try_recv().is_err());
             applied().unwrap();
             let native_account = native_inventory(
                 &CacheView::new(cache.clone()),
@@ -8968,6 +9281,16 @@ pub(crate) mod tests {
                 assert_eq!(
                     cache.order(&row.client_order_id.unwrap()).unwrap().status(),
                     row.order_status
+                );
+            }
+
+            if cut.orders.len() == 1 && report.order_status.is_open() {
+                check_pending_contract_cancel(
+                    scope,
+                    journal,
+                    cut,
+                    client,
+                    cache.try_order_owned(&id).unwrap(),
                 );
             }
             let native = cache.order(&id).unwrap();

@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::Path,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 use anyhow::Context;
@@ -1287,6 +1287,7 @@ impl OrderSubmission {
 /// Durable intents for one explicit broker scope, locked for the owner's lifetime.
 /// The file must reside in an existing, trusted, private local directory.
 pub struct OrderJournal {
+    local_contracts: LocalContracts,
     writer: Arc<Mutex<JournalWriter>>,
     account: String,
     production_instrument: Option<InstrumentId>,
@@ -1324,6 +1325,32 @@ pub struct OrderJournal {
     financial_inventory: HashMap<UUID4, crate::financial_inventory::PositionInventory>,
 }
 
+// The lifecycle timer and execution client outlive individual broker calls.
+// Share only durable contract routing, without retaining the file or taking
+// the async broker lock during an execution engine capability check.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LocalContracts(Arc<RwLock<HashMap<InstrumentId, bool>>>);
+
+impl LocalContracts {
+    fn record(&self, order: &PreparedOrder) {
+        let day = order.instruction() == crate::orders::OrderInstruction::LimitDay;
+        let mut contracts = self.0.write().expect("contract routing lock poisoned");
+        *contracts.entry(order.instrument()).or_default() |= day;
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.0
+            .read()
+            .map_or(true, |contracts| !contracts.is_empty())
+    }
+
+    pub(crate) fn has_day(&self, instrument: InstrumentId) -> bool {
+        self.0
+            .read()
+            .is_ok_and(|contracts| contracts.get(&instrument) == Some(&true))
+    }
+}
+
 impl Debug for OrderJournal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(OrderJournal))
@@ -1355,6 +1382,7 @@ enum FactScope<'a> {
 impl OrderJournal {
     fn empty(file: File, account: &str, production_instrument: Option<InstrumentId>) -> Self {
         Self {
+            local_contracts: LocalContracts::default(),
             writer: Arc::new(Mutex::new(JournalWriter {
                 file,
                 production: production_instrument.is_some(),
@@ -5123,6 +5151,10 @@ impl OrderJournal {
         self.validate_observation(obs, None)
     }
 
+    pub(crate) fn local_contracts(&self) -> LocalContracts {
+        self.local_contracts.clone()
+    }
+
     pub(crate) fn is_production_contract(&self, id: UUID4) -> bool {
         self.production_instrument.is_some()
             && matches!(
@@ -6909,6 +6941,9 @@ impl OrderJournal {
                 self.install_submission(order, None);
             }
             Record::DerivativeSubmit { order, admission } => {
+                if self.production_instrument.is_some() {
+                    self.local_contracts.record(&order);
+                }
                 self.install_submission(order, Some(admission));
             }
             Record::DerivativeReplace {
@@ -7743,6 +7778,8 @@ mod tests {
             max_batch_debit_rub_nanos: 75_030_000_000,
             min_free_rub_nanos: 24_970_000_000,
         };
+        let routing = journal.local_contracts();
+        assert!(!routing.active());
         let mut priced = Vec::new();
         let mut quotes = Vec::new();
         let rub =
@@ -7912,6 +7949,9 @@ mod tests {
             journal
                 .admit_derivative(order.clone(), proof(&risk, funding))
                 .unwrap();
+            assert!(routing.active());
+            assert!(routing.has_day(versions[0].instrument));
+            assert_eq!(routing.has_day(versions[1].instrument), index > 0);
             let id = cmd.command_id;
             let zero = json!({"units":"0","nano":0,"currency":"rub"});
             let row = json!({
@@ -8141,6 +8181,8 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(journal.requests().is_empty());
+        let routing = journal.local_contracts();
+        assert!(!routing.active());
         let rub =
             |cents| Money::from_decimal_exact(Decimal::new(cents, 2), Currency::RUB()).unwrap();
         let quote = DerivativeOrderPreview {
@@ -8175,9 +8217,16 @@ mod tests {
         journal
             .admit_derivative(order.clone(), proof(priced, at))
             .unwrap();
+        assert!(routing.active());
+        assert_eq!(routing.has_day(order.instrument()), tif == TimeInForce::Day);
         drop(journal);
         let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
         assert_eq!(journal.pending(), vec![cmd.command_id]);
+        assert!(journal.local_contracts().active());
+        assert_eq!(
+            journal.local_contracts().has_day(order.instrument()),
+            tif == TimeInForce::Day
+        );
         assert!(journal.undispatched_queue().unwrap().is_empty());
         let retained = journal.order(cmd.command_id).unwrap();
         assert_eq!(retained.retained_event(&native).unwrap(), Some(event));

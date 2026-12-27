@@ -5738,6 +5738,15 @@ options-first sequences, including two partial orders alongside one
 completed purchase. Recovery from the restored cache then processes a
 canceled remainder and a second execution on the other contract.
 
+The execution client and its lifecycle timer share the set of locally
+admitted contracts. A durable submission activates local recovery before
+broker acknowledgement. An admission receipt alone does not. Order,
+execution and position queries select their source under the same lock as
+the broker worker. Recovery replays a missing `OrderSubmitted` with its
+original event ID. A resting acceptance follows the verified reservation.
+An unchanged working report leaves a pending cancellation unresolved.
+These transitions have been exercised with model broker responses.
+
 For a local production DAY purchase, pass the configuration returned by
 `config.with_derivative_cancellation(risk)?` in Rust or
 `config.with_derivative_cancellation(risk_profile_json)` in Python to the

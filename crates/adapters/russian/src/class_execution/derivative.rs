@@ -565,7 +565,7 @@ impl ClassExecutionClient {
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             self.observes_production_derivative()
-                && self.local_contract_recovery
+                && self.local_contracts.active()
                 && self.submission_disabled(),
             "production contract cancellation requires a local recovery journal"
         );
@@ -1418,14 +1418,14 @@ impl ClassExecutionClient {
 
     pub(super) async fn live_observer_positions(
         &self,
+        owner: &mut SandboxOrderClient,
         cmd: &GeneratePositionStatusReports,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
-        let mut owner = self.owner()?.lock().await;
         if owner.journal().rest_spot_baseline().is_none()
             || self.has_observer_orders()?
             || !owner.active_requests().await?.is_empty()
         {
-            let cut = self.cut_with_owner(&mut owner).await?;
+            let cut = self.cut_with_owner(owner).await?;
             return self
                 .scope
                 .position_reports(self.account, &cut, cmd.instrument_id);
@@ -1433,7 +1433,7 @@ impl ClassExecutionClient {
         let retained = self.get_account().and_then(|account| account.last_event());
         let positions = self
             .scope
-            .observer_position_reports(&owner, cmd, retained.as_ref())
+            .observer_position_reports(owner, cmd, retained.as_ref())
             .await?;
         anyhow::ensure!(
             !self.has_observer_orders()?,
@@ -1444,13 +1444,13 @@ impl ClassExecutionClient {
 
     pub(super) async fn live_observer_fills(
         &self,
+        owner: &SandboxOrderClient,
         cmd: &GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        let owner = self.owner()?.lock().await;
         let retained = self.get_account().and_then(|account| account.last_event());
         let fills = self
             .scope
-            .observer_fill_reports(&owner, cmd, true, retained.as_ref())
+            .observer_fill_reports(owner, cmd, true, retained.as_ref())
             .await?;
         anyhow::ensure!(
             !self.has_observer_orders()?,
@@ -1577,7 +1577,7 @@ impl ClassExecutionClient {
         report_ids: &HashSet<&str>,
         query: Option<ObserverOrderQuery<'_>>,
     ) -> anyhow::Result<Option<(ClassCut, Vec<OrderStatusReport>)>> {
-        if !self.observes_production_derivative() || self.local_contract_recovery {
+        if !self.observes_production_derivative() || self.local_contracts.active() {
             return Ok(None);
         }
         let prior = {
