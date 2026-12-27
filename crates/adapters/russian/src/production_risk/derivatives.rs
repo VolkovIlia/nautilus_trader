@@ -462,6 +462,74 @@ impl DerivativeAdmission {
         Ok(())
     }
 
+    // A flat, independently reconciled production ledger has no existing
+    // collateral. The full wallet must be accounted for by this single
+    // request and its remaining free balance, even after restart.
+    pub(crate) fn verify_production_opening(
+        &self,
+        order: &PreparedOrder,
+        opening: &crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<()> {
+        let funding = &self.funding;
+        let transfers = opening
+            .transfers
+            .as_deref()
+            .context("missing contract transfers")?;
+
+        if opening.executions.is_empty() {
+            opening.verify_transfer_opening()?;
+        } else {
+            anyhow::ensure!(
+                opening.executions.iter().all(|row| row.opening.is_some()),
+                "incomplete derivative opening terms"
+            );
+            opening.verify_contract_payments()?;
+        }
+        let mut equity = opening.cash_nanos;
+
+        for transfer in transfers {
+            if transfer.at.as_u64() / 1_000_000_000 >= self.risk.profile.day_start_secs {
+                equity = equity
+                    .checked_sub(transfer.amount_nanos)
+                    .context("derivative equity overflow")?;
+            }
+        }
+        order.dispatch_time_left(self.checked_at, 120_000_000_000, None)?;
+        anyhow::ensure!(
+            opening.contract_postings.is_some()
+                && opening.positions.is_empty()
+                && opening.as_of <= order.prepared_at()
+                && order.direct_submission().is_some()
+                && funding.held == 0
+                && funding.projected == self.units
+                && funding.queue_debit.is_zero()
+                && funding.debit.normalize().scale() <= 9
+                && funding.remaining.normalize().scale() <= 9
+                && funding.adjusted_equity_nanos == equity
+                && funding.debit.checked_add(funding.remaining)
+                    == Some(Decimal::try_from_i128_with_scale(opening.cash_nanos, 9)?)
+                && funding.debit > Decimal::try_from_i128_with_scale(funding.fees_nanos, 9)?,
+            "production derivative funding differs from the verified opening"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_option_debit(&self, multiplier: Decimal) -> anyhow::Result<()> {
+        let premium = self
+            .price
+            .and_then(|price| price.checked_mul(Decimal::from(self.units)))
+            .and_then(|value| value.checked_mul(multiplier))
+            .context("option premium overflow")?;
+        let fee = Decimal::try_from_i128_with_scale(self.funding.fees_nanos, 9)?;
+        anyhow::ensure!(
+            multiplier > Decimal::ZERO
+                && premium > Decimal::ZERO
+                && premium.checked_add(fee) == Some(self.funding.debit),
+            "production option debit differs from premium and fee"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify(
         &self,
         order: &PreparedOrder,

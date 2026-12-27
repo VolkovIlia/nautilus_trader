@@ -5642,6 +5642,15 @@ same netting ID cannot satisfy an earlier stop. Admission checks the
 opening again against broker evidence before dispatch. The journal binds
 the release event, target and signed exposure to the same risk decision.
 
+The production journal can retain a first standalone DAY or IOC purchase
+of its anchor future or option. Replay requires the original native
+receipt, matching listing and order terms, an explicit risk profile and
+a reconciled flat opening. The debit and remaining cash must reproduce
+the RUB wallet. For options the debit includes the underlying multiplier
+and commission. A retained request stays pending across restart until
+broker evidence resolves it. Production contract dispatch remains disabled.
+The read-only observer refuses a journal containing a local intent.
+
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
 submission event. On replay it checks the account, strategy, authorized

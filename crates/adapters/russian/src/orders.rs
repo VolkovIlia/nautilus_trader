@@ -1176,23 +1176,44 @@ impl PreparedOrder {
             .or_else(|| self.list_submission().map(|(_, event)| event))
             .or_else(|| self.bracket_submission.as_ref().map(|entry| entry.event))
         {
+            let contract = matches!(
+                self.family,
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            );
+            let production_limit = if contract {
+                self.direct_submission.is_some()
+                    && matches!(
+                        self.instruction,
+                        OrderInstruction::LimitDay | OrderInstruction::LimitIoc
+                    )
+                    && self.side == OrderSide::Buy
+                    && self.reduction.is_none()
+                    && self.listing.is_some()
+                    && self.native_price.is_some_and(|price| {
+                        (self.has_futures_tick() || price > Decimal::ZERO)
+                            && ratio(price, Decimal::ONE, 9)
+                                .is_ok_and(|value| Some(value) == self.price_nanos)
+                    })
+            } else {
+                (self.direct_submission.is_some()
+                    || self.list_submission.is_some()
+                        && self.price_unit == PriceUnit::Currency
+                        && self.production_bond_nominal.is_none())
+                    && (self.instruction == OrderInstruction::LimitDay
+                        || self.is_cash_immediate_limit())
+                    && (self.price_unit == PriceUnit::Currency
+                        || self.production_bond_nominal.is_some())
+            };
             anyhow::ensure!(
                 self.release_submission.is_none()
                     && (self.list_submission.is_none()
                         || (self.reduction.is_none()
                             && self.instruction == OrderInstruction::LimitDay))
                     && (event.account_id == Environment::Sandbox.account_id(&self.account)?
-                        || ((self.direct_submission.is_some()
-                            || self.list_submission.is_some()
-                                && self.price_unit == PriceUnit::Currency
-                                && self.production_bond_nominal.is_none())
+                        || (production_limit
                             && event.account_id
                                 == Environment::Production.account_id(&self.account)?
-                            && (self.instruction == OrderInstruction::LimitDay
-                                || self.is_cash_immediate_limit())
-                            && self.short_strategy.is_none()
-                            && (self.price_unit == PriceUnit::Currency
-                                || self.production_bond_nominal.is_some())))
+                            && self.short_strategy.is_none()))
                     && event.client_order_id == self.client_order_id
                     && event.instrument_id == self.instrument
                     && event.ts_event == event.ts_init

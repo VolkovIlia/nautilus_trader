@@ -427,6 +427,8 @@ pub(crate) struct QueueReceipt {
     lot_size: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     listing: Option<Box<AdmissionListing>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    option_multiplier: Option<rust_decimal::Decimal>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -485,6 +487,7 @@ impl QueueReceipt {
             list: cmd.order_init.order_list_id,
             lot_size: None,
             listing: None,
+            option_multiplier: None,
         }
     }
 
@@ -619,9 +622,13 @@ impl QueueReceipt {
                 "admitted listing changed before recovery"
             );
             anyhow::ensure!(
-                self.lot_size
+                self.option_multiplier.is_none_or(|size| {
+                    family == InstrumentFamily::Option
+                        && item.manifest.expected_underlying_units == Some(size)
+                }) && self
+                    .lot_size
                     .is_none_or(|lot| lot == item.manifest.mapping.lot_size),
-                "queued lot size differs from current inventory"
+                "queued lot size or option multiplier differs from current inventory"
             );
             anyhow::ensure!(
                 if let Some(direct) = self.direct {
@@ -851,6 +858,28 @@ impl JournalWriter {
                 self.check_opening_identity(order.client_order_id(), order.request_id())?;
                 for (id, _, command) in &order.list_tail {
                     self.check_opening_identity(*id, *command)?;
+                }
+
+                if self.production
+                    && let Record::DerivativeSubmit { admission, .. } = record
+                {
+                    let row = self
+                        .queued
+                        .get(&order.client_order_id())
+                        .context("missing production derivative receipt")?;
+                    anyhow::ensure!(
+                        self.queued.len() == 1
+                            && row.listing.is_some()
+                            && row.list.is_none()
+                            && row.direct.is_some_and(|terms| !terms.reduce_only && terms.position.is_none()),
+                        "production derivative requires one standalone receipt"
+                    );
+
+                    if order.family() == Some(InstrumentFamily::Option) {
+                        admission.verify_option_debit(
+                            row.option_multiplier.context("missing option multiplier")?,
+                        )?;
+                    }
                 }
 
                 if let Some(row) = self.queued.get(&order.client_order_id()) {
@@ -1093,6 +1122,10 @@ impl AdmissionWriter {
                 && cache.client_id(&receipt.id) == Some(&client),
             "expected original standalone order"
         );
+
+        if item.manifest.family == InstrumentFamily::Option {
+            receipt.option_multiplier = item.manifest.expected_underlying_units;
+        }
         receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
         receipt.direct = Some(DirectOrder {
             family: item.manifest.family,
@@ -5350,9 +5383,23 @@ impl OrderJournal {
                     );
                 }
 
-                if self.production_instrument.is_some() {
+                if self.production_instrument.is_some()
+                    && let Record::DerivativeSubmit { admission, .. } = record
+                {
+                    let opening = self
+                        .rest_spot_baseline()
+                        .context("missing production derivative opening")?;
+                    anyhow::ensure!(
+                        self.production_instrument == Some(order.instrument())
+                            && self.production_scope.len() == 1
+                            && self.entries.is_empty(),
+                        "production derivative requires an exclusive opening"
+                    );
+                    admission.verify_production_opening(order, opening)?;
+                } else if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
+                            && self.entries.values().all(|entry| entry.admission.is_none())
                             && self.production_scope.contains(&order.instrument())
                             && !matches!(
                                 order.family(),
@@ -5410,6 +5457,10 @@ impl OrderJournal {
                 if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
+                            && !matches!(
+                                order.family(),
+                                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                            )
                             && self.production_scope.contains(&order.instrument()),
                         "production replacement falls outside the verified journal scope"
                     );
@@ -6827,6 +6878,8 @@ impl OrderJournal {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::enums::TimeInForce;
+
     use super::*;
     use crate::orders::tests::prepared;
 
@@ -6870,6 +6923,187 @@ mod tests {
             dividends: vec![],
             transfers: None,
         }
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_intent_requires_receipt_and_funded_opening(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        use nautilus_model::{
+            enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
+        };
+        use rust_decimal::Decimal;
+
+        use crate::{
+            orders::tests::fixture,
+            production_risk::{DerivativeFunding, ProductionDerivativeRisk, tests::setup},
+            tbank::Environment,
+        };
+
+        let (mut item, mut terms) = fixture();
+        let (mut profile, _, at) = setup();
+        item.observed_at = at;
+        item.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::ONE,
+            };
+        } else {
+            item.manifest.expected_underlying_units = Some(Decimal::from(2));
+        }
+        let client = ClientId::from("TBANK");
+        let account = Environment::Production.account_id("account").unwrap();
+        let native = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .side(OrderSide::Buy)
+            .time_in_force(tif)
+            .quantity(Quantity::from(10))
+            .price(Price::from("1.25"))
+            .ts_init(at)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &native,
+            native.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            at,
+        );
+        let mut order =
+            PreparedOrder::from_command("account", &cmd, &item, &terms, at, 100).unwrap();
+        let event = order.initial_submission_event(&cmd, account, None, at);
+        let mut cache = Cache::default();
+        cache
+            .add_order(native.clone(), None, Some(client), false)
+            .unwrap();
+        profile.strategy_id = cmd.strategy_id;
+        profile.opening_equity_rub_nanos = 100_000_000_000;
+        profile.max_daily_loss_rub_nanos = 1_000_000_000;
+        let risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 30_000_000_000,
+            min_free_rub_nanos: 50_000_000_000,
+        };
+        let funding = DerivativeFunding {
+            held: 0,
+            projected: 10,
+            debit: Decimal::new(2501, 2),
+            queue_debit: Decimal::ZERO,
+            remaining: Decimal::new(7499, 2),
+            adjusted_equity_nanos: 100_000_000_000,
+            fees_nanos: 10_000_000,
+        };
+        let proof = |funding: DerivativeFunding, checked| {
+            DerivativeAdmission::new(&risk, &order, funding, checked).unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("contracts.jsonl");
+        let anchor = Some(terms.instrument);
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        assert!(
+            journal
+                .admit_derivative(order.clone(), proof(funding.clone(), at))
+                .is_err()
+        );
+
+        let mut history = opening_history("unused");
+        history.executions.clear();
+        history.orders.clear();
+        history.positions.clear();
+        history.contract_postings = Some(std::collections::BTreeMap::new());
+        history.transfers = Some(vec![CashTransferPosting {
+            operation_id: "deposit".into(),
+            at: 5.into(),
+            amount_nanos: history.cash_nanos,
+        }]);
+        journal.retain_rest_spot_baseline(history).unwrap();
+        assert!(
+            journal
+                .admit_derivative(order.clone(), proof(funding.clone(), at))
+                .is_err()
+        );
+        journal
+            .retain_admission(&cache, client, &cmd, &item)
+            .unwrap();
+        drop(journal);
+        let before = std::fs::read(&path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        assert!(journal.admit_submit(order.clone()).is_err());
+        let expired = UnixNanos::from(at.as_u64() + 101);
+        assert!(
+            journal
+                .admit_derivative(order.clone(), proof(funding.clone(), expired))
+                .is_err()
+        );
+
+        for change in ["cash", "equity", "exposure", "queue", "debit", "precision"] {
+            let mut wrong = funding.clone();
+
+            match change {
+                "precision" => {
+                    wrong.remaining -= Decimal::new(1, 10);
+                    wrong.debit += Decimal::new(1, 10);
+                }
+                "cash" => wrong.remaining += Decimal::new(1, 9),
+                "equity" => wrong.adjusted_equity_nanos += 1,
+                "exposure" => {
+                    wrong.held = 10;
+                    wrong.projected = 20;
+                }
+                "queue" => wrong.queue_debit = Decimal::ONE,
+                "debit" => {
+                    wrong.debit = if family == InstrumentFamily::Future {
+                        Decimal::new(1, 2)
+                    } else {
+                        Decimal::new(1251, 2)
+                    };
+                    wrong.remaining = Decimal::from(100) - wrong.debit;
+                }
+                _ => unreachable!(),
+            }
+            assert!(
+                journal
+                    .admit_derivative(order.clone(), proof(wrong, at))
+                    .is_err(),
+                "{change}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(journal.requests().is_empty());
+        journal
+            .admit_derivative(order.clone(), proof(funding.clone(), at))
+            .unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+        assert_eq!(journal.pending(), vec![cmd.command_id]);
+        assert!(journal.undispatched_queue().unwrap().is_empty());
+        let retained = journal.order(cmd.command_id).unwrap();
+        assert_eq!(retained.retained_event(&native).unwrap(), Some(event));
+        assert_eq!(
+            retained.request_body().unwrap(),
+            order.request_body().unwrap()
+        );
+        assert!(
+            journal
+                .admit_derivative(order.clone(), proof(funding, at))
+                .is_err()
+        );
+        drop(journal);
+        assert!(OrderJournal::reopen(&path, "account").is_err());
+        assert_eq!(
+            OrderJournal::read_order_submissions(&path, "account", anchor).unwrap()[0].submitted,
+            Some(event)
+        );
+        let original = std::fs::read_to_string(&path).unwrap();
+        let without_receipt = original
+            .lines()
+            .filter(|row| !row.contains("DirectAdmission"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, without_receipt + "\n").unwrap();
+        assert!(OrderJournal::reopen_scoped(&path, "account", anchor).is_err());
     }
 
     #[rstest::rstest]
