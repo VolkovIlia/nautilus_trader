@@ -829,7 +829,11 @@ taken after the last required response including futures margin and
 reference price. Use `ts_event` to assess the age of a reference and
 `ts_init` for availability in replay. A refresh that moves an observation
 backward or fails to advance availability for any selected instrument
-leaves the previous batch in place.
+leaves the previous batch in place. Connection and subscription workers
+check the current store before committing shared contract details, bond
+FX terms and accrued interest. A cancelled selection cannot replace these
+references. The client updates the full selected store before sending the
+first definition event. Event delivery to the strategy remains sequential.
 
 Data requests read the latest verified definitions. A reconnect
 fetches new references. A strategy can refresh its selected definitions with

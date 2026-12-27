@@ -6,11 +6,7 @@ use std::{
     time::Duration,
 };
 
-use nautilus_common::{
-    live::sender::EventSender,
-    messages::DataEvent,
-    providers::{InstrumentProvider, InstrumentStore},
-};
+use nautilus_common::{live::sender::EventSender, messages::DataEvent, providers::InstrumentStore};
 use nautilus_model::{data::Data, identifiers::InstrumentId};
 
 use super::Subscriptions;
@@ -88,6 +84,7 @@ fn publish(
     store: &Store,
     refreshed: &InstrumentStore,
     sender: &EventSender<DataEvent>,
+    commit: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     // The watch read guard fences publication against unsubscribe and disconnect.
     // Identity also rejects a release followed by a resubscription to identical IDs.
@@ -100,22 +97,30 @@ fn publish(
         .lock()
         .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
 
-    if let Err(e) = crate::provider::validate_refresh(&store, refreshed.get_all().values()) {
+    anyhow::ensure!(!sender.is_closed(), "instrument event receiver closed");
+
+    if let Err(e) = crate::provider::validate_refresh(&store, refreshed.get_all().values())
+        .and_then(|()| commit())
+    {
         log::warn!("T-Bank instrument refresh withheld: {e:#}");
         return Ok(());
     }
 
     for item in refreshed.get_all().values() {
+        store.add(item.clone());
+    }
+    drop(store);
+
+    for item in refreshed.get_all().values() {
         sender
             .send(DataEvent::Data(Data::Instrument(Box::new(item.clone()))))
             .map_err(|_| anyhow::anyhow!("instrument event receiver closed"))?;
-        store.add(item.clone());
     }
     Ok(())
 }
 
 async fn run(
-    mut provider: TBankInstrumentProvider,
+    provider: TBankInstrumentProvider,
     store: Store,
     sender: EventSender<DataEvent>,
     mut rx: tokio::sync::watch::Receiver<Arc<Selection>>,
@@ -131,21 +136,25 @@ async fn run(
         };
 
         if !ids.is_empty() {
-            provider.store_mut().clear();
             let result = tokio::select! {
                 biased;
                 changed = rx.changed() => {
                     if changed.is_err() { return; }
                     continue;
                 }
-                result = provider.refresh(Some(&ids)) => result,
+                result = provider.stage_refresh(Some(&ids), None) => result,
             };
 
-            if let Err(e) = result {
-                log::warn!("T-Bank instrument refresh withheld: {e:#}");
-            } else if let Err(e) = publish(&rx, &selection, &store, provider.store(), &sender) {
-                log::error!("T-Bank instrument publication stopped: {e:#}");
-                return;
+            match result {
+                Err(e) => log::warn!("T-Bank instrument refresh withheld: {e:#}"),
+                Ok((items, pending)) => {
+                    if let Err(e) = publish(&rx, &selection, &store, &items, &sender, || {
+                        pending.commit(provider.universe())
+                    }) {
+                        log::error!("T-Bank instrument publication stopped: {e:#}");
+                        return;
+                    }
+                }
             }
         }
 
@@ -196,7 +205,10 @@ mod tests {
         second.ts_init = init.into();
         refreshed.add(InstrumentAny::Equity(first));
         refreshed.add(InstrumentAny::Equity(second.clone()));
-        publish(&watch, &active, &store, &refreshed, &sender).unwrap();
+        publish(&watch, &active, &store, &refreshed, &sender, || {
+            panic!("discarded reference committed")
+        })
+        .unwrap();
         assert!(rx.try_recv().is_err());
         assert_eq!(
             store.lock().unwrap().find(&id).unwrap().ts_init().as_u64(),
@@ -205,12 +217,45 @@ mod tests {
         second.ts_event = 25_u64.into();
         second.ts_init = 30_u64.into();
         refreshed.add(InstrumentAny::Equity(second));
-        publish(&watch, &active, &store, &refreshed, &sender).unwrap();
+        publish(&watch, &active, &store, &refreshed, &sender, || {
+            anyhow::bail!("concurrent bond FX refresh")
+        })
+        .unwrap();
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            store.lock().unwrap().find(&id).unwrap().ts_init().as_u64(),
+            20
+        );
+        publish(&watch, &active, &store, &refreshed, &sender, || Ok(())).unwrap();
         assert_eq!(rx.len(), 2);
         assert_eq!(
             store.lock().unwrap().find(&id).unwrap().ts_init().as_u64(),
             30
         );
+    }
+
+    #[rstest::rstest]
+    fn closed_receiver_leaves_pending_references_and_store_untouched() {
+        let (_, equities) =
+            TBankInstrumentUniverse::from_shares(vec![listing()], 20_u64.into()).unwrap();
+        let mut refreshed = InstrumentStore::new();
+        refreshed.add(InstrumentAny::Equity(equities[0].clone()));
+        let store = Arc::new(Mutex::new(InstrumentStore::new()));
+        let active = Arc::new(Selection {
+            all: true,
+            ..Default::default()
+        });
+        let (_tx, watch) = tokio::sync::watch::channel(Arc::clone(&active));
+        let (events, rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+        drop(rx);
+        let sender = EventSender::from(events);
+        assert!(
+            publish(&watch, &active, &store, &refreshed, &sender, || {
+                panic!("published after receiver closed")
+            })
+            .is_err()
+        );
+        assert!(store.lock().unwrap().is_empty());
     }
 
     #[rstest::rstest]
@@ -247,13 +292,16 @@ mod tests {
         tx.send_replace(Arc::default());
         let next = Arc::new((*active).clone());
         tx.send_replace(Arc::clone(&next));
-        publish(&watch, &active, &store, &refreshed, &sender).unwrap();
+        publish(&watch, &active, &store, &refreshed, &sender, || {
+            panic!("discarded reference committed")
+        })
+        .unwrap();
         assert!(rx.try_recv().is_err());
         assert_eq!(
             store.lock().unwrap().find(&id).unwrap().ts_init().as_u64(),
             20
         );
-        publish(&watch, &next, &store, &refreshed, &sender).unwrap();
+        publish(&watch, &next, &store, &refreshed, &sender, || Ok(())).unwrap();
         let DataEvent::Data(Data::Instrument(item)) = rx.try_recv().unwrap() else {
             panic!("expected instrument");
         };
@@ -263,7 +311,10 @@ mod tests {
             item.ts_init()
         );
         tx.send_replace(Arc::default());
-        publish(&watch, &next, &store, &refreshed, &sender).unwrap();
+        publish(&watch, &next, &store, &refreshed, &sender, || {
+            panic!("discarded reference committed")
+        })
+        .unwrap();
         assert!(rx.try_recv().is_err());
     }
 }

@@ -1487,8 +1487,16 @@ impl TBankInstrumentUniverse {
         &self,
         items: impl IntoIterator<Item = &'a VerifiedInstrument>,
     ) -> anyhow::Result<()> {
+        self.retain_with_commit(items, || Ok(()))
+    }
+
+    fn retain_with_commit<'a>(
+        &self,
+        items: impl IntoIterator<Item = &'a VerifiedInstrument>,
+        commit: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
         if !self.listing_details.is_empty() {
-            return Ok(());
+            return commit();
         }
         let staged = items
             .into_iter()
@@ -1508,6 +1516,7 @@ impl TBankInstrumentUniverse {
                 "broker definition conflicts with previous live reference for {id}"
             );
         }
+        commit()?;
         retained.extend(staged);
         Ok(())
     }
@@ -2067,6 +2076,36 @@ fn prepare_publication(
     Ok(())
 }
 
+#[derive(Debug)]
+pub(crate) struct PendingReferences {
+    previous: Arc<TermsBook>,
+    book: Arc<TermsBook>,
+    references: Vec<VerifiedInstrument>,
+    publications: Vec<(InstrumentId, accrual::BondPublication)>,
+}
+
+impl PendingReferences {
+    pub(crate) fn commit(self, universe: &TBankInstrumentUniverse) -> anyhow::Result<()> {
+        let mut retained = universe
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        for (id, publication) in &self.publications {
+            anyhow::ensure!(
+                retained
+                    .get(id)
+                    .is_none_or(|old| publication.supersedes(old)),
+                "out-of-order bond publication"
+            );
+        }
+        universe.retain_with_commit(&self.references, || {
+            universe.publish_bond_fx(&self.previous, self.book)
+        })?;
+        retained.extend(self.publications);
+        Ok(())
+    }
+}
+
 /// Native instrument provider for an explicitly selected T-Bank universe.
 #[derive(Debug)]
 pub struct TBankInstrumentProvider {
@@ -2086,16 +2125,32 @@ impl TBankInstrumentProvider {
         }
     }
 
-    // Stage the whole selection before replacing any cached definition.
-    pub(crate) async fn refresh(&mut self, ids: Option<&[InstrumentId]>) -> anyhow::Result<()> {
-        self.refresh_filtered(ids, None).await
-    }
-
     pub(crate) async fn refresh_filtered(
         &mut self,
         ids: Option<&[InstrumentId]>,
         filters: Option<&HashMap<String, String>>,
     ) -> anyhow::Result<()> {
+        let (items, pending) = self.stage_refresh(ids, filters).await?;
+        validate_refresh(&self.store, items.get_all().values())?;
+        pending.commit(&self.universe)?;
+
+        if ids.is_none() {
+            self.store = items;
+        } else {
+            for item in items.get_all().values() {
+                self.store.add(item.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // Connected data clients own a separate store. Defer all shared updates
+    // until the client has checked its live store and subscription generation.
+    pub(crate) async fn stage_refresh(
+        &self,
+        ids: Option<&[InstrumentId]>,
+        filters: Option<&HashMap<String, String>>,
+    ) -> anyhow::Result<(InstrumentStore, PendingReferences)> {
         self.universe.check_fx_environment(&self.client)?;
         let manifests = self.universe.select(ids, filters)?;
         let boards = self
@@ -2134,7 +2189,6 @@ impl TBankInstrumentProvider {
             prepare_publication(verified, item, &book, now)?;
         }
 
-        validate_refresh(&self.store, staged.iter().map(|(_, item)| item))?;
         let mut publications = Vec::new();
 
         for (verified, item) in &staged {
@@ -2153,32 +2207,25 @@ impl TBankInstrumentProvider {
                 publications.push((id, publication));
             }
         }
-        let mut retained = self
-            .universe
-            .bond_publications
-            .lock()
-            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
-        for (id, publication) in &publications {
-            anyhow::ensure!(
-                retained
-                    .get(id)
-                    .is_none_or(|old| publication.supersedes(old)),
-                "out-of-order bond publication"
-            );
+        let mut items = InstrumentStore::new();
+        let mut references = Vec::with_capacity(staged.len());
+        for (verified, item) in staged {
+            items.add(item);
+            references.push(verified);
         }
-        self.universe
-            .retain_live_details(staged.iter().map(|(verified, _)| verified))?;
-        self.universe.publish_bond_fx(&previous, book)?;
-        retained.extend(publications);
-        drop(retained);
 
         if ids.is_none() {
-            self.store.clear();
-            self.store.set_initialized();
+            items.set_initialized();
         }
-        self.store
-            .add_bulk(staged.into_iter().map(|(_, item)| item).collect());
-        Ok(())
+        Ok((
+            items,
+            PendingReferences {
+                previous,
+                book,
+                references,
+                publications,
+            },
+        ))
     }
 
     /// Returns the configured selection and its broker identity lookups.
@@ -2396,6 +2443,28 @@ pub(crate) mod tests {
             book.resolve(id, 13.into(), 13.into()).unwrap().id,
             "corrected"
         );
+    }
+
+    #[rstest::rstest]
+    fn failed_commit_does_not_pin_a_discarded_live_reference() {
+        let universe = TBankInstrumentUniverse::new(
+            vec![manifest()],
+            Arc::new(TermsBook::new(vec![terms()]).unwrap()),
+        )
+        .unwrap();
+        let mut item = verify(
+            json!({"instrument":listing()}),
+            &manifest(),
+            &terms(),
+            10.into(),
+        )
+        .unwrap();
+        let rejected = universe.retain_with_commit([&item], || anyhow::bail!("commit failed"));
+        assert!(rejected.is_err());
+        assert!(universe.live_details.lock().unwrap().is_empty());
+        item.source["instrument"]["assetUid"] = json!("new");
+        universe.retain_live_details([&item]).unwrap();
+        assert_eq!(universe.live_details.lock().unwrap().len(), 1);
     }
 
     #[rstest::rstest]

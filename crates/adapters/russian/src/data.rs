@@ -831,15 +831,17 @@ impl DataClient for RussianHistoryDataClient {
             }
         }
 
-        if let Some(source) = &mut self.instruments {
-            source.load_all(None).await?;
+        if let Some(source) = &self.instruments {
+            let (items, pending) = source.stage_refresh(None, None).await?;
 
             let mut store = self
                 .definitions
                 .lock()
                 .map_err(|_| anyhow::anyhow!("instrument store poisoned"))?;
-            crate::provider::validate_refresh(&store, source.store().get_all().values())?;
-            *store = std::mem::take(source.store_mut());
+            anyhow::ensure!(!self.sender.is_closed(), "instrument data receiver closed");
+            crate::provider::validate_refresh(&store, items.get_all().values())?;
+            pending.commit(source.universe())?;
+            *store = items;
 
             for item in store.get_all().values() {
                 self.sender

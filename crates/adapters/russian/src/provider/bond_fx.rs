@@ -595,6 +595,40 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn conflicting_fx_commit_preserves_the_winning_publication() {
+        use crate::provider::PendingReferences;
+
+        let live = fx_catalog(bond(), 10, 20)
+            .with_bond_fx_refresh("account", 100)
+            .unwrap();
+        let base = live.current_book();
+        let update = live
+            .revised_book(&base, &fx_catalog(bond(), 15, 25))
+            .unwrap();
+        let competing = live
+            .revised_book(&base, &fx_catalog(bond(), 16, 26))
+            .unwrap();
+        let reference = live.manifests[0]
+            .verify_reference(json!({"instrument": bond()}), &competing, 17.into())
+            .unwrap();
+        let pending = PendingReferences {
+            previous: Arc::clone(&base),
+            book: competing,
+            references: vec![reference],
+            publications: Vec::new(),
+        };
+        let reader = live.clone();
+        let before = reader.snapshot_json().unwrap();
+        live.publish_bond_fx(&base, Arc::clone(&update)).unwrap();
+        let winning = reader.snapshot_json().unwrap();
+        assert_ne!(before, winning);
+        let error = pending.commit(&live).unwrap_err();
+        assert!(error.to_string().contains("concurrent bond FX refresh"));
+        assert_eq!(reader.snapshot_json().unwrap(), winning);
+        assert!(Arc::ptr_eq(&reader.current_book(), &update));
+    }
+
+    #[rstest::rstest]
     fn inventory_rechecks_current_bond_fx_after_refresh_and_expiry() {
         let live = fx_catalog(bond(), 10, 20)
             .with_bond_fx_refresh("private-account", 100)
@@ -791,10 +825,10 @@ mod tests {
                 .to_string()
                 .contains("environment mismatch")
         );
-        let mut provider = TBankInstrumentProvider::new(client, universe);
+        let provider = TBankInstrumentProvider::new(client, universe);
         assert!(
             provider
-                .refresh(None)
+                .stage_refresh(None, None)
                 .await
                 .unwrap_err()
                 .to_string()
