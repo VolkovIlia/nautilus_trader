@@ -423,6 +423,36 @@ impl DataIterator {
         Ok(ReplayPoll::Ready(data))
     }
 
+    /// Visit retained static batches in stream priority order without moving
+    /// any cursor. The second argument indicates whether the row was consumed.
+    /// Within each stream, rows are visited in replay order.
+    ///
+    /// # Errors
+    /// Returns an error if replay is faulted or source-backed, a frame has
+    /// moved or the visitor returns an error.
+    pub fn visit_static_rows(
+        &self,
+        mut visit: impl FnMut(DataRef<'_>, bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.check_fault()?;
+        anyhow::ensure!(
+            !self.source_mode,
+            "cannot inspect source-backed replay as static data"
+        );
+        let mut streams: Vec<_> = self.streams.iter().collect();
+        streams.sort_unstable_by_key(|(priority, _)| **priority);
+        for (_, cursor) in streams {
+            for index in 0..cursor.data.len() {
+                let row = cursor
+                    .data
+                    .get(index)
+                    .ok_or_else(|| anyhow::anyhow!("replay frame already moved"))?;
+                visit(row, index < cursor.index)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Returns whether all sources completed and all retained batches drained.
     /// Pending and faulted replay never report successful completion.
     #[must_use]
@@ -2192,6 +2222,49 @@ mod tests {
         it.add_data("batch_1", vec![quote("A.B", 2), quote("A.B", 4)], true);
 
         assert_eq!(collect_ts(&mut it), vec![1, 2, 3, 4]);
+    }
+
+    #[rstest]
+    fn test_static_rows_preserve_cursors_and_stream_priority() {
+        let mut it = DataIterator::new();
+        it.add_data("first", vec![quote("A.B", 10), quote("A.B", 20)], true);
+        it.add_data("priority", vec![quote("C.D", 20)], false);
+        assert!(matches!(it.peek().unwrap(), ReplayPoll::Ready(_)));
+        it.advance();
+        let mut seen = Vec::new();
+        it.visit_static_rows(|data, consumed| {
+            seen.push((data.instrument_id(), data.ts_init(), consumed));
+            Ok(())
+        })
+        .unwrap();
+        let first = InstrumentId::from("A.B");
+        let priority = InstrumentId::from("C.D");
+        assert_eq!(
+            seen,
+            vec![
+                (priority, 20.into(), false),
+                (first, 10.into(), true),
+                (first, 20.into(), false)
+            ]
+        );
+        assert_eq!(
+            collect_sequence(&mut it),
+            vec![(priority, 20.into()), (first, 20.into())]
+        );
+
+        let mut sourced = DataIterator::new();
+        sourced
+            .add_source(
+                "source",
+                Box::new(ScriptSource::new(vec![
+                    Step::Batch(vec![1]),
+                    Step::Complete,
+                ])),
+                true,
+            )
+            .unwrap();
+        assert!(sourced.visit_static_rows(|_, _| Ok(())).is_err());
+        assert_eq!(collect_ts(&mut sourced), vec![1]);
     }
 
     #[rstest]

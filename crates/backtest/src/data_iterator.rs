@@ -76,6 +76,13 @@ impl BacktestDataIterator {
         static_item(self.iterator.peek())
     }
 
+    pub(crate) fn visit_static_rows(
+        &self,
+        visit: impl FnMut(DataRef<'_>, bool) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.iterator.visit_static_rows(visit)
+    }
+
     pub(crate) fn advance(&mut self) {
         self.iterator.advance();
     }

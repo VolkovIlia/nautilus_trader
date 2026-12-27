@@ -18,6 +18,7 @@
 use std::{
     any::Any,
     cell::RefCell,
+    collections::BTreeSet,
     fmt::Debug,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     rc::{Rc, Weak},
@@ -29,7 +30,7 @@ use indexmap::IndexMap;
 use nautilus_analysis::{PortfolioStatistics, analyzer::PortfolioAnalyzer};
 use nautilus_common::{
     actor::{self, CallbackDispatchError, DataActor, DataActorNative, QueuedCallbackScope},
-    cache::Cache,
+    cache::{Cache, MixedOrderMirrorCheckpoint},
     clients::ExecutionClient,
     clock::{Clock, VirtualClock},
     component::{Component, component_state, stop_component},
@@ -58,12 +59,14 @@ use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::{fee::FeeModel, fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, DataBatch, DataRef, HasTsInit},
+    data::{Data, DataBatch, DataRef, HasTsInit, QuoteTick},
     enums::{AccountType, AggregationSource, BookType, InstrumentCloseType, OmsType},
     financial::{ExactMoney, VariationFormula},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Bond, FuturesContract, Instrument, InstrumentAny},
+    orders::{Order, OrderAny},
     position::Position,
+    types::Price,
 };
 use nautilus_portfolio::portfolio::is_snapshot_timer;
 use nautilus_risk::engine::{MixedSubmissionsRoute, RiskEngine};
@@ -97,6 +100,139 @@ type FuturesRouteEvidence =
     Rc<dyn Fn(&SubmitOrder, UnixNanos) -> anyhow::Result<(VariationFormula, ExactMoney)>>;
 type MixedStrategyMemory = Vec<(StrategyId, IndexMap<String, Vec<u8>>)>;
 
+type MixedRecoveryState = (
+    MixedStrategyMemory,
+    Option<Vec<BacktestOrderCounts>>,
+    Option<MixedQuoteCheckpoint>,
+);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedLocalTrigger {
+    mirror: MixedOrderMirrorCheckpoint,
+    // Activation is cached separately from the native order event history.
+    activation: Option<Price>,
+}
+
+impl MixedLocalTrigger {
+    fn replay(
+        &self,
+        at: UnixNanos,
+        lane: &FuturesCommandLane,
+        risk: &RiskEngine,
+    ) -> anyhow::Result<OrderAny> {
+        use nautilus_model::{
+            enums::{OrderStatus, OrderType, TimeInForce, TriggerType},
+            events::OrderEventAny,
+        };
+
+        let mut order = OrderAny::from_events(self.mirror.events.clone())?;
+        let id = order.instrument_id();
+        anyhow::ensure!(
+            order.status() == OrderStatus::Emulated
+                && order.trader_id() == lane.trader_id
+                && order.strategy_id() == lane.strategy_id
+                && self.mirror.client_id == lane.client_id
+                && risk.has_mixed_submit_route(id)
+                && order
+                    .trigger_instrument_id()
+                    .is_none_or(|trigger| trigger == id)
+                && matches!(
+                    order.emulation_trigger(),
+                    Some(TriggerType::BidAsk | TriggerType::Default)
+                )
+                && matches!(
+                    order.order_type(),
+                    OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit
+                )
+                && matches!(order.time_in_force(), TimeInForce::Day | TimeInForce::Gtd)
+                && order.expire_time().is_none_or(|expiry| expiry > at)
+                && order.order_list_id().is_none()
+                && order.parent_order_id().is_none()
+                && order.linked_order_ids().is_none_or(<[_]>::is_empty)
+                && order.exec_algorithm_id().is_none()
+                && order.account_id().is_none()
+                && order.venue_order_id().is_none()
+                && order.ts_init() <= at
+                && order.ts_last() <= at
+                && self.mirror.events.iter().skip(1).all(|event| matches!(
+                    event,
+                    OrderEventAny::Emulated(_) | OrderEventAny::Updated(_)
+                ) && event.client_order_id()
+                    == order.client_order_id()
+                    && event.instrument_id() == id
+                    && event.trader_id() == lane.trader_id
+                    && event.strategy_id() == lane.strategy_id
+                    && event.ts_event() <= at
+                    && event.account_id().is_none()
+                    && event.venue_order_id().is_none()),
+            "unsupported or inconsistent mixed local trigger"
+        );
+
+        if let Some(price) = self.activation {
+            let OrderAny::TrailingStopLimit(inner) = &mut order else {
+                anyhow::bail!("unexpected mixed trigger activation");
+            };
+            anyhow::ensure!(
+                inner.activation_price.is_none_or(|value| value == price),
+                "mixed activation price mismatch"
+            );
+            inner.activation_price = Some(price);
+            inner.set_activated();
+        }
+        Ok(order)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedQuoteCheckpoint {
+    // Restore cache contents without publishing past rows to subscribers.
+    history: Vec<QuoteTick>,
+    pending: Vec<QuoteTick>,
+    held: Vec<MixedLocalTrigger>,
+}
+
+impl MixedQuoteCheckpoint {
+    fn validate(&self, at: UnixNanos, risk: &RiskEngine, cache: &Cache) -> anyhow::Result<()> {
+        let mut counts = AHashMap::new();
+        anyhow::ensure!(
+            self.history.windows(2).all(|pair| {
+                (pair[0].instrument_id, pair[0].ts_init) <= (pair[1].instrument_id, pair[1].ts_init)
+            }),
+            "out-of-order mixed quote history"
+        );
+
+        for row in &self.history {
+            let count = counts.entry(row.instrument_id).or_insert(0_usize);
+            *count += 1;
+            anyhow::ensure!(
+                row.ts_init <= at && *count <= cache.config().data_capacity,
+                "mixed quote history exceeds boundary or cache capacity"
+            );
+        }
+        anyhow::ensure!(
+            self.pending.iter().all(|row| row.ts_init > at)
+                && self
+                    .pending
+                    .windows(2)
+                    .all(|pair| pair[0].ts_init <= pair[1].ts_init),
+            "mixed pending quotes must follow the checkpoint in time order"
+        );
+
+        for row in self.history.iter().chain(&self.pending) {
+            anyhow::ensure!(
+                risk.has_mixed_submit_route(row.instrument_id)
+                    && row.ts_event <= row.ts_init
+                    && row.bid_price.precision == row.ask_price.precision
+                    && row.bid_size.precision == row.ask_size.precision,
+                "invalid mixed checkpoint quote"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Runtime and explicit user-owned strategy memory at one checkpoint boundary.
 /// Subscriptions and timers must be recreated by recovery-aware startup code.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -110,13 +246,17 @@ struct MixedStrategyCheckpoint {
     strategies: MixedStrategyMemory,
     #[serde(default)]
     order_counts: Option<Vec<BacktestOrderCounts>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quotes: Option<MixedQuoteCheckpoint>,
 }
 
 impl MixedStrategyCheckpoint {
     fn validate(&self, at: UnixNanos, revision: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
-            matches!((self.version, &self.order_counts), (1, None) | (2, Some(_)))
-                && self.at == at
+            matches!(
+                (self.version, &self.order_counts, &self.quotes),
+                (1, None, None) | (2, Some(_), None) | (3, Some(_), Some(_))
+            ) && self.at == at
                 && self.revision == revision,
             "mixed strategy checkpoint metadata mismatch"
         );
@@ -922,6 +1062,94 @@ impl BacktestEngine {
         )
     }
 
+    fn capture_mixed_quotes(
+        &self,
+        at: UnixNanos,
+        lane: &FuturesCommandLane,
+    ) -> anyhow::Result<Option<MixedQuoteCheckpoint>> {
+        let cache = self.kernel.cache.try_borrow()?;
+        let mut local = cache.orders_active_local(None, None, None, None, None);
+        let mut commands = self
+            .kernel
+            .order_emulator
+            .get_emulator()
+            .get_submit_order_commands();
+
+        if self.data_len == 0 && local.is_empty() && commands.is_empty() {
+            return Ok(None);
+        }
+        local.sort_unstable_by_key(|order| order.client_order_id());
+        let mut held = Vec::new();
+
+        for order in local {
+            let id = order.client_order_id();
+            let command = commands
+                .remove(&id)
+                .ok_or_else(|| anyhow::anyhow!("missing mixed emulator command"))?;
+            let mirror = MixedOrderMirrorCheckpoint {
+                events: order.events_ref().to_vec(),
+                position_id: cache.position_id(&id).copied(),
+                client_id: cache.client_id(&id).copied(),
+            };
+            anyhow::ensure!(
+                command.position_id == mirror.position_id
+                    && command.client_id == mirror.client_id
+                    && command.params.is_none(),
+                "mixed emulator command routing mismatch"
+            );
+            let activation = match &*order {
+                OrderAny::TrailingStopLimit(inner) if inner.is_activated => Some(
+                    inner
+                        .activation_price
+                        .ok_or_else(|| anyhow::anyhow!("missing trailing activation"))?,
+                ),
+                _ => None,
+            };
+            let trigger = MixedLocalTrigger { mirror, activation };
+            let replayed = trigger.replay(at, lane, &self.kernel.risk_engine.borrow())?;
+            anyhow::ensure!(
+                replayed.price() == order.price()
+                    && replayed.trigger_price() == order.trigger_price()
+                    && replayed.quantity() == order.quantity(),
+                "mixed local trigger history mismatch"
+            );
+            held.push(trigger);
+        }
+        anyhow::ensure!(commands.is_empty(), "unmatched mixed emulator command");
+        let mut ids = BTreeSet::new();
+        let mut pending = Vec::new();
+        self.data_iterator.visit_static_rows(|data, consumed| {
+            let DataRef::Quote(quote) = data else {
+                anyhow::bail!("mixed checkpoint requires quote-only replay");
+            };
+            anyhow::ensure!(
+                consumed == (quote.ts_init <= at),
+                "mixed quote cursor disagrees with checkpoint"
+            );
+            ids.insert(quote.instrument_id);
+            if !consumed {
+                pending.push(*quote);
+            }
+            Ok(())
+        })?;
+        // Stable sorting preserves stream priority and within-stream ties.
+        pending.sort_by_key(|row| row.ts_init);
+        let mut history = Vec::new();
+
+        for id in ids {
+            if let Some(rows) = cache.quotes(&id) {
+                history.extend(rows.into_iter().rev());
+            }
+        }
+        let quotes = MixedQuoteCheckpoint {
+            history,
+            pending,
+            held,
+        };
+        quotes.validate(at, &self.kernel.risk_engine.borrow(), &cache)?;
+        Ok(Some(quotes))
+    }
+
     /// Capture strategy-owned memory with the native runtime at a caller-established
     /// quiescent boundary. Save callbacks must be side-effect free. Strategy startup
     /// must recreate subscriptions and timers and must not duplicate historical orders.
@@ -939,7 +1167,6 @@ impl BacktestEngine {
                 && self.run_finished.is_none()
                 && !self.mixed_recovery_failed
                 && self.venues.len() == 1
-                && self.data_len == 0
                 && data_cmd_queue_is_empty()
                 && trading_cmd_queue_is_empty(),
             "mixed strategy checkpoint requires an active quiescent scheduled engine"
@@ -972,8 +1199,10 @@ impl BacktestEngine {
             after == bytes && after_digest == digest,
             "strategy save callback changed mixed runtime"
         );
+        let quotes = self.capture_mixed_quotes(at, &runtime.lane)?;
         let package = MixedStrategyCheckpoint {
-            version: 2,
+            version: if quotes.is_some() { 3 } else { 2 },
+            quotes,
             order_counts: Some(counts),
             at,
             revision,
@@ -1025,7 +1254,7 @@ impl BacktestEngine {
             at,
             end,
             run_config_id,
-            Some((package.strategies, package.order_counts)),
+            Some((package.strategies, package.order_counts, package.quotes)),
         )
     }
 
@@ -1042,7 +1271,7 @@ impl BacktestEngine {
         at: UnixNanos,
         end: UnixNanos,
         run_config_id: Option<String>,
-        strategy_memory: Option<(MixedStrategyMemory, Option<Vec<BacktestOrderCounts>>)>,
+        strategy_memory: Option<MixedRecoveryState>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.run_id.is_none()
@@ -1062,7 +1291,7 @@ impl BacktestEngine {
             let ids = trader.strategy_ids();
             anyhow::ensure!(
                 match &strategy_memory {
-                    Some((states, _)) => ids.iter().eq(states.iter().map(|(id, _)| id)),
+                    Some((states, _, _)) => ids.iter().eq(states.iter().map(|(id, _)| id)),
                     None => ids.is_empty(),
                 },
                 "mixed strategy recovery registration mismatch"
@@ -1119,7 +1348,53 @@ impl BacktestEngine {
                 }
                 engine.set_scheduled_module_timers(at)?;
 
-                if let Some((states, counts)) = strategy_memory {
+                if let Some((states, counts, quotes)) = strategy_memory {
+                    if let Some(quotes) = quotes {
+                        {
+                            let mut cache = engine.kernel.cache.try_borrow_mut()?;
+                            quotes.validate(at, &engine.kernel.risk_engine.borrow(), &cache)?;
+                            anyhow::ensure!(
+                                quotes
+                                    .history
+                                    .iter()
+                                    .chain(&quotes.pending)
+                                    .all(|row| !cache.has_quotes(&row.instrument_id)),
+                                "mixed recovery requires an empty quote cache"
+                            );
+
+                            for trigger in quotes.held {
+                                let order = trigger.replay(
+                                    at,
+                                    &runtime.lane,
+                                    &engine.kernel.risk_engine.borrow(),
+                                )?;
+                                anyhow::ensure!(
+                                    cache.order(&order.client_order_id()).is_none(),
+                                    "duplicate mixed local trigger"
+                                );
+                                cache.add_order(
+                                    order,
+                                    trigger.mirror.position_id,
+                                    trigger.mirror.client_id,
+                                    false,
+                                )?;
+                            }
+
+                            for quote in quotes.history {
+                                cache.add_quote(quote)?;
+                            }
+                        }
+
+                        if !quotes.pending.is_empty() {
+                            engine.add_data(
+                                quotes.pending.into_iter().map(Data::Quote).collect(),
+                                None,
+                                true,
+                                true,
+                            )?;
+                        }
+                    }
+
                     if let Some(counts) = counts {
                         engine
                             .kernel
@@ -1406,7 +1681,7 @@ impl BacktestEngine {
                 at,
                 end,
                 None,
-                Some((package.strategies, package.order_counts)),
+                Some((package.strategies, package.order_counts, package.quotes)),
             )
         })();
 
@@ -1442,6 +1717,8 @@ impl BacktestEngine {
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
+    /// A non-streaming quote feed is captured with its remaining rows.
+    /// Unsupported local triggers and other external feeds prevent capture.
     ///
     /// # Errors
     /// Returns an error if the operation encounters an invalid clock, duplicate request, or an
@@ -1454,12 +1731,17 @@ impl BacktestEngine {
                     .as_ref()
                     .is_some_and(|runtime| runtime.module.catalog_depth().is_empty())
                 && self.venues.len() == 1
-                && self.data_len == 0
                 && !at.is_zero()
                 && self.mixed_checkpoint_at.is_none()
                 && self.mixed_captured_checkpoint.is_none(),
             "mixed checkpoint requires a fresh configured scheduled engine"
         );
+        let risk = self.kernel.risk_engine.borrow();
+        self.data_iterator.visit_static_rows(|data, _| {
+            anyhow::ensure!(matches!(data, DataRef::Quote(quote) if risk.has_mixed_submit_route(quote.instrument_id)),
+                "mixed checkpoints require scoped quotes");
+            Ok(())
+        })?;
         self.mixed_checkpoint_at = Some(at);
         Ok(())
     }
@@ -2136,13 +2418,16 @@ impl BacktestEngine {
                 .values()
                 .any(|venue| venue.borrow().has_futures_replay())
         {
-            anyhow::ensure!(
-                self.mixed_checkpoint_at.is_none(),
-                "scheduled checkpoints require no catalog data"
-            );
             let risk = self.kernel.risk_engine.borrow();
 
             for item in items.clone() {
+                if self.mixed_checkpoint_at.is_some() {
+                    anyhow::ensure!(
+                        matches!(item, DataRef::Quote(quote) if risk.has_mixed_submit_route(quote.instrument_id)),
+                        "mixed checkpoints require scoped quotes"
+                    );
+                }
+
                 if let Some(runtime) = mixed
                     && matches!(item, DataRef::BookDelta(_) | DataRef::BookDeltas(_))
                     && risk.has_mixed_submit_route(item.instrument_id())
@@ -2468,6 +2753,10 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !streaming || self.mixed_checkpoint_at.is_none(),
+            "mixed checkpoint requires all replay data before the run"
+        );
         self.validate_run_data(streaming)?;
 
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());

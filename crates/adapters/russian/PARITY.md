@@ -1860,7 +1860,11 @@ same instrument. The quote can release the order. Only executable depth can
 fill it. Mixed admission checks the transformed limit against its local event
 history and applies the session and collateral rules at release. A premium
 option reserves the outstanding premium and fees after each partial fill.
-Scheduled checkpoints exclude runs with external quote data.
+A checkpoint can retain an accepted or partially filled release. It can
+also retain standalone local stop-limit, limit-if-touched and trailing
+stop-limit orders triggered by quotes on the same instrument. The cache
+restores order history and trailing activation before the native emulator
+reactivates held orders. Capture rejects unsupported local instructions.
 
 ### Mixed strategy depth from Parquet
 
@@ -1881,8 +1885,7 @@ snapshots for observation only. Do not remove flags or synthesize
 individual orders to replay these snapshots as L3 liquidity. A batch is applied in full before matching. The strategy
 receives the original feed and simulated fills consume only executable
 liquidity. Keep point-in-time settlement publications in the financial
-schedule. Recovery from a scheduled checkpoint requires a run without
-catalog data.
+schedule. Catalog L3 depth cannot be resumed from a scheduled checkpoint.
 
 ### Funding a mixed portfolio
 
@@ -1935,8 +1938,17 @@ Set `chunk_size` to stream observations. Rows sharing a timestamp stay
 together. Settlement and valuation continue to the configured end even
 when the catalog ends early or the query returns no rows.
 
-Checkpoints do not store catalog cursors. For capture or recovery, leave
-`data` empty and omit `chunk_size` as in this checkpoint example.
+For checkpoint capture, omit `chunk_size` and use either empty `data` or
+quote feeds for scheduled instruments. Rust and Python also accept quotes
+through `BacktestEngine.add_data` before or after requesting the checkpoint.
+The engine stores cached quotes and all remaining quote rows in the
+checkpoint. Account for the size of the remaining feed when choosing a
+boundary. The serialized checkpoint is limited to 1.5 GiB.
+
+For recovery, leave `data` empty. The engine restores cached quotes before
+strategy startup without sending historical callbacks. It replays the
+remaining quotes in their original order, including ties across streams.
+The example below captures a run using only scheduled data.
 
 ```python
 import json

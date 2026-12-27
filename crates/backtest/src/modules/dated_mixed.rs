@@ -3101,7 +3101,47 @@ impl DatedMixedModule {
             let mut pending = ahash::AHashSet::new();
             let mut cancel = None;
 
-            for event in mirror.events.iter().skip(1) {
+            // OrderAny::from_events has verified the transformation. Local
+            // trailing updates precede the financial submission and are not
+            // amendments to an accepted reservation.
+            let financial = if order.init_event().emulation_trigger.is_some() {
+                let index = mirror
+                    .events
+                    .iter()
+                    .position(|event| matches!(event, OrderEventAny::Released(_)))
+                    .context("missing mixed local release")?;
+                let [
+                    OrderEventAny::Initialized(limit),
+                    OrderEventAny::Released(release),
+                    OrderEventAny::Submitted(submission),
+                    OrderEventAny::Accepted(acceptance),
+                    ..,
+                ] = &mirror.events[index.saturating_sub(1)..]
+                else {
+                    anyhow::bail!("incomplete mixed release history");
+                };
+                anyhow::ensure!(
+                    index >= 2
+                        && limit.order_type == OrderType::Limit
+                        && limit.trigger_instrument_id == Some(order.instrument_id())
+                        && limit.ts_init == release.ts_init
+                        && release.ts_init == submission.ts_init
+                        && submission.ts_init == acceptance.ts_init
+                        && mirror.events[1..index - 1].iter().all(|event| matches!(
+                            event,
+                            OrderEventAny::Emulated(_) | OrderEventAny::Updated(_)
+                        ) && event
+                            .account_id()
+                            .is_none()
+                            && event.venue_order_id().is_none()),
+                    "invalid mixed release history"
+                );
+                &mirror.events[index + 1..]
+            } else {
+                &mirror.events[1..]
+            };
+
+            for event in financial {
                 match event {
                     OrderEventAny::PendingCancel(request) => {
                         anyhow::ensure!(

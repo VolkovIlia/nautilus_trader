@@ -2460,6 +2460,164 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+@pytest.mark.parametrize("use_node", [False, True])
+@pytest.mark.parametrize("held", [False, True])
+def test_option_premium_checkpoint_restores_quotes_and_released_limit(
+    tmp_path: Path,
+    use_node: bool,
+    held: bool,
+) -> None:
+    """
+    Resume a local limit without replaying or reordering quotes.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    wire = json.dumps(replay)
+    at = 104 if held else 105
+    revision = 0 if held else 1
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+
+    class RestartProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            super().on_start()
+            self.subscribe_quotes(self.instrument_id)
+            self.seen = []
+            self.latest = self.cache.quote(self.instrument_id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            self.seen.append(quote)
+
+        def _buy(self) -> None:
+            self.submit_order(
+                self.order_factory.limit_if_touched(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    price=Price.from_str("1.00"),
+                    trigger_price=Price.from_str("1.00"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+    def quote(ts: int, ask: str) -> QuoteTick:
+        size = Quantity.from_int(1)
+
+        return QuoteTick(
+            contract.id,
+            Price.from_str("0.99"),
+            Price.from_str(ask),
+            size,
+            size,
+            ts,
+            ts,
+        )
+
+    rows = [
+        quote(104, "1.01"),
+        quote(105, "1.00"),
+        quote(106, "1.03"),
+        quote(106, "1.04"),
+        quote(109, "1.05"),
+    ]
+
+    original = RestartProbe(config)
+    original.instrument_id = contract.id
+    original.trade_on_snapshot = True
+    resumed = RestartProbe(config)
+    resumed.instrument_id = contract.id
+    resumed.trade_on_snapshot = True
+
+    if use_node:
+        catalog = ParquetDataCatalog(str(tmp_path))
+        catalog.write_instruments([contract])
+        catalog.write_quotes(rows)
+
+        feed = BacktestDataConfig(
+            data_type=NautilusDataType.QuoteTick,
+            catalog=DataCatalogConfig(path=str(tmp_path)),
+            instrument_id=contract.id,
+        )
+
+        run = BacktestRunConfig(
+            venues=[],
+            data=[feed],
+            start=100,
+            end=110,
+            raise_exception=True,
+            dispose_on_completion=False,
+            mixed_strategy=(wire, [contract]),
+            mixed_checkpoint_at=at,
+        )
+
+        node = BacktestNode([run])
+        try:
+            node.build()
+            node.add_strategy(run.id, original)
+            (result,) = node.run()
+            expected = json.loads(result.summary["mixed_run_reports_json"])
+            checkpoint, digest = node.take_mixed_strategy_checkpoint(run.id)
+        finally:
+            node.dispose()
+
+        restart = BacktestRunConfig(
+            venues=[],
+            data=[],
+            start=at,
+            end=110,
+            raise_exception=True,
+            mixed_strategy=(wire, [contract]),
+            mixed_resume=(checkpoint, digest, revision),
+        )
+
+        node = BacktestNode([restart])
+        try:
+            node.build()
+            node.add_strategy(restart.id, resumed)
+            (result,) = node.run()
+            actual = json.loads(result.summary["mixed_run_reports_json"])
+        finally:
+            node.dispose()
+    else:
+        engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+        try:
+            engine.add_mixed_strategy_replay_json(wire, [contract])
+            engine.add_data(rows[:3])
+            engine.add_data(rows[3:])
+            engine.request_mixed_strategy_checkpoint(at)
+            engine.add_strategy(original)
+
+            engine.run(start=100, end=110)
+            checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+            expected = json.loads(engine.mixed_run_reports_json())
+        finally:
+            engine.dispose()
+
+        engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+        try:
+            engine.add_strategy(resumed)
+            engine.run_recovered_mixed_strategy_json(
+                wire,
+                [contract],
+                checkpoint,
+                digest,
+                revision,
+                at,
+                110,
+            )
+            actual = json.loads(engine.mixed_run_reports_json())
+        finally:
+            engine.dispose()
+
+    assert original.seen == rows
+    assert resumed.latest == rows[revision]
+    assert resumed.seen == rows[revision + 1 :]
+    assert original.fill_times == [105, 106]
+    assert resumed.fill_times == original.fill_times[revision:]
+    assert resumed.denials == []
+    assert actual == expected
+
+
 @pytest.mark.parametrize("first_ask", [104, 105])
 def test_option_premium_snapshot_restart_preserves_order_and_history(first_ask: int) -> None:
     """
