@@ -1228,17 +1228,23 @@ For an explicitly non-indexed RUB issue with an already reduced face,
 the broker's amortization flag can be false. In that case the provider
 requires independent `GetBondEvents` confirmation of every positive ISS
 payment, including past events and the final balance. The provider orders
-fresh responses by event number before storing them in `redemption`.
+fresh responses by event date before storing them in `redemption`.
 The query covers the first payment through
 31 days after the broker maturity to include a later payment date.
-Payment numbers must increase, dates and RUB amounts must match exactly,
+Payment numbers must be positive and unique. Dates and RUB amounts must match exactly,
 and the broker maturity must be the final event date or its payment day.
 Unresolved ISS installments still limit the valuation interval. This
 verification does not relax the unchanged nominal requirement for live
 orders.
 
-For a flagged amortizing issue whose broker maturity follows the last
-ISS repayment, the provider
+ISS may retain empty dates after all projected principal has been repaid.
+In this case even a flagged issue requires the full event history. The
+broker maturity must match the last empty date and the final scheduled cash
+payment must precede the first trailing date. Empty dates remain part of
+the revision digest and never extend the valuation interval.
+
+For a flagged amortizing issue without trailing dates whose broker maturity
+follows the last ISS repayment, the provider
 requests a single `EVENT_TYPE_MTY` through `GetBondEvents` across both dates.
 The event date must match ISS and the scheduled payment date must match
 the broker maturity. The instrument UID, final repayment type and exact

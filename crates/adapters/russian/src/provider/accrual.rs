@@ -1,7 +1,7 @@
 //! Reconcile one day's broker accrual with the independently denominated bond reference.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -145,13 +145,15 @@ fn repayment_window_end(payment: Date) -> anyhow::Result<Date> {
 // Canonicalize only fresh responses, then verify every archived row in order.
 fn order_repayments(response: &mut Value) {
     if let Some(events) = response.get_mut("events").and_then(Value::as_array_mut) {
-        events.sort_unstable_by_key(|event| event["eventNumber"].as_u64());
+        // Broker event numbers identify revisions and can be nonchronological.
+        events.sort_unstable_by(|a, b| a["eventDate"].as_str().cmp(&b["eventDate"].as_str()));
     }
 }
 
 fn check_repayments(
     uid: &str,
     repayments: &[(Date, Decimal)],
+    trailing_dates: Option<(Date, Date)>,
     payment: Date,
     response: Option<&Value>,
 ) -> anyhow::Result<()> {
@@ -164,7 +166,7 @@ fn check_repayments(
     );
     let end = repayment_window_end(payment)?;
     let mut previous = None;
-    let mut previous_number = 0;
+    let mut numbers = HashSet::new();
 
     for (index, (&(date, amount), event)) in repayments.iter().zip(events).enumerate() {
         let last = index + 1 == repayments.len();
@@ -173,13 +175,17 @@ fn check_repayments(
             .as_u64()
             .context("missing repayment number")?;
         anyhow::ensure!(
-            number > previous_number
+            number > 0
+                && numbers.insert(number)
                 && pay_date <= end
                 && previous.is_none_or(|prior| prior < date)
-                && (!last || payment == date || payment == pay_date),
+                && (!last
+                    || match trailing_dates {
+                        Some((first, end)) => payment == end && pay_date < first,
+                        None => payment == date || payment == pay_date,
+                    }),
             "inconsistent broker repayment dates"
         );
-        previous_number = number;
         previous = Some(pay_date);
     }
     Ok(())
@@ -465,7 +471,7 @@ impl TBankClient {
 
         if let Some((_, maturity, _)) = board.amortization_identity(id) {
             let payment = payment_date(source, maturity)?;
-            let full = source["amortizationFlag"] == false;
+            let full = source["amortizationFlag"] == false || board.trailing_dates(id).is_some();
             if full || payment > maturity {
                 let (from, to) = if full {
                     let &(first, _) = board
@@ -799,8 +805,15 @@ impl TBankInstrumentUniverse {
             );
             let uid = &self.manifest(&id)?.mapping.uid;
             let payment = payment_date(source, maturity)?;
-            if full {
-                check_repayments(uid, board.repayments(id)?, payment, calendars.redemption)?;
+            let trailing = board.trailing_dates(id);
+            if full || trailing.is_some() {
+                check_repayments(
+                    uid,
+                    board.repayments(id)?,
+                    trailing,
+                    payment,
+                    calendars.redemption,
+                )?;
             } else {
                 check_redemption(uid, maturity, payment, final_amount, calendars.redemption)?;
             }
@@ -1209,17 +1222,36 @@ mod tests {
             "payOneBond":{"currency":"rub","units":"996","nano":190_000_000}
         });
         let verified = json!({"events":[partial, final_event]});
-        let check = |data: &Value| check_repayments("uid", &payments, maturity, Some(data));
+        let check = |data: &Value| check_repayments("uid", &payments, None, maturity, Some(data));
         check(&verified).unwrap();
         let mut reversed = json!({"events":[final_event, partial]});
         order_repayments(&mut reversed);
         assert_eq!(reversed, verified);
+        let mut revised = json!({"events":[final_event, partial]});
+        revised["events"][1]["eventNumber"] = json!(7);
+        order_repayments(&mut revised);
+        check(&revised).unwrap();
+        let end = "2060-07-28".parse::<Date>().unwrap();
+        let projected = |first, payment| {
+            check_repayments(
+                "uid",
+                &payments,
+                Some((first, end)),
+                payment,
+                Some(&revised),
+            )
+        };
+        let next = "2057-08-28".parse::<Date>().unwrap();
+        projected(next, end).unwrap();
+        assert!(projected(next, maturity).is_err());
+        assert!(projected("2057-07-30".parse().unwrap(), end).is_err());
         check(&reversed).unwrap();
-        assert!(check_repayments("uid", &payments, maturity, None).is_err());
+        assert!(check_repayments("uid", &payments, None, maturity, None).is_err());
         assert!(
             check_repayments(
                 "uid",
                 &payments,
+                None,
                 maturity.tomorrow().unwrap(),
                 Some(&verified)
             )

@@ -25,6 +25,7 @@ struct Response {
 pub(super) struct Schedule {
     initial: Decimal,
     repayments: Vec<(Date, Decimal)>,
+    trailing_dates: Option<(Date, Date)>,
     payments_sha256: String,
     terms: Vec<DatedTerms>,
 }
@@ -186,6 +187,7 @@ impl IssBondBoard {
             .context("missing board")?;
         let mut payments = Vec::with_capacity(table.data.len());
         let mut repayments = Vec::new();
+        let mut trailing_dates = None;
         let mut outstanding = initial;
         let mut prior = None;
         let mut next = None;
@@ -214,7 +216,6 @@ impl IssBondBoard {
                     && exact_number(&r[5])? == initial
                     && amount.scale() <= 9
                     && percent.scale() <= 6
-                    && outstanding > Decimal::ZERO
                     && amount <= outstanding,
                 "inconsistent ISS amortization schedule"
             );
@@ -226,6 +227,11 @@ impl IssBondBoard {
                     day > row.settlement && percent.is_zero() && r[9].is_null(),
                     "unresolved ISS repayment at or before settlement or invalid placeholder"
                 );
+
+                if outstanding.is_zero() {
+                    let dates = trailing_dates.get_or_insert((day, day));
+                    dates.1 = day;
+                }
             } else {
                 anyhow::ensure!(
                     amount > Decimal::ZERO
@@ -295,6 +301,7 @@ impl IssBondBoard {
             Schedule {
                 initial,
                 repayments,
+                trailing_dates,
                 payments_sha256: digest(&serde_json::to_vec(&payments)?),
                 terms,
             },
@@ -321,6 +328,12 @@ impl IssBondBoard {
         let schedule = self.schedules.get(&id)?;
         let &(maturity, amount) = schedule.repayments.last()?;
         Some((schedule.initial, maturity, amount))
+    }
+
+    // Some projected schedules retain empty dates up to contractual maturity
+    // after the last positive installment. They are never additional payments.
+    pub(crate) fn trailing_dates(&self, id: InstrumentId) -> Option<(Date, Date)> {
+        self.schedules.get(&id)?.trailing_dates
     }
 
     pub(crate) fn repayments(&self, id: InstrumentId) -> anyhow::Result<&[(Date, Decimal)]> {
@@ -483,6 +496,31 @@ mod tests {
                 current,
                 final_payment,
                 payment("1970-03-04", 0)
+            ]))
+            .is_err()
+        );
+
+        let mut tail = payment("1970-03-04", 0);
+        tail[9] = Value::Null;
+        let projected = attach(json!([previous, current, final_payment, tail])).unwrap();
+        let end = "1970-03-04".parse::<Date>().unwrap();
+        assert_eq!(projected.trailing_dates(id), Some((end, end)));
+        assert_eq!(
+            projected.repayments(id).unwrap(),
+            verified.repayments(id).unwrap()
+        );
+        assert_ne!(projected.payment_digest(id), verified.payment_digest(id));
+        assert_eq!(
+            projected.amortization_terms(id).unwrap()[1].effective_to,
+            terms[1].effective_to
+        );
+        assert!(
+            attach(json!([
+                previous,
+                current,
+                final_payment,
+                tail,
+                payment("1970-04-04", 1)
             ]))
             .is_err()
         );

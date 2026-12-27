@@ -10309,6 +10309,30 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
         0,
         4_950_000_000_000,
     )
+    # A contractual end after projected payoff requires the whole schedule even
+    # when the broker flags amortization. Revised event numbers need not increase.
+    projected = json.loads(json.dumps(updated))
+    payments = projected["amortizations"]["data"]
+    tail = payments[-1].copy()
+    tail[3] = "1972-01-01"
+    tail[7:10] = [0, 0, None]
+    payments.append(tail)
+    extended = MoexBondBoard.from_response(raw, 80, "TQCB").with_amortization(
+        item,
+        json.dumps(projected).encode(),
+        90,
+    )
+    flagged = json.loads(json.dumps(unflagged))
+    instrument = flagged["reference"]["instrument"]
+    instrument.update(amortizationFlag=True, maturityDate="1972-01-01T00:00:00Z")
+    revised = TBankInstrumentProvider.from_listings(json.dumps([["bond", instrument]]), 100)
+    flagged["redemption"]["events"][0]["eventNumber"] = 4
+    revised.bond_mark(item, json.dumps(flagged), Decimal(99), board=extended)
+    flagged["redemption"]["events"].pop()
+    with pytest.raises(ValueError, match="incomplete broker repayment schedule"):
+        revised.bond_mark(item, json.dumps(flagged), Decimal(99), board=extended)
+    with pytest.raises(ValueError, match="inconsistent broker repayment dates"):
+        restored.bond_mark(item, json.dumps(unflagged), Decimal(99), board=extended)
     events.pop(0)
     with pytest.raises(ValueError, match="incomplete broker repayment schedule"):
         restored.bond_mark(item, json.dumps(unflagged), Decimal(99), board=early)
