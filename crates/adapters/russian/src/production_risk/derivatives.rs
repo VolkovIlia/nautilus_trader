@@ -462,15 +462,70 @@ impl DerivativeAdmission {
         Ok(())
     }
 
-    // A flat, independently reconciled production ledger has no existing
-    // collateral. The full wallet must be accounted for by this single
-    // request and its remaining free balance, even after restart.
+    pub(crate) fn cumulative_debit(&self) -> Decimal {
+        self.funding.debit
+    }
+
+    pub(crate) fn verify_day_peer(
+        &self,
+        peer: &Self,
+        instrument: InstrumentId,
+    ) -> anyhow::Result<()> {
+        let a = &self.risk.profile;
+        let b = &peer.risk.profile;
+        anyhow::ensure!(
+            self.instruction == OrderInstruction::LimitDay
+                && peer.instruction == OrderInstruction::LimitDay
+                && self.checked_at >= peer.checked_at
+                && a.strategy_id == b.strategy_id
+                && a.broker_account == b.broker_account
+                && a.day_start_secs == b.day_start_secs
+                && a.opening_equity_rub_nanos == b.opening_equity_rub_nanos
+                && a.max_daily_loss_rub_nanos == b.max_daily_loss_rub_nanos
+                && self.risk.max_batch_debit_rub_nanos == peer.risk.max_batch_debit_rub_nanos
+                && self.risk.min_free_rub_nanos == peer.risk.min_free_rub_nanos
+                && (!b.limits.contains_key(&instrument) || self.risk == peer.risk),
+            "inconsistent production DAY funding policy"
+        );
+        Ok(())
+    }
+
+    // DAY funding covers every working purchase. The difference between
+    // consecutive decisions is the new order's individual reserve.
+    fn incremental_charge(&self, previous: Option<&Self>) -> anyhow::Result<(Decimal, i128)> {
+        let debit = self
+            .funding
+            .debit
+            .checked_sub(previous.map_or(Decimal::ZERO, Self::cumulative_debit))
+            .context("contract debit overflow")?;
+        let fee = self
+            .funding
+            .fees_nanos
+            .checked_sub(previous.map_or(0, |p| p.funding.fees_nanos))
+            .context("contract fee overflow")?;
+        anyhow::ensure!(
+            fee >= 0 && debit > Decimal::try_from_i128_with_scale(fee, 9)?,
+            "missing incremental contract reserve"
+        );
+        Ok((debit, fee))
+    }
+
     pub(crate) fn verify_production_opening(
         &self,
         order: &PreparedOrder,
         opening: &crate::history_recovery::ReconciledSpotHistory,
+        previous: Option<&Self>,
+        option_multiplier: Option<Decimal>,
     ) -> anyhow::Result<()> {
         let funding = &self.funding;
+        self.incremental_charge(previous)?;
+
+        if order.family() == Some(InstrumentFamily::Option) {
+            self.verify_option_debit(
+                option_multiplier.context("missing option multiplier")?,
+                previous,
+            )?;
+        }
         let transfers = opening
             .transfers
             .as_deref()
@@ -501,7 +556,7 @@ impl DerivativeAdmission {
                 && opening.as_of <= order.prepared_at()
                 && order.direct_submission().is_some()
                 && funding.held == 0
-                && funding.projected == self.units
+                && funding.projected >= self.units
                 && funding.queue_debit.is_zero()
                 && funding.debit.normalize().scale() <= 9
                 && funding.remaining.normalize().scale() <= 9
@@ -514,27 +569,38 @@ impl DerivativeAdmission {
         Ok(())
     }
 
-    pub(crate) fn verify_working_charge(&self, total: i128, fee: i128) -> anyhow::Result<()> {
+    pub(crate) fn verify_working_charge(
+        &self,
+        total: i128,
+        fee: i128,
+        previous: Option<&Self>,
+    ) -> anyhow::Result<()> {
+        let (debit, fees) = self.incremental_charge(previous)?;
         anyhow::ensure!(
             self.instruction == OrderInstruction::LimitDay
-                && self.funding.debit == Decimal::try_from_i128_with_scale(total, 9)?
-                && self.funding.fees_nanos == fee,
+                && debit == Decimal::try_from_i128_with_scale(total, 9)?
+                && fees == fee,
             "working contract cost differs from admitted funding"
         );
         Ok(())
     }
 
-    pub(crate) fn verify_option_debit(&self, multiplier: Decimal) -> anyhow::Result<()> {
+    pub(crate) fn verify_option_debit(
+        &self,
+        multiplier: Decimal,
+        previous: Option<&Self>,
+    ) -> anyhow::Result<()> {
         let premium = self
             .price
             .and_then(|price| price.checked_mul(Decimal::from(self.units)))
             .and_then(|value| value.checked_mul(multiplier))
             .context("option premium overflow")?;
-        let fee = Decimal::try_from_i128_with_scale(self.funding.fees_nanos, 9)?;
+        let (debit, fees) = self.incremental_charge(previous)?;
+        let fee = Decimal::try_from_i128_with_scale(fees, 9)?;
         anyhow::ensure!(
             multiplier > Decimal::ZERO
                 && premium > Decimal::ZERO
-                && premium.checked_add(fee) == Some(self.funding.debit),
+                && premium.checked_add(fee) == Some(debit),
             "production option debit differs from premium and fee"
         );
         Ok(())

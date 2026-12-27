@@ -1734,16 +1734,20 @@ impl TBankProductionExecutionConfig {
         if journal.requests().is_empty() {
             ClassScope::check_observer_journal(journal, self.instrument)?;
         } else {
-            let id = journal.production_contract_request()?;
+            let ids = journal.production_contract_requests()?;
             anyhow::ensure!(
-                journal
-                    .order(id)
-                    .is_some_and(|order| order.instrument() == self.instrument
-                        && self
+                journal.production_scope().iter().all(|id| self
+                    .reconciliation
+                    .instruments
+                    .iter()
+                    .any(|item| item.manifest.mapping.instrument == *id))
+                    && ids
+                        .iter()
+                        .all(|id| journal.order(*id).is_some_and(|order| self
                             .reconciliation
                             .instruments
                             .iter()
-                            .any(|item| order.matches_listing(item))),
+                            .any(|item| order.matches_listing(item)))),
                 "missing local contract listing"
             );
         }
@@ -2131,7 +2135,8 @@ impl TBankProductionExecutionConfig {
     /// Verify a production derivative account without starting a node.
     ///
     /// Include every security and contract. The first scoped ID must be a derivative.
-    /// The unlocked journal may contain one local purchase, either a working DAY or a terminal order.
+    /// The unlocked journal may contain one local purchase with executions or
+    /// several DAY purchases with no fills, including canceled orders.
     /// The returned mass status covers the observation time only.
     ///
     /// # Errors

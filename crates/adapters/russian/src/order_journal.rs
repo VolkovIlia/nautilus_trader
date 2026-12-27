@@ -876,7 +876,7 @@ impl JournalWriter {
                 }
 
                 if self.production
-                    && let Record::DerivativeSubmit { admission, .. } = record
+                    && let Record::DerivativeSubmit { .. } = record
                 {
                     let row = self
                         .queued
@@ -889,12 +889,6 @@ impl JournalWriter {
                             && row.direct.is_some_and(|terms| !terms.reduce_only && terms.position.is_none()),
                         "production derivative requires one standalone receipt"
                     );
-
-                    if order.family() == Some(InstrumentFamily::Option) {
-                        admission.verify_option_debit(
-                            row.option_multiplier.context("missing option multiplier")?,
-                        )?;
-                    }
                 }
 
                 if let Some(row) = self.queued.get(&order.client_order_id()) {
@@ -5124,19 +5118,50 @@ impl OrderJournal {
             )
     }
 
-    pub(crate) fn production_contract_request(&self) -> anyhow::Result<UUID4> {
+    pub(crate) fn production_contract_requests(&self) -> anyhow::Result<Vec<UUID4>> {
         self.require_consistent_executions()?;
-        let [id] = self.requests()[..] else {
-            anyhow::bail!("expected one retained production contract");
-        };
+        let mut ids = self.requests();
+        anyhow::ensure!(!ids.is_empty(), "expected one retained production contract");
         anyhow::ensure!(
-            self.is_production_contract(id)
-                && self.production_scope().len() == 1
+            ids.iter()
+                .all(|id| self.is_production_contract(*id) && self.entries[id].admission.is_some())
                 && self.undispatched_queue()?.is_empty()
                 && !self.has_pending_list_members()?,
             "unresolved or mixed production contract scope"
         );
+        // Each validated cumulative debit strictly increases. Request UUIDs
+        // and broker list order do not encode admission order.
+        ids.sort_unstable_by_key(|id| {
+            self.entries[id]
+                .admission
+                .as_ref()
+                .expect("checked admission")
+                .cumulative_debit()
+        });
+        Ok(ids)
+    }
+
+    pub(crate) fn production_contract_request(&self) -> anyhow::Result<UUID4> {
+        let [id] = self.production_contract_requests()?[..] else {
+            anyhow::bail!("expected one retained production contract");
+        };
         Ok(id)
+    }
+
+    pub(crate) fn verify_contract_charge(
+        &self,
+        id: UUID4,
+        previous: Option<UUID4>,
+        total: i128,
+        fee: i128,
+    ) -> anyhow::Result<()> {
+        let admission = |request| {
+            self.entries
+                .get(&request)
+                .and_then(|entry| entry.admission.as_deref())
+                .context("missing working contract admission")
+        };
+        admission(id)?.verify_working_charge(total, fee, previous.map(admission).transpose()?)
     }
 
     pub(crate) fn verify_working_contract_charge(
@@ -5144,12 +5169,60 @@ impl OrderJournal {
         total: i128,
         fee: i128,
     ) -> anyhow::Result<()> {
-        let request = self.production_contract_request()?;
-        self.entries[&request]
-            .admission
-            .as_deref()
-            .context("missing working contract admission")?
-            .verify_working_charge(total, fee)
+        self.verify_contract_charge(self.production_contract_request()?, None, total, fee)
+    }
+
+    fn verify_production_purchase(
+        &self,
+        order: &PreparedOrder,
+        admission: &DerivativeAdmission,
+    ) -> anyhow::Result<()> {
+        let opening = self
+            .rest_spot_baseline()
+            .context("missing production derivative opening")?;
+        anyhow::ensure!(
+            self.production_scope.contains(&order.instrument())
+                && (!self.entries.is_empty()
+                    || self.production_instrument == Some(order.instrument()))
+                && order.side() == OrderSide::Buy,
+            "purchase outside production contract scope"
+        );
+        let mut previous = None;
+
+        for entry in self.entries.values() {
+            let peer = entry
+                .admission
+                .as_deref()
+                .context("mixed delivery and contract orders")?;
+            admission.verify_day_peer(peer, order.instrument())?;
+            anyhow::ensure!(
+                entry
+                    .latest
+                    .as_ref()
+                    .is_some_and(|obs| obs.status == crate::orders::BrokerOrderStatus::New
+                        && obs.lots_executed == 0)
+                    && entry.order.direct_submission().map(|event| event.trader_id)
+                        == order.direct_submission().map(|event| event.trader_id)
+                    && (entry.order.instrument() != order.instrument()
+                        || entry.order.uid() == order.uid()
+                            && entry.order.family() == order.family()),
+                "expected acknowledged unfilled DAY purchases for one trader"
+            );
+
+            if previous.is_none_or(|prior: &DerivativeAdmission| {
+                peer.cumulative_debit() > prior.cumulative_debit()
+            }) {
+                previous = Some(peer);
+            }
+        }
+        let multiplier = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?
+            .queued
+            .get(&order.client_order_id())
+            .and_then(|receipt| receipt.option_multiplier);
+        admission.verify_production_opening(order, opening, previous, multiplier)
     }
 
     fn contract_settlement(
@@ -5651,16 +5724,7 @@ impl OrderJournal {
                 if self.production_instrument.is_some()
                     && let Record::DerivativeSubmit { admission, .. } = record
                 {
-                    let opening = self
-                        .rest_spot_baseline()
-                        .context("missing production derivative opening")?;
-                    anyhow::ensure!(
-                        self.production_instrument == Some(order.instrument())
-                            && self.production_scope.len() == 1
-                            && self.entries.is_empty(),
-                        "production derivative requires an exclusive opening"
-                    );
-                    admission.verify_production_opening(order, opening)?;
+                    self.verify_production_purchase(order, admission)?;
                 } else if self.production_instrument.is_some() {
                     anyhow::ensure!(
                         self.rest_spot_baseline.is_some()
@@ -7322,6 +7386,237 @@ mod tests {
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
         verify_contract_submission(family, tif, 5);
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_group_replays_day_purchases(
+        #[values(false, true)] option_first: bool,
+    ) {
+        use nautilus_model::{
+            enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
+        };
+        use rust_decimal::Decimal;
+        use serde_json::json;
+
+        use crate::{
+            orders::tests::fixture,
+            production_risk::{DerivativeFunding, ProductionDerivativeRisk, tests::setup},
+            tbank::Environment,
+        };
+
+        let (mut profile, _, at) = setup();
+        let mut listings = Vec::new();
+        let mut versions = Vec::new();
+
+        for index in 0..2 {
+            let (mut item, mut terms) = fixture();
+            if index == 1 {
+                terms.instrument = InstrumentId::from("SECOND.MOEX");
+                terms.id = "second".into();
+                item.terms_id = terms.id.clone();
+                item.manifest.mapping.instrument = terms.instrument;
+                item.manifest.mapping.uid = "second-uid".into();
+                item.manifest.position_uid = "second-pos".into();
+                item.manifest.ticker = "SECOND".into();
+                let limit = profile.limits.values().next().unwrap().clone();
+                profile.limits.insert(terms.instrument, limit);
+            }
+            item.observed_at = at;
+            item.manifest.expected_activation = Some(1.into());
+            item.manifest.expected_expiry = Some((at.as_u64() + 1_000).into());
+            if option_first == (index == 0) {
+                item.manifest.family = InstrumentFamily::Option;
+                item.manifest.expected_underlying_units = Some(Decimal::TWO);
+            } else {
+                item.manifest.family = InstrumentFamily::Future;
+                terms.money.quotation = QuoteConvention::Points {
+                    tick_value: Decimal::ONE,
+                };
+            }
+            listings.push(item);
+            versions.push(terms);
+        }
+        let client = ClientId::from("TBANK");
+        let account = Environment::Production.account_id("account").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("group.jsonl");
+        let anchor = Some(versions[0].instrument);
+        let mut journal = OrderJournal::create_scoped(&path, "account", anchor).unwrap();
+        let mut history = opening_history("unused");
+        history.executions.clear();
+        history.orders.clear();
+        history.positions.clear();
+        history.contract_postings = Some(std::collections::BTreeMap::new());
+        history.transfers = Some(vec![CashTransferPosting {
+            operation_id: "deposit".into(),
+            at: 5.into(),
+            amount_nanos: history.cash_nanos,
+        }]);
+        journal.retain_rest_spot_baseline(history.clone()).unwrap();
+        journal
+            .extend_production_scope(&versions.iter().map(|terms| terms.instrument).collect())
+            .unwrap();
+        let mut cache = Cache::default();
+        profile.opening_equity_rub_nanos = history.cash_nanos;
+        profile.max_daily_loss_rub_nanos = 1_000_000_000;
+        let mut risk = ProductionDerivativeRisk {
+            profile,
+            max_short_units: HashMap::new(),
+            max_batch_debit_rub_nanos: 75_030_000_000,
+            min_free_rub_nanos: 24_970_000_000,
+        };
+        let mut rows = Vec::new();
+
+        for (index, listing) in [0, 1, 0].into_iter().enumerate() {
+            let item = &listings[listing];
+            let terms = &versions[listing];
+            let now = UnixNanos::from(at.as_u64() + u64::try_from(index).unwrap() * 10);
+            let native = OrderTestBuilder::new(OrderType::Limit)
+                .client_order_id(ClientOrderId::from(format!("ORDER-{index}").as_str()))
+                .instrument_id(terms.instrument)
+                .side(OrderSide::Buy)
+                .time_in_force(TimeInForce::Day)
+                .quantity(Quantity::from(10))
+                .price(Price::from("1.25"))
+                .ts_init(now)
+                .build();
+            let cmd = SubmitOrder::from_order(
+                &native,
+                native.trader_id(),
+                Some(client),
+                None,
+                UUID4::new(),
+                now,
+            );
+            risk.profile.strategy_id = cmd.strategy_id;
+            let mut order =
+                PreparedOrder::from_command("account", &cmd, item, terms, now, 100).unwrap();
+            let _ = order.initial_submission_event(&cmd, account, None, now);
+            cache.add_order(native, None, Some(client), false).unwrap();
+            journal
+                .retain_admission(&cache, client, &cmd, item)
+                .unwrap();
+            let n = i64::try_from(index + 1).unwrap();
+            let funding = DerivativeFunding {
+                held: 0,
+                projected: if index == 2 { 20 } else { 10 },
+                debit: Decimal::new(2501 * n, 2),
+                remaining: Decimal::new(10_000 - 2501 * n, 2),
+                queue_debit: Decimal::ZERO,
+                adjusted_equity_nanos: history.cash_nanos,
+                fees_nanos: i128::from(n) * 10_000_000,
+            };
+            let proof = |risk: &ProductionDerivativeRisk, funding| {
+                DerivativeAdmission::new(risk, &order, funding, now).unwrap()
+            };
+
+            if index > 0 {
+                let before = std::fs::read(&path).unwrap();
+                let mut other = risk.clone();
+                other.max_batch_debit_rub_nanos += 1;
+                assert!(
+                    journal
+                        .admit_derivative(order.clone(), proof(&other, funding.clone()))
+                        .is_err()
+                );
+                let mut stale = funding.clone();
+                stale.debit -= Decimal::new(2501, 2);
+                stale.remaining += Decimal::new(2501, 2);
+                assert!(
+                    journal
+                        .admit_derivative(order.clone(), proof(&risk, stale))
+                        .is_err()
+                );
+                let mut wrong = funding.clone();
+                wrong.fees_nanos -= 10_000_001;
+                assert!(
+                    journal
+                        .admit_derivative(order.clone(), proof(&risk, wrong))
+                        .is_err()
+                );
+
+                if index == 2 {
+                    let mut wrong = funding.clone();
+                    wrong.projected = 10;
+                    assert!(
+                        journal
+                            .admit_derivative(order.clone(), proof(&risk, wrong))
+                            .is_err()
+                    );
+                }
+                assert_eq!(std::fs::read(&path).unwrap(), before);
+            }
+            journal
+                .admit_derivative(order.clone(), proof(&risk, funding))
+                .unwrap();
+            let id = cmd.command_id;
+            let zero = json!({"units":"0","nano":0,"currency":"rub"});
+            let row = json!({
+                "orderId":format!("venue-{index}"),"orderRequestId":id.to_string(),"instrumentUid":order.uid(),
+                "direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "timeInForce":"TIME_IN_FORCE_DAY","orderDate":now.to_datetime_utc().to_string(),
+                "lotsRequested":"1","lotsExecuted":"0","executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+                "initialSecurityPrice":{"units":"1","nano":250_000_000,"currency":if order.has_futures_tick() {"pt."} else {"rub"}},
+                "executedOrderPrice":zero,"executedCommission":zero,"serviceCommission":zero,"stages":[]
+            });
+            journal
+                .observe_unfilled_contract(id, row.clone(), (now.as_u64() + 1).into())
+                .unwrap();
+            rows.push((id, row));
+        }
+        let scope = crate::class_recovery::ClassScope {
+            verified: listings[0].clone(),
+            book: std::sync::Arc::new(TermsBook::new(versions).unwrap()),
+            listings: listings.into(),
+            max_short_lots: None,
+            asset_wallet: None,
+            max_age_ns: 1_000,
+            max_pages: 1,
+        };
+        history.as_of = (at.as_u64() + 90).into();
+
+        for index in [None, Some(1), Some(0), Some(2)] {
+            if let Some(i) = index {
+                let (id, mut row) = rows[i].clone();
+                row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_CANCELLED");
+                journal
+                    .observe_unfilled_contract(id, row, (at.as_u64() + 80).into())
+                    .unwrap();
+            }
+            drop(journal);
+            journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();
+            assert!(journal.production_contract_request().is_err());
+            assert_eq!(
+                journal.production_contract_requests().unwrap(),
+                rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()
+            );
+            let mut prior = None;
+
+            for (id, _) in &rows {
+                journal
+                    .verify_contract_charge(*id, prior, 25_010_000_000, 10_000_000)
+                    .unwrap();
+                assert!(
+                    journal
+                        .verify_contract_charge(*id, prior, 25_010_000_001, 10_000_000)
+                        .is_err()
+                );
+                assert!(
+                    journal
+                        .verify_contract_charge(*id, prior, 25_010_000_000, 10_000_001)
+                        .is_err()
+                );
+                prior = Some(*id);
+            }
+            crate::class_recovery::check_local_contract_replay(
+                &path,
+                &scope,
+                &journal,
+                &history,
+                &[],
+                &cache,
+            );
+        }
     }
 
     fn verify_contract_submission(family: InstrumentFamily, tif: TimeInForce, lot_size: u32) {

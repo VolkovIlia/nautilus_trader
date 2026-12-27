@@ -615,6 +615,7 @@ impl ClassExecutionClient {
         let local_contract_recovery = matches!(mode, ClassMode::ProductionDerivative(_))
             && !owner.journal().requests().is_empty();
         let local_contract_day = local_contract_recovery
+            && owner.journal().production_contract_requests()?.len() == 1
             && owner
                 .journal()
                 .order(owner.journal().production_contract_request()?)
@@ -1274,11 +1275,35 @@ pub(crate) fn verify_contract_replay(
     client: ClientId,
     account: AccountId,
     cut: &ClassCut,
-) -> anyhow::Result<Option<OrderAny>> {
+) -> anyhow::Result<Vec<Option<OrderAny>>> {
     verify_class_reductions(cache, journal, trader, client, account)?;
-    let [report] = cut.orders.as_slice() else {
-        anyhow::bail!("expected a single recovered contract order");
-    };
+    let requests = journal.production_contract_requests()?;
+    anyhow::ensure!(
+        requests.len() == cut.orders.len() && (requests.len() == 1 || cut.facts.is_empty()),
+        "incomplete contract inventory or unsettled group trades"
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::with_capacity(requests.len());
+
+    for report in &cut.orders {
+        anyhow::ensure!(
+            seen.insert(report.client_order_id) && report.account_id == account,
+            "duplicate contract or foreign account"
+        );
+        result.push(verify_contract_order(
+            cache, journal, trader, report, &cut.facts,
+        )?);
+    }
+    Ok(result)
+}
+
+fn verify_contract_order(
+    cache: &Cache,
+    journal: &crate::order_journal::OrderJournal,
+    trader: TraderId,
+    report: &OrderStatusReport,
+    facts: &[ExecutionFillFact],
+) -> anyhow::Result<Option<OrderAny>> {
     let id = report
         .client_order_id
         .context("missing local contract identity")?;
@@ -1291,13 +1316,11 @@ pub(crate) fn verify_contract_replay(
     }
 
     if report.order_status.is_open() {
-        let complete =
-            crate::recovery::verify_active_fact_prefix(&order, trader, report, &cut.facts)?;
+        let complete = crate::recovery::verify_active_fact_prefix(&order, trader, report, facts)?;
         return Ok(complete.then_some(order));
     }
     let settled = Cell::new(true);
-    let fills = cut
-        .facts
+    let fills = facts
         .iter()
         .cloned()
         .map(ExecutionFillFact::into_final_report)
@@ -1327,40 +1350,42 @@ fn verify_contract_applied(
     account: AccountId,
     cut: &ClassCut,
 ) -> anyhow::Result<()> {
-    let order = verify_contract_replay(cache, journal, trader, client, account, cut)?
-        .context("production contract replay incomplete")?;
+    for order in verify_contract_replay(cache, journal, trader, client, account, cut)? {
+        let order = order.context("production contract replay incomplete")?;
+        if matches!(
+            order.status(),
+            OrderStatus::Accepted | OrderStatus::PartiallyFilled
+        ) {
+            let venue = order
+                .venue_order_id()
+                .context("missing working contract venue")?;
+            anyhow::ensure!(
+                cache.venue_order_id(&order.client_order_id()) == Some(&venue)
+                    && cache.client_order_id(&venue) == Some(&order.client_order_id()),
+                "working contract venue mapping differs from cache"
+            );
+        }
 
-    if matches!(
-        order.status(),
-        OrderStatus::Accepted | OrderStatus::PartiallyFilled
-    ) {
-        let venue = order
-            .venue_order_id()
-            .context("missing working contract venue")?;
-        anyhow::ensure!(
-            cache.venue_order_id(&order.client_order_id()) == Some(&venue)
-                && cache.client_order_id(&venue) == Some(&order.client_order_id()),
-            "working contract venue mapping differs from cache"
-        );
-    }
-
-    if !order.filled_qty().is_zero() {
-        let target =
-            nautilus_common::cache::netting_position_id(order.instrument_id(), order.strategy_id());
-        let position = cache
-            .position(&target)
-            .context("missing recovered contract position")?;
-        anyhow::ensure!(
-            order.position_id() == Some(target)
-                && cache.position_id(&order.client_order_id()) == Some(&target)
-                && position.opening_order_id == order.client_order_id()
-                && position.account_id == account
-                && position.instrument_id == order.instrument_id()
-                && position.signed_qty == order.filled_qty().as_decimal(),
-            "recovered contract position differs from local purchase"
-        );
-        submission::DerivativeOpening::recovered_purchase(cache, &order)?
-            .verify(&cut.orders, &cut.facts)?;
+        if !order.filled_qty().is_zero() {
+            let target = nautilus_common::cache::netting_position_id(
+                order.instrument_id(),
+                order.strategy_id(),
+            );
+            let position = cache
+                .position(&target)
+                .context("missing recovered contract position")?;
+            anyhow::ensure!(
+                order.position_id() == Some(target)
+                    && cache.position_id(&order.client_order_id()) == Some(&target)
+                    && position.opening_order_id == order.client_order_id()
+                    && position.account_id == account
+                    && position.instrument_id == order.instrument_id()
+                    && position.signed_qty == order.filled_qty().as_decimal(),
+                "recovered contract position differs from local purchase"
+            );
+            submission::DerivativeOpening::recovered_purchase(cache, &order)?
+                .verify(&cut.orders, &cut.facts)?;
+        }
     }
     Ok(())
 }
@@ -2140,17 +2165,19 @@ impl LifecyclePoll {
         if self.local_contract_recovery {
             let cache = self.cache.try_borrow()?;
 
-            if verify_contract_replay(
+            let replay = verify_contract_replay(
                 &cache,
                 owner.journal(),
                 self.trader,
                 self.client_id,
                 self.account,
                 cut,
-            )?
-            .is_none()
-            {
-                let report = &cut.orders[0];
+            )?;
+
+            for (report, applied) in cut.orders.iter().zip(replay) {
+                if applied.is_some() {
+                    continue;
+                }
                 let id = report
                     .client_order_id
                     .context("missing working contract owner")?;
@@ -2841,10 +2868,22 @@ impl ExecutionClient for ClassExecutionClient {
                 cache.account(&self.account).is_some(),
                 "original contract account missing"
             );
-            let cached = cache
-                .instrument(&self.scope.instrument())
-                .context("original contract missing")?;
-            check_retained_derivative(cached, &native[0])?;
+
+            for id in owner.journal().production_contract_requests()? {
+                let order = owner
+                    .journal()
+                    .order(id)
+                    .context("missing local purchase")?;
+                let instrument = order.instrument();
+                let cached = cache
+                    .instrument(&instrument)
+                    .context("original contract missing")?;
+                let refreshed = native
+                    .iter()
+                    .find(|item| item.id() == instrument)
+                    .context("missing refreshed contract")?;
+                check_retained_derivative(cached, refreshed)?;
+            }
         } else if self.observes_production_derivative() {
             self.scope.check_derivative_journal(owner.journal())?;
             if baseline.is_some() && working.is_none() {
@@ -3114,12 +3153,8 @@ impl ExecutionClient for ClassExecutionClient {
                     .report(self.account, execution, broker, item, cut.opening_at)
                     .map(Some);
             }
-            owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
-            let report = cut
-                .orders
-                .into_iter()
-                .next()
-                .context("missing local contract report")?;
+            let request = owner.retained_request(cmd.client_order_id, cmd.venue_order_id)?;
+            let report = local_contract_report(owner.journal(), request, cut.orders)?;
             anyhow::ensure!(
                 cmd.instrument_id
                     .is_none_or(|id| id == report.instrument_id),
@@ -5037,6 +5072,25 @@ impl ClassPublication {
     }
 }
 
+fn local_contract_report(
+    journal: &crate::order_journal::OrderJournal,
+    request: UUID4,
+    orders: Vec<OrderStatusReport>,
+) -> anyhow::Result<OrderStatusReport> {
+    let order = journal
+        .order(request)
+        .context("missing local contract intent")?;
+    let mut matching = orders
+        .into_iter()
+        .filter(|row| row.client_order_id == Some(order.client_order_id()));
+    let report = matching.next().context("missing local contract report")?;
+    anyhow::ensure!(
+        matching.next().is_none() && report.instrument_id == order.instrument(),
+        "ambiguous local contract report"
+    );
+    Ok(report)
+}
+
 async fn publish_order(
     client: &TBankClient,
     owner: &mut SandboxOrderClient,
@@ -5051,10 +5105,10 @@ async fn publish_order(
         let ClassPublication::Query(_, cached) = publication else {
             anyhow::bail!("production contract recovery is read-only");
         };
-        let mut cut = scope
+        let cut = scope
             .reconcile(client, owner, account, ClassRefresh::Full)
             .await?;
-        let report = cut.orders.pop().context("missing local contract report")?;
+        let report = local_contract_report(owner.journal(), request, cut.orders)?;
         crate::recovery::retained_submission(owner.journal(), &cached, &report)?
             .context("missing local contract submission")?;
         return publish_contract_progress(id, &cached, report, cut.facts, sender);
@@ -8678,6 +8732,28 @@ pub(crate) mod tests {
         };
         let mut cache = Cache::default();
         cache.add_instrument(contract.clone()).unwrap();
+
+        for item in &scope.instruments()[1..] {
+            let other = item.manifest.mapping.instrument;
+            let native = if item.manifest.family == InstrumentFamily::Future {
+                InstrumentAny::FuturesContract(replay_future(other))
+            } else {
+                InstrumentAny::OptionContract(replay_option(other))
+            };
+            cache.add_instrument(native).unwrap();
+        }
+
+        for row in &cut.orders[1..] {
+            let other = row.client_order_id.unwrap();
+            let request = journal.request_for_client(other).unwrap();
+            let selected = local_contract_report(journal, request, cut.orders.clone()).unwrap();
+            assert_eq!(selected, *row);
+            assert!(
+                local_contract_report(journal, request, vec![row.clone(), row.clone()]).is_err()
+            );
+            let order = original.try_order_owned(&other).unwrap();
+            cache.add_order(order, None, Some(client), false).unwrap();
+        }
         cache
             .add_account(AccountAny::from(cut.account_state(account, scope)))
             .unwrap();
@@ -8707,12 +8783,15 @@ pub(crate) mod tests {
                 journal_path: copy.clone(),
                 timeout_secs: 1,
                 max_operation_pages: 1,
-                instruments: vec![scope.verified.clone()],
+                instruments: scope.instruments().to_vec(),
             },
             instrument,
             terms: scope.book.ordered_versions(),
             max_age_ns: 30_000_000_000,
-            additional_instruments: vec![],
+            additional_instruments: scope.instruments()[1..]
+                .iter()
+                .map(|item| item.manifest.mapping.instrument)
+                .collect(),
         };
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let adapter = TBankProductionExecutionFactory
@@ -8753,6 +8832,13 @@ pub(crate) mod tests {
                 Some(&cut.balances[0])
             );
             let cache = cache.borrow();
+
+            for row in &cut.orders {
+                assert_eq!(
+                    cache.order(&row.client_order_id.unwrap()).unwrap().status(),
+                    row.order_status
+                );
+            }
             let native = cache.order(&id).unwrap();
             assert_eq!(native.status(), report.order_status);
             assert_eq!(native.trade_ids().len(), cut.facts.len());

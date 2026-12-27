@@ -18,6 +18,43 @@ pub(super) struct PurchaseReserve {
     futures: i128,
 }
 
+fn verify_contract_group(
+    journal: &OrderJournal,
+    requests: &[UUID4],
+    active: &[BrokerOrderObservation],
+    reserve: &PurchaseReserve,
+) -> anyhow::Result<()> {
+    let listed: HashMap<_, _> = active.iter().map(|row| (row.request_id, row)).collect();
+    anyhow::ensure!(
+        listed.len() == active.len()
+            && listed.len() == reserve.requests.len()
+            && requests == journal.production_contract_requests()?,
+        "incomplete DAY purchase inventory"
+    );
+    let mut remaining = reserve.requests.clone();
+    for &id in requests {
+        let state = journal
+            .latest(id)
+            .context("missing DAY purchase observation")?;
+        anyhow::ensure!(
+            state.lots_executed == 0
+                && if state.status.is_terminal() {
+                    !listed.contains_key(&id) && !remaining.contains(id.as_str())
+                } else {
+                    state.status == BrokerOrderStatus::New
+                        && state.order_date.is_some()
+                        && remaining.remove(id.as_str())
+                        && listed
+                            .get(&id)
+                            .is_some_and(|row| same_working_order(state, row))
+                },
+            "contract group differs from individual states"
+        );
+    }
+    anyhow::ensure!(remaining.is_empty(), "unexplained DAY purchase reserve");
+    Ok(())
+}
+
 impl PurchaseReserve {
     fn add(
         &mut self,
@@ -470,6 +507,34 @@ impl ClassCut {
         Ok(())
     }
 
+    fn bind_contract_group(
+        &mut self,
+        journal: &OrderJournal,
+        account: AccountId,
+        requests: &[UUID4],
+        reserve: &PurchaseReserve,
+    ) -> anyhow::Result<()> {
+        let [wallet] = self.balances.as_slice() else {
+            anyhow::bail!("expected a single contract group wallet");
+        };
+        anyhow::ensure!(
+            crate::execution::money_nanos(wallet.locked)? == reserve.total
+                && self.orders.is_empty()
+                && self.facts.is_empty()
+                && self.units.is_zero(),
+            "contract group wallet differs from open purchases"
+        );
+
+        for &id in requests {
+            self.orders.push(reports::order_report(
+                account,
+                journal.order(id).context("missing contract")?,
+                journal.latest(id).context("missing contract status")?,
+            )?);
+        }
+        Ok(())
+    }
+
     fn bind_working_contract(
         &mut self,
         journal: &OrderJournal,
@@ -908,6 +973,12 @@ impl ClassScope {
         owner: &mut SandboxOrderClient,
         account: AccountId,
     ) -> anyhow::Result<ClassCut> {
+        let requests = owner.journal().production_contract_requests()?;
+        if requests.len() > 1 {
+            return self
+                .contract_group_cut(client, owner, account, &requests)
+                .await;
+        }
         let id = owner.journal().production_contract_request()?;
         let order = owner
             .journal()
@@ -949,6 +1020,101 @@ impl ClassScope {
         owner.journal().verify_private_recovery_inventory()?;
         cut.bind_local_contract(owner.journal(), account, &fills)?;
         cut.require_fresh(clock(), self.max_age_ns)?;
+        Ok(cut)
+    }
+
+    // Price each outstanding purchase against its own incremental risk
+    // decision. An unchanged aggregate block cannot prove the split.
+    async fn contract_group_cut(
+        &self,
+        client: &TBankClient,
+        owner: &mut SandboxOrderClient,
+        account: AccountId,
+        requests: &[UUID4],
+    ) -> anyhow::Result<ClassCut> {
+        let start = clock();
+        let active =
+            crate::reconciliation::active_derivative_orders(client, owner.journal(), &self.book)
+                .await?;
+        let mut reserve = PurchaseReserve::default();
+        let mut previous = None;
+        let mut margins = HashMap::new();
+
+        for &id in requests {
+            let state = owner.recover(id).await?;
+            let journal = owner.journal();
+            let order = journal.order(id).context("missing DAY purchase")?;
+            let item = self.listing(order.instrument())?;
+            anyhow::ensure!(
+                order.matches_listing(item) && state.lots_executed == 0,
+                "changed or filled contract in working DAY group"
+            );
+
+            if !state.status.is_terminal() {
+                let item = item.refreshed(client, &self.book).await?;
+                let at = clock();
+                item.require_derivative_window(at)?;
+                let terms = self.book.resolve(order.instrument(), at, at)?;
+                anyhow::ensure!(
+                    order.matches_listing(&item) && terms.id == order.terms_id(),
+                    "contract group terms changed"
+                );
+                let (amount, fee) =
+                    Self::purchase_cost(client, order, order.lots(), &item, terms, &mut margins)
+                        .await?;
+                let before = reserve.total;
+                reserve.add(id.as_str(), item.manifest.family, amount, fee)?;
+                journal.verify_contract_charge(
+                    id,
+                    previous,
+                    reserve.total - before,
+                    crate::execution::money_nanos(fee)?,
+                )?;
+            }
+            previous = Some(id);
+        }
+        let journal = owner.journal();
+        verify_contract_group(journal, requests, &active, &reserve)?;
+        let opening = journal
+            .rest_spot_baseline()
+            .context("missing contract opening")?;
+        let scope = self.contract_history(journal.account(), opening.opened_at)?;
+        let (history, _, _) = client
+            .read_contract_orders(&scope, self.max_pages, None, Some(&HashSet::new()))
+            .await?;
+        anyhow::ensure!(
+            !opening.verify_observer_refresh(&history)?,
+            "contract group ledger changed"
+        );
+        journal.verify_spot_income(&history)?;
+        let working = (!active.is_empty()).then_some(&reserve);
+        let (mut cut, update) = self
+            .production_derivative_cut(client, journal.account(), Some(&history), working)
+            .await?;
+        anyhow::ensure!(update.is_none(), "cash changed with working contracts");
+        journal.preserve_opening_time(&mut cut.opening);
+        if let Some(first) = cut.opening.first() {
+            cut.opening_at = first.ts_init;
+        }
+
+        for &id in requests {
+            let confirmed = owner.recover(id).await?;
+            anyhow::ensure!(
+                confirmed.lots_executed == 0,
+                "contract group execution requires settlement"
+            );
+        }
+        let journal = owner.journal();
+        let confirmed =
+            crate::reconciliation::active_derivative_orders(client, journal, &self.book).await?;
+        owner.verify_no_stops().await?;
+        journal.verify_private_recovery_inventory()?;
+        verify_contract_group(journal, requests, &confirmed, &reserve)?;
+        verify_contract_group(journal, requests, &active, &reserve)?;
+        cut.bind_contract_group(journal, account, requests, &reserve)?;
+        cut.started_at = start;
+        cut.at = clock();
+        cut.require_fresh(cut.at, self.max_age_ns)?;
         Ok(cut)
     }
 
@@ -1467,7 +1633,9 @@ pub(super) mod tests {
             .account_id(&history.account)
             .unwrap();
         let client = ClientId::from("TBANK");
-        let id = journal.production_contract_request().unwrap();
+        let requests = journal.production_contract_requests().unwrap();
+        let id = requests[0];
+        let group = requests.len() > 1;
         let trader = journal
             .order(id)
             .unwrap()
@@ -1513,7 +1681,7 @@ pub(super) mod tests {
         }
         let state = journal.latest(id).unwrap();
         let partial = state.status == BrokerOrderStatus::Partial;
-        let working = state.status == BrokerOrderStatus::New || partial;
+        let working = !journal.pending().is_empty();
         let mut reserve = PurchaseReserve::default();
 
         let guarantee = if partial && scope.verified.manifest.family == InstrumentFamily::Future {
@@ -1522,7 +1690,24 @@ pub(super) mod tests {
             0
         };
 
-        if partial {
+        if group && working {
+            for id in journal.pending() {
+                let order = journal.order(id).unwrap();
+                reserve
+                    .add(
+                        id.as_str(),
+                        order.family().unwrap(),
+                        Money::from("25 RUB"),
+                        Money::from("0.01 RUB"),
+                    )
+                    .unwrap();
+            }
+            let free = history.cash_nanos - reserve.total;
+            positions["money"][0] = json!({"currency":"rub","units":(free/1_000_000_000).to_string(),"nano":free%1_000_000_000});
+            let locked = json!({"currency":"rub","units":(reserve.total/1_000_000_000).to_string(),"nano":reserve.total%1_000_000_000});
+            positions["blocked"][0] = locked.clone();
+            portfolio["positions"][0]["blockedLots"] = locked;
+        } else if partial {
             let free = history.cash_nanos - 12_510_000_000;
             positions["money"][0] = json!({"currency":"rub","units":(free/1_000_000_000).to_string(),"nano":free%1_000_000_000});
             positions["blocked"][0] =
@@ -1610,7 +1795,31 @@ pub(super) mod tests {
             fills.len()
         };
 
-        if partial {
+        if group {
+            let mut active: Vec<_> = journal
+                .pending()
+                .into_iter()
+                .map(|request| journal.latest(request).unwrap().clone())
+                .collect();
+            active.reverse();
+            verify_contract_group(journal, &requests, &active, &reserve).unwrap();
+            if let Some(first) = active.first() {
+                let mut wrong = active.clone();
+                wrong[0].venue_order_id = "foreign".into();
+                assert!(verify_contract_group(journal, &requests, &wrong, &reserve).is_err());
+                assert!(verify_contract_group(journal, &requests, &active[1..], &reserve).is_err());
+                wrong.push(first.clone());
+                assert!(verify_contract_group(journal, &requests, &wrong, &reserve).is_err());
+            }
+            reserve.total += 1;
+            assert!(
+                cut.bind_contract_group(journal, account, &requests, &reserve)
+                    .is_err()
+            );
+            reserve.total -= 1;
+            cut.bind_contract_group(journal, account, &requests, &reserve)
+                .unwrap();
+        } else if partial {
             let facts = reports::partial_contract_facts(account, journal.order(id).unwrap(), state)
                 .unwrap();
             cut.bind_contract_facts(journal, account, facts, true)
@@ -1645,7 +1854,9 @@ pub(super) mod tests {
                 cache, journal, trader, route, account, &cut,
             )
         };
-        assert!(verify(client).unwrap().is_none());
+        let projected = verify(client).unwrap();
+        assert_eq!(projected.len(), requests.len());
+        assert!(projected.iter().all(Option::is_none));
         assert!(verify(ClientId::from("OTHER")).is_err());
         let retained =
             crate::class_execution::tests::check_contract_engine(path, scope, journal, cache, &cut);
@@ -1655,7 +1866,7 @@ pub(super) mod tests {
         let (status, opening) = scope.mass_status(client, account, cut).unwrap();
         assert!(opening.is_empty());
         assert_eq!(status.execution_facts().len(), count);
-        assert_eq!(status.order_reports().len(), 1);
+        assert_eq!(status.order_reports().len(), requests.len());
         assert_eq!(
             status.position_reports()[&scope.instrument()][0].signed_decimal_qty,
             units

@@ -5704,8 +5704,23 @@ lots are priced for the reserve. The account reflects the confirmed debit,
 while individual trade commissions remain unknown until terminal settlement.
 Use retained execution facts to inspect those trades. Final fill reports
 require settlement. Recovery checks the earlier trades before applying any
-additional executions or final fees. Concurrent local contract orders and
-live restart acceptance remain outstanding.
+additional executions or final fees.
+
+For concurrent local DAY purchases, the production factory and
+`refresh_derivative_state()` reconcile unfilled orders in a journal whose
+scope covers the contracts. Each new purchase requires an acknowledged
+group, a common account, trader, strategy and funding policy, and a flat
+opening. Repeated purchases share the position limit for their contract.
+The difference between consecutive cumulative funding decisions gives
+each individual reserve and fee. Cancellation releases only that order's
+reserve. Both active lists must agree with the individual broker states,
+operations, collateral and wallet. Native recovery verifies every order
+and venue alias before publishing balances. A trade in such a group
+requires separate settlement and stops this recovery path.
+
+Model tests cover three interleaved orders in both futures-first and
+options-first sequences with restarts after each cancellation. Live
+restart acceptance and production contract dispatch remain outstanding.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
