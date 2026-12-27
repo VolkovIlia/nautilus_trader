@@ -61,6 +61,8 @@ pub struct ProductionCashHistoryAudit {
     pub spot_executions: usize,
     pub trades: usize,
     pub bond_coupon_postings: usize,
+    /// Executed coupon credits in broker operation ID order.
+    pub bond_coupons: Vec<history_recovery::BondCouponPosting>,
     pub dividends: Vec<history_recovery::DividendPosting>,
     pub transfers: Vec<history_recovery::CashTransferPosting>,
 }
@@ -567,6 +569,7 @@ impl TBankClient {
                 .map(|execution| execution.trades.len())
                 .sum(),
             bond_coupon_postings: history.bond_coupons.len(),
+            bond_coupons: history.bond_coupons.clone(),
             dividends: history.dividends.clone(),
             transfers: history
                 .transfers

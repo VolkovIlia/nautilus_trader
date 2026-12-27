@@ -141,13 +141,18 @@ impl HistoricalSpotExecution {
     }
 }
 
+/// `AccountState` info key for executed RUB bond coupons in operation ID order.
+pub const BOND_COUPON_INFO: &str = "tbank.bond_coupons.v1";
+
+/// A confirmed RUB coupon credit, separate from accrued interest paid on a trade.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct BondCouponPosting {
-    operation_id: String,
-    instrument_id: InstrumentId,
-    at: UnixNanos,
-    amount_nanos: i128,
+pub struct BondCouponPosting {
+    pub operation_id: String,
+    pub instrument_id: InstrumentId,
+    pub at: UnixNanos,
+    /// Positive payment in billionths of a ruble.
+    pub amount_nanos: i128,
 }
 
 /// `AccountState` info key for the complete confirmed RUB dividend and tax history.
@@ -286,26 +291,28 @@ fn verify_coupon_postings(
     mut cash: i128,
 ) -> anyhow::Result<i128> {
     anyhow::ensure!(since <= as_of, "coupon history moved backwards");
+    anyhow::ensure!(
+        next.windows(2)
+            .all(|pair| pair[0].operation_id < pair[1].operation_id),
+        "unordered or duplicate coupon history"
+    );
     let mut baseline_coupons: HashMap<_, _> = prior
         .iter()
         .map(|posting| (posting.operation_id.as_str(), posting))
         .collect();
 
-    let mut seen = HashSet::new();
-
     for posting in next {
         anyhow::ensure!(
-            seen.insert(&posting.operation_id) && posting.at <= as_of,
-            "duplicate or future coupon credit"
+            !posting.operation_id.trim().is_empty()
+                && posting.at <= as_of
+                && posting.amount_nanos > 0,
+            "invalid coupon credit"
         );
 
         if let Some(prior) = baseline_coupons.remove(posting.operation_id.as_str()) {
             anyhow::ensure!(prior == posting, "confirmed coupon changed");
         } else {
-            anyhow::ensure!(
-                posting.at >= since && posting.amount_nanos > 0,
-                "invalid new broker coupon"
-            );
+            anyhow::ensure!(posting.at >= since, "invalid new broker coupon");
             cash = cash
                 .checked_add(posting.amount_nanos)
                 .context("coupon cash overflow")?;
@@ -399,7 +406,7 @@ impl ReconciledSpotHistory {
     }
 
     pub(crate) fn attach_cash_postings(&self, event: &mut AccountState) -> anyhow::Result<()> {
-        if self.dividends.is_empty() && self.transfers.is_none() {
+        if self.bond_coupons.is_empty() && self.dividends.is_empty() && self.transfers.is_none() {
             return Ok(());
         }
         anyhow::ensure!(
@@ -420,6 +427,22 @@ impl ReconciledSpotHistory {
             })?;
             let value = ReportedCashTransfers::encode(event, net)?;
             info.insert(ReportedCashTransfers::KEY.to_owned(), value.into());
+        }
+
+        if !self.bond_coupons.is_empty() {
+            let coupons = self
+                .bond_coupons
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "operation_id": row.operation_id,
+                        "instrument_id": row.instrument_id,
+                        "ts_event": row.at,
+                        "amount_nanos": row.amount_nanos.to_string(),
+                    })
+                })
+                .collect();
+            info.insert(BOND_COUPON_INFO.to_owned(), Value::Array(coupons).into());
         }
 
         if self.dividends.is_empty() {
@@ -1228,6 +1251,36 @@ struct Operation {
     trades_info: Option<Trades>,
 }
 
+impl Operation {
+    // A supplied instrument UID is authoritative. Never fall back to a
+    // position on a conflicting UID or select among multiple listings.
+    fn income_instrument<'a>(
+        &self,
+        instruments: &HashMap<&str, &'a VerifiedInstrument>,
+    ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
+        let position = self.position_uid.as_deref().filter(|id| !id.is_empty());
+        if let Some(uid) = self.instrument_uid.as_deref().filter(|id| !id.is_empty()) {
+            let issue = *instruments
+                .get(uid)
+                .context("unverified income instrument")?;
+            anyhow::ensure!(
+                position.is_none_or(|id| id == issue.manifest.position_uid),
+                "income position conflicts with instrument"
+            );
+            return Ok(Some(issue));
+        }
+        let Some(position) = position else {
+            return Ok(None);
+        };
+        let mut matches = instruments
+            .values()
+            .filter(|v| v.manifest.position_uid == position);
+        let issue = *matches.next().context("unverified income position")?;
+        anyhow::ensure!(matches.next().is_none(), "ambiguous income position");
+        Ok(Some(issue))
+    }
+}
+
 #[derive(Deserialize)]
 struct Trades {
     trades: Vec<Trade>,
@@ -1938,37 +1991,13 @@ fn spot_ledger(
                     if credit { payment > 0 } else { payment < 0 },
                     "invalid dividend payment sign"
                 );
-                let uid = operation
-                    .instrument_uid
-                    .as_deref()
-                    .filter(|id| !id.is_empty());
-                let position = operation
-                    .position_uid
-                    .as_deref()
-                    .filter(|id| !id.is_empty());
-                let issue = if let Some(uid) = uid {
-                    Some(
-                        *instruments
-                            .get(uid)
-                            .context("unverified dividend instrument")?,
-                    )
-                } else if let Some(position) = position {
-                    let mut matches = instruments
-                        .values()
-                        .filter(|v| v.manifest.position_uid == position);
-                    let issue = *matches.next().context("unverified dividend position")?;
-                    anyhow::ensure!(matches.next().is_none(), "ambiguous dividend position");
-                    Some(issue)
-                } else {
-                    None
-                };
-
+                let issue = operation.income_instrument(&instruments)?;
                 if let Some(issue) = issue {
                     anyhow::ensure!(
                         matches!(
                             issue.manifest.family,
                             InstrumentFamily::Share | InstrumentFamily::Fund
-                        ) && position.is_none_or(|id| id == issue.manifest.position_uid),
+                        ),
                         "invalid dividend instrument or position"
                     );
                 }
@@ -1981,16 +2010,11 @@ fn spot_ledger(
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
-                let bond = instruments
-                    .get(operation.instrument_uid.as_deref().unwrap_or_default())
-                    .context("coupon refers to an unverified bond")?;
+                let bond = operation
+                    .income_instrument(&instruments)?
+                    .context("coupon requires a verified bond")?;
                 anyhow::ensure!(
-                    bond.manifest.family == InstrumentFamily::Bond
-                        && payment > 0
-                        && operation
-                            .position_uid
-                            .as_deref()
-                            .is_none_or(|uid| uid == bond.manifest.position_uid || uid.is_empty()),
+                    bond.manifest.family == InstrumentFamily::Bond && payment > 0,
                     "invalid broker coupon payment"
                 );
                 bond_coupons.push(BondCouponPosting {
@@ -4634,6 +4658,7 @@ mod tests {
             spot_executions: history.executions.len(),
             trades: history.executions[0].trades.len(),
             bond_coupon_postings: history.bond_coupons.len(),
+            bond_coupons: history.bond_coupons,
             dividends: history.dividends,
             transfers: history.transfers.unwrap(),
         };
@@ -4702,6 +4727,7 @@ mod tests {
                     .unwrap(),
                 1_000_000_000_000
             );
+            assert_eq!(report.getattr("bond_coupons").unwrap().len().unwrap(), 0);
             let rows = report.getattr("dividends").unwrap();
             assert_eq!(
                 rows.get_item(0)

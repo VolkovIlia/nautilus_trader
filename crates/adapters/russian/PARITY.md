@@ -4815,6 +4815,8 @@ for entry in audit.transfers:
     print(entry.operation_id, entry.ts_event, entry.amount_nanos)
 for entry in audit.dividends:
     print(entry.instrument_id, entry.amount_nanos)
+for entry in audit.bond_coupons:
+    print(entry.instrument_id, entry.ts_event, entry.amount_nanos)
 ```
 
 Rust callers can use `TBankInstrumentUniverse::audit_production_cash_history`
@@ -4830,7 +4832,18 @@ journal = TBankOrderJournal(path, account, production_instrument=first_instrumen
 transfers = journal.read_cash_transfers()
 rows = journal.read_dividend_postings()
 net_nanos = sum(row.amount_nanos for row in rows)
+coupons = journal.read_bond_coupons()
+coupon_nanos = sum(row.amount_nanos for row in coupons)
 ```
+
+For coupons, Rust exposes `OrderJournal::read_bond_coupons` and
+`ProductionCashHistoryAudit.bond_coupons`. Each Python `TBankBondCouponPosting`
+identifies one issue. A position UID must resolve uniquely when the instrument
+UID is absent. An unknown or conflicting instrument UID blocks recovery.
+The same credits appear under `tbank.bond_coupons.v1` in reported
+`AccountState.info`. Deduplicate snapshots by operation ID. The amounts
+already contribute to bond income. A calendar date or an accrued interest
+payment on a trade cannot establish receipt of a coupon.
 
 Rust exposes `OrderJournal::read_dividend_postings` and
 `ProductionCashHistoryAudit.dividends`. The offline reader returns integer

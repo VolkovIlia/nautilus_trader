@@ -35,6 +35,7 @@ __all__ = [
     "RussianBarCoverage",
     "RussianBarMapping",
     "RussianTradingCalendar",
+    "TBankBondCouponPosting",
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",

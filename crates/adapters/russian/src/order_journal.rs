@@ -1719,6 +1719,25 @@ impl OrderJournal {
             .variation_margin_postings()
     }
 
+    /// Reads confirmed bond coupon credits from an offline production journal.
+    /// The original production header instrument identifies the account journal.
+    ///
+    /// # Errors
+    /// Returns an error if the journal is locked, invalid, outside the requested
+    /// scope or has no confirmed opening history.
+    pub fn read_bond_coupons(
+        path: &Path,
+        account: &str,
+        production_instrument: InstrumentId,
+    ) -> anyhow::Result<Vec<BondCouponPosting>> {
+        let journal = Self::read_scoped(path, account, Some(production_instrument))?;
+        journal.require_consistent_executions()?;
+        let income = journal
+            .confirmed_income()
+            .context("missing income baseline")?;
+        Ok(income.coupons.to_vec())
+    }
+
     /// Reads confirmed dividend credits and tax debits from an offline production journal.
     /// The original production header instrument identifies the account journal.
     ///

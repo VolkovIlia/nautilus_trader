@@ -4132,6 +4132,17 @@ impl PyTBankCashHistoryAudit {
             .collect()
     }
 
+    /// Executed RUB coupon credits in broker operation ID order.
+    #[getter]
+    fn bond_coupons(&self) -> Vec<PyTBankBondCouponPosting> {
+        self.inner
+            .bond_coupons
+            .iter()
+            .cloned()
+            .map(|inner| PyTBankBondCouponPosting { inner })
+            .collect()
+    }
+
     /// Includes signed tax debits even when no instrument was reported.
     #[getter]
     fn dividends(&self) -> Vec<PyTBankDividendPosting> {
@@ -4169,6 +4180,42 @@ impl PyTBankCashTransferPosting {
     }
 
     /// Positive for deposits and negative for withdrawals, in billionths of a ruble.
+    #[getter]
+    fn amount_nanos(&self) -> i128 {
+        self.inner.amount_nanos
+    }
+}
+
+/// A confirmed RUB bond coupon credit.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankBondCouponPosting",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyTBankBondCouponPosting {
+    inner: crate::history_recovery::BondCouponPosting,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankBondCouponPosting {
+    #[getter]
+    fn operation_id(&self) -> &str {
+        &self.inner.operation_id
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id
+    }
+
+    #[getter]
+    fn ts_event(&self) -> u64 {
+        self.inner.at.as_u64()
+    }
+
+    /// Positive payment, in billionths of a ruble.
     #[getter]
     fn amount_nanos(&self) -> i128 {
         self.inner.amount_nanos
@@ -4308,6 +4355,23 @@ impl PyTBankOrderJournal {
                 .map(|rows| {
                     rows.into_iter()
                         .map(|inner| PyTBankCashTransferPosting { inner })
+                        .collect()
+                })
+                .map_err(to_pyruntime_err)
+        })
+    }
+
+    /// Read confirmed bond coupon credits from a production journal.
+    /// Returns rows in broker operation ID order. Requires a confirmed opening history.
+    fn read_bond_coupons(&self, py: Python<'_>) -> PyResult<Vec<PyTBankBondCouponPosting>> {
+        let instrument = self
+            .production_instrument
+            .ok_or_else(|| to_pyvalue_err("coupon history requires a production journal"))?;
+        py.detach(|| {
+            OrderJournal::read_bond_coupons(&self.path, &self.account, instrument)
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|inner| PyTBankBondCouponPosting { inner })
                         .collect()
                 })
                 .map_err(to_pyruntime_err)
@@ -6441,6 +6505,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankBrokerReportCoverage>()?;
     m.add_class::<PyTBankCashHistoryAudit>()?;
     m.add_class::<PyTBankCashTransferPosting>()?;
+    m.add_class::<PyTBankBondCouponPosting>()?;
     m.add_class::<PyTBankDividendPosting>()?;
     m.add_class::<PyTBankVariationMarginPosting>()?;
     m.add_class::<PyTBankOrderJournal>()?;

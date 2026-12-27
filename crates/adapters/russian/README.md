@@ -674,6 +674,21 @@ records the intent. Estimated proceeds do not increase buying power.
 Cancellation does not require an estimate.
 
 The history cut stores verified coupon postings separately from trades.
+The Rust and Python cash history audits expose `bond_coupons` alongside
+the existing `bond_coupon_postings` count. Each row gives the operation ID,
+instrument ID, posting time (`at` in Rust, `ts_event` in Python) and positive
+`amount_nanos` in billionths of a ruble. Read the same rows offline with
+`OrderJournal::read_bond_coupons` or `TBankOrderJournal.read_bond_coupons()`.
+The journal header identifies the account scope. Results cover all confirmed
+issues in broker operation ID order.
+
+A strategy can inspect `AccountState.info["tbank.bond_coupons.v1"]` when
+coupons are present. Amounts there are decimal integer strings. The broker
+instrument UID must agree with any supplied position UID. Without an
+instrument UID, a coupon needs a unique verified position UID. Ambiguous
+or unidentified coupons prevent recovery. These rows describe credits
+already reflected in the balance and bond PnL. Do not book them again.
+
 The running node checks for coupon credits and refreshes the reported cash
 balance after verifying the operation history. A calendar entry supplies
 reference data, while an executed broker operation supplies cash authority.

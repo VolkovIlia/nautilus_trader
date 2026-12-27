@@ -20,7 +20,7 @@ use serde_json::json;
 
 use crate::{
     accounts::AccountObservation,
-    history_recovery::{DIVIDEND_INFO, ReconciledSpotHistory},
+    history_recovery::{BOND_COUPON_INFO, DIVIDEND_INFO, ReconciledSpotHistory},
     provider::{InstrumentFamily, VerifiedInstrument},
 };
 
@@ -231,7 +231,9 @@ pub(crate) fn renew_marks(
     }
     // A mark renewal carries confirmed income forward without certifying a fresh cash query.
     let mut info = prior.info.as_ref().map_or_default(Params::to_shared_map);
-    info.retain(|key, _| key == DIVIDEND_INFO || key == ReportedDividendIncome::KEY);
+    info.retain(|key, _| {
+        key == BOND_COUPON_INFO || key == DIVIDEND_INFO || key == ReportedDividendIncome::KEY
+    });
     info.insert(
         ReportedBondValuation::KEY.to_owned(),
         json!({"instruments":rows}).into(),
@@ -751,15 +753,33 @@ mod tests {
             (window, window),
         )
         .unwrap();
-        let mut history = replay_production(
-            "account",
-            1.into(),
-            19.into(),
-            operations,
-            &inventory,
-            &verified,
-        )
-        .unwrap();
+        let replay = |ops, issues: &[VerifiedInstrument]| {
+            replay_production("account", 1.into(), 19.into(), ops, &inventory, issues)
+        };
+        let mut history = replay(operations.clone(), &verified).unwrap();
+        let mut position_only = operations.clone();
+        position_only[1]
+            .as_object_mut()
+            .unwrap()
+            .remove("instrumentUid");
+        let by_position = replay(position_only.clone(), &verified).unwrap();
+        assert_eq!(by_position.bond_coupons, history.bond_coupons);
+        assert_eq!(by_position.cash_nanos, history.cash_nanos);
+        let mut ambiguous = verified.clone();
+        ambiguous[1].manifest.position_uid = "pos-A".into();
+        assert!(replay(position_only, &ambiguous).is_err());
+
+        for (uid, position) in [
+            ("A", "pos-B"),
+            ("unknown", "pos-A"),
+            ("", "unknown"),
+            ("", ""),
+        ] {
+            let mut changed = operations.clone();
+            changed[1]["instrumentUid"] = json!(uid);
+            changed[1]["positionUid"] = json!(position);
+            assert!(replay(changed, &verified).is_err());
+        }
 
         for uid in ["A", "B"] {
             history.orders.insert(
@@ -785,11 +805,20 @@ mod tests {
             22.into(),
             Some(currency),
         );
+        history.attach_cash_postings(&mut event).unwrap();
         history
             .attach_bond_values(&mut event, &verified, &inventory, 10, &[])
             .unwrap();
         let event: AccountState =
             serde_json::from_slice(&serde_json::to_vec(&event).unwrap()).unwrap();
+        let coupons = json!([{
+            "operation_id":"coupon","instrument_id":"A.MOEX","ts_event":10,
+            "amount_nanos":"10000000000"
+        }]);
+        assert_eq!(
+            event.info.as_ref().unwrap().get(BOND_COUPON_INFO),
+            Some(&coupons)
+        );
         let positions = history
             .native_positions_for_account(account, TraderId::from("TEST-001"), &instruments)
             .unwrap();
@@ -894,6 +923,10 @@ mod tests {
             values.clone(),
         )
         .unwrap();
+        assert_eq!(
+            renewed.info.as_ref().unwrap().get(BOND_COUPON_INFO),
+            Some(&coupons)
+        );
         assert_eq!(
             renewed.info.as_ref().unwrap().get(DIVIDEND_INFO),
             Some(&postings)

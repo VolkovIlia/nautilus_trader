@@ -36,6 +36,7 @@ from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexBondBoard
 from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import RussianBarMapping
+from nautilus_trader.adapters.russian import TBankBondCouponPosting
 from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankCashTransferPosting
 from nautilus_trader.adapters.russian import TBankDataClientConfig
@@ -9701,6 +9702,94 @@ def test_offline_journal_cash_transfers_require_verified_history(tmp_path: Path)
     with pytest.raises(ValueError, match="production journal"):
         TBankOrderJournal(path, "demo").read_cash_transfers()
     assert path.read_bytes() == data
+
+
+def test_offline_journal_bond_coupons_preserve_issue_and_exact_income(tmp_path: Path) -> None:
+    """
+    Recover two coupons independently of the journal header instrument.
+    """
+    path = tmp_path / "coupons.jsonl"
+    header_id = InstrumentId.from_str("SBER-TQBR.MOEX")
+    header = {"version": 2, "environment": f"production:{header_id}", "account": "demo"}
+    journal = TBankOrderJournal(path, "demo", production_instrument=header_id)
+    first = InstrumentId.from_str("SU26243RMFS4-TQOB.MOEX")
+    second = InstrumentId.from_str("SU29024RMFS5-TQOB.MOEX")
+
+    fixed = {
+        "operation_id": "a",
+        "instrument_id": str(first),
+        "at": 9,
+        "amount_nanos": 10_000_000_001,
+    }
+
+    floating = {
+        "operation_id": "b",
+        "instrument_id": str(second),
+        "at": 8,
+        "amount_nanos": 20_000_000_002,
+    }
+
+    def write(rows: list[dict]) -> bytes:
+        baseline = {
+            "account": "demo",
+            "opened_at": 1,
+            "as_of": 10,
+            "cash_nanos": 30_000_000_003,
+            "positions": {},
+            "executions": [],
+            "orders": {},
+            "bond_coupons": rows,
+        }
+
+        records = [{"Header": header}, {"RestSpotBaseline": baseline}]
+        data = "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in records).encode()
+        path.write_bytes(data)
+        return data
+
+    data = write([fixed, floating])
+    a, b = journal.read_bond_coupons()
+    assert isinstance(a, TBankBondCouponPosting)
+    assert (a.operation_id, a.instrument_id, a.ts_event, a.amount_nanos) == (
+        "a",
+        first,
+        9,
+        10_000_000_001,
+    )
+    assert (b.operation_id, b.instrument_id, b.ts_event, b.amount_nanos) == (
+        "b",
+        second,
+        8,
+        20_000_000_002,
+    )
+    assert journal.read_dividend_postings() == []
+    with pytest.raises(RuntimeError, match="journal scope/version mismatch"):
+        TBankOrderJournal(path, "demo", production_instrument=first).read_bond_coupons()
+    with pytest.raises(ValueError, match="production journal"):
+        TBankOrderJournal(path, "demo").read_bond_coupons()
+    assert path.read_bytes() == data
+
+    # Reopening after an income-only update must return the latest cut exactly once.
+    updated = json.loads(data.splitlines()[1])["RestSpotBaseline"]
+    updated["as_of"] = 12
+    updated["cash_nanos"] += 1
+    updated["bond_coupons"].append(fixed | {"operation_id": "c", "at": 11, "amount_nanos": 1})
+    update = json.dumps({"RestSpotCouponCredit": updated}, separators=(",", ":"))
+    path.write_bytes(data + update.encode() + b"\n")
+
+    for _ in range(2):
+        assert [row.operation_id for row in journal.read_bond_coupons()] == ["a", "b", "c"]
+
+    for rows in [
+        [floating, fixed],
+        [fixed, fixed],
+        [fixed | {"operation_id": " "}],
+        [fixed | {"at": 11}],
+        [fixed | {"amount_nanos": -1}],
+    ]:
+        data = write(rows)
+        with pytest.raises(RuntimeError):
+            journal.read_bond_coupons()
+        assert path.read_bytes() == data
 
 
 def test_offline_journal_dividends_preserve_signed_tax_and_account_scope(tmp_path: Path) -> None:
