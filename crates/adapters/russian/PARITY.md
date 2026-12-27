@@ -1055,8 +1055,9 @@ below. The example uses an indicative clean price and one individual bond.
 
 ```python
 instrument_id = InstrumentId.from_str("RU000A10DQA8-TQOB.MOEX")
-provider = await client.moex_instruments(
-    [("bond", instrument_id)],
+provider = await client.moex_board_bonds(
+    board,
+    [instrument_id],
     broker_fx_account=account_id,
     max_fx_age_ns=120_000_000_000,
 )
@@ -1065,6 +1066,12 @@ clean, accrued, dirty = provider.bond_fx_valuation_nanos(
     instrument_id, snapshot, Decimal("100"), Decimal("1"), board=board
 )
 ```
+
+Rust exposes `TBankClient::moex_board_bonds_with_broker_fx`. The time
+limit covers the whole selection, including any extra calendar reads.
+A mismatch rejects the selection. Supply both broker arguments together
+and omit `bond_terms_json`. Neither the account nor refresh permission
+is retained in the catalog.
 
 The result uses the ISS settlement day's accrual and returns RUB
 nanounits at the snapshot time. It does not publish a settlement quote
@@ -1132,11 +1139,14 @@ pending settlement and buyback reservations block the transition.
 Cash, accrued basis and clean basis stay unchanged until a separate
 financial action changes them.
 
-For RUB principal and RUB settlement only, an explicit zero with an
-empty currency code in the broker accrual can be matched against a
-zero ISS amount. The mark also requires a zero in the settlement
-calendar. Missing fields, nonzero amounts with an empty currency code
-and conflicting currency codes remain invalid.
+A broker reference may explicitly report zero interest with an empty
+currency code. Require zero ISS interest and a matching settlement
+calendar. For foreign principal, discovery also requests that calendar
+and requires explicit zero units and nanos for both interest and its
+percentage on the settlement date, with matching outstanding principal.
+A production FX estimate must confirm zero RUB interest separately.
+Missing fields, nonzero amounts with an empty currency code and
+conflicting currency codes remain invalid.
 
 When a RUB issue repays part of its principal on the future settlement
 date, attach its ISS schedule before discovery. The original board

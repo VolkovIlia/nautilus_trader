@@ -601,6 +601,8 @@ class TBankHistoryClient:
         instrument_ids: typing.Sequence[model.InstrumentId],
         *,
         bond_terms_json: str | None = None,
+        broker_fx_account: str | None = None,
+        max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def bond_accrual_snapshot(
         self,

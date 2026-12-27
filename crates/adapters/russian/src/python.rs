@@ -1498,17 +1498,8 @@ impl PyTBankHistoryClient {
         broker_fx_account: Option<String>,
         max_fx_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        if broker_fx_account.is_some() != max_fx_age_ns.is_some()
-            || (broker_fx_account.is_some() && bond_terms_json.is_some())
-        {
-            return Err(to_pyvalue_err(
-                "supply broker_fx_account and max_fx_age_ns together, without bond_terms_json",
-            ));
-        }
-        let terms = bond_terms_json
-            .map(parse_terms)
-            .transpose()?
-            .unwrap_or_default();
+        let terms =
+            parse_discovery_terms(bond_terms_json, broker_fx_account.as_deref(), max_fx_age_ns)?;
         let selections = parse_selections(selections)?;
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -1960,7 +1951,7 @@ impl PyTBankHistoryClient {
     }
 
     /// Verify each requested ISS bond against its broker reference and dated terms.
-    #[pyo3(signature=(board,instrument_ids,*,bond_terms_json=None))]
+    #[pyo3(signature=(board,instrument_ids,*,bond_terms_json=None,broker_fx_account=None,max_fx_age_ns=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
     fn moex_board_bonds<'py>(
         &self,
@@ -1968,18 +1959,24 @@ impl PyTBankHistoryClient {
         board: &PyMoexBondBoard,
         instrument_ids: Vec<InstrumentId>,
         bond_terms_json: Option<&str>,
+        broker_fx_account: Option<String>,
+        max_fx_age_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         let selection = board.inner.clone();
-        let terms = bond_terms_json
-            .map(parse_terms)
-            .transpose()?
-            .unwrap_or_default();
+        let terms =
+            parse_discovery_terms(bond_terms_json, broker_fx_account.as_deref(), max_fx_age_ns)?;
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let universe = client
-                .moex_board_bonds(&selection, &instrument_ids, terms)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let universe = if let Some((account, age)) = broker_fx_account.zip(max_fx_age_ns) {
+                client
+                    .moex_board_bonds_with_broker_fx(&selection, &instrument_ids, &account, age)
+                    .await
+            } else {
+                client
+                    .moex_board_bonds(&selection, &instrument_ids, terms)
+                    .await
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
         })
     }
@@ -6187,6 +6184,24 @@ fn parse_exposure_limits(
         .map(serde_json::from_str::<CashExposureLimits>)
         .transpose()
         .map_err(|_| to_pyvalue_err("invalid production cash exposure limits"))
+}
+
+fn parse_discovery_terms(
+    bond_terms_json: Option<&str>,
+    broker_fx_account: Option<&str>,
+    max_fx_age_ns: Option<u64>,
+) -> PyResult<Vec<DatedTerms>> {
+    if broker_fx_account.is_some() != max_fx_age_ns.is_some()
+        || (broker_fx_account.is_some() && bond_terms_json.is_some())
+    {
+        return Err(to_pyvalue_err(
+            "supply broker_fx_account and max_fx_age_ns together, without bond_terms_json",
+        ));
+    }
+    Ok(bond_terms_json
+        .map(parse_terms)
+        .transpose()?
+        .unwrap_or_default())
 }
 
 fn parse_terms(terms_json: &str) -> PyResult<Vec<DatedTerms>> {

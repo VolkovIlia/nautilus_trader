@@ -18,6 +18,7 @@ use super::{InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, WireI
 use crate::{
     common::segment,
     live_instruments,
+    moex::IssBondBoard,
     tbank::{Environment, Quotation, TBankClient, evidence_digest, integer},
 };
 
@@ -34,6 +35,17 @@ impl TBankClient {
         account: &str,
         max_age_ns: u64,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
+        self.bounded_bond_fx(selections, account, max_age_ns, None)
+            .await
+    }
+
+    pub(super) async fn bounded_bond_fx(
+        &self,
+        selections: &[(InstrumentFamily, InstrumentId)],
+        account: &str,
+        max_age_ns: u64,
+        board: Option<&IssBondBoard>,
+    ) -> anyhow::Result<TBankInstrumentUniverse> {
         segment(account)?;
         anyhow::ensure!(
             (1..=120_000_000_000).contains(&max_age_ns),
@@ -41,7 +53,7 @@ impl TBankClient {
         );
         tokio::time::timeout(
             std::time::Duration::from_nanos(max_age_ns),
-            self.discover_bond_fx(selections, account, max_age_ns),
+            self.discover_bond_fx(selections, account, max_age_ns, board),
         )
         .await
         .context("bond FX selection expired")?
@@ -52,6 +64,7 @@ impl TBankClient {
         selections: &[(InstrumentFamily, InstrumentId)],
         account: &str,
         max_age_ns: u64,
+        board: Option<&IssBondBoard>,
     ) -> anyhow::Result<TBankInstrumentUniverse> {
         let clock = get_atomic_clock_realtime();
         let start = clock.get_time_ns();
@@ -116,6 +129,11 @@ impl TBankClient {
         let mut universe =
             TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, now, terms)?;
         universe.broker_fx_environment = has_fx.then_some(environment);
+        if let Some(board) = board {
+            self.check_board_rows(&universe, board, selections, &rows, start)
+                .await?;
+            anyhow::ensure!(clock.get_time_ns() < end, "bond FX selection expired");
+        }
         Ok(universe)
     }
 }
@@ -130,11 +148,22 @@ fn rounded_principal(
     rate: Decimal,
 ) -> anyhow::Result<Decimal> {
     let nominal = reference.nominal.as_ref().context("missing bond nominal")?;
-    let accrued = live_instruments::money(
-        &row["aciValue"],
-        nominal.currency.to_ascii_uppercase().parse()?,
-    )?
-    .normalize();
+    // Only the principal estimate uses this zero. The RUB preview must
+    // independently report zero below. Valuation still requires ISS and calendar evidence.
+    let accrued = if super::accrual::blank_zero(&row["aciValue"]) {
+        let estimate = &preview["extraBond"]["aciValue"];
+        anyhow::ensure!(
+            estimate["units"] == "0" && estimate["nano"] == 0,
+            "missing explicit zero in production bond FX estimate"
+        );
+        Decimal::ZERO
+    } else {
+        live_instruments::money(
+            &row["aciValue"],
+            nominal.currency.to_ascii_uppercase().parse()?,
+        )?
+        .normalize()
+    };
     let face = nominal.value.decimal()?.normalize();
     let tick = reference.min_price_increment.decimal()?.normalize();
     let rate = rate.normalize();
@@ -750,6 +779,24 @@ mod tests {
                 .to_string()
                 .contains("environment mismatch")
         );
+    }
+
+    #[rstest::rstest]
+    fn blank_zero_principal_preview_requires_explicit_rub_zero() {
+        let mut row = bond();
+        row["aciValue"] = json!({"currency":"","units":"0","nano":0});
+        let mut response = preview();
+        response["extraBond"]["nominalConversionRate"] = json!({"units":"100"});
+        response["extraBond"]["aciValue"] = json!({"currency":"rub","units":"0","nano":0});
+        decode(&row, &response, Environment::Production).unwrap();
+        for invalid in [
+            json!({"currency":"usd","units":"0","nano":0}),
+            json!({"currency":"rub","units":"0","nano":1}),
+            json!({"currency":"rub","units":"0"}),
+        ] {
+            response["extraBond"]["aciValue"] = invalid;
+            assert!(decode(&row, &response, Environment::Production).is_err());
+        }
     }
 
     #[rstest::rstest]

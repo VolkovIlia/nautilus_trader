@@ -371,6 +371,27 @@ async def test_bond_board_preserves_denomination_and_requires_a_known_settlement
     with pytest.raises(RuntimeError, match="expired ISS settlement date"):
         await TBankHistoryClient("sandbox", "test-token").moex_board_bonds(board, [item])
 
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(ValueError, match="broker_fx_account"):
+        client.moex_board_bonds(board, [item], broker_fx_account="account")
+    with pytest.raises(ValueError, match="broker_fx_account"):
+        client.moex_board_bonds(board, [item], max_fx_age_ns=120_000_000_000)
+    with pytest.raises(ValueError, match="without bond_terms_json"):
+        client.moex_board_bonds(
+            board,
+            [item],
+            bond_terms_json="[]",
+            broker_fx_account="account",
+            max_fx_age_ns=120_000_000_000,
+        )
+    with pytest.raises(RuntimeError, match="expired ISS settlement date"):
+        await client.moex_board_bonds(
+            board,
+            [item],
+            broker_fx_account="account",
+            max_fx_age_ns=120_000_000_000,
+        )
+
 
 def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> None:
     """
@@ -509,6 +530,28 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
         provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99))
     _, quote = provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99), board=board)
     assert marked.consideration_nanos(terms, quote, Decimal(10)) == expected
+
+    zero_board = MoexBondBoard.from_response(raw.replace(b"180.5", b"0"), 99, "TQCB")
+    zero = {"units": "0", "nano": 0}
+    nominal["reference"]["instrument"]["aciValue"] = zero | {"currency": ""}
+    entry["value"] = zero
+    with pytest.raises(ValueError, match="unconfirmed foreign zero"):
+        provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99), board=zero_board)
+    entry["valuePercent"] = zero
+    zero_snapshot = json.dumps(nominal)
+    with pytest.raises(ValueError, match="currency mismatch"):
+        provider.bond_mark(instrument_id, zero_snapshot, Decimal(99))
+    with pytest.raises(ValueError, match="unconfirmed foreign zero"):
+        provider.bond_mark(instrument_id, zero_snapshot, Decimal(99), board=board)
+    _, quote = provider.bond_mark(instrument_id, zero_snapshot, Decimal(99), board=zero_board)
+    assert marked.consideration_nanos(terms, quote, Decimal(10)) == (expected[0], 0, expected[0])
+    assert provider.bond_fx_valuation_nanos(
+        instrument_id,
+        zero_snapshot,
+        Decimal(99),
+        Decimal(10),
+        board=zero_board,
+    ) == (expected[0], 0, expected[0])
 
     assert json.loads(mark_json)["trade_at"] == 102
     assert marked.consideration_nanos(terms, mark_json, Decimal(10)) == (
