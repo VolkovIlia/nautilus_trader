@@ -5846,7 +5846,12 @@ Within one cash account, trade numbers are scoped to the instrument.
 The same number on a share and a fund or on two bond issues identifies
 two separate trades. An unresolved fee on one bond does not suppress the
 valuation of the other issue.
-A duplicate on the same instrument fails reconciliation.
+The journal checks trade ownership before appending partial fills, private
+trade batches, private order states or sandbox settlements. A trade already
+assigned to another venue order on that instrument is rejected. Replay
+rebuilds the ownership index from opening history and local evidence.
+Repeated observations of the same execution on its original order do not
+increase the filled quantity.
 
 Commission debits are joined by parent operation ID across all pages.
 When a debit identifies a position or instrument, its identifiers must agree

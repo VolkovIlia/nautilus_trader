@@ -1220,7 +1220,10 @@ pub struct OrderJournal {
     retained_coupons: Option<(UnixNanos, Vec<BondCouponPosting>)>,
     retained_dividends: Vec<DividendPosting>,
     retained_transfers: Option<Vec<CashTransferPosting>>,
-    settlement_trades: HashSet<(InstrumentId, String)>,
+    // Rebuilt from the opening, order observations and Operations on replay.
+    // Order aliases alone do not prevent a trade appearing on two orders.
+    trade_venues: HashMap<InstrumentId, HashMap<String, String>>,
+    instruments_by_uid: HashMap<String, InstrumentId>,
     settlement_operations: HashSet<String>,
     entries: HashMap<UUID4, Entry>,
     clients: HashMap<ClientOrderId, UUID4>,
@@ -1290,7 +1293,8 @@ impl OrderJournal {
             retained_coupons: None,
             retained_dividends: Vec::new(),
             retained_transfers: None,
-            settlement_trades: HashSet::new(),
+            trade_venues: HashMap::new(),
+            instruments_by_uid: HashMap::new(),
             settlement_operations: HashSet::new(),
             entries: HashMap::new(),
             clients: HashMap::new(),
@@ -2710,6 +2714,63 @@ impl OrderJournal {
         Ok(fills)
     }
 
+    fn check_trade_venue(
+        &self,
+        instrument: InstrumentId,
+        trade: &str,
+        venue: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.trade_venues
+                .get(&instrument)
+                .and_then(|owners| owners.get(trade))
+                .is_none_or(|owner| owner == venue),
+            "trade already belongs to another venue order on {instrument}"
+        );
+        Ok(())
+    }
+
+    fn check_order_trade(
+        &self,
+        order: &PreparedOrder,
+        trade: &str,
+        venue: &str,
+    ) -> anyhow::Result<()> {
+        self.check_trade_venue(order.instrument(), trade, venue)?;
+        anyhow::ensure!(
+            self.private_trades
+                .get(&(order.uid().to_owned(), trade.to_owned()))
+                .is_none_or(|owner| owner.venue_order_id == venue && owner.side == order.side()),
+            "trade conflicts with private execution ownership"
+        );
+        Ok(())
+    }
+
+    fn check_private_trade(
+        &self,
+        uid: &str,
+        trade: &PrivateTrade,
+        venue: &str,
+        side: OrderSide,
+    ) -> anyhow::Result<()> {
+        if let Some(instrument) = self.instruments_by_uid.get(uid) {
+            self.check_trade_venue(*instrument, &trade.trade_id, venue)?;
+        }
+
+        if let Some(old) = self
+            .private_trades
+            .get(&(uid.to_owned(), trade.trade_id.clone()))
+        {
+            anyhow::ensure!(
+                old.venue_order_id == venue
+                    && old.side == side
+                    && old.fact.matches_execution(trade),
+                "conflicting genuine trade identity"
+            );
+        }
+        Ok(())
+    }
+
     fn validate_settlements(&self, rows: &[SettlementRow]) -> anyhow::Result<()> {
         self.require_consistent_executions()?;
         let account = self.report_account()?;
@@ -2745,10 +2806,16 @@ impl OrderJournal {
             )?;
             entry.verify_ioc_payment(entry.ioc_total, settlement.reported_payment.amount_nanos)?;
 
+            let venue = &entry
+                .latest
+                .as_ref()
+                .context("missing settlement order")?
+                .venue_order_id;
+
             for trade in row.evidence.validated_trade_ids() {
-                let key = (entry.order.instrument(), trade.to_owned());
+                self.check_order_trade(&entry.order, trade, venue)?;
                 anyhow::ensure!(
-                    !self.settlement_trades.contains(&key) && trades.insert(key),
+                    trades.insert((entry.order.instrument(), trade.to_owned())),
                     "duplicate settlement trade identity"
                 );
             }
@@ -2764,12 +2831,20 @@ impl OrderJournal {
     }
 
     fn install_settlement(&mut self, row: SettlementRow) {
-        let instrument = self.entries[&row.request_id].order.instrument();
-        self.settlement_trades.extend(
-            row.evidence
-                .validated_trade_ids()
-                .map(|trade| (instrument, trade.to_owned())),
-        );
+        let entry = &self.entries[&row.request_id];
+        let venue = &entry
+            .latest
+            .as_ref()
+            .expect("validated settlement order")
+            .venue_order_id;
+        self.trade_venues
+            .entry(entry.order.instrument())
+            .or_default()
+            .extend(
+                row.evidence
+                    .validated_trade_ids()
+                    .map(|trade| (trade.to_owned(), venue.clone())),
+            );
         self.settlement_operations
             .extend(row.evidence.operation_ids().map(str::to_owned));
         self.entries
@@ -4743,6 +4818,7 @@ impl OrderJournal {
         entry.order.verify_derivative_execution(obs, &obs.stages)?;
 
         for stage in &obs.stages {
+            self.check_order_trade(&entry.order, &stage.trade_id, &obs.venue_order_id)?;
             if let Some(prior) = entry.stages.get(&stage.trade_id) {
                 anyhow::ensure!(prior == stage, "retained trade stage changed");
             }
@@ -4898,6 +4974,12 @@ impl OrderJournal {
                     self.check_derivative_list(order, None)?;
                 }
                 anyhow::ensure!(order.account() == self.account, "order account mismatch");
+                anyhow::ensure!(
+                    self.instruments_by_uid
+                        .get(order.uid())
+                        .is_none_or(|id| *id == order.instrument()),
+                    "broker UID already bound to another journal instrument"
+                );
                 anyhow::ensure!(
                     !order.has_reprice_book(),
                     "unexpected replacement book on submission"
@@ -5517,17 +5599,12 @@ impl OrderJournal {
                 }
 
                 for fact in &state.trades {
-                    if let Some(old) = self
-                        .private_trades
-                        .get(&(state.instrument_uid.clone(), fact.trade_id.clone()))
-                    {
-                        anyhow::ensure!(
-                            old.venue_order_id == state.venue_order_id
-                                && old.side == state.side
-                                && old.fact.matches_execution(fact),
-                            "private order state trade conflict"
-                        );
-                    }
+                    self.check_private_trade(
+                        &state.instrument_uid,
+                        fact,
+                        &state.venue_order_id,
+                        state.side,
+                    )?;
                 }
             }
             Record::PrivateTrades(batch) => {
@@ -5569,15 +5646,12 @@ impl OrderJournal {
                 }
 
                 for fact in &batch.trades {
-                    let key = (batch.instrument_uid.clone(), fact.trade_id.clone());
-                    if let Some(old) = self.private_trades.get(&key) {
-                        anyhow::ensure!(
-                            old.venue_order_id == batch.venue_order_id
-                                && old.side == batch.side
-                                && old.fact.matches_execution(fact),
-                            "conflicting genuine trade identity"
-                        );
-                    }
+                    self.check_private_trade(
+                        &batch.instrument_uid,
+                        fact,
+                        &batch.venue_order_id,
+                        batch.side,
+                    )?;
                 }
             }
             Record::Cancel {
@@ -5660,6 +5734,11 @@ impl OrderJournal {
         }
 
         for stage in &obs.stages {
+            self.trade_venues
+                .entry(entry.order.instrument())
+                .or_default()
+                .entry(stage.trade_id.clone())
+                .or_insert_with(|| obs.venue_order_id.clone());
             entry.stages.insert(stage.trade_id.clone(), stage.clone());
         }
 
@@ -5680,6 +5759,8 @@ impl OrderJournal {
         order: PreparedOrder,
         admission: Option<Box<DerivativeAdmission>>,
     ) {
+        self.instruments_by_uid
+            .insert(order.uid().to_owned(), order.instrument());
         self.clients
             .insert(order.client_order_id(), order.request_id());
         self.entries.insert(
@@ -5762,6 +5843,19 @@ impl OrderJournal {
                         (order.venue_order_id.to_string(), execution.instrument_id)
                     })
                     .collect();
+
+                for execution in &history.executions {
+                    let venue = history.orders[&execution.operation_id].venue_order_id;
+                    self.trade_venues
+                        .entry(execution.instrument_id)
+                        .or_default()
+                        .extend(
+                            execution
+                                .trades
+                                .iter()
+                                .map(|trade| (trade.id.to_string(), venue.to_string())),
+                        );
+                }
                 self.rest_spot_baseline = Some(history);
             }
             Record::Submit(order) | Record::ProductionPeerSubmit(order) => {
@@ -7782,6 +7876,134 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[rstest::rstest]
+    fn trade_ownership_survives_partial_fills_and_restart(
+        #[values(false, true)] private_first: bool,
+        #[values(false, true)] distinct_instrument: bool,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+        use rust_decimal::Decimal;
+
+        use crate::orders::BrokerOrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owners.jsonl");
+        let first = prepared();
+        let (mut verified, mut terms) = crate::orders::tests::fixture();
+        if distinct_instrument {
+            terms.instrument = InstrumentId::from("SECOND.MOEX");
+            verified.manifest.mapping.instrument = terms.instrument;
+            verified.manifest.mapping.uid = "second-uid".into();
+            verified.manifest.ticker = "SECOND".into();
+            verified.manifest.position_uid = "second-position".into();
+        }
+        let second = PreparedOrder::prepare(
+            first.account(),
+            UUID4::new(),
+            ClientOrderId::from("second"),
+            &verified,
+            &terms,
+            OrderSide::Buy,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::new(10025, 2)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let mut journal = OrderJournal::create(&path, first.account()).unwrap();
+        journal
+            .retain_rest_spot_baseline(opening_history("external-request"))
+            .unwrap();
+        journal.admit_submit(first.clone()).unwrap();
+        journal.admit_submit(second.clone()).unwrap();
+        let observation =
+            |order: &PreparedOrder, venue: &str, trade: &str| BrokerOrderObservation {
+                request_id: order.request_id(),
+                venue_order_id: venue.into(),
+                status: BrokerOrderStatus::Partial,
+                lots_requested: 2,
+                lots_executed: 1,
+                actual_commission: None,
+                stages: vec![BrokerFillStage {
+                    trade_id: trade.into(),
+                    lots: 1,
+                    price: ExactMoney {
+                        currency: "RUB".parse().unwrap(),
+                        amount_nanos: 100_250_000_000,
+                    },
+                    execution_at: 12.into(),
+                }],
+                observed_at: 13.into(),
+                order_date: Some(11.into()),
+            };
+        let batch = |order: &PreparedOrder, venue: &str| PrivateTradeBatch {
+            session: UUID4::new(),
+            ordinal: 2,
+            stream_id: "stream".into(),
+            account: order.account().into(),
+            venue_order_id: venue.into(),
+            instrument_uid: order.uid().into(),
+            side: order.side(),
+            created_at: 13.into(),
+            received_at: 14.into(),
+            trades: vec![PrivateTrade {
+                trade_id: "shared".into(),
+                quantity: 10,
+                quote_nanos: 100_250_000_000,
+                execution_at: 12.into(),
+            }],
+        };
+        assert!(
+            journal
+                .observe(observation(&first, "one", "opening-trade"))
+                .is_err()
+        );
+
+        if private_first {
+            journal.observe_private(batch(&first, "one")).unwrap();
+        } else {
+            journal
+                .observe(observation(&first, "one", "shared"))
+                .unwrap();
+        }
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, first.account()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let other = observation(&second, "two", "shared");
+        assert_eq!(
+            journal.validate_listed_order(&other).is_ok(),
+            distinct_instrument
+        );
+        assert_eq!(journal.observe(other).is_ok(), distinct_instrument);
+        assert_eq!(
+            journal.observe_private(batch(&second, "two")).is_ok(),
+            distinct_instrument
+        );
+
+        if !distinct_instrument {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(journal.latest(second.request_id()).is_none());
+            journal
+                .observe(observation(&second, "two", "separate"))
+                .unwrap();
+        }
+        journal
+            .observe(observation(&first, "one", "shared"))
+            .unwrap();
+        journal.observe_private(batch(&first, "one")).unwrap();
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, first.account()).unwrap();
+        for order in [&first, &second] {
+            assert_eq!(
+                journal
+                    .complete_execution_prefix(order.request_id())
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 
     #[rstest::rstest]
