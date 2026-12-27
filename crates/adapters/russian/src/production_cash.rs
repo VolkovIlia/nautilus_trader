@@ -754,6 +754,34 @@ impl TBankClient {
     }
 
     pub(crate) async fn cash_price_response(&self, order: &PreparedOrder) -> anyhow::Result<Value> {
+        self.cash_price_at(order, order.cash_limit()?).await
+    }
+
+    pub(crate) async fn sandbox_bond_price_response(
+        &self,
+        order: &PreparedOrder,
+        terms: &DatedTerms,
+    ) -> anyhow::Result<Value> {
+        anyhow::ensure!(
+            self.environment() == Environment::Sandbox
+                && matches!(terms.money.quotation, QuoteConvention::CleanPercent { nominal_currency, nominal_fx: None, .. } if nominal_currency == Currency::RUB()),
+            "expected a sandbox bond limit with RUB nominal"
+        );
+        let price = order.class_unit_limit(terms)?;
+        if order.production_bond_nominal().is_some() {
+            anyhow::ensure!(
+                order.cash_limit()?.as_ref() == Some(&price),
+                "bond estimate differs from dated clean price"
+            );
+        }
+        self.cash_price_at(order, Some(price)).await
+    }
+
+    async fn cash_price_at(
+        &self,
+        order: &PreparedOrder,
+        price: Option<Value>,
+    ) -> anyhow::Result<Value> {
         let (service, method) = match self.environment() {
             Environment::Sandbox => ("SandboxService", "GetSandboxOrderPrice"),
             Environment::Production => ("OrdersService", "GetOrderPrice"),
@@ -761,7 +789,7 @@ impl TBankClient {
         let body = order.request_body()?;
         self.post(service, method, json!({
             "accountId": order.account(), "instrumentId": order.uid(),
-            "price": order.cash_limit()?, "direction": body["direction"], "quantity": order.lots().to_string(),
+            "price": price, "direction": body["direction"], "quantity": order.lots().to_string(),
         })).await
     }
 
@@ -990,6 +1018,28 @@ pub(crate) fn verify_cash_price(
     order: &PreparedOrder,
     response: Value,
 ) -> anyhow::Result<CashOrderPrice> {
+    let units = order.native_units(order.lots())?;
+    // The broker quotes cash per native unit, including FX contracts
+    // whose exchange price is quoted for a multiple of the base asset.
+    let principal_nanos = order
+        .cash_price_nanos()?
+        .context("limit price required")?
+        .checked_mul(i128::from(units))
+        .context("production order notional overflow")?;
+    verify_cash_amounts(
+        order,
+        response,
+        principal_nanos,
+        order.production_bond_nominal().is_some(),
+    )
+}
+
+pub(crate) fn verify_cash_amounts(
+    order: &PreparedOrder,
+    response: Value,
+    principal_nanos: i128,
+    bond: bool,
+) -> anyhow::Result<CashOrderPrice> {
     let estimate: Estimate = serde_json::from_value(response)?;
     let principal = estimate.initial_order_amount.exact()?;
     let commission = estimate.executed_commission.exact()?;
@@ -1001,18 +1051,10 @@ pub(crate) fn verify_cash_price(
             .all(|amount| amount.currency == rub && amount.amount_nanos >= 0),
         "production price estimate requires nonnegative RUB amounts"
     );
-    let units = order.native_units(order.lots())?;
-    // The broker quotes cash per native unit, including FX contracts
-    // whose exchange price is quoted for a multiple of the base asset.
-    let principal_nanos = order
-        .cash_price_nanos()?
-        .context("limit price required")?
-        .checked_mul(i128::from(units))
-        .context("production order notional overflow")?;
     let principal_amount = Decimal::try_from_i128_with_scale(principal_nanos, 9)?;
     let mut accrued = Decimal::ZERO;
 
-    if order.production_bond_nominal().is_some() {
+    if bond {
         let value = estimate
             .extra_bond
             .context("production estimate omitted bond accrued interest")?
@@ -1048,9 +1090,8 @@ pub(crate) fn verify_cash_price(
     Ok(CashOrderPrice {
         lots: order.lots(),
         principal: Money::from_decimal_exact(principal_amount, rub)?,
-        accrued_interest: order
-            .production_bond_nominal()
-            .map(|_| Money::from_decimal_exact(accrued, rub))
+        accrued_interest: bond
+            .then(|| Money::from_decimal_exact(accrued, rub))
             .transpose()?,
         commission: Money::from_decimal_exact(fee, rub)?,
         estimated_cash_movement: Money::from_decimal_exact(estimated_total, rub)?,

@@ -17,7 +17,7 @@ use crate::{
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionOrderPreviewRequest, verify_cash_price,
     },
-    tbank::TBankClient,
+    tbank::{Environment, TBankClient},
 };
 
 impl TBankClient {
@@ -80,7 +80,11 @@ impl TBankClient {
             if bond {
                 order = order.with_production_bond_nominal(bond_nominal(&item, terms, at)?)?;
             }
-            let response = self.cash_price_response(&order).await?;
+            let response = if bond && self.environment() == Environment::Sandbox {
+                self.sandbox_bond_price_response(&order, terms).await?
+            } else {
+                self.cash_price_response(&order).await?
+            };
             let quote = verify_cash_price(&order, response)?;
             // A coupon reset during the request invalidates even a consistent
             // price response based on the previous reference.

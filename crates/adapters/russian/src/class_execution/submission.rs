@@ -716,6 +716,19 @@ impl ClassExecutionClient {
             );
             (release, entry, submission_time(cmd, &order, release)?)
         };
+        let bond_accrued = if selected.verified.manifest.family == InstrumentFamily::Bond {
+            Some(self.with_bond_terms(
+                cmd.instrument_id,
+                cmd.trader_id,
+                cmd.client_id,
+                |issue, _| {
+                    issue.require_bond_window(command_at, clock())?;
+                    issue.bond_accrued()
+                },
+            )?)
+        } else {
+            None
+        };
         let sender = try_get_exec_event_sender().context("missing execution sender")?;
 
         if !list && !independent && release_id.is_none() {
@@ -768,6 +781,7 @@ impl ClassExecutionClient {
             admission: Arc::clone(&self.admission),
             account: self.account,
             id: self.id,
+            bond_accrued,
             bond_reference: Arc::clone(&self.bond_reference),
             sender,
             sync: self.list_sync.clone(),
@@ -821,6 +835,7 @@ struct Batch {
     admission: Arc<ClassGate>,
     account: AccountId,
     id: ClientId,
+    bond_accrued: Option<Decimal>,
     bond_reference: Arc<RwLock<VerifiedInstrument>>,
     sender: EventSender<ExecutionEvent>,
     sync: ListSync,
@@ -1089,6 +1104,18 @@ impl Batch {
             proof.queue_debit = self.derivative_debit;
         }
 
+        if verified.manifest.family == InstrumentFamily::Bond {
+            bond::confirm_price(
+                &self.client,
+                &order,
+                &verified,
+                &self.scope,
+                self.bond_accrued
+                    .context("missing admitted bond interest")?,
+                self.command_at,
+            )
+            .await?;
+        }
         let slot = owner
             .reserve_dispatch(
                 &order,
@@ -1100,6 +1127,9 @@ impl Batch {
         let now = clock();
         cut.require_fresh(now, self.scope.max_age_ns)?;
         verified.require_derivative_window(now)?;
+        if verified.manifest.family == InstrumentFamily::Bond {
+            verified.require_bond_window(self.command_at, now)?;
+        }
         command_time_left(self.command_at, now, self.command_age)?;
         anyhow::ensure!(
             self.admission.state() == ClassAdmission::Ready,
@@ -3202,6 +3232,10 @@ mod tests {
     ) {
         let (mut verified, mut terms) = crate::orders::tests::bond_fixture();
         if bond {
+            verified.source["instrument"]["placementDate"] =
+                serde_json::json!("1970-01-01T00:00:00.000000001Z");
+            verified.source["instrument"]["maturityDate"] =
+                serde_json::json!("2099-01-01T00:00:00Z");
             verified.observed_at = clock();
         } else {
             verified.manifest.family = InstrumentFamily::Future;
@@ -3306,6 +3340,19 @@ mod tests {
         )
         .unwrap();
         (dir, adapter, cache, cmd, config)
+    }
+
+    #[rstest::rstest]
+    #[case::before_placement("placementDate", "2098-01-01T00:00:00Z")]
+    #[case::after_maturity("maturityDate", "1970-01-02T00:00:00Z")]
+    fn bond_list_risk_requires_live_issue(#[case] field: &str, #[case] date: &str) {
+        let (_dir, adapter, _cache, cmd, _) =
+            fixture(true, OrderSide::Buy, Money::from("4010 RUB"));
+        adapter.reported_bond_list_economics(&cmd).unwrap();
+        adapter.bond_reference.write().unwrap().source["instrument"][field] =
+            serde_json::json!(date);
+        let error = adapter.reported_bond_list_economics(&cmd).unwrap_err();
+        assert!(error.to_string().contains("outside dated bond lifetime"));
     }
 
     #[rstest::rstest]

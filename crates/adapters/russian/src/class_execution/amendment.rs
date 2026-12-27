@@ -557,6 +557,19 @@ impl Worker {
             .trading_status(&verified.manifest.mapping)
             .await?
             .require_exchange_order(revised.instruction())?;
+
+        if family == InstrumentFamily::Bond {
+            // The refreshed economics already matched the risk admission above.
+            bond::confirm_price(
+                client,
+                &revised,
+                &verified,
+                scope,
+                verified.bond_accrued()?,
+                cmd.ts_init,
+            )
+            .await?;
+        }
         let slot = owner
             .reserve_dispatch(
                 &revised,
@@ -567,6 +580,9 @@ impl Worker {
             .await?;
         let now = clock();
         verified.require_derivative_window(now)?;
+        if family == InstrumentFamily::Bond {
+            verified.require_bond_window(cmd.ts_init, now)?;
+        }
         cut.require_fresh(now, scope.max_age_ns)?;
         command_time_left(cmd.ts_init, now, scope.max_age_ns)?;
         let request = owner

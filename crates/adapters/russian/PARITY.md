@@ -2324,6 +2324,17 @@ interest and dated terms again. The replacement request carries points.
 Production recovery requests currency and requires an exact clean RUB
 price per security. A mismatched price leaves the replacement unresolved.
 
+For RUB bonds the sandbox client checks each DAY, IOC or FOK limit,
+including each list member and each DAY replacement, against
+`GetSandboxOrderPrice` before recording a dispatch intent. The estimate
+uses the clean RUB price per security. The exchange order keeps the
+percentage of nominal. The client verifies the lot count, clean principal,
+accrued interest for the entire quantity, commission against the reserved
+fee and total debit or sale proceeds. It refreshes the issue after the
+estimate and rejects changes in accrued interest or trading permissions.
+Admission and dispatch must both fall within the issue lifetime, from
+placement up to but excluding maturity.
+
 The single-instrument sandbox client supports changing an unfilled DAY
 limit on a RUB bond. It verifies the current nominal, lot size, accrued interest,
 settlement currency and dated terms. When only one order is active, the

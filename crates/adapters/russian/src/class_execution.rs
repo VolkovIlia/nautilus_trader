@@ -72,6 +72,7 @@ use crate::{
 };
 
 mod amendment;
+mod bond;
 mod delivery;
 mod derivative;
 mod submission;
@@ -782,6 +783,7 @@ impl ClassExecutionClient {
                 && at.as_u64() - verified.observed_at.as_u64() <= self.scope.max_age_ns,
             "reported bond accrued interest is stale"
         );
+        verified.require_bond_window(at, at)?;
         let terms = self.scope.book.resolve(instrument, at, at)?;
         price_orders(&verified, terms)
     }
