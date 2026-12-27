@@ -1217,6 +1217,13 @@ terms cover the interval from receipt until the next payment after
 settlement. A partial repayment on the future settlement date creates
 two intervals. Between repayments, or once the board already reflects
 a payment on the observation date, the result contains one interval.
+RUB amounts determine the principal. For payments and original principal
+in whole kopecks, the percentage may be rounded to the nearest hundredth
+of a percentage point, including either choice at an exact midpoint.
+The RUB payment fields must still agree exactly. A future row with zero
+amount, zero percent and no RUB equivalent is unresolved. Its date limits
+coverage and stays in the schedule fingerprint. Such a row at or before
+settlement blocks valuation. At least two positive payments are required.
 The remaining principal must equal initial principal less every payment
 through the observation date. Refresh the board and schedule after
 a payment. The provider can reuse the selection when the schedule and

@@ -10078,6 +10078,35 @@ def _amortizing_board() -> tuple[MoexBondBoard, bytes]:
     return board, data
 
 
+def test_bond_amortization_uses_rubles_and_expires_at_unresolved_installment() -> None:
+    """
+    Value the exact principal even when ISS rounds the payment percentage.
+    """
+    board, data = _amortizing_board()
+    item = board.listings[0][0]
+    response = json.loads(data)
+    payments = response["amortizations"]["data"]
+    payments[1][7:10] = [0.66, 6.65, 6.65]
+    payments[2][7:10] = [59.34, 593.35, 593.35]
+    pending = payments[1].copy()
+    pending[3] = "1970-01-03"
+    pending[7:10] = [0, 0, None]
+    payments.insert(2, pending)
+
+    checked = board.with_amortization(item, json.dumps(response).encode(), 90)
+    terms = checked.amortization_terms_json(item)
+    assert terms is not None
+    _, after = json.loads(terms)
+    assert after["effective_to"] == 45 * 3_600_000_000_000
+    assert Decimal(after["money"]["quotation"]["CleanPercent"]["nominal"]) == Decimal("593.35")
+
+    for column, value in [(7, 0.68), (8, 6.64), (9, 6.64), (9, None)]:
+        invalid = json.loads(json.dumps(response))
+        invalid["amortizations"]["data"][1][column] = value
+        with pytest.raises(ValueError, match=r"inconsistent ISS amortization|missing ISS numeric"):
+            board.with_amortization(item, json.dumps(invalid).encode(), 90)
+
+
 def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -> None:
     """
     Keep trade and settlement principal separate and require broker confirmation.

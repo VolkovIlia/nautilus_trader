@@ -29,6 +29,23 @@ pub(super) struct Schedule {
     terms: Vec<DatedTerms>,
 }
 
+// ISS can publish the percentage to two decimal places even when the
+// RUB payment is exact to the kopeck. Compare by cross multiplication.
+// Either adjacent hundredth is valid at an exact midpoint.
+fn matches_percentage(mut initial: Decimal, mut amount: Decimal, mut percent: Decimal) -> bool {
+    let rounded = initial.normalize().scale() <= 2
+        && amount.normalize().scale() <= 2
+        && percent.normalize().scale() <= 2;
+    // The validated bounds give at most 10^21 nanorubles and 10^8
+    // millionths of a percent. Their product fits in i128.
+    initial.rescale(9);
+    amount.rescale(9);
+    percent.rescale(6);
+    let stated = initial.mantissa() * percent.mantissa();
+    let paid = amount.mantissa() * 100_000_000;
+    stated == paid || (rounded && (stated - paid).abs() <= initial.mantissa() * 5_000)
+}
+
 fn midnight(date: Date) -> anyhow::Result<UnixNanos> {
     let time = date
         .at(0, 0, 0, 0)
@@ -154,9 +171,7 @@ impl IssBondBoard {
                 ],
             "invalid ISS amortization columns"
         );
-        let [first, _, ..] = table.data.as_slice() else {
-            anyhow::bail!("expected multiple ISS principal payments");
-        };
+        let first = table.data.first().context("missing ISS amortization")?;
         let initial = exact_number(first.get(5).context("missing initial principal")?)?;
         anyhow::ensure!(
             initial > Decimal::ZERO
@@ -170,6 +185,7 @@ impl IssBondBoard {
             .rsplit_once('-')
             .context("missing board")?;
         let mut payments = Vec::with_capacity(table.data.len());
+        let mut payment_count = 0;
         let mut outstanding = initial;
         let mut prior = None;
         let mut next = None;
@@ -198,19 +214,29 @@ impl IssBondBoard {
                     && exact_number(&r[5])? == initial
                     && amount.scale() <= 9
                     && percent.scale() <= 6
-                    && percent <= Decimal::ONE_HUNDRED
-                    && percent > Decimal::ZERO
-                    && amount > Decimal::ZERO
-                    && amount <= outstanding
-                    && exact_number(&r[9])? == amount
-                    && initial
-                        .checked_mul(percent)
-                        .context("principal percentage overflow")?
-                        == amount
-                            .checked_mul(Decimal::ONE_HUNDRED)
-                            .context("principal overflow")?,
+                    && outstanding > Decimal::ZERO
+                    && amount <= outstanding,
                 "inconsistent ISS amortization schedule"
             );
+
+            if amount.is_zero() {
+                // An unspecified future installment limits coverage just like
+                // a payment. Never infer a zero cash flow through that date.
+                anyhow::ensure!(
+                    day > row.settlement && percent.is_zero() && r[9].is_null(),
+                    "unresolved ISS repayment at or before settlement or invalid placeholder"
+                );
+            } else {
+                anyhow::ensure!(
+                    amount > Decimal::ZERO
+                        && percent > Decimal::ZERO
+                        && percent <= Decimal::ONE_HUNDRED
+                        && exact_number(&r[9])? == amount
+                        && matches_percentage(initial, amount, percent),
+                    "inconsistent ISS amortization schedule"
+                );
+                payment_count += 1;
+            }
             payments.push((day.to_string(), amount.normalize().to_string()));
             prior = Some(day);
             if day > today && next.is_none() {
@@ -231,7 +257,7 @@ impl IssBondBoard {
             outstanding -= amount;
         }
         anyhow::ensure!(
-            outstanding.is_zero() && next.is_some(),
+            payment_count >= 2 && outstanding.is_zero() && next.is_some(),
             "incomplete ISS principal schedule"
         );
         let hash = digest(&serde_json::to_vec(&(
@@ -319,6 +345,25 @@ mod tests {
     use super::*;
 
     #[rstest::rstest]
+    #[case("6.65", "0.66", true)]
+    #[case("6.65", "0.67", true)]
+    #[case("6.65", "0.665", true)]
+    #[case("6.65", "0.664", false)]
+    #[case("6.65", "0.68", false)]
+    #[case("6.651", "0.67", false)]
+    #[case("6.651", "0.6651", true)]
+    fn repayment_percentage_precision(
+        #[case] amount: Decimal,
+        #[case] percent: Decimal,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(
+            matches_percentage(Decimal::from(1000), amount, percent),
+            expected
+        );
+    }
+
+    #[rstest::rstest]
     fn principal_transition_requires_complete_ordered_rub_payments() {
         let board = json!({"securities":{
             "columns":["SECID","BOARDID","ISIN","SECTYPE","LOTSIZE","MINSTEP","STATUS","FACEVALUE","FACEUNIT","ACCRUEDINT","SETTLEDATE","CURRENCYID"],
@@ -387,6 +432,39 @@ mod tests {
         assert!(
             book.resolve(id, terms[1].effective_to.unwrap(), at)
                 .is_err()
+        );
+
+        let mut unknown = payment("1970-01-20", 0);
+        unknown[9] = Value::Null;
+        let pending = json!([previous, current, unknown, final_payment]);
+        let limited = attach(pending.clone()).unwrap();
+        assert_ne!(limited.payment_digest(id), verified.payment_digest(id));
+        assert_eq!(
+            limited.amortization_terms(id).unwrap()[1].effective_to,
+            Some(midnight("1970-01-20".parse().unwrap()).unwrap())
+        );
+
+        for (index, value) in [
+            (3, json!("1970-02-05")),
+            (7, json!(1)),
+            (8, json!(1)),
+            (9, json!(1)),
+        ] {
+            let mut bad = pending.clone();
+            bad[2][index] = value;
+            assert!(attach(bad).is_err());
+        }
+        let mut due = unknown.clone();
+        due[3] = json!("1970-01-04");
+        assert!(attach(json!([previous, due, payment("1970-02-04", 60)])).is_err());
+        assert!(
+            attach(json!([
+                previous,
+                current,
+                final_payment,
+                payment("1970-03-04", 0)
+            ]))
+            .is_err()
         );
 
         let later = |date: &str, face: u64, payments: Value| {
