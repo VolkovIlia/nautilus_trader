@@ -1952,6 +1952,16 @@ sample, a subsequent fill or a legacy sample without components makes
 the breakdown unavailable. Broker accounts require a reconciled position
 and a current mark for every bond. Amounts retain sub-kopeck precision.
 
+For open broker positions, the portfolio requires a visible native bond
+definition in the settlement currency. Marks expire at the earlier of the
+contractual maturity and the first instant beyond the broker freshness
+window. Confirmed realized PnL remains available while redemption is
+pending. The risk engine checks definition availability, maturity, currency,
+lot and price grid on new reported orders, lists and replacements. A direct
+submission must match the initialized order in the native cache. After local
+emulation it must match the transformed order at release. Cancellation
+and reconciliation remain available after maturity.
+
 For one issue, use `self.portfolio.bond_mark_values(account_id, instrument_id)`
 in Python or `Portfolio::bond_mark_values_for_instrument` in Rust. This reads
 the same account observation, without requesting a new broker price. The

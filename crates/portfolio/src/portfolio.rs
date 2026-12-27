@@ -1997,7 +1997,7 @@ impl Portfolio {
                 if position.instrument_class != InstrumentClass::Bond {
                     continue;
                 }
-                let row = ReportedBondValuation::resolve(event, &position, now)?;
+                let row = resolve_reported_bond(&cache, event, &position, now)?;
 
                 if row.currency != currency || !seen.insert(row.instrument) {
                     return None;
@@ -4300,7 +4300,12 @@ impl Portfolio {
             return None;
         }
         let state = account.events_ref().last()?;
-        ReportedBondValuation::resolve(state, position, self.clock.borrow().timestamp_ns())
+        resolve_reported_bond(
+            &self.cache.borrow(),
+            state,
+            position,
+            self.clock.borrow().timestamp_ns(),
+        )
     }
 
     fn calculate_unrealized_pnl_result(
@@ -6096,6 +6101,30 @@ fn restore_cached_account(cache: &Rc<RefCell<Cache>>, account: AccountAny) -> Op
     last_event
 }
 
+// A broker can retain title while redemption is pending. Preserve confirmed
+// cost and income, but never extend an open market mark past the issue's life.
+fn resolve_reported_bond(
+    cache: &Cache,
+    event: &AccountState,
+    position: &Position,
+    now: UnixNanos,
+) -> Option<ReportedBondValuation> {
+    let mut value = ReportedBondValuation::resolve(event, position, now)?;
+    if !value.quantity.is_zero()
+        && !matches!(
+            cache.instrument(&position.instrument_id),
+            Some(InstrumentAny::Bond(bond)) if bond.currency() == value.currency
+                && bond.ts_init() <= now
+                && bond.activation_ns().is_some_and(|start| start <= value.observed_at)
+                && bond.maturity_at().is_none_or(|end| now < end)
+        )
+    {
+        value.dirty_mark = None;
+        value.accrued_mark = None;
+    }
+    Some(value)
+}
+
 // A bond position mirrors quantity. Only the broker's reconciled dirty
 // consideration can establish the result of a completed trade.
 fn record_reported_bond_trades(
@@ -6609,7 +6638,7 @@ fn update_account(
             }
             record_reported_bond_trades(&cache, &mut state, &position, now);
             if state.pending_calcs.contains(&position.instrument_id)
-                && let Some(value) = ReportedBondValuation::resolve(event, &position, now)
+                && let Some(value) = resolve_reported_bond(&cache, event, &position, now)
                 && value.realized().is_some()
                 && value.unrealized().is_some()
                 && cache
@@ -7108,7 +7137,12 @@ mod tests {
     }
 
     #[rstest]
-    fn reported_bond_uses_dirty_mark_and_reconciled_net_result() {
+    #[case::broker_expiry(30, 30)]
+    #[case::maturity(u64::MAX, 864_000_000_000_000 - 1)]
+    fn reported_bond_uses_dirty_mark_and_reconciled_net_result(
+        #[case] valid_until: u64,
+        #[case] last_visible: u64,
+    ) {
         use nautilus_core::Params;
         use nautilus_model::accounts::CashAccount;
 
@@ -7124,7 +7158,7 @@ mod tests {
             last_trade: fill.trade_id,
             last_fill_at: fill.ts_event,
             observed_at: 20.into(),
-            valid_until: 30.into(),
+            valid_until: valid_until.into(),
             remaining_dirty_basis: 2_382_000_000_000,
             realized_net: -748_830_000,
             dirty_mark: Some(2_381_940_000_000),
@@ -7197,7 +7231,7 @@ mod tests {
         assert!(portfolio.total_pnl(&instrument).is_none());
         portfolio.initialize_positions();
         assert!(!portfolio.is_initialized());
-        clock.borrow_mut().set_time(30.into());
+        clock.borrow_mut().set_time(last_visible.into());
         portfolio.update_account(&event);
         assert!(portfolio.is_initialized());
         assert_eq!(
@@ -7239,7 +7273,7 @@ mod tests {
             portfolio.bond_mark_values_for_instrument(&account_id, &instrument),
             portfolio.bond_mark_values(&account_id)
         );
-        clock.borrow_mut().set_time(31.into());
+        clock.borrow_mut().set_time((last_visible + 1).into());
         assert_eq!(portfolio.bond_mark_values(&account_id), None);
         assert!(
             portfolio

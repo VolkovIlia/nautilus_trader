@@ -977,11 +977,26 @@ impl RiskEngine {
             account_id,
             &[(
                 command.client_order_id,
-                command.order_init.quantity.as_decimal(),
+                command.order_init.quantity,
+                command.order_init.price,
                 economics,
             )],
             false,
         )?;
+        let order = self
+            .cache
+            .borrow()
+            .try_order_owned(&command.client_order_id)?;
+        anyhow::ensure!(
+            matches!(
+                order.status(),
+                OrderStatus::Initialized | OrderStatus::Released
+            ) && order.trader_id() == command.trader_id
+                && order.strategy_id() == command.strategy_id
+                && order.exec_algorithm_id() == command.exec_algorithm_id
+                && Self::matches_submission(command, &order),
+            "reported bond submission differs from cached order"
+        );
         anyhow::ensure!(
             self.throttler_submit.try_reserve(1),
             "exceeded bond order submission rate"
@@ -1076,7 +1091,7 @@ impl RiskEngine {
             .order_inits
             .iter()
             .zip(amounts)
-            .map(|(init, amount)| (init.client_order_id, init.quantity.as_decimal(), amount))
+            .map(|(init, amount)| (init.client_order_id, init.quantity, init.price, amount))
             .collect();
         self.check_reported_bonds(
             command.instrument_id,
@@ -1115,15 +1130,55 @@ impl RiskEngine {
         Ok(())
     }
 
+    fn check_reported_bond_value(
+        &self,
+        bond: &Bond,
+        quantity: Quantity,
+        price: Option<Price>,
+        economics: BondOrderEconomics,
+    ) -> anyhow::Result<ExactMoney> {
+        bond.validate_observation_size(quantity)?;
+        if let Some(price) = price {
+            bond.validate_observation_price(price)?;
+        }
+        let value = economics.consideration.dirty()?;
+        anyhow::ensure!(
+            value.currency == bond.currency()
+                && economics.cash_required.currency == bond.currency()
+                && economics.consideration.clean.amount_nanos > 0
+                && economics.consideration.accrued.amount_nanos >= 0
+                && economics.cash_required.amount_nanos >= 0
+                && economics.title_required >= Decimal::ZERO,
+            "invalid reported bond consideration"
+        );
+
+        if let Some(maximum) = self.max_notional_per_order.get(&bond.id()) {
+            let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
+            anyhow::ensure!(
+                *maximum > Decimal::ZERO && notional <= *maximum,
+                "bond order exceeds maximum monetary notional"
+            );
+        }
+        Ok(value)
+    }
+
     fn check_reported_bonds(
         &self,
         instrument_id: InstrumentId,
         client_id: ClientId,
         account_id: AccountId,
-        orders: &[(ClientOrderId, Decimal, BondOrderEconomics)],
+        orders: &[(ClientOrderId, Quantity, Option<Price>, BondOrderEconomics)],
         replacing: bool,
     ) -> anyhow::Result<()> {
         let cache = self.cache.borrow();
+        let now = self.clock.borrow().timestamp_ns();
+        let Some(InstrumentAny::Bond(bond)) = cache.instrument(&instrument_id) else {
+            anyhow::bail!("missing reported bond definition");
+        };
+        anyhow::ensure!(
+            bond.ts_init() <= now && bond.maturity_at().is_none_or(|end| now < end),
+            "reported bond definition unavailable or matured"
+        );
         // A reported bond can be admitted directly against its bound broker
         // without passing through command routing.
         anyhow::ensure!(
@@ -1135,10 +1190,10 @@ impl RiskEngine {
             matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing && !cash.calculate_account_state),
             "reported bond requires a broker-owned cash wallet"
         );
-        let (first_id, _, first) = orders
+        let (first_id, _, _, _) = orders
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty bond order group"))?;
-        let currency = first.consideration.dirty()?.currency;
+        let currency = bond.currency();
         let balance = account
             .balance(Some(currency))
             .ok_or_else(|| anyhow::anyhow!("missing reported bond wallet"))?;
@@ -1176,7 +1231,7 @@ impl RiskEngine {
                 && !(replacing
                     && orders
                         .iter()
-                        .any(|(id, _, _)| peer.client_order_id() == *id))
+                        .any(|(id, _, _, _)| peer.client_order_id() == *id))
             {
                 title = title
                     .checked_sub(peer.leaves_qty().as_decimal())
@@ -1184,24 +1239,8 @@ impl RiskEngine {
             }
         }
 
-        for (id, quantity, economics) in orders {
-            let value = economics.consideration.dirty()?;
-            anyhow::ensure!(
-                value.currency == currency
-                    && economics.consideration.clean.amount_nanos > 0
-                    && economics.consideration.accrued.amount_nanos >= 0
-                    && economics.cash_required.amount_nanos >= 0
-                    && economics.title_required >= Decimal::ZERO,
-                "invalid reported bond consideration"
-            );
-
-            if let Some(maximum) = self.max_notional_per_order.get(&instrument_id) {
-                let notional = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
-                anyhow::ensure!(
-                    *maximum > Decimal::ZERO && notional <= *maximum,
-                    "bond order exceeds maximum monetary notional"
-                );
-            }
+        for (id, quantity, price, economics) in orders {
+            let value = self.check_reported_bond_value(bond, *quantity, *price, *economics)?;
             let order = cache.try_order_owned(id)?;
             anyhow::ensure!(
                 order.instrument_id() == instrument_id
@@ -1211,7 +1250,13 @@ impl RiskEngine {
                         .is_none_or(|account| account == account_id),
                 "reported bond order ownership mismatch"
             );
-            Self::check_bond_reservation(&order, *quantity, *economics, value, replacing)?;
+            Self::check_bond_reservation(
+                &order,
+                quantity.as_decimal(),
+                *economics,
+                value,
+                replacing,
+            )?;
             // The broker replaces one limit at a time. A later sale keeps
             // its original block until its own replacement is confirmed.
             let mut reserved = *economics;
@@ -1321,7 +1366,8 @@ impl RiskEngine {
             }
             orders.push((
                 command.client_order_id,
-                quantity.as_decimal(),
+                quantity,
+                Some(price),
                 (route.economics)(command, &order)?,
             ));
         }
@@ -1983,18 +2029,20 @@ impl RiskEngine {
             .is_some_and(|order| self.is_reducing_submission(command, &order))
     }
 
-    fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
-        // Both restricted modes must authorize the actual outgoing command.
-        // A cached reduce-only flag alone cannot establish what will be sent.
+    fn matches_submission(command: &SubmitOrder, order: &OrderAny) -> bool {
         // The emulator preserves the original stop as the first event but
         // sends the market or limit order created on release.
-        let matches_init = if order.status() == OrderStatus::Released {
+        if order.status() == OrderStatus::Released {
             OrderInitialized::from(order) == command.order_init
         } else {
             order.init_event() == &command.order_init
-        };
+        }
+    }
 
-        matches_init
+    fn is_reducing_submission(&self, command: &SubmitOrder, order: &OrderAny) -> bool {
+        // Both restricted modes must authorize the actual outgoing command.
+        // A cached reduce-only flag alone cannot establish what will be sent.
+        Self::matches_submission(command, order)
             && order.trader_id() == command.trader_id
             && order.strategy_id() == command.strategy_id
             && order.exec_algorithm_id() == command.exec_algorithm_id

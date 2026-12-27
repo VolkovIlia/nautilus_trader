@@ -3356,6 +3356,121 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn reported_bond_risk_accepts_only_the_emulator_released_limit() {
+        use nautilus_common::{
+            messages::execution::TradingCommand,
+            msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
+        };
+        use nautilus_execution::order_emulator::emulator::OrderEmulator;
+        use nautilus_model::{data::QuoteTick, enums::TriggerType};
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (_dir, adapter, cache, list, _) =
+            fixture(true, OrderSide::Buy, Money::from("5000 RUB"));
+        let instrument = list.instrument_id;
+        let client = adapter.id;
+        let account = adapter.account;
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(
+            RiskEngineConfig::default(),
+            portfolio,
+            clock.clone(),
+            cache.clone(),
+        );
+        risk.register_bond_submit_route(
+            instrument,
+            Rc::new(move |risk, cmd| {
+                let economics = adapter.reported_bond_order_economics(cmd)?;
+                risk.submit_reported_bond(cmd, client, account, economics)
+            }),
+        )
+        .unwrap();
+        let risk = Rc::new(RefCell::new(risk));
+        RiskEngine::register_msgbus_handlers(&risk);
+        let (handler, execution) = get_typed_into_message_saving_handler::<TradingCommand>(None);
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(instrument)
+            .client_order_id(ClientOrderId::from("BOND-STOP"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(1))
+            .time_in_force(TimeInForce::Day)
+            .trigger_price(Price::from("100.00"))
+            .price(Price::from("100.25"))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let cmd = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(client),
+            None,
+            UUID4::new(),
+            11.into(),
+        );
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(client), false)
+            .unwrap();
+        let mut emulator = OrderEmulator::new(clock, cache.clone());
+        emulator.handle_submit_order(&cmd);
+        assert!(execution.get_messages().is_empty());
+        let tick = QuoteTick::new(
+            instrument,
+            Price::from("99.99"),
+            Price::from("100.00"),
+            Quantity::from(2),
+            Quantity::from(2),
+            12.into(),
+            12.into(),
+        );
+        cache.borrow_mut().add_quote(tick).unwrap();
+        emulator.on_quote_tick(tick);
+        let commands = execution.get_messages();
+        let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
+            panic!("expected exactly one bond limit after risk admission");
+        };
+        assert_eq!(released.order_init.order_type, OrderType::Limit);
+        let cached = cache.borrow().order_owned(&cmd.client_order_id).unwrap();
+        crate::orders::validate_local_release(released, &cached).unwrap();
+        assert!(crate::orders::validate_local_release(&cmd, &cached).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case::price_change(12, "101.00", "differs from cached order")]
+    #[case::off_grid(12, "100.001", "off tick")]
+    #[case::at_maturity(100, "100.00", "unavailable or matured")]
+    fn reported_bond_risk_binds_command_to_native_definition(
+        #[case] at: u64,
+        #[case] price: &str,
+        #[case] reason: &str,
+    ) {
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (_dir, adapter, cache, list, _) =
+            fixture(true, OrderSide::Buy, Money::from("5000 RUB"));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(at.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let mut command = adapter.list_commands(&list).unwrap().remove(0);
+        let economics = adapter.reported_bond_order_economics(&command).unwrap();
+        command.order_init.price = Some(Price::from(price));
+        let error = risk
+            .submit_reported_bond(&command, adapter.id, adapter.account, economics)
+            .unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    #[rstest::rstest]
     #[case::missing_principal(OrderSide::Buy, false)]
     #[case::missing_title(OrderSide::Sell, false)]
     #[case::wrong_quantity(OrderSide::Buy, true)]
@@ -3397,12 +3512,15 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case("4010.00 RUB", 2004, false)]
-    #[case("4010.01 RUB", 2003, false)]
-    #[case("4010.01 RUB", 2004, true)]
+    #[case("4010.00 RUB", 2004, 12, false)]
+    #[case("4010.01 RUB", 2003, 12, false)]
+    #[case("4010.01 RUB", 2004, 12, true)]
+    #[case("4010.01 RUB", 2004, 99, true)]
+    #[case("4010.01 RUB", 2004, 100, false)]
     fn bond_list_risk_checks_individual_dirty_limits_and_aggregate_fees(
         #[case] total: &str,
         #[case] limit: i32,
+        #[case] at: u64,
         #[case] allowed: bool,
     ) {
         use nautilus_common::{
@@ -3414,7 +3532,7 @@ mod tests {
 
         let (_dir, adapter, cache, cmd, _) = fixture(true, OrderSide::Buy, Money::from(total));
         let mut clock = VirtualClock::new();
-        clock.advance_time(12.into(), true);
+        clock.advance_time(at.into(), true);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
         let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
         let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
