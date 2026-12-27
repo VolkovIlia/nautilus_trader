@@ -24,8 +24,7 @@ struct Response {
 #[derive(Clone, Debug)]
 pub(super) struct Schedule {
     initial: Decimal,
-    maturity: Date,
-    final_amount: Decimal,
+    repayments: Vec<(Date, Decimal)>,
     payments_sha256: String,
     terms: Vec<DatedTerms>,
 }
@@ -186,9 +185,8 @@ impl IssBondBoard {
             .rsplit_once('-')
             .context("missing board")?;
         let mut payments = Vec::with_capacity(table.data.len());
-        let mut payment_count = 0;
+        let mut repayments = Vec::new();
         let mut outstanding = initial;
-        let mut final_amount = None;
         let mut prior = None;
         let mut next = None;
         let mut after = None;
@@ -237,7 +235,7 @@ impl IssBondBoard {
                         && matches_percentage(initial, amount, percent),
                     "inconsistent ISS amortization schedule"
                 );
-                payment_count += 1;
+                repayments.push((day, amount));
             }
             payments.push((day.to_string(), amount.normalize().to_string()));
             prior = Some(day);
@@ -265,12 +263,9 @@ impl IssBondBoard {
                 }
             }
             outstanding -= amount;
-            if outstanding.is_zero() {
-                final_amount = Some(amount);
-            }
         }
         anyhow::ensure!(
-            payment_count >= 2 && outstanding.is_zero() && next.is_some(),
+            repayments.len() >= 2 && outstanding.is_zero() && next.is_some(),
             "incomplete ISS principal schedule"
         );
         let hash = digest(&serde_json::to_vec(&(
@@ -299,8 +294,7 @@ impl IssBondBoard {
             id,
             Schedule {
                 initial,
-                maturity: prior.context("missing maturity")?,
-                final_amount: final_amount.context("missing final repayment")?,
+                repayments,
                 payments_sha256: digest(&serde_json::to_vec(&payments)?),
                 terms,
             },
@@ -324,9 +318,16 @@ impl IssBondBoard {
         &self,
         id: InstrumentId,
     ) -> Option<(Decimal, Date, Decimal)> {
+        let schedule = self.schedules.get(&id)?;
+        let &(maturity, amount) = schedule.repayments.last()?;
+        Some((schedule.initial, maturity, amount))
+    }
+
+    pub(crate) fn repayments(&self, id: InstrumentId) -> anyhow::Result<&[(Date, Decimal)]> {
         self.schedules
             .get(&id)
-            .map(|s| (s.initial, s.maturity, s.final_amount))
+            .map(|s| s.repayments.as_slice())
+            .context("missing verified ISS repayments")
     }
 }
 

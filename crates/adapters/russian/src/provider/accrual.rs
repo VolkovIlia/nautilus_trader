@@ -84,17 +84,105 @@ impl BoardCalendars<Value> {
     }
 }
 
-fn payment_date(source: &Value, maturity: Date) -> anyhow::Result<Date> {
-    let date = source["maturityDate"]
+fn broker_date(value: &Value) -> anyhow::Result<Date> {
+    let date = value
         .as_str()
         .and_then(|s| s.strip_suffix("T00:00:00Z"))
-        .context("missing broker maturity date")?
+        .context("missing broker payment date")?
         .parse::<Date>()?;
     anyhow::ensure!(
-        source["maturityDate"] == format!("{date}T00:00:00Z") && date >= maturity,
+        *value == format!("{date}T00:00:00Z"),
+        "invalid broker payment date"
+    );
+    Ok(date)
+}
+
+fn payment_date(source: &Value, maturity: Date) -> anyhow::Result<Date> {
+    let date = broker_date(&source["maturityDate"])?;
+    anyhow::ensure!(
+        date >= maturity,
         "broker principal schedule identity mismatch"
     );
     Ok(date)
+}
+
+fn verify_payment(
+    uid: &str,
+    date: Date,
+    amount: Decimal,
+    event: &Value,
+    last: bool,
+) -> anyhow::Result<Date> {
+    let operation = event["operationType"].as_str();
+    let expected = if last {
+        matches!(operation, Some("OM" | "CM"))
+    } else {
+        matches!(operation, Some("OA" | "CA"))
+    };
+    anyhow::ensure!(
+        expected
+            && event["instrumentId"] == uid
+            && event["eventType"] == "EVENT_TYPE_MTY"
+            && event["execution"] == "E"
+            && event["defaultDate"].is_null()
+            && event["realPayDate"].is_null()
+            && event["eventDate"] == format!("{date}T00:00:00Z")
+            && live_instruments::money(&event["payOneBond"], Currency::RUB())? == amount,
+        "broker redemption event conflicts with ISS schedule"
+    );
+    let payment = broker_date(&event["payDate"])?;
+    anyhow::ensure!(payment >= date, "broker payment predates principal event");
+    Ok(payment)
+}
+
+// A reference may use the event day even when cash is scheduled later.
+// Bound both the event query and archived evidence to the same window.
+fn repayment_window_end(payment: Date) -> anyhow::Result<Date> {
+    Ok(payment.checked_add(jiff::Span::new().days(31))?)
+}
+
+// GetBondEvents can return the same schedule in either direction.
+// Canonicalize only fresh responses, then verify every archived row in order.
+fn order_repayments(response: &mut Value) {
+    if let Some(events) = response.get_mut("events").and_then(Value::as_array_mut) {
+        events.sort_unstable_by_key(|event| event["eventNumber"].as_u64());
+    }
+}
+
+fn check_repayments(
+    uid: &str,
+    repayments: &[(Date, Decimal)],
+    payment: Date,
+    response: Option<&Value>,
+) -> anyhow::Result<()> {
+    let events = response
+        .and_then(|r| r["events"].as_array())
+        .context("missing repayment events")?;
+    anyhow::ensure!(
+        repayments.len() >= 2 && events.len() == repayments.len(),
+        "incomplete broker repayment schedule"
+    );
+    let end = repayment_window_end(payment)?;
+    let mut previous = None;
+    let mut previous_number = 0;
+
+    for (index, (&(date, amount), event)) in repayments.iter().zip(events).enumerate() {
+        let last = index + 1 == repayments.len();
+        let pay_date = verify_payment(uid, date, amount, event, last)?;
+        let number = event["eventNumber"]
+            .as_u64()
+            .context("missing repayment number")?;
+        anyhow::ensure!(
+            number > previous_number
+                && pay_date <= end
+                && previous.is_none_or(|prior| prior < date)
+                && (!last || payment == date || payment == pay_date),
+            "inconsistent broker repayment dates"
+        );
+        previous_number = number;
+        previous = Some(pay_date);
+    }
+    Ok(())
 }
 
 fn check_redemption(
@@ -116,16 +204,7 @@ fn check_redemption(
         anyhow::bail!("expected a single redemption event");
     };
     anyhow::ensure!(
-        payment > maturity
-            && event["instrumentId"] == uid
-            && event["eventType"] == "EVENT_TYPE_MTY"
-            && matches!(event["operationType"].as_str(), Some("OM" | "CM"))
-            && event["execution"] == "E"
-            && event["defaultDate"].is_null()
-            && event["realPayDate"].is_null()
-            && event["eventDate"] == format!("{maturity}T00:00:00Z")
-            && event["payDate"] == format!("{payment}T00:00:00Z")
-            && live_instruments::money(&event["payOneBond"], Currency::RUB())? == amount,
+        payment > maturity && verify_payment(uid, maturity, amount, event, true)? == payment,
         "broker redemption event conflicts with ISS schedule"
     );
     Ok(())
@@ -386,21 +465,36 @@ impl TBankClient {
 
         if let Some((_, maturity, _)) = board.amortization_identity(id) {
             let payment = payment_date(source, maturity)?;
-            if payment > maturity {
-                // The event and the scheduled cash payment can fall on different days.
-                redemption = Some(
-                    self.post(
+            let full = source["amortizationFlag"] == false;
+            if full || payment > maturity {
+                let (from, to) = if full {
+                    let &(first, _) = board
+                        .repayments(id)?
+                        .first()
+                        .context("missing first repayment")?;
+                    // GetBondEvents filters by payment day. Include a later cash
+                    // payment even when the reference gives the event date.
+                    (first, repayment_window_end(payment)?)
+                } else {
+                    (maturity, payment)
+                };
+                let mut response = self
+                    .post(
                         "InstrumentsService",
                         "GetBondEvents",
                         json!({
                             "instrumentId":uid,
                             "type":"EVENT_TYPE_MTY",
-                            "from":format!("{maturity}T00:00:00Z"),
-                            "to":format!("{payment}T23:59:59Z"),
+                            "from":format!("{from}T00:00:00Z"),
+                            "to":format!("{to}T23:59:59Z"),
                         }),
                     )
-                    .await?,
-                );
+                    .await?;
+
+                if full {
+                    order_repayments(&mut response);
+                }
+                redemption = Some(response);
             }
         }
         Ok(BoardCalendars {
@@ -521,10 +615,16 @@ impl IssBondBoard {
             _ => anyhow::bail!("invalid amortization flag for {id}"),
         };
 
+        let mut reduced = false;
+
         if !amortizing && listing.indexed == Some(false) && !source["initialNominal"].is_null() {
             let initial = live_instruments::money(&source["initialNominal"], listing.currency)?;
+            reduced = initial > listing.nominal;
             anyhow::ensure!(
-                initial == listing.nominal,
+                initial == listing.nominal
+                    || (reduced
+                        && source["amortizationFlag"] == false
+                        && source["indexedNominalFlag"] == false),
                 "broker principal schedule identity mismatch for {id}"
             );
         }
@@ -532,7 +632,7 @@ impl IssBondBoard {
             !amortizing || listing.indexed != Some(true),
             "combined indexation and amortization unsupported for {id}"
         );
-        Ok(amortizing && self.amortization_terms(id).is_none())
+        Ok((amortizing || reduced) && self.amortization_terms(id).is_none())
     }
 
     fn needs_calendar(&self, listing: &BondListing, source: &Value) -> bool {
@@ -687,19 +787,23 @@ impl TBankInstrumentUniverse {
                 .filter(|v| *v > Decimal::ZERO)
                 .context("missing indexed settlement principal")?
         } else if let Some((initial, maturity, final_amount)) = board.amortization_identity(id) {
+            let full = source["amortizationFlag"] == false
+                && row.indexed == Some(false)
+                && source["indexedNominalFlag"] == false
+                && initial > row.nominal;
             anyhow::ensure!(
-                source["amortizationFlag"] == true
+                (source["amortizationFlag"] == true || full)
                     && live_instruments::money(&source["initialNominal"], Currency::RUB())?
                         == initial,
                 "broker principal schedule identity mismatch"
             );
-            check_redemption(
-                &self.manifest(&id)?.mapping.uid,
-                maturity,
-                payment_date(source, maturity)?,
-                final_amount,
-                calendars.redemption,
-            )?;
+            let uid = &self.manifest(&id)?.mapping.uid;
+            let payment = payment_date(source, maturity)?;
+            if full {
+                check_repayments(uid, board.repayments(id)?, payment, calendars.redemption)?;
+            } else {
+                check_redemption(uid, maturity, payment, final_amount, calendars.redemption)?;
+            }
             let scheduled = board
                 .amortization_terms(id)
                 .and_then(|terms| terms.last())
@@ -1082,6 +1186,74 @@ mod tests {
             "data":[row]
         }});
         IssBondBoard::from_response(&serde_json::to_vec(&data).unwrap(), received, "TQBR").unwrap()
+    }
+
+    #[rstest::rstest]
+    fn broker_repayment_events_must_match_every_positive_installment() {
+        let first = "2026-11-28".parse::<Date>().unwrap();
+        let maturity = "2057-07-28".parse::<Date>().unwrap();
+        let payments = [
+            (first, Decimal::new(381, 2)),
+            (maturity, Decimal::new(99_619, 2)),
+        ];
+        let partial = json!({
+            "instrumentId":"uid","eventType":"EVENT_TYPE_MTY","operationType":"CA",
+            "eventNumber":1,"execution":"E","eventDate":"2026-11-28T00:00:00Z",
+            "payDate":"2026-11-30T00:00:00Z",
+            "payOneBond":{"currency":"rub","units":"3","nano":810_000_000}
+        });
+        let final_event = json!({
+            "instrumentId":"uid","eventType":"EVENT_TYPE_MTY","operationType":"CM",
+            "eventNumber":3,"execution":"E","eventDate":"2057-07-28T00:00:00Z",
+            "payDate":"2057-07-30T00:00:00Z",
+            "payOneBond":{"currency":"rub","units":"996","nano":190_000_000}
+        });
+        let verified = json!({"events":[partial, final_event]});
+        let check = |data: &Value| check_repayments("uid", &payments, maturity, Some(data));
+        check(&verified).unwrap();
+        let mut reversed = json!({"events":[final_event, partial]});
+        order_repayments(&mut reversed);
+        assert_eq!(reversed, verified);
+        check(&reversed).unwrap();
+        assert!(check_repayments("uid", &payments, maturity, None).is_err());
+        assert!(
+            check_repayments(
+                "uid",
+                &payments,
+                maturity.tomorrow().unwrap(),
+                Some(&verified)
+            )
+            .is_err()
+        );
+
+        for events in [
+            json!([partial]),
+            json!([final_event]),
+            json!([partial, partial]),
+            json!([final_event, partial]),
+            json!([partial, partial, final_event]),
+        ] {
+            assert!(check(&json!({"events":events})).is_err());
+        }
+
+        for (index, field, value) in [
+            (0, "eventNumber", json!(3)),
+            (0, "instrumentId", json!("other")),
+            (0, "operationType", json!("CM")),
+            (1, "operationType", json!("CA")),
+            (0, "payDate", json!("2026-11-27T00:00:00Z")),
+            (1, "payDate", json!("2057-09-10T00:00:00Z")),
+            (0, "eventDate", json!("2026-11-29T00:00:00Z")),
+            (
+                0,
+                "payOneBond",
+                json!({"currency":"rub","units":"3","nano":810_000_001}),
+            ),
+        ] {
+            let mut bad = verified.clone();
+            bad["events"][index][field] = value;
+            assert!(check(&bad).is_err());
+        }
     }
 
     #[rstest::rstest]

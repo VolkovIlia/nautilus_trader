@@ -1224,7 +1224,21 @@ The schedule must reconcile to the current face amount, initial
 principal, final maturity and complete repayment in RUB. The broker
 must confirm the reduced nominal and settlement accrual.
 
-When the broker maturity follows the last ISS repayment, the provider
+For an explicitly non-indexed RUB issue with an already reduced face,
+the broker's amortization flag can be false. In that case the provider
+requires independent `GetBondEvents` confirmation of every positive ISS
+payment, including past events and the final balance. The provider orders
+fresh responses by event number before storing them in `redemption`.
+The query covers the first payment through
+31 days after the broker maturity to include a later payment date.
+Payment numbers must increase, dates and RUB amounts must match exactly,
+and the broker maturity must be the final event date or its payment day.
+Unresolved ISS installments still limit the valuation interval. This
+verification does not relax the unchanged nominal requirement for live
+orders.
+
+For a flagged amortizing issue whose broker maturity follows the last
+ISS repayment, the provider
 requests a single `EVENT_TYPE_MTY` through `GetBondEvents` across both dates.
 The event date must match ISS and the scheduled payment date must match
 the broker maturity. The instrument UID, final repayment type and exact

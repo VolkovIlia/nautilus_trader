@@ -10278,6 +10278,41 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
         0,
         4_950_000_000_000,
     )
+    # A reduced face with a false amortization flag needs the full event history.
+    unflagged = json.loads(json.dumps(early_snapshot))
+    source = unflagged["reference"]["instrument"]
+    source.update(amortizationFlag=False, indexedNominalFlag=False)
+    restored = TBankInstrumentProvider.from_listings(json.dumps([["bond", source]]), 100)
+    with pytest.raises(ValueError, match="missing repayment events"):
+        restored.bond_mark(item, json.dumps(unflagged), Decimal(99), board=early)
+    events = [
+        {
+            "eventNumber": number,
+            "instrumentId": source["uid"],
+            "eventType": "EVENT_TYPE_MTY",
+            "operationType": operation,
+            "execution": "E",
+            "eventDate": day + "T00:00:00Z",
+            "payDate": day + "T00:00:00Z",
+            "payOneBond": {"currency": "rub", "units": amount},
+        }
+        for number, day, operation, amount in [
+            (1, "1970-01-01", "OA", "400"),
+            (2, "1970-01-02", "OA", "100"),
+            (3, "1971-01-01", "OM", "500"),
+        ]
+    ]
+    unflagged["redemption"] = {"events": events}
+    verified, priced = restored.bond_mark(item, json.dumps(unflagged), Decimal(99), board=early)
+    assert verified.consideration_nanos(early_terms, priced, Decimal(10)) == (
+        4_950_000_000_000,
+        0,
+        4_950_000_000_000,
+    )
+    events.pop(0)
+    with pytest.raises(ValueError, match="incomplete broker repayment schedule"):
+        restored.bond_mark(item, json.dumps(unflagged), Decimal(99), board=early)
+
     early_snapshot["calendar"]["accruedInterests"][0]["value"]["nano"] = 1
     with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
         provider.bond_mark(item, json.dumps(early_snapshot), Decimal(99), board=early)
