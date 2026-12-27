@@ -2044,7 +2044,7 @@ impl TBankInstrumentProvider {
             let verified = self.client.verify_instrument(manifest, &book).await?;
             self.universe.check_listing(&verified)?;
             self.universe
-                .check_refresh_accrual(&self.client, &boards, &verified, &book)
+                .check_publication_accrual(&self.client, &boards, &verified, &book)
                 .await?;
             let definition = live_instruments::current_definition(
                 &self.client,
@@ -2071,8 +2071,8 @@ impl TBankInstrumentProvider {
         for (verified, item) in &staged {
             if let InstrumentAny::Bond(bond) = item
                 && bond.currency() == Currency::RUB()
-                && bond.nominal_currency() == Currency::RUB()
-                && self.universe.iss_rub_bonds.contains_key(&bond.id())
+                && (self.universe.iss_rub_bonds.contains_key(&bond.id())
+                    || self.universe.iss_fx_bonds.contains(&bond.id()))
             {
                 let id = bond.id();
                 let code = ticker_and_board(&id)?.1;

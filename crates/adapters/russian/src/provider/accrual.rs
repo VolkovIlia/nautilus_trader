@@ -272,6 +272,30 @@ fn accrual_day(
     Ok(row)
 }
 
+fn check_accrual_value(
+    row: &Value,
+    reference: &Value,
+    nominal_currency: Currency,
+    settlement_currency: Currency,
+    accrued_per_bond: Decimal,
+    verified_board: bool,
+) -> anyhow::Result<()> {
+    let value = &row["value"];
+    let calendar = explicit_amount(value)?;
+    // Some calendars quote nominal currency. Accept that interpretation only
+    // after independently confirming the exact converted amount with ISS.
+    let in_nominal = verified_board
+        && nominal_currency != settlement_currency
+        && matches_currency(value, nominal_currency)
+        && calendar == explicit_amount(reference)?;
+    anyhow::ensure!(
+        in_nominal
+            || (matches_currency(value, settlement_currency) && calendar == accrued_per_bond),
+        "calendar and converted bond accrual disagree"
+    );
+    Ok(())
+}
+
 fn confirm_zero_calendar(listing: &BondListing, calendar: &Value) -> anyhow::Result<()> {
     let rows = calendar["accruedInterests"]
         .as_array()
@@ -682,6 +706,34 @@ impl IssBondBoard {
     }
 }
 
+// A current FX observation values the position today. It cannot price
+// a future cash settlement after its validity window.
+fn fx_valuation(
+    bond: &Bond,
+    book: &TermsBook,
+    quote: &PublishedBondQuote,
+    quantity: Decimal,
+) -> anyhow::Result<BondConsideration> {
+    bond.validate_definition(book)?;
+    anyhow::ensure!(
+        bond.nominal_currency() != bond.currency()
+            && quote.trade_at <= quote.settlement_at
+            && bond
+                .maturity_at()
+                .is_none_or(|end| quote.settlement_at < end)
+            && quote.clean_percent > Decimal::ZERO
+            && quantity > Decimal::ZERO,
+        "active foreign nominal bond and positive price and quantity required"
+    );
+    let terms = book.resolve(bond.id(), quote.trade_at, quote.trade_at)?;
+    terms.money.bond_consideration(
+        quote.clean_percent,
+        quantity,
+        QuantityUnit::Native,
+        quote.accrued_per_bond,
+    )
+}
+
 fn settlement_time(settlement: Date, at: UnixNanos) -> anyhow::Result<UnixNanos> {
     let today = day(at)?;
     anyhow::ensure!(settlement >= today, "expired ISS settlement date");
@@ -760,7 +812,22 @@ impl BondPublication {
             "stale or mismatched bond publication"
         );
         let settlement_at = settlement_time(self.settlement, at)?;
-        let terms = self.book.resolve(bond.id(), settlement_at, at)?;
+        let foreign = bond.nominal_currency() != bond.currency();
+        let terms = self
+            .book
+            .resolve(bond.id(), if foreign { at } else { settlement_at }, at)?;
+        if foreign {
+            anyhow::ensure!(
+                terms
+                    == self
+                        .book
+                        .resolve(bond.id(), bond.ts_init(), bond.ts_init())?
+                    && terms.effective_to.is_some()
+                    && terms.available_at <= at
+                    && at.as_u64() - terms.available_at.as_u64() <= max_age_ns.min(120_000_000_000),
+                "stale or superseded bond FX observation"
+            );
+        }
         let quote = PublishedBondQuote {
             instrument: bond.id(),
             terms_id: terms.id.clone(),
@@ -771,7 +838,11 @@ impl BondPublication {
             clean_percent,
             accrued_per_bond: self.accrued,
         };
-        let value = bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?;
+        let value = if foreign {
+            fx_valuation(bond, &self.book, &quote, quantity)?
+        } else {
+            bond.consideration(&self.book, &quote, quantity, QuantityUnit::Native)?
+        };
         value.dirty()?;
         Ok(value)
     }
@@ -806,7 +877,9 @@ impl IssBondBoard {
 }
 
 impl TBankInstrumentUniverse {
-    /// Value a RUB nominal bond from the latest successful ISS-backed provider load.
+    /// Value a RUB-settled bond from the latest successful ISS-backed provider load.
+    /// Foreign principal uses current FX for indicative valuation only. Both the
+    /// board and the independently dated rate must meet the maximum age.
     /// Uses the exact cached definition and individual securities. Age starts at
     /// board receipt and is capped at two minutes and the Moscow day boundary.
     ///
@@ -869,6 +942,47 @@ impl TBankInstrumentUniverse {
             }
         }
         Ok(boards)
+    }
+
+    pub(super) async fn check_publication_accrual(
+        &self,
+        client: &TBankClient,
+        boards: &HashMap<String, IssBondBoard>,
+        verified: &VerifiedInstrument,
+        book: &TermsBook,
+    ) -> anyhow::Result<()> {
+        self.check_refresh_accrual(client, boards, verified, book)
+            .await?;
+        let mapping = &verified.manifest.mapping;
+        let id = mapping.instrument;
+        if self.iss_fx_bonds.contains(&id) {
+            let listing = boards
+                .get(ticker_and_board(&id)?.1)
+                .context("missing ISS board during FX publication")?
+                .listing(id)?;
+            let source = &verified.source["instrument"];
+            // Blank zero references already required a strict calendar check.
+            if !needs_zero_calendar(listing, source) {
+                let calendar = client
+                    .accrual_calendar(&mapping.uid, listing.settlement)
+                    .await?;
+                let row = accrual_day(
+                    &calendar,
+                    listing.settlement,
+                    listing.nominal_currency,
+                    listing.nominal,
+                )?;
+                check_accrual_value(
+                    row,
+                    &source["aciValue"],
+                    listing.nominal_currency,
+                    listing.currency,
+                    listing.accrued,
+                    true,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn check_refresh_accrual(
@@ -1142,24 +1256,7 @@ impl TBankInstrumentUniverse {
     ) -> anyhow::Result<BondConsideration> {
         let ReconciledBond { bond, book, quote } =
             self.reconcile_accrual(instrument, snapshot, clean_percent, Some(board))?;
-        bond.validate_definition(&book)?;
-        anyhow::ensure!(
-            bond.nominal_currency() != bond.currency()
-                && quote.trade_at <= quote.settlement_at
-                && bond
-                    .maturity_at()
-                    .is_none_or(|end| quote.settlement_at < end)
-                && clean_percent > Decimal::ZERO
-                && quantity > Decimal::ZERO,
-            "active foreign nominal bond and positive price and quantity required"
-        );
-        let terms = book.resolve(instrument, quote.trade_at, quote.trade_at)?;
-        terms.money.bond_consideration(
-            clean_percent,
-            quantity,
-            QuantityUnit::Native,
-            quote.accrued_per_bond,
-        )
+        fx_valuation(&bond, &book, &quote, quantity)
     }
 
     fn reconcile_accrual(
@@ -1254,19 +1351,14 @@ impl TBankInstrumentUniverse {
         };
         let row = accrual_day(&snapshot.calendar, date, nominal_currency, nominal)?;
         let accrued_per_bond = Decimal::try_from_i128_with_scale(expected.amount_nanos, 9)?;
-        let value = &row["value"];
-        let calendar = explicit_amount(value)?;
-        // Some calendars quote nominal currency. Accept that interpretation only
-        // after independently confirming the exact converted amount with ISS.
-        let in_nominal = board.is_some()
-            && nominal_currency != terms.money.currency
-            && matches_currency(value, nominal_currency)
-            && calendar == explicit_amount(&snapshot.reference["instrument"]["aciValue"])?;
-        anyhow::ensure!(
-            in_nominal
-                || (matches_currency(value, terms.money.currency) && calendar == accrued_per_bond),
-            "calendar and converted bond accrual disagree"
-        );
+        check_accrual_value(
+            row,
+            &snapshot.reference["instrument"]["aciValue"],
+            nominal_currency,
+            terms.money.currency,
+            accrued_per_bond,
+            board.is_some(),
+        )?;
         let dated = match board {
             Some(board) => board.settlement_book(instrument, &book, at, settlement_at)?,
             None => Arc::clone(&book),
@@ -1662,6 +1754,36 @@ mod tests {
         let amounts = value(&snapshot, &row).unwrap();
         assert_eq!(amounts.accrued.amount_nanos, 1_805_000_000_000);
         assert_eq!(amounts.dirty().unwrap().amount_nanos, 895_280_000_000_000);
+        let listing = board(&row, at);
+        let reconciled = provider
+            .reconcile_accrual(id, &snapshot, price, Some(&listing))
+            .unwrap();
+        let bond = &reconciled.bond;
+        let stale =
+            BondPublication::new(bond, &listing, &reconciled.book, &snapshot.reference).unwrap();
+        assert!(
+            stale
+                .valuation(bond, price, Decimal::TEN, at, u64::MAX)
+                .is_err()
+        );
+        let mut current = reconciled.book.resolve(id, at, at).unwrap().clone();
+        current.available_at = (at.as_u64() - 2).into();
+        let book = Arc::new(TermsBook::new(vec![current]).unwrap());
+        let publication = BondPublication::new(bond, &listing, &book, &snapshot.reference).unwrap();
+        assert!(
+            publication
+                .valuation(bond, price, Decimal::TEN, at, 1)
+                .is_err()
+        );
+        let value_at =
+            |time| publication.valuation(bond, price, Decimal::TEN, time, 120_000_000_000);
+        assert_eq!(value_at(at).unwrap(), amounts);
+        assert!(value_at((at.as_u64() + 1).into()).is_err());
+        assert!(
+            publication
+                .valuation(bond, Decimal::ZERO, Decimal::TEN, at, 120_000_000_000)
+                .is_err()
+        );
         assert!(
             provider
                 .bond_settlement_mark(id, &snapshot, price, &board(&row, at))

@@ -2957,7 +2957,8 @@ impl PyTBankInstrumentProvider {
         ))
     }
 
-    /// Value a cached RUB bond using the latest verified provider publication.
+    /// Value a cached RUB-settled bond using the latest provider publication.
+    /// Foreign principal uses current FX and gives an indicative value only.
     /// Returns clean, accrued and dirty nanorubles for individual securities.
     /// Age is measured from ISS board receipt and capped at two minutes.
     fn published_bond_valuation_nanos(

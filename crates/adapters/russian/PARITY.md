@@ -1221,12 +1221,18 @@ RUB bond as unchanged. For replay, `with_amortization`
 accepts the instrument ID, authenticated ISS bondization response
 with metadata disabled and all rows requested, and its receipt time.
 
-After a successful ISS-backed RUB bond load, strategies can pass the native
+After a successful ISS-backed RUB settlement bond load, strategies can pass the native
 cached `Bond` to `TBankInstrumentUniverse::published_bond_valuation` (Python
 `provider.published_bond_valuation_nanos`) with a clean percent, quantity in
 securities and maximum age in nanoseconds. The provider shared with the data
 client retains verified settlement terms and accrued interest in memory.
-This requires no additional network call. The age starts at board receipt
+For foreign nominal currencies the provider also verifies the settlement
+calendar at load time. The cached valuation uses the current conversion rate
+and rejects expired FX or a rate older than the requested budget. Changing
+the refresh account starts a new set of live publications. The rate does
+not establish the future cash settlement amount.
+
+Valuation requires no additional network call. Board age starts at receipt
 and cannot exceed 120 seconds or cross Moscow midnight. Reload instruments
 after expiry. A replaced definition or restored catalog needs a fresh matching
 publication. Indicative valuation does not authorize an order.

@@ -314,6 +314,9 @@ impl TBankInstrumentUniverse {
                         && latest_fx(&book, m.mapping.instrument).is_some()),
             "broker FX bond catalog required"
         );
+        // A newly configured account must never share live valuations with
+        // another refresh policy. Only clones of this policy share publications.
+        self.bond_publications = Arc::default();
         self.fx_refresh = Some(Arc::new(BondFxRefresh {
             account: account.into(),
             max_age_ns,
@@ -544,6 +547,18 @@ mod tests {
             .with_bond_fx_refresh("private-account", 100)
             .unwrap();
         let reader = live.clone();
+        let separate = live
+            .clone()
+            .with_bond_fx_refresh("other-account", 100)
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &live.bond_publications,
+            &reader.bond_publications
+        ));
+        assert!(!Arc::ptr_eq(
+            &live.bond_publications,
+            &separate.bond_publications
+        ));
         let base = live.current_book();
         let update = live
             .revised_book(&base, &fx_catalog(bond(), 15, 25))
