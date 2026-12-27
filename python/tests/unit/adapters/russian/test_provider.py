@@ -2460,12 +2460,180 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
-@pytest.mark.parametrize("use_node", [False, True])
+def test_option_premium_checkpoint_discards_failed_chunk(tmp_path: Path) -> None:
+    """
+    Discard the checkpoint if the next chunk repeats a sequence.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    actions = replay["historical"]["actions"]
+    actions[0] = {"enable_catalog_match": actions[0]["enable_auto_match"]}
+    del actions[2:]
+    order = BookOrder(OrderSide.SELL, Price.from_str("1.00"), Quantity.from_int(1), 1)
+    flags = RecordFlag.F_LAST.value
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    catalog.write_order_book_deltas(
+        [
+            OrderBookDelta(contract.id, BookAction.ADD, order, flags, 1, 105, 105),
+            OrderBookDelta(contract.id, BookAction.UPDATE, order, flags, 1, 106, 106),
+        ],
+    )
+
+    feed = BacktestDataConfig(
+        data_type=NautilusDataType.OrderBookDelta,
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        instrument_id=contract.id,
+    )
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=[feed],
+        chunk_size=1,
+        start=100,
+        end=110,
+        raise_exception=True,
+        dispose_on_completion=False,
+        mixed_strategy=(json.dumps(replay), [contract]),
+        mixed_checkpoint_at=105,
+    )
+
+    strategy = _PremiumLimitProbe(StrategyConfig(strategy_id=StrategyId("OPTIONS-001")))
+    strategy.instrument_id = contract.id
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        with pytest.raises(RuntimeError, match="identity or chronology"):
+            node.run()
+
+        assert strategy.fill_times == [105]
+        assert node.take_mixed_strategy_checkpoint(run.id) is None
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("batch_deltas", [False, True])
+@pytest.mark.parametrize("updated_size", [1, 2])
+def test_option_premium_checkpoint_restores_public_and_executable_depth(
+    tmp_path: Path,
+    chunk_size: int | None,
+    batch_deltas: bool,
+    updated_size: int,
+) -> None:
+    """
+    Keep a consumed ask visible and fill only newly available quantity.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    actions = replay["historical"]["actions"]
+    actions[0] = {"enable_catalog_match": actions[0]["enable_auto_match"]}
+    del actions[2:]
+    wire = json.dumps(replay)
+
+    class DepthProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            self.trade_on_snapshot = self.clock.timestamp_ns() >= 105
+            super().on_start()
+            self.seen = []
+            book = self.cache.order_book(self.instrument_id)
+            self.initial = (book.sequence, book.best_ask_size()) if book else None
+            self.subscribe_book_deltas(self.instrument_id, BookType.L3_MBO, managed=True)
+
+        def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
+            self.seen.extend(delta.sequence for delta in deltas.deltas)
+
+    rows = []
+
+    for sequence, (side, action, price, size, order_id) in enumerate(
+        [
+            (OrderSide.BUY, BookAction.ADD, "0.99", 1, 2),
+            (OrderSide.SELL, BookAction.ADD, "1.00", 1, 1),
+            (OrderSide.SELL, BookAction.UPDATE, "1.00", updated_size, 1),
+        ],
+        start=1,
+    ):
+        order = BookOrder(side, Price.from_str(price), Quantity.from_int(size), order_id)
+        at = 103 + sequence
+        rows.append(
+            OrderBookDelta(contract.id, action, order, RecordFlag.F_LAST.value, sequence, at, at),
+        )
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    catalog.write_order_book_deltas(rows)
+
+    feed = BacktestDataConfig(
+        data_type=NautilusDataType.OrderBookDelta,
+        catalog=DataCatalogConfig(path=str(tmp_path)),
+        instrument_id=contract.id,
+        batch_deltas=batch_deltas,
+    )
+
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+    original = DepthProbe(config)
+    original.instrument_id = contract.id
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=[feed],
+        chunk_size=chunk_size,
+        start=100,
+        end=110,
+        raise_exception=True,
+        dispose_on_completion=False,
+        mixed_strategy=(wire, [contract]),
+        mixed_checkpoint_at=105,
+    )
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, original)
+        (result,) = node.run()
+        expected = json.loads(result.summary["mixed_run_reports_json"])
+        checkpoint, digest = node.take_mixed_strategy_checkpoint(run.id)
+    finally:
+        node.dispose()
+
+    resumed = DepthProbe(config)
+    resumed.instrument_id = contract.id
+
+    restart = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=105,
+        end=110,
+        raise_exception=True,
+        mixed_strategy=(wire, [contract]),
+        mixed_resume=(checkpoint, digest, 1),
+    )
+
+    node = BacktestNode([restart])
+    try:
+        node.build()
+        node.add_strategy(restart.id, resumed)
+        (result,) = node.run()
+        actual = json.loads(result.summary["mixed_run_reports_json"])
+    finally:
+        node.dispose()
+
+    additional = [106] if updated_size == 2 else []
+    assert original.seen == [1, 2, 3]
+    assert original.fill_times == [105, *additional]
+    assert resumed.initial == (2, Quantity.from_int(1))
+    assert resumed.seen == [3]
+    assert resumed.fill_times == additional
+    assert resumed.fills == [Decimal(1)] * len(additional)
+    assert actual == expected
+
+
+@pytest.mark.parametrize(("use_node", "chunk_size"), [(False, None), (True, None), (True, 1)])
 @pytest.mark.parametrize("held", [False, True])
 def test_option_premium_checkpoint_restores_quotes_and_released_limit(
     tmp_path: Path,
     use_node: bool,
     held: bool,
+    chunk_size: int | None,
 ) -> None:
     """
     Resume a local limit without replaying or reordering quotes.
@@ -2542,6 +2710,7 @@ def test_option_premium_checkpoint_restores_quotes_and_released_limit(
         run = BacktestRunConfig(
             venues=[],
             data=[feed],
+            chunk_size=chunk_size,
             start=100,
             end=110,
             raise_exception=True,

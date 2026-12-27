@@ -798,6 +798,7 @@ fn end_after_load_failure(
     started: bool,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    engine.discard_mixed_checkpoint();
     if started && let Err(e) = engine.end() {
         log::error!("Failed to end backtest after a data load failure: {e:#}");
     }

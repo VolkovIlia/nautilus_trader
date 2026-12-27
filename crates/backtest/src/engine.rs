@@ -59,11 +59,15 @@ use nautilus_data::client::DataClientAdapter;
 use nautilus_execution::models::{fee::FeeModel, fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
-    data::{Data, DataBatch, DataRef, HasTsInit, QuoteTick},
+    data::{
+        Data, DataBatch, DataRef, HasTsInit, OrderBookDelta, OrderBookDeltas, QuoteTick,
+        order::BookOrder,
+    },
     enums::{AccountType, AggregationSource, BookType, InstrumentCloseType, OmsType},
     financial::{ExactMoney, VariationFormula},
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Bond, FuturesContract, Instrument, InstrumentAny},
+    orderbook::OrderBook,
     orders::{Order, OrderAny},
     position::Position,
     types::Price,
@@ -103,7 +107,7 @@ type MixedStrategyMemory = Vec<(StrategyId, IndexMap<String, Vec<u8>>)>;
 type MixedRecoveryState = (
     MixedStrategyMemory,
     Option<Vec<BacktestOrderCounts>>,
-    Option<MixedQuoteCheckpoint>,
+    Option<MixedFeedCheckpoint>,
 );
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -184,17 +188,147 @@ impl MixedLocalTrigger {
     }
 }
 
+// Keep the event boundaries and cross-stream tie order of the native feed.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum MixedFeedRow {
+    Quote(QuoteTick),
+    Delta(OrderBookDelta),
+    Deltas(OrderBookDeltas),
+}
+
+impl MixedFeedRow {
+    fn from_row(data: DataRef<'_>) -> anyhow::Result<Self> {
+        match data {
+            DataRef::Quote(row) => Ok(Self::Quote(*row)),
+            DataRef::BookDelta(row) => Ok(Self::Delta(*row)),
+            DataRef::BookDeltas(rows) => Ok(Self::Deltas(rows.clone())),
+            _ => anyhow::bail!("mixed checkpoint requires quotes or L3 deltas"),
+        }
+    }
+
+    fn data(&self) -> DataRef<'_> {
+        match self {
+            Self::Quote(row) => DataRef::Quote(row),
+            Self::Delta(row) => DataRef::BookDelta(row),
+            Self::Deltas(rows) => DataRef::BookDeltas(rows),
+        }
+    }
+
+    fn into_data(self) -> Data {
+        match self {
+            Self::Quote(row) => Data::Quote(row),
+            Self::Delta(row) => Data::BookDelta(row),
+            Self::Deltas(rows) => Data::BookDeltas(Box::new(rows)),
+        }
+    }
+}
+
+// The strategy sees the original public book. Its FIFO and sizes can differ
+// from the financial module's separately checkpointed executable depth.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct MixedQuoteCheckpoint {
+struct MixedPublicBook {
+    id: InstrumentId,
+    orders: Vec<BookOrder>,
+    sequence: u64,
+    ts_last: UnixNanos,
+    update_count: u64,
+}
+
+impl MixedPublicBook {
+    fn capture(book: &OrderBook) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            book.book_type == BookType::L3_MBO,
+            "mixed checkpoint requires managed L3 books"
+        );
+        Ok(Self {
+            id: book.instrument_id,
+            orders: book
+                .bids(None)
+                .chain(book.asks(None))
+                .flat_map(|level| level.iter().copied())
+                .collect(),
+            sequence: book.sequence,
+            ts_last: book.ts_last,
+            update_count: book.update_count,
+        })
+    }
+
+    fn restore(self, at: UnixNanos) -> anyhow::Result<OrderBook> {
+        anyhow::ensure!(
+            self.ts_last <= at && self.orders.len() <= 1_000_000 && self.update_count < u64::MAX,
+            "invalid mixed public book boundary"
+        );
+        let mut book = OrderBook::new(self.id, BookType::L3_MBO);
+        let mut ids = AHashSet::new();
+
+        for order in self.orders {
+            anyhow::ensure!(
+                order.side.is_some()
+                    && order.order_id != 0
+                    && order.price.is_positive()
+                    && order.size.is_positive()
+                    && ids.insert(order.order_id),
+                "invalid mixed public order"
+            );
+            book.add(order, 0, self.sequence, self.ts_last);
+        }
+        book.sequence = self.sequence;
+        book.ts_last = self.ts_last;
+        book.update_count = self.update_count;
+        Ok(book)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixedFeedCheckpoint {
     // Restore cache contents without publishing past rows to subscribers.
     history: Vec<QuoteTick>,
+    // Version 3 stored just the remaining quote rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<QuoteTick>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    feed: Vec<MixedFeedRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    books: Vec<MixedPublicBook>,
     held: Vec<MixedLocalTrigger>,
 }
 
-impl MixedQuoteCheckpoint {
+impl MixedFeedCheckpoint {
     fn validate(&self, at: UnixNanos, risk: &RiskEngine, cache: &Cache) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (self.pending.is_empty() || self.feed.is_empty())
+                && self.feed.iter().all(|row| row.data().ts_init() > at
+                    && risk.has_mixed_submit_route(row.data().instrument_id()))
+                && self
+                    .feed
+                    .windows(2)
+                    .all(|pair| pair[0].data().ts_init() <= pair[1].data().ts_init()),
+            "invalid mixed continuation feed"
+        );
+
+        for row in &self.feed {
+            if let MixedFeedRow::Deltas(rows) = row {
+                anyhow::ensure!(
+                    rows.deltas
+                        .iter()
+                        .all(|delta| delta.instrument_id == rows.instrument_id)
+                        && rows.deltas.last().is_some_and(|last| (
+                            last.flags,
+                            last.sequence,
+                            last.ts_event,
+                            last.ts_init
+                        ) == (
+                            rows.flags,
+                            rows.sequence,
+                            rows.ts_event,
+                            rows.ts_init
+                        )),
+                    "invalid mixed L3 batch"
+                );
+            }
+        }
         let mut counts = AHashMap::new();
         anyhow::ensure!(
             self.history.windows(2).all(|pair| {
@@ -247,16 +381,34 @@ struct MixedStrategyCheckpoint {
     #[serde(default)]
     order_counts: Option<Vec<BacktestOrderCounts>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    quotes: Option<MixedQuoteCheckpoint>,
+    quotes: Option<MixedFeedCheckpoint>,
 }
 
 impl MixedStrategyCheckpoint {
+    fn encode(&self) -> anyhow::Result<(Vec<u8>, String)> {
+        let bytes = serde_json::to_vec(self)?;
+        anyhow::ensure!(
+            bytes.len() <= 1536 * 1024 * 1024,
+            "mixed strategy checkpoint too large"
+        );
+        let digest = blake3::hash(&bytes).to_hex().to_string();
+        Ok((bytes, digest))
+    }
+
     fn validate(&self, at: UnixNanos, revision: u64) -> anyhow::Result<()> {
         anyhow::ensure!(
             matches!(
                 (self.version, &self.order_counts, &self.quotes),
-                (1, None, None) | (2, Some(_), None) | (3, Some(_), Some(_))
-            ) && self.at == at
+                (1, None, None) | (2, Some(_), None) | (3 | 4, Some(_), Some(_))
+            ) && self
+                .quotes
+                .as_ref()
+                .is_none_or(|quotes| match self.version {
+                    3 => quotes.feed.is_empty() && quotes.books.is_empty(),
+                    4 => quotes.pending.is_empty(),
+                    _ => false,
+                })
+                && self.at == at
                 && self.revision == revision,
             "mixed strategy checkpoint metadata mismatch"
         );
@@ -615,6 +767,7 @@ pub struct BacktestEngine {
     mixed_strategy_runtime: Option<MixedRuntimeCommands>,
     mixed_checkpoint_at: Option<UnixNanos>,
     mixed_captured_checkpoint: Option<(Vec<u8>, String)>,
+    mixed_pending_checkpoint: Option<MixedStrategyCheckpoint>,
     last_ns: UnixNanos,
     last_module_ns: Option<UnixNanos>,
     dynamic_module_timers: AHashMap<Venue, UnixNanos>,
@@ -700,6 +853,7 @@ impl BacktestEngine {
             mixed_strategy_runtime: None,
             mixed_checkpoint_at: None,
             mixed_captured_checkpoint: None,
+            mixed_pending_checkpoint: None,
             last_ns: UnixNanos::default(),
             last_module_ns: None,
             dynamic_module_timers: AHashMap::new(),
@@ -1062,11 +1216,11 @@ impl BacktestEngine {
         )
     }
 
-    fn capture_mixed_quotes(
+    fn capture_mixed_feed(
         &self,
         at: UnixNanos,
-        lane: &FuturesCommandLane,
-    ) -> anyhow::Result<Option<MixedQuoteCheckpoint>> {
+        runtime: &MixedRuntimeCommands,
+    ) -> anyhow::Result<Option<MixedFeedCheckpoint>> {
         let cache = self.kernel.cache.try_borrow()?;
         let mut local = cache.orders_active_local(None, None, None, None, None);
         let mut commands = self
@@ -1075,7 +1229,8 @@ impl BacktestEngine {
             .get_emulator()
             .get_submit_order_commands();
 
-        if self.data_len == 0 && local.is_empty() && commands.is_empty() {
+        let depth = runtime.module.catalog_depth();
+        if depth.is_empty() && self.data_len == 0 && local.is_empty() && commands.is_empty() {
             return Ok(None);
         }
         local.sort_unstable_by_key(|order| order.client_order_id());
@@ -1106,7 +1261,7 @@ impl BacktestEngine {
                 _ => None,
             };
             let trigger = MixedLocalTrigger { mirror, activation };
-            let replayed = trigger.replay(at, lane, &self.kernel.risk_engine.borrow())?;
+            let replayed = trigger.replay(at, &runtime.lane, &self.kernel.risk_engine.borrow())?;
             anyhow::ensure!(
                 replayed.price() == order.price()
                     && replayed.trigger_price() == order.trigger_price()
@@ -1116,24 +1271,37 @@ impl BacktestEngine {
             held.push(trigger);
         }
         anyhow::ensure!(commands.is_empty(), "unmatched mixed emulator command");
+        anyhow::ensure!(
+            depth.is_empty() || !self.kernel.data_engine.borrow().config().buffer_deltas,
+            "mixed checkpoint requires complete L3 frames"
+        );
         let mut ids = BTreeSet::new();
-        let mut pending = Vec::new();
+        let mut feed = Vec::new();
         self.data_iterator.visit_static_rows(|data, consumed| {
-            let DataRef::Quote(quote) = data else {
-                anyhow::bail!("mixed checkpoint requires quote-only replay");
-            };
             anyhow::ensure!(
-                consumed == (quote.ts_init <= at),
-                "mixed quote cursor disagrees with checkpoint"
+                consumed == (data.ts_init() <= at),
+                "mixed feed cursor disagrees with checkpoint"
             );
-            ids.insert(quote.instrument_id);
+            ids.insert(data.instrument_id());
             if !consumed {
-                pending.push(*quote);
+                feed.push(MixedFeedRow::from_row(data)?);
             }
             Ok(())
         })?;
         // Stable sorting preserves stream priority and within-stream ties.
-        pending.sort_by_key(|row| row.ts_init);
+        feed.sort_by_key(|row| row.data().ts_init());
+        ids.extend(
+            cache
+                .instrument_ids(None)
+                .into_iter()
+                .copied()
+                .filter(|id| self.kernel.risk_engine.borrow().has_mixed_submit_route(*id)),
+        );
+        let books = depth
+            .iter()
+            .filter_map(|id| cache.order_book(id))
+            .map(MixedPublicBook::capture)
+            .collect::<anyhow::Result<Vec<_>>>()?;
         let mut history = Vec::new();
 
         for id in ids {
@@ -1141,9 +1309,11 @@ impl BacktestEngine {
                 history.extend(rows.into_iter().rev());
             }
         }
-        let quotes = MixedQuoteCheckpoint {
+        let quotes = MixedFeedCheckpoint {
             history,
-            pending,
+            pending: Vec::new(),
+            feed,
+            books,
             held,
         };
         quotes.validate(at, &self.kernel.risk_engine.borrow(), &cache)?;
@@ -1162,6 +1332,14 @@ impl BacktestEngine {
         runtime: &MixedRuntimeCommands,
         revision: u64,
     ) -> anyhow::Result<(Vec<u8>, String)> {
+        self.mixed_strategy_package(runtime, revision)?.encode()
+    }
+
+    fn mixed_strategy_package(
+        &self,
+        runtime: &MixedRuntimeCommands,
+        revision: u64,
+    ) -> anyhow::Result<MixedStrategyCheckpoint> {
         anyhow::ensure!(
             self.run_id.is_some()
                 && self.run_finished.is_none()
@@ -1199,9 +1377,9 @@ impl BacktestEngine {
             after == bytes && after_digest == digest,
             "strategy save callback changed mixed runtime"
         );
-        let quotes = self.capture_mixed_quotes(at, &runtime.lane)?;
+        let quotes = self.capture_mixed_feed(at, runtime)?;
         let package = MixedStrategyCheckpoint {
-            version: if quotes.is_some() { 3 } else { 2 },
+            version: if quotes.is_some() { 4 } else { 2 },
             quotes,
             order_counts: Some(counts),
             at,
@@ -1210,13 +1388,7 @@ impl BacktestEngine {
             runtime_digest: digest,
             strategies,
         };
-        let bytes = serde_json::to_vec(&package)?;
-        anyhow::ensure!(
-            bytes.len() <= 1536 * 1024 * 1024,
-            "mixed strategy checkpoint too large"
-        );
-        let digest = blake3::hash(&bytes).to_hex().to_string();
-        Ok((bytes, digest))
+        Ok(package)
     }
 
     /// Resume a checkpoint with explicitly recovery-aware strategies. Strategy
@@ -1297,6 +1469,12 @@ impl BacktestEngine {
                 "mixed strategy recovery registration mismatch"
             );
         }
+        anyhow::ensure!(
+            runtime.module.catalog_depth().is_empty()
+                || (matches!(&strategy_memory, Some((_, _, Some(_))))
+                    && !self.kernel.data_engine.borrow().config().buffer_deltas),
+            "mixed catalog recovery requires a strategy checkpoint and complete L3 frames"
+        );
         let exchange = runtime
             .exchange
             .upgrade()
@@ -1362,6 +1540,15 @@ impl BacktestEngine {
                                 "mixed recovery requires an empty quote cache"
                             );
 
+                            for book in quotes.books {
+                                anyhow::ensure!(
+                                    runtime.module.catalog_depth().contains(&book.id)
+                                        && !cache.has_order_book(&book.id),
+                                    "unexpected mixed public order book"
+                                );
+                                cache.add_order_book(book.restore(at)?)?;
+                            }
+
                             for trigger in quotes.held {
                                 let order = trigger.replay(
                                     at,
@@ -1383,6 +1570,19 @@ impl BacktestEngine {
                             for quote in quotes.history {
                                 cache.add_quote(quote)?;
                             }
+                        }
+
+                        if !quotes.feed.is_empty() {
+                            engine.add_data(
+                                quotes
+                                    .feed
+                                    .into_iter()
+                                    .map(MixedFeedRow::into_data)
+                                    .collect(),
+                                None,
+                                true,
+                                true,
+                            )?;
                         }
 
                         if !quotes.pending.is_empty() {
@@ -1717,7 +1917,7 @@ impl BacktestEngine {
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
-    /// A non-streaming quote feed is captured with its remaining rows.
+    /// Quotes and L3 deltas are captured with their remaining rows.
     /// Unsupported local triggers and other external feeds prevent capture.
     ///
     /// # Errors
@@ -1726,10 +1926,7 @@ impl BacktestEngine {
     pub fn request_mixed_strategy_checkpoint(&mut self, at: UnixNanos) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.run_id.is_none()
-                && self
-                    .mixed_strategy_runtime
-                    .as_ref()
-                    .is_some_and(|runtime| runtime.module.catalog_depth().is_empty())
+                && self.mixed_strategy_runtime.is_some()
                 && self.venues.len() == 1
                 && !at.is_zero()
                 && self.mixed_checkpoint_at.is_none()
@@ -1738,15 +1935,25 @@ impl BacktestEngine {
         );
         let risk = self.kernel.risk_engine.borrow();
         self.data_iterator.visit_static_rows(|data, _| {
-            anyhow::ensure!(matches!(data, DataRef::Quote(quote) if risk.has_mixed_submit_route(quote.instrument_id)),
-                "mixed checkpoints require scoped quotes");
+            anyhow::ensure!(
+                matches!(
+                    data,
+                    DataRef::Quote(_) | DataRef::BookDelta(_) | DataRef::BookDeltas(_)
+                ) && risk.has_mixed_submit_route(data.instrument_id()),
+                "mixed checkpoints require scoped quotes or L3 deltas"
+            );
             Ok(())
         })?;
         self.mixed_checkpoint_at = Some(at);
         Ok(())
     }
 
-    /// Take the last explicitly requested checkpoint, if the boundary was reached.
+    pub(crate) fn discard_mixed_checkpoint(&mut self) {
+        self.mixed_pending_checkpoint = None;
+        self.mixed_checkpoint_at = None;
+    }
+
+    /// Take the requested checkpoint after the run has supplied all remaining rows.
     pub fn take_mixed_strategy_checkpoint(&mut self) -> Option<(Vec<u8>, String)> {
         self.mixed_captured_checkpoint.take()
     }
@@ -2421,10 +2628,13 @@ impl BacktestEngine {
             let risk = self.kernel.risk_engine.borrow();
 
             for item in items.clone() {
-                if self.mixed_checkpoint_at.is_some() {
+                if self.mixed_checkpoint_at.is_some() || self.mixed_pending_checkpoint.is_some() {
                     anyhow::ensure!(
-                        matches!(item, DataRef::Quote(quote) if risk.has_mixed_submit_route(quote.instrument_id)),
-                        "mixed checkpoints require scoped quotes"
+                        matches!(
+                            item,
+                            DataRef::Quote(_) | DataRef::BookDelta(_) | DataRef::BookDeltas(_)
+                        ) && risk.has_mixed_submit_route(item.instrument_id()),
+                        "mixed checkpoints require scoped quotes or L3 deltas"
                     );
                 }
 
@@ -2709,6 +2919,7 @@ impl BacktestEngine {
         self.check_balance_error()?;
 
         if let Err(e) = self.run_impl(start, end, run_config_id, streaming) {
+            self.discard_mixed_checkpoint();
             let callback_error = actor::callback_failure();
             if callback_error.is_some()
                 || e.is::<CallbackDispatchError>()
@@ -2753,11 +2964,27 @@ impl BacktestEngine {
         run_config_id: Option<String>,
         streaming: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !streaming || self.mixed_checkpoint_at.is_none(),
-            "mixed checkpoint requires all replay data before the run"
-        );
         self.validate_run_data(streaming)?;
+        // The capture batch already contributed its unconsumed suffix. Append
+        // later timestamp-aligned chunks before their cursors start moving.
+        if let Some(package) = &mut self.mixed_pending_checkpoint {
+            let quotes = package
+                .quotes
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("missing mixed replay state"))?;
+            let first = quotes.feed.len();
+            self.data_iterator.visit_static_rows(|data, consumed| {
+                if !consumed {
+                    anyhow::ensure!(
+                        data.ts_init() > package.at,
+                        "mixed chunk overlaps checkpoint"
+                    );
+                    quotes.feed.push(MixedFeedRow::from_row(data)?);
+                }
+                Ok(())
+            })?;
+            quotes.feed[first..].sort_by_key(|row| row.data().ts_init());
+        }
 
         let start_ns = start.unwrap_or_else(|| self.ts_first.unwrap_or_default());
         let end_ns = end.unwrap_or_else(|| self.ts_last_data.unwrap_or(start_ns));
@@ -3306,6 +3533,17 @@ impl BacktestEngine {
                 "No order book data found for instrument '{id}' after streaming instrument status"
             );
         }
+
+        if let Some(package) = self.mixed_pending_checkpoint.take() {
+            if let Some(quotes) = &package.quotes {
+                quotes.validate(
+                    package.at,
+                    &self.kernel.risk_engine.borrow(),
+                    &self.kernel.cache.borrow(),
+                )?;
+            }
+            self.mixed_captured_checkpoint = Some(package.encode()?);
+        }
         Ok(())
     }
 
@@ -3511,6 +3749,7 @@ impl BacktestEngine {
         self.mixed_recovery_failed = false;
         self.mixed_checkpoint_at = None;
         self.mixed_captured_checkpoint = None;
+        self.mixed_pending_checkpoint = None;
         self.run_config_id = None;
         self.run_id = None;
         self.run_started = None;
@@ -4364,8 +4603,8 @@ impl BacktestEngine {
                     .as_ref()
                     .ok_or_else(|| anyhow::anyhow!("missing configured mixed strategy runtime"))?;
                 let revision = runtime.module.checkpoint_revision()?;
-                let captured = self.capture_mixed_strategy_checkpoint(runtime, revision)?;
-                self.mixed_captured_checkpoint = Some(captured);
+                self.mixed_pending_checkpoint =
+                    Some(self.mixed_strategy_package(runtime, revision)?);
                 self.mixed_checkpoint_at = None;
             }
         }

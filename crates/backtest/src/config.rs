@@ -1385,11 +1385,10 @@ impl BacktestRunConfig {
                     && (self.chunk_size.is_none() || !self.data.is_empty())
                     && (self.data.is_empty() || (self.mixed_resume.is_none()
                         && (self.mixed_checkpoint_at.is_none()
-                            || (self.chunk_size.is_none()
-                                && self.data.iter().all(|feed| feed.data_type == NautilusDataType::QuoteTick))))),
+                            || self.data.iter().all(|feed| matches!(feed.data_type, NautilusDataType::QuoteTick | NautilusDataType::OrderBookDelta))))),
                 ConfigError::invalid_value(
                     "mixed_strategy",
-                    "scheduled replay owns its venue, checkpoints require unchunked quotes or no data and resume requires no external data",
+                    "scheduled replay owns its venue, checkpoints support quotes and L3 deltas and resume requires no external data",
                 ),
             );
 
@@ -1425,7 +1424,7 @@ impl BacktestRunConfig {
             }
 
             errors.check(
-                required_depth.is_empty(),
+                required_depth.is_empty() || self.mixed_resume.is_some(),
                 ConfigError::invalid_value("mixed_strategy", "missing L3 catalog feed"),
             );
             errors.check(

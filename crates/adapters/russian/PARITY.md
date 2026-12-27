@@ -1885,7 +1885,7 @@ snapshots for observation only. Do not remove flags or synthesize
 individual orders to replay these snapshots as L3 liquidity. A batch is applied in full before matching. The strategy
 receives the original feed and simulated fills consume only executable
 liquidity. Keep point-in-time settlement publications in the financial
-schedule. Catalog L3 depth cannot be resumed from a scheduled checkpoint.
+schedule.
 
 ### Funding a mixed portfolio
 
@@ -1938,16 +1938,21 @@ Set `chunk_size` to stream observations. Rows sharing a timestamp stay
 together. Settlement and valuation continue to the configured end even
 when the catalog ends early or the query returns no rows.
 
-For checkpoint capture, omit `chunk_size` and use either empty `data` or
-quote feeds for scheduled instruments. Rust and Python also accept quotes
-through `BacktestEngine.add_data` before or after requesting the checkpoint.
-The engine stores cached quotes and all remaining quote rows in the
-checkpoint. Account for the size of the remaining feed when choosing a
-boundary. The serialized checkpoint is limited to 1.5 GiB.
+Checkpoint capture supports empty `data`, quotes and catalog L3 deltas
+for scheduled instruments, with or without `chunk_size`. Rust and Python
+also accept these rows through `BacktestEngine.add_data`. Use complete L3
+frames with data engine delta buffering disabled. The checkpoint preserves
+the managed L3 book seen by the strategy separately from executable depth,
+including the volume already consumed by simulated orders.
 
-For recovery, leave `data` empty. The engine restores cached quotes before
-strategy startup without sending historical callbacks. It replays the
-remaining quotes in their original order, including ties across streams.
+Retrieve the requested checkpoint after the run completes successfully.
+The engine collects the remaining rows across chunks, so memory usage
+grows with the remaining input. The serialized limit is 1.5 GiB.
+
+For recovery, leave `data` empty and omit `chunk_size`. The engine restores
+cached quotes and managed books before strategy startup without publishing
+past callbacks. It replays the remaining rows in their original order,
+including ties across streams, without reopening the catalog.
 The example below captures a run using only scheduled data.
 
 ```python

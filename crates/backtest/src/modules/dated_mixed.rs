@@ -2516,10 +2516,19 @@ impl DatedMixedModule {
     /// Returns an error if it encounters unacknowledged or incomplete boundaries and oversized
     /// packages.
     pub fn capture_core_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
+        anyhow::ensure!(
+            self.catalog_instruments.is_empty(),
+            "catalog depth requires a strategy checkpoint"
+        );
+        self.capture_runtime_core(at)
+    }
+
+    fn capture_runtime_core(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
         let state = self.state.borrow();
         let ledger = &state.committed;
         anyhow::ensure!(
-            self.catalog_instruments.is_empty()
+            ledger.pending_depth.is_empty()
+                && ledger.pending_matches.is_empty()
                 && ledger.sessions.is_empty()
                 && state.opened
                 && !state.failed
@@ -2710,6 +2719,16 @@ impl DatedMixedModule {
             self.catalog_instruments.is_empty(),
             "catalog depth cannot resume a scheduled checkpoint"
         );
+        self.decode_runtime_core(bytes, expected_digest, expected_revision, at)
+    }
+
+    fn decode_runtime_core(
+        &self,
+        bytes: &[u8],
+        expected_digest: &str,
+        expected_revision: u64,
+        at: UnixNanos,
+    ) -> anyhow::Result<(Ledger, Vec<MixedAccountSnapshot>, usize, usize)> {
         anyhow::ensure!(
             bytes.len() <= 768 * 1024 * 1024
                 && blake3::hash(bytes).to_hex().as_str() == expected_digest,
@@ -2788,7 +2807,8 @@ impl DatedMixedModule {
 
         for action in &self.actions[..checkpoint.next_action] {
             match action {
-                MixedReplayAction::EnableAutoMatch(policy) => {
+                MixedReplayAction::EnableAutoMatch(policy)
+                | MixedReplayAction::EnableCatalogMatch(policy) => {
                     policies.insert(policy.instrument, policy.clone());
                 }
                 MixedReplayAction::BondSettlementEvidence(publication)
@@ -2965,7 +2985,7 @@ impl DatedMixedModule {
     /// Returns an error if it encounters incomplete boundaries, missing cache or unpublished
     /// events.
     pub fn capture_runtime_checkpoint(&self, at: UnixNanos) -> anyhow::Result<(Vec<u8>, String)> {
-        let (core, core_digest) = self.capture_core_checkpoint(at)?;
+        let (core, core_digest) = self.capture_runtime_core(at)?;
         let state = self.state.borrow();
         anyhow::ensure!(
             self.published.get() == state.committed.notifications.len(),
@@ -3297,7 +3317,7 @@ impl DatedMixedModule {
             "mixed runtime checkpoint metadata mismatch"
         );
         let (ledger, samples, next_sample, published) =
-            self.decode_core_checkpoint(&package.core, &package.core_digest, revision, at)?;
+            self.decode_runtime_core(&package.core, &package.core_digest, revision, at)?;
         anyhow::ensure!(
             published == ledger.notifications.len(),
             "unpublished recovered notifications"
