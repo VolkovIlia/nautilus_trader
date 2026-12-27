@@ -1092,7 +1092,14 @@ Bonds selected through `moex_board_bonds` retain the
 requirement to check ISS during native instrument loads, definition
 subscriptions and broker inventory verification. Each batch reads a
 fresh public ISS response per selected board before verifying the
-current broker definitions. A missing listing, changed grid, conflicting
+current broker definitions. Rust `bond_board_for` and `from_response_for`
+and Python `bond_board` and `MoexBondBoard.from_response` with
+`instrument_ids=[instrument_id]` preserve exchange order and the full source
+digest. Native refresh applies this selection automatically. Only unselected
+rows may lack a settlement date. Schema, identities and price grids are still
+checked across the board. Full-board reads require every settlement date.
+
+A missing listing, changed grid, conflicting
 accrual or unavailable board prevents publication of the batch and its
 new rates. Each board response must be at most 120 seconds old at
 publication and from the same Moscow day. The broker FX expiry still

@@ -923,20 +923,22 @@ impl TBankInstrumentUniverse {
             let id = &manifest.mapping.instrument;
             let principal = self.iss_rub_bonds.get(id);
             if self.iss_fx_bonds.contains(id) || principal.is_some() {
-                let schedules = codes.entry(ticker_and_board(id)?.1).or_default();
-                if matches!(principal, Some(RubPrincipal::Amortization { .. })) {
-                    schedules.push(*id);
-                }
+                codes.entry(ticker_and_board(id)?.1).or_default().push(*id);
             }
         }
         let mut boards = HashMap::new();
 
         if !codes.is_empty() {
             let iss = client.iss_client().await?;
-            for (code, schedules) in codes {
-                let mut board = iss.bond_board(code).await?;
-                for id in schedules {
-                    board = iss.bond_amortization(board, id).await?;
+            for (code, ids) in codes {
+                let mut board = iss.bond_board_for(code, &ids).await?;
+                for id in ids {
+                    if matches!(
+                        self.iss_rub_bonds.get(&id),
+                        Some(RubPrincipal::Amortization { .. })
+                    ) {
+                        board = iss.bond_amortization(board, id).await?;
+                    }
                 }
                 boards.insert(code.to_owned(), board);
             }

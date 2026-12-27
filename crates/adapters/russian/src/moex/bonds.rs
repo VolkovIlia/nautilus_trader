@@ -80,12 +80,55 @@ fn currency(code: &str) -> anyhow::Result<Currency> {
     Ok(code.parse()?)
 }
 
+fn selection(board: &str, ids: &[InstrumentId]) -> anyhow::Result<HashSet<InstrumentId>> {
+    segment(board)?;
+    let mut selected = HashSet::new();
+    anyhow::ensure!(!ids.is_empty(), "empty ISS bond selection");
+    for id in ids {
+        let (ticker, code) = id
+            .symbol
+            .as_str()
+            .rsplit_once('-')
+            .context("board-qualified bond required")?;
+        segment(ticker)?;
+        anyhow::ensure!(
+            id.venue.as_str() == "MOEX" && code == board && selected.insert(*id),
+            "invalid or duplicate ISS bond selection"
+        );
+    }
+    Ok(selected)
+}
+
 impl IssBondBoard {
     /// Decode a trusted board response without inferring any broker permissions.
     ///
     /// # Errors
     /// Returns an error if identity, settlement fields or price grids are missing or ambiguous.
     pub fn from_response(bytes: &[u8], received: UnixNanos, board: &str) -> anyhow::Result<Self> {
+        Self::decode(bytes, received, board, None)
+    }
+
+    /// Decode selected issues in exchange order, retaining the original board digest.
+    /// A null settlement date is allowed only outside the requested selection.
+    ///
+    /// # Errors
+    /// Returns an error if IDs are missing, ambiguous or outside the board, or if
+    /// selected settlement dates or board terms are invalid.
+    pub fn from_response_for(
+        bytes: &[u8],
+        received: UnixNanos,
+        board: &str,
+        ids: &[InstrumentId],
+    ) -> anyhow::Result<Self> {
+        Self::decode(bytes, received, board, Some(&selection(board, ids)?))
+    }
+
+    fn decode(
+        bytes: &[u8],
+        received: UnixNanos,
+        board: &str,
+        selected: Option<&HashSet<InstrumentId>>,
+    ) -> anyhow::Result<Self> {
         segment(board)?;
         anyhow::ensure!(
             !received.is_zero() && bytes.len() <= MAX_PAGE_BYTES,
@@ -100,6 +143,7 @@ impl IssBondBoard {
         let mut listings = Vec::new();
         let mut index = HashMap::new();
         let mut isins = HashSet::new();
+        let mut seen = HashSet::new();
 
         for row in &table.data {
             anyhow::ensure!(
@@ -121,7 +165,7 @@ impl IssBondBoard {
                     && isin
                         .bytes()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-                    && index.insert(id, listings.len()).is_none()
+                    && seen.insert(id)
                     && isins.insert(isin),
                 "invalid or duplicate ISS bond"
             );
@@ -143,16 +187,30 @@ impl IssBondBoard {
                 })
             };
             let accrued = exact_number(&row[9])?;
-            let settlement = field(10)?.parse::<Date>()?;
+            let nominal_currency = currency(field(8)?)?;
+            let currency = currency(field(11)?)?;
             anyhow::ensure!(
                 lot > 0
                     && tick > Decimal::ZERO
                     && nominal > Decimal::ZERO
                     && settlement_nominal.is_none_or(|value| value >= Decimal::ZERO)
-                    && accrued >= Decimal::ZERO
-                    && settlement.to_string() == field(10)?,
+                    && accrued >= Decimal::ZERO,
                 "invalid ISS bond terms"
             );
+            let include = selected.is_none_or(|ids| ids.contains(&id));
+            if !include && row[10].is_null() {
+                continue;
+            }
+            let date = row[10]
+                .as_str()
+                .with_context(|| format!("missing ISS settlement date for {id}"))?;
+            let settlement = date.parse::<Date>()?;
+            anyhow::ensure!(settlement.to_string() == date, "invalid ISS bond terms");
+
+            if !include {
+                continue;
+            }
+            index.insert(id, listings.len());
             listings.push(BondListing {
                 id,
                 isin: isin.to_owned(),
@@ -163,12 +221,16 @@ impl IssBondBoard {
                 nominal,
                 settlement_nominal,
                 indexed,
-                nominal_currency: currency(field(8)?)?,
+                nominal_currency,
                 accrued,
                 settlement,
-                currency: currency(field(11)?)?,
+                currency,
             });
         }
+        anyhow::ensure!(
+            selected.is_none_or(|ids| ids.len() == listings.len()),
+            "missing selected ISS bond"
+        );
         Ok(Self {
             schedules: HashMap::new(),
             listings,
@@ -207,6 +269,28 @@ impl MoexIssClient {
     /// # Errors
     /// Returns an error if the request fails or the board response is invalid.
     pub async fn bond_board(&self, board: &str) -> anyhow::Result<IssBondBoard> {
+        self.fetch_bond_board(board, None).await
+    }
+
+    /// Load only the requested issues from one authenticated board response.
+    ///
+    /// # Errors
+    /// Returns an error if the selection is invalid or any requested issue lacks
+    /// a complete settlement date or a unique identity.
+    pub async fn bond_board_for(
+        &self,
+        board: &str,
+        ids: &[InstrumentId],
+    ) -> anyhow::Result<IssBondBoard> {
+        let selected = selection(board, ids)?;
+        self.fetch_bond_board(board, Some(&selected)).await
+    }
+
+    async fn fetch_bond_board(
+        &self,
+        board: &str,
+        selected: Option<&HashSet<InstrumentId>>,
+    ) -> anyhow::Result<IssBondBoard> {
         segment(board)?;
         let mut url = Url::parse(&format!(
             "{BASE}engines/stock/markets/bonds/boards/{board}/securities.json"
@@ -220,10 +304,11 @@ impl MoexIssClient {
             response.status.as_u16() == 200,
             "incomplete ISS board response"
         );
-        IssBondBoard::from_response(
+        IssBondBoard::decode(
             &response.body,
             get_atomic_clock_realtime().get_time_ns(),
             board,
+            selected,
         )
     }
 }
@@ -257,6 +342,55 @@ mod tests {
             1786.54,
             ISS_INDEXED_NOMINAL
         ])
+    }
+
+    #[rstest::rstest]
+    fn selected_board_isolates_only_missing_unrequested_dates() {
+        let first = indexed();
+        let mut second = first.clone();
+        second[0] = json!("SU52003RMFS9");
+        second[2] = json!("RU000A0ZYZ27");
+        let a = InstrumentId::from("SU52002RMFS1-TQOB.MOEX");
+        let b = InstrumentId::from("SU52003RMFS9-TQOB.MOEX");
+        let encode = |rows: Value| {
+            serde_json::to_vec(&json!({"securities":{"columns":COLUMNS,"data":rows}})).unwrap()
+        };
+        let parse = |bytes: &[u8], ids: &[InstrumentId]| {
+            IssBondBoard::from_response_for(bytes, 10_u64.into(), "TQOB", ids)
+        };
+        let full = encode(json!([first, second]));
+        assert_eq!(parse(&full, &[b, a]).unwrap().listings()[0].id, a);
+        let mut pending = first;
+        pending[10] = Value::Null;
+        pending[12] = Value::Null;
+        let partial = encode(json!([pending, second]));
+        let board = parse(&partial, &[b]).unwrap();
+        assert_eq!(board.source_sha256(), digest(&partial));
+        assert_eq!(board.listings().len(), 1);
+        assert!(board.listing(a).is_err());
+        assert_eq!(board.listing(b).unwrap().id, b);
+        assert!(IssBondBoard::from_response(&partial, 10_u64.into(), "TQOB").is_err());
+        for ids in [
+            vec![],
+            vec![b, b],
+            vec![a],
+            vec![a, b],
+            vec![InstrumentId::from("OTHER-TQOB.MOEX")],
+            vec![InstrumentId::from("OTHER-TQCB.MOEX")],
+        ] {
+            assert!(parse(&partial, &ids).is_err());
+        }
+
+        for (index, value) in [
+            (0, second[0].clone()),
+            (2, second[2].clone()),
+            (4, json!(0)),
+            (10, json!("bad")),
+        ] {
+            let mut invalid = pending.clone();
+            invalid[index] = value;
+            assert!(parse(&encode(json!([invalid, second])), &[b]).is_err());
+        }
     }
 
     #[rstest::rstest]

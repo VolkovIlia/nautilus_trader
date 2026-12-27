@@ -290,12 +290,22 @@ impl PyMoexHistoryClient {
         })
     }
 
-    /// Discover bond references and settlement dates on one ISS board.
+    /// Discover all or selected bond references and settlement dates on one ISS board.
+    #[pyo3(signature = (board, *, instrument_ids=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
-    fn bond_board<'py>(&self, py: Python<'py>, board: String) -> PyResult<Bound<'py, PyAny>> {
+    fn bond_board<'py>(
+        &self,
+        py: Python<'py>,
+        board: String,
+        instrument_ids: Option<Vec<InstrumentId>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let inner = client.bond_board(&board).await.map_err(to_pyruntime_err)?;
+            let inner = match instrument_ids {
+                Some(ids) => client.bond_board_for(&board, &ids).await,
+                None => client.bond_board(&board).await,
+            }
+            .map_err(to_pyruntime_err)?;
             Ok(PyMoexBondBoard { inner })
         })
     }
@@ -538,13 +548,23 @@ impl PyMoexBondBoard {
 
     /// Decode a trusted board response using its original receipt timestamp.
     #[staticmethod]
+    #[pyo3(signature = (response, received_ns, board, *, instrument_ids=None))]
     fn from_response(
         #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
         received_ns: u64,
         board: &str,
+        instrument_ids: Option<Vec<InstrumentId>>,
     ) -> PyResult<Self> {
-        let inner = crate::moex::IssBondBoard::from_response(response, received_ns.into(), board)
-            .map_err(to_pyvalue_err)?;
+        let inner = match instrument_ids {
+            Some(ids) => crate::moex::IssBondBoard::from_response_for(
+                response,
+                received_ns.into(),
+                board,
+                &ids,
+            ),
+            None => crate::moex::IssBondBoard::from_response(response, received_ns.into(), board),
+        }
+        .map_err(to_pyvalue_err)?;
         Ok(Self { inner })
     }
 

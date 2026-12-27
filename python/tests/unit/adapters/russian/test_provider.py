@@ -34,6 +34,7 @@ import pytest
 
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
 from nautilus_trader.adapters.russian import MoexBondBoard
+from nautilus_trader.adapters.russian import MoexHistoryClient
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankCashTransferPosting
@@ -360,6 +361,20 @@ async def test_bond_board_preserves_denomination_and_requires_a_known_settlement
             "1970-01-02",
         ),
     ]
+    pending = ["PENDING", "TQCB", "RU0009029541", *row[3:10], None, row[11]]
+    other = InstrumentId.from_str("PENDING-TQCB.MOEX")
+    raw = json.dumps({"securities": {"columns": BOND_COLUMNS, "data": [pending, row]}}).encode()
+    selected = MoexBondBoard.from_response(raw, 10, "TQCB", instrument_ids=[item])
+    assert selected.listings == board.listings
+    assert selected.source_sha256 != board.source_sha256
+    with pytest.raises(ValueError, match="missing ISS settlement date"):
+        decode([pending, row])
+    with pytest.raises(ValueError, match="missing ISS settlement date"):
+        MoexBondBoard.from_response(raw, 10, "TQCB", instrument_ids=[item, other])
+    with pytest.raises(ValueError, match="duplicate ISS bond selection"):
+        MoexBondBoard.from_response(raw, 10, "TQCB", instrument_ids=[item, item])
+    with pytest.raises(RuntimeError, match="empty ISS bond selection"):
+        await MoexHistoryClient().bond_board("TQCB", instrument_ids=[])
     with pytest.raises(ValueError, match="duplicate ISS bond"):
         decode([row, row])
     with pytest.raises(ValueError, match="row width"):
