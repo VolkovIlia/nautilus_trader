@@ -810,6 +810,8 @@ fn settlement_time(settlement: Date, at: UnixNanos) -> anyhow::Result<UnixNanos>
 // board, broker credentials or a synthetic market price. Not part of snapshots.
 #[derive(Debug)]
 pub(super) struct BondPublication {
+    // Separate loads can finish on the same clock tick.
+    load: Arc<()>,
     bond: Bond,
     book: Arc<TermsBook>,
     received: UnixNanos,
@@ -828,6 +830,7 @@ impl BondPublication {
         board: &IssBondBoard,
         book: &Arc<TermsBook>,
         reference: &Value,
+        load: Arc<()>,
     ) -> anyhow::Result<Self> {
         let id = bond.id();
         let row = board.listing(id)?;
@@ -844,6 +847,7 @@ impl BondPublication {
             at,
         ))?);
         Ok(Self {
+            load,
             bond: bond.clone(),
             book: dated,
             received: board.received_at(),
@@ -851,6 +855,43 @@ impl BondPublication {
             accrued: row.accrued,
             digest,
         })
+    }
+
+    fn basket_valuation(
+        publications: &HashMap<InstrumentId, Self>,
+        positions: &[(Bond, Decimal, Decimal)],
+        at: UnixNanos,
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        anyhow::ensure!(!positions.is_empty(), "empty bond basket");
+        let mut seen = HashSet::with_capacity(positions.len());
+        let mut load = None;
+        let zero = ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: 0,
+        };
+        let mut total = BondConsideration {
+            clean: zero,
+            accrued: zero,
+        };
+
+        for (bond, price, quantity) in positions {
+            let id = bond.id();
+            anyhow::ensure!(seen.insert(id), "duplicate bond in basket: {id}");
+            let publication = publications
+                .get(&id)
+                .with_context(|| format!("missing live RUB bond publication for {id}"))?;
+            let first = load.get_or_insert(&publication.load);
+            anyhow::ensure!(
+                Arc::ptr_eq(first, &publication.load),
+                "mixed bond provider loads for {id}"
+            );
+            let value = publication.valuation(bond, *price, *quantity, at, max_age_ns)?;
+            total.clean = total.clean.checked_add(value.clean)?;
+            total.accrued = total.accrued.checked_add(value.accrued)?;
+        }
+        total.dirty()?;
+        Ok(total)
     }
 
     fn valuation(
@@ -936,6 +977,30 @@ impl IssBondBoard {
 }
 
 impl TBankInstrumentUniverse {
+    /// Sum clean value and accrued interest for RUB-settled bonds from one provider load.
+    /// Each entry supplies the cached bond, clean percent and positive quantity in securities.
+    /// All entries share one valuation time. Foreign principal uses indicative current FX.
+    ///
+    /// # Errors
+    /// Returns an error if the basket is empty, repeats an issue, mixes loads, contains an
+    /// invalid or expired valuation, or exceeds the supported monetary range.
+    pub fn published_bond_basket_valuation(
+        &self,
+        positions: &[(Bond, Decimal, Decimal)],
+        max_age_ns: u64,
+    ) -> anyhow::Result<BondConsideration> {
+        let publications = self
+            .bond_publications
+            .lock()
+            .map_err(|_| anyhow::anyhow!("bond publication lock poisoned"))?;
+        BondPublication::basket_valuation(
+            &publications,
+            positions,
+            get_atomic_clock_realtime().get_time_ns(),
+            max_age_ns,
+        )
+    }
+
     /// Value a RUB-settled bond from the latest successful ISS-backed provider load.
     /// Foreign principal uses current FX for indicative valuation only. Both the
     /// board and the independently dated rate must meet the maximum age.
@@ -1611,6 +1676,88 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn bond_basket_requires_one_load_and_sums_exact_interest() {
+        let (_, _, mut snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        snapshot.started_at = at;
+        snapshot.reference_at = at;
+        let load = Arc::new(());
+        let mut publications = HashMap::new();
+        let mut positions = Vec::new();
+
+        for (ticker, isin, nano, quantity) in [
+            ("SBER", "RU0009029540", 1, 10),
+            ("GAZP", "RU0007661625", 2, 20),
+        ] {
+            let mut row = json!([
+                ticker,
+                "TQBR",
+                isin,
+                "3",
+                10,
+                0.01,
+                "A",
+                1000,
+                "SUR",
+                0,
+                "1970-01-02",
+                "SUR"
+            ]);
+            row[9] = serde_json::from_str(&format!("0.00000000{nano}")).unwrap();
+            let board = board(&row, at);
+            let source = &mut snapshot.reference["instrument"];
+            source["ticker"] = json!(ticker);
+            source["isin"] = json!(isin);
+            source["aciValue"]["nano"] = json!(nano);
+            snapshot.calendar["accruedInterests"][0]["value"]["nano"] = json!(nano);
+            let universe = TBankInstrumentUniverse::from_listings(
+                &[(InstrumentFamily::Bond, source.clone())],
+                10_u64.into(),
+            )
+            .unwrap();
+            let id = InstrumentId::from(format!("{ticker}-TQBR.MOEX").as_str());
+            let price = Decimal::from(99);
+            let (bond, _) = universe
+                .bond_settlement_mark(id, &snapshot, price, &board)
+                .unwrap();
+            let publication = BondPublication::new(
+                &bond,
+                &board,
+                &universe.current_book(),
+                &snapshot.reference,
+                Arc::clone(&load),
+            )
+            .unwrap();
+            publications.insert(id, publication);
+            positions.push((bond, price, Decimal::from(quantity)));
+        }
+        let value = |published: &HashMap<_, _>, entries: &[(Bond, Decimal, Decimal)], now| {
+            BondPublication::basket_valuation(published, entries, now, 10)
+        };
+        let total = value(&publications, &positions, at).unwrap();
+        assert_eq!(total.clean.amount_nanos, 29_700_000_000_000);
+        assert_eq!(total.accrued.amount_nanos, 50);
+        assert_eq!(total.dirty().unwrap().amount_nanos, 29_700_000_000_050);
+        assert!(value(&publications, &[], at).is_err());
+        assert!(
+            value(
+                &publications,
+                &[positions[0].clone(), positions[0].clone()],
+                at
+            )
+            .is_err()
+        );
+        assert!(value(&publications, &positions, (at.as_u64() + 11).into()).is_err());
+        publications.get_mut(&positions[1].0.id()).unwrap().load = Arc::new(());
+        assert!(
+            value(&publications, &positions, at)
+                .unwrap_err()
+                .to_string()
+                .contains("mixed bond provider loads")
+        );
+    }
+
+    #[rstest::rstest]
     fn broker_repayment_events_must_match_every_positive_installment() {
         let first = "2026-11-28".parse::<Date>().unwrap();
         let maturity = "2057-07-28".parse::<Date>().unwrap();
@@ -1878,6 +2025,7 @@ mod tests {
             &board(&row, at),
             &universe.current_book(),
             &snapshot.reference,
+            Arc::new(()),
         )
         .unwrap();
         let value = |now: u64, budget| {
@@ -1907,6 +2055,7 @@ mod tests {
             &board(&row, next),
             &universe.current_book(),
             &later.reference,
+            Arc::new(()),
         )
         .unwrap();
         assert!(newer.supersedes(&publication));
@@ -1984,8 +2133,14 @@ mod tests {
             .reconcile_accrual(id, &snapshot, price, Some(&listing))
             .unwrap();
         let bond = &reconciled.bond;
-        let stale =
-            BondPublication::new(bond, &listing, &reconciled.book, &snapshot.reference).unwrap();
+        let stale = BondPublication::new(
+            bond,
+            &listing,
+            &reconciled.book,
+            &snapshot.reference,
+            Arc::new(()),
+        )
+        .unwrap();
         assert!(
             stale
                 .valuation(bond, price, Decimal::TEN, at, u64::MAX)
@@ -1994,7 +2149,8 @@ mod tests {
         let mut current = reconciled.book.resolve(id, at, at).unwrap().clone();
         current.available_at = (at.as_u64() - 2).into();
         let book = Arc::new(TermsBook::new(vec![current]).unwrap());
-        let publication = BondPublication::new(bond, &listing, &book, &snapshot.reference).unwrap();
+        let publication =
+            BondPublication::new(bond, &listing, &book, &snapshot.reference, Arc::new(())).unwrap();
         assert!(
             publication
                 .valuation(bond, price, Decimal::TEN, at, 1)

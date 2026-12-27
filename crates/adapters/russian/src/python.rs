@@ -3123,6 +3123,28 @@ impl PyTBankInstrumentProvider {
         ))
     }
 
+    /// Sum clean, accrued and dirty nanorubles for bonds from one provider load.
+    /// Supply each cached bond once with its clean percent and quantity in securities.
+    /// Foreign principal uses indicative current FX. Invalid or mixed loads raise `ValueError`.
+    fn published_bond_basket_valuation_nanos(
+        &self,
+        py: Python<'_>,
+        positions: Vec<(Bond, Decimal, Decimal)>,
+        max_age_ns: u64,
+    ) -> PyResult<(i128, i128, i128)> {
+        let value = py
+            .detach(move || {
+                self.universe
+                    .published_bond_basket_valuation(&positions, max_age_ns)
+            })
+            .map_err(to_pyvalue_err)?;
+        Ok((
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
+        ))
+    }
+
     /// Value a cached RUB-settled bond using the latest provider publication.
     /// Foreign principal uses current FX and gives an indicative value only.
     /// Returns clean, accrued and dirty nanorubles for individual securities.

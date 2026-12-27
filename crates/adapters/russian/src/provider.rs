@@ -2428,6 +2428,7 @@ impl TBankInstrumentProvider {
         }
 
         let mut publications = Vec::new();
+        let load = Arc::new(());
 
         for (verified, item) in &staged {
             if let InstrumentAny::Bond(bond) = item
@@ -2440,8 +2441,13 @@ impl TBankInstrumentProvider {
                 let board = boards
                     .get(code)
                     .context("missing verified RUB bond board")?;
-                let publication =
-                    accrual::BondPublication::new(bond, board, &book, &verified.source)?;
+                let publication = accrual::BondPublication::new(
+                    bond,
+                    board,
+                    &book,
+                    &verified.source,
+                    Arc::clone(&load),
+                )?;
                 publications.push((id, publication));
             }
         }

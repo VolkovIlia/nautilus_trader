@@ -1349,6 +1349,24 @@ clean, accrued, dirty = provider.published_bond_valuation_nanos(
 )
 ```
 
+For several issues, use Rust `published_bond_basket_valuation` or the
+Python method below. Each tuple contains a cached bond, a clean percentage
+and a positive quantity in individual securities. The provider checks
+all rows at one instant and returns exact totals in nanorubles. Supply
+each issue once. If a partial refresh replaced any part of the basket,
+reload the whole basket together before requesting another combined value.
+
+```python
+positions = [
+    (self.cache.instrument(first_id), Decimal("99"), Decimal("10")),
+    (self.cache.instrument(second_id), Decimal("101"), Decimal("20")),
+]
+clean, accrued, dirty = provider.published_bond_basket_valuation_nanos(
+    positions,
+    max_age_ns=60_000_000_000,
+)
+```
+
 For an observed clean price, Rust and Python strategies can use
 `Portfolio.bond_clean_price(instrument_id, price_type, max_age_ns)`.
 BID and ASK require both sides on tick in whole lots with a positive spread.

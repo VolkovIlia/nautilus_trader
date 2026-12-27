@@ -888,6 +888,11 @@ class TBankInstrumentProvider:
         *,
         board: MoexBondBoard,
     ) -> tuple[int, int, int]: ...
+    def published_bond_basket_valuation_nanos(
+        self,
+        positions: typing.Sequence[tuple[model.Bond, decimal.Decimal, decimal.Decimal]],
+        max_age_ns: int,
+    ) -> tuple[int, int, int]: ...
     def published_bond_valuation_nanos(
         self,
         bond: model.Bond,
