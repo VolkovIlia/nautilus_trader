@@ -1,4 +1,5 @@
 //! Moscow Exchange ISS reference and historical data.
+mod amortization;
 mod board;
 mod bonds;
 

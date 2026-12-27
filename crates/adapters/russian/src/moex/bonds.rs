@@ -51,6 +51,7 @@ pub struct BondListing {
 /// Board reference in exchange order with a unique lookup by native ID.
 #[derive(Clone, Debug)]
 pub struct IssBondBoard {
+    pub(super) schedules: HashMap<InstrumentId, super::amortization::Schedule>,
     listings: Vec<BondListing>,
     index: HashMap<InstrumentId, usize>,
     received: UnixNanos,
@@ -137,6 +138,7 @@ impl IssBondBoard {
             });
         }
         Ok(Self {
+            schedules: HashMap::new(),
             listings,
             index,
             received,

@@ -8,7 +8,7 @@ use nautilus_model::{
     enums::InstrumentCloseType,
     financial::{
         BondConsideration, DatedTerms, ExactMoney, PublishedBondQuote, QuantityUnit,
-        QuoteConvention,
+        QuoteConvention, TermsBook,
     },
     identifiers::InstrumentId,
     instruments::{Bond, Instrument, InstrumentAny},
@@ -56,11 +56,23 @@ fn reference_accrual(
     nominal_currency: Currency,
     settlement_currency: Currency,
     nominal_fx: Option<Decimal>,
+    iss_accrued: Option<Decimal>,
 ) -> anyhow::Result<ExactMoney> {
     let amount = explicit_amount(reference_amount)?;
+    // Some RUB listings carry an explicit zero with an empty MoneyValue
+    // currency. Require independent ISS confirmation. The settlement mark
+    // must also match the dated broker calendar below.
+    let confirmed_zero = nominal_currency == Currency::RUB()
+        && settlement_currency == nominal_currency
+        && iss_accrued == Some(Decimal::ZERO)
+        && reference_amount["currency"] == ""
+        && reference_amount["units"] == "0"
+        && reference_amount["nano"] == 0
+        && amount.is_zero();
     anyhow::ensure!(
-        amount >= Decimal::ZERO
-            && live_instruments::money(reference_amount, nominal_currency)? == amount,
+        confirmed_zero
+            || amount >= Decimal::ZERO
+                && live_instruments::money(reference_amount, nominal_currency)? == amount,
         "invalid nominal currency accrual"
     );
     // Quotation::decimal always has scale nine. The calendar lacks a currency
@@ -191,7 +203,11 @@ impl TBankClient {
 impl IssBondBoard {
     fn check_date(&self, id: InstrumentId, at: UnixNanos) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.received_at() <= at && self.listing(id)?.settlement >= day(at)?,
+            self.received_at() <= at
+                && self.listing(id)?.settlement >= day(at)?
+                && self
+                    .amortization_terms(id)
+                    .is_none_or(|t| t[0].available_at <= at && at < t[1].effective_from),
             "unavailable or expired ISS settlement date"
         );
         Ok(())
@@ -218,11 +234,29 @@ impl TBankInstrumentUniverse {
         else {
             anyhow::bail!("bond terms required");
         };
+        let expected_nominal = if let Some((initial, maturity)) = board.amortization_identity(id) {
+            anyhow::ensure!(
+                source["amortizationFlag"] == true
+                    && source["maturityDate"] == format!("{maturity}T00:00:00Z")
+                    && live_instruments::money(&source["initialNominal"], Currency::RUB())?
+                        == initial,
+                "broker principal schedule identity mismatch"
+            );
+            let scheduled = board
+                .amortization_terms(id)
+                .context("missing amortization terms")?;
+            let QuoteConvention::CleanPercent { nominal, .. } = scheduled[1].money.quotation else {
+                anyhow::bail!("missing principal quotation");
+            };
+            nominal
+        } else {
+            row.nominal
+        };
         anyhow::ensure!(
             self.isin(id)? == Some(row.isin.as_str())
                 && terms.money.currency == row.currency
                 && row.nominal_currency == nominal_currency
-                && row.nominal == nominal
+                && expected_nominal == nominal
                 && row.tick == terms.money.price_increment
                 && Decimal::from(row.lot) == terms.money.lot_size,
             "broker terms conflict with ISS bond {id}"
@@ -232,6 +266,7 @@ impl TBankInstrumentUniverse {
             nominal_currency,
             row.currency,
             nominal_fx,
+            Some(row.accrued),
         )?;
         anyhow::ensure!(
             Decimal::try_from_i128_with_scale(accrued.amount_nanos, 9)? == row.accrued,
@@ -414,15 +449,32 @@ impl TBankInstrumentUniverse {
             nominal_currency,
             terms.money.currency,
             nominal_fx,
+            board
+                .map(|b| b.listing(instrument).map(|row| row.accrued))
+                .transpose()?,
         )?;
         let accrued_per_bond = explicit_amount(&row["value"])?;
         anyhow::ensure!(
             accrued_per_bond.mantissa() == expected.amount_nanos,
             "calendar and converted bond accrual disagree"
         );
+        let lot_size = terms.money.lot_size;
+        let (book, terms_id, evidence) =
+            if let Some(schedule) = board.and_then(|b| b.amortization_terms(instrument)) {
+                let dated = TermsBook::new(schedule.to_vec())?;
+                let successor = dated.resolve(instrument, settlement_at, at)?;
+                anyhow::ensure!(
+                    successor.money == terms.money && successor.effective_from == settlement_at,
+                    "broker settlement principal mismatch"
+                );
+                let evidence = serde_json::to_vec(&(evidence, &successor.source_sha256))?;
+                (std::sync::Arc::new(dated), schedule[1].id.clone(), evidence)
+            } else {
+                (book, verified.terms_id, evidence)
+            };
         let quote = PublishedBondQuote {
             instrument,
-            terms_id: verified.terms_id,
+            terms_id,
             trade_at: at,
             settlement_at,
             available_at: at,
@@ -430,7 +482,7 @@ impl TBankInstrumentUniverse {
             clean_percent,
             accrued_per_bond,
         };
-        bond.consideration(&book, &quote, terms.money.lot_size, QuantityUnit::Native)?;
+        bond.consideration(&book, &quote, lot_size, QuantityUnit::Native)?;
         Ok((bond, quote))
     }
 }
@@ -538,6 +590,65 @@ mod tests {
             changed[column] = replacement;
             assert!(mark(&board(&changed, at)).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn blank_currency_requires_explicit_zero_and_independent_rub_confirmation() {
+        let (universe, id, mut snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        snapshot.started_at = at;
+        snapshot.reference_at = at;
+        let row = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "SUR",
+            0,
+            "1970-01-02",
+            "SUR"
+        ]);
+        let source = board(&row, at);
+        let price = Decimal::ONE_HUNDRED;
+        let zero = json!({"currency":"","units":"0","nano":0});
+        snapshot.reference["instrument"]["aciValue"] = zero.clone();
+        let mark = |s: &BondAccrualSnapshot| universe.bond_settlement_mark(id, s, price, &source);
+        assert!(mark(&snapshot).is_ok());
+        assert!(universe.bond_mark(id, &snapshot, price).is_err());
+        assert!(
+            reference_accrual(
+                &zero,
+                Currency::USD(),
+                Currency::RUB(),
+                Some(Decimal::ONE),
+                Some(Decimal::ZERO)
+            )
+            .is_err()
+        );
+
+        for v in [
+            json!({"currency":"usd","units":"0","nano":0}),
+            json!({"currency":"","units":"0","nano":1}),
+            json!({"currency":"","units":"0"}),
+            json!({"units":"0","nano":0}),
+        ] {
+            let mut bad = snapshot.clone();
+            bad.reference["instrument"]["aciValue"] = v;
+            assert!(mark(&bad).is_err());
+        }
+        let mut changed = row;
+        changed[9] = json!(0.01);
+        assert!(
+            universe
+                .bond_settlement_mark(id, &snapshot, price, &board(&changed, at))
+                .is_err()
+        );
+        snapshot.calendar["accruedInterests"][0]["value"]["nano"] = json!(1);
+        assert!(mark(&snapshot).is_err());
     }
 
     #[rstest::rstest]

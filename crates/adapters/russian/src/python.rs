@@ -300,6 +300,25 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Verify a RUB principal repayment on the board settlement date.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
+    fn bond_amortization<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexBondBoard,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let board = board.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .bond_amortization(board, instrument_id)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyMoexBondBoard { inner })
+        })
+    }
+
     /// Discover a stock shares board using explicit ISS security types and statuses.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexShareBoard]", imports = ("typing",)))]
     fn share_board<'py>(
@@ -475,6 +494,30 @@ struct PyMoexBondBoard {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexBondBoard {
+    /// Attach an authenticated ISS bondization response to a copy of this board.
+    fn with_amortization(
+        &self,
+        instrument_id: InstrumentId,
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+    ) -> PyResult<Self> {
+        let inner = self
+            .inner
+            .clone()
+            .with_amortization(instrument_id, response, received_ns.into())
+            .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// Native dated terms for the principal transition, if attached.
+    fn amortization_terms_json(&self, instrument_id: InstrumentId) -> PyResult<Option<String>> {
+        self.inner
+            .amortization_terms(instrument_id)
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_pyvalue_err)
+    }
+
     /// Decode a trusted board response using its original receipt timestamp.
     #[staticmethod]
     fn from_response(

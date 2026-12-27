@@ -1052,6 +1052,39 @@ to decode trusted ISS responses with columns `SECID`, `BOARDID`, `ISIN`,
 `ACCRUEDINT`, `SETTLEDATE` and `CURRENCYID` in order. ISS currency
 code `SUR` maps to RUB. Listing status does not authorize an order.
 
+For RUB principal and RUB settlement only, an explicit zero with an
+empty currency code in the broker accrual can be matched against a
+zero ISS amount. The mark also requires a zero in the settlement
+calendar. Missing fields, nonzero amounts with an empty currency code
+and conflicting currency codes remain invalid.
+
+When a RUB issue repays part of its principal on the future settlement
+date, attach its ISS schedule before discovery. The original board
+remains unchanged. Use the resulting dated terms with the quote.
+
+```python
+iss = MoexHistoryClient()
+board = await iss.bond_board("TQCB")
+board = await iss.bond_amortization(board, instrument_id)
+provider = await client.moex_board_bonds(board, [instrument_id])
+snapshot = await client.bond_accrual_snapshot(provider, instrument_id, board=board)
+bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"), board=board)
+terms_json = board.amortization_terms_json(instrument_id)
+amounts = bond.consideration_nanos(terms_json, quote_json, bond.lot_size)
+```
+
+Use a TQCB instrument ID with a payment due on the board settlement
+date. Rust exposes `MoexIssClient::bond_amortization` and
+`IssBondBoard::amortization_terms`. For replay, `with_amortization`
+accepts the instrument ID, authenticated ISS bondization response
+with metadata disabled and all rows requested, and its receipt time.
+The schedule must reconcile to the current face amount, initial
+principal, final maturity and complete repayment in RUB. The broker
+must confirm the reduced nominal and settlement accrual. The native
+terms cover the interval from receipt until the next payment after
+settlement. This mark does not establish entitlement to cash or post
+a payment to the portfolio. Execution restrictions remain in force.
+
 For a current indicative mark, provide a clean price in percent. The
 example uses a hypothetical par price. Save the original snapshot, terms
 and listing together for authenticated replay.

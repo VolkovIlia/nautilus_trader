@@ -9942,3 +9942,220 @@ def test_sandbox_class_observe_missing_immediate_response(
     journal.write_text(json.dumps({"Submit": order}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="unresolved"):
         retained(journal, "buy", True, 1, allow_missing_reply=True)
+
+
+def _amortizing_board() -> tuple[MoexBondBoard, bytes]:
+    code = "RU000A105RF6"
+    reference = [code, "TQCB", code, "8", 10, 0.01, "A", 600, "SUR", 0, "1970-01-02", "SUR"]
+    raw = json.dumps({"securities": {"columns": BOND_COLUMNS, "data": [reference]}}).encode()
+    board = MoexBondBoard.from_response(raw, 80, "TQCB")
+    payments = [
+        [
+            code,
+            "example",
+            10000,
+            day,
+            600,
+            1000,
+            "RUB",
+            pct,
+            pct * 10,
+            pct * 10,
+            "amortization",
+            code,
+            "TQCB",
+        ]
+        for day, pct in [("1970-01-01", 40), ("1970-01-02", 10), ("1971-01-01", 50)]
+    ]
+
+    columns = [
+        "isin",
+        "name",
+        "issuevalue",
+        "amortdate",
+        "facevalue",
+        "initialfacevalue",
+        "faceunit",
+        "valueprc",
+        "value",
+        "value_rub",
+        "data_source",
+        "secid",
+        "primary_boardid",
+    ]
+
+    data = json.dumps({"amortizations": {"columns": columns, "data": payments}}).encode()
+    return board, data
+
+
+def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -> None:
+    """
+    Keep trade and settlement principal separate and require broker confirmation.
+    """
+    code = "RU000A105RF6"
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": code,
+        "isin": code,
+        "classCode": "TQCB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "amortizationFlag": True,
+        "initialNominal": {"currency": "rub", "units": "1000"},
+        "nominal": {"currency": "rub", "units": "500"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+    }
+    board, data = _amortizing_board()
+    item = board.listings[0][0]
+    assert board.amortization_terms_json(item) is None
+    with pytest.raises(ValueError, match="invalid ISS amortization evidence"):
+        board.with_amortization(item, data, 79)
+    checked = board.with_amortization(item, data, 90)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+
+    snapshot = {
+        "environment": "Sandbox",
+        "uid": row["uid"],
+        "started_at": 100,
+        "reference_at": 101,
+        "available_at": 102,
+        "reference": {"instrument": row | {"aciValue": {"currency": "rub", "units": "0"}}},
+        "calendar": {
+            "accruedInterests": [
+                {"date": "1970-01-02T00:00:00Z", "nominal": {"units": "500"}, "value": {"nano": 0}},
+            ],
+        },
+    }
+
+    with pytest.raises(ValueError, match="broker terms conflict"):
+        provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=board)
+    late = board.with_amortization(item, data, 101)
+    with pytest.raises(ValueError, match="unavailable or expired"):
+        provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=late)
+
+    bond, quote = provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)
+    terms = checked.amortization_terms_json(item)
+    assert terms is not None
+    before, after = json.loads(terms)
+    assert before["money"]["quotation"]["CleanPercent"]["nominal"] == "600"
+    assert after["money"]["quotation"]["CleanPercent"]["nominal"] == "500"
+    assert before["effective_to"] == after["effective_from"] == json.loads(quote)["settlement_at"]
+    assert json.loads(quote)["terms_id"] == after["id"]
+    assert bond.consideration_nanos(terms, quote, Decimal(10)) == (
+        4_950_000_000_000,
+        0,
+        4_950_000_000_000,
+    )
+    with pytest.raises(ValueError, match="bond settlement terms mismatch"):
+        bond.consideration_nanos(provider.bond_terms_json, quote, Decimal(10))
+    bad = json.dumps(snapshot).replace('"units": "1000"', '"units": "999"')
+    other = TBankInstrumentProvider.from_listings(
+        json.dumps([["bond", json.loads(bad)["reference"]["instrument"]]]),
+        100,
+    )
+    with pytest.raises(ValueError, match="broker principal schedule identity mismatch"):
+        other.bond_mark(item, bad, Decimal(99), board=checked)
+    snapshot["calendar"]["accruedInterests"][0]["nominal"]["units"] = "600"
+    with pytest.raises(ValueError, match="accrual date or nominal mismatch"):
+        provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)
+
+
+def test_bond_amortization_in_backtest_engine_node_and_portfolio() -> None:
+    """
+    Only commissions reduce PnL when trading at par across a principal payment.
+    """
+    board, data = _amortizing_board()
+    item = board.listings[0][0]
+    start = 90
+    terms_json = board.with_amortization(item, data, start).amortization_terms_json(item)
+    assert terms_json is not None
+    before, after = json.loads(terms_json)
+    boundary = after["effective_from"]
+    end = boundary + 2_000_000_000
+    scope = {"dataset": "repayment", "environment": "backtest", "account": "MOEX-001"}
+
+    principal = {
+        "action_id": "partial",
+        "instrument": str(item),
+        "previous_terms_id": before["id"],
+        "terms_id": after["id"],
+        "source_sha256": after["source_sha256"],
+        "effective_at": boundary,
+        "available_at": start,
+        "payments": [["bond", {"currency": "RUB", "amount_nanos": 1_000_000_000_000}]],
+    }
+
+    def fill(seq: int, terms_id: str, at: int, delta: str) -> dict:
+        quote = {
+            "instrument": str(item),
+            "terms_id": terms_id,
+            "trade_at": at - 1,
+            "settlement_at": at,
+            "available_at": at - 1,
+            "accrual_source_sha256": "e" * 64,
+            "clean_percent": "100",
+            "accrued_per_bond": "0",
+        }
+
+        trade = {
+            "position_id": "bond",
+            "trade_id": str(seq),
+            "quote": quote,
+            "delta": delta,
+            "commission": {"currency": "RUB", "amount_nanos": 1_000_000_000},
+        }
+
+        event = {
+            "scope": scope,
+            "event_id": str(seq),
+            "source_sha256": "e" * 64,
+            "effective_at": at,
+            "available_at": at,
+            "sequence": seq,
+            "expected_revision": seq - 1,
+            "action": {"SettledBondFill": trade},
+        }
+
+        return {"financial": event}
+
+    replay = json.dumps(
+        {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "repayment",
+            "opening_cash_nanos": "10000000000000",
+            "terms": [before, after],
+            "actions": [
+                fill(1, before["id"], start + 1_000_000_000, "10"),
+                {"bond_principal": principal},
+                fill(3, after["id"], boundary + 1_000_000_000, "-10"),
+            ],
+            "samples": [{"at": start + 1, "marks": []}, {"at": end, "marks": []}],
+            "max_mark_age_ns": 0,
+        },
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_mixed_replay_json(replay)
+        engine.run(start=start, end=end)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        assert report["complete"]
+        assert int(report["performance"]["pnl_nanos"]) == -2_000_000_000
+        assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == -2
+    finally:
+        engine.dispose()
+
+    config = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=start,
+        end=end,
+        raise_exception=True,
+        historical_mixed=replay,
+    )
+
+    node = BacktestNode([config])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["mixed_run_reports_json"])["accounts"][0] == report
+    finally:
+        node.dispose()
