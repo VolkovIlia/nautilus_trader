@@ -2,7 +2,7 @@
 
 use std::{collections::VecDeque, fmt::Debug};
 
-use nautilus_model::{enums::TimeInForce, identifiers::StrategyId};
+use nautilus_model::{enums::TimeInForce, events::OrderFilled, identifiers::StrategyId};
 
 use super::*;
 use crate::{
@@ -13,11 +13,100 @@ use crate::{
     orders::{command_time_left, submission_time},
 };
 
+// Netting reuses the position ID after a close. Bind a waiting exit to
+// the original opening order and the actual fills in that position.
+#[derive(Debug, PartialEq, Eq)]
+struct DerivativeOpening {
+    init: UUID4,
+    status: OrderStatus,
+    fills: Vec<OrderFilled>,
+}
+
+impl DerivativeOpening {
+    fn capture(cache: &Cache, entry: &OrderAny) -> anyhow::Result<Self> {
+        let target = entry.position_id().context("missing derivative position")?;
+        let position = cache
+            .position(&target)
+            .context("missing derivative opening")?;
+        let mut fills = Vec::new();
+
+        for event in entry.events_ref() {
+            match event {
+                OrderEventAny::Filled(fill) => {
+                    let fragments = position.fill_fragments(entry.client_order_id(), fill.trade_id);
+                    let [fragment] = fragments.as_slice() else {
+                        anyhow::bail!("expected one derivative opening fill fragment");
+                    };
+                    // Settlement can attach the final fee to the position
+                    // while the original order event remains immutable.
+                    let mut settled = fill.clone();
+                    if settled.commission.is_none() {
+                        settled.commission = fragment.commission;
+                    }
+                    anyhow::ensure!(
+                        settled.commission.is_some()
+                            && &settled == *fragment
+                            && settled.position_id == Some(target)
+                            && settled.client_order_id == entry.client_order_id()
+                            && settled.trader_id == entry.trader_id()
+                            && settled.strategy_id == entry.strategy_id(),
+                        "derivative opening fill differs from position"
+                    );
+                    fills.push(settled);
+                }
+                OrderEventAny::FillVoided(_) => {
+                    anyhow::bail!("corrected derivative entry requires reconciliation")
+                }
+                _ => {}
+            }
+        }
+        anyhow::ensure!(!fills.is_empty(), "missing derivative opening fills");
+        Ok(Self {
+            init: entry.init_id(),
+            status: entry.status(),
+            fills,
+        })
+    }
+
+    fn verify(
+        &self,
+        reports: &[OrderStatusReport],
+        facts: &[ExecutionFillFact],
+    ) -> anyhow::Result<()> {
+        let first = self.fills.first().context("missing opening trade")?;
+        let matches =
+            |id, venue| id == Some(first.client_order_id) || venue == first.venue_order_id;
+        let mut orders = reports
+            .iter()
+            .filter(|row| matches(row.client_order_id, row.venue_order_id));
+        let report = orders.next().context("missing derivative opening report")?;
+        anyhow::ensure!(
+            orders.next().is_none() && report.order_status == self.status,
+            "ambiguous or changed derivative opening status"
+        );
+        let trades: Vec<_> = facts
+            .iter()
+            .filter(|row| matches(row.client_order_id, row.venue_order_id))
+            .cloned()
+            .collect();
+        let mut expected = crate::recovery::broker_fact_prefix(report, &trades)?;
+        for fill in &self.fills {
+            let fact = expected
+                .remove(&fill.trade_id)
+                .context("missing or duplicate derivative opening trade")?;
+            crate::recovery::verify_active_fill(fill, fact)?;
+        }
+        anyhow::ensure!(expected.is_empty(), "unexpected derivative opening trade");
+        Ok(())
+    }
+}
+
 // Keep the native command intact for cancellation, journal identity and
 // synchronization. Only the broker preparation uses the resolved copy.
 struct DerivativeTarget {
     command: Arc<SubmitOrder>,
     entry: Option<OrderAny>,
+    opening: Option<DerivativeOpening>,
 }
 
 impl DerivativeTarget {
@@ -51,6 +140,10 @@ impl DerivativeTarget {
         }
         Ok(Self {
             command: Arc::new(command),
+            opening: entry
+                .as_ref()
+                .map(|order| DerivativeOpening::capture(cache, order))
+                .transpose()?,
             entry,
         })
     }
@@ -161,8 +254,23 @@ impl Snapshot {
         Ok(())
     }
 
+    fn opening(&self) -> Option<&DerivativeOpening> {
+        self.derivative_target.as_ref()?.opening.as_ref()
+    }
+
+    fn verify_queued_opening(&self, expected: Option<&DerivativeOpening>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.opening() == expected,
+            "queued IOC opening changed before dispatch"
+        );
+        Ok(())
+    }
+
     fn verify(&self, cut: &ClassCut) -> anyhow::Result<()> {
         cut.verify_evidence(&self.state)?;
+        if let Some(opening) = self.opening() {
+            opening.verify(&cut.orders, &cut.facts)?;
+        }
 
         if let Some(entry) = &self.delivery_entry {
             verify_class_entry(entry, &cut.orders)?;
@@ -340,7 +448,11 @@ impl ListSync {
 
 // A worker holds the sole command permit through the whole burst. Closing
 // under the same lock as enqueue prevents losing a command when it exits.
-type WaitingOrder = (Arc<SubmitOrder>, Arc<ListAdmission>);
+type WaitingOrder = (
+    Arc<SubmitOrder>,
+    Arc<ListAdmission>,
+    Option<DerivativeOpening>,
+);
 type WaitingOrders = Mutex<Option<VecDeque<WaitingOrder>>>;
 
 #[derive(Debug)]
@@ -398,7 +510,7 @@ impl SubmissionQueue {
     fn enqueue(&self, environment: Environment, cmd: Arc<SubmitOrder>) -> anyhow::Result<()> {
         let side = cmd.order_init.order_side;
         let tif = cmd.order_init.time_in_force;
-        self.enqueue_if(cmd, false, |prior| {
+        self.enqueue_if(cmd, None, false, |prior| {
             prior.side == side
                 || environment == Environment::Sandbox
                     && prior.tif == TimeInForce::Day
@@ -410,12 +522,15 @@ impl SubmissionQueue {
         &self,
         environment: Environment,
         cmd: Arc<SubmitOrder>,
+        opening: Option<DerivativeOpening>,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            environment == Environment::Sandbox && cmd.order_init.time_in_force == TimeInForce::Ioc,
+            environment == Environment::Sandbox
+                && cmd.order_init.time_in_force == TimeInForce::Ioc
+                && cmd.order_init.reduce_only == opening.is_some(),
             "expected sandbox derivative IOC"
         );
-        self.enqueue_if(cmd, false, |prior| prior.tif == TimeInForce::Ioc)
+        self.enqueue_if(cmd, opening, false, |prior| prior.tif == TimeInForce::Ioc)
     }
 
     fn enqueue_derivative_day(
@@ -430,7 +545,7 @@ impl SubmissionQueue {
             "expected sandbox derivative DAY purchase"
         );
         let instrument = cmd.instrument_id;
-        self.enqueue_if(cmd, true, |prior| {
+        self.enqueue_if(cmd, None, true, |prior| {
             // Only the combined writer can retain both instructions. The
             // queue waits for terminal IOC state before a DAY purchase.
             prior.tif == TimeInForce::Day && prior.side == OrderSide::Buy
@@ -441,6 +556,7 @@ impl SubmissionQueue {
     fn enqueue_if(
         &self,
         cmd: Arc<SubmitOrder>,
+        opening: Option<DerivativeOpening>,
         allow_same_instrument: bool,
         compatible: impl Fn(&Registration) -> bool,
     ) -> anyhow::Result<()> {
@@ -475,7 +591,7 @@ impl SubmissionQueue {
             writer.retain(*client, &cmd)?;
         }
         cancellations.insert(cmd.client_order_id, registration);
-        queue.push_back((cmd, active));
+        queue.push_back((cmd, active, opening));
         Ok(())
     }
 
@@ -529,7 +645,7 @@ fn next_order(
             .take()
             .into_iter()
             .flatten()
-            .map(|(cmd, _)| cmd)
+            .map(|(cmd, _, _)| cmd)
             .collect())
     }
 }
@@ -682,8 +798,11 @@ impl ClassExecutionClient {
             let mut submissions = self.submissions.borrow_mut();
 
             if mode == DerivativeMode::Ioc {
-                self.submission_queue
-                    .enqueue_derivative(self.client.environment(), Arc::clone(&cmd))?;
+                self.submission_queue.enqueue_derivative(
+                    self.client.environment(),
+                    Arc::clone(&cmd),
+                    derivative_target.and_then(|target| target.opening),
+                )?;
             } else if mode == DerivativeMode::Day {
                 self.submission_queue
                     .enqueue_derivative_day(self.client.environment(), Arc::clone(&cmd))?;
@@ -929,8 +1048,8 @@ impl Batch {
         native: &Arc<SubmitOrder>,
         mut snapshot: Snapshot,
     ) -> bool {
-        let (cmd, entry) = match snapshot.derivative_target.take() {
-            Some(target) => (target.command, target.entry),
+        let (cmd, entry) = match snapshot.derivative_target.as_mut() {
+            Some(target) => (Arc::clone(&target.command), target.entry.take()),
             None => (Arc::clone(native), None),
         };
         Box::pin(self.run(owner, vec![cmd], snapshot, None, entry)).await
@@ -946,7 +1065,7 @@ impl Batch {
         let mut success = self.run_queued_leg(owner, &prior, snapshot).await;
 
         loop {
-            let (next, active) = match next_order(&waiting, success) {
+            let (next, active, opening) = match next_order(&waiting, success) {
                 Ok(Some(item)) => item,
                 Ok(None) => return,
                 Err(tail) => {
@@ -958,9 +1077,12 @@ impl Batch {
             self.command_at = next.ts_init;
             let refresh = async {
                 self.scope = self.scope.select(next.instrument_id)?;
-                self.sync
+                let snapshot = self
+                    .sync
                     .snapshot(prior, Arc::clone(&next), self.command_age, owner.journal())
-                    .await
+                    .await?;
+                snapshot.verify_queued_opening(opening.as_ref())?;
+                Ok(snapshot)
             };
             success = match until_cancel(self.active.as_deref(), refresh).await {
                 Ok(snapshot) => self.run_queued_leg(owner, &next, snapshot).await,
@@ -1336,6 +1458,203 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(OrderSide::Buy)]
+    #[case(OrderSide::Sell)]
+    fn queued_ioc_exit_is_bound_to_the_initial_position_events(#[case] side: OrderSide) {
+        use crate::class_execution::tests::replay_future;
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let instrument = InstrumentAny::FuturesContract(replay_future(config.terms[0].instrument));
+        let cmd = ioc_exit(
+            &mut cache.borrow_mut(),
+            &instrument,
+            client,
+            account,
+            side,
+            1,
+        );
+        let resolve =
+            |cache: &Cache| DerivativeTarget::resolve(cache, client, account, &cmd).unwrap();
+        let initial = resolve(&cache.borrow()).opening.unwrap();
+        let mut snapshot = Snapshot::capture(&cache.borrow(), client, account, &cmd).unwrap();
+        snapshot.bind_target(resolve(&cache.borrow())).unwrap();
+        snapshot.verify_queued_opening(Some(&initial)).unwrap();
+        assert!(snapshot.verify_queued_opening(None).is_err());
+
+        // Restore the same netting ID and broker timestamp from a different
+        // opening event. The timestamp guard and aggregate quantity still pass.
+        let mut restored = Cache::default();
+        let other = ioc_exit(&mut restored, &instrument, client, account, side, 1);
+        assert_eq!(other.position_id, cmd.position_id);
+        let replacement = DerivativeTarget::resolve(&restored, client, account, &other).unwrap();
+        let new = replacement.opening.as_ref().unwrap();
+        assert_eq!(
+            initial.fills[0].client_order_id,
+            new.fills[0].client_order_id
+        );
+        assert_eq!(initial.fills[0].ts_event, new.fills[0].ts_event);
+        assert_eq!(initial.fills[0].last_qty, new.fills[0].last_qty);
+        assert_ne!(initial.init, new.init);
+        snapshot.bind_target(replacement).unwrap();
+        assert!(snapshot.verify_queued_opening(Some(&initial)).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy)]
+    #[case(OrderSide::Sell)]
+    fn derivative_exit_verifies_each_opening_trade_against_broker(#[case] side: OrderSide) {
+        use nautilus_model::{enums::LiquiditySide, identifiers::TradeId};
+
+        use crate::class_execution::tests::replay_future;
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = config.terms[0].instrument;
+        let instrument = InstrumentAny::FuturesContract(replay_future(id));
+        let cmd = ioc_exit(
+            &mut cache.borrow_mut(),
+            &instrument,
+            client,
+            account,
+            side,
+            1,
+        );
+        let target = DerivativeTarget::resolve(&cache.borrow(), client, account, &cmd).unwrap();
+        let opening = target.opening.unwrap();
+        let fill = &opening.fills[0];
+        let report = OrderStatusReport::new(
+            account,
+            id,
+            Some(fill.client_order_id),
+            fill.venue_order_id,
+            Some(fill.order_side),
+            OrderType::Limit,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            fill.last_qty,
+            fill.last_qty,
+            10.into(),
+            fill.ts_event,
+            20.into(),
+            None,
+        );
+        let fact = ExecutionFillFact {
+            account_id: account,
+            instrument_id: id,
+            venue_order_id: fill.venue_order_id,
+            trade_id: fill.trade_id,
+            order_side: fill.order_side,
+            last_qty: fill.last_qty,
+            last_px: fill.last_px,
+            commission: FillCommission::Final(fill.commission.unwrap()),
+            liquidity_side: LiquiditySide::NoLiquiditySide,
+            client_order_id: Some(fill.client_order_id),
+            venue_position_id: None,
+            ts_event: fill.ts_event,
+            ts_init: 20.into(),
+        };
+        let reports = std::slice::from_ref(&report);
+        let facts = std::slice::from_ref(&fact);
+        opening.verify(reports, facts).unwrap();
+        assert!(opening.verify(reports, &[]).is_err());
+        assert!(
+            opening
+                .verify(&[report.clone(), report.clone()], facts)
+                .is_err()
+        );
+        assert!(
+            opening
+                .verify(reports, &[fact.clone(), fact.clone()])
+                .is_err()
+        );
+
+        for change in [
+            "trade",
+            "price",
+            "commission",
+            "unknown",
+            "time",
+            "venue",
+            "client",
+        ] {
+            let mut changed = fact.clone();
+            match change {
+                "trade" => changed.trade_id = TradeId::from("OTHER"),
+                "price" => changed.last_px = Price::from("100.01"),
+                "commission" => changed.commission = FillCommission::Final(Money::from("0.02 RUB")),
+                "unknown" => changed.commission = FillCommission::Unknown,
+                "time" => changed.ts_event = 15.into(),
+                "venue" => changed.venue_order_id = VenueOrderId::from("OTHER"),
+                "client" => changed.client_order_id = None,
+                _ => unreachable!(),
+            }
+            assert!(opening.verify(reports, &[changed]).is_err(), "{change}");
+        }
+    }
+
+    #[rstest::rstest]
+    fn derivative_opening_requires_final_fee_on_the_original_position_fill(
+        #[values(false, true)] option: bool,
+    ) {
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(
+            &mut cache,
+            &instrument,
+            adapter.id,
+            adapter.account,
+            OrderSide::Sell,
+            1,
+        );
+        let target = DerivativeTarget::resolve(&cache, adapter.id, adapter.account, &cmd).unwrap();
+        let original = target.opening.unwrap();
+        let mut events = target.entry.unwrap().events_ref().to_vec();
+        let Some(OrderEventAny::Filled(fill)) = events.last_mut() else {
+            panic!("expected opening fill");
+        };
+        let fee = fill.commission.take().unwrap();
+        let mut position = Position::new(&instrument, fill.clone());
+        let client = fill.client_order_id;
+        let trade = fill.trade_id;
+        let pending = OrderAny::from_events(events).unwrap();
+        cache
+            .replace_position(&position, OmsType::Netting, false, false)
+            .unwrap();
+        assert!(DerivativeOpening::capture(&cache, &pending).is_err());
+        position
+            .finalize_execution_commission(client, trade, fee)
+            .unwrap();
+        cache
+            .replace_position(&position, OmsType::Netting, false, false)
+            .unwrap();
+        assert_eq!(
+            DerivativeOpening::capture(&cache, &pending).unwrap(),
+            original
+        );
+        let mut changed = pending.events_ref().to_vec();
+        let Some(OrderEventAny::Filled(fill)) = changed.last_mut() else {
+            panic!("expected pending opening fill");
+        };
+        fill.event_id = UUID4::new();
+        let unrelated = OrderAny::from_events(changed).unwrap();
+        assert!(DerivativeOpening::capture(&cache, &unrelated).is_err());
+    }
+
+    #[rstest::rstest]
     #[case::option_exit(true, OrderSide::Sell, OrderSide::Sell)]
     #[case::option_add(true, OrderSide::Sell, OrderSide::Buy)]
     #[case::future_add(false, OrderSide::Sell, OrderSide::Buy)]
@@ -1553,7 +1872,7 @@ mod tests {
             return;
         }
         result.unwrap();
-        let (next, _permit) = next_order(&waiting, true).unwrap().unwrap();
+        let (next, _permit, opening) = next_order(&waiting, true).unwrap().unwrap();
         let mut first = cache
             .borrow()
             .try_order_owned(&prior.client_order_id)
@@ -1662,6 +1981,8 @@ mod tests {
             return;
         }
         let snapshot = result.unwrap();
+        assert!(opening.is_some());
+        snapshot.verify_queued_opening(opening.as_ref()).unwrap();
         assert_eq!(snapshot.units, Decimal::TWO);
         assert_eq!(
             snapshot.other[&future],
@@ -1777,7 +2098,7 @@ mod tests {
         }
 
         for (expected, stopped) in [(second, true), (third, all), (other, false)] {
-            let (cmd, permit) = next_order(&waiting, true).unwrap().unwrap();
+            let (cmd, permit, _) = next_order(&waiting, true).unwrap().unwrap();
             assert!(Arc::ptr_eq(&cmd, &expected));
             let dispatch = crate::order_list::admit(Some(&permit), &cmd, async { Ok(()) }).await;
             assert_eq!(dispatch.is_err(), stopped);
@@ -1870,25 +2191,25 @@ mod tests {
         let (waiting, _active) = queue.start(&first).unwrap();
         assert!(
             queue
-                .enqueue_derivative(Environment::Production, Arc::clone(&next))
+                .enqueue_derivative(Environment::Production, Arc::clone(&next), None)
                 .is_err()
         );
         assert!(
             queue
-                .enqueue_derivative(Environment::Sandbox, Arc::clone(&first))
+                .enqueue_derivative(Environment::Sandbox, Arc::clone(&first), None)
                 .is_err()
         );
         let mut foreign = next.as_ref().clone();
         foreign.strategy_id = StrategyId::from("OTHER-001");
         assert!(
             queue
-                .enqueue_derivative(Environment::Sandbox, Arc::new(foreign))
+                .enqueue_derivative(Environment::Sandbox, Arc::new(foreign), None)
                 .is_err()
         );
         let allowed = first_tif == TimeInForce::Ioc && next_tif == TimeInForce::Ioc;
         assert_eq!(
             queue
-                .enqueue_derivative(Environment::Sandbox, Arc::clone(&next))
+                .enqueue_derivative(Environment::Sandbox, Arc::clone(&next), None)
                 .is_ok(),
             allowed
         );
@@ -1899,7 +2220,7 @@ mod tests {
         }
         assert!(
             queue
-                .enqueue_derivative(Environment::Sandbox, next)
+                .enqueue_derivative(Environment::Sandbox, next, None)
                 .is_err()
         );
     }
@@ -2769,7 +3090,7 @@ mod tests {
                 .any(|row| row.init == prior.order_init.event_id)
         );
         drop(owner);
-        let (next, permit) = next_order(&waiting, true).unwrap().unwrap();
+        let (next, permit, _) = next_order(&waiting, true).unwrap().unwrap();
 
         if cancel_waiting {
             let cancel = CancelOrder::new(
@@ -3193,7 +3514,7 @@ mod tests {
 
         if success {
             for cmd in [&second, &third] {
-                let (next, _) = next_order(&waiting, true).unwrap().unwrap();
+                let (next, _, _) = next_order(&waiting, true).unwrap().unwrap();
                 assert!(Arc::ptr_eq(&next, cmd));
             }
             assert!(next_order(&waiting, true).unwrap().is_none());
@@ -3247,7 +3568,7 @@ mod tests {
         queue
             .enqueue(Environment::Production, Arc::clone(&second))
             .unwrap();
-        let (cmd, permit) = next_order(&waiting, true).unwrap().unwrap();
+        let (cmd, permit, _) = next_order(&waiting, true).unwrap().unwrap();
         let cancel = CancelOrder::new(
             cmd.trader_id,
             Some(client),

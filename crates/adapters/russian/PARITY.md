@@ -5704,7 +5704,12 @@ buy back its short future. The client verifies the original opening order,
 the position owner and the remaining quantity on the node thread. It
 repeats these checks after the preceding order reaches a terminal state
 and compares the opening fill against broker reports before dispatch.
-The durable queue keeps the original target and reduce-only flag. If the
+The in-memory queue binds an exit to the original opening order and its
+position fills. A different opening under the same netting ID invalidates
+the waiting exit even if its quantity and broker timestamp match. Before
+dispatch, every opening trade must match the broker report and final
+commission, including fees settled later in the position. The durable
+queue keeps the original target and reduce-only flag. If the
 position expires while waiting, the exit cannot proceed. An unconfirmed
 dispatch stops the queue until reconciliation. The adapter enforces the
 reduction locally because the broker receives a regular IOC limit.
