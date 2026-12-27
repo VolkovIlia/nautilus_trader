@@ -5858,6 +5858,14 @@ units, price and execution time before accepting the second observation.
 This also applies to delayed stream packets and journal replay. The existing
 microsecond rounding rule still applies to execution timestamps.
 
+Private execution quantities accumulate once per trade across both streams
+and reconnects. A working status can trail the stream up to the order size.
+A terminal status must cover all confirmed native units, even if the order
+response has no stages. The reverse check applies when trades arrive after
+cancellation. A fresh contradiction on a verified venue order is quarantined
+across restart. An unbound or stale conflict cannot replace the original
+evidence.
+
 Commission debits are joined by parent operation ID across all pages.
 When a debit identifies a position or instrument, its identifiers must agree
 with the execution. A conflict blocks reconciliation even if the two fees
