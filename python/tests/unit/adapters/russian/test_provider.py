@@ -2541,6 +2541,83 @@ def test_native_moex_gtd_without_market_updates(queued: bool, scenario: str) -> 
         engine.dispose()
 
 
+@pytest.mark.parametrize("delay", [3, 4, 5])
+@pytest.mark.parametrize("crossing", [False, True])
+def test_native_moex_gtd_arrival_deadline(delay: int, crossing: bool) -> None:
+    """
+    Reject late arrivals before they can trade against an executable quote.
+    """
+    from nautilus_trader.execution import StaticLatencyModel
+
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+
+    class ArrivalProbe(Strategy):
+        def on_start(self) -> None:
+            self.events = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, _event) -> None:
+            self.submit_order(
+                self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    Price.from_str("10.00" if crossing else "9.00"),
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=107,
+                ),
+            )
+
+        def on_order_accepted(self, event) -> None:
+            self.events.append(("accepted", event.ts_event))
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            self.events.append(("filled", event.ts_event))
+
+        def on_order_expired(self, event) -> None:
+            self.events.append(("expired", event.ts_event))
+
+        def on_order_rejected(self, event) -> None:
+            self.events.append((str(event.reason), event.ts_event))
+
+    strategy = ArrivalProbe(StrategyConfig(strategy_id=StrategyId("ARRIVAL-001")))
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("1000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            latency_model=StaticLatencyModel(base_latency_nanos=delay),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        size = Quantity.from_int(10)
+        bid = Price.from_str("9.99")
+        ask = Price.from_str("10.00")
+
+        engine.add_data(
+            [
+                QuoteTick(equity.id, bid, ask, size, size, at, at)
+                for at in (102, 106, 107, 108, 109)
+            ],
+        )
+        engine.run(start=100, end=110)
+        account = engine.cache.account_for_venue(equity.id.venue)
+        assert account.balance_locked(rub).as_decimal() == 0
+        assert account.balance_total(rub).as_decimal() == (900 if crossing and delay <= 4 else 1000)
+        arrival = 103 + delay
+        if arrival > 107:
+            assert strategy.events == [("Order expired before venue admission", arrival)]
+        else:
+            terminal = ("filled", arrival) if crossing else ("expired", 107)
+            assert strategy.events == [("accepted", arrival), terminal]
+    finally:
+        engine.dispose()
+
+
 def _moex_fills(
     equity: Equity,
     data: list[Bar | QuoteTick],

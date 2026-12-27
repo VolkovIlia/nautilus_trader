@@ -44,7 +44,9 @@ With `support_gtd_orders` enabled, the simulated venue schedules expiry for rest
 good-till-date orders on the backtest clock. A matching market update at the deadline
 can still fill the order. The venue expires any remainder at the deadline even if
 the instrument receives no more data. The expiry timer does not retry fills against
-old quotes. An order whose deadline falls beyond the backtest end remains subject
+old quotes. If the venue first processes a delayed submission after its deadline,
+it rejects the order before matching, even when the current quote crosses its limit.
+An order whose deadline falls beyond the backtest end remains subject
 to the strategy's usual stop behavior.
 
 ## Trade-driven matching

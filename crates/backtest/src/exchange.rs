@@ -1304,10 +1304,10 @@ impl SimulatedExchange {
 
     fn track_gtd_expiration(&mut self, order: &OrderAny) {
         if self.support_gtd_orders
+            && let Some(expiry) = order.expire_time()
             && (order.parent_order_id().is_some()
                 || self.matching_engines[&order.instrument_id()]
                     .order_exists(order.client_order_id()))
-            && let Some(expiry) = order.expire_time()
         {
             self.pending_gtd_expirations
                 .insert((expiry, order.instrument_id()));

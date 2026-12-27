@@ -3811,6 +3811,16 @@ impl OrderMatchingEngine {
                 );
             }
 
+            // A latency-deferred submission or OTO release can arrive after
+            // the deadline even though the risk check preceded it.
+            if self.config.support_gtd_orders
+                && order
+                    .expire_time()
+                    .is_some_and(|expiry| self.clock.borrow().timestamp_ns() > expiry)
+            {
+                break 'validate Some("Order expired before venue admission".into());
+            }
+
             // Check for instrument expiration or activation
             if self.instrument.has_expiration() {
                 if let Some(activation_ns) = self.instrument.activation_ns()
