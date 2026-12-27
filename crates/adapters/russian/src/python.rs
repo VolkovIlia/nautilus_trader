@@ -2905,6 +2905,35 @@ impl PyTBankInstrumentProvider {
         ))
     }
 
+    /// Return indicative clean, accrued and dirty RUB nanounits for individual bonds.
+    /// Uses capture FX and ISS settlement accrual without publishing a settlement mark.
+    #[pyo3(signature=(instrument_id,snapshot_json,clean_percent,quantity,*,board))]
+    fn bond_fx_valuation_nanos(
+        &self,
+        instrument_id: InstrumentId,
+        snapshot_json: &str,
+        clean_percent: Decimal,
+        quantity: Decimal,
+        board: &PyMoexBondBoard,
+    ) -> PyResult<(i128, i128, i128)> {
+        let snapshot = serde_json::from_str(snapshot_json).map_err(to_pyvalue_err)?;
+        let value = self
+            .universe
+            .bond_fx_valuation(
+                instrument_id,
+                &snapshot,
+                clean_percent,
+                quantity,
+                &board.inner,
+            )
+            .map_err(to_pyvalue_err)?;
+        Ok((
+            value.clean.amount_nanos,
+            value.accrued.amount_nanos,
+            value.dirty().map_err(to_pyvalue_err)?.amount_nanos,
+        ))
+    }
+
     /// Reconcile both accrual sources and return a native bond and indicative quote JSON.
     #[pyo3(signature=(instrument_id,snapshot_json,clean_percent,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "tuple[nautilus_trader.model.Bond, str]", imports = ("nautilus_trader.model",)))]

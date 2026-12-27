@@ -1043,6 +1043,33 @@ not a predicted funds transfer time. Terms visible at capture must
 also apply at settlement. For a foreign nominal, supply independently
 published conversion terms through `bond_terms_json`.
 
+For a foreign nominal, the dated calendar may report interest in the
+nominal currency. With a board, the provider accepts that amount only
+if it matches the denominated broker reference and the independent FX
+conversion matches ISS accrued interest exactly. Explicit currency
+tags must agree. The native quote always carries RUB accrued interest.
+
+To value a position at capture FX when the rate expires before settlement,
+use Rust `TBankInstrumentUniverse::bond_fx_valuation` or the Python method
+below. The example uses an indicative clean price and one individual bond.
+
+```python
+instrument_id = InstrumentId.from_str("RU000A10DQA8-TQOB.MOEX")
+provider = await client.moex_instruments(
+    [("bond", instrument_id)],
+    broker_fx_account=account_id,
+    max_fx_age_ns=120_000_000_000,
+)
+snapshot = await client.bond_accrual_snapshot(provider, instrument_id, board=board)
+clean, accrued, dirty = provider.bond_fx_valuation_nanos(
+    instrument_id, snapshot, Decimal("100"), Decimal("1"), board=board
+)
+```
+
+The result uses the ISS settlement day's accrual and returns RUB
+nanounits at the snapshot time. It does not publish a settlement quote
+or extend the rate's validity.
+
 `board.listings` returns the ID, ISIN, type, status, lot, decimal step,
 nominal and accrued amount as separate (amount, currency) pairs and
 the settlement date. Retain the original response, receipt time and

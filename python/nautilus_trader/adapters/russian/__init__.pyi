@@ -806,6 +806,15 @@ class TBankInstrumentProvider:
         *,
         max_close_age_ns: int,
     ) -> tuple[int, int, int]: ...
+    def bond_fx_valuation_nanos(
+        self,
+        instrument_id: model.InstrumentId,
+        snapshot_json: str,
+        clean_percent: decimal.Decimal,
+        quantity: decimal.Decimal,
+        *,
+        board: MoexBondBoard,
+    ) -> tuple[int, int, int]: ...
     def bond_mark(
         self,
         instrument_id: model.InstrumentId,

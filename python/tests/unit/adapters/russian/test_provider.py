@@ -468,6 +468,48 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
     with pytest.raises(ValueError, match="missing published terms"):
         provider.bond_mark(instrument_id, later, Decimal(99), board=tomorrow)
 
+    nominal = json.loads(later)
+    entry = nominal["calendar"]["accruedInterests"][0]
+    entry["value"] = {"units": "2"}
+    with pytest.raises(ValueError, match="missing published terms"):
+        provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99), board=tomorrow)
+
+    def indicative(price="99", quantity="10"):
+        return provider.bond_fx_valuation_nanos(
+            instrument_id,
+            json.dumps(nominal),
+            Decimal(price),
+            Decimal(quantity),
+            board=tomorrow,
+        )
+
+    expected = marked.consideration_nanos(terms, mark_json, Decimal(10))
+    assert indicative() == expected
+
+    for price, quantity in [("0", "10"), ("99.001", "10"), ("99", "-1"), ("99", "0.5")]:
+        with pytest.raises(ValueError, match=r"positive price and quantity|explicit rounding"):
+            indicative(price, quantity)
+
+    entry["nominal"]["currency"] = "rub"
+    with pytest.raises(ValueError, match="nominal mismatch"):
+        indicative()
+    entry["nominal"]["currency"] = "usd"
+    for value in [
+        {"units": "2", "currency": "rub"},
+        {"units": "2", "nano": 1},
+        {"units": "180", "nano": 500_000_000, "currency": "usd"},
+    ]:
+        entry["value"] = value
+        with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
+            indicative()
+    entry["value"] = {"units": "2", "currency": "USD"}
+    assert indicative() == expected
+    entry["date"] = "1970-01-01T00:00:00Z"
+    with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
+        provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99))
+    _, quote = provider.bond_mark(instrument_id, json.dumps(nominal), Decimal(99), board=board)
+    assert marked.consideration_nanos(terms, quote, Decimal(10)) == expected
+
     assert json.loads(mark_json)["trade_at"] == 102
     assert marked.consideration_nanos(terms, mark_json, Decimal(10)) == (
         893_475_000_000_000,
