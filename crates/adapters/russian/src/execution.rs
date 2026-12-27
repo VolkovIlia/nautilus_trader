@@ -3326,7 +3326,7 @@ impl SandboxOrderClient {
                 self.verify_cash_group_scope(cached.instrument_id(), cached.strategy_id())?;
             }
             let eligible = if let Some(submitted) = initial.release_submission() {
-                crate::recovery::verify_cash_release(initial, cached, submitted)?;
+                crate::recovery::verify_retained_release(initial, cached, submitted)?;
                 self.class_terms.is_none()
                     && self.journal.pending() == [target]
                     && crate::recovery::standalone_day_limit(cached)

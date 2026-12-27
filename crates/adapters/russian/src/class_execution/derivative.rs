@@ -486,6 +486,18 @@ impl ClassScope {
                 .journal()
                 .order(request)
                 .context("missing retained derivative order")?;
+            let journal = owner.journal();
+            let intent = journal.submission_intent(request)?;
+            let authorized = if let Some(event) = intent.release_submission() {
+                journal.verify_class_reservation(request)?;
+                crate::recovery::verify_retained_release(intent, cached, event)?;
+                event.strategy_id == cached.strategy_id()
+                    && event.trader_id == cached.trader_id()
+                    && Some(event.account_id) == cached.account_id()
+            } else {
+                journal.derivative_day_owner(order)? == Some(cached.strategy_id())
+                    && intent.retained_event(cached)?.is_some()
+            };
             anyhow::ensure!(
                 order.instrument() == cached.instrument_id()
                     && order.matches_listing(self.listing(cached.instrument_id())?)
@@ -493,12 +505,7 @@ impl ClassScope {
                     && order.native_price() == cached.price().map(|price| price.as_decimal())
                     && Decimal::from(order.native_units(order.lots())?)
                         == cached.quantity().as_decimal()
-                    && owner.journal().derivative_day_owner(order)? == Some(cached.strategy_id())
-                    && owner
-                        .journal()
-                        .submission_intent(request)?
-                        .retained_event(cached)?
-                        .is_some(),
+                    && authorized,
                 "sandbox cancellation requires the original admitted DAY order"
             );
         }

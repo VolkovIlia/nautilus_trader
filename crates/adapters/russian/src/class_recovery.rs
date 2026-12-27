@@ -957,7 +957,7 @@ impl ClassScope {
             );
 
             if self.multiple_contracts() {
-                owner.journal().verify_class_peer(request)?;
+                owner.journal().verify_class_reservation(request)?;
                 let selected = self.select(order.instrument())?;
                 anyhow::ensure!(
                     order.side() == OrderSide::Buy

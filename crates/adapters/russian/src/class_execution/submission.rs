@@ -536,7 +536,11 @@ fn next_order(
 
 // Inspect the original stop both before the emulator consumes the trigger
 // and after the outgoing limit has been verified against the cache.
-pub(super) fn standalone_contract_stop(cache: &Cache, order: &OrderAny) -> bool {
+pub(super) fn standalone_contract_stop(
+    cache: &Cache,
+    order: &OrderAny,
+    mode: DerivativeMode,
+) -> bool {
     use nautilus_model::enums::OrderType;
 
     let [OrderEventAny::Initialized(stop), ..] = order.events_ref() else {
@@ -547,7 +551,11 @@ pub(super) fn standalone_contract_stop(cache: &Cache, order: &OrderAny) -> bool 
         && stop
             .trigger_instrument_id
             .is_none_or(|id| id == order.instrument_id())
-        && stop.time_in_force == TimeInForce::Ioc
+        && match stop.time_in_force {
+            TimeInForce::Ioc => matches!(mode, DerivativeMode::Ioc | DerivativeMode::DayAndIoc),
+            TimeInForce::Day => mode.allows_day(),
+            _ => false,
+        }
         && stop.order_side == OrderSide::Buy
         && stop.order_list_id.is_none()
         && stop.contingency_type.is_none()
@@ -666,13 +674,6 @@ impl ClassExecutionClient {
                 && cmd.order_init.trigger_instrument_id.is_none()
                 && check_waiting(&cache, self.id, cmd).is_ok();
 
-        if mode == DerivativeMode::Day {
-            anyhow::ensure!(
-                independent || list,
-                "sandbox DAY requires an independent unlinked purchase"
-            );
-        }
-
         if command.is_err() && independent {
             command_time_left(cmd.ts_init, clock(), self.scope.max_age_ns)?;
             let cmd = Arc::new(cmd.clone());
@@ -733,11 +734,12 @@ impl ClassExecutionClient {
             anyhow::ensure!(
                 !self.scope.multiple_contracts()
                     || release.is_none()
-                    || mode == DerivativeMode::Ioc
-                        && standalone_contract_stop(&cache, &order)
-                        && PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?
-                            == OrderInstruction::LimitIoc,
-                "expected a standalone derivative IOC buy stop"
+                    || standalone_contract_stop(&cache, &order, mode)
+                        && matches!(
+                            PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?,
+                            OrderInstruction::LimitIoc | OrderInstruction::LimitDay
+                        ),
+                "expected a standalone derivative IOC or DAY buy stop"
             );
 
             if release.is_none() {
@@ -756,6 +758,14 @@ impl ClassExecutionClient {
             );
             (release, entry, submission_time(cmd, &order, release)?)
         };
+
+        if mode == DerivativeMode::Day {
+            anyhow::ensure!(
+                independent || list || release_id.is_some(),
+                "sandbox DAY requires an independent unlinked purchase"
+            );
+        }
+
         let bond_accrued = if selected.verified.manifest.family == InstrumentFamily::Bond {
             Some(self.with_bond_terms(
                 cmd.instrument_id,
@@ -3396,9 +3406,14 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(DerivativeMode::Ioc, TimeInForce::Ioc)]
+    #[case(DerivativeMode::DayAndIoc, TimeInForce::Ioc)]
+    #[case(DerivativeMode::Day, TimeInForce::Day)]
+    #[case(DerivativeMode::DayAndIoc, TimeInForce::Day)]
     fn contract_stop_uses_selected_window_and_profile(
+        #[case] mode: DerivativeMode,
+        #[case] tif: TimeInForce,
         #[values(false, true)] future: bool,
-        #[values(DerivativeMode::Ioc, DerivativeMode::DayAndIoc)] mode: DerivativeMode,
     ) {
         use nautilus_common::{
             messages::execution::TradingCommand,
@@ -3461,7 +3476,7 @@ mod tests {
                 .emulation_trigger(TriggerType::BidAsk)
                 .build()
         };
-        let order = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 1);
+        let order = stop(OrderType::StopLimit, OrderSide::Buy, tif, 2);
         let (mut profile, _, _) = crate::production_risk::tests::setup();
         profile.strategy_id = order.strategy_id();
         let seconds = at.as_u64() / 1_000_000_000;
@@ -3494,12 +3509,16 @@ mod tests {
         let check = adapter.order_release_check().unwrap();
         assert!(check(&cache.borrow(), &order));
         for other in [
-            stop(OrderType::StopLimit, OrderSide::Sell, TimeInForce::Ioc, 1),
-            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Day, 1),
-            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 21),
+            stop(OrderType::StopLimit, OrderSide::Sell, tif, 1),
+            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc, 1),
+            stop(OrderType::StopLimit, OrderSide::Buy, tif, 21),
         ] {
             assert!(!check(&cache.borrow(), &other));
         }
+        let day = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Day, 1);
+        assert_eq!(check(&cache.borrow(), &day), mode.allows_day());
+        let ioc = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 1);
+        assert_eq!(check(&cache.borrow(), &ioc), mode != DerivativeMode::Day);
         let original = Arc::clone(&adapter.scope.listings);
         Arc::make_mut(&mut adapter.scope.listings)[index].source["instrument"]["lastTradeDate"] =
             serde_json::json!("1971-01-01T00:00:00Z");
@@ -3599,7 +3618,7 @@ mod tests {
         dir: &std::path::Path,
         config: &TBankSandboxExecutionConfig,
         adapter: &ClassExecutionClient,
-        cache: &RefCell<Cache>,
+        cache: &Rc<RefCell<Cache>>,
         released: &SubmitOrder,
         policy: &crate::production_risk::ProductionDerivativeRisk,
     ) {
@@ -3612,7 +3631,11 @@ mod tests {
             .borrow()
             .try_order_owned(&released.client_order_id)
             .unwrap();
-        assert!(standalone_contract_stop(&cache.borrow(), &cached));
+        assert!(standalone_contract_stop(
+            &cache.borrow(),
+            &cached,
+            adapter.derivative_mode
+        ));
         let mut wire = released.clone();
         let cause = crate::orders::resolve_local_release(
             &mut wire,
@@ -3640,7 +3663,7 @@ mod tests {
         let event = prepared.initial_submission_event(&wire, adapter.account, Some(cause), at);
         let funding = DerivativeFunding {
             held: 0,
-            projected: 1,
+            projected: 2,
             debit: Decimal::new(90, 9),
             queue_debit: Decimal::new(90, 9),
             remaining: Decimal::new(10, 9),
@@ -3671,7 +3694,7 @@ mod tests {
         let mut wrong = event;
         wrong.causation_id = Some(UUID4::new());
         assert!(
-            crate::recovery::verify_cash_release(
+            crate::recovery::verify_retained_release(
                 reopened.order(wire.command_id).unwrap(),
                 &cached,
                 wrong
@@ -3686,6 +3709,164 @@ mod tests {
             Some(event)
         );
         assert_eq!(event.causation_id, Some(cause));
+
+        if wire.order_init.time_in_force == TimeInForce::Day {
+            let mut config = config.clone();
+            config.reconciliation.journal_path = path;
+            check_working_contract_stop(&config, adapter, cache, reopened, wire.command_id, policy);
+        }
+    }
+
+    fn check_working_contract_stop(
+        config: &TBankSandboxExecutionConfig,
+        adapter: &ClassExecutionClient,
+        cache: &Rc<RefCell<Cache>>,
+        mut journal: OrderJournal,
+        request: UUID4,
+        policy: &crate::production_risk::ProductionDerivativeRisk,
+    ) {
+        use nautilus_execution::engine::ExecutionEngine;
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::orders::{BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus};
+
+        let client = adapter.id;
+        let account = adapter.account;
+        let order = journal.order(request).unwrap();
+        let event = order.release_submission().unwrap();
+        let id = order.client_order_id();
+        let item = adapter.scope.listing(order.instrument()).unwrap();
+        let future = item.manifest.family == InstrumentFamily::Future;
+        let at = event.ts_event.as_u64();
+        let mut obs = BrokerOrderObservation {
+            request_id: request,
+            venue_order_id: "venue-stop".into(),
+            status: BrokerOrderStatus::New,
+            lots_requested: 2,
+            lots_executed: 0,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: (at + 2).into(),
+            order_date: Some((at + 1).into()),
+        };
+        journal.observe(obs.clone()).unwrap();
+        journal.verify_class_reservation(request).unwrap();
+        assert!(journal.verify_class_peer(request).is_err());
+        let report = reports::order_report(account, journal.order(request).unwrap(), &obs).unwrap();
+        verify_class_working_orders(
+            &cache.borrow(),
+            adapter.trader,
+            client,
+            account,
+            &[report],
+            &[],
+            Some(&journal),
+        )
+        .unwrap();
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Released
+        );
+        obs.status = BrokerOrderStatus::Partial;
+        obs.lots_executed = 1;
+        obs.observed_at = (at + 4).into();
+        obs.stages.push(BrokerFillStage {
+            trade_id: "trade-stop".into(),
+            lots: 1,
+            execution_at: (at + 3).into(),
+            price: ExactMoney {
+                currency: Currency::RUB(),
+                amount_nanos: if future {
+                    9_900_000_000_000
+                } else {
+                    99_000_000_000
+                },
+            },
+        });
+        journal.observe(obs.clone()).unwrap();
+        drop(journal);
+
+        let time: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let restarted = ClassExecutionClient::new(
+            client,
+            adapter.trader,
+            CacheView::new(cache.clone()),
+            time.clone(),
+            ClassMode::Sandbox(config),
+        )
+        .unwrap()
+        .with_order_policy(
+            None,
+            Some(policy.clone()),
+            adapter.derivative_mode,
+            true,
+            None,
+        )
+        .unwrap();
+        let owner = Arc::clone(restarted.owner().unwrap());
+        let (reports, facts) = {
+            let owner = owner.try_lock().unwrap();
+            let journal = owner.journal();
+            let reports =
+                [reports::order_report(account, journal.order(request).unwrap(), &obs).unwrap()];
+            let facts = journal
+                .class_execution_facts(request, item, &adapter.scope.book)
+                .unwrap();
+            let verify = |facts: &[ExecutionFillFact]| {
+                verify_class_working_orders(
+                    &cache.borrow(),
+                    adapter.trader,
+                    client,
+                    account,
+                    &reports,
+                    facts,
+                    Some(journal),
+                )
+            };
+            assert!(verify(&[]).is_err());
+            verify(&facts).unwrap();
+            (reports, facts)
+        };
+        let mut engine = ExecutionEngine::new(time, cache.clone(), None);
+        engine.register_client(Box::new(restarted)).unwrap();
+        let mut wrong = reports.clone();
+        wrong[0].venue_order_id = VenueOrderId::from("unknown");
+        assert!(
+            engine
+                .recover_retained_order_acceptance(client, &wrong, &facts)
+                .is_err()
+        );
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Released
+        );
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, &facts)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, facts.clone())
+                .unwrap();
+            let native = cache.borrow().try_order_owned(&id).unwrap();
+            assert_eq!(native.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(native.leaves_qty(), Quantity::from(1));
+            assert_eq!(native.trade_ids().len(), 1);
+            let owner = owner.try_lock().unwrap();
+            adapter
+                .scope
+                .validate_derivative_cancels(&owner, &HashMap::from([(id, native.clone())]))
+                .unwrap();
+            assert!(
+                adapter
+                    .scope
+                    .validate_derivative_cancels(
+                        &owner,
+                        &HashMap::from([(ClientOrderId::from("wrong"), native)])
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[rstest::rstest]

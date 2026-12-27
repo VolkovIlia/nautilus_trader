@@ -288,17 +288,15 @@ impl ClassScope {
                     }
                     _ => false,
                 };
+                let initial = journal.submission_intent(*id)?;
                 anyhow::ensure!(
                     supported
-                        && (journal.submission_intent(*id)?.list_submission().is_none()
+                        && (initial.list_submission().is_none()
                             || journal.derivative_day_owner(order)?.is_some())
-                        && (order.release_submission().is_none()
-                            || order.is_derivative_ioc()
-                                && order.side() == OrderSide::Buy
+                        && (initial.release_submission().is_none()
+                            || pending.len() == 1
                                 && order.matches_listing(item)
-                                && order.reduction.is_none()
-                                && order.short_strategy.is_none()
-                                && journal.requires_derivative_admission(*id)),
+                                && journal.is_profiled_contract_release(order)),
                     "working orders require single-contract recovery"
                 );
             }
@@ -1141,10 +1139,9 @@ fn verify_class_reductions(
         );
 
         let retained = if let Some(event) = intent.release_submission()
-            && intent.is_derivative_ioc()
-            && journal.requires_derivative_admission(request)
+            && journal.is_profiled_contract_release(intent)
         {
-            crate::recovery::verify_cash_release(intent, &order, event)?;
+            crate::recovery::verify_retained_release(intent, &order, event)?;
             Some(event)
         } else {
             intent.retained_event(&order)?
@@ -1243,6 +1240,20 @@ fn verify_class_working_orders(
             if order.status() == OrderStatus::Initialized {
                 let event = crate::recovery::retained_submission(journal, &order, report)?
                     .context("missing class order submission")?;
+                order.apply(OrderEventAny::Submitted(event))?;
+            }
+
+            if order.status() == OrderStatus::Released {
+                journal.verify_class_reservation(request)?;
+                let intent = journal.submission_intent(request)?;
+                let event = intent
+                    .release_submission()
+                    .context("missing working release")?;
+                crate::recovery::verify_retained_release(intent, &order, event)?;
+                anyhow::ensure!(
+                    event.account_id == account && event.trader_id == trader,
+                    "working release ownership mismatch"
+                );
                 order.apply(OrderEventAny::Submitted(event))?;
             }
 
@@ -2130,13 +2141,9 @@ impl ExecutionClient for ClassExecutionClient {
         let contracts = Arc::clone(&self.scope.listings);
         let client = self.id;
         let multiple = self.scope.multiple_contracts();
-        let enabled = self.client.environment() == Environment::Sandbox
-            && !self.submission_disabled()
-            && (!multiple
-                || matches!(
-                    self.derivative_mode,
-                    DerivativeMode::Ioc | DerivativeMode::DayAndIoc
-                ));
+        let mode = self.derivative_mode;
+        let enabled =
+            self.client.environment() == Environment::Sandbox && !self.submission_disabled();
         let account = self.account;
         let trader = self.trader;
         let admission = Arc::downgrade(&self.admission);
@@ -2181,7 +2188,7 @@ impl ExecutionClient for ClassExecutionClient {
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
                 || multiple
-                    && (!submission::standalone_contract_stop(cache, order)
+                    && (!submission::standalone_contract_stop(cache, order, mode)
                         || cache.resolve_oms_type(order.strategy_id(), Some(client))
                             != OmsType::Netting
                         || cache

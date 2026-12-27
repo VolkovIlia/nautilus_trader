@@ -3802,6 +3802,11 @@ impl OrderJournal {
         };
 
         for &id in pending {
+            anyhow::ensure!(
+                order.release_submission().is_none()
+                    && self.submission_intent(id)?.release_submission().is_none(),
+                "released derivative requires exclusive admission"
+            );
             let observed = self
                 .latest(id)
                 .context("missing working derivative observation")?;
@@ -4389,15 +4394,39 @@ impl OrderJournal {
         Ok(())
     }
 
-    pub(crate) fn verify_class_peer(&self, id: UUID4) -> anyhow::Result<()> {
+    pub(crate) fn is_profiled_contract_release(&self, order: &PreparedOrder) -> bool {
+        order.release_submission().is_some()
+            && matches!(
+                order.instruction(),
+                OrderInstruction::LimitIoc | OrderInstruction::LimitDay
+            )
+            && order.side() == OrderSide::Buy
+            && order.reduction.is_none()
+            && order.short_strategy.is_none()
+            && self.requires_derivative_admission(order.request_id())
+    }
+
+    // A released purchase can reserve the account in isolation. It never
+    // authorizes another order, a list continuation or a replacement.
+    pub(crate) fn verify_class_reservation(&self, id: UUID4) -> anyhow::Result<()> {
         let intent = self.order(id).context("missing class peer")?;
         anyhow::ensure!(
             self.production_instrument.is_none()
                 && self.unconfirmed_replacement.is_none()
                 && !self.cancelled_targets.contains(&id)
                 && intent.instruction() == crate::orders::OrderInstruction::LimitDay
-                && intent.release_submission().is_none()
+                && (intent.release_submission().is_none()
+                    || self.pending() == [id] && self.is_profiled_contract_release(intent))
                 && intent.reduction.is_none(),
+            "invalid sandbox DAY reservation"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn verify_class_peer(&self, id: UUID4) -> anyhow::Result<()> {
+        self.verify_class_reservation(id)?;
+        anyhow::ensure!(
+            self.submission_intent(id)?.release_submission().is_none(),
             "class peer is not an independent sandbox DAY limit"
         );
         Ok(())

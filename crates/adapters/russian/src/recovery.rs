@@ -167,7 +167,7 @@ pub(crate) fn verify_retained_cash_submission(
 // A crash can leave the cache immediately before or after OrderSubmitted.
 // Compare the transformed initialization, since later revisions and partial
 // fills can change the working order without changing its original request.
-pub(crate) fn verify_cash_release(
+pub(crate) fn verify_retained_release(
     intent: &crate::orders::PreparedOrder,
     order: &OrderAny,
     submitted: OrderSubmitted,
@@ -176,7 +176,7 @@ pub(crate) fn verify_cash_release(
     let index = events
         .iter()
         .position(|event| matches!(event, OrderEventAny::Released(_)))
-        .context("missing native cash release")?;
+        .context("missing native order release")?;
     let [
         OrderEventAny::Initialized(original),
         ..,
@@ -184,7 +184,7 @@ pub(crate) fn verify_cash_release(
         OrderEventAny::Released(release),
     ] = &events[..=index]
     else {
-        anyhow::bail!("missing native cash trigger history");
+        anyhow::bail!("missing native order trigger history");
     };
     let (kind, tif) = intent.instruction().native_type();
     anyhow::ensure!(
@@ -214,7 +214,7 @@ pub(crate) fn verify_cash_release(
                     && event.strategy_id() == submitted.strategy_id
                     && event.instrument_id() == submitted.instrument_id
             }),
-        "cash release differs from retained intent"
+        "order release differs from retained intent"
     );
     let tail = &events[index + 1..];
     anyhow::ensure!(
@@ -230,7 +230,7 @@ pub(crate) fn verify_cash_release(
                     .iter()
                     .any(|e| matches!(e, OrderEventAny::Submitted(_) | OrderEventAny::Released(_)))
         },
-        "native submission does not follow retained cash release"
+        "native submission does not follow retained order release"
     );
     Ok(())
 }
@@ -244,7 +244,7 @@ pub(crate) fn verify_cash_submission(
     account: AccountId,
 ) -> anyhow::Result<()> {
     let event = if let Some(submitted) = intent.release_submission() {
-        verify_cash_release(intent, order, submitted)?;
+        verify_retained_release(intent, order, submitted)?;
         submitted
     } else if let Some(event) = intent.retained_event(order)? {
         event

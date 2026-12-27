@@ -5457,16 +5457,23 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
-With `with_derivative_ioc()` or `with_derivative_day_and_ioc()`, the native
-OrderEmulator can release a standalone sandbox buy stop-limit as an IOC
-limit on the same contract. The client checks that contract's trading
-window, the strategy's current Moscow-day profile and its order limit
-before consuming the trigger. A busy client or an unresolved order holds
-the trigger for another price update. Released orders require exclusive
-admission and never join the queue. The client checks the session and
-funding again before dispatch. Recovery requires the journaled derivative
-risk decision and the original release identity. The multi-contract route
-excludes local sells, DAY stops, targeted reductions and linked exits.
+The native OrderEmulator can release a standalone sandbox buy stop-limit
+on the same contract. Use `with_derivative_day()` for DAY stops,
+`with_derivative_ioc()` for IOC stops or `with_derivative_day_and_ioc()`
+for both. The client checks the selected contract's trading window, the
+strategy's current Moscow-day profile and its order limit before consuming
+the trigger. A busy client or an unresolved order holds the trigger for
+another price update. Released orders require exclusive admission and
+never join the queue. The client checks the session and funding again
+before dispatch.
+
+A released DAY order reserves the account until it closes. Recovery
+checks the recorded risk decision, the transformed limit and the release
+identity before applying a missing submission through ExecutionEngine.
+After a partial fill, only the remaining lots count towards the working
+reservation. Cancellation requires the original strategy, client and
+venue order IDs. The multi-contract route excludes amendments to released
+orders, local sells, covers, targeted reductions and linked exits.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native
