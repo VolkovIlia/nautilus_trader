@@ -500,6 +500,9 @@ pub struct FinancialProjection {
     fx_cash_flows: HashMap<Currency, i128>,
     // Rebuilt from accepted cash receipts during recovery.
     transfers: HashMap<Currency, (i128, UnixNanos)>,
+    // Only cash applied by clearing events. Other realized effects, including
+    // closing fills and fees, must never be reported as clearing payments.
+    posted_margin: HashMap<Currency, (super::PostedVariationMargin, UnixNanos)>,
     rights: HashSet<(InstrumentId, RightKind, UnixNanos, UnixNanos)>,
     receipts: HashMap<String, (FinancialEvent, FinancialReceipt)>,
 }
@@ -663,6 +666,7 @@ impl FinancialProjection {
             corporate_losses: HashMap::new(),
             fx_cash_flows: HashMap::new(),
             transfers: HashMap::new(),
+            posted_margin: HashMap::new(),
             rights: HashSet::new(),
             receipts: HashMap::new(),
         })
@@ -931,6 +935,27 @@ impl FinancialProjection {
                 currency: *currency,
                 amount_nanos: *amount_nanos,
             })
+    }
+
+    /// Return the cumulative clearing payments for a calculated wallet.
+    /// No amount is inferred from trade prices or changes to collateral.
+    ///
+    /// # Errors
+    /// Returns an error if the wallet is missing, broker owned or contains unpublished clearing.
+    pub fn posted_variation_margin(
+        &self,
+        currency: Currency,
+        at: UnixNanos,
+    ) -> anyhow::Result<super::PostedVariationMargin> {
+        anyhow::ensure!(
+            self.authority == CashAuthority::Calculated && self.balances.contains_key(&currency),
+            "expected calculated clearing wallet"
+        );
+        let Some((statement, published)) = self.posted_margin.get(&currency) else {
+            return Ok(super::PostedVariationMargin::default());
+        };
+        anyhow::ensure!(*published <= at, "unpublished variation margin");
+        Ok(statement.clone())
     }
 
     /// Signed external capital since opening for a single reporting currency.
@@ -3203,6 +3228,26 @@ impl FinancialProjection {
             transfer = Some((money.currency, (total, published.max(event.available_at))));
         }
 
+        let mut clearing = None;
+
+        if self.authority == CashAuthority::Calculated
+            && let FinancialAction::Clearing { instrument, .. } = &event.action
+        {
+            let [payment] = changes.as_slice() else {
+                anyhow::bail!("invalid clearing effects");
+            };
+            let (mut statement, published) = self
+                .posted_margin
+                .get(&payment.currency)
+                .cloned()
+                .unwrap_or_default();
+            statement.record(Some(*instrument), payment.amount_nanos)?;
+            clearing = Some((
+                payment.currency,
+                (statement, published.max(event.available_at)),
+            ));
+        }
+
         // Commit only after all fallible domain checks. No external I/O is performed.
         for (id, state) in replacements {
             self.positions.insert(id, state);
@@ -3260,6 +3305,7 @@ impl FinancialProjection {
         if let Some((currency, loss)) = corporate_loss {
             self.corporate_losses.insert(currency, loss);
         }
+        self.posted_margin.extend(clearing);
         self.transfers.extend(transfer);
         self.fx_cash_flows.extend(fx_staged);
         self.balances.extend(staged);
@@ -4875,6 +4921,10 @@ mod tests {
             p.apply(&book, clear).unwrap().calculated_effects,
             vec![money(rub(), 100_000_000_000)]
         );
+        assert!(p.posted_variation_margin(rub(), 2.into()).is_err());
+        let statement = p.posted_variation_margin(rub(), 3.into()).unwrap();
+        assert_eq!(statement.amount_nanos(Some(id())), Some(100_000_000_000));
+        assert_eq!(statement.amount_nanos(None), Some(100_000_000_000));
         let instruction = TerminalSettlement {
             position_id: "future".into(),
             instrument: id(),
@@ -4930,6 +4980,29 @@ mod tests {
         );
         assert_eq!(p.position("future").unwrap().quantity(), Decimal::ZERO);
         assert_eq!(p.apply(&book, terminal).unwrap(), receipt);
+        assert_eq!(
+            p.posted_variation_margin(rub(), 4.into()).unwrap(),
+            statement
+        );
+        assert_eq!(
+            p.posted_variation_margin(usd(), 4.into())
+                .unwrap()
+                .amount_nanos(None),
+            Some(0)
+        );
+        let archive = super::super::capture_financial_archive(&p, &book).unwrap();
+        let (restored, _) = super::super::restore_financial_archive(
+            &archive.bytes,
+            &archive.blake3,
+            &scope(),
+            CashAuthority::Calculated,
+            archive.revision,
+        )
+        .unwrap();
+        assert_eq!(
+            restored.posted_variation_margin(rub(), 4.into()).unwrap(),
+            statement
+        );
     }
 
     #[rstest::rstest]

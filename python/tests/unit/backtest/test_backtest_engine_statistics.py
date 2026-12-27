@@ -27,8 +27,10 @@ from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.backtest import BacktestNode
 from nautilus_trader.backtest import BacktestRunConfig
 from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
 from nautilus_trader.model import Currency
+from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Money
 from nautilus_trader.model import OmsType
 from nautilus_trader.model import Venue
@@ -168,6 +170,10 @@ def test_mixed_cash_flows_change_equity_without_creating_drawdown() -> None:
         assert report["performance"]["max_drawdown"] == 0.0
         assert report["performance"]["annualized_volatility"] == 0.0
         assert engine.get_result().stats_pnls["RUB"]["PnL (total)"] == 0.0
+        account = AccountId("MOEX-001")
+        unknown = InstrumentId.from_str("UNKNOWN.MOEX")
+        assert engine.portfolio.posted_variation_margin(account) == (Currency.from_str("RUB"), 0)
+        assert engine.portfolio.posted_variation_margin(account, unknown) is None
         assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == 0.0
     finally:
         engine.dispose()
@@ -242,6 +248,10 @@ def test_futures_cash_adjustments_preserve_margin_wallet_and_adjust_drawdown() -
         assert report["valuation"]["equity_nanos"] == "997000000000"
         assert report["sampled_drawdown"]["max_drawdown_nanos"] == "3000000000"
         assert engine.get_result().stats_pnls["RUB"]["PnL (total)"] == -3.0
+        account = AccountId("MOEX-001")
+        unknown = InstrumentId.from_str("UNKNOWN.MOEX")
+        assert engine.portfolio.posted_variation_margin(account) == (Currency.from_str("RUB"), 0)
+        assert engine.portfolio.posted_variation_margin(account, unknown) is None
         assert engine.portfolio.statistics().pnls["RUB"]["PnL (total)"] == -3.0
     finally:
         engine.dispose()
@@ -274,3 +284,79 @@ def test_futures_cash_adjustments_preserve_margin_wallet_and_adjust_drawdown() -
             chunk_size=1,
             historical_futures=json.dumps(config),
         )
+
+
+@pytest.mark.parametrize("direction", [-1, 1])
+def test_posted_variation_margin_excludes_closing_fill_and_commissions(direction: int) -> None:
+    """
+    Report only the clearing payment after the position closes.
+    """
+    instrument = "FUT.MOEX"
+
+    terms = {
+        "id": "future",
+        "instrument": instrument,
+        "effective_from": 1,
+        "available_at": 1,
+        "source_sha256": "a" * 64,
+        "money": {
+            "currency": "RUB",
+            "lot_size": "1",
+            "quantity_increment": "1",
+            "price_increment": "1",
+            "quotation": {"Points": {"tick_value": "10"}},
+            "margin": {
+                "initial_buy": "150",
+                "initial_sell": "180",
+                "maintenance_buy": "100",
+                "maintenance_sell": "120",
+            },
+        },
+    }
+
+    contract = {
+        "instrument": instrument,
+        "terms_id": "future",
+        "source_sha256": "b" * 64,
+        "formula": "PriceDifferenceCurrentPointValue",
+    }
+
+    fills = [
+        {
+            **contract,
+            "id": name,
+            "at": at,
+            "available_at": at,
+            "position_id": "position",
+            "delta": str(delta),
+            "price": str(price),
+            "commission": {"currency": "RUB", "amount_nanos": 2_000_000_000},
+        }
+        for name, at, delta, price in [("open", 2, direction, 100), ("close", 5, -direction, 120)]
+    ]
+    mark = {**contract, "source_sha256": "a" * 64, "available_at": 3, "price": "110"}
+
+    config = {
+        "schema": "nautilus-historical-futures-replay/v1",
+        "venue": "MOEX",
+        "dataset": "clearing",
+        "opening_cash_nanos": "1000000000000",
+        "terms": [terms],
+        "fills": fills,
+        "sessions": [{"id": "day", "at": 3, "marks": [mark]}],
+    }
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_futures_replay_json(json.dumps(config))
+        engine.run(start=1, end=6)
+        account = AccountId("MOEX-001")
+        contract_id = InstrumentId.from_str(instrument)
+        expected = (Currency.from_str("RUB"), direction * 100_000_000_000)
+
+        assert engine.portfolio.posted_variation_margin(account) == expected
+        assert engine.portfolio.posted_variation_margin(account, contract_id) == expected
+        wallet = engine.portfolio.account(account_id=account).last_event.balances[0]
+        assert wallet.total == Money(1_000 + 200 * direction - 4, Currency.from_str("RUB"))
+    finally:
+        engine.dispose()

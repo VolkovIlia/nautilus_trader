@@ -1080,9 +1080,9 @@ impl BacktestEngine {
                 && exchange.borrow().contains_module(&handle),
             "mixed runtime does not belong to this engine"
         );
-        let update = runtime
+        let (update, statement) = runtime
             .module
-            .runtime_recovery_wallet(bytes, digest, revision, at)?;
+            .runtime_recovery_statement(bytes, digest, revision, at)?;
         self.with_queued_callbacks(|engine| {
             let result = (|| -> anyhow::Result<()> {
                 let clocks = engine.collect_all_clocks();
@@ -1102,7 +1102,7 @@ impl BacktestEngine {
                 {
                     let venue = exchange.try_borrow_mut()?;
                     venue.set_clock_time(at);
-                    venue.apply_isolated_futures_wallet(&update)?;
+                    venue.apply_wallet_with_statement(&update, Some(statement))?;
                 }
                 runtime
                     .module
@@ -8147,6 +8147,19 @@ mod tests {
             );
             {
                 let portfolio = engine.kernel.portfolio.borrow();
+                let expected = Some((currency, money(100).amount_nanos));
+                assert_eq!(portfolio.posted_variation_margin(&account, None), expected);
+                assert_eq!(
+                    portfolio.posted_variation_margin(&account, Some(instrument)),
+                    expected
+                );
+                assert_eq!(
+                    portfolio.posted_variation_margin(
+                        &account,
+                        Some(InstrumentId::from("UNKNOWN.MOEX"))
+                    ),
+                    None
+                );
                 let samples = portfolio.snapshots(&account);
                 assert_eq!(samples.len(), 3);
                 assert!(samples[0].is_registration);

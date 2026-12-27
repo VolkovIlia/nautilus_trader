@@ -374,6 +374,19 @@ impl PyPortfolio {
         }
     }
 
+    /// Return currency and signed nanounits of posted variation margin, including
+    /// unallocated payments only when querying the whole account.
+    #[pyo3(name = "posted_variation_margin", signature = (account_id, instrument_id=None))]
+    fn py_posted_variation_margin(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+    ) -> Option<(Currency, i128)> {
+        self.0
+            .borrow()
+            .posted_variation_margin(&account_id, instrument_id)
+    }
+
     #[pyo3(name = "mark_values", signature = (venue=None, account_id=None))]
     fn py_mark_values(
         &self,
@@ -1207,6 +1220,67 @@ mod tests {
                 .unwrap();
             assert!((total - 10.0).abs() < 1e-12);
         });
+    }
+
+    #[rstest]
+    fn test_python_posted_variation_margin_preserves_account_only_cash() {
+        use nautilus_core::Params;
+        use nautilus_model::{financial::PostedVariationMargin, identifiers::InstrumentId};
+
+        let account = AccountId::from("BROKER-003");
+        let currency = Currency::RUB();
+        let id = InstrumentId::from("SRH7.MOEX");
+        let unknown = InstrumentId::from("OTHER.MOEX");
+        let total = Money::from("100 RUB");
+        let wallet = AccountBalance::new(total, Money::zero(currency), total);
+        let mut state = AccountState::new(
+            account,
+            AccountType::Margin,
+            vec![wallet],
+            vec![],
+            true,
+            UUID4::new(),
+            1.into(),
+            1.into(),
+            Some(currency),
+        );
+        let mut statement = PostedVariationMargin::default();
+        statement.record(None, 11).unwrap();
+        statement.record(Some(id), -9).unwrap();
+        state.info = Some(Params::new(
+            [(
+                PostedVariationMargin::KEY.to_owned(),
+                statement.encode(account, currency, state.ts_event),
+            )]
+            .into(),
+        ));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let mut portfolio = Portfolio::new(Rc::<RefCell<VirtualClock>>::clone(&clock), cache, None);
+        portfolio.update_account(&state);
+        assert!(portfolio.posted_variation_margin(&account, None).is_none());
+        clock.borrow_mut().set_time(1.into());
+        state.event_id = UUID4::new();
+        portfolio.update_account(&state);
+        let portfolio = PyPortfolio::from_rc(Rc::new(RefCell::new(portfolio)));
+        assert_eq!(
+            portfolio.py_posted_variation_margin(account, None),
+            Some((currency, 2))
+        );
+        assert_eq!(
+            portfolio.py_posted_variation_margin(account, Some(id)),
+            Some((currency, -9))
+        );
+        assert!(
+            portfolio
+                .py_posted_variation_margin(account, Some(unknown))
+                .is_none()
+        );
+        assert!(
+            portfolio
+                .py_posted_variation_margin(AccountId::from("OTHER-001"), None)
+                .is_none()
+        );
     }
 
     #[rstest]

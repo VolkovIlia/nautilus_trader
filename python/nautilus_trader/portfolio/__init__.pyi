@@ -57,6 +57,9 @@ class Portfolio:
     def bond_mark_values(
         self, account_id: model.AccountId, instrument_id: model.InstrumentId | None = None
     ) -> tuple[model.Money, model.Money] | None: ...
+    def posted_variation_margin(
+        self, account_id: model.AccountId, instrument_id: model.InstrumentId | None = None
+    ) -> tuple[model.Currency, int] | None: ...
     def mark_values(
         self, venue: model.Venue | None = None, account_id: model.AccountId | None = None
     ) -> dict: ...

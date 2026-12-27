@@ -14,7 +14,9 @@ use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::{AccountType, OrderSide},
     events::AccountState,
-    financial::{DatedTerms, QuantityUnit, ReportedBondValuation, TermsBook},
+    financial::{
+        DatedTerms, PostedVariationMargin, QuantityUnit, ReportedBondValuation, TermsBook,
+    },
     identifiers::{AccountId, InstrumentId, VenueOrderId},
     reports::{
         ExecutionFillFact, FillCommission, FillReport, OrderStatusReport,
@@ -347,6 +349,7 @@ pub(crate) struct ClassCut {
     evidence: BTreeMap<String, Value>,
     bond: Option<Value>,
     futures_margin: Option<FuturesMarginObservation>,
+    posted_margin: Option<PostedVariationMargin>,
     opening_info: Option<Params>,
 }
 
@@ -379,6 +382,13 @@ impl ClassCut {
                 && account.get_issuer().as_str() == "TBANK_SANDBOX")
         {
             info.push((ACCOUNT_EVIDENCE.to_owned(), json!(self.evidence)));
+        }
+
+        if let Some(statement) = &self.posted_margin {
+            info.push((
+                PostedVariationMargin::KEY.to_owned(),
+                statement.encode(account, Currency::RUB(), self.at),
+            ));
         }
 
         if let Some(bond) = &self.bond {
@@ -1160,6 +1170,7 @@ impl ClassScope {
             deliveries: BTreeMap::new(),
             evidence: BTreeMap::new(),
             bond: None,
+            posted_margin: None,
             opening_info: None,
             futures_margin: None,
         })
@@ -1771,7 +1782,7 @@ impl ClassScope {
                 deposits,
             })
         });
-        let cut = ClassCut {
+        let mut cut = ClassCut {
             sandbox_contracts: multiple.then_some(totals),
             sandbox_risk,
             production_inventory: None,
@@ -1790,6 +1801,7 @@ impl ClassScope {
             at,
             deliveries,
             evidence,
+            posted_margin: None,
             opening_info: None,
             futures_margin,
         };
@@ -1806,6 +1818,11 @@ impl ClassScope {
             )
             .await?;
             operations.verify_derivative_operations(confirmed)?;
+
+            if self.account_type() == AccountType::Margin {
+                let event = cut.account_state(account, self);
+                cut.posted_margin = Some(Self::verified_margin_statement(&event)?);
+            }
             cut.require_fresh(clock(), self.max_age_ns)?;
         }
 
@@ -1814,6 +1831,17 @@ impl ClassScope {
         }
         owner.retain_class_settlements(settlements)?;
         Ok(cut)
+    }
+
+    fn verified_margin_statement(event: &AccountState) -> anyhow::Result<PostedVariationMargin> {
+        let mut statement = PostedVariationMargin::default();
+        for row in crate::history_recovery::VariationMarginPosting::from_account_state(event)? {
+            statement.record(row.instrument_id, row.amount_nanos)?;
+        }
+        statement
+            .amount_nanos(None)
+            .context("variation margin total overflow")?;
+        Ok(statement)
     }
 
     fn order_reports(
@@ -4639,6 +4667,7 @@ mod tests {
             deliveries: BTreeMap::new(),
             evidence: BTreeMap::from([("operation:credit".to_owned(), credit.clone())]),
             bond: None,
+            posted_margin: None,
             opening_info: None,
             futures_margin: None,
         };

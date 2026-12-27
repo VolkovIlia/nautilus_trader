@@ -47,8 +47,8 @@ use nautilus_model::{
         ExactMoney, FinancialAction, FinancialEvent, FinancialPosition, FinancialProjection,
         FinancialScope, FuturesCashMarginStatus, FuturesClearingSchedule, FuturesClearingSession,
         FuturesOrderIntent, FuturesOrderReservations, FxMarginMark, OptionKind, PositionTreatment,
-        PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead, RightKind, Side,
-        TerminalSettlement, TermsBook, VariationFormula,
+        PostedVariationMargin, PublishedBondQuote, QuantityUnit, QuoteConvention, RecoveryHead,
+        RightKind, Side, TerminalSettlement, TermsBook, VariationFormula,
     },
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Bond, Instrument, InstrumentAny},
@@ -3240,6 +3240,17 @@ impl DatedMixedModule {
         revision: u64,
         at: UnixNanos,
     ) -> anyhow::Result<IsolatedFuturesWalletUpdate> {
+        self.runtime_recovery_statement(bytes, digest, revision, at)
+            .map(|(wallet, _)| wallet)
+    }
+
+    pub(crate) fn runtime_recovery_statement(
+        &self,
+        bytes: &[u8],
+        digest: &str,
+        revision: u64,
+        at: UnixNanos,
+    ) -> anyhow::Result<(IsolatedFuturesWalletUpdate, PostedVariationMargin)> {
         let state = self.state.try_borrow()?;
         anyhow::ensure!(
             !state.opened
@@ -3258,18 +3269,24 @@ impl DatedMixedModule {
             Money::zero(self.opening.currency),
             Money::zero(self.opening.currency),
         ));
-        Ok(IsolatedFuturesWalletUpdate {
-            account: self.account,
-            before_total: native(self.cash(&state.committed)?)?,
-            before_foreign: self.foreign_wallets(&state.committed.projection)?,
-            before_margin: state.committed.native_margin,
-            before_foreign_locked: state.committed.native_foreign_locked.clone(),
-            total: native(total)?,
-            foreign: self.foreign_wallets(&ledger.projection)?,
-            foreign_locked: ledger.native_foreign_locked.clone(),
-            initial,
-            maintenance,
-        })
+        let statement = ledger
+            .projection
+            .posted_variation_margin(self.opening.currency, at)?;
+        Ok((
+            IsolatedFuturesWalletUpdate {
+                account: self.account,
+                before_total: native(self.cash(&state.committed)?)?,
+                before_foreign: self.foreign_wallets(&state.committed.projection)?,
+                before_margin: state.committed.native_margin,
+                before_foreign_locked: state.committed.native_foreign_locked.clone(),
+                total: native(total)?,
+                foreign: self.foreign_wallets(&ledger.projection)?,
+                foreign_locked: ledger.native_foreign_locked.clone(),
+                initial,
+                maintenance,
+            },
+            statement,
+        ))
     }
 
     /// Install a verified runtime package into an isolated fresh module after
@@ -7543,6 +7560,20 @@ impl DatedMixedModule {
     }
 }
 impl SimulationModule for DatedMixedModule {
+    fn pending_variation_margin(
+        &self,
+        at: UnixNanos,
+    ) -> anyhow::Result<Option<PostedVariationMargin>> {
+        let state = self.state.try_borrow()?;
+        let next = state
+            .pending
+            .as_ref()
+            .context("missing staged clearing wallet")?;
+        next.projection
+            .posted_variation_margin(self.opening.currency, at)
+            .map(Some)
+    }
+
     fn mixed_order_instruments(&self) -> Option<Vec<InstrumentId>> {
         self.runtime_cache
             .borrow()
@@ -12335,6 +12366,21 @@ mod tests {
         assert_eq!(
             recovered.projection.balance(currency),
             Some(money(438).amount_nanos)
+        );
+        let margin = |stage: &Ledger, at: u64| {
+            stage
+                .projection
+                .posted_variation_margin(currency, at.into())
+                .unwrap()
+        };
+        assert_eq!(margin(&filled, 3).amount_nanos(Some(instrument)), None);
+        assert_eq!(
+            margin(&cleared, 4).amount_nanos(Some(instrument)),
+            Some(money(-100).amount_nanos)
+        );
+        assert_eq!(
+            margin(&recovered, 5).amount_nanos(None),
+            Some(money(-60).amount_nanos)
         );
         let collateral = recovered
             .orders

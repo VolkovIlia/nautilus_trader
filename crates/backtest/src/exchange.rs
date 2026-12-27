@@ -35,7 +35,7 @@ use nautilus_common::{
     msgbus::{self, MessagingSwitchboard, TypedHandler, switchboard},
 };
 use nautilus_core::{
-    DurationNanos, UUID4, UnixNanos,
+    DurationNanos, Params, UUID4, UnixNanos,
     correctness::{CorrectnessResultExt, FAILED, check_equal},
 };
 use nautilus_execution::{
@@ -71,6 +71,7 @@ use nautilus_model::{
         AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
         PositionEvent,
     },
+    financial::PostedVariationMargin,
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::{FuturesContract, Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -1054,6 +1055,18 @@ impl SimulatedExchange {
         &self,
         update: &IsolatedFuturesWalletUpdate,
     ) -> anyhow::Result<()> {
+        let [module] = self.modules.as_slice() else {
+            anyhow::bail!("isolated futures wallet requires one module");
+        };
+        let statement = module.pending_variation_margin(self.clock.borrow().timestamp_ns())?;
+        self.apply_wallet_with_statement(update, statement)
+    }
+
+    pub(crate) fn apply_wallet_with_statement(
+        &self,
+        update: &IsolatedFuturesWalletUpdate,
+        statement: Option<PostedVariationMargin>,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.frozen_account
                 && self.modules.len() == 1
@@ -1209,13 +1222,17 @@ impl SimulatedExchange {
             .collect();
         let mut balances = vec![balance];
         balances.extend(after_foreign.iter().copied());
-        exec_client.generate_account_state(
-            balances,
-            margins,
-            true,
-            self.clock.borrow().timestamp_ns(),
-            None,
-        )?;
+        let at = self.clock.borrow().timestamp_ns();
+        let info = statement.map(|payments| {
+            Params::new(
+                [(
+                    PostedVariationMargin::KEY.to_owned(),
+                    payments.encode(update.account, currency, at),
+                )]
+                .into(),
+            )
+        });
+        exec_client.generate_account_state(balances, margins, true, at, info)?;
         // generate_account_state dispatches through Portfolio; verify that the
         // cache actually accepted it before acknowledging the financial journal.
         verify(update.total, &after_foreign, next_margin)

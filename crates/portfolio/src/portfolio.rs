@@ -50,7 +50,7 @@ use nautilus_model::{
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     financial::{
         CashAuthority, CashReason, FinancialAction, FinancialEvent, FinancialProjection,
-        FuturesOrderReservations, ReportedBondIncome, ReportedBondValuation,
+        FuturesOrderReservations, PostedVariationMargin, ReportedBondIncome, ReportedBondValuation,
         ReportedDividendIncome, TermsBook,
     },
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
@@ -1927,6 +1927,28 @@ impl Portfolio {
     #[must_use]
     pub fn bond_mark_values(&self, account_id: &AccountId) -> Option<(Money, Money)> {
         self.bond_marks(*account_id, None)
+    }
+
+    /// Return signed clearing payments already included in the wallet, in
+    /// billionths of the returned currency. Without an instrument the total
+    /// includes unallocated postings. Contract queries exclude unallocated cash.
+    /// Missing statements or unknown attribution return no amount.
+    #[must_use]
+    pub fn posted_variation_margin(
+        &self,
+        account_id: &AccountId,
+        instrument_id: Option<InstrumentId>,
+    ) -> Option<(Currency, i128)> {
+        let cache = self.cache.borrow();
+        let account = cache.account(account_id)?;
+        let event = account.events_ref().last()?;
+
+        if event.account_id != *account_id || account.id() != *account_id {
+            return None;
+        }
+        let (currency, statement) =
+            PostedVariationMargin::resolve(event, self.clock.borrow().timestamp_ns())?;
+        Some((currency, statement.amount_nanos(instrument_id)?))
     }
 
     /// Return clean value and accrued interest for one issue in a complete account mark.

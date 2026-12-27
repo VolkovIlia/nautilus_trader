@@ -6685,6 +6685,16 @@ operation history, order stages, holdings, collateral and RUB balance.
 The original fill observation times survive these updates. New trades,
 backdated corrections and unexplained cash changes block reconciliation.
 
+In dated futures and mixed replay and on reconciled T-Bank futures accounts,
+call Rust `Portfolio::posted_variation_margin(&account_id, instrument_id)` or
+Python `portfolio.posted_variation_margin(account_id, instrument_id=None)`.
+The result contains the currency and signed nanounits of clearing payments
+already included in the wallet. Do not add them to PnL. The account total
+includes unallocated cash. A contract query returns only explicitly attributed
+payments. A complete empty statement gives an account total of zero.
+Missing evidence or an instrument without attributed payments returns `None`.
+Replay counts clearing events and excludes trading fees and closing fills.
+
 For a reconciled futures account in either environment, use
 `VariationMarginPosting::from_account_state(&event)` in Rust or
 `TBankVariationMarginPosting.from_account_state(event)` in Python.

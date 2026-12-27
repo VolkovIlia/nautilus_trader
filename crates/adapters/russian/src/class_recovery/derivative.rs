@@ -404,6 +404,18 @@ impl ClassCut {
             info.insert(ACCOUNT_EVIDENCE.to_owned(), json!(evidence).into());
             state.info = Some(Params::from_shared(info));
         }
+
+        if state.account_type == AccountType::Margin {
+            let statement = ClassScope::verified_margin_statement(&state)?;
+            let mut info = state.info.as_ref().map_or_default(Params::to_shared_map);
+            info.insert(
+                PostedVariationMargin::KEY.to_owned(),
+                statement
+                    .encode(account, Currency::RUB(), state.ts_event)
+                    .into(),
+            );
+            state.info = Some(Params::from_shared(info));
+        }
         self.evidence.clone_from(evidence);
         self.opening_info = state.info;
         self.opening = opening;
@@ -1020,6 +1032,7 @@ impl ClassScope {
         let cut = ClassCut {
             sandbox_contracts: None,
             sandbox_risk: None,
+            posted_margin: None,
             opening_info: None,
             futures_margin: audit.inventory.futures_margin.clone(),
             production_inventory: Some(Box::new(audit.inventory)),
@@ -1532,6 +1545,14 @@ mod tests {
                 history_recovery::VariationMarginPosting::from_account_state(&state).unwrap(),
                 history.variation_margin_postings().unwrap()
             );
+            let (currency, statement) =
+                PostedVariationMargin::resolve(&state, state.ts_event).unwrap();
+            assert_eq!(currency, Currency::RUB());
+            assert_eq!(
+                statement.amount_nanos(Some(scope.instrument())),
+                Some(1_000_000_000)
+            );
+            assert_eq!(statement.amount_nanos(None), Some(1_000_000_000));
             cut.evidence.clear();
             assert!(cut.verify_evidence(&state).is_err());
         }

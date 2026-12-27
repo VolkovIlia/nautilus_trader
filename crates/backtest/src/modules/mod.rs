@@ -45,6 +45,7 @@ use nautilus_core::UnixNanos;
 use nautilus_execution::matching_engine::OrderMatchingEngine;
 use nautilus_model::{
     data::Data,
+    financial::PostedVariationMargin,
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::InstrumentAny,
     types::{Currency, Money},
@@ -90,6 +91,13 @@ impl SimulationModuleAny {
 }
 
 impl SimulationModule for SimulationModuleAny {
+    fn pending_variation_margin(
+        &self,
+        at: UnixNanos,
+    ) -> anyhow::Result<Option<PostedVariationMargin>> {
+        self.module().pending_variation_margin(at)
+    }
+
     fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         self.module().cash_event_ids()
     }
@@ -168,6 +176,13 @@ impl Debug for SimulationModuleHandle {
 }
 
 impl SimulationModule for SimulationModuleHandle {
+    fn pending_variation_margin(
+        &self,
+        at: UnixNanos,
+    ) -> anyhow::Result<Option<PostedVariationMargin>> {
+        self.0.pending_variation_margin(at)
+    }
+
     fn cash_event_ids(&self) -> Box<dyn Iterator<Item = &str> + '_> {
         self.0.cash_event_ids()
     }
@@ -353,6 +368,17 @@ pub enum AccountAdjustmentOutcome {
 /// Modules use interior mutability (`Cell`/`RefCell`) for state since they
 /// are stored inside `SimulatedExchange` and invoked through shared references.
 pub trait SimulationModule {
+    /// Return the cumulative clearing statement for the pending wallet.
+    ///
+    /// # Errors
+    /// Returns an error if the statement is not available at the wallet timestamp.
+    fn pending_variation_margin(
+        &self,
+        _at: UnixNanos,
+    ) -> anyhow::Result<Option<PostedVariationMargin>> {
+        Ok(None)
+    }
+
     /// Optional dedicated mixed financial replay report.
     fn mixed_run_report(&self) -> Option<dated_mixed::MixedRunReport> {
         None
