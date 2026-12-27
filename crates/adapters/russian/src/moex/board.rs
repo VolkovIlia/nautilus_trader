@@ -39,6 +39,20 @@ pub struct IssShareBoard {
     sha256: String,
 }
 
+pub(super) fn exact_number(value: &serde_json::Value) -> anyhow::Result<Decimal> {
+    let text = value
+        .as_number()
+        .context("missing ISS numeric field")?
+        .to_string();
+
+    if let Some((base, _)) = text.split_once(['e', 'E']) {
+        // Reject an overprecise mantissa before parsing the exponent.
+        Decimal::from_str_exact(base)?;
+        return Ok(Decimal::from_scientific(&text)?);
+    }
+    Ok(Decimal::from_str_exact(&text)?)
+}
+
 fn validate(board: &str, types: &[String], statuses: &[String]) -> anyhow::Result<()> {
     segment(board)?;
 
@@ -102,17 +116,7 @@ impl IssShareBoard {
                 continue;
             }
             let lot = row[4].as_u64().context("invalid ISS lot")?;
-            let text = row[5]
-                .as_number()
-                .context("missing ISS price step")?
-                .to_string();
-            let tick = if let Some((base, _)) = text.split_once(['e', 'E']) {
-                // Reject an overprecise mantissa before parsing the exponent.
-                Decimal::from_str_exact(base)?;
-                Decimal::from_scientific(&text)?
-            } else {
-                Decimal::from_str_exact(&text)?
-            };
+            let tick = exact_number(&row[5])?;
             anyhow::ensure!(lot > 0 && tick > Decimal::ZERO, "invalid ISS share grid");
             listings.push(ShareListing {
                 id,

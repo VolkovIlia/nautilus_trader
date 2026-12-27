@@ -25,6 +25,7 @@ __all__ = [
     "TBANK",
     "TBANK_CLIENT_ID",
     "TBANK_VENUE",
+    "MoexBondBoard",
     "MoexCandleHistory",
     "MoexDataClientConfig",
     "MoexDataClientFactory",

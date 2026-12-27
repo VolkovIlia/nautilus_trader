@@ -1015,6 +1015,43 @@ RU000A0ZYWZ2, the corresponding values were 2.51 USD per bond and
 251 labeled RUB per 100-bond lot. The provider does not import these
 estimates as settlement-currency accrued interest.
 
+For a settlement-date mark, discover the bond board through ISS and
+pass the same board to the broker snapshot and the provider. This
+example selects a known issue and uses a hypothetical clean price.
+
+```python
+from decimal import Decimal
+from nautilus_trader.model import InstrumentId
+
+board = await MoexHistoryClient().bond_board("TQOB")
+instrument_id = InstrumentId.from_str("SU26243RMFS4-TQOB.MOEX")
+provider = await client.moex_board_bonds(board, [instrument_id])
+snapshot = await client.bond_accrual_snapshot(provider, instrument_id, board=board)
+bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"), board=board)
+amounts = bond.consideration_nanos(provider.bond_terms_json, quote_json, bond.lot_size)
+```
+
+Rust exposes `MoexIssClient::bond_board`, `TBankClient::moex_board_bonds`,
+`TBankClient::bond_settlement_snapshot` and
+`TBankInstrumentUniverse::bond_settlement_mark`. The selection checks
+identity, ISIN, lot, percentage tick, current nominal, denomination,
+settlement currency and accrued amount per bond. The broker calendar
+must confirm the ISS settlement date, outstanding nominal and accrued
+amount. The quotation uses the start of the Moscow settlement day
+or the capture time if later. This represents a date for valuation,
+not a predicted funds transfer time. Terms visible at capture must
+also apply at settlement. For a foreign nominal, supply independently
+published conversion terms through `bond_terms_json`.
+
+`board.listings` returns the ID, ISIN, type, status, lot, decimal step,
+nominal and accrued amount as separate (amount, currency) pairs and
+the settlement date. Retain the original response, receipt time and
+digest alongside the broker snapshot. Use `MoexBondBoard.from_response`
+to decode trusted ISS responses with columns `SECID`, `BOARDID`, `ISIN`,
+`SECTYPE`, `LOTSIZE`, `MINSTEP`, `STATUS`, `FACEVALUE`, `FACEUNIT`,
+`ACCRUEDINT`, `SETTLEDATE` and `CURRENCYID` in order. ISS currency
+code `SUR` maps to RUB. Listing status does not authorize an order.
+
 For a current indicative mark, provide a clean price in percent. The
 example uses a hypothetical par price. Save the original snapshot, terms
 and listing together for authenticated replay.

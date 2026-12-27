@@ -14,6 +14,7 @@ __all__ = [
     "TBANK",
     "TBANK_CLIENT_ID",
     "TBANK_VENUE",
+    "MoexBondBoard",
     "MoexCandleHistory",
     "MoexDataClientConfig",
     "MoexDataClientFactory",
@@ -55,6 +56,21 @@ MOEX_ISS_CLIENT_ID: model.ClientId
 TBANK: str
 TBANK_CLIENT_ID: model.ClientId
 TBANK_VENUE: model.Venue
+
+@typing.final
+class MoexBondBoard:
+    @property
+    def listings(
+        self,
+    ) -> list[
+        tuple[model.InstrumentId, str, str, str, int, str, tuple[str, str], tuple[str, str], str]
+    ]: ...
+    @property
+    def received_ns(self) -> int: ...
+    @property
+    def source_sha256(self) -> str: ...
+    @staticmethod
+    def from_response(response: bytes, received_ns: int, board: str) -> MoexBondBoard: ...
 
 @typing.final
 class MoexCandleHistory:
@@ -121,6 +137,7 @@ class MoexDataClientFactory:
 @typing.final
 class MoexHistoryClient:
     def __new__(cls, timeout_secs: int = 30) -> MoexHistoryClient: ...
+    def bond_board(self, board: str) -> typing.Awaitable[MoexBondBoard]: ...
     def share_board(
         self, board: str, security_types: typing.Sequence[str], statuses: typing.Sequence[str]
     ) -> typing.Awaitable[MoexShareBoard]: ...
@@ -567,8 +584,19 @@ class TBankHistoryClient:
         *,
         max_book_age_ns: int | None = None,
     ) -> typing.Awaitable[model.OrderBookDepth]: ...
+    def moex_board_bonds(
+        self,
+        board: MoexBondBoard,
+        instrument_ids: typing.Sequence[model.InstrumentId],
+        *,
+        bond_terms_json: str | None = None,
+    ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def bond_accrual_snapshot(
-        self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
+        self,
+        provider: TBankInstrumentProvider,
+        instrument_id: model.InstrumentId,
+        *,
+        board: MoexBondBoard | None = None,
     ) -> typing.Awaitable[str]: ...
     def archived_derivative_fill_reports(
         self,
@@ -768,7 +796,12 @@ class TBankInstrumentProvider:
         max_close_age_ns: int,
     ) -> tuple[int, int, int]: ...
     def bond_mark(
-        self, instrument_id: model.InstrumentId, snapshot_json: str, clean_percent: decimal.Decimal
+        self,
+        instrument_id: model.InstrumentId,
+        snapshot_json: str,
+        clean_percent: decimal.Decimal,
+        *,
+        board: MoexBondBoard | None = None,
     ) -> tuple[model.Bond, str]: ...
     def load_reference(
         self, instrument_id: model.InstrumentId, source_json: str, observed_at_ns: int

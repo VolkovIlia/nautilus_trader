@@ -33,6 +33,7 @@ from pathlib import Path
 import pytest
 
 from nautilus_trader.adapters.russian import TBANK_CLIENT_ID
+from nautilus_trader.adapters.russian import MoexBondBoard
 from nautilus_trader.adapters.russian import RussianBarMapping
 from nautilus_trader.adapters.russian import TBankCandleHistory
 from nautilus_trader.adapters.russian import TBankCashTransferPosting
@@ -127,6 +128,21 @@ from nautilus_trader.persistence import ParquetDataCatalog
 from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
+
+BOND_COLUMNS = [
+    "SECID",
+    "BOARDID",
+    "ISIN",
+    "SECTYPE",
+    "LOTSIZE",
+    "MINSTEP",
+    "STATUS",
+    "FACEVALUE",
+    "FACEUNIT",
+    "ACCRUEDINT",
+    "SETTLEDATE",
+    "CURRENCYID",
+]
 
 SHARE = {
     "ticker": "SBER",
@@ -298,6 +314,59 @@ def test_bond_fx_refresh_requires_broker_observations_and_a_bounded_window() -> 
     assert provider.snapshot_json() == saved
 
 
+@pytest.mark.asyncio
+async def test_bond_board_preserves_denomination_and_requires_a_known_settlement_day() -> None:
+    """
+    Distinguish the quote currency from the nominal and reject incomplete board data.
+    """
+    row = [
+        "TEST",
+        "TQCB",
+        "RU0009029540",
+        "8",
+        10,
+        0.00001,
+        "A",
+        999.25,
+        "USD",
+        12.34,
+        "1970-01-02",
+        "SUR",
+    ]
+
+    def decode(rows):
+        data = json.dumps({"securities": {"columns": BOND_COLUMNS, "data": rows}}).encode()
+        return MoexBondBoard.from_response(data, 10, "TQCB")
+
+    board = decode([row])
+    item = InstrumentId.from_str("TEST-TQCB.MOEX")
+    assert board.received_ns == 10
+    assert len(board.source_sha256) == 64
+    assert board.listings == [
+        (
+            item,
+            "RU0009029540",
+            "8",
+            "A",
+            10,
+            "0.00001",
+            ("999.25", "USD"),
+            ("12.34", "RUB"),
+            "1970-01-02",
+        ),
+    ]
+    with pytest.raises(ValueError, match="duplicate ISS bond"):
+        decode([row, row])
+    with pytest.raises(ValueError, match="row width"):
+        decode([row[:-1]])
+    with pytest.raises(ValueError, match="missing ISS numeric field"):
+        decode([[*row[:9], None, *row[10:]]])
+    with pytest.raises(ValueError, match="invalid ISS bond terms"):
+        decode([[*row[:7], 0, *row[8:]]])
+    with pytest.raises(RuntimeError, match="expired ISS settlement date"):
+        await TBankHistoryClient("sandbox", "test-token").moex_board_bonds(board, [item])
+
+
 def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> None:
     """
     Reject stale FX, future accruals and requests before catalog observation.
@@ -384,6 +453,16 @@ def test_foreign_bond_terms_and_accrued_interest_use_independent_clocks() -> Non
     }
 
     marked, mark_json = provider.bond_mark(instrument_id, json.dumps(snapshot), Decimal(99))
+    ref = ["TEST", "TQCB", row["isin"], "8", 10, 0.01, "A", 1000, "USD", 180.5, "1970-01-01", "SUR"]
+    raw = json.dumps({"securities": {"columns": BOND_COLUMNS, "data": [ref]}}).encode()
+    board = MoexBondBoard.from_response(raw, 99, "TQCB")
+    _, settled = provider.bond_mark(instrument_id, json.dumps(snapshot), Decimal(99), board=board)
+    assert json.loads(settled)["settlement_at"] == 102
+    tomorrow = MoexBondBoard.from_response(raw.replace(b"1970-01-01", b"1970-01-02"), 99, "TQCB")
+    later = json.dumps(snapshot).replace('"date": "1970-01-01', '"date": "1970-01-02')
+    with pytest.raises(ValueError, match="missing published terms"):
+        provider.bond_mark(instrument_id, later, Decimal(99), board=tomorrow)
+
     assert json.loads(mark_json)["trade_at"] == 102
     assert marked.consideration_nanos(terms, mark_json, Decimal(10)) == (
         893_475_000_000_000,

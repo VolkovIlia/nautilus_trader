@@ -290,6 +290,16 @@ impl PyMoexHistoryClient {
         })
     }
 
+    /// Discover bond references and settlement dates on one ISS board.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexBondBoard]", imports = ("typing",)))]
+    fn bond_board<'py>(&self, py: Python<'py>, board: String) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client.bond_board(&board).await.map_err(to_pyruntime_err)?;
+            Ok(PyMoexBondBoard { inner })
+        })
+    }
+
     /// Discover a stock shares board using explicit ISS security types and statuses.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[MoexShareBoard]", imports = ("typing",)))]
     fn share_board<'py>(
@@ -436,6 +446,77 @@ impl PyMoexHistoryClient {
                 })
                 .collect::<Vec<_>>())
         })
+    }
+}
+
+type PyBondListing = (
+    InstrumentId,
+    String,
+    String,
+    String,
+    u64,
+    String,
+    (String, String),
+    (String, String),
+    String,
+);
+
+/// Current ISS bond references with exact per-bond amounts and settlement dates.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "MoexBondBoard",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+struct PyMoexBondBoard {
+    inner: crate::moex::IssBondBoard,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyMoexBondBoard {
+    /// Decode a trusted board response using its original receipt timestamp.
+    #[staticmethod]
+    fn from_response(
+        #[gen_stub(override_type(type_repr = "bytes"))] response: &[u8],
+        received_ns: u64,
+        board: &str,
+    ) -> PyResult<Self> {
+        let inner = crate::moex::IssBondBoard::from_response(response, received_ns.into(), board)
+            .map_err(to_pyvalue_err)?;
+        Ok(Self { inner })
+    }
+
+    /// ID, ISIN, type, status, lot, step, nominal and accrued amount pairs, settlement date.
+    #[getter]
+    fn listings(&self) -> Vec<PyBondListing> {
+        self.inner
+            .listings()
+            .iter()
+            .map(|r| {
+                (
+                    r.id,
+                    r.isin.clone(),
+                    r.security_type.clone(),
+                    r.status.clone(),
+                    r.lot,
+                    r.tick.to_string(),
+                    (r.nominal.to_string(), r.nominal_currency.to_string()),
+                    (r.accrued.to_string(), r.currency.to_string()),
+                    r.settlement.to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[getter]
+    fn received_ns(&self) -> u64 {
+        self.inner.received_at().as_u64()
+    }
+
+    #[getter]
+    fn source_sha256(&self) -> &str {
+        self.inner.source_sha256()
     }
 }
 
@@ -1817,20 +1898,57 @@ impl PyTBankHistoryClient {
         })
     }
 
-    /// Capture today's `BondBy` and `GetAccruedInterests` responses for `provider.bond_mark`.
+    /// Verify each requested ISS bond against its broker reference and dated terms.
+    #[pyo3(signature=(board,instrument_ids,*,bond_terms_json=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    fn moex_board_bonds<'py>(
+        &self,
+        py: Python<'py>,
+        board: &PyMoexBondBoard,
+        instrument_ids: Vec<InstrumentId>,
+        bond_terms_json: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let client = self.inner.clone();
+        let selection = board.inner.clone();
+        let terms = bond_terms_json
+            .map(parse_terms)
+            .transpose()?
+            .unwrap_or_default();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_board_bonds(&selection, &instrument_ids, terms)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
+    /// Capture broker accrual for the ISS settlement date or the current Moscow day.
+    #[pyo3(signature=(provider,instrument_id,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[str]", imports = ("typing",)))]
     fn bond_accrual_snapshot<'py>(
         &self,
         py: Python<'py>,
         provider: PyTBankInstrumentProvider,
         instrument_id: InstrumentId,
+        board: Option<&PyMoexBondBoard>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.inner.clone();
+        let board = board.map(|b| b.inner.clone());
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let snapshot = client
-                .bond_accrual_snapshot(&provider.universe, instrument_id)
-                .await
-                .map_err(to_pyruntime_err)?;
+            let snapshot = match board {
+                Some(board) => {
+                    client
+                        .bond_settlement_snapshot(&provider.universe, instrument_id, &board)
+                        .await
+                }
+                None => {
+                    client
+                        .bond_accrual_snapshot(&provider.universe, instrument_id)
+                        .await
+                }
+            }
+            .map_err(to_pyruntime_err)?;
             serde_json::to_string(&snapshot).map_err(to_pyvalue_err)
         })
     }
@@ -2727,18 +2845,28 @@ impl PyTBankInstrumentProvider {
     }
 
     /// Reconcile both accrual sources and return a native bond and indicative quote JSON.
+    #[pyo3(signature=(instrument_id,snapshot_json,clean_percent,*,board=None))]
     #[gen_stub(override_return_type(type_repr = "tuple[nautilus_trader.model.Bond, str]", imports = ("nautilus_trader.model",)))]
     fn bond_mark(
         &self,
         instrument_id: InstrumentId,
         snapshot_json: &str,
         clean_percent: Decimal,
+        board: Option<&PyMoexBondBoard>,
     ) -> PyResult<(Bond, String)> {
         let snapshot = serde_json::from_str(snapshot_json).map_err(to_pyvalue_err)?;
-        let (bond, quote) = self
-            .universe
-            .bond_mark(instrument_id, &snapshot, clean_percent)
-            .map_err(to_pyvalue_err)?;
+        let (bond, quote) = match board {
+            Some(board) => self.universe.bond_settlement_mark(
+                instrument_id,
+                &snapshot,
+                clean_percent,
+                &board.inner,
+            ),
+            None => self
+                .universe
+                .bond_mark(instrument_id, &snapshot, clean_percent),
+        }
+        .map_err(to_pyvalue_err)?;
         Ok((bond, serde_json::to_string(&quote).map_err(to_pyvalue_err)?))
     }
 
@@ -6022,6 +6150,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyMoexSecurity>()?;
     m.add_class::<PyMoexHistoryClient>()?;
     m.add_class::<PyMoexShareBoard>()?;
+    m.add_class::<PyMoexBondBoard>()?;
     m.add_class::<PyTBankCandleHistory>()?;
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
