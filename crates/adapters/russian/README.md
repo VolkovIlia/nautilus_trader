@@ -446,6 +446,36 @@ prevent an own-funds preview. Both modes use read-only production endpoints.
 For a bond, enter `price` as a clean percentage of nominal. The preview
 reports the accrued interest separately in RUB.
 
+For an indicative price in either sandbox or production use
+`TBankHistoryClient.cash_order_price`. In Rust use `TBankClient::cash_order_price`
+with `ProductionOrderPreviewRequest` and `OrderFunding::OwnFunds`. Supply a
+RUB price per share or fund unit, or a clean percentage for a bond. The
+quantity is in whole lots. For example, with a provider containing the issue
+and the account for the selected environment:
+
+```python
+from nautilus_trader.model import InstrumentId, OrderSide, Price
+
+quote = await client.cash_order_price(
+    provider,
+    account,
+    InstrumentId.from_str("SU29024RMFS5-TQOB.MOEX"),
+    OrderSide.BUY,
+    2,
+    Price.from_str("100.00"),
+)
+print(quote.principal, quote.accrued_interest, quote.commission)
+print(quote.estimated_cash_movement)
+```
+
+All amounts cover the requested lots. Cash movement is an unsigned debit
+for buys or credit for sells. Accrued interest is absent for shares and
+funds. A bond must have unchanged, explicitly non-indexed RUB principal,
+a finite maturity, no amortization and one security per lot. The broker
+estimate must agree with accrued interest before and after the price request.
+This includes floating coupons. The estimate does not check the session,
+available funds or holdings and cannot authorize an order.
+
 A history audit proves the recorded RUB movements and instrument quantities against
 current broker balances and custody. Production operations include dividends
 and dividend tax alongside deposits, spot executions, their broker fees,

@@ -38,6 +38,7 @@ __all__ = [
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
+    "TBankCashOrderPrice",
     "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",

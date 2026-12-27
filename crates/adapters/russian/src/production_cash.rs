@@ -83,6 +83,17 @@ pub struct ProductionOrderPreviewRequest {
     pub funding: OrderFunding,
 }
 
+/// Indicative RUB amounts for a limit price. This quote carries no funding
+/// limit or trading permission. Cash movement is unsigned on either side.
+#[derive(Debug)]
+pub struct CashOrderPrice {
+    pub lots: i64,
+    pub principal: Money,
+    pub accrued_interest: Option<Money>,
+    pub commission: Money,
+    pub estimated_cash_movement: Money,
+}
+
 /// Broker estimate checked against the selected funding limit.
 #[derive(Debug)]
 pub struct ProductionOrderPreview {
@@ -725,16 +736,20 @@ impl TBankClient {
         funding: OrderFunding,
         max_lots: i64,
     ) -> anyhow::Result<ProductionOrderPreview> {
+        let quoted = self.cash_price_response(order).await?;
+        verify_estimate(order, quoted, funding, max_lots)
+    }
+
+    pub(crate) async fn cash_price_response(&self, order: &PreparedOrder) -> anyhow::Result<Value> {
         let (service, method) = match self.environment() {
             Environment::Sandbox => ("SandboxService", "GetSandboxOrderPrice"),
             Environment::Production => ("OrdersService", "GetOrderPrice"),
         };
         let body = order.request_body()?;
-        let quoted = self.post(service, method, json!({
+        self.post(service, method, json!({
             "accountId": order.account(), "instrumentId": order.uid(),
             "price": order.cash_limit()?, "direction": body["direction"], "quantity": order.lots().to_string(),
-        })).await?;
-        verify_estimate(order, quoted, funding, max_lots)
+        })).await
     }
 
     async fn verify_production_cash_instruments(
@@ -946,6 +961,22 @@ fn verify_estimate(
     funding: OrderFunding,
     max_lots: i64,
 ) -> anyhow::Result<ProductionOrderPreview> {
+    let price = verify_cash_price(order, response)?;
+    Ok(ProductionOrderPreview {
+        lots: price.lots,
+        funding,
+        max_lots,
+        principal: price.principal,
+        accrued_interest: price.accrued_interest,
+        commission: price.commission,
+        estimated_cash_movement: price.estimated_cash_movement,
+    })
+}
+
+pub(crate) fn verify_cash_price(
+    order: &PreparedOrder,
+    response: Value,
+) -> anyhow::Result<CashOrderPrice> {
     let estimate: Estimate = serde_json::from_value(response)?;
     let principal = estimate.initial_order_amount.exact()?;
     let commission = estimate.executed_commission.exact()?;
@@ -978,9 +1009,9 @@ fn verify_estimate(
             value.currency == rub && value.amount_nanos >= 0,
             "invalid estimated bond accrued interest"
         );
-        accrued = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?
-            .checked_mul(Decimal::from(order.lots()))
-            .context("estimated accrued interest overflow")?;
+        // Both order price endpoints return interest for the entire request.
+        // Only the instrument reference expresses it per security.
+        accrued = Decimal::try_from_i128_with_scale(value.amount_nanos, 9)?;
     }
     anyhow::ensure!(
         integer(&estimate.lots_requested)? == order.lots()
@@ -1001,10 +1032,8 @@ fn verify_estimate(
         calculated_total == Some(estimated_total),
         "production order estimate disagrees with fees"
     );
-    Ok(ProductionOrderPreview {
+    Ok(CashOrderPrice {
         lots: order.lots(),
-        funding,
-        max_lots,
         principal: Money::from_decimal_exact(principal_amount, rub)?,
         accrued_interest: order
             .production_bond_nominal()
@@ -1193,7 +1222,7 @@ mod tests {
         let preview = verify_estimate(&order, json!({
             "lotsRequested":"3", "initialOrderAmount":money("1498",620_000_000),
             "executedCommission":money("1",500_000_000), "totalOrderAmount":money("1507",110_000_000),
-            "extraBond":{"aciValue":money("2",330_000_000)}
+            "extraBond":{"aciValue":money("6",990_000_000)}
         }), OrderFunding::OwnFunds, 3).unwrap();
         verify_accrued(&bond, &order, &preview).unwrap();
         let mut changed = bond.clone();
@@ -1259,6 +1288,54 @@ mod tests {
         assert_eq!(fills[1].commission.as_decimal(), Decimal::ONE);
         operation["accruedInt"] = money("2", 330_000_000);
         assert!(reconcile(operation).is_err());
+    }
+
+    #[rstest]
+    #[case::buy(OrderSide::Buy, 2, 1990, 47, 480_000_000, 2038)]
+    #[case::sell(OrderSide::Sell, 3, 2985, 71, 220_000_000, 3055)]
+    fn cash_price_uses_whole_order_bond_interest_once(
+        #[case] side: OrderSide,
+        #[case] lots: i64,
+        #[case] principal: i64,
+        #[case] interest: i64,
+        #[case] nano: i32,
+        #[case] total: i64,
+    ) {
+        let (bond, terms) = crate::orders::tests::bond_fixture();
+        let order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("BOND-PRICE"),
+            &bond,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::from(lots),
+            Some(Decimal::new(995, 1)),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(Decimal::from(1000))
+        .unwrap();
+        let rub =
+            |units: i64, nano: i32| json!({"currency":"rub","units":units.to_string(),"nano":nano});
+        let mut response = json!({
+            "lotsRequested":lots.to_string(), "initialOrderAmount":rub(principal,0),
+            "executedCommission":rub(1,0), "totalOrderAmount":rub(total,nano),
+            "extraBond":{"aciValue":rub(interest,nano)}
+        });
+        let price = verify_cash_price(&order, response.clone()).unwrap();
+        assert_eq!(
+            price.accrued_interest.unwrap().as_decimal(),
+            Decimal::new(2374, 2) * Decimal::from(lots)
+        );
+        assert_eq!(
+            price.estimated_cash_movement.as_decimal(),
+            Decimal::from(total) + Decimal::new(i64::from(nano), 9)
+        );
+        response["extraBond"]["aciValue"] = rub(23, 740_000_000);
+        assert!(verify_cash_price(&order, response).is_err());
     }
 
     #[rstest::rstest]

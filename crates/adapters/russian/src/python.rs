@@ -60,7 +60,7 @@ use crate::{
     moex::{IssHistory, IssVolumeUnit, MoexIssClient, Security},
     order_journal::{OpeningOrderCoverage, OrderJournal},
     production_cash::{
-        OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
+        CashOrderPrice, OrderFunding, ProductionCashHistoryAudit, ProductionOrderPreview,
         ProductionOrderPreviewRequest,
     },
     production_risk::{CashExposureLimits, ProductionCashRisk},
@@ -1318,6 +1318,46 @@ impl PyTBankOptionOrderPremium {
     }
 }
 
+/// Indicative cash amounts without a funding or trading permission check.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankCashOrderPrice",
+    module = "nautilus_trader.adapters.russian",
+    frozen
+)]
+pub(crate) struct PyTBankCashOrderPrice {
+    inner: CashOrderPrice,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankCashOrderPrice {
+    #[getter]
+    fn lots(&self) -> i64 {
+        self.inner.lots
+    }
+
+    #[getter]
+    fn accrued_interest(&self) -> Option<Money> {
+        self.inner.accrued_interest
+    }
+
+    #[getter]
+    fn principal(&self) -> Money {
+        self.inner.principal
+    }
+
+    #[getter]
+    fn commission(&self) -> Money {
+        self.inner.commission
+    }
+
+    #[getter]
+    fn estimated_cash_movement(&self) -> Money {
+        self.inner.estimated_cash_movement
+    }
+}
+
 /// Broker-checked own-funds limit estimate. Cash movement is an unsigned amount.
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
 #[pyclass(
@@ -1648,6 +1688,42 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankFuturesOrderMargin { inner })
+        })
+    }
+
+    /// Estimate a share, fund or bond limit in RUB for whole lots. Bond prices are clean percentages.
+    /// Does not check wallet coverage, reserve funds or grant permission to trade.
+    #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit account, order and observation budget"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankCashOrderPrice]", imports = ("typing",)))]
+    fn cash_order_price<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: OrderFunding::OwnFunds,
+        };
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .cash_order_price(&account, &provider.get().universe, &request, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankCashOrderPrice { inner })
         })
     }
 
@@ -6352,6 +6428,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankDerivativeOrderPreview>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
+    m.add_class::<PyTBankCashOrderPrice>()?;
     m.add_class::<PyTBankOptionOrderPremium>()?;
     m.add_class::<PyTBankOrderPreview>()?;
     m.add_class::<PyTBankHistoryClient>()?;

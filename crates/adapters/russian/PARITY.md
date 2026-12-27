@@ -2166,6 +2166,15 @@ instrument when processing fills or cancellations. The T-Bank production
 client keeps reconciliation coverage for verified bonds outside the current
 order scope.
 
+For indicative RUB prices use Rust `TBankClient::cash_order_price` or Python
+`TBankHistoryClient.cash_order_price`. For both fixed and floating coupons
+the price endpoints report `extraBond.aciValue` for the whole order. For
+example, at RUB 23.74 accrued per security, two securities carry RUB 47.48
+and three carry RUB 71.22. Both sandbox and production returned these
+amounts for OFZ 29024. The reference amount per security is multiplied by
+quantity once and compared with the quoted total. The same calculation
+applies to the funded preview and execution checks for eligible bonds.
+
 A native DAY limit can request several securities of a fixed-nominal RUB
 issue with one security per lot. RiskEngine checks dirty consideration or
 title for the entire order. T-Bank execution checks accrued interest again

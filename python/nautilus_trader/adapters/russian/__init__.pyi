@@ -27,6 +27,7 @@ __all__ = [
     "TBankBrokerReportCoverage",
     "TBankCandleHistory",
     "TBankCashHistoryAudit",
+    "TBankCashOrderPrice",
     "TBankCashTransferPosting",
     "TBankDataClientConfig",
     "TBankDataClientFactory",
@@ -336,6 +337,19 @@ class TBankCashHistoryAudit:
     def dividends(self) -> list[TBankDividendPosting]: ...
 
 @typing.final
+class TBankCashOrderPrice:
+    @property
+    def lots(self) -> int: ...
+    @property
+    def accrued_interest(self) -> model.Money | None: ...
+    @property
+    def principal(self) -> model.Money: ...
+    @property
+    def commission(self) -> model.Money: ...
+    @property
+    def estimated_cash_movement(self) -> model.Money: ...
+
+@typing.final
 class TBankCashTransferPosting:
     @property
     def operation_id(self) -> str: ...
@@ -523,6 +537,17 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[TBankFuturesOrderMargin]: ...
+    def cash_order_price(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankCashOrderPrice]: ...
     def option_order_premium(
         self,
         provider: TBankInstrumentProvider,

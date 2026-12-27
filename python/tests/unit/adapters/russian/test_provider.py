@@ -2617,6 +2617,38 @@ async def test_active_derivative_reports_reject_foreign_journal(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_cash_order_price_checks_family_lots_and_budget_before_io() -> None:
+    """
+    Reject unrelated contracts, overflowing quantities and unbounded cash quotes.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    shares = TBankInstrumentProvider.from_listings(json.dumps([["share", SHARE]]), 100)
+    request = (shares, "account", shares.mappings[0][0], OrderSide.BUY)
+    price = Price.from_str("101.00")
+
+    for lots in (-1, 0, 2**63 - 1):
+        with pytest.raises(RuntimeError, match="invalid cash price or lot count"):
+            await client.cash_order_price(*request, lots, price)
+    with pytest.raises(RuntimeError, match="invalid cash price or lot count"):
+        await client.cash_order_price(*request, 1, Price.from_str("0.00"))
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="bounded observation budget"):
+            await client.cash_order_price(*request, 1, price, max_age_ns=age)
+    option = _premium_option_listing()
+    other = TBankInstrumentProvider.from_listings(json.dumps([["option", option]]), 100)
+    with pytest.raises(RuntimeError, match="expected a cash security"):
+        await client.cash_order_price(
+            other,
+            "account",
+            other.mappings[0][0],
+            OrderSide.SELL,
+            1,
+            price,
+        )
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

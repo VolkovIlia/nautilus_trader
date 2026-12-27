@@ -7,6 +7,7 @@ mod accrual;
 mod active_orders;
 mod bond_fx;
 mod capabilities;
+mod cash_price;
 mod derivative_preview;
 mod derivative_price;
 mod execution;
