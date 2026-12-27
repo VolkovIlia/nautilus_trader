@@ -239,10 +239,18 @@ impl IssBondBoard {
             }
             payments.push((day.to_string(), amount.normalize().to_string()));
             prior = Some(day);
-            if day > today && next.is_none() {
+            if today < day && day < row.settlement {
+                // Some boards already quote the remaining face before the
+                // scheduled date. Require explicit settlement evidence. The
+                // first payment at or after settlement checks the net balance.
+                anyhow::ensure!(
+                    row.indexed == Some(false) && row.settlement_nominal == Some(row.nominal),
+                    "unverified principal before settlement"
+                );
+            } else if day > today && next.is_none() {
                 if after.is_none() {
                     anyhow::ensure!(
-                        outstanding == row.nominal && day >= row.settlement,
+                        outstanding == row.nominal,
                         "unverified principal before settlement"
                     );
                 }

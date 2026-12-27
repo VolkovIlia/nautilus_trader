@@ -10201,6 +10201,44 @@ def test_bond_amortization_values_only_the_remaining_principal_at_settlement() -
         4_950_000_000_000,
     )
 
+    # On Jan 1 an explicit Jan 3 settlement face can already reflect Jan 2.
+    early = MoexBondBoard.from_response(raw, 80, "TQCB")
+    with pytest.raises(ValueError, match="unverified principal before settlement"):
+        early.with_amortization(item, json.dumps(updated).encode(), 90)
+    columns = [*BOND_COLUMNS, "FACEVALUEONSETTLEDATE", "FACEVALUE_TYPE"]
+
+    for face in [None, 500.01, 600]:
+        row = [*reference, face, ISS_FIXED_NOMINAL]
+        raw = json.dumps({"securities": {"columns": columns, "data": [row]}}).encode()
+        early = MoexBondBoard.from_response(raw, 80, "TQCB")
+        with pytest.raises(ValueError, match="unverified principal before settlement"):
+            early.with_amortization(item, json.dumps(updated).encode(), 90)
+
+    row = [*reference, 500, ISS_FIXED_NOMINAL]
+    raw = json.dumps({"securities": {"columns": columns, "data": [row]}}).encode()
+    early = MoexBondBoard.from_response(raw, 80, "TQCB")
+    early = early.with_amortization(item, json.dumps(updated).encode(), 90)
+    early_terms = early.amortization_terms_json(item)
+    assert early_terms is not None
+    (reflected,) = json.loads(early_terms)
+    assert reflected["money"] == current["money"]
+    assert reflected.get("supersedes") is None
+    early_snapshot = {**snapshot, "calendar": later["calendar"]}
+    marked, early_quote = provider.bond_mark(
+        item,
+        json.dumps(early_snapshot),
+        Decimal(99),
+        board=early,
+    )
+    assert marked.consideration_nanos(early_terms, early_quote, Decimal(10)) == (
+        4_950_000_000_000,
+        0,
+        4_950_000_000_000,
+    )
+    early_snapshot["calendar"]["accruedInterests"][0]["value"]["nano"] = 1
+    with pytest.raises(ValueError, match="calendar and converted bond accrual disagree"):
+        provider.bond_mark(item, json.dumps(early_snapshot), Decimal(99), board=early)
+
     snapshot["calendar"]["accruedInterests"][0]["nominal"]["units"] = "600"
     with pytest.raises(ValueError, match="accrual date or nominal mismatch"):
         provider.bond_mark(item, json.dumps(snapshot), Decimal(99), board=checked)

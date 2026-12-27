@@ -260,6 +260,62 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn early_face_requires_all_intervening_payments_and_explicit_settlement() {
+        let attach = |face: u64, settlement: Value| {
+            let code = "RU000A102GD1";
+            let row = json!([
+                code,
+                "TQOB",
+                code,
+                "3",
+                1,
+                0.01,
+                "A",
+                face,
+                "SUR",
+                0,
+                "1970-01-04",
+                "SUR",
+                settlement,
+                ISS_FIXED_NOMINAL
+            ]);
+            let board = parse(&row, 100)?;
+            let id = board.listings()[0].id;
+            let payment = |date: &str, percent: u64| {
+                json!([
+                    code,
+                    "example",
+                    10000,
+                    date,
+                    face,
+                    1000,
+                    "RUB",
+                    percent,
+                    percent * 10,
+                    percent * 10,
+                    "amortization",
+                    code,
+                    "TQOB"
+                ])
+            };
+            let response = json!({"amortizations":{
+                "columns":["isin","name","issuevalue","amortdate","facevalue","initialfacevalue","faceunit","valueprc","value","value_rub","data_source","secid","primary_boardid"],
+                "data":[payment("1970-01-02",10),payment("1970-01-03",20),payment("1970-02-01",70)]
+            }});
+            board.with_amortization(id, &serde_json::to_vec(&response)?, 110_u64.into())
+        };
+        let board = attach(700, json!(700)).unwrap();
+        let terms = board.amortization_terms(board.listings()[0].id).unwrap();
+        assert_eq!(terms.len(), 1);
+        assert!(terms[0].supersedes.is_none());
+        assert_eq!(terms[0].effective_from.as_u64(), 110);
+        assert!(attach(700, Value::Null).is_err());
+        assert!(attach(700, json!(900)).is_err());
+        assert!(attach(900, json!(900)).is_err());
+        assert!(attach(1000, json!(1000)).is_err());
+    }
+
+    #[rstest::rstest]
     fn indexed_principal_is_bounded_by_receipt_and_moscow_settlement_day() {
         let mut row = indexed();
         let boundary = 75_600_000_000_000_u64;

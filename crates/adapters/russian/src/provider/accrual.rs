@@ -102,6 +102,27 @@ fn needs_zero_calendar(listing: &BondListing, source: &Value) -> bool {
     listing.nominal_currency != listing.currency && blank_zero(&source["aciValue"])
 }
 
+fn accrual_day(
+    calendar: &Value,
+    date: Date,
+    nominal_currency: Currency,
+    nominal: Decimal,
+) -> anyhow::Result<&Value> {
+    let rows = calendar["accruedInterests"]
+        .as_array()
+        .context("missing accrual calendar")?;
+    let [row] = rows.as_slice() else {
+        anyhow::bail!("expected a single accrual day");
+    };
+    anyhow::ensure!(
+        row["date"] == format!("{date}T00:00:00Z")
+            && matches_currency(&row["nominal"], nominal_currency)
+            && explicit_amount(&row["nominal"])? == nominal,
+        "accrual date or nominal mismatch"
+    );
+    Ok(row)
+}
+
 fn confirm_zero_calendar(listing: &BondListing, calendar: &Value) -> anyhow::Result<()> {
     let rows = calendar["accruedInterests"]
         .as_array()
@@ -215,7 +236,7 @@ impl TBankClient {
         let mut calendars = Vec::with_capacity(rows.len());
         for ((_, id), (_, row)) in selections.iter().zip(rows) {
             let listing = board.listing(*id)?;
-            let calendar = if needs_zero_calendar(listing, row) {
+            let calendar = if board.needs_calendar(listing, row) {
                 let uid = &provider.manifest(id)?.mapping.uid;
                 Some(self.accrual_calendar(uid, listing.settlement).await?)
             } else {
@@ -318,7 +339,7 @@ impl TBankClient {
                 )
             };
 
-            if needs_zero_calendar(listing, source) {
+            if board.needs_calendar(listing, source) {
                 let calendar = self.accrual_calendar(&uid, listing.settlement).await?;
                 check(Some(&calendar))?;
                 calendar
@@ -344,6 +365,10 @@ impl TBankClient {
 }
 
 impl IssBondBoard {
+    fn needs_calendar(&self, listing: &BondListing, source: &Value) -> bool {
+        self.amortization_terms(listing.id).is_some() || needs_zero_calendar(listing, source)
+    }
+
     pub(super) fn check_refresh_time(&self, now: UnixNanos) -> anyhow::Result<()> {
         let at = self.received_at();
         anyhow::ensure!(
@@ -433,7 +458,7 @@ impl TBankInstrumentUniverse {
             .context("missing ISS board during bond refresh")?;
         let listing = board.listing(id)?;
         let source = &verified.source["instrument"];
-        let calendar = if needs_zero_calendar(listing, source) {
+        let calendar = if board.needs_calendar(listing, source) {
             Some(
                 client
                     .accrual_calendar(&mapping.uid, listing.settlement)
@@ -504,6 +529,17 @@ impl TBankInstrumentUniverse {
             let QuoteConvention::CleanPercent { nominal, .. } = scheduled.money.quotation else {
                 anyhow::bail!("missing principal quotation");
             };
+            let day = accrual_day(
+                calendar.context("missing amortization calendar")?,
+                row.settlement,
+                nominal_currency,
+                nominal,
+            )?;
+            anyhow::ensure!(
+                matches_currency(&day["value"], row.currency)
+                    && explicit_amount(&day["value"])? == row.accrued,
+                "calendar and converted bond accrual disagree"
+            );
             nominal
         } else {
             anyhow::ensure!(
@@ -771,18 +807,7 @@ impl TBankInstrumentUniverse {
                 )?,
             )
         };
-        let rows = snapshot.calendar["accruedInterests"]
-            .as_array()
-            .context("missing accrual calendar")?;
-        let [row] = rows.as_slice() else {
-            anyhow::bail!("expected a single accrual day");
-        };
-        anyhow::ensure!(
-            row["date"] == format!("{date}T00:00:00Z")
-                && matches_currency(&row["nominal"], nominal_currency)
-                && explicit_amount(&row["nominal"])? == nominal,
-            "accrual date or nominal mismatch"
-        );
+        let row = accrual_day(&snapshot.calendar, date, nominal_currency, nominal)?;
         let accrued_per_bond = Decimal::try_from_i128_with_scale(expected.amount_nanos, 9)?;
         let value = &row["value"];
         let calendar = explicit_amount(value)?;

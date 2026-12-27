@@ -1224,11 +1224,17 @@ The RUB payment fields must still agree exactly. A future row with zero
 amount, zero percent and no RUB equivalent is unresolved. Its date limits
 coverage and stays in the schedule fingerprint. Such a row at or before
 settlement blocks valuation. At least two positive payments are required.
-The remaining principal must equal initial principal less every payment
-through the observation date. Refresh the board and schedule after
-a payment. The provider can reuse the selection when the schedule and
-broker principal still agree. A payment strictly between observation
-and settlement, or final redemption at settlement, blocks the mark.
+The displayed principal must reflect all repayments through observation.
+If payments fall strictly between observation and settlement, the board
+must already reflect all of them. This requires an explicit fixed face
+type, equal displayed and settlement amounts and exact agreement with
+the remaining balance in the schedule. The single interval records the
+published face without creating an additional reduction. A redemption
+at settlement blocks the mark.
+For attached schedules the provider also checks the broker calendar
+against settlement principal and accrued interest at discovery and on
+refresh. Refresh the board and schedule after a payment. The provider
+can reuse the selection when the schedule and broker principal still agree.
 This mark does not establish entitlement to cash or post
 a payment to the portfolio. Execution restrictions remain in force.
 
