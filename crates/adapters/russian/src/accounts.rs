@@ -108,6 +108,9 @@ pub struct AccountObservation {
     pub(crate) portfolio_rub: Option<(String, i128)>,
     /// Reconciled long-only securities and delivery assets, excluding settlement RUB.
     pub reported_cash_exposure_rub_nanos: Option<i128>,
+    // RUB nanounits of accrued interest omitted by a clean broker total.
+    // None means held bonds could not be reconciled for a purchase limit.
+    pub(crate) bond_exposure_adjustment: Option<i128>,
     pub reported_portfolio_value: Option<ExactMoney>,
     pub(crate) reported_averages: HashMap<InstrumentId, Decimal>,
     pub(crate) bond_marks: HashMap<InstrumentId, BondMarkAmounts>,
@@ -1080,6 +1083,7 @@ pub(crate) fn decode_inventory(
     currency_rows.sort_unstable_by(|a, b| a.uid.cmp(&b.uid));
     let mut observation = AccountObservation {
         reported_cash_exposure_rub_nanos: None,
+        bond_exposure_adjustment: bond_rows.is_empty().then_some(0),
         account: account.into(),
         positions_window: windows.0,
         portfolio_window: windows.1,
@@ -1180,6 +1184,12 @@ pub(crate) fn decode_inventory(
             && let Some(amount) = bonds
             && let Some(marks) = bond_marks(&bond_rows, amount.mantissa())
         {
+            // Preserve the reported total for the equity comparison. Gross
+            // limits require dirty values for both holdings and new purchases.
+            observation.bond_exposure_adjustment = marks
+                .values()
+                .try_fold(0_i128, |total, mark| total.checked_add(mark.dirty))
+                .and_then(|dirty| dirty.checked_sub(amount.mantissa()));
             observation.bond_marks = marks;
         }
     }

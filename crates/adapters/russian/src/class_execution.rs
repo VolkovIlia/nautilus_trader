@@ -3241,7 +3241,7 @@ impl ClassExecutionClient {
                 // mutation permit during a broker status read.
                 drop(commands.lock().await);
             }
-            let result = async {
+            let result = Box::pin(async {
                 let mut owner = owner.lock().await;
                 let requests = match action {
                     ClassOrderAction::Query(query, cached) => {
@@ -3291,7 +3291,7 @@ impl ClassExecutionClient {
                     }
                 }
                 Ok::<(), anyhow::Error>(())
-            }
+            })
             .await;
 
             if let Err(e) = result {

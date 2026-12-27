@@ -812,8 +812,11 @@ in the cycle configuration. Both fields are positive integer RUB nanounits.
 
 With these limits, purchases require broker totals for all three classes,
 including zero amounts, and a RUB currency total matching free plus blocked
-cash. The sum must equal reported equity. Missing or conflicting values
-prevent purchases. A replacement counts only the revised consideration for
+cash. The sum must equal reported equity. For held bonds, the broker's
+bond total must match either the combined clean value or the combined
+dirty value. The gross limit includes accrued interest once per holding
+in both cases. Missing prices, missing accrued interest or conflicting
+totals prevent purchases under these limits. A replacement counts only the revised consideration for
 its target. Covered sales retain their existing checks.
 
 New production limits default to DAY. To admit standalone IOC and FOK

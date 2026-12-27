@@ -60,7 +60,7 @@ pub struct ProductionCashRisk {
 pub struct CashExposureLimits {
     /// Maximum estimated debit, including accrued interest and commission.
     pub max_purchase_rub_nanos: i128,
-    /// Maximum marked holdings plus dirty consideration of all proposed buys.
+    /// Maximum marked holdings including accrued interest plus dirty consideration of all proposed buys.
     pub max_gross_exposure_rub_nanos: i128,
 }
 
@@ -84,6 +84,7 @@ impl CashExposureLimits {
         let mut gross = snapshot
             .reported_cash_exposure_rub_nanos
             .filter(|amount| *amount >= 0)
+            .and_then(|amount| amount.checked_add(snapshot.bond_exposure_adjustment?))
             .context("missing reconciled production securities valuation")?;
 
         for cost in purchases {
@@ -490,6 +491,7 @@ pub(crate) mod tests {
             currency_rows: vec![],
             portfolio_rub: None,
             reported_cash_exposure_rub_nanos: None,
+            bond_exposure_adjustment: Some(0),
             reported_portfolio_value: Some(ExactMoney {
                 currency: Currency::RUB(),
                 amount_nanos: 901,
@@ -749,6 +751,92 @@ pub(crate) mod tests {
                 .verify_working_scope(&pending, &pair.snapshots, None)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::clean(2800, 7)]
+    #[case::dirty(2807, 0)]
+    fn gross_limit_counts_interest_once_across_fixed_and_floating_bonds(
+        #[case] total: i64,
+        #[case] adjustment: i128,
+    ) {
+        use serde_json::json;
+
+        let rub = |units: i64| json!({"currency":"rub","units":units.to_string()});
+        let mut positions = json!({"accountId":"a","money":[rub(100)],"securities":[]});
+        let mut portfolio = json!({
+            "accountId":"a","positions":[],
+            "totalAmountPortfolio":rub(total+100),"totalAmountCurrencies":rub(100),
+            "totalAmountBonds":rub(total),"totalAmountShares":rub(0),"totalAmountEtf":rub(0)
+        });
+        let mut inventory = Vec::new();
+
+        for (uid, floating, quantity, clean, accrued) in
+            [("FIXED", false, 2, 900, 2), ("FLOAT", true, 1, 1000, 3)]
+        {
+            let (mut issue, _) = crate::orders::tests::bond_fixture();
+            issue.manifest.mapping.instrument = format!("{uid}.MOEX").parse().unwrap();
+            issue.manifest.mapping.uid = uid.into();
+            issue.manifest.position_uid = format!("pos-{uid}");
+            issue.source["instrument"]["floatingCouponFlag"] = json!(floating);
+            issue.source["instrument"]["indexedNominalFlag"] = json!(false);
+            issue.production_bond_history_nominal().unwrap();
+            positions["securities"].as_array_mut().unwrap().push(json!({
+                "instrumentUid":uid,"positionUid":issue.manifest.position_uid,"balance":quantity.to_string()
+            }));
+            portfolio["positions"].as_array_mut().unwrap().push(json!({
+                "instrumentUid":uid,"positionUid":issue.manifest.position_uid,"instrumentType":"bond",
+                "quantity":{"units":quantity.to_string()},"currentPrice":rub(clean),"currentNkd":rub(accrued)
+            }));
+            inventory.push(issue);
+        }
+        let window = ObservationWindow {
+            started_at: 1.into(),
+            received_at: 2.into(),
+        };
+        let decode = |data| {
+            crate::accounts::decode("a", positions.clone(), data, &inventory, (window, window))
+                .unwrap()
+        };
+        let snapshot = decode(portfolio.clone());
+        assert_eq!(
+            snapshot.reported_cash_exposure_rub_nanos,
+            Some(i128::from(total) * 1_000_000_000)
+        );
+        assert_eq!(
+            snapshot.bond_exposure_adjustment,
+            Some(adjustment * 1_000_000_000)
+        );
+        assert_eq!(snapshot.bond_marks.len(), 2);
+        let buys = [PurchaseCost {
+            request: UUID4::new(),
+            debit: 10_000_000_001,
+            fee: 1,
+        }];
+        let mut limits = CashExposureLimits {
+            max_purchase_rub_nanos: buys[0].debit,
+            max_gross_exposure_rub_nanos: 2_817_000_000_000,
+        };
+        limits.check_purchases(&snapshot, &buys).unwrap();
+        limits.max_gross_exposure_rub_nanos -= 1;
+        assert!(limits.check_purchases(&snapshot, &buys).is_err());
+        limits.max_gross_exposure_rub_nanos = i128::MAX;
+
+        for (field, value) in [
+            ("currentNkd", serde_json::Value::Null),
+            ("currentPrice", rub(999)),
+            ("currentNkd", json!({"currency":"usd","units":"3"})),
+        ] {
+            let mut changed = portfolio.clone();
+            changed["positions"][1][field] = value;
+            let incomplete = decode(changed);
+            assert_eq!(
+                incomplete.reported_cash_exposure_rub_nanos,
+                snapshot.reported_cash_exposure_rub_nanos
+            );
+            assert!(incomplete.bond_marks.is_empty());
+            assert!(limits.check_purchases(&incomplete, &buys).is_err());
+        }
     }
 
     #[rstest::rstest]

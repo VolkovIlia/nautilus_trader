@@ -1575,6 +1575,7 @@ mod tests {
                 currency_rows: vec![],
                 portfolio_rub: None,
                 reported_cash_exposure_rub_nanos: None,
+                bond_exposure_adjustment: Some(0),
                 reported_portfolio_value: None,
                 reported_averages: std::collections::HashMap::new(),
                 bond_marks: std::collections::HashMap::new(),
