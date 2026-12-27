@@ -3,6 +3,8 @@
 //! T-Bank clients can verify and publish instrument definitions on connection.
 //! Mapping-only clients retain the explicit preload contract.
 
+mod definitions;
+
 use std::{
     any::Any,
     cell::RefCell,
@@ -539,7 +541,7 @@ impl RussianHistoryDataClient {
             // DataEngine owns catalog routing and persistence. Preserve its
             // parameters on the response without treating them as listing fields.
             match key.as_str() {
-                "force_instrument_update" | "update_catalog" => {
+                "force_instrument_update" | "update_catalog" | "refresh_instruments" => {
                     anyhow::ensure!(
                         value.is_boolean(),
                         "expected boolean instrument routing flag"
@@ -872,70 +874,26 @@ impl DataClient for RussianHistoryDataClient {
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
-        let id = request.single_instrument_id()?;
         anyhow::ensure!(
             request.start.is_none() && request.end.is_none(),
             "only current instrument snapshots are supported"
         );
-        anyhow::ensure!(
-            self.request_selection(request.params.as_ref())?
-                .is_none_or(|ids| ids.contains(&id)),
-            "requested instrument outside filtered selection"
-        );
-        let item = self
-            .instrument_store(request.client_id)?
-            .find(&id)
-            .cloned()
-            .context("unconfigured T-Bank instrument")?;
-        let response = InstrumentResponse::new(
+        self.request_definitions(
             request.request_id,
-            self.id,
-            id,
-            item,
-            None,
-            None,
-            get_atomic_clock_realtime().get_time_ns(),
+            request.client_id,
+            Some(request.instrument_ids),
             request.params,
-        );
-        self.send_instrument_response(DataResponse::Instrument(Box::new(response)))
+        )
     }
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
-        let venue = Venue::from("MOEX");
         anyhow::ensure!(
             request.start.is_none()
                 && request.end.is_none()
-                && request.venue.is_none_or(|v| v == venue),
+                && request.venue.is_none_or(|v| v == Venue::from("MOEX")),
             "only current MOEX instrument snapshots are supported"
         );
-        let selected = self.request_selection(request.params.as_ref())?;
-        let items = {
-            let store = self.instrument_store(request.client_id)?;
-
-            match selected {
-                Some(ids) => ids
-                    .iter()
-                    .map(|id| {
-                        store
-                            .find(id)
-                            .cloned()
-                            .context("missing selected instrument definition")
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?,
-                None => store.get_all().values().cloned().collect(),
-            }
-        };
-        let response = InstrumentsResponse::new(
-            request.request_id,
-            self.id,
-            venue,
-            items,
-            None,
-            None,
-            get_atomic_clock_realtime().get_time_ns(),
-            request.params,
-        );
-        self.send_instrument_response(DataResponse::Instruments(response))
+        self.request_definitions(request.request_id, request.client_id, None, request.params)
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {

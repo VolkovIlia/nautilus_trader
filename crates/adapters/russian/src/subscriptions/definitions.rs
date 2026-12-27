@@ -109,7 +109,6 @@ fn publish(
     for item in refreshed.get_all().values() {
         store.add(item.clone());
     }
-    drop(store);
 
     for item in refreshed.get_all().values() {
         sender

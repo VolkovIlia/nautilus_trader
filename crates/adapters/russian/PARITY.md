@@ -168,9 +168,27 @@ definitions on success.
 For current definitions from the connected data client, pass the same
 fields in the `params` of `request_instruments` or `request_instrument`.
 With a catalog registered, set `force_instrument_update=True` in `params`
-to route the request to the client. The client returns its current verified
-definitions. This request does not trigger a new broker fetch or filter
-historical catalog records.
+to route the request to the client. By default the client returns its
+current verified definitions. To fetch new broker references in the same
+request, add `"refresh_instruments": True`. This also works with Rust
+`RequestInstrument` and `RequestInstruments` parameters.
+
+Pass a list of IDs to `request_instrument` to receive one ordered response.
+Every member must belong to the configured selection and match the filters.
+For example, to refresh two configured bonds from a strategy, use
+
+```python
+self.request_instrument(
+    [fixed_bond_id, floating_bond_id],
+    params={"force_instrument_update": True, "refresh_instruments": True},
+)
+```
+
+The client stages the selected definitions, checks them against the live
+store and queues the response with the original correlation ID. A failed
+verification leaves the previous definitions in place and reports failure.
+A venue filter with no matches returns an empty collection without broker
+requests. These filters do not apply to historical catalog records.
 
 For example, a strategy using the venue route above can request only currency
 pairs in `on_start`. Each matching definition arrives in `on_instrument`.
