@@ -3509,9 +3509,12 @@ for chunk in (None, 1):
 class SnapshotStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
-        self.clock.cancel_timer("submit")
+        if not getattr(self, "restored", False):
+            self.clock.cancel_timer("submit")
+        book = self.cache.order_book(instruments[0])
+        self.initial_ask = book.best_ask_price() if book else None
         self.snapshots = []
-        self.subscribe_book_depth(instruments[0], l2, depth=10)
+        self.subscribe_book_depth(instruments[0], l2, depth=10, managed=self.managed)
 
     def on_book_depth(self, book):
         self.snapshots.append((book, self.clock.timestamp_ns()))
@@ -3519,8 +3522,24 @@ class SnapshotStrategy(MixedStrategy):
 
 for chunk in (None, 1):
     node, observed = scheduled_node("snapshot", 1, SnapshotStrategy, [snapshot_feed], chunk_size=chunk)
+    observed.managed = False
     check_scheduled(node, observed, "snapshot")
     assert observed.snapshots == [(visible, 3)], observed.snapshots
+    node.dispose()
+
+    node, observed = scheduled_node("snapshot", 1, SnapshotStrategy, [*signals, snapshot_feed],
+                                    chunk_size=chunk, mixed_checkpoint_at=4)
+    observed.managed = True
+    check_scheduled(node, observed, "snapshot")
+    assert observed.snapshots == [(visible, 3)], observed.snapshots
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("snapshot")
+    node.dispose()
+    resume = (saved, fingerprint, json.loads(saved)["revision"])
+    node, restarted = scheduled_node("resnapshot", 4, SnapshotStrategy, mixed_resume=resume)
+    restarted.managed = True
+    check_scheduled(node, restarted, "resnapshot")
+    assert restarted.initial_ask == visible.asks[0].price
+    assert restarted.snapshots == []
     node.dispose()
 
 class SessionStrategy(CatalogStrategy):
@@ -3598,7 +3617,7 @@ if day:
 
 for invalid_config in (
     {"data": [internal_bar]},
-    {"data": [*signals, snapshot_feed], "mixed_checkpoint_at": 4},
+    {"data": [*signals, snapshot_feed], "mixed_resume": (b"", "", 0)},
     {"data": [depth]},
     {"data": [outside]},
     {"chunk_size": 1},

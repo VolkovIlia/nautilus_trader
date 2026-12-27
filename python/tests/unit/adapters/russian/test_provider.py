@@ -2461,6 +2461,117 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
 
 
 @pytest.mark.parametrize("boundary", [104, 105])
+@pytest.mark.parametrize("managed", [False, True])
+def test_option_premium_checkpoint_restores_l2_observations(
+    boundary: int,
+    managed: bool,
+) -> None:
+    """
+    Preserve visible L2 levels without treating them as executable orders.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    wire = json.dumps(replay)
+    bid = BookOrder(OrderSide.BUY, Price.from_str("0.98"), Quantity.from_int(20), 0)
+    rows = []
+
+    for at in (104, 105, 106):
+        ask = BookOrder(OrderSide.SELL, Price.from_str("0.99"), Quantity.from_int(at), 0)
+        rows.append(
+            OrderBookDepth(
+                contract.id,
+                [bid],
+                [ask],
+                [1],
+                [2],
+                RecordFlag.F_SNAPSHOT.value | RecordFlag.F_LAST.value,
+                at - 103,
+                at - 1,
+                at,
+            ),
+        )
+
+    class DepthProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            self.trade_on_snapshot = self.clock.timestamp_ns() >= 104
+            super().on_start()
+            self.seen = []
+            book = self.cache.order_book(self.instrument_id)
+            self.initial = None
+
+            if book is not None:
+                self.initial = (
+                    book.book_type,
+                    book.sequence,
+                    book.update_count,
+                    book.ts_last,
+                    book.best_bid_price(),
+                    book.best_ask_price(),
+                    book.best_ask_size(),
+                )
+            self.subscribe_book_depth(
+                self.instrument_id,
+                BookType.L2_MBP,
+                depth=10,
+                managed=managed,
+            )
+
+        def on_book_depth(self, event: OrderBookDepth) -> None:
+            self.seen.append(event)
+
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+    original = DepthProbe(config)
+    original.instrument_id = contract.id
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [contract])
+        engine.request_mixed_strategy_checkpoint(boundary)
+        engine.add_data(rows)
+        engine.add_strategy(original)
+        engine.run(start=100, end=110)
+        expected = json.loads(engine.mixed_run_reports_json())
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+    finally:
+        engine.dispose()
+
+    assert original.seen == rows
+    assert original.fill_times == [105, 106]
+
+    resumed = DepthProbe(config)
+    resumed.instrument_id = contract.id
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(resumed)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [contract],
+            checkpoint,
+            digest,
+            int(boundary == 105),
+            boundary,
+            110,
+        )
+        actual = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    if managed:
+        assert resumed.initial == (
+            BookType.L2_MBP,
+            boundary - 103,
+            boundary - 103,
+            boundary - 1,
+            bid.price,
+            Price.from_str("0.99"),
+            Quantity.from_int(boundary),
+        )
+    else:
+        assert resumed.initial is None
+    assert resumed.seen == [row for row in rows if row.ts_init > boundary]
+    assert resumed.fill_times == [at for at in original.fill_times if at > boundary]
+    assert actual == expected
+
+
+@pytest.mark.parametrize("boundary", [104, 105])
 def test_option_premium_checkpoint_restores_trading_pause(boundary: int) -> None:
     """
     Recover a paused market before or after a denied order.

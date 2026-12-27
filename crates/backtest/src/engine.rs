@@ -61,7 +61,7 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{
         Bar, Data, DataBatch, DataRef, HasTsInit, InstrumentClose, InstrumentStatus,
-        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick, order::BookOrder,
+        OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick, order::BookOrder,
     },
     enums::{AccountType, AggregationSource, BookType, InstrumentCloseType, OmsType},
     financial::{ExactMoney, VariationFormula},
@@ -191,6 +191,7 @@ impl MixedLocalTrigger {
 // Keep the event boundaries and cross-stream tie order of the native feed.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum MixedFeedRow {
+    Depth(Box<OrderBookDepth>),
     Status(InstrumentStatus),
     Close(InstrumentClose),
     Trade(TradeTick),
@@ -201,8 +202,19 @@ enum MixedFeedRow {
 }
 
 impl MixedFeedRow {
+    fn check_scope(data: DataRef<'_>, risk: &RiskEngine) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (observation_time(data).is_some()
+                || matches!(data, DataRef::BookDelta(_) | DataRef::BookDeltas(_)))
+                && risk.has_mixed_submit_route(data.instrument_id()),
+            "mixed checkpoints require scheduled observations or L3 deltas for a routed instrument"
+        );
+        Ok(())
+    }
+
     fn from_row(data: DataRef<'_>) -> anyhow::Result<Self> {
         match data {
+            DataRef::BookDepth(row) => Ok(Self::Depth(Box::new(row.clone()))),
             DataRef::InstrumentStatus(row) => Ok(Self::Status(*row)),
             DataRef::InstrumentClose(row) => Ok(Self::Close(*row)),
             DataRef::Trade(row) => Ok(Self::Trade(*row)),
@@ -210,14 +222,13 @@ impl MixedFeedRow {
             DataRef::Quote(row) => Ok(Self::Quote(*row)),
             DataRef::BookDelta(row) => Ok(Self::Delta(*row)),
             DataRef::BookDeltas(rows) => Ok(Self::Deltas(rows.clone())),
-            _ => anyhow::bail!(
-                "mixed checkpoint requires quotes, trades, external bars, statuses, session closes or L3 deltas"
-            ),
+            _ => anyhow::bail!("unsupported mixed checkpoint data type"),
         }
     }
 
     fn data(&self) -> DataRef<'_> {
         match self {
+            Self::Depth(row) => DataRef::BookDepth(row),
             Self::Status(row) => DataRef::InstrumentStatus(row),
             Self::Close(row) => DataRef::InstrumentClose(row),
             Self::Trade(row) => DataRef::Trade(row),
@@ -230,6 +241,7 @@ impl MixedFeedRow {
 
     fn into_data(self) -> Data {
         match self {
+            Self::Depth(row) => Data::BookDepth(row),
             Self::Status(row) => Data::InstrumentStatus(row),
             Self::Close(row) => Data::InstrumentClose(row),
             Self::Trade(row) => Data::Trade(row),
@@ -247,6 +259,8 @@ impl MixedFeedRow {
 #[serde(deny_unknown_fields)]
 struct MixedPublicBook {
     id: InstrumentId,
+    #[serde(default = "MixedPublicBook::legacy_book_type")]
+    book_type: BookType,
     orders: Vec<BookOrder>,
     sequence: u64,
     ts_last: UnixNanos,
@@ -254,13 +268,32 @@ struct MixedPublicBook {
 }
 
 impl MixedPublicBook {
-    fn capture(book: &OrderBook) -> anyhow::Result<Self> {
+    // Versions 4 through 6 stored only managed L3 books.
+    fn legacy_book_type() -> BookType {
+        BookType::L3_MBO
+    }
+
+    fn check_route(
+        &self,
+        catalog: &BTreeSet<InstrumentId>,
+        risk: &RiskEngine,
+    ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            book.book_type == BookType::L3_MBO,
-            "mixed checkpoint requires managed L3 books"
+            risk.has_mixed_submit_route(self.id)
+                && match self.book_type {
+                    BookType::L2_MBP => true,
+                    BookType::L3_MBO => catalog.contains(&self.id),
+                    BookType::L1_MBP => false,
+                },
+            "unexpected mixed public order book"
         );
-        Ok(Self {
+        Ok(())
+    }
+
+    fn capture(book: &OrderBook) -> Self {
+        Self {
             id: book.instrument_id,
+            book_type: book.book_type,
             orders: book
                 .bids(None)
                 .chain(book.asks(None))
@@ -269,7 +302,7 @@ impl MixedPublicBook {
             sequence: book.sequence,
             ts_last: book.ts_last,
             update_count: book.update_count,
-        })
+        }
     }
 
     fn restore(self, at: UnixNanos) -> anyhow::Result<OrderBook> {
@@ -277,18 +310,23 @@ impl MixedPublicBook {
             self.ts_last <= at && self.orders.len() <= 1_000_000 && self.update_count < u64::MAX,
             "invalid mixed public book boundary"
         );
-        let mut book = OrderBook::new(self.id, BookType::L3_MBO);
+        let mut book = OrderBook::new(self.id, self.book_type);
+        let mut levels = AHashSet::new();
         let mut ids = AHashSet::new();
 
         for order in self.orders {
             anyhow::ensure!(
                 order.side.is_some()
-                    && order.order_id != 0
                     && order.price.is_positive()
                     && order.size.is_positive()
-                    && ids.insert(order.order_id),
+                    && match self.book_type {
+                        BookType::L2_MBP => levels.insert((order.side, order.price)),
+                        BookType::L3_MBO => order.order_id != 0 && ids.insert(order.order_id),
+                        BookType::L1_MBP => false,
+                    },
                 "invalid mixed public order"
             );
+            // L2 IDs derive from price and are rebuilt by the native book.
             book.add(order, 0, self.sequence, self.ts_last);
         }
         book.sequence = self.sequence;
@@ -327,7 +365,13 @@ impl MixedFeedCheckpoint {
             && (version >= 4 || self.books.is_empty())
             && (version >= 5 || (self.trades.is_empty() && self.bars.is_empty()))
             && (version >= 6 || (self.statuses.is_empty() && self.closes.is_empty()))
+            && (version >= 7
+                || self
+                    .books
+                    .iter()
+                    .all(|book| book.book_type == BookType::L3_MBO))
             && self.feed.iter().all(|row| match row {
+                MixedFeedRow::Depth(_) => version >= 7,
                 MixedFeedRow::Quote(_) | MixedFeedRow::Delta(_) | MixedFeedRow::Deltas(_) => {
                     version >= 4
                 }
@@ -516,7 +560,7 @@ impl MixedStrategyCheckpoint {
         anyhow::ensure!(
             matches!(
                 (self.version, &self.order_counts, &self.quotes),
-                (1, None, None) | (2, Some(_), None) | (3..=6, Some(_), Some(_))
+                (1, None, None) | (2, Some(_), None) | (3..=7, Some(_), Some(_))
             ) && self
                 .quotes
                 .as_ref()
@@ -1410,10 +1454,14 @@ impl BacktestEngine {
                 .copied()
                 .filter(|id| self.kernel.risk_engine.borrow().has_mixed_submit_route(*id)),
         );
-        let books = depth
+        let books = ids
             .iter()
             .filter_map(|id| cache.order_book(id))
-            .map(MixedPublicBook::capture)
+            .map(|book| {
+                let snapshot = MixedPublicBook::capture(book);
+                snapshot.check_route(depth, &self.kernel.risk_engine.borrow())?;
+                Ok(snapshot)
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut history = Vec::new();
         let mut statuses = Vec::new();
@@ -1523,7 +1571,7 @@ impl BacktestEngine {
         );
         let quotes = self.capture_mixed_feed(at, runtime)?;
         let package = MixedStrategyCheckpoint {
-            version: if quotes.is_some() { 6 } else { 2 },
+            version: if quotes.is_some() { 7 } else { 2 },
             quotes,
             order_counts: Some(counts),
             at,
@@ -1713,10 +1761,13 @@ impl BacktestEngine {
                             }
 
                             for book in quotes.books {
+                                book.check_route(
+                                    runtime.module.catalog_depth(),
+                                    &engine.kernel.risk_engine.borrow(),
+                                )?;
                                 anyhow::ensure!(
-                                    runtime.module.catalog_depth().contains(&book.id)
-                                        && !cache.has_order_book(&book.id),
-                                    "unexpected mixed public order book"
+                                    !cache.has_order_book(&book.id),
+                                    "duplicate mixed public order book"
                                 );
                                 cache.add_order_book(book.restore(at)?)?;
                             }
@@ -2097,7 +2148,7 @@ impl BacktestEngine {
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
-    /// Quotes, trades, external bars, statuses, session closes and L3 deltas retain their remaining rows.
+    /// Scheduled observations, including L2 snapshots, and L3 deltas retain their remaining rows.
     /// Unsupported local triggers and other external feeds prevent capture.
     ///
     /// # Errors
@@ -2114,20 +2165,8 @@ impl BacktestEngine {
             "mixed checkpoint requires a fresh configured scheduled engine"
         );
         let risk = self.kernel.risk_engine.borrow();
-        self.data_iterator.visit_static_rows(|data, _| {
-            anyhow::ensure!(
-                matches!(
-                    data,
-                    DataRef::Quote(_)
-                        | DataRef::InstrumentStatus(_) | DataRef::InstrumentClose(_) | DataRef::Trade(_)
-                        | DataRef::Bar(_)
-                        | DataRef::BookDelta(_)
-                        | DataRef::BookDeltas(_)
-                ) && risk.has_mixed_submit_route(data.instrument_id()),
-                "mixed checkpoints require scoped quotes, trades, external bars, statuses, session closes or L3 deltas"
-            );
-            Ok(())
-        })?;
+        self.data_iterator
+            .visit_static_rows(|data, _| MixedFeedRow::check_scope(data, &risk))?;
         self.mixed_checkpoint_at = Some(at);
         Ok(())
     }
@@ -2813,19 +2852,7 @@ impl BacktestEngine {
 
             for item in items.clone() {
                 if self.mixed_checkpoint_at.is_some() || self.mixed_pending_checkpoint.is_some() {
-                    anyhow::ensure!(
-                        matches!(
-                            item,
-                            DataRef::Quote(_)
-                                | DataRef::InstrumentStatus(_)
-                                | DataRef::InstrumentClose(_)
-                                | DataRef::Trade(_)
-                                | DataRef::Bar(_)
-                                | DataRef::BookDelta(_)
-                                | DataRef::BookDeltas(_)
-                        ) && risk.has_mixed_submit_route(item.instrument_id()),
-                        "mixed checkpoints require scoped quotes, trades, external bars, statuses, session closes or L3 deltas"
-                    );
+                    MixedFeedRow::check_scope(item, &risk)?;
                 }
 
                 if let Some(runtime) = mixed

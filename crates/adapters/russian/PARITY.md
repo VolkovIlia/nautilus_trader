@@ -1939,12 +1939,15 @@ together. Settlement and valuation continue to the configured end even
 when the catalog ends early or the query returns no rows.
 
 Checkpoint capture supports empty `data`, quotes, trades, externally
-aggregated bars, status updates, session closes and catalog L3 deltas for
+aggregated bars, status updates, session closes, L2 snapshots and L3 deltas for
 scheduled instruments, with or without `chunk_size`. Rust and Python
 also accept these rows through `BacktestEngine.add_data`. Use complete L3
 frames with data engine delta buffering disabled. The checkpoint preserves
-the managed L3 book seen by the strategy separately from executable depth,
-including the volume already consumed by simulated orders.
+the managed L2 or L3 book seen by the strategy separately from executable
+depth, including the volume already consumed by simulated orders.
+Use `subscribe_book_depth(..., managed=True)` to retain the L2 levels
+in the cache. L2 snapshots remain observations even when their prices
+are better than the executable L3 orders.
 
 Retrieve the requested checkpoint after the run completes successfully.
 The engine collects the remaining rows across chunks, so memory usage
