@@ -1385,10 +1385,10 @@ impl BacktestRunConfig {
                     && (self.chunk_size.is_none() || !self.data.is_empty())
                     && (self.data.is_empty() || (self.mixed_resume.is_none()
                         && (self.mixed_checkpoint_at.is_none()
-                            || self.data.iter().all(|feed| matches!(feed.data_type, NautilusDataType::QuoteTick | NautilusDataType::OrderBookDelta))))),
+                            || self.data.iter().all(|feed| matches!(feed.data_type, NautilusDataType::QuoteTick | NautilusDataType::TradeTick | NautilusDataType::Bar | NautilusDataType::OrderBookDelta))))),
                 ConfigError::invalid_value(
                     "mixed_strategy",
-                    "scheduled replay owns its venue, checkpoints support quotes and L3 deltas and resume requires no external data",
+                    "scheduled replay owns its venue, checkpoints support quotes, trades, external bars and L3 deltas and resume requires no external data",
                 ),
             );
 

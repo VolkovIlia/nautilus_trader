@@ -2460,6 +2460,116 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_option_premium_checkpoint_restores_trades_and_bars(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Restore trade and bar history before startup without replaying callbacks.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    wire = json.dumps(replay)
+    kind = BarType.from_str(f"{contract.id}-1-MINUTE-LAST-EXTERNAL")
+    price = Price.from_str("1.00")
+    size = Quantity.from_int(1)
+    ticks = [
+        TradeTick(contract.id, price, size, AggressorSide.BUY, TradeId(str(index)), at - 1, at)
+        for index, at in enumerate([104, 105, 105, 106, 109], start=1)
+    ]
+    bars = [Bar(kind, price, price, price, price, size, at - 1, at) for at in [104, 105, 106, 108]]
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([contract])
+    catalog.write_trades(ticks)
+    catalog.write_bars(bars)
+    source = DataCatalogConfig(path=str(tmp_path))
+
+    feeds = [
+        BacktestDataConfig(
+            data_type=NautilusDataType.TradeTick,
+            catalog=source,
+            instrument_id=contract.id,
+        ),
+        BacktestDataConfig(
+            data_type=NautilusDataType.Bar,
+            catalog=source,
+            bar_types=[str(kind)],
+        ),
+    ]
+
+    class SignalProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            self.trade_on_snapshot = self.clock.timestamp_ns() >= 105
+            super().on_start()
+            self.initial_trades = self.cache.trades(self.instrument_id)
+            self.initial_bars = self.cache.bars(kind)
+            self.seen = []
+            self.subscribe_trades(self.instrument_id)
+            self.subscribe_bars(kind)
+
+        def on_trade(self, event: TradeTick) -> None:
+            self.seen.append(event)
+
+        def on_bar(self, event: Bar) -> None:
+            self.seen.append(event)
+
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+    original = SignalProbe(config)
+    original.instrument_id = contract.id
+
+    run = BacktestRunConfig(
+        venues=[],
+        data=feeds,
+        chunk_size=chunk_size,
+        start=100,
+        end=110,
+        raise_exception=True,
+        dispose_on_completion=False,
+        mixed_strategy=(wire, [contract]),
+        mixed_checkpoint_at=105,
+    )
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, original)
+        (result,) = node.run()
+        expected = json.loads(result.summary["mixed_run_reports_json"])
+        checkpoint, digest = node.take_mixed_strategy_checkpoint(run.id)
+    finally:
+        node.dispose()
+
+    resumed = SignalProbe(config)
+    resumed.instrument_id = contract.id
+
+    restart = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=105,
+        end=110,
+        raise_exception=True,
+        mixed_strategy=(wire, [contract]),
+        mixed_resume=(checkpoint, digest, 1),
+    )
+
+    node = BacktestNode([restart])
+    try:
+        node.build()
+        node.add_strategy(restart.id, resumed)
+        (result,) = node.run()
+        actual = json.loads(result.summary["mixed_run_reports_json"])
+    finally:
+        node.dispose()
+
+    assert original.fill_times == [105, 106]
+    assert resumed.fill_times == [106]
+    assert resumed.initial_trades == ticks[:3][::-1]
+    assert resumed.initial_bars == bars[:2][::-1]
+    assert len(resumed.seen) == 4
+    assert resumed.seen == [row for row in original.seen if row.ts_init > 105]
+    assert actual == expected
+
+
 def test_option_premium_checkpoint_discards_failed_chunk(tmp_path: Path) -> None:
     """
     Discard the checkpoint if the next chunk repeats a sequence.

@@ -3358,7 +3358,10 @@ for mode in ("submit", "stale", "amend"):
 class CatalogStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
-        self.clock.cancel_timer("submit")
+        if not getattr(self, "restored", False):
+            self.clock.cancel_timer("submit")
+        self.initial_trade = self.cache.trade(instruments[0])
+        self.initial_bar = self.cache.bar(signal_bar)
         self.rows = []
         self.subscribe_quotes(instruments[0])
         self.subscribe_trades(instruments[0])
@@ -3430,6 +3433,17 @@ for chunk in (None, 1):
     node, observed = scheduled_node("catalog", 1, CatalogStrategy, signals, chunk_size=chunk)
     check_scheduled(node, observed, "catalog")
     assert observed.rows == [("quote", 2), ("quote", 3), ("trade", 3), ("bar", 5), ("quote", 7)], observed.rows
+    node.dispose()
+
+    node, original = scheduled_node("capture", 1, CatalogStrategy, signals, chunk_size=chunk, mixed_checkpoint_at=4)
+    check_scheduled(node, original, "capture")
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("capture")
+    node.dispose()
+    resume = (saved, fingerprint, json.loads(saved)["revision"])
+    node, restarted = scheduled_node("restart", 4, CatalogStrategy, mixed_resume=resume)
+    check_scheduled(node, restarted, "restart")
+    assert restarted.initial_trade.ts_init == 3 and restarted.initial_bar is None
+    assert restarted.rows == [("bar", 5), ("quote", 7)]
     node.dispose()
 
     node, timed = scheduled_node("empty", 1, data=[empty_feed], chunk_size=chunk)
@@ -3565,7 +3579,7 @@ if day:
 
 for invalid_config in (
     {"data": [internal_bar]},
-    {"data": signals, "mixed_checkpoint_at": 4},
+    {"data": [*signals, status_feed], "mixed_checkpoint_at": 4},
     {"data": [depth]},
     {"data": [outside]},
     {"chunk_size": 1},
