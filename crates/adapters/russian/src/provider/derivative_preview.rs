@@ -12,7 +12,7 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
     enums::OrderSide,
     events::OrderInitialized,
-    financial::DatedTerms,
+    financial::{DatedTerms, TermsBook},
     identifiers::{AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId},
     types::{Currency, Money},
 };
@@ -67,6 +67,37 @@ impl PreviewPosition {
             lots: 0,
             capacity: i64::MAX,
         }
+    }
+
+    // A repeated contract can only represent successive purchases. Check
+    // the entire change against one refreshed listing, including short sales.
+    fn verify_permissions(&self, item: &VerifiedInstrument) -> anyhow::Result<()> {
+        let side = if self.projected > self.held {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        };
+        item.require_order_side(side)?;
+        let lot = item.manifest.mapping.lot_size;
+        let units = self
+            .lots
+            .checked_mul(i64::from(lot))
+            .context("derivative position overflow")?;
+        anyhow::ensure!(
+            matches!(
+                item.manifest.family,
+                InstrumentFamily::Future | InstrumentFamily::Option
+            ) && project(
+                self.held,
+                side,
+                units,
+                lot,
+                item.manifest.family == InstrumentFamily::Future,
+                item.source["instrument"]["shortEnabledFlag"].as_bool() == Some(true),
+            )? == self.projected,
+            "derivative preview no longer matches position"
+        );
+        Ok(())
     }
 
     fn extend(
@@ -129,15 +160,44 @@ impl PreviewPlan {
             .map(|(&id, row)| (id, row.held, row.projected))
     }
 
-    pub(crate) async fn statuses(
+    // Exchange status does not carry the directional permissions from
+    // InstrumentsService. Recheck each contract once after the account read.
+    pub(crate) async fn confirm_statuses(
         &self,
         client: &TBankClient,
+        listings: &[VerifiedInstrument],
+        book: &TermsBook,
+        mut since: UnixNanos,
     ) -> anyhow::Result<HashMap<InstrumentId, TradingStatus>> {
+        for mapping in &self.mappings {
+            let item = listings
+                .iter()
+                .find(|item| item.manifest.mapping == *mapping)
+                .context("missing derivative preview listing")?;
+            let position = self
+                .positions
+                .get(&mapping.instrument)
+                .context("missing derivative projection")?;
+            position.verify_permissions(item)?;
+            let current = item.refreshed(client, book).await?;
+            anyhow::ensure!(
+                current.observed_at >= since
+                    && current.terms_id == item.terms_id
+                    && current.min_price_increment == item.min_price_increment,
+                "derivative preview reference changed or predates reconciliation"
+            );
+            position.verify_permissions(&current)?;
+            since = current.observed_at;
+        }
         let statuses = if let [mapping] = self.mappings.as_slice() {
             vec![client.trading_status(mapping).await?]
         } else {
             client.trading_statuses(&self.mappings).await?
         };
+        anyhow::ensure!(
+            statuses.iter().all(|status| status.observed_at >= since),
+            "derivative status predates permission check"
+        );
         self.index_statuses(statuses)
     }
 
@@ -670,7 +730,9 @@ impl TBankClient {
             let after = self.account_observation(account, &verified).await?;
             let right = self.account_withdrawal(account).await?;
             self.require_quiet_derivative_account(account).await?;
-            let statuses = plan.statuses(self).await?;
+            let statuses = plan
+                .confirm_statuses(self, &verified, &provider.book, right.window.received_at)
+                .await?;
             let last = self.account_access(account).await?;
             let end = last.window.received_at;
             first.window.validate(end, max_age_ns, max_age_ns)?;
@@ -797,8 +859,54 @@ mod tests {
                 (prior, next)
             );
         }
+
+        for item in &listings {
+            let position = &plan.positions[&item.manifest.mapping.instrument];
+            position.verify_permissions(item).unwrap();
+            let mut denied = item.clone();
+            denied.buy_available = false;
+            assert!(position.verify_permissions(&denied).is_err());
+        }
         let projections: HashSet<_> = plan.projections().collect();
         assert_eq!(projections, HashSet::from([(a, 0, 20), (b, 30, 40)]));
+    }
+
+    #[rstest::rstest]
+    #[case::buy(0, 10, "sell", true)]
+    #[case::buy_revoked(0, 10, "buy", false)]
+    #[case::api_revoked(0, 10, "api", false)]
+    #[case::sell_revoked(20, 10, "sell", false)]
+    #[case::reduce_long(20, 10, "short", true)]
+    #[case::open_short(0, -10, "none", true)]
+    #[case::short_revoked(0, -10, "short", false)]
+    #[case::increase_short(-10, -20, "missing", false)]
+    #[case::cover_short(-20, -10, "missing", true)]
+    #[case::close_short(-10, 0, "short", true)]
+    #[case::cover_buy_revoked(-20, -10, "buy", false)]
+    #[case::reversal(10, -10, "none", false)]
+    #[case::size_changed(0, 20, "none", false)]
+    #[case::uncovered_option(0, -10, "option", false)]
+    fn derivative_preview_rechecks_direction_and_short_permission(
+        #[case] held: i64,
+        #[case] projected: i64,
+        #[case] change: &str,
+        #[case] accepted: bool,
+    ) {
+        let (mut item, _) = crate::orders::tests::fixture();
+        item.manifest.family = if change == "option" {
+            InstrumentFamily::Option
+        } else {
+            InstrumentFamily::Future
+        };
+        item.api_trade_available = change != "api";
+        item.buy_available = change != "buy";
+        item.sell_available = change != "sell";
+        if change != "missing" {
+            item.source["instrument"]["shortEnabledFlag"] = (change != "short").into();
+        }
+        let mut position = PreviewPosition::new(held);
+        position.extend(held, projected, 1, 1).unwrap();
+        assert_eq!(position.verify_permissions(&item).is_ok(), accepted);
     }
 
     #[rstest::rstest]

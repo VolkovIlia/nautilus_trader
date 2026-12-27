@@ -534,7 +534,8 @@ impl ClassScope {
             access.full_access
                 && access.opened_at == Some(opened)
                 && Environment::Production.account_id(&access.account)? == preview.account_id
-                && preview.observed_at <= confirmation.started_at
+                && preview.observed_at <= item.observed_at
+                && item.observed_at <= confirmation.started_at
                 && confirmation.started_at <= status.observed_at
                 && status.observed_at <= access.window.started_at
                 && status.instrument == id
@@ -1064,7 +1065,14 @@ impl TBankSandboxExecutionConfig {
                 let right = client.account_withdrawal(account).await?;
                 client.require_quiet_derivative_account(account).await?;
                 plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
-                let statuses = plan.statuses(&client).await?;
+                let statuses = plan
+                    .confirm_statuses(
+                        &client,
+                        scope.instruments(),
+                        &scope.book,
+                        right.window.received_at,
+                    )
+                    .await?;
                 let last = owner.account_access().await?;
                 let end = clock();
                 first.window.validate(end, age, age)?;
@@ -1830,7 +1838,9 @@ impl TBankProductionExecutionConfig {
                     .context("missing production derivative inventory")?;
                 client.require_quiet_derivative_account(account).await?;
                 plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
-                let statuses = plan.statuses(&client).await?;
+                let statuses = plan
+                    .confirm_statuses(&client, scope.instruments(), &scope.book, cut.at)
+                    .await?;
                 let access = client.account_access(account).await?;
                 let end = clock();
                 anyhow::ensure!(
@@ -2362,6 +2372,8 @@ mod tests {
     #[case("listing", None)]
     #[case("terms", None)]
     #[case("last_trade", None)]
+    #[case("old_reference", None)]
+    #[case("future_reference", None)]
     fn derivative_preview_rechecks_after_history(
         #[case] change: &str,
         #[case] expected: Option<bool>,
@@ -2380,6 +2392,12 @@ mod tests {
             "expirationDate":"1970-01-01T00:00:00.000000030Z"
         }});
 
+        verified.observed_at = match change {
+            "old_reference" => 9,
+            "future_reference" => 14,
+            _ => 10,
+        }
+        .into();
         if change == "terms" {
             verified.terms_id = "revised".into();
         }

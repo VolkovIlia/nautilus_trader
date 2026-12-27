@@ -6242,6 +6242,14 @@ contract is still trading under the same dated terms. The estimate keeps
 its original timestamp. Its exchange limit flag requires permission at
 both observations, even if the session opened during reconciliation.
 
+After pricing, derivative previews refresh each requested contract once per
+confirmation pass, including repeated DAY purchases. The production execution
+config repeats this check after history reconciliation. A revoked API or
+directional permission invalidates the batch. Opening or increasing a short
+future requires an explicit short permission. Buying to cover requires buy
+permission and cannot cross through zero. The final exchange status must
+follow these refreshed references within the original time budget.
+
 Its final argument is a `ProductionDerivativeRisk` reference. Python accepts
 the following fields in the JSON object. All four fields are required.
 

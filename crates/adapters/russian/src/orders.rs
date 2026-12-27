@@ -721,6 +721,20 @@ fn wire_price(nanos: i128) -> anyhow::Result<Value> {
     Ok(json!({"units": units.to_string(), "nano": nano}))
 }
 
+impl VerifiedInstrument {
+    pub(crate) fn require_order_side(&self, side: OrderSide) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.api_trade_available
+                && match side {
+                    OrderSide::Buy => self.buy_available,
+                    OrderSide::Sell => self.sell_available,
+                },
+            "broker metadata does not admit direction"
+        );
+        Ok(())
+    }
+}
+
 impl PreparedOrder {
     /// Prepare a single order from a currently verified broker instrument and dated terms.
     /// The caller must separately authorize cash, position, margin and freshness.
@@ -757,14 +771,7 @@ impl PreparedOrder {
                 && at.as_u64() - verified.observed_at.as_u64() <= max_metadata_age_ns,
             "stale broker metadata"
         );
-        anyhow::ensure!(
-            verified.api_trade_available
-                && match side {
-                    OrderSide::Buy => verified.buy_available,
-                    OrderSide::Sell => verified.sell_available,
-                },
-            "broker metadata does not admit direction"
-        );
+        verified.require_order_side(side)?;
         terms.money.validate()?;
         let family = verified.manifest.family;
         anyhow::ensure!(
