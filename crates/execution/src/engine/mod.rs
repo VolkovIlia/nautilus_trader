@@ -7962,7 +7962,7 @@ impl ExecutionEngine {
         };
 
         if !position_events.is_empty() {
-            self.index_external_position_reduction(order, &fill, oms_type, position.as_ref());
+            self.index_netting_fill(order, &fill, oms_type, position.as_ref());
         }
 
         // Handle contingent orders for both spread and non-spread instruments
@@ -8036,25 +8036,39 @@ impl ExecutionEngine {
         }
     }
 
-    fn index_external_position_reduction(
+    fn index_netting_fill(
         &self,
         order: &OrderAny,
         fill: &OrderFilled,
         oms_type: OmsType,
         position: Option<&Position>,
     ) {
-        if oms_type == OmsType::Netting
-            && order.is_reduce_only()
-            && let Some(position) = position
-            && position.strategy_id.is_external()
-            && let Err(e) = self.cache.borrow_mut().add_position_id(
-                &position.id,
-                &fill.instrument_id.venue,
-                &fill.client_order_id,
-                &position.strategy_id,
-            )
+        let Some(position) = position else { return };
+        if oms_type != OmsType::Netting || position.account_id != fill.account_id {
+            return;
+        }
+        // Opening a position indexes the first order. A subsequent fill
+        // changes the same position in place without adding its order ID.
+        let external_reduction = order.is_reduce_only() && position.strategy_id.is_external();
+        if !external_reduction
+            && (position.strategy_id != order.strategy_id()
+                || position.trader_id != order.trader_id()
+                || self
+                    .cache
+                    .borrow()
+                    .position_id(&fill.client_order_id)
+                    .is_some())
         {
-            log::error!("Failed to index external position for reducing order: {e}");
+            return;
+        }
+
+        if let Err(e) = self.cache.borrow_mut().add_position_id(
+            &position.id,
+            &fill.instrument_id.venue,
+            &fill.client_order_id,
+            &position.strategy_id,
+        ) {
+            log::error!("Failed to index netting position for filled order: {e}");
         }
     }
 

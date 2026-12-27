@@ -7,6 +7,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     enums::OrderSide,
     financial::{MarginRates, MoneyTerms, QuantityUnit, QuoteConvention, TermsBook},
+    identifiers::VenueOrderId,
     instruments::{Instrument, InstrumentAny},
     types::Currency,
 };
@@ -389,9 +390,10 @@ impl ReconciledSpotHistory {
     // Rebuild the same native stages from the durable ledger on every restart.
     pub(crate) fn local_contract_execution(
         &self,
-        opening: &Self,
+        later: &HashSet<VenueOrderId>,
         order: &crate::orders::PreparedOrder,
         admission: &crate::production_risk::DerivativeAdmission,
+        previous: Option<&crate::production_risk::DerivativeAdmission>,
         working: Option<&crate::orders::BrokerOrderObservation>,
     ) -> anyhow::Result<(
         crate::orders::BrokerOrderObservation,
@@ -404,9 +406,6 @@ impl ReconciledSpotHistory {
             reports::{AllocatedTradeCost, MatchedCosts, allocate_execution_commission},
         };
 
-        self.validate_opening_orders()?;
-        self.verify_opening_income()?;
-        let later = opening.observer_new_orders(self)?;
         let request = order.request_id().to_string();
         let execution = self
             .executions
@@ -419,8 +418,7 @@ impl ReconciledSpotHistory {
             .as_ref()
             .context("missing contract settlement")?;
         anyhow::ensure!(
-            later.len() == 1
-                && later.contains(&broker.venue_order_id)
+            later.contains(&broker.venue_order_id)
                 && execution.operation_id == broker.venue_order_id.as_str()
                 && broker.order_type == OrderType::Limit
                 && broker.placed_at >= order.prepared_at()
@@ -460,7 +458,7 @@ impl ReconciledSpotHistory {
                 multiplier.checked_mul(terms.increment) == Some(terms.tick_value),
                 "inexact option multiplier"
             );
-            admission.verify_option_debit(multiplier, None)?;
+            admission.verify_option_debit(multiplier, previous)?;
         }
         let rub = |amount_nanos| ExactMoney {
             currency: Currency::RUB(),

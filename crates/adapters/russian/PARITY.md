@@ -5707,7 +5707,7 @@ require settlement. Recovery checks the earlier trades before applying any
 additional executions or final fees.
 
 For concurrent local DAY purchases, the production factory and
-`refresh_derivative_state()` reconcile unfilled orders in a journal whose
+`refresh_derivative_state()` reconcile orders and trades in a journal whose
 scope covers the contracts. Each new purchase requires an acknowledged
 group, a common account, trader, strategy and funding policy, and a flat
 opening. Repeated purchases share the position limit for their contract.
@@ -5715,11 +5715,22 @@ The difference between consecutive cumulative funding decisions gives
 each individual reserve and fee. Cancellation releases only that order's
 reserve. Both active lists must agree with the individual broker states,
 operations, collateral and wallet. Native recovery verifies every order
-and venue alias before publishing balances. A trade in such a group
-requires separate settlement and stops this recovery path.
+and venue alias before publishing balances.
+
+A group receipt preserves the operation ledger, active orders and individual
+outcomes together. Recovery requires one local owner for every new execution.
+The remaining lots of each active order are priced again. The broker's order
+block is checked separately from collateral on held futures. Trade facts
+follow ledger time across requests. A final fee on one order can coexist
+with unknown fees on another order in the same netting position. The
+execution engine indexes subsequent filled orders against the existing
+position. Each order's fills and the combined quantity must match before
+the client publishes the account.
 
 Model tests cover three interleaved orders in both futures-first and
-options-first sequences with restarts after each cancellation. Live
+options-first sequences, including two partial orders alongside one
+completed purchase. Recovery from the restored cache then processes a
+canceled remainder and a second execution on the other contract. Live
 restart acceptance and production contract dispatch remain outstanding.
 
 For sandbox derivative submissions with a risk profile, the journal stores

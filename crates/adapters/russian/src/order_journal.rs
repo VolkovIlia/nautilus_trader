@@ -119,6 +119,14 @@ struct SettlementRow {
     evidence: Box<SandboxSettlementEvidence>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContractProgress {
+    pub observation: BrokerOrderObservation,
+    costs: Option<MatchedCosts>,
+    unfilled: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Record {
@@ -184,6 +192,11 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    ProductionContractGroup {
+        history: Box<ReconciledSpotHistory>,
+        active: Vec<BrokerOrderObservation>,
+        progress: Vec<ContractProgress>,
+    },
     PartialProductionContract {
         observation: BrokerOrderObservation,
         listed: Box<BrokerOrderObservation>,
@@ -5248,18 +5261,62 @@ impl OrderJournal {
         working: Option<&BrokerOrderObservation>,
     ) -> anyhow::Result<(BrokerOrderObservation, Option<MatchedCosts>)> {
         let id = self.production_contract_request()?;
+        let later = self.contract_extension(history)?;
+        anyhow::ensure!(later.len() == 1, "expected one local contract execution");
+        let (obs, matched) = self.contract_trade(history, &later, id, None, working)?;
         let entry = &self.entries[&id];
+        anyhow::ensure!(
+            self.private_states
+                .keys()
+                .all(|venue| venue == &obs.venue_order_id)
+                && self
+                    .private_trades
+                    .values()
+                    .all(|trade| trade.venue_order_id == obs.venue_order_id)
+                && (self.private_trades.is_empty()
+                    || self.private_trades.len() == obs.stages.len()
+                        && obs
+                            .stages
+                            .iter()
+                            .all(|stage| self.private_trades.contains_key(&(
+                                entry.order.uid().to_owned(),
+                                stage.trade_id.clone()
+                            )))),
+            "incomplete or foreign private contract executions"
+        );
+        Ok((obs, matched))
+    }
+
+    fn contract_extension(
+        &self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<HashSet<VenueOrderId>> {
         let opening = self
             .rest_spot_baseline()
             .context("missing contract opening")?;
         self.verify_spot_income(history)?;
+        history.validate_opening_orders()?;
+        history.verify_opening_income()?;
+        opening.observer_new_orders(history)
+    }
+
+    fn contract_trade(
+        &self,
+        history: &ReconciledSpotHistory,
+        later: &HashSet<VenueOrderId>,
+        id: UUID4,
+        previous: Option<&DerivativeAdmission>,
+        working: Option<&BrokerOrderObservation>,
+    ) -> anyhow::Result<(BrokerOrderObservation, Option<MatchedCosts>)> {
+        let entry = &self.entries[&id];
         let (obs, matched) = history.local_contract_execution(
-            opening,
+            later,
             &entry.order,
             entry
                 .admission
                 .as_deref()
                 .context("missing derivative admission")?,
+            previous,
             working,
         )?;
 
@@ -5288,27 +5345,160 @@ impl OrderJournal {
             }
         }
         self.validate_observation(&obs, None)?;
+
+        if entry.costs.is_some() {
+            anyhow::ensure!(
+                entry.costs == matched
+                    && entry
+                        .contract_execution
+                        .as_deref()
+                        .is_some_and(|prior| history.executions.contains(prior)),
+                "settled contract evidence changed"
+            );
+        }
+        crate::reports::order_report(self.report_account()?, &entry.order, &obs)?;
+        Ok((obs, matched))
+    }
+
+    // Replay the whole operation ledger once. Every post-opening execution
+    // must resolve to one retained request, including previously settled rows.
+    pub(crate) fn contract_group_progress(
+        &self,
+        history: &ReconciledSpotHistory,
+        active: &[BrokerOrderObservation],
+        mut unfilled: HashMap<UUID4, (serde_json::Value, UnixNanos)>,
+    ) -> anyhow::Result<Vec<ContractProgress>> {
+        let requests = self.production_contract_requests()?;
+        let later = self.contract_extension(history)?;
+        let mut listed: HashMap<_, _> = active.iter().map(|row| (row.request_id, row)).collect();
         anyhow::ensure!(
-            self.private_states
-                .keys()
-                .all(|venue| venue == &obs.venue_order_id)
+            requests.len() > 1 && listed.len() == active.len(),
+            "invalid contract group inventory"
+        );
+        let mut progress = Vec::with_capacity(requests.len());
+        let mut previous = None;
+        let mut venues = HashSet::new();
+        let mut trades = 0;
+
+        for id in requests {
+            let entry = &self.entries[&id];
+            let working = listed.remove(&id);
+            if let Some(row) = working {
+                row.validate_retained(&entry.order)?;
+            }
+            let (mut obs, costs, evidence) = if let Some((mut raw, at)) = unfilled.remove(&id) {
+                Self::retain_contract_fields(&mut raw)?;
+                let state =
+                    BrokerOrderObservation::decode_unfilled_contract(&entry.order, &raw, at)?;
+                self.validate_observation(&state, None)?;
+                anyhow::ensure!(
+                    if state.status.is_terminal() {
+                        working.is_none()
+                    } else {
+                        working.is_some_and(|row| {
+                            crate::class_recovery::same_working_order(&state, row)
+                        })
+                    },
+                    "unfilled contract disagrees with active inventory"
+                );
+                (state, None, Some(raw))
+            } else {
+                let (state, costs) = self.contract_trade(history, &later, id, previous, working)?;
+                let account = self.report_account()?;
+                if let Some(costs) = &costs {
+                    crate::reports::fill_reports(account, &entry.order, &state, costs)?;
+                } else {
+                    crate::reports::partial_contract_facts(account, &entry.order, &state)?;
+                }
+                trades += 1;
+                (state, costs, None)
+            };
+            anyhow::ensure!(
+                venues.insert(obs.venue_order_id.clone()),
+                "duplicate contract venue"
+            );
+            let private = self.private_trades_at(&obs.venue_order_id).count();
+            anyhow::ensure!(
+                private == 0
+                    || private == obs.stages.len()
+                        && obs.stages.iter().all(|stage| self
+                            .private_trades
+                            .contains_key(&(entry.order.uid().to_owned(), stage.trade_id.clone()))),
+                "incomplete private group trades"
+            );
+
+            if let Some(prior) = &entry.latest {
+                let at = obs.observed_at;
+                obs.observed_at = prior.observed_at;
+                if &obs != prior {
+                    obs.observed_at = at;
+                }
+            }
+            progress.push(ContractProgress {
+                observation: obs,
+                costs,
+                unfilled: evidence,
+            });
+            previous = entry.admission.as_deref();
+        }
+        anyhow::ensure!(
+            listed.is_empty()
+                && unfilled.is_empty()
+                && trades == later.len()
+                && self
+                    .private_states
+                    .keys()
+                    .all(|venue| venues.contains(venue))
                 && self
                     .private_trades
                     .values()
-                    .all(|trade| trade.venue_order_id == obs.venue_order_id)
-                && (self.private_trades.is_empty()
-                    || self.private_trades.len() == obs.stages.len()
-                        && obs
-                            .stages
-                            .iter()
-                            .all(|stage| self.private_trades.contains_key(&(
-                                entry.order.uid().to_owned(),
-                                stage.trade_id.clone()
-                            )))),
-            "incomplete or foreign private contract executions"
+                    .all(|trade| venues.contains(&trade.venue_order_id)),
+            "unowned contract execution or order"
         );
-        crate::reports::order_report(self.report_account()?, &entry.order, &obs)?;
-        Ok((obs, matched))
+        Ok(progress)
+    }
+
+    pub(crate) fn retain_contract_group(
+        &mut self,
+        history: ReconciledSpotHistory,
+        active: Vec<BrokerOrderObservation>,
+        progress: Vec<ContractProgress>,
+    ) -> anyhow::Result<()> {
+        let changed = progress
+            .iter()
+            .any(|row| self.latest(row.observation.request_id) != Some(&row.observation));
+        let record = Record::ProductionContractGroup {
+            history: Box::new(history),
+            active,
+            progress,
+        };
+
+        if changed {
+            self.commit(record)
+        } else {
+            self.validate(&record)
+        }
+    }
+
+    pub(crate) fn contract_group_facts(&self, id: UUID4) -> anyhow::Result<Vec<ExecutionFillFact>> {
+        let entry = self.entries.get(&id).context("unknown group order")?;
+        let obs = entry.latest.as_ref().context("missing group state")?;
+        if obs.lots_executed == 0 {
+            return Ok(Vec::new());
+        }
+
+        if let Some(costs) = &entry.costs {
+            return Ok(crate::reports::fill_reports(
+                self.report_account()?,
+                &entry.order,
+                obs,
+                costs,
+            )?
+            .iter()
+            .map(crate::class_recovery::fact)
+            .collect());
+        }
+        self.partial_contract_facts(id)
     }
 
     pub(crate) fn retain_partial_contract(
@@ -5328,7 +5518,7 @@ impl OrderJournal {
 
     fn partial_contract_facts(&self, id: UUID4) -> anyhow::Result<Vec<ExecutionFillFact>> {
         anyhow::ensure!(
-            self.production_contract_request()? == id,
+            self.production_contract_requests()?.contains(&id),
             "unexpected contract request"
         );
         let entry = &self.entries[&id];
@@ -5386,6 +5576,23 @@ impl OrderJournal {
         mut evidence: serde_json::Value,
         at: UnixNanos,
     ) -> anyhow::Result<()> {
+        Self::retain_contract_fields(&mut evidence)?;
+        let order = self.order(id).context("unknown contract request")?;
+        let observation = BrokerOrderObservation::decode_unfilled_contract(order, &evidence, at)?;
+        self.require_consistent_executions()?;
+
+        if self.contradicts_execution(&observation)? {
+            return self.quarantine_execution_conflict(ExecutionConflictEvidence::Observation(
+                observation,
+            ));
+        }
+        self.commit(Record::UnfilledProductionContract {
+            observation,
+            evidence,
+        })
+    }
+
+    fn retain_contract_fields(evidence: &mut serde_json::Value) -> anyhow::Result<()> {
         // Keep only the fields needed to repeat the broker checks on restart.
         evidence
             .as_object_mut()
@@ -5412,19 +5619,7 @@ impl OrderJournal {
                         | "serviceCommission"
                 )
             });
-        let order = self.order(id).context("unknown contract request")?;
-        let observation = BrokerOrderObservation::decode_unfilled_contract(order, &evidence, at)?;
-        self.require_consistent_executions()?;
-
-        if self.contradicts_execution(&observation)? {
-            return self.quarantine_execution_conflict(ExecutionConflictEvidence::Observation(
-                observation,
-            ));
-        }
-        self.commit(Record::UnfilledProductionContract {
-            observation,
-            evidence,
-        })
+        Ok(())
     }
 
     fn validate_observation(
@@ -6004,6 +6199,23 @@ impl OrderJournal {
                         && prior.lots_executed == 0,
                     "cannot abandon replacement while original is unresolved"
                 );
+            }
+            Record::ProductionContractGroup {
+                history,
+                active,
+                progress,
+            } => {
+                let mut unfilled = HashMap::new();
+                for row in progress {
+                    if let Some(raw) = &row.unfilled {
+                        unfilled.insert(
+                            row.observation.request_id,
+                            (raw.clone(), row.observation.observed_at),
+                        );
+                    }
+                }
+                let expected = self.contract_group_progress(history, active, unfilled)?;
+                anyhow::ensure!(&expected == progress, "inconsistent contract group receipt");
             }
             Record::PartialProductionContract {
                 observation,
@@ -6724,6 +6936,25 @@ impl OrderJournal {
                     .expect("validated contract order")
                     .costs = Some(*matched);
             }
+            Record::ProductionContractGroup {
+                history, progress, ..
+            } => {
+                let mut executions: HashMap<_, _> = history
+                    .executions
+                    .into_iter()
+                    .map(|row| (row.operation_id.clone(), row))
+                    .collect();
+
+                for row in progress {
+                    let obs = row.observation;
+                    let id = obs.request_id;
+                    let execution = executions.remove(&obs.venue_order_id);
+                    self.install_observation(obs, None);
+                    let entry = self.entries.get_mut(&id).expect("validated contract group");
+                    entry.contract_execution = execution.map(Box::new);
+                    entry.costs = row.costs;
+                }
+            }
             Record::PartialProductionContract {
                 observation,
                 history,
@@ -7199,6 +7430,7 @@ impl OrderJournal {
         }
         let bytes = self.append(&record)?;
         let changed = match &record {
+            Record::ProductionContractGroup { .. } => true,
             Record::Observe(obs)
             | Record::PartialProductionContract {
                 observation: obs, ..
@@ -7392,6 +7624,15 @@ mod tests {
     fn production_derivative_group_replays_day_purchases(
         #[values(false, true)] option_first: bool,
     ) {
+        verify_contract_group_purchases(option_first, 10);
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_group_recovers_executions(#[values(false, true)] option_first: bool) {
+        verify_contract_group_purchases(option_first, 5);
+    }
+
+    fn verify_contract_group_purchases(option_first: bool, lot_size: u32) {
         use nautilus_model::{
             enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
         };
@@ -7422,6 +7663,9 @@ mod tests {
                 profile.limits.insert(terms.instrument, limit);
             }
             item.observed_at = at;
+            item.manifest.mapping.lot_size = lot_size;
+            terms.money.lot_size = Decimal::from(lot_size);
+            item.source = json!({"instrument":{"lastTradeDate":"1970-01-02T00:00:00Z"}});
             item.manifest.expected_activation = Some(1.into());
             item.manifest.expected_expiry = Some((at.as_u64() + 1_000).into());
             if option_first == (index == 0) {
@@ -7555,7 +7799,7 @@ mod tests {
                 "orderId":format!("venue-{index}"),"orderRequestId":id.to_string(),"instrumentUid":order.uid(),
                 "direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
                 "timeInForce":"TIME_IN_FORCE_DAY","orderDate":now.to_datetime_utc().to_string(),
-                "lotsRequested":"1","lotsExecuted":"0","executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
+                "lotsRequested":order.lots().to_string(),"lotsExecuted":"0","executionReportStatus":"EXECUTION_REPORT_STATUS_NEW",
                 "initialSecurityPrice":{"units":"1","nano":250_000_000,"currency":if order.has_futures_tick() {"pt."} else {"rub"}},
                 "executedOrderPrice":zero,"executedCommission":zero,"serviceCommission":zero,"stages":[]
             });
@@ -7573,6 +7817,12 @@ mod tests {
             max_age_ns: 1_000,
             max_pages: 1,
         };
+
+        if lot_size == 5 {
+            drop(journal);
+            crate::history_recovery::tests::verify_group_execution(&path, &scope, &cache, &rows);
+            return;
+        }
         history.as_of = (at.as_u64() + 90).into();
 
         for index in [None, Some(1), Some(0), Some(2)] {

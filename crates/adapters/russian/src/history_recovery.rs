@@ -2351,6 +2351,285 @@ pub(crate) mod tests {
 
     use super::*;
 
+    pub(crate) fn verify_group_execution(
+        path: &std::path::Path,
+        class: &crate::class_recovery::ClassScope,
+        cache: &Cache,
+        rows: &[(UUID4, Value)],
+    ) {
+        use nautilus_common::messages::execution::GenerateFillReports;
+
+        use crate::{order_journal::OrderJournal, orders::BrokerOrderObservation};
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id("account").unwrap(),
+            opened: 1.into(),
+            instruments: class.instruments(),
+            book: &class.book,
+        };
+        let open =
+            || OrderJournal::reopen_scoped(path, "account", Some(class.instrument())).unwrap();
+        let money = |nanos: i128| json!({"currency":"rub","units":(nanos/1_000_000_000).to_string(),"nano":nanos%1_000_000_000});
+        let mut restored = None;
+
+        for terminal in [false, true] {
+            let mut journal = open();
+            let at = journal.order(rows[0].0).unwrap().prepared_at().as_u64();
+            let stamp = |n| UnixNanos::from(at + n).to_datetime_utc().to_string();
+            let (_, _, _, _, template) = spot_fixture();
+            let mut deposit = template[0].clone();
+            deposit["date"] = json!("1970-01-01T00:00:00.000000005Z");
+            deposit["payment"] = money(100_000_000_000);
+            let mut operations = vec![deposit];
+            let mut wires = HashMap::new();
+
+            for (i, (id, base)) in rows.iter().enumerate() {
+                let order = journal.order(*id).unwrap();
+                let item = class.listing(order.instrument()).unwrap();
+                let mut wire = base.clone();
+                let mut op = template[1].clone();
+                let mut fee = template[2].clone();
+                let venue = format!("venue-{i}");
+                let offset = 30 + u64::try_from(i).unwrap();
+                let complete = i == 2 || terminal && i == 1;
+                let lots = if complete { 2 } else { 1 };
+                let commission = 10_000_001 + i128::try_from(i).unwrap();
+                let payment = if complete {
+                    12_050_000_000_i128
+                } else {
+                    6_000_000_000
+                } * if order.has_futures_tick() { 100 } else { 2 };
+                op["id"] = json!(venue);
+                op["date"] = json!(stamp(offset + 20));
+                op["quantityDone"] = json!((lots * 5).to_string());
+                op["quantityRest"] = json!((10 - lots * 5).to_string());
+                op["instrumentUid"] = json!(order.uid());
+                op["positionUid"] = json!(item.manifest.position_uid);
+                op["payment"] = money(-payment);
+                op["commission"] = money(-commission);
+                fee["id"] = json!(format!("fee-{i}"));
+                fee["parentOperationId"] = json!(venue);
+                fee["date"] = json!(stamp(offset + 30));
+                fee["payment"] = money(-commission);
+                wire["lotsExecuted"] = json!(lots.to_string());
+                wire["executedCommission"] = money(commission);
+                wire["executedOrderPrice"] = money(payment);
+                wire["executionReportStatus"] = json!(if complete {
+                    "EXECUTION_REPORT_STATUS_FILL"
+                } else if terminal {
+                    "EXECUTION_REPORT_STATUS_CANCELLED"
+                } else {
+                    "EXECUTION_REPORT_STATUS_PARTIALLYFILL"
+                });
+                let mut trades = Vec::new();
+                let mut stages = Vec::new();
+
+                for n in 0..lots {
+                    let trade = format!("trade-{i}-{n}");
+                    let time = stamp(offset + 10 * n);
+                    let price = json!({"units":"1","nano":200_000_000+n*10_000_000,"currency":if order.has_futures_tick(){"pt."}else{"rub"}});
+                    trades.push(json!({"num":trade,"date":time,"quantity":"5","price":price}));
+                    stages.push(
+                        json!({"tradeId":trade,"executionTime":time,"quantity":"1","price":price}),
+                    );
+                }
+                op["tradesInfo"]["trades"] = json!(trades);
+                wire["stages"] = json!(stages);
+                wires.insert(venue, (*id, wire, op.clone()));
+                operations.extend([op, fee]);
+            }
+            let mut mixed = if terminal {
+                None
+            } else {
+                Some(
+                    scope
+                        .replay((at + 90).into(), operations[..5].to_vec())
+                        .unwrap(),
+                )
+            };
+            let mut history = scope
+                .replay((at + if terminal { 200 } else { 100 }).into(), operations)
+                .unwrap();
+            let mut active = Vec::new();
+
+            for execution in &mut history.executions {
+                let (id, wire, op) = &wires[&execution.operation_id];
+                let order = journal.order(*id).unwrap();
+                let broker =
+                    if wire["executionReportStatus"] == "EXECUTION_REPORT_STATUS_PARTIALLYFILL" {
+                        let terms = class
+                            .book
+                            .resolve(order.instrument(), order.prepared_at(), order.prepared_at())
+                            .unwrap();
+                        active.push(
+                            BrokerOrderObservation::decode_listed_derivative(
+                                order,
+                                wire.clone(),
+                                terms,
+                                history.as_of,
+                            )
+                            .unwrap(),
+                        );
+                        scope.verify_partial(execution, op, wire, order).unwrap()
+                    } else {
+                        let broker = scope.verify(execution, op, wire.clone()).unwrap();
+                        execution
+                            .confirm_opening(&broker, scope.listing(execution).unwrap(), wire)
+                            .unwrap();
+                        broker
+                    };
+                history
+                    .orders
+                    .insert(execution.operation_id.clone(), broker);
+            }
+            active.reverse();
+            let before = std::fs::read(path).unwrap();
+            let progress = journal
+                .contract_group_progress(&history, &active, HashMap::new())
+                .unwrap();
+
+            if let Some(ref mut mixed) = mixed {
+                for execution in &mut mixed.executions {
+                    let venue = &execution.operation_id;
+                    *execution = history
+                        .executions
+                        .iter()
+                        .find(|row| row.operation_id == *venue)
+                        .unwrap()
+                        .clone();
+                    mixed.orders.insert(
+                        execution.operation_id.clone(),
+                        history.orders[&execution.operation_id].clone(),
+                    );
+                }
+                let (id, raw) = &rows[2];
+                let mut listed = active.clone();
+                listed.push(journal.latest(*id).unwrap().clone());
+                let evidence = HashMap::from([(*id, (raw.clone(), mixed.as_of))]);
+                let staged = journal
+                    .contract_group_progress(mixed, &listed, evidence.clone())
+                    .unwrap();
+                assert!(
+                    journal
+                        .contract_group_progress(&history, &listed, evidence)
+                        .is_err()
+                );
+                let branch = path.with_file_name("mixed-orders.jsonl");
+                std::fs::write(&branch, &before).unwrap();
+                let mut branch_journal =
+                    OrderJournal::reopen_scoped(&branch, "account", Some(class.instrument()))
+                        .unwrap();
+                branch_journal
+                    .retain_contract_group(mixed.clone(), listed, staged)
+                    .unwrap();
+                drop(branch_journal);
+                let recovered =
+                    OrderJournal::reopen_scoped(&branch, "account", Some(class.instrument()))
+                        .unwrap();
+                assert_eq!(recovered.pending().len(), 3);
+                assert!(recovered.contract_group_facts(*id).unwrap().is_empty());
+                for (prior, _) in &rows[..2] {
+                    assert_eq!(recovered.contract_group_facts(*prior).unwrap().len(), 1);
+                }
+            }
+            let mut missing = progress.clone();
+            missing.pop();
+            assert!(
+                journal
+                    .retain_contract_group(history.clone(), active.clone(), missing)
+                    .is_err()
+            );
+            let mut changed = history.clone();
+            changed.cash_nanos += 1;
+            assert!(
+                journal
+                    .retain_contract_group(changed, active.clone(), progress.clone())
+                    .is_err()
+            );
+            let mut changed = history.clone();
+            changed.orders.get_mut("venue-1").unwrap().request_id = rows[0].0.to_string();
+            assert!(
+                journal
+                    .retain_contract_group(changed, active.clone(), progress.clone())
+                    .is_err()
+            );
+
+            if !terminal {
+                let mut bad = active.clone();
+                bad[0].stages[0].trade_id = "foreign".into();
+                assert!(
+                    journal
+                        .contract_group_progress(&history, &bad, HashMap::new())
+                        .is_err()
+                );
+                assert!(
+                    journal
+                        .contract_group_progress(&history, &active[1..], HashMap::new())
+                        .is_err()
+                );
+            }
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            journal
+                .retain_contract_group(history.clone(), active.clone(), progress)
+                .unwrap();
+            drop(journal);
+            let durable = std::fs::read(path).unwrap();
+            let query = GenerateFillReports::new(
+                UUID4::new(),
+                history.as_of,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let facts = OrderJournal::read_execution_facts(
+                path,
+                "account",
+                Some(class.instrument()),
+                &query,
+                class.instruments(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(facts.len(), if terminal { 5 } else { 4 });
+            assert_eq!(
+                facts
+                    .iter()
+                    .filter(|row| row.commission == FillCommission::Unknown)
+                    .count(),
+                if terminal { 0 } else { 2 }
+            );
+            let mut journal = open();
+            let mut later = history.clone();
+            later.as_of = (history.as_of.as_u64() + 1).into();
+            let repeat = journal
+                .contract_group_progress(&later, &active, HashMap::new())
+                .unwrap();
+            journal
+                .retain_contract_group(later, active, repeat)
+                .unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), durable);
+            assert_eq!(journal.pending().len(), if terminal { 0 } else { 2 });
+            let replay = |prior| {
+                crate::class_recovery::check_local_contract_replay(
+                    path,
+                    class,
+                    &journal,
+                    &history,
+                    &[],
+                    prior,
+                )
+            };
+            let retained = replay(cache);
+            if let Some(prior) = &restored {
+                replay(prior);
+            }
+            restored = Some(retained);
+        }
+    }
+
     pub(crate) fn verify_local_contract_settlement(
         path: &std::path::Path,
         item: &VerifiedInstrument,

@@ -6544,8 +6544,8 @@ impl PyTBankProductionExecutionClientConfig {
 
     /// Reconcile a production derivative account with the node stopped.
     /// Returns account state and mass status. A local contract journal also recovers
-    /// one purchase with confirmed trades or concurrent unfilled DAY purchases
-    /// and their remaining reserves, including cancellations.
+    /// concurrent DAY purchases, partial executions and remaining reserves.
+    /// Individual execution fees stay unknown until the order settles.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[tuple[nautilus_trader.model.AccountState, nautilus_trader.model.ExecutionMassStatus]]", imports = ("typing", "nautilus_trader.model")))]
     fn refresh_derivative_state<'py>(
         &self,

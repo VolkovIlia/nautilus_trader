@@ -1643,6 +1643,16 @@ impl SandboxOrderClient {
         Ok((cut, facts))
     }
 
+    pub(crate) fn retain_contract_group(
+        &mut self,
+        history: crate::history_recovery::ReconciledSpotHistory,
+        active: Vec<BrokerOrderObservation>,
+        progress: Vec<crate::order_journal::ContractProgress>,
+    ) -> anyhow::Result<()> {
+        self.journal
+            .retain_contract_group(history, active, progress)
+    }
+
     pub(crate) fn retain_partial_contract(
         &mut self,
         history: crate::history_recovery::ReconciledSpotHistory,
@@ -3789,6 +3799,17 @@ impl SandboxOrderClient {
     ) -> anyhow::Result<BrokerOrderObservation> {
         let (raw, received_at) = self.read_order_state(request_id, by_exchange).await?;
         self.record_order_state(request_id, raw, received_at)
+    }
+
+    pub(crate) async fn read_contract_state(
+        &self,
+        id: UUID4,
+    ) -> anyhow::Result<(serde_json::Value, UnixNanos)> {
+        anyhow::ensure!(
+            self.journal.is_production_contract(id),
+            "unknown production contract"
+        );
+        self.read_order_state(id, false).await
     }
 
     async fn read_order_state(

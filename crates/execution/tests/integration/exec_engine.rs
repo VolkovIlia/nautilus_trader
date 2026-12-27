@@ -12760,6 +12760,55 @@ mod external_candidates {
 }
 
 #[rstest]
+#[case::increase(OrderSide::Buy, 125_000)]
+#[case::reduce(OrderSide::Sell, 75_000)]
+fn test_netting_indexes_follow_on_order_after_fill(
+    mut execution_engine: ExecutionEngine,
+    #[case] side: OrderSide,
+    #[case] expected: i64,
+) {
+    let instrument = audusd_sim();
+    let account = AccountId::test_default();
+    register_stub_client(
+        &mut execution_engine,
+        account,
+        &instrument,
+        OmsType::Netting,
+    );
+    let first = ClientOrderId::from("FIRST");
+    let next = ClientOrderId::from("NEXT");
+    for (id, direction, size) in [(first, OrderSide::Buy, 100_000), (next, side, 25_000)] {
+        let order = OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(direction)
+            .quantity(Quantity::from(size))
+            .build();
+        add_order_and_process_fill(
+            &mut execution_engine,
+            &order,
+            &instrument,
+            account,
+            &format!("V-{id}"),
+            id.as_str(),
+        );
+    }
+    let cache = execution_engine.cache().borrow();
+    let target = cache.position_id(&first).unwrap();
+    assert_eq!(cache.position_id(&next), Some(target));
+    assert_eq!(cache.order(&next).unwrap().position_id(), Some(*target));
+    assert_eq!(
+        cache.position(target).unwrap().quantity,
+        Quantity::from(expected)
+    );
+    let orders = cache.orders_for_position(target);
+    assert_eq!(orders.len(), 2);
+    for id in [first, next] {
+        assert!(orders.iter().any(|order| order.client_order_id() == id));
+    }
+}
+
+#[rstest]
 fn test_netting_non_reduce_only_fill_does_not_reduce_external_position(
     mut execution_engine: ExecutionEngine,
 ) {

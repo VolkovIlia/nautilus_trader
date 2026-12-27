@@ -343,24 +343,19 @@ impl TBankClient {
             .await
     }
 
-    pub(crate) async fn read_partial_contract(
+    pub(crate) async fn read_local_contracts(
         &self,
         scope: &history_recovery::ContractHistory<'_>,
         max_pages: usize,
-        order: &crate::orders::PreparedOrder,
-        venue: &str,
+        partial: &HashMap<&str, &crate::orders::PreparedOrder>,
     ) -> anyhow::Result<history_recovery::ReconciledSpotHistory> {
         let (history, _, _) = self
-            .contract_orders(
-                scope,
-                max_pages,
-                None,
-                Some(&HashSet::new()),
-                Some((order, venue)),
-            )
+            .contract_orders(scope, max_pages, None, Some(&HashSet::new()), Some(partial))
             .await?;
         anyhow::ensure!(
-            history.orders.contains_key(venue),
+            partial
+                .keys()
+                .all(|venue| history.orders.contains_key(*venue)),
             "missing active contract operation"
         );
         Ok(history)
@@ -372,7 +367,7 @@ impl TBankClient {
         max_pages: usize,
         selected: Option<&VerifiedInstrument>,
         report_ids: Option<&HashSet<&str>>,
-        partial: Option<(&crate::orders::PreparedOrder, &str)>,
+        partial: Option<&HashMap<&str, &crate::orders::PreparedOrder>>,
     ) -> anyhow::Result<(
         history_recovery::ReconciledSpotHistory,
         UnixNanos,
@@ -407,8 +402,8 @@ impl TBankClient {
                 .get(&execution.operation_id)
                 .context("missing derivative operation")?;
 
-            if let Some((local, venue)) = partial
-                && venue == execution.operation_id
+            if let Some(local) =
+                partial.and_then(|orders| orders.get(execution.operation_id.as_str()))
             {
                 let order = scope.verify_partial(execution, row, &raw, local)?;
                 history.orders.insert(execution.operation_id.clone(), order);

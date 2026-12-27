@@ -51,7 +51,11 @@ impl DerivativeOpening {
             .position(&entry.position_id().context("missing contract position")?)
             .context("missing contract purchase")?;
         anyhow::ensure!(
-            position.events == opening.fills,
+            position
+                .events
+                .iter()
+                .filter(|fill| fill.client_order_id == entry.client_order_id())
+                .eq(&opening.fills),
             "recovered position events differ from the original contract fills"
         );
         Ok(opening)
