@@ -203,6 +203,23 @@ impl OpeningTerms {
         self.validate(execution, order)
     }
 
+    pub(super) fn verify_local_limit(
+        &self,
+        order: &crate::orders::PreparedOrder,
+    ) -> anyhow::Result<()> {
+        let terms = self
+            .confirmed
+            .as_ref()
+            .context("missing verified contract order terms")?;
+        let limit = terms.limit_nanos.context("missing broker contract limit")?;
+        anyhow::ensure!(
+            terms.time_in_force == Some(order.instruction().native_type().1)
+                && order.native_price() == Some(Decimal::try_from_i128_with_scale(limit, 9)?),
+            "executed contract instruction or limit differs from admission"
+        );
+        Ok(())
+    }
+
     pub(crate) fn report(
         &self,
         account: AccountId,

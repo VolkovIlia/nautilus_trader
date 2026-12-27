@@ -1568,6 +1568,28 @@ impl PreparedOrder {
         Ok(())
     }
 
+    pub(crate) fn contract_stage_price(
+        &self,
+        nanos: i128,
+        tick_value: Decimal,
+    ) -> anyhow::Result<ExactMoney> {
+        if let Some(tick) = &self.futures_tick {
+            anyhow::ensure!(
+                tick.value.amount_nanos == ratio(tick_value, Decimal::ONE, 9)?,
+                "historical futures tick differs from admission"
+            );
+            return tick.notional(Decimal::try_from_i128_with_scale(nanos, 9)?);
+        }
+        anyhow::ensure!(
+            self.family == Some(InstrumentFamily::Option),
+            "missing futures tick"
+        );
+        Ok(ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos: nanos,
+        })
+    }
+
     pub(crate) fn native_stage_quote(&self, price: ExactMoney) -> anyhow::Result<Decimal> {
         if let Some(tick) = &self.futures_tick {
             return tick.points(price);

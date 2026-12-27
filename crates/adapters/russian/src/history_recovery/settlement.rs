@@ -383,3 +383,124 @@ impl ReconciledSpotHistory {
         Ok(())
     }
 }
+
+impl ReconciledSpotHistory {
+    // Operations, order terms and custody have already converged at the broker.
+    // Rebuild the same native stages from the durable ledger on every restart.
+    pub(crate) fn local_contract_execution(
+        &self,
+        opening: &Self,
+        order: &crate::orders::PreparedOrder,
+        admission: &crate::production_risk::DerivativeAdmission,
+    ) -> anyhow::Result<(
+        crate::orders::BrokerOrderObservation,
+        crate::reports::MatchedCosts,
+    )> {
+        use nautilus_model::{enums::OrderType, financial::ExactMoney};
+
+        use crate::{
+            orders::{BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus},
+            reports::{AllocatedTradeCost, MatchedCosts, allocate_execution_commission},
+        };
+
+        self.validate_opening_orders()?;
+        self.verify_opening_income()?;
+        let later = opening.observer_new_orders(self)?;
+        let request = order.request_id().to_string();
+        let execution = self
+            .executions
+            .iter()
+            .find(|row| self.orders[&row.operation_id].request_id == request)
+            .context("missing local contract execution")?;
+        let broker = &self.orders[&execution.operation_id];
+        let terms = execution
+            .contract
+            .as_ref()
+            .context("missing contract settlement")?;
+        anyhow::ensure!(
+            later.len() == 1
+                && later.contains(&broker.venue_order_id)
+                && execution.operation_id == broker.venue_order_id.as_str()
+                && broker.order_type == OrderType::Limit
+                && broker.placed_at >= order.prepared_at()
+                && execution.instrument_id == order.instrument()
+                && execution.side == order.side()
+                && Some(terms.family) == order.family()
+                && terms.uid == order.uid()
+                && terms.terms_id == order.terms_id()
+                && order.matches_contract(&terms.position_uid, terms.increment)
+                && order.native_units(1)? == i64::from(terms.lot_size)
+                && order.native_units(order.lots())? == terms.requested_units,
+            "contract operation differs from local submission"
+        );
+        execution
+            .opening
+            .as_ref()
+            .context("missing historical order terms")?
+            .verify_local_limit(order)?;
+
+        if terms.family == InstrumentFamily::Option {
+            let multiplier = terms
+                .tick_value
+                .checked_div(terms.increment)
+                .context("invalid premium tick")?;
+            anyhow::ensure!(
+                multiplier.checked_mul(terms.increment) == Some(terms.tick_value),
+                "inexact option multiplier"
+            );
+            admission.verify_option_debit(multiplier)?;
+        }
+        let weights: Vec<_> = execution
+            .trades
+            .iter()
+            .map(|trade| (trade.id.as_str(), trade.units))
+            .collect();
+        let fees = allocate_execution_commission(execution.commission_nanos, &weights)?;
+        let rub = |amount_nanos| ExactMoney {
+            currency: Currency::RUB(),
+            amount_nanos,
+        };
+        let mut lots = 0_i64;
+        let mut costs = Vec::with_capacity(fees.len());
+        for (trade, fee) in execution.trades.iter().zip(fees) {
+            let stage = BrokerFillStage {
+                trade_id: trade.id.to_string(),
+                lots: trade.units / i64::from(terms.lot_size),
+                execution_at: trade.at,
+                price: order.contract_stage_price(trade.price_nanos, terms.tick_value)?,
+            };
+            lots = lots
+                .checked_add(stage.lots)
+                .context("contract lot overflow")?;
+            costs.push(AllocatedTradeCost {
+                stage,
+                commission: rub(fee),
+            });
+        }
+        costs.sort_unstable_by(|a, b| {
+            (a.stage.execution_at, &a.stage.trade_id)
+                .cmp(&(b.stage.execution_at, &b.stage.trade_id))
+        });
+        let observation = BrokerOrderObservation {
+            request_id: order.request_id(),
+            venue_order_id: broker.venue_order_id.to_string(),
+            status: if lots == order.lots() {
+                BrokerOrderStatus::Filled
+            } else {
+                BrokerOrderStatus::Cancelled
+            },
+            lots_requested: order.lots(),
+            lots_executed: lots,
+            actual_commission: Some(rub(execution.commission_nanos)),
+            stages: costs.iter().map(|cost| cost.stage.clone()).collect(),
+            observed_at: self.as_of,
+            order_date: Some(broker.placed_at),
+        };
+        let matched = MatchedCosts {
+            operation_id: execution.operation_id.clone(),
+            costs,
+            bond_cash: None,
+        };
+        Ok((observation, matched))
+    }
+}

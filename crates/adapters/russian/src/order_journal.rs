@@ -184,6 +184,11 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    SettledProductionContract {
+        observation: BrokerOrderObservation,
+        matched: Box<MatchedCosts>,
+        history: Box<ReconciledSpotHistory>,
+    },
     UnfilledProductionContract {
         observation: BrokerOrderObservation,
         evidence: serde_json::Value,
@@ -307,6 +312,7 @@ struct Entry {
     stages: HashMap<String, BrokerFillStage>,
     costs: Option<MatchedCosts>,
     settlement: Option<Box<SandboxSettlementEvidence>>,
+    contract_execution: Option<Box<HistoricalSpotExecution>>,
 }
 
 impl Entry {
@@ -5101,6 +5107,100 @@ impl OrderJournal {
             )
     }
 
+    pub(crate) fn production_contract_request(&self) -> anyhow::Result<UUID4> {
+        self.require_consistent_executions()?;
+        let [id] = self.requests()[..] else {
+            anyhow::bail!("expected one retained production contract");
+        };
+        anyhow::ensure!(
+            self.is_production_contract(id)
+                && self.production_scope().len() == 1
+                && self.undispatched_queue()?.is_empty()
+                && !self.has_pending_list_members()?,
+            "unresolved or mixed production contract scope"
+        );
+        Ok(id)
+    }
+
+    fn contract_settlement(
+        &self,
+        history: &ReconciledSpotHistory,
+    ) -> anyhow::Result<(BrokerOrderObservation, MatchedCosts)> {
+        let id = self.production_contract_request()?;
+        let entry = &self.entries[&id];
+        let opening = self
+            .rest_spot_baseline()
+            .context("missing contract opening")?;
+        self.verify_spot_income(history)?;
+        let (obs, matched) = history.local_contract_execution(
+            opening,
+            &entry.order,
+            entry
+                .admission
+                .as_deref()
+                .context("missing derivative admission")?,
+        )?;
+        self.validate_observation(&obs, None)?;
+        anyhow::ensure!(
+            self.private_states
+                .keys()
+                .all(|venue| venue == &obs.venue_order_id)
+                && self
+                    .private_trades
+                    .values()
+                    .all(|trade| trade.venue_order_id == obs.venue_order_id)
+                && (self.private_trades.is_empty()
+                    || self.private_trades.len() == obs.stages.len()
+                        && obs
+                            .stages
+                            .iter()
+                            .all(|stage| self.private_trades.contains_key(&(
+                                entry.order.uid().to_owned(),
+                                stage.trade_id.clone()
+                            )))),
+            "incomplete or foreign private contract executions"
+        );
+        crate::reports::order_report(self.report_account()?, &entry.order, &obs)?;
+        Ok((obs, matched))
+    }
+
+    pub(crate) fn retain_contract_execution(
+        &mut self,
+        history: ReconciledSpotHistory,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let (mut observation, matched) = self.contract_settlement(&history)?;
+        let entry = &self.entries[&observation.request_id];
+        if let Some(prior) = &entry.contract_execution {
+            observation.observed_at = entry
+                .terminal_at
+                .context("missing first terminal timestamp")?;
+            anyhow::ensure!(
+                history.executions.contains(prior)
+                    && entry.latest.as_ref() == Some(&observation)
+                    && entry.costs.as_ref() == Some(&matched),
+                "settled contract evidence changed"
+            );
+            return crate::reports::fill_reports(
+                self.report_account()?,
+                &entry.order,
+                &observation,
+                &matched,
+            );
+        }
+        let fills = crate::reports::fill_reports(
+            self.report_account()?,
+            &entry.order,
+            &observation,
+            &matched,
+        )?;
+        self.commit(Record::SettledProductionContract {
+            observation,
+            matched: Box::new(matched),
+            history: Box::new(history),
+        })?;
+        Ok(fills)
+    }
+
     pub(crate) fn observe_unfilled_contract(
         &mut self,
         id: UUID4,
@@ -5735,6 +5835,22 @@ impl OrderJournal {
                     "cannot abandon replacement while original is unresolved"
                 );
             }
+            Record::SettledProductionContract {
+                observation,
+                matched,
+                history,
+            } => {
+                let (obs, costs) = self.contract_settlement(history)?;
+                let entry = &self.entries[&obs.request_id];
+                anyhow::ensure!(
+                    entry.costs.is_none()
+                        && entry.contract_execution.is_none()
+                        && obs == *observation
+                        && costs == **matched,
+                    "invalid or duplicate contract settlement"
+                );
+                crate::reports::fill_reports(self.report_account()?, &entry.order, &obs, &costs)?;
+            }
             Record::UnfilledProductionContract {
                 observation,
                 evidence,
@@ -6268,6 +6384,7 @@ impl OrderJournal {
                 stages: HashMap::new(),
                 costs: None,
                 settlement: None,
+                contract_execution: None,
             },
         );
     }
@@ -6292,6 +6409,7 @@ impl OrderJournal {
                 stages: HashMap::new(),
                 costs: None,
                 settlement: None,
+                contract_execution: None,
             },
         );
     }
@@ -6390,6 +6508,21 @@ impl OrderJournal {
                 observation,
                 executed_nanos,
             } => self.install_observation(observation, Some(executed_nanos)),
+            Record::SettledProductionContract {
+                observation,
+                matched,
+                history,
+            } => {
+                let id = observation.request_id;
+                self.install_observation(observation, None);
+                let entry = self.entries.get_mut(&id).expect("validated contract order");
+                entry.contract_execution = history
+                    .executions
+                    .into_iter()
+                    .find(|row| row.operation_id == matched.operation_id)
+                    .map(Box::new);
+                entry.costs = Some(*matched);
+            }
             Record::Observe(obs)
             | Record::UnfilledProductionContract {
                 observation: obs, ..
@@ -6846,6 +6979,9 @@ impl OrderJournal {
         let bytes = self.append(&record)?;
         let changed = match &record {
             Record::Observe(obs)
+            | Record::SettledProductionContract {
+                observation: obs, ..
+            }
             | Record::UnfilledProductionContract {
                 observation: obs, ..
             }
@@ -7017,6 +7153,18 @@ mod tests {
         #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
         #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
     ) {
+        verify_contract_submission(family, tif, 10);
+    }
+
+    #[rstest::rstest]
+    fn production_derivative_settlement_replays_local_fills(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+        #[values(TimeInForce::Day, TimeInForce::Ioc)] tif: TimeInForce,
+    ) {
+        verify_contract_submission(family, tif, 5);
+    }
+
+    fn verify_contract_submission(family: InstrumentFamily, tif: TimeInForce, lot_size: u32) {
         use nautilus_model::{
             enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
         };
@@ -7031,6 +7179,8 @@ mod tests {
         let (mut item, mut terms) = fixture();
         let (mut profile, _, at) = setup();
         item.observed_at = at;
+        item.manifest.mapping.lot_size = lot_size;
+        terms.money.lot_size = Decimal::from(lot_size);
         item.manifest.family = family;
         if family == InstrumentFamily::Future {
             terms.money.quotation = QuoteConvention::Points {
@@ -7184,7 +7334,16 @@ mod tests {
             Some(event)
         );
         let original = std::fs::read_to_string(&path).unwrap();
-        verify_unfilled_contract_recovery(&path, &order, tif);
+        if lot_size == 10 {
+            verify_unfilled_contract_recovery(&path, &order, tif);
+        } else {
+            crate::history_recovery::tests::verify_local_contract_settlement(
+                &path,
+                &item,
+                &TermsBook::new(vec![terms]).unwrap(),
+                &order,
+            );
+        }
         let without_receipt = original
             .lines()
             .filter(|row| !row.contains("DirectAdmission"))

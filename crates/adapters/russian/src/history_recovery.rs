@@ -2276,7 +2276,7 @@ fn spot_ledger(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use nautilus_common::messages::execution::{
         GenerateOrderStatusReport, GenerateOrderStatusReports,
     };
@@ -2286,6 +2286,203 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    pub(crate) fn verify_local_contract_settlement(
+        path: &std::path::Path,
+        item: &VerifiedInstrument,
+        book: &TermsBook,
+        order: &crate::orders::PreparedOrder,
+    ) {
+        use nautilus_common::messages::execution::GenerateFillReports;
+
+        use crate::order_journal::OrderJournal;
+
+        let at = order.prepared_at();
+        let id = order.request_id();
+        let anchor = Some(order.instrument());
+        let original = std::fs::read(path).unwrap();
+        let open = || OrderJournal::reopen_scoped(path, "account", anchor).unwrap();
+
+        let mut listing = item.clone();
+        listing.manifest.expected_activation = Some(1.into());
+        listing.manifest.expected_expiry = Some((at.as_u64() + 1_000).into());
+        listing.source = json!({"instrument":{"lastTradeDate":"1970-01-02T00:00:00Z"}});
+        let item = &listing;
+        let scope = ContractHistory {
+            environment: Environment::Production,
+            account: Environment::Production.account_id("account").unwrap(),
+            opened: 1.into(),
+            instruments: std::slice::from_ref(item),
+            book,
+        };
+
+        for filled in [1_i64, 2] {
+            std::fs::write(path, &original).unwrap();
+            let mut journal = open();
+            let future = order.has_futures_tick();
+            let gross = if filled == 1 {
+                6_000_000_000_i128
+            } else {
+                12_050_000_000
+            };
+            let payment = gross * if future { 100 } else { 2 };
+            let money = |nanos: i128| json!({"currency":"rub","units":(nanos / 1_000_000_000).to_string(),"nano":nanos % 1_000_000_000});
+            let fee = 10_000_001;
+            let unit = if future { "pt." } else { "rub" };
+            let (_, _, _, _, mut rows) = spot_fixture();
+            rows[0]["date"] = json!("1970-01-01T00:00:00.000000005Z");
+            rows[0]["payment"] = money(100_000_000_000);
+            rows[1]["date"] = json!("1970-01-01T21:00:00.000000003Z");
+            rows[1]["quantityDone"] = json!((filled * 5).to_string());
+            rows[1]["quantityRest"] = json!((10 - filled * 5).to_string());
+            rows[1]["instrumentUid"] = json!(item.manifest.mapping.uid);
+            rows[1]["positionUid"] = json!(item.manifest.position_uid);
+            rows[1]["payment"] = money(-payment);
+            rows[1]["commission"] = money(-fee);
+            rows[2]["date"] = json!("1970-01-01T21:00:00.000000004Z");
+            rows[2]["payment"] = money(-fee);
+            let mut trades = Vec::new();
+            let mut stages = Vec::new();
+
+            for n in 0..filled {
+                let trade = if n == 0 { "first" } else { "second" };
+                let time = if n == 0 {
+                    "1970-01-01T21:00:00.000000001Z"
+                } else {
+                    "1970-01-01T21:00:00.000000002Z"
+                };
+                let price =
+                    json!({"units":"1","nano":200_000_000 + n * 10_000_000,"currency":unit});
+                trades.push(json!({"num":trade,"date":time,"quantity":"5","price":price}));
+                stages.push(
+                    json!({"tradeId":trade,"executionTime":time,"quantity":"1","price":price}),
+                );
+            }
+            rows[1]["tradesInfo"]["trades"] = json!(trades);
+            let mut history = scope
+                .replay((at.as_u64() + 100).into(), rows.clone())
+                .unwrap();
+            let wire = json!({
+                "orderId":"buy", "orderRequestId":id.to_string(), "instrumentUid":item.manifest.mapping.uid,
+                "orderDate":"1970-01-01T21:00:00Z","orderType":"ORDER_TYPE_LIMIT",
+                "direction":"ORDER_DIRECTION_BUY","stages":stages,
+                "executedOrderPrice":money(payment),"executedCommission":money(fee),
+                "lotsRequested":"2", "lotsExecuted":filled.to_string(),
+                "timeInForce":order.request_body().unwrap()["timeInForce"],
+                "executionReportStatus":if filled == 2 {"EXECUTION_REPORT_STATUS_FILL"} else {"EXECUTION_REPORT_STATUS_CANCELLED"},
+                "initialSecurityPrice":{"units":"1","nano":250_000_000,"currency":unit},
+            });
+            let execution = &mut history.executions[0];
+            let broker = scope.verify(execution, &rows[1], wire.clone()).unwrap();
+            execution.confirm_opening(&broker, item, &wire).unwrap();
+            history
+                .orders
+                .insert(execution.operation_id.clone(), broker.clone());
+            assert_eq!(
+                history.cash_nanos,
+                100_000_000_000 - fee - if future { 0 } else { payment }
+            );
+
+            if order.instruction() == crate::orders::OrderInstruction::LimitDay {
+                let mut new = wire.clone();
+                new["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_NEW");
+                new["lotsExecuted"] = json!("0");
+                new["executedCommission"] = money(0);
+                new["executedOrderPrice"] = money(0);
+                new["stages"] = json!([]);
+                journal.observe_unfilled_contract(id, new, at).unwrap();
+                drop(journal);
+                journal = open();
+            }
+            let pending = std::fs::read(path).unwrap();
+
+            for field in [
+                "request",
+                "fee",
+                "cash",
+                "position",
+                "price",
+                "instruction",
+                "date",
+                "quantity",
+            ] {
+                let mut bad = history.clone();
+                let row = &mut bad.executions[0];
+                match field {
+                    "request" => bad.orders.get_mut("buy").unwrap().request_id = "other".into(),
+                    "fee" => row.commission_nanos += 1,
+                    "cash" => bad.cash_nanos -= 1,
+                    "position" => bad.positions.clear(),
+                    "date" => {
+                        bad.orders.get_mut("buy").unwrap().placed_at = (at.as_u64() - 1).into();
+                    }
+                    "quantity" => row.trades[0].units += 1,
+                    "price" | "instruction" => {
+                        let mut changed = wire.clone();
+                        if field == "price" {
+                            changed["initialSecurityPrice"]["nano"] = json!(260_000_000);
+                        } else {
+                            changed["timeInForce"] = json!("TIME_IN_FORCE_UNSPECIFIED");
+                        }
+                        row.confirm_opening(&broker, item, &changed).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(journal.retain_contract_execution(bad).is_err(), "{field}");
+            }
+            assert_eq!(std::fs::read(path).unwrap(), pending);
+            let fills = journal.retain_contract_execution(history.clone()).unwrap();
+            assert_eq!(fills.len(), usize::try_from(filled).unwrap());
+            assert!(
+                fills
+                    .iter()
+                    .all(|fill| fill.client_order_id == Some(order.client_order_id())
+                        && fill.venue_order_id == broker.venue_order_id
+                        && fill.last_qty.as_decimal() == Decimal::from(5))
+            );
+            assert_eq!(fills[0].last_px.as_decimal(), Decimal::new(12, 1));
+            assert_eq!(
+                fills
+                    .iter()
+                    .map(|fill| fill.commission.as_decimal())
+                    .sum::<Decimal>(),
+                Decimal::from_i128_with_scale(fee, 9)
+            );
+            drop(journal);
+            let data = std::fs::read(path).unwrap();
+            let mut journal = open();
+            assert!(journal.pending().is_empty());
+            let latest = journal.latest(id).unwrap();
+            assert_eq!(latest.lots_executed, filled);
+            assert_eq!(
+                latest.status,
+                if filled == 2 {
+                    crate::orders::BrokerOrderStatus::Filled
+                } else {
+                    crate::orders::BrokerOrderStatus::Cancelled
+                }
+            );
+            history.as_of = (history.as_of.as_u64() + 1).into();
+            let repeated = journal.retain_contract_execution(history.clone()).unwrap();
+            assert_eq!(repeated[0].ts_init, fills[0].ts_init);
+            history.executions[0].contract.as_mut().unwrap().fee_id = Some("changed".into());
+            assert!(journal.retain_contract_execution(history).is_err());
+            drop(journal);
+            let query =
+                GenerateFillReports::new(UUID4::new(), at, None, None, None, None, None, None);
+            let restored =
+                OrderJournal::read_fill_reports(path, "account", anchor, &query).unwrap();
+            assert_eq!(restored.len(), fills.len());
+            assert_eq!(restored[0].commission, fills[0].commission);
+            assert_eq!(std::fs::read(path).unwrap(), data);
+            let text = std::str::from_utf8(&data).unwrap();
+            let changed = text.replace(r#""fee_id":"fee""#, r#""fee_id":"deposit""#);
+            assert_ne!(changed, text);
+            let broken = path.with_file_name("changed-settlement.jsonl");
+            std::fs::write(&broken, changed).unwrap();
+            assert!(OrderJournal::read_fill_reports(&broken, "account", anchor, &query).is_err());
+        }
+    }
 
     #[rstest::rstest]
     #[case::fixed(false)]

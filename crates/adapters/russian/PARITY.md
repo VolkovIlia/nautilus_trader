@@ -5652,10 +5652,25 @@ broker evidence resolves it. Recovery checks the original limit in points
 for futures and RUB for options. A working DAY order requires a dated
 broker state. Cancellation and rejection require empty stages and explicit
 zero execution and fees. Replay rechecks those fields before publishing a
-native order status. An IOC cannot become a resting order. Executed states
-still require independent settlement evidence and remain unresolved here.
-Production contract dispatch remains disabled.
-The read-only observer refuses a journal containing a local intent.
+native order status. An IOC cannot become a resting order.
+
+With the node stopped, call `recover_derivative_fills()` on
+`TBankProductionExecutionConfig` in Rust or
+`TBankProductionExecutionClientConfig` in Python to reconcile a single
+locally admitted contract on a quiet account. Recovery requires one new
+terminal order with complete execution stages, matching limit and time
+in force, stable operations and reconciled cash, positions and collateral.
+A partial execution requires confirmation of cancellation of the remainder.
+An order state alone cannot establish settlement.
+
+The journal retains the verified history, native observation and allocated
+fees in one record. Replay recomputes the fill quantities, quotes and fees.
+Futures consideration establishes the execution value without debiting
+principal. Option premiums use the admitted multiplier. Repeating recovery
+returns the original client order ID and timestamps without appending
+another fill. Further trades, changed evidence or missing terms prevent
+automatic reconciliation. Production contract dispatch remains disabled.
+The read-only observer still refuses a journal containing a local intent.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

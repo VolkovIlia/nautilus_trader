@@ -6454,6 +6454,19 @@ impl PyTBankProductionExecutionClientConfig {
         })
     }
 
+    /// Reconcile one locally submitted production contract on a quiet account with the node stopped.
+    /// Retains verified trades and fees in the journal. Never submits an order.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]
+    fn recover_derivative_fills<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let config = self.execution.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            config
+                .recover_derivative_fills()
+                .await
+                .map_err(to_pyruntime_err)
+        })
+    }
+
     /// Verify and retain securities or derivative executions for a production observer.
     /// Requires a quiet account, a single history scope and an unlocked observer journal.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[nautilus_trader.model.FillReport]]", imports = ("typing", "nautilus_trader.model")))]

@@ -1729,17 +1729,54 @@ impl TBankProductionExecutionConfig {
     }
 
     pub(super) fn derivative_observer(&self) -> anyhow::Result<SandboxOrderClient> {
+        let owner = self.contract_journal_owner()?;
+        ClassScope::check_observer_journal(owner.journal(), self.instrument)?;
+        Ok(owner)
+    }
+
+    fn contract_journal_owner(&self) -> anyhow::Result<SandboxOrderClient> {
         let config = &self.reconciliation;
-        let owner = SandboxOrderClient::reopen_production(
+        SandboxOrderClient::reopen_production(
             &config.journal_path,
             &config.broker_account,
             config.token.clone(),
             config.timeout_secs,
             self.instrument,
             None,
-        )?;
-        ClassScope::check_observer_journal(owner.journal(), self.instrument)?;
-        Ok(owner)
+        )
+    }
+
+    /// Recover one locally admitted terminal futures or option execution with the node stopped.
+    /// Verifies the quiet account and retains the complete settlement before returning native fills.
+    /// This method never sends an order.
+    ///
+    /// # Errors
+    /// Returns an error if history is incomplete or conflicting, orders are active or ownership is ambiguous.
+    pub async fn recover_derivative_fills(&self) -> anyhow::Result<Vec<FillReport>> {
+        let mut scope = self.derivative_scope()?;
+        let mut owner = self.contract_journal_owner()?;
+        let id = owner.journal().production_contract_request()?;
+        let (client, _) = owner.private_transport();
+        tokio::time::timeout(
+            Duration::from_nanos(self.max_age_ns),
+            Box::pin(async {
+                scope.refresh_reconciliation_listings(&client).await?;
+                let order = owner
+                    .journal()
+                    .order(id)
+                    .context("missing contract intent")?;
+                anyhow::ensure!(
+                    order.matches_listing(scope.listing(order.instrument())?),
+                    "contract listing changed"
+                );
+                let (history, _, _) = scope
+                    .verified_contract_history(&client, &owner, &HashSet::new())
+                    .await?;
+                owner.retain_contract_execution(history)
+            }),
+        )
+        .await
+        .context("production derivative settlement timed out")?
     }
 
     pub(crate) async fn observer_order_reports(
@@ -3751,6 +3788,14 @@ mod tests {
                 .contains("read-only")
         );
         drop(client);
+        assert_eq!(
+            config
+                .recover_derivative_fills()
+                .await
+                .unwrap_err()
+                .to_string(),
+            "expected one retained production contract"
+        );
         let single = GenerateOrderStatusReport::new(
             UUID4::new(),
             10.into(),

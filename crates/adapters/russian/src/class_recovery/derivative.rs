@@ -127,7 +127,7 @@ impl ReconciledSpotHistory {
         Ok(())
     }
 
-    fn observer_new_orders(&self, next: &Self) -> anyhow::Result<HashSet<VenueOrderId>> {
+    pub(crate) fn observer_new_orders(&self, next: &Self) -> anyhow::Result<HashSet<VenueOrderId>> {
         if self.executions.len() == next.executions.len() {
             self.verify_observer_refresh(next)?;
             return Ok(HashSet::new());
@@ -718,8 +718,18 @@ impl ClassScope {
         owner: &SandboxOrderClient,
         report_ids: &HashSet<&str>,
     ) -> anyhow::Result<(ReconciledSpotHistory, ClassCut, Vec<OrderStatusReport>)> {
-        let started_at = clock();
         self.check_derivative_journal(owner.journal())?;
+        self.verified_contract_history(client, owner, report_ids)
+            .await
+    }
+
+    pub(crate) async fn verified_contract_history(
+        &self,
+        client: &TBankClient,
+        owner: &SandboxOrderClient,
+        report_ids: &HashSet<&str>,
+    ) -> anyhow::Result<(ReconciledSpotHistory, ClassCut, Vec<OrderStatusReport>)> {
+        let started_at = clock();
         anyhow::ensure!(
             client.environment() == Environment::Production && self.is_derivative(),
             "expected production derivative observer"

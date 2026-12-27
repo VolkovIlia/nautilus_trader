@@ -1643,6 +1643,13 @@ impl SandboxOrderClient {
         Ok((cut, facts))
     }
 
+    pub(crate) fn retain_contract_execution(
+        &mut self,
+        history: crate::history_recovery::ReconciledSpotHistory,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        self.journal.retain_contract_execution(history)
+    }
+
     pub(crate) fn retain_observer_opening(
         &mut self,
         history: crate::history_recovery::ReconciledSpotHistory,
