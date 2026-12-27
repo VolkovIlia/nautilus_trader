@@ -1450,6 +1450,92 @@ def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
         node.dispose()
 
 
+class _ProtectiveFuturesProbe(Strategy):
+    instrument_id: InstrumentId
+    touched: bool
+    held: bool
+
+    def on_start(self) -> None:
+        self.held = False
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        if quote.ts_init == 200:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.SELL,
+                    Quantity.from_int(2),
+                    quote.bid_price,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+        elif quote.ts_init == 300:
+            (target,) = self.cache.positions_open()
+            assert target.is_short
+            create = (
+                self.order_factory.limit_if_touched
+                if self.touched
+                else self.order_factory.stop_limit
+            )
+            self.submit_order(
+                create(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(1),
+                    price=Price.from_str("101.00"),
+                    trigger_price=Price.from_str("100.01" if self.touched else "101.00"),
+                    time_in_force=TimeInForce.IOC,
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    reduce_only=True,
+                ),
+                position_id=target.id,
+            )
+        elif quote.ts_init == 350:
+            self.held = any(order.status == OrderStatus.EMULATED for order in self.cache.orders())
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("touched", [True, False])
+def test_futures_protective_ioc_releases_once_on_short_position(
+    tmp_path: Path,
+    chunk_size: int | None,
+    touched: bool,
+) -> None:
+    """
+    Cover one of two short contracts on the triggering quote.
+    """
+    before, after = ("101.00", "100.01") if touched else ("100.01", "101.00")
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="200 RUB",
+        quotes=[(200, before), (300, before), (350, before), (400, after), (500, after)],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _ProtectiveFuturesProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.touched = touched
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        entry, cover = sorted(probe.cache.orders(), key=lambda order: order.ts_init)
+        assert probe.held
+        assert entry.status == cover.status == OrderStatus.FILLED
+        assert cover.is_reduce_only
+        assert [e.ts_event for e in cover.events() if isinstance(e, OrderReleased)] == [400]
+        (position,) = probe.cache.positions_open()
+        assert entry.position_id == cover.position_id == position.id
+        assert position.is_short
+        assert position.quantity == Quantity.from_int(1)
+    finally:
+        node.dispose()
+
+
 class _FuturesReversalProbe(Strategy):
     instrument_id: InstrumentId
     long: bool

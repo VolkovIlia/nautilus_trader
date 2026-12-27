@@ -2218,6 +2218,32 @@ impl PreparedOrder {
         }))
     }
 
+    pub(crate) fn is_derivative_release(&self) -> bool {
+        let Some(event) = self.release_submission() else {
+            return false;
+        };
+
+        match self.reduction {
+            Some((strategy, target)) => {
+                self.is_derivative_ioc()
+                    && !strategy.is_external()
+                    && strategy == event.strategy_id
+                    && target
+                        == nautilus_common::cache::netting_position_id(self.instrument(), strategy)
+            }
+            None => {
+                matches!(
+                    self.family,
+                    Some(InstrumentFamily::Future | InstrumentFamily::Option)
+                ) && matches!(
+                    self.instruction,
+                    OrderInstruction::LimitIoc | OrderInstruction::LimitDay
+                ) && self.side == OrderSide::Buy
+                    && self.short_strategy.is_none()
+            }
+        }
+    }
+
     pub(crate) fn is_derivative_ioc(&self) -> bool {
         self.instruction == OrderInstruction::LimitIoc
             && matches!(

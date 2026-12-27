@@ -4920,15 +4920,9 @@ impl OrderJournal {
     }
 
     pub(crate) fn is_profiled_contract_release(&self, order: &PreparedOrder) -> bool {
-        order.release_submission().is_some()
-            && matches!(
-                order.instruction(),
-                OrderInstruction::LimitIoc | OrderInstruction::LimitDay
-            )
-            && order.side() == OrderSide::Buy
-            && order.reduction.is_none()
-            && order.short_strategy.is_none()
-            && self.requires_derivative_admission(order.request_id())
+        // The admission verifies the release shape and netting target on
+        // both append and replay. A bare submission is never sufficient.
+        order.is_derivative_release() && self.requires_derivative_admission(order.request_id())
     }
 
     // A released purchase can reserve the account in isolation. It never

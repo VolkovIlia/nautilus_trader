@@ -278,6 +278,7 @@ impl ClassScope {
                                         )
                                     && order
                                         .direct_submission()
+                                        .or_else(|| order.release_submission())
                                         .is_some_and(|event| event.strategy_id == strategy)
                             })
                     }
@@ -2269,20 +2270,24 @@ impl ExecutionClient for ClassExecutionClient {
             if !enabled
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
+                || derivative.is_some()
+                    && order.is_reduce_only()
+                    && submission::protective_opening(cache, order, client, account).is_err()
                 || multiple
                     && (!submission::standalone_contract_trigger(cache, order, mode)
                         || cache.resolve_oms_type(order.strategy_id(), Some(client))
                             != OmsType::Netting
-                        || cache
-                            .positions(
-                                None,
-                                Some(&order.instrument_id()),
-                                None,
-                                Some(&account),
-                                None,
-                            )
-                            .iter()
-                            .any(|position| position.signed_qty < Decimal::ZERO))
+                        || !order.is_reduce_only()
+                            && cache
+                                .positions(
+                                    None,
+                                    Some(&order.instrument_id()),
+                                    None,
+                                    Some(&account),
+                                    None,
+                                )
+                                .iter()
+                                .any(|position| position.signed_qty < Decimal::ZERO))
                 || !admission
                     .upgrade()
                     .is_some_and(|gate| gate.state() == ClassAdmission::Ready)
@@ -2310,14 +2315,7 @@ impl ExecutionClient for ClassExecutionClient {
                 && !owner.derivative_risk.as_ref().is_some_and(|risk| {
                     risk.validate(journal.account(), order.strategy_id(), &contracts, now)
                         .is_ok()
-                        && risk
-                            .profile
-                            .limits
-                            .get(&order.instrument_id())
-                            .is_some_and(|limit| {
-                                order.quantity().as_decimal()
-                                    <= Decimal::from(limit.max_order_units)
-                            })
+                        && submission::check_trigger_limits(cache, order, risk).is_ok()
                 })
             {
                 return false;
@@ -3832,10 +3830,6 @@ async fn prepare(
         "unsupported scoped sandbox limit instruction"
     );
 
-    anyhow::ensure!(
-        !released || !scope.multiple_contracts() || cut.units >= Decimal::ZERO,
-        "local derivative stop cannot cover a short position"
-    );
     mark_futures_short(&mut order, &verified, scope, cut, command.strategy_id)?;
     verify_class_peers(
         owner.journal(),

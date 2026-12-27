@@ -5629,7 +5629,18 @@ identity before applying a missing submission through ExecutionEngine.
 After a partial fill, only the remaining lots count towards the working
 reservation. Cancellation requires the original strategy, client and
 venue order IDs. The multi-contract route excludes amendments to released
-orders, local sells, covers, targeted reductions and linked exits.
+orders and linked exits. A released DAY order must be a purchase.
+
+For a protective IOC limit, set `reduce_only=True` and use a sell to
+reduce a long future or premium option, or a buy to cover a short future.
+Before consuming a local trigger the client checks the original stop time,
+remaining position, opening trades and final commissions in the cache.
+The residual exposure must also fit the current contract limits. A trigger
+stays local if a partial cover would leave an unauthorized short position.
+The position must have no other active order. A later opening under the
+same netting ID cannot satisfy an earlier stop. Admission checks the
+opening again against broker evidence before dispatch. The journal binds
+the release event, target and signed exposure to the same risk decision.
 
 For sandbox derivative submissions with a risk profile, the journal stores
 the decision and original request together before publishing the native

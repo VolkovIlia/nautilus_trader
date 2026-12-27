@@ -494,6 +494,7 @@ impl DerivativeAdmission {
         profile.check_day(self.checked_at)?;
         anyhow::ensure!(
             profile.valid_scope(order.account())
+                && (order.release_submission().is_none() || order.is_derivative_release())
                 && profile.strategy_id == event.strategy_id
                 && order.prepared_at() <= self.checked_at
                 && event.ts_event <= self.checked_at
