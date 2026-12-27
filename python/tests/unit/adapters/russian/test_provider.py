@@ -113,6 +113,7 @@ from nautilus_trader.model import OrderRejected
 from nautilus_trader.model import OrderReleased
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
+from nautilus_trader.model import OrderSubmitted
 from nautilus_trader.model import OrderType
 from nautilus_trader.model import OrderUpdated
 from nautilus_trader.model import PortfolioSnapshot
@@ -2363,6 +2364,100 @@ def test_option_premium_risk_reserves_only_unfilled_contracts(
         assert "insufficient shared cash order collateral" in strategy.denials[0]
         assert reserves == [0, 0, 0]
         assert balances == [cash, cash, cash]
+
+
+@pytest.mark.parametrize(
+    ("funded", "reprice"),
+    [(False, False), (True, False), (True, True)],
+)
+def test_option_premium_emulated_limit_reserves_at_release_and_fills(
+    funded: bool,
+    reprice: bool,
+) -> None:
+    """
+    Check the premium and fees on release, then reserve only the outstanding lot.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000 if funded else 200_019_999_999)
+    wire = json.dumps(replay)
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+
+    class TriggerProbe(_PremiumLimitProbe):
+        def on_order_filled(self, event: OrderFilled) -> None:
+            super().on_order_filled(event)
+            if reprice and len(self.fills) == 1:
+                self.modify_order(event.client_order_id, price=Price.from_str("0.99"))
+
+        def _buy(self) -> None:
+            self.submit_order(
+                self.order_factory.limit_if_touched(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    price=Price.from_str("1.00"),
+                    trigger_price=Price.from_str("1.00"),
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+    strategy = TriggerProbe(config)
+    strategy.instrument_id = contract.id
+    strategy.trade_on_snapshot = False
+
+    quote = QuoteTick(
+        contract.id,
+        Price.from_str("0.99"),
+        Price.from_str("1.00"),
+        Quantity.from_int(1),
+        Quantity.from_int(1),
+        105,
+        105,
+    )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [contract])
+        engine.add_strategy(strategy)
+        engine.add_data([quote])
+        engine.run(start=100, end=110)
+        expected = json.loads(engine.mixed_run_reports_json())
+        samples = expected["accounts"][0]["samples"]
+        assert int(samples[1]["cash_order_reserve_nanos"]) == 0
+
+        if not funded:
+            assert strategy.fills == []
+            assert len(strategy.denials) == 1
+            assert "insufficient shared cash order collateral" in strategy.denials[0]
+            return
+        assert strategy.denials == []
+        (order,) = strategy.cache.orders()
+        if reprice:
+            assert strategy.fill_times == [105]
+            assert order.status == OrderStatus.EXPIRED
+            assert order.price == Price.from_str("0.99")
+            assert order.filled_qty == Quantity.from_int(1)
+            assert int(samples[-1]["cash_nanos"]) == 100_010_000_000
+            assert int(samples[-1]["cash_order_reserve_nanos"]) == 0
+            return
+        assert strategy.fill_times == [105, 106]
+        assert int(samples[2]["cash_order_reserve_nanos"]) == 100_010_000_000
+        assert [
+            (type(event), event.ts_event)
+            for event in order.events()
+            if isinstance(event, (OrderReleased, OrderSubmitted, OrderAccepted, OrderFilled))
+        ] == [
+            (OrderReleased, 105),
+            (OrderSubmitted, 105),
+            (OrderAccepted, 105),
+            (OrderFilled, 105),
+            (OrderFilled, 106),
+        ]
+        assert order.status == OrderStatus.FILLED
+        assert int(samples[-1]["cash_order_reserve_nanos"]) == 0
+        assert int(samples[-1]["cash_nanos"]) == 0
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.parametrize("first_ask", [104, 105])

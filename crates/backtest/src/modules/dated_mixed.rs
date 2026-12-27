@@ -40,8 +40,8 @@ use nautilus_execution::matching_engine::bond::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Data, InstrumentStatus, OrderBookDelta},
-    enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus, TimeInForce},
-    events::OrderEventAny,
+    enums::{InstrumentClass, OptionPremiumStyle, OrderSide, OrderStatus, OrderType, TimeInForce},
+    events::{OrderEventAny, OrderInitialized},
     financial::{
         CashAuthority, CashOrderIntent, CashReason, ClearingCheckpoint, DatedTerms, DeliveryTarget,
         ExactMoney, FinancialAction, FinancialEvent, FinancialPosition, FinancialProjection,
@@ -52,7 +52,7 @@ use nautilus_model::{
     },
     identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{Bond, Instrument, InstrumentAny},
-    orders::{Order, OrderList},
+    orders::{Order, OrderAny, OrderList},
     types::{Currency, Money},
 };
 use nautilus_portfolio::{
@@ -72,6 +72,47 @@ use super::{
     dated_dividend::DatedDividend,
     futures_order_notifications::{FuturesOrderNotification, Transition, notification},
 };
+
+// A local trigger retains the original initialization in the cache. Verify
+// the transformation using the model's replay rules before admitting the limit.
+fn verify_released_limit(
+    order: &OrderAny,
+    command: &SubmitOrder,
+    at: UnixNanos,
+) -> anyhow::Result<()> {
+    let events = order.events_ref();
+    let [
+        OrderEventAny::Initialized(original),
+        ..,
+        OrderEventAny::Initialized(limit),
+        OrderEventAny::Released(release),
+    ] = events
+    else {
+        anyhow::bail!("missing mixed emulator release history");
+    };
+    anyhow::ensure!(
+        original.emulation_trigger.is_some()
+            && limit == &command.order_init
+            && limit.order_type == OrderType::Limit
+            && limit.order_list_id.is_none()
+            && limit.trigger_instrument_id == Some(command.instrument_id)
+            && command.ts_init <= limit.ts_init
+            && limit.ts_init == at
+            && release.ts_init == at
+            && release.ts_event == at
+            && order.account_id().is_none()
+            && order.venue_order_id().is_none()
+            && order.filled_qty().is_zero()
+            && OrderInitialized::from(order) == *limit,
+        "mixed release differs from command"
+    );
+    let replayed = OrderAny::from_events(events.to_vec())?;
+    anyhow::ensure!(
+        replayed.status() == OrderStatus::Released && OrderInitialized::from(&replayed) == *limit,
+        "invalid mixed emulator transformation"
+    );
+    Ok(())
+}
 
 /// Explicit simulation fee assumption for one depth-backed instrument.
 /// The digest identifies the configured fee policy, not a historical trade.
@@ -2999,7 +3040,6 @@ impl DatedMixedModule {
         mirrors: &[MixedOrderMirrorCheckpoint],
         lists: &[OrderList],
     ) -> anyhow::Result<()> {
-        use nautilus_model::orders::OrderAny;
         let mut active = BTreeSet::new();
         let mut histories = BTreeMap::new();
         let mut members = BTreeMap::new();
@@ -4328,7 +4368,29 @@ impl DatedMixedModule {
                 && cache.client_id(&command.client_order_id).copied() == command.client_id,
             "mixed modification requires the owned working limit"
         );
-        let mut init = order.init_event().clone();
+        let mut init = if order.init_event().emulation_trigger.is_some() {
+            // The first initialization describes the local trigger. A replacement
+            // revises the accepted limit without arming the trigger again.
+            let mut effective = OrderInitialized::from(&order);
+            anyhow::ensure!(
+                effective.order_type == OrderType::Limit
+                    && effective.emulation_trigger.is_none()
+                    && effective.trigger_instrument_id == Some(command.instrument_id)
+                    && order.events_ref().windows(3).any(|events| matches!(
+                        events,
+                        [
+                            OrderEventAny::Released(_),
+                            OrderEventAny::Submitted(_),
+                            OrderEventAny::Accepted(_)
+                        ]
+                    )),
+                "missing accepted mixed release"
+            );
+            effective.trigger_instrument_id = None;
+            effective
+        } else {
+            order.init_event().clone()
+        };
         let total = command.quantity.unwrap_or(order.quantity());
         init.quantity = total
             .checked_sub(order.filled_qty())
@@ -4526,6 +4588,8 @@ impl DatedMixedModule {
             "mixed runtime order expiry exceeds replay or contract end"
         );
         let mut total = command.order_init.quantity;
+        let mut dated = command.clone();
+        let mut released = false;
         let mirror = self.runtime_cache.borrow();
         if let Some(MixedRuntimeCache { cache, ids, .. }) = mirror.as_ref() {
             let cache = cache.try_borrow()?;
@@ -4612,9 +4676,18 @@ impl DatedMixedModule {
                     && terms.money.quantity_increment == definition.size_increment().as_decimal(),
                 "mixed runtime treatment or native definition mismatch"
             );
+            released = modification.is_none() && cached.status() == OrderStatus::Released;
+            if released {
+                verify_released_limit(&cached, command, at)?;
+                // The emulator retains the original submission time. Admit the
+                // transformed limit at release, using the current session and terms.
+                dated.ts_init = at;
+                dated.order_init.trigger_instrument_id = None;
+            }
             anyhow::ensure!(
                 ids.contains(&command.instrument_id)
                     && (modification.is_some()
+                        || released
                         || (cached.init_event() == &command.order_init
                             && cached.status() == OrderStatus::Initialized))
                     && cache.position_id(&command.client_order_id).copied() == command.position_id,
@@ -4623,7 +4696,6 @@ impl DatedMixedModule {
         }
         // The financial lanes consume individual GTD reservations. Keep the
         // original list and DAY instructions in the native cache and callbacks.
-        let mut dated = command.clone();
         let listed = dated.order_init.order_list_id.take().is_some();
         if dated.position_id.is_none() {
             anyhow::ensure!(modification.is_none(), "missing original mixed position");
@@ -4808,6 +4880,10 @@ impl DatedMixedModule {
                 }
             } else {
                 anyhow::ensure!(previous.is_none(), "duplicate mixed native reservation");
+
+                if released {
+                    self.observe(next, &id, at, Transition::Submitted)?;
+                }
                 Transition::Accepted
             };
             self.observe(next, &id, at, transition)?;
@@ -8018,6 +8094,62 @@ mod tests {
     use nautilus_portfolio::futures::{FuturesFxMark, FuturesMark};
 
     use super::*;
+
+    #[rstest::rstest]
+    fn mixed_release_requires_current_and_exact_transformed_limit() {
+        use nautilus_core::UUID4;
+        use nautilus_model::{enums::TriggerType, events::OrderReleased, orders::OrderTestBuilder};
+
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(InstrumentId::from("SRH7.MOEX"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(2))
+            .time_in_force(TimeInForce::Day)
+            .trigger_price(Price::from("100.00"))
+            .price(Price::from("100.25"))
+            .emulation_trigger(TriggerType::BidAsk)
+            .ts_init(10.into())
+            .build();
+        let at = UnixNanos::from(15);
+        let mut command = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            None,
+            None,
+            UUID4::new(),
+            10.into(),
+        );
+        let limit = &mut command.order_init;
+        limit.event_id = UUID4::new();
+        limit.order_type = OrderType::Limit;
+        limit.emulation_trigger = None;
+        limit.trigger_type = None;
+        limit.trigger_price = None;
+        limit.trigger_instrument_id = Some(order.instrument_id());
+        limit.ts_init = at;
+        limit.ts_event = at;
+        let release = OrderReleased::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            Price::from("100.00"),
+            UUID4::new(),
+            at,
+            at,
+        );
+        let cached = OrderAny::from_events(vec![
+            order.last_event().clone(),
+            OrderEventAny::Initialized(limit.clone()),
+            OrderEventAny::Released(release),
+        ])
+        .unwrap();
+        verify_released_limit(&cached, &command, at).unwrap();
+        assert!(verify_released_limit(&order, &command, at).is_err());
+        assert!(verify_released_limit(&cached, &command, 16.into()).is_err());
+        command.order_init.price = Some(Price::from("101.00"));
+        assert!(verify_released_limit(&cached, &command, at).is_err());
+    }
 
     fn position_portfolio(account: AccountId, now: u64) -> Portfolio {
         use nautilus_common::clock::VirtualClock;

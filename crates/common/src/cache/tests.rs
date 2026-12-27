@@ -20722,6 +20722,89 @@ fn everdeep_bond_definition_roundtrip_in_native_cache() {
 }
 
 #[rstest]
+fn mixed_submission_requires_release_and_immediate_acceptance(audusd_sim: CurrencyPair) {
+    let mut cache = Cache::new(None, None);
+    let account = AccountId::from("SIM-001");
+    let id = audusd_sim.id;
+    cache
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1.00"))
+        .quantity(Quantity::from(2))
+        .build();
+    let client = order.client_order_id();
+    let trader = order.trader_id();
+    let strategy = order.strategy_id();
+    cache.add_order(order, None, None, false).unwrap();
+    let at = UnixNanos::from(3);
+    let submission = OrderEventAny::Submitted(OrderSubmitted::new(
+        trader,
+        strategy,
+        id,
+        client,
+        account,
+        UUID4::new(),
+        at,
+        at,
+    ));
+    let acceptance = |time| {
+        OrderEventAny::Accepted(OrderAccepted::new(
+            trader,
+            strategy,
+            id,
+            client,
+            VenueOrderId::from("V-1"),
+            account,
+            UUID4::new(),
+            time,
+            time,
+            false,
+        ))
+    };
+    let pair = [submission.clone(), acceptance(at)];
+    assert!(
+        cache
+            .apply_mixed_order_observations(account, &[id], &pair)
+            .is_err()
+    );
+    let release = OrderReleased::new(
+        trader,
+        strategy,
+        id,
+        client,
+        Price::from("1.00"),
+        UUID4::new(),
+        at,
+        at,
+    );
+    cache
+        .update_order(&OrderEventAny::Released(release))
+        .unwrap();
+
+    for invalid in [&pair[..1], &[submission, acceptance(4.into())]] {
+        assert!(
+            cache
+                .apply_mixed_order_observations(account, &[id], invalid)
+                .is_err()
+        );
+        assert_eq!(
+            cache.order(&client).unwrap().status(),
+            OrderStatus::Released
+        );
+    }
+    cache
+        .apply_mixed_order_observations(account, &[id], &pair)
+        .unwrap();
+    assert_eq!(
+        cache.order(&client).unwrap().status(),
+        OrderStatus::Accepted
+    );
+}
+
+#[rstest]
 fn mixed_order_observation_batch_validates_all_instruments_before_mutation(
     audusd_sim: CurrencyPair,
 ) {

@@ -21,7 +21,8 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderType},
     events::{
-        OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderUpdated,
+        OrderAccepted, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled, OrderSubmitted,
+        OrderUpdated,
     },
     financial::{ExactMoney, FinancialScope, FuturesOrderIntent, Side},
     identifiers::{
@@ -44,6 +45,7 @@ pub struct FuturesOrderNotification {
 
 #[derive(Clone, Copy)]
 pub(super) enum Transition<'a> {
+    Submitted,
     Accepted,
     Updated {
         price: Price,
@@ -106,6 +108,9 @@ pub(super) fn notification(
     ))?;
     let event_id = stable_id(&("futures-order-event-v1", scope, &order.id, sequence))?;
     let event = match transition {
+        Transition::Submitted => OrderEventAny::Submitted(OrderSubmitted::new(
+            trader, strategy, instrument, id, account, event_id, at, at,
+        )),
         Transition::Accepted => OrderEventAny::Accepted(OrderAccepted::new(
             trader, strategy, instrument, id, venue, account, event_id, at, at, false,
         )),

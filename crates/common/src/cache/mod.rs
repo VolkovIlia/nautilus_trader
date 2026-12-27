@@ -95,7 +95,7 @@ use nautilus_model::{
     },
     enums::{
         AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType, OmsType,
-        OrderSide, PositionSide, PriceType,
+        OrderSide, OrderStatus, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
     financial::TermsBook,
@@ -5436,7 +5436,7 @@ impl Cache {
         &self,
         account: AccountId,
         events: &[OrderEventAny],
-        allow_updates: bool,
+        mixed: bool,
         accepts: impl Fn(InstrumentId) -> bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
@@ -5453,7 +5453,7 @@ impl Cache {
         let mut snapshots: AHashMap<ClientOrderId, OrderAny> = AHashMap::new();
         let mut venues = AHashMap::new();
 
-        for event in events {
+        for (index, event) in events.iter().enumerate() {
             let id = event.client_order_id();
             anyhow::ensure!(
                 event.account_id() == Some(account) && accepts(event.instrument_id()),
@@ -5466,7 +5466,11 @@ impl Cache {
                         | OrderEventAny::Canceled(_)
                         | OrderEventAny::Expired(_)
                         | OrderEventAny::Filled(_)
-                ) || (allow_updates && matches!(event, OrderEventAny::Updated(_))),
+                ) || (mixed
+                    && matches!(
+                        event,
+                        OrderEventAny::Updated(_) | OrderEventAny::Submitted(_)
+                    )),
                 "unsupported dated observation"
             );
             let mut snapshot = match snapshots.remove(&id) {
@@ -5482,6 +5486,18 @@ impl Cache {
                     && snapshot.account_id().is_none_or(|id| id == account),
                 "dated order mirror account/instrument mismatch"
             );
+
+            if let OrderEventAny::Submitted(submission) = event {
+                // A mixed release must be accepted in the same atomic batch.
+                anyhow::ensure!(
+                    snapshot.status() == OrderStatus::Released
+                        && matches!(snapshot.last_event(), OrderEventAny::Released(release)
+                            if release.ts_init == submission.ts_init)
+                        && matches!(events.get(index + 1), Some(OrderEventAny::Accepted(accepted))
+                            if accepted.client_order_id == id && accepted.ts_init == submission.ts_init),
+                    "unpaired mixed emulator submission"
+                );
+            }
 
             if let OrderEventAny::Updated(update) = event {
                 anyhow::ensure!(

@@ -1853,6 +1853,15 @@ clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
 
+For a locally emulated DAY or GTD limit, supply the trigger feed separately
+from executable depth. For example, use `emulation_trigger=TriggerType.BID_ASK`
+with `strategy.order_factory.limit_if_touched` and add native quotes for the
+same instrument. The quote can release the order. Only executable depth can
+fill it. Mixed admission checks the transformed limit against its local event
+history and applies the session and collateral rules at release. A premium
+option reserves the outstanding premium and fees after each partial fill.
+Scheduled checkpoints exclude runs with external quote data.
+
 ### Mixed strategy depth from Parquet
 
 For each instrument whose executable L3 book comes from the catalog,
