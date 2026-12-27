@@ -414,8 +414,7 @@ impl Subscriptions {
     pub(crate) fn can_group_snapshots(&self, mappings: &[MarketMapping], kind: Kind) -> bool {
         let mut ids = HashSet::new();
         let mut uids = HashSet::new();
-        kind != Kind::Close
-            && mappings.len() > 1
+        mappings.len() > 1
             && mappings.iter().all(|m| {
                 m.validate().is_ok()
                     && ids.insert(m.instrument)
@@ -1150,7 +1149,7 @@ async fn refresh_snapshots(
     cancel: &CancellationToken,
     sender: &EventSender<DataEvent>,
 ) -> bool {
-    if kind != Kind::Close && mappings.len() > 1 {
+    if mappings.len() > 1 {
         let (active, routes): (Vec<_>, Vec<_>) = mappings
             .iter()
             .zip(members)
@@ -1173,7 +1172,10 @@ async fn refresh_snapshots(
                     .last_prices(&active)
                     .await
                     .map(|prices| prices.into_iter().map(Observation::Index).collect()),
-                Kind::Close => unreachable!("session closes are polled individually"),
+                Kind::Close => client
+                    .session_closes(&active)
+                    .await
+                    .map(|closes| closes.into_iter().map(Observation::Close).collect()),
             };
 
             match batch {
@@ -1727,6 +1729,44 @@ mod tests {
         }
         assert!(cancel.is_cancelled());
         streams.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_close_group_owns_one_poll_until_last_release() {
+        let mut streams = Subscriptions::new(ClientId::from("TBANK"));
+        let mappings = (0..2)
+            .map(|i| MarketMapping {
+                instrument: InstrumentId::from(format!("S{i}.MOEX").as_str()),
+                uid: format!("uid-{i}"),
+                price_precision: 2,
+                size_precision: 0,
+                lot_size: 10,
+            })
+            .collect::<Vec<_>>();
+        assert!(streams.can_group_snapshots(&mappings, Kind::Close));
+        let mut duplicate = mappings.clone();
+        duplicate[1].uid.clone_from(&mappings[0].uid);
+        assert!(!streams.can_group_snapshots(&duplicate, Kind::Close));
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = TBankClient::new(
+            crate::tbank::Environment::Sandbox,
+            "test-token".to_owned().into(),
+            5,
+        )
+        .unwrap();
+        streams
+            .subscribe_snapshot_group(client, mappings.clone(), Kind::Close, EventSender::new(tx))
+            .unwrap();
+        assert!(!streams.can_group_snapshots(&mappings, Kind::Close));
+        let cancel = streams.snapshots[&(mappings[0].instrument, Kind::Close)]
+            .cancel
+            .clone();
+        streams.unsubscribe_snapshot(mappings[0].instrument, Kind::Close);
+        assert!(!cancel.is_cancelled());
+        streams.unsubscribe_snapshot(mappings[1].instrument, Kind::Close);
+        assert!(cancel.is_cancelled());
+        assert!(streams.snapshots.is_empty());
     }
 
     #[tokio::test]

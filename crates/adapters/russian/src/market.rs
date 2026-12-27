@@ -682,29 +682,49 @@ struct SessionPrice {
 }
 
 async fn decode_close(value: Value, mapping: &MarketMapping) -> anyhow::Result<InstrumentClose> {
-    let rows = value["closePrices"]
-        .as_array()
-        .context("missing session close prices")?;
-    let [row] = rows.as_slice() else {
-        anyhow::bail!(
-            "expected exactly one session close for {}",
-            mapping.instrument
-        );
-    };
-    let close: SessionPrice = serde_json::from_value(row.clone())?;
-    mapping.identity(&close.instrument_uid)?;
-    let price = mapping.price(&close.price)?;
-    anyhow::ensure!(!price.is_zero(), "missing session close price");
-    let event = try_datetime_to_unix_nanos(close.time)?;
-    anyhow::ensure!(event.as_u64() > 0, "invalid session close timestamp");
-    let received = crate::common::receipt_time(event).await?;
-    Ok(InstrumentClose::new(
-        mapping.instrument,
-        price,
-        InstrumentCloseType::EndOfSession,
-        event,
-        received,
-    ))
+    decode_closes(value, std::slice::from_ref(mapping))
+        .await?
+        .pop()
+        .context("missing session close")
+}
+
+async fn decode_closes(
+    value: Value,
+    mappings: &[MarketMapping],
+) -> anyhow::Result<Vec<InstrumentClose>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Response {
+        close_prices: Vec<Value>,
+    }
+    let wire: Response = serde_json::from_value(value)?;
+    let prices = decode_snapshot_rows(mappings, wire.close_prices, |mapping, row| {
+        let close: SessionPrice = serde_json::from_value(row)?;
+        mapping.identity(&close.instrument_uid)?;
+        let price = mapping.price(&close.price)?;
+        anyhow::ensure!(!price.is_zero(), "missing session close price");
+        let event = try_datetime_to_unix_nanos(close.time)?;
+        anyhow::ensure!(event.as_u64() > 0, "invalid session close timestamp");
+        Ok((mapping.instrument, price, event))
+    })?;
+    let latest = prices
+        .iter()
+        .map(|(_, _, at)| *at)
+        .max()
+        .context("missing session close")?;
+    let received = crate::common::receipt_time(latest).await?;
+    Ok(prices
+        .into_iter()
+        .map(|(instrument, price, event)| {
+            InstrumentClose::new(
+                instrument,
+                price,
+                InstrumentCloseType::EndOfSession,
+                event,
+                received,
+            )
+        })
+        .collect())
 }
 
 async fn decode_last(value: Value, mapping: &MarketMapping) -> anyhow::Result<MarketLastPrice> {
@@ -884,6 +904,30 @@ impl TBankClient {
             )
             .await?;
         decode_close(value, mapping).await
+    }
+
+    /// Reads a group of session closes in request order with one receipt timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the selection is invalid or a close is missing, extra or malformed.
+    pub async fn session_closes(
+        &self,
+        mappings: &[MarketMapping],
+    ) -> anyhow::Result<Vec<InstrumentClose>> {
+        validate_snapshot_batch(mappings)?;
+        let instruments = mappings
+            .iter()
+            .map(|m| json!({"instrumentId":m.uid}))
+            .collect::<Vec<_>>();
+        let value = self
+            .post(
+                "MarketDataService",
+                "GetClosePrices",
+                json!({"instruments":instruments}),
+            )
+            .await?;
+        decode_closes(value, mappings).await
     }
 
     /// Read one current native L2 snapshot. Counts and sequence are unavailable
@@ -1481,6 +1525,45 @@ pub(crate) mod tests {
         row["lastPrices"][0]["instrumentUid"] = json!("verified-uid");
         row["lastPrices"][0]["lastPriceType"] = json!("LAST_PRICE_DEALER");
         assert!(decode_last(row, &mapping()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_closes_preserve_order_and_distinct_dates_or_fail_together() {
+        let other = MarketMapping {
+            instrument: InstrumentId::from("GAZP.MOEX"),
+            uid: "other".into(),
+            ..mapping()
+        };
+        let mappings = [mapping(), other];
+        let first = json!({"instrumentUid":"verified-uid","price":{"units":"100","nano":250_000_000},"time":"2025-02-03T07:00:01Z"});
+        let second =
+            json!({"instrumentUid":"other","price":{"units":"101"},"time":"2025-02-01T07:00:01Z"});
+        let closes = decode_closes(json!({"closePrices":[second,first]}), &mappings)
+            .await
+            .unwrap();
+        assert_eq!(closes.len(), 2);
+        for (c, m) in closes.iter().zip(&mappings) {
+            assert_eq!(c.instrument_id, m.instrument);
+            assert_eq!(c.close_type, InstrumentCloseType::EndOfSession);
+        }
+        assert_eq!(closes[0].close_price, Price::from("100.25"));
+        assert_eq!(closes[1].close_price, Price::from("101.00"));
+        assert_eq!(closes[0].ts_init, closes[1].ts_init);
+        assert!(closes[0].ts_init >= closes[0].ts_event);
+        assert!(closes[0].ts_event > closes[1].ts_event);
+
+        for rows in [
+            json!([first]),
+            json!([first, second, second]),
+            json!([first,{"instrumentUid":"other"}]),
+            json!([first,second,{"instrumentUid":"foreign"}]),
+        ] {
+            assert!(
+                decode_closes(json!({"closePrices":rows}), &mappings)
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]

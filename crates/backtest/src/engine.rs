@@ -1924,6 +1924,8 @@ impl BacktestEngine {
     }
 
     /// Adds an instrument to the backtest engine for the specified venue.
+    /// Bonds support status and session close observations. Orders still require
+    /// a registered dated settlement route.
     ///
     /// Adding an instrument that is already registered with the same definition is a
     /// no-op. Event timestamps are ignored when comparing definitions.
@@ -2541,6 +2543,9 @@ impl BacktestEngine {
             }
 
             for instrument_id in exchange.instrument_ids() {
+                if exchange.is_observation_bond(instrument_id) {
+                    continue;
+                }
                 let has_data = self.has_data.contains(instrument_id);
                 let missing_book_data = !self.has_book_data.contains(instrument_id)
                     && !self.has_book_processed.contains(instrument_id);
@@ -2593,7 +2598,9 @@ impl BacktestEngine {
                     let definition = cache.instrument(id)?.clone();
 
                     let venue_registered = self.venues.get(&id.venue).is_some_and(|exchange| {
-                        exchange.borrow().get_matching_engine(id).is_some()
+                        let exchange = exchange.borrow();
+                        exchange.get_matching_engine(id).is_some()
+                            || exchange.is_observation_bond(id)
                     });
 
                     Some((

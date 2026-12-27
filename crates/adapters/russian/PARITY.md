@@ -2749,6 +2749,13 @@ to preserve the snapshot boundaries across catalog chunks.
 
 ### Session closes
 
+A bond registered through `BacktestEngine.add_instrument` or loaded by
+`BacktestNode` can receive status changes and dated `EndOfSession` prices
+without creating a generic matching engine. These observations cannot settle
+principal, trigger a coupon or provide liquidity. Orders still require a
+dated financial route. Settlement and expiry records cannot substitute for
+a session close.
+
 Subscribe with `self.subscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`
 and consume `on_instrument_close` on a standard strategy. Release it with
 `self.unsubscribe_instrument_close(instrument_id, client_id=TBANK_CLIENT_ID)`.
@@ -2757,6 +2764,16 @@ The T-Bank data client reads
 on subscription and polls again 30 seconds after each response. This is
 a latest-value subscription. A new subscription can repeat a previously
 seen close and gaps between observations are possible.
+
+Pass a list of IDs to the same subscription method to share a polling task
+and a broker request per group of up to 16 distinct instruments. Each
+member can be released independently. When a group cannot be verified,
+the subscription discards that reply and requests each active UID separately.
+
+For one complete group use `await client.session_closes(provider, instrument_ids)`
+or `TBankClient::session_closes` in Rust. This read fails on missing, duplicate,
+unexpected or invalid rows. The returned closes follow request order and
+share a receipt time. Each keeps its own session timestamp.
 
 For a single read use `await client.session_close(provider, instrument_id)`
 on `TBankHistoryClient` or `TBankClient::session_close` in Rust. Both use

@@ -634,6 +634,9 @@ class TBankHistoryClient:
     def session_close(
         self, provider: TBankInstrumentProvider, instrument_id: model.InstrumentId
     ) -> typing.Awaitable[model.InstrumentClose]: ...
+    def session_closes(
+        self, provider: TBankInstrumentProvider, instrument_ids: typing.Sequence[model.InstrumentId]
+    ) -> typing.Awaitable[list[model.InstrumentClose]]: ...
     def order_book_depth(
         self,
         provider: TBankInstrumentProvider,

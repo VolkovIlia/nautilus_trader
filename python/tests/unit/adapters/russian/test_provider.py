@@ -3464,6 +3464,143 @@ def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> N
         node.dispose()
 
 
+def _observation_bond() -> Bond:
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "SU26238RMFS4",
+        "isin": "RU000A1038V6",
+        "classCode": "TQOB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "nominal": {"currency": "rub", "units": "1000"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+        "minPriceIncrement": {"nano": 50_000_000},
+    }
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+    item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
+    assert isinstance(item, Bond)
+    return item
+
+
+@pytest.mark.parametrize(
+    ("kind", "at"),
+    [
+        (InstrumentCloseType.SETTLEMENT, 200),
+        (InstrumentCloseType.CONTRACT_EXPIRED, 200),
+        (InstrumentCloseType.END_OF_SESSION, 211),
+    ],
+)
+def test_bond_observation_rejects_non_session_and_future_closes(
+    kind: InstrumentCloseType,
+    at: int,
+) -> None:
+    """
+    Reject settlement, expiry and future observations before strategy delivery.
+    """
+    item = _observation_bond()
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=item.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(item)
+        engine.add_data([InstrumentClose(item.id, Price.from_str("99.25"), kind, at, 210)])
+        with pytest.raises(RuntimeError, match="bond observations require a dated session close"):
+            engine.run()
+        assert engine.cache.instrument_close(item.id) is None
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+def test_bond_observation_node_keeps_status_close_and_denies_routeless_order(
+    tmp_path: Path,
+    chunk_size: int | None,
+) -> None:
+    """
+    Observe a bond through the native cache without enabling generic execution.
+    """
+    item = _observation_bond()
+    status = InstrumentStatus(item.id, MarketStatusAction.TRADING, 150, 160, is_trading=True)
+
+    close = InstrumentClose(
+        item.id,
+        Price.from_str("99.25"),
+        InstrumentCloseType.END_OF_SESSION,
+        200,
+        210,
+    )
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_instruments([item])
+    catalog.write_instrument_statuses([status])
+    catalog.write_instrument_closes([close])
+    observed = []
+    denials = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_instrument_status(item.id)
+            self.subscribe_instrument_close(item.id)
+
+        def on_instrument_status(self, event: InstrumentStatus) -> None:
+            observed.append((event, self.clock.timestamp_ns()))
+            self.submit_order(
+                self.order_factory.limit(
+                    item.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    Price.from_str("99.25"),
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+
+        def on_order_denied(self, event) -> None:
+            denials.append(event.reason)
+
+        def on_instrument_close(self, event: InstrumentClose) -> None:
+            observed.append(
+                (self.cache.instrument_close(event.instrument_id), self.clock.timestamp_ns()),
+            )
+
+    config = BacktestRunConfig(
+        venues=[
+            BacktestVenueConfig(
+                name="MOEX",
+                oms_type=OmsType.NETTING,
+                account_type=AccountType.CASH,
+                starting_balances=["20000 RUB"],
+                fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            ),
+        ],
+        data=[
+            BacktestDataConfig(
+                data_type=kind,
+                catalog=DataCatalogConfig(path=str(tmp_path)),
+                instrument_id=item.id,
+            )
+            for kind in (NautilusDataType.InstrumentStatus, NautilusDataType.InstrumentClose)
+        ],
+        engine=BacktestEngineConfig(bypass_logging=True, run_analysis=False),
+        chunk_size=chunk_size,
+        raise_exception=True,
+        dispose_on_completion=False,
+    )
+
+    node = BacktestNode([config])
+    try:
+        node.build()
+        node.add_strategy(config.id, Reader(StrategyConfig()))
+        assert len(node.run()) == 1
+        assert observed == [(status, 160), (close, 210)]
+        assert denials == ["Bond order requires explicit dated financial routing"]
+    finally:
+        node.dispose()
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 def test_session_close_replay_keeps_price_and_observation_time(
     tmp_path: Path,
@@ -3533,6 +3670,22 @@ def test_session_close_replay_keeps_price_and_observation_time(
         assert observed == [(close, close.ts_init, close) for close in closes]
     finally:
         node.dispose()
+
+
+def test_session_closes_require_distinct_mapped_instruments_before_network_access() -> None:
+    """
+    Reject ambiguous or unsupported groups before opening a transport.
+    """
+    provider = _dated_share_provider(1_800_000_000_000_000_000)
+    client = TBankHistoryClient("sandbox", "test-token")
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+
+    with pytest.raises(ValueError, match="1 to 16"):
+        client.session_closes(provider, [])
+    with pytest.raises(ValueError, match="duplicate"):
+        client.session_closes(provider, [instrument, instrument])
+    with pytest.raises(ValueError, match="unmapped"):
+        client.session_closes(provider, [instrument, InstrumentId.from_str("OTHER.MOEX")])
 
 
 def test_session_close_requires_a_mapped_instrument_before_network_access() -> None:

@@ -594,8 +594,13 @@ impl SimulatedExchange {
         }
     }
 
+    pub(crate) fn is_observation_bond(&self, id: &InstrumentId) -> bool {
+        matches!(self.instruments.get(id), Some(InstrumentAny::Bond(_)))
+    }
+
     // panics-doc-ok (transitive via expect_display on venue mismatch)
-    /// Adds an instrument to the simulated exchange and initializes its matching engine.
+    /// Registers an instrument and initializes matching for supported classes.
+    /// Bonds receive status and session close data without a generic matching engine.
     ///
     /// Adding an instrument that is already registered with the same definition is a
     /// no-op, so its matching engine and generated ID sequences are preserved.
@@ -629,6 +634,13 @@ impl SimulatedExchange {
         .expect_display(FAILED);
 
         if self.is_instrument_registered(&instrument)? {
+            return Ok(());
+        }
+
+        // A bond definition permits dated observations only. Generic matching
+        // cannot account for accrued interest, principal changes or settlement.
+        if matches!(instrument, InstrumentAny::Bond(_)) {
+            self.instruments.insert(instrument.id(), instrument);
             return Ok(());
         }
 
@@ -1330,6 +1342,11 @@ impl SimulatedExchange {
             return;
         }
 
+        if self.is_observation_bond(&command.instrument_id()) {
+            self.callback_error = Some("Bond command requires dated settlement routing".into());
+            return;
+        }
+
         if !self.use_message_queue {
             let _guard = DeferEventsGuard::new(Rc::clone(&self.deferring_events));
             self.process_trading_command(command);
@@ -1599,6 +1616,13 @@ impl SimulatedExchange {
     ///
     /// Returns an error if module pre-processing or matching engine processing fails.
     pub fn process_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
+        if self.is_observation_bond(&status.instrument_id) {
+            anyhow::ensure!(
+                !status.ts_event.is_zero() && status.ts_event <= status.ts_init,
+                "invalid bond status time"
+            );
+            return self.pre_process_modules(&Data::InstrumentStatus(status));
+        }
         self.pre_process_modules(&Data::InstrumentStatus(status))?;
         self.dispatch_market_data(status.instrument_id, |matching_engine| {
             matching_engine.process_instrument_status(&status);
@@ -1613,6 +1637,16 @@ impl SimulatedExchange {
     /// Returns an error if module pre-processing, matching engine processing, or option
     /// variation settlement fails.
     pub fn process_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
+        if self.is_observation_bond(&close.instrument_id) {
+            anyhow::ensure!(
+                close.close_type == InstrumentCloseType::EndOfSession
+                    && close.close_price.is_positive()
+                    && !close.ts_event.is_zero()
+                    && close.ts_event <= close.ts_init,
+                "bond observations require a dated session close"
+            );
+            return self.pre_process_modules(&Data::InstrumentClose(close));
+        }
         self.pre_process_modules(&Data::InstrumentClose(close))?;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {
             matching_engine.process_instrument_close(close);
@@ -1738,6 +1772,11 @@ impl SimulatedExchange {
         anyhow::ensure!(
             self.futures_replay.is_none(),
             "dedicated futures replay accepts only L3 deltas"
+        );
+
+        anyhow::ensure!(
+            !self.is_observation_bond(&instrument_id),
+            "bond matching requires explicit dated settlement integration"
         );
 
         if !self.matching_engines.contains_key(&instrument_id) {
@@ -2678,6 +2717,14 @@ impl SimulatedExchange {
             .cache
             .borrow()
             .orders_for_ids(&command.order_list.client_order_ids, command);
+
+        if orders
+            .iter()
+            .any(|order| self.is_observation_bond(&order.instrument_id()))
+        {
+            self.callback_error = Some("Bond order list requires dated settlement routing".into());
+            return;
+        }
 
         for order in &mut orders {
             let order_instrument_id = order.instrument_id();

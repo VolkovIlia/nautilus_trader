@@ -670,8 +670,7 @@ impl RussianHistoryDataClient {
         );
         anyhow::ensure!(self.connected, "market client is disconnected");
 
-        if kind != Kind::Close
-            && ids.len() > 1
+        if ids.len() > 1
             && let Provider::TBank(client) = &self.provider
             && let Ok(mappings) = ids
                 .iter()
