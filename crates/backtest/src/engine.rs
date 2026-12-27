@@ -3317,7 +3317,7 @@ impl BacktestEngine {
         self.set_instrument_expiration_timers()?;
         self.set_scheduled_module_timers(start_ns)?;
         self.initialize_run_owners(start_ns, run_config_id, clocks);
-        Ok(())
+        self.schedule_gtd_expirations(start_ns)
     }
 
     fn initialize_run_owners(
@@ -5020,6 +5020,40 @@ impl BacktestEngine {
         Ok(())
     }
 
+    // Schedule only after venue processing so latency, order lists and restored
+    // orders use the same path. A single alert covers all orders at a deadline.
+    fn schedule_gtd_expirations(&self, now: UnixNanos) -> anyhow::Result<()> {
+        for exchange in self.venues.values() {
+            let expirations = exchange.borrow_mut().take_gtd_expirations();
+
+            for (expiry, instrument_id) in expirations {
+                let at = expiry.max(now);
+                let name = format!("ORDER-EXPIRATION:{instrument_id}:{at}");
+                let mut clock = self.kernel.clock.borrow_mut();
+                if clock.timer_exists(&ustr::Ustr::from(name.as_str())) {
+                    continue;
+                }
+
+                let venue = Rc::downgrade(exchange);
+                let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| {
+                    if let Some(exchange) = venue.upgrade() {
+                        exchange
+                            .borrow_mut()
+                            .process_gtd_expirations(instrument_id, event.ts_event);
+                    }
+                });
+                clock.set_time_alert_ns(
+                    &name,
+                    at,
+                    Some(TimeEventCallback::from(callback)),
+                    None,
+                )?;
+            }
+        }
+
+        Ok(())
+    }
+
     fn set_instrument_expiration_timers(&self) -> anyhow::Result<()> {
         for exchange in self.venues.values() {
             let expirations = exchange.borrow().instrument_expirations();
@@ -5178,7 +5212,7 @@ impl BacktestEngine {
             // from on_order_filled) are visible to has_pending_commands
             self.drain_command_queues()?;
         }
-        Ok(())
+        self.schedule_gtd_expirations(ts_now)
     }
 
     fn run_venue_modules(

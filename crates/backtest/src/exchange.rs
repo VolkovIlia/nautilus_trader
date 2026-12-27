@@ -188,6 +188,7 @@ pub struct SimulatedExchange {
     initial_instruments: AHashMap<InstrumentId, InstrumentAny>,
     matching_engines: IndexMap<InstrumentId, OrderMatchingEngine>,
     last_raw_id: u32,
+    pending_gtd_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
     pending_funding_rates: BTreeMap<(UnixNanos, InstrumentId), FundingRateUpdate>,
     funding_settlements: AHashSet<(UnixNanos, InstrumentId)>,
     option_variation_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
@@ -290,6 +291,7 @@ impl SimulatedExchange {
             initial_instruments: AHashMap::new(),
             matching_engines: IndexMap::new(),
             last_raw_id: 0,
+            pending_gtd_expirations: BTreeSet::new(),
             pending_funding_rates: BTreeMap::new(),
             funding_settlements: AHashSet::new(),
             option_variation_expirations: BTreeSet::new(),
@@ -586,6 +588,7 @@ impl SimulatedExchange {
             let instrument_id = order.instrument_id();
             if let Some(matching_engine) = self.matching_engines.get_mut(&instrument_id) {
                 matching_engine.process_order(&mut order, account_id);
+                self.track_gtd_expiration(&order);
             } else {
                 log::error!(
                     "No matching engine for {instrument_id} to load open order {}",
@@ -1295,6 +1298,29 @@ impl SimulatedExchange {
                 engine.iterate(ts_now, AggressorSide::NoAggressor);
             }
 
+            self.drain_oto_commands();
+        }
+    }
+
+    fn track_gtd_expiration(&mut self, order: &OrderAny) {
+        if self.support_gtd_orders
+            && (order.parent_order_id().is_some()
+                || self.matching_engines[&order.instrument_id()]
+                    .order_exists(order.client_order_id()))
+            && let Some(expiry) = order.expire_time()
+        {
+            self.pending_gtd_expirations
+                .insert((expiry, order.instrument_id()));
+        }
+    }
+
+    pub(crate) fn take_gtd_expirations(&mut self) -> BTreeSet<(UnixNanos, InstrumentId)> {
+        std::mem::take(&mut self.pending_gtd_expirations)
+    }
+
+    pub(crate) fn process_gtd_expirations(&mut self, instrument_id: InstrumentId, at: UnixNanos) {
+        if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
+            engine.process_gtd_expirations(at);
             self.drain_oto_commands();
         }
     }
@@ -2448,6 +2474,7 @@ impl SimulatedExchange {
             }
         }
 
+        self.pending_gtd_expirations.clear();
         self.pending_funding_rates.clear();
         self.funding_settlements.clear();
         self.option_variation_expirations = self
@@ -2703,6 +2730,7 @@ impl SimulatedExchange {
                         .map(|o| o.clone())
                         .expect("Order must exist in cache");
                     matching_engine.process_order(&mut order, account_id);
+                    self.track_gtd_expiration(&order);
                 }
                 TradingCommand::ModifyOrder(ref command) => {
                     matching_engine.process_modify(command, account_id);
@@ -2768,6 +2796,7 @@ impl SimulatedExchange {
             let order_instrument_id = order.instrument_id();
             if let Some(matching_engine) = self.matching_engines.get_mut(&order_instrument_id) {
                 matching_engine.process_order(order, account_id);
+                self.track_gtd_expiration(order);
             } else {
                 panic!("Matching engine not found for instrument {order_instrument_id}");
             }

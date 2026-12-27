@@ -2460,6 +2460,87 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("scenario", ["quiet", "boundary", "late", "cancel", "beyond"])
+def test_native_moex_gtd_without_market_updates(queued: bool, scenario: str) -> None:
+    """
+    Expire resting orders once, after any crossing quote at the exact deadline.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    rub = Currency.from_str("RUB")
+
+    class ExpiryProbe(Strategy):
+        def on_start(self) -> None:
+            self.expiries = []
+            self.fills = []
+            self.cancels = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "cancel":
+                self.cancel_order(self.submitted[0])
+                return
+
+            self.submitted = []
+
+            for price in ["10.00", "9.00"]:
+                order = self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(10),
+                    Price.from_str(price),
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=111 if scenario == "beyond" else 107,
+                )
+
+                self.submitted.append(order.client_order_id)
+
+                self.submit_order(order)
+
+            if scenario == "cancel":
+                self.clock.set_time_alert_ns("cancel", 105)
+
+        def on_order_expired(self, event) -> None:
+            self.expiries.append(event.ts_event)
+
+        def on_order_filled(self, event) -> None:
+            self.fills.append(event.ts_event)
+
+        def on_order_canceled(self, event) -> None:
+            self.cancels.append(event.ts_event)
+
+    strategy = ExpiryProbe(StrategyConfig(strategy_id=StrategyId("EXPIRY-001")))
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            use_message_queue=queued,
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+
+        if scenario in ("boundary", "late"):
+            at = 107 if scenario == "boundary" else 108
+            size = Quantity.from_int(10)
+            bid = Price.from_str("9.99")
+            ask = Price.from_str("10.00")
+            engine.add_data([QuoteTick(equity.id, bid, ask, size, size, at, at)])
+
+        engine.run(start=100, end=110)
+        account = engine.cache.account_for_venue(equity.id.venue)
+        assert account.balance_locked(rub).as_decimal() == (190 if scenario == "beyond" else 0)
+        assert strategy.fills == ([107] if scenario == "boundary" else [])
+        assert strategy.cancels == ([105] if scenario == "cancel" else [])
+        expected = {"quiet": 2, "late": 2, "boundary": 1, "cancel": 1, "beyond": 0}
+        assert strategy.expiries == [107] * expected[scenario]
+    finally:
+        engine.dispose()
+
+
 def _moex_fills(
     equity: Equity,
     data: list[Bar | QuoteTick],

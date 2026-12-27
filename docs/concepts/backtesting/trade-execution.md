@@ -38,6 +38,15 @@ When trade execution is disabled, behavior depends on the venue's book type:
   liquidity. The tick does not match resting limits or trigger stop orders that use other trigger
   types. It also runs enabled GTD expiry and instrument-expiration checks.
 
+## GTD expiry during quiet markets
+
+With `support_gtd_orders` enabled, the simulated venue schedules expiry for resting
+good-till-date orders on the backtest clock. A matching market update at the deadline
+can still fill the order. The venue expires any remainder at the deadline even if
+the instrument receives no more data. The expiry timer does not retry fills against
+old quotes. An order whose deadline falls beyond the backtest end remains subject
+to the strategy's usual stop behavior.
+
 ## Trade-driven matching
 
 The engine temporarily moves its matching references to the trade price:

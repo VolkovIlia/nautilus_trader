@@ -5026,7 +5026,7 @@ impl OrderMatchingEngine {
         self.purge_applied_rejections();
         self.purge_applied_oto_terminals();
 
-        self.expire_gtd_orders(timestamp_ns);
+        self.expire_gtd_orders(timestamp_ns, false);
         self.process_trade_queue(aggressor_side);
 
         // Only reset bid/ask from book when not processing trade execution
@@ -5193,12 +5193,18 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn expire_gtd_orders(&mut self, timestamp_ns: UnixNanos) {
+    /// Expires resting orders after market data at this timestamp has been processed.
+    /// Unlike an iteration, this never matches against previously observed liquidity.
+    pub fn process_gtd_expirations(&mut self, timestamp_ns: UnixNanos) {
+        self.expire_gtd_orders(timestamp_ns, true);
+    }
+
+    fn expire_gtd_orders(&mut self, timestamp_ns: UnixNanos, inclusive: bool) {
         if !self.config.support_gtd_orders || self.post_match_order_ids.is_empty() {
             return;
         }
 
-        // Orders remain eligible to match at their exact expiry timestamp
+        // Before matching, orders remain eligible at their exact expiry timestamp.
         let expired_order_ids: Vec<ClientOrderId> = {
             let cache = self.cache.borrow();
             self.post_match_order_ids
@@ -5206,9 +5212,9 @@ impl OrderMatchingEngine {
                 .filter_map(|id| {
                     let order = cache.order_ref(id)?;
                     (!order.is_closed()
-                        && order
-                            .expire_time()
-                            .is_some_and(|expiry| timestamp_ns > expiry))
+                        && order.expire_time().is_some_and(|expiry| {
+                            timestamp_ns > expiry || (inclusive && timestamp_ns == expiry)
+                        }))
                     .then_some(*id)
                 })
                 .collect()
