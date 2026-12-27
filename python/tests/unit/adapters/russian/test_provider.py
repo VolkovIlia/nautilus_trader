@@ -5117,11 +5117,18 @@ def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node
                 self.clock.set_time_alert_ns(str(at), at)
 
         def capture(self) -> None:
+            account = AccountId("MOEX-001")
+            other = AccountId("MOEX-002")
+            flat = self.portfolio.net_position(bond.id) == 0
+            assert self.portfolio.is_completely_net_flat() == flat
+            assert self.portfolio.is_completely_net_flat(account_id=account) == flat
+            assert self.portfolio.net_position(bond.id, account_id=other) == 0
+            assert self.portfolio.is_completely_net_flat(account_id=other)
             observed.append(
                 (
                     self.clock.timestamp_ns(),
                     self.portfolio.net_position(bond.id),
-                    self.portfolio.net_position(bond.id, AccountId("MOEX-001")),
+                    self.portfolio.net_position(bond.id, account_id=account),
                 ),
             )
 

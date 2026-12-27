@@ -86,7 +86,7 @@ struct PortfolioState {
     snapshot_processed_revisions: AHashMap<PositionId, u64>,
     snapshot_account_ids: AHashMap<PositionId, AccountId>,
     net_positions: IndexMap<InstrumentId, Decimal>,
-    mixed_position_owners: AHashMap<InstrumentId, AccountId>,
+    mixed_net_positions: IndexMap<AccountId, IndexMap<InstrumentId, Decimal>>,
     mixed_position_revisions: AHashMap<AccountId, (String, u64)>,
     pending_calcs: AHashSet<InstrumentId>,
     bar_close_prices: AHashMap<InstrumentId, Price>,
@@ -357,7 +357,7 @@ impl PortfolioState {
             snapshot_processed_revisions: AHashMap::new(),
             snapshot_account_ids: AHashMap::new(),
             net_positions: IndexMap::new(),
-            mixed_position_owners: AHashMap::new(),
+            mixed_net_positions: IndexMap::new(),
             mixed_position_revisions: AHashMap::new(),
             pending_calcs: AHashSet::new(),
             bar_close_prices: AHashMap::new(),
@@ -395,7 +395,7 @@ impl PortfolioState {
     fn reset(&mut self) {
         log::debug!("RESETTING");
         self.net_positions.clear();
-        self.mixed_position_owners.clear();
+        self.mixed_net_positions.clear();
         self.mixed_position_revisions.clear();
         self.unvalued_bond_accounts.clear();
         self.calculated_transfers.clear();
@@ -435,6 +435,31 @@ impl PortfolioState {
         self.analyzer.reset();
         self.initialized = false;
         log::debug!("READY");
+    }
+
+    fn check_native_position(&self, position: &Position) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.mixed_net_positions.contains_key(&position.account_id),
+            "native position conflicts with financial ledger for {}",
+            position.account_id
+        );
+        Ok(())
+    }
+
+    fn mixed_quantity(
+        &self,
+        instrument: &InstrumentId,
+        account: Option<&AccountId>,
+    ) -> anyhow::Result<Decimal> {
+        self.mixed_net_positions
+            .iter()
+            .filter(|(id, _)| account.is_none_or(|selected| selected == *id))
+            .filter_map(|(_, positions)| positions.get(instrument))
+            .try_fold(Decimal::ZERO, |total, qty| {
+                total
+                    .checked_add(*qty)
+                    .ok_or_else(|| anyhow::anyhow!("mixed net position overflow"))
+            })
     }
 
     fn owns_bond_positions(&self, account: AccountId) -> bool {
@@ -3284,35 +3309,58 @@ impl Portfolio {
                     |(dataset, revision)| {
                         *dataset == projection.scope().dataset && *revision < projection.revision()
                     }
-                )
-                && next
-                    .keys()
-                    .all(|id| match state.mixed_position_owners.get(id) {
-                        Some(owner) => *owner == account,
-                        None => state.net_positions.get(id).is_none_or(Decimal::is_zero),
-                    }),
+                ),
             "mixed position ownership or revision mismatch"
         );
-        let prior: Vec<_> = state
-            .mixed_position_owners
-            .iter()
-            .filter_map(|(id, owner)| (*owner == account).then_some(*id))
-            .collect();
+        let cache = self.cache.try_borrow()?;
+        anyhow::ensure!(
+            cache
+                .positions_open(None, None, None, Some(&account), None)
+                .is_empty(),
+            "mixed account already has native positions"
+        );
+        next.retain(|_, quantity| !quantity.is_zero());
+        let mut affected: IndexSet<_> = next.keys().copied().collect();
+        if let Some(prior) = state.mixed_net_positions.get(&account) {
+            affected.extend(prior.keys().copied());
+        }
 
+        // Stage every aggregate before advancing the account revision. A single
+        // overflow must leave all previously published quantities intact.
+        let mut books: IndexMap<_, _> = state
+            .mixed_net_positions
+            .iter()
+            .map(|(id, book)| (*id, book))
+            .collect();
+        books.insert(account, &next);
+        let mut totals = IndexMap::new();
+
+        for instrument in affected {
+            let mut total = books
+                .values()
+                .filter_map(|book| book.get(&instrument))
+                .try_fold(Decimal::ZERO, |sum, quantity| sum.checked_add(*quantity))
+                .ok_or_else(|| anyhow::anyhow!("mixed net position overflow"))?;
+
+            for position in cache.positions_open(None, Some(&instrument), None, None, None) {
+                state.check_native_position(&position)?;
+                total = total
+                    .checked_add(position.signed_decimal_qty())
+                    .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))?;
+            }
+            totals.insert(instrument, total);
+        }
         state.mixed_position_revisions.insert(
             account,
             (projection.scope().dataset.clone(), projection.revision()),
         );
+        state.mixed_net_positions.insert(account, next);
 
-        for id in prior {
-            state.mixed_position_owners.remove(&id);
-            state.net_positions.swap_remove(&id);
-        }
-
-        for (id, quantity) in next {
-            if !quantity.is_zero() {
-                state.mixed_position_owners.insert(id, account);
-                state.net_positions.insert(id, quantity);
+        for (instrument, quantity) in totals {
+            if quantity.is_zero() {
+                state.net_positions.swap_remove(&instrument);
+            } else {
+                state.net_positions.insert(instrument, quantity);
             }
         }
         Ok(())
@@ -3328,23 +3376,13 @@ impl Portfolio {
         account_id: Option<&AccountId>,
     ) -> anyhow::Result<Decimal> {
         let state = self.inner.borrow();
-
-        if let Some(owner) = state.mixed_position_owners.get(instrument_id) {
-            return Ok(if account_id.is_none_or(|id| id == owner) {
-                state
-                    .net_positions
-                    .get(instrument_id)
-                    .copied()
-                    .ok_or_else(|| anyhow::anyhow!("missing mixed net position"))?
-            } else {
-                Decimal::ZERO
-            });
-        }
+        let mixed = state.mixed_quantity(instrument_id, account_id)?;
         self.cache
             .borrow()
             .positions_open(None, Some(instrument_id), None, account_id, None)
             .iter()
-            .try_fold(Decimal::ZERO, |total, position| {
+            .try_fold(mixed, |total, position| {
+                state.check_native_position(position)?;
                 total
                     .checked_add(position.signed_decimal_qty())
                     .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))
@@ -3359,19 +3397,25 @@ impl Portfolio {
         &self,
         account_id: Option<&AccountId>,
     ) -> anyhow::Result<bool> {
-        if self
-            .inner
-            .borrow()
-            .mixed_position_owners
-            .values()
-            .any(|owner| account_id.is_none_or(|id| id == owner))
-        {
-            return Ok(false);
-        }
         let cache = self.cache.borrow();
+        let state = self.inner.borrow();
         let mut nets = IndexMap::new();
 
+        for (id, positions) in &state.mixed_net_positions {
+            if account_id.is_some_and(|filter| filter != id) {
+                continue;
+            }
+
+            for (instrument, quantity) in positions {
+                let total = nets.entry(*instrument).or_insert(Decimal::ZERO);
+                *total = total
+                    .checked_add(*quantity)
+                    .ok_or_else(|| anyhow::anyhow!("mixed net position overflow"))?;
+            }
+        }
+
         for position in cache.positions_open(None, None, None, account_id, None) {
+            state.check_native_position(&position)?;
             let total = nets.entry(position.instrument_id).or_insert(Decimal::ZERO);
             *total = total
                 .checked_add(position.signed_decimal_qty())
@@ -4199,12 +4243,23 @@ impl Portfolio {
     }
 
     fn update_net_position(&self, instrument_id: &InstrumentId, positions: &[&Position]) {
-        let mut net_position = Decimal::ZERO;
-
-        for open_position in positions {
-            log::debug!("open_position: {}", *open_position);
-            net_position += open_position.signed_decimal_qty();
-        }
+        let state = self.inner.borrow();
+        let result = state.mixed_quantity(instrument_id, None).and_then(|mixed| {
+            positions.iter().try_fold(mixed, |total, position| {
+                state.check_native_position(position)?;
+                total
+                    .checked_add(position.signed_decimal_qty())
+                    .ok_or_else(|| anyhow::anyhow!("net position exceeds Decimal bounds"))
+            })
+        });
+        drop(state);
+        let net_position = match result {
+            Ok(total) => total,
+            Err(e) => {
+                log::error!("Cannot update net position for {instrument_id}: {e}");
+                return;
+            }
+        };
 
         let existing_position = self.net_position(instrument_id);
         if existing_position != net_position {
@@ -7056,6 +7111,136 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn mixed_net_positions_offset_across_accounts_and_survive_native_updates() {
+        use nautilus_model::financial::{
+            DatedTerms, ExactMoney, FinancialScope, MarginRates, MoneyTerms, PositionTreatment,
+            QuoteConvention, VariationFormula,
+        };
+
+        let currency = Currency::RUB();
+        let instrument = InstrumentId::from("FUT.MOEX");
+        let book = TermsBook::new(vec![DatedTerms {
+            id: "future".into(),
+            instrument,
+            effective_from: 1.into(),
+            effective_to: None,
+            available_at: 1.into(),
+            source_sha256: "a".repeat(64),
+            supersedes: None,
+            money: MoneyTerms {
+                currency,
+                lot_size: Decimal::ONE,
+                quantity_increment: Decimal::ONE,
+                price_increment: Decimal::ONE,
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::Points {
+                    tick_value: Decimal::from(10),
+                },
+            },
+        }])
+        .unwrap();
+        let money = |amount_nanos| ExactMoney {
+            currency,
+            amount_nanos,
+        };
+        let open = |account: AccountId, delta: i64| {
+            let scope = FinancialScope {
+                dataset: "hedge".into(),
+                environment: "backtest".into(),
+                account: account.to_string(),
+            };
+            let mut projection = FinancialProjection::new(
+                scope.clone(),
+                CashAuthority::Calculated,
+                vec![money(1_000_000_000_000)],
+            )
+            .unwrap();
+            projection
+                .apply(
+                    &book,
+                    FinancialEvent {
+                        scope,
+                        event_id: "open".into(),
+                        source_sha256: "a".repeat(64),
+                        effective_at: 2.into(),
+                        available_at: 2.into(),
+                        sequence: 1,
+                        expected_revision: 0,
+                        action: FinancialAction::Fill {
+                            position_id: "future".into(),
+                            instrument,
+                            terms_id: "future".into(),
+                            treatment: PositionTreatment::Futures(
+                                VariationFormula::PriceDifferenceCurrentPointValue,
+                            ),
+                            trade_id: "fill".into(),
+                            delta: Decimal::from(delta),
+                            price: Decimal::from(100),
+                            accrued_per_bond: None,
+                            commission: money(0),
+                        },
+                    },
+                )
+                .unwrap();
+            projection
+        };
+        let clock = VirtualClock::new();
+        clock.set_time(2.into());
+        let portfolio = Portfolio::new(
+            Rc::new(RefCell::new(clock)),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        let long = AccountId::from("MOEX-001");
+        let short = AccountId::from("MOEX-002");
+        let other = AccountId::from("MOEX-003");
+
+        for (account, delta) in [(long, 2), (short, -2)] {
+            portfolio.register_mixed_snapshot_account(account).unwrap();
+            let projection = open(account, delta);
+            portfolio
+                .sync_mixed_positions(account, &projection)
+                .unwrap();
+            assert!(
+                portfolio
+                    .sync_mixed_positions(account, &projection)
+                    .is_err()
+            );
+        }
+        assert!(portfolio.is_net_flat(&instrument));
+        assert!(portfolio.is_completely_net_flat());
+        assert!(portfolio.is_completely_net_flat_for_account(None).unwrap());
+
+        for (account, delta) in [(long, 2), (short, -2), (other, 0)] {
+            assert_eq!(
+                portfolio
+                    .net_position_for_account(&instrument, Some(&account))
+                    .unwrap(),
+                Decimal::from(delta)
+            );
+            assert_eq!(
+                portfolio
+                    .is_completely_net_flat_for_account(Some(&account))
+                    .unwrap(),
+                delta == 0
+            );
+        }
+        portfolio.register_mixed_snapshot_account(other).unwrap();
+        portfolio
+            .sync_mixed_positions(other, &open(other, 3))
+            .unwrap();
+        portfolio.update_net_position(&instrument, &[]);
+        assert_eq!(portfolio.net_position(&instrument), Decimal::from(3));
+        assert_eq!(
+            portfolio
+                .net_position_for_account(&instrument, None)
+                .unwrap(),
+            Decimal::from(3)
+        );
+        assert!(!portfolio.is_completely_net_flat());
+    }
+
+    #[rstest]
     fn bond_clean_price_uses_exchange_age_and_never_switches_source() {
         use nautilus_model::{data::TradeTick, enums::AggressorSide};
 
@@ -7800,6 +7985,54 @@ mod tests {
         set_time(&portfolio, final_at);
         assert!(portfolio.build_snapshot(&account_id).is_none());
         assert!(portfolio.try_analyzer().is_err());
+        // A separate broker account can own this issue while the simulated
+        // account is still waiting for settlement, in either update order.
+        for native_first in [true, false] {
+            let (definition, mut fill) = reported_bond_fixture();
+            let broker = AccountId::from("MOEX-002");
+            fill.account_id = broker;
+            let position = Position::from_reported_bond_fill(&definition, fill).unwrap();
+            let combined = Portfolio::new(
+                Rc::clone(&portfolio.clock),
+                Rc::new(RefCell::new(Cache::new(None, None))),
+                None,
+            );
+            combined.register_bond_position_account(account_id).unwrap();
+            let publish = || {
+                combined
+                    .cache
+                    .borrow_mut()
+                    .add_instrument(definition.clone())
+                    .unwrap();
+                combined
+                    .cache
+                    .borrow_mut()
+                    .add_position(&position, OmsType::Netting)
+                    .unwrap();
+                combined.update_net_position(&instrument, &[&position]);
+            };
+
+            if native_first {
+                publish();
+            }
+            combined
+                .sync_mixed_positions(account_id, &projection)
+                .unwrap();
+
+            if !native_first {
+                publish();
+            }
+            assert_eq!(combined.net_position(&instrument), Decimal::from(5));
+            for (id, expected) in [(None, 5), (Some(&broker), 3), (Some(&account_id), 2)] {
+                assert_eq!(
+                    combined.net_position_for_account(&instrument, id).unwrap(),
+                    Decimal::from(expected)
+                );
+                assert!(!combined.is_completely_net_flat_for_account(id).unwrap());
+            }
+            assert!(combined.register_bond_position_account(broker).is_err());
+        }
+
         let mut mark = BondMark {
             bond,
             quote: PublishedBondQuote {

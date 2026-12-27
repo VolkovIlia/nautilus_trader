@@ -10480,6 +10480,20 @@ mod tests {
             samples: vec![],
             max_mark_age_ns: 0,
         };
+        let second = AccountId::from("MOEX-002");
+        let MixedReplayAction::Financial(mut other_fill) = config.actions[0].clone() else {
+            unreachable!()
+        };
+        other_fill.scope.account = second.to_string();
+        let mut other = FinancialProjection::new(
+            other_fill.scope.clone(),
+            CashAuthority::Calculated,
+            vec![config.opening],
+        )
+        .unwrap();
+        other
+            .apply(&TermsBook::new(config.terms.clone()).unwrap(), other_fill)
+            .unwrap();
         let module = DatedMixedModule::new(config.clone()).unwrap();
         let bought = module.stage(&module.initial, 4_u64.into()).unwrap();
         assert_eq!(
@@ -10519,6 +10533,29 @@ mod tests {
                 .is_err()
         );
         assert!(portfolio.is_completely_net_flat());
+        let combined = position_portfolio(module.account, 8);
+        combined.register_bond_position_account(second).unwrap();
+        combined.sync_mixed_positions(second, &other).unwrap();
+        combined
+            .sync_mixed_positions(module.account, &amortized.projection)
+            .unwrap();
+        assert_eq!(combined.net_position(&instrument), Decimal::from(4));
+        combined
+            .sync_mixed_positions(module.account, &redeemed.projection)
+            .unwrap();
+        assert_eq!(combined.net_position(&instrument), Decimal::from(2));
+        assert_eq!(
+            combined
+                .net_position_for_account(&instrument, Some(&second))
+                .unwrap(),
+            Decimal::from(2)
+        );
+        assert!(
+            combined
+                .is_completely_net_flat_for_account(Some(&module.account))
+                .unwrap()
+        );
+        assert!(!combined.is_completely_net_flat_for_account(None).unwrap());
         assert!(redeemed.expired.contains(&instrument));
         let repeated = module.stage(&amortized, 8_u64.into()).unwrap();
         assert_eq!(

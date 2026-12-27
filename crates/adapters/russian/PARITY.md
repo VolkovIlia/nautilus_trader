@@ -2076,6 +2076,12 @@ exposure and a sale reduces it while cash and legal title remain subject to
 settlement. Recovery restores the committed quantities before strategy
 startup. This integration does not create generic cache position cycles.
 
+Trade-date quantities are tracked by account and instrument. The unfiltered
+net includes positions from other accounts in the native cache. Opposite
+quantities on separate accounts can cancel in the aggregate while both
+accounts remain open. Closing or redeeming one account's holding preserves
+the others. A financial account cannot also supply native open positions.
+
 At a scheduled valuation, standard Rust and Python portfolio queries expose
 realized, unrealized and total PnL by instrument and account in RUB.
 `net_exposure` uses the magnitude of the signed instrument value and
