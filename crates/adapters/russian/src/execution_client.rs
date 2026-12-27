@@ -3550,6 +3550,7 @@ impl TBankSandboxOrderConfig {
     }
 
     /// Estimate independent native IOC limits using the bound sandbox profile.
+    /// Reduce-only estimates check the broker holding. Submission also requires the native target.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors

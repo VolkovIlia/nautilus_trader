@@ -6387,6 +6387,16 @@ Rust accepts a slice of `OrderInitialized` events on
 also takes a reference to `ProductionDerivativeRisk`. Both require one
 trader and strategy and reject duplicate identities and unsupported instructions.
 
+For a reduce-only IOC estimate, pass the same limit initialization event
+with `reduce_only=True` to `preview_derivative_ioc`. Both execution configs
+check the signed broker holding before requesting a price. A sale can
+reduce a long future or premium option. A purchase can cover a short
+future. The quantity must fit the observed position in whole lots.
+Flat positions, increases and reversals fail the batch. The estimate
+leaves the event unchanged and grants no trading authority. It does
+not establish which strategy owns the position. Sandbox execution
+still requires the strategy's native netting target and opening fills.
+
 For a native DAY purchase list, pass all members' `init_event` values
 in list order to the same `preview_derivative_day` method. Keep the original
 `order_list_id` on each event. The adapter checks for one list ID, one

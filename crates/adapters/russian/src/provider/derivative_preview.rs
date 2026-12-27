@@ -348,10 +348,23 @@ impl<'a> DerivativeBatch<'a> {
                 None,
             );
             command.order_init.order_list_id = None;
+
+            if init.reduce_only {
+                anyhow::ensure!(
+                    instruction == OrderInstruction::LimitIoc
+                        && (init.order_side == OrderSide::Sell
+                            || item.manifest.family == InstrumentFamily::Future),
+                    "reduce-only preview requires an IOC sale or a futures cover"
+                );
+                // The broker prices an ordinary IOC. Keep the native intent in
+                // the batch until the reconciled holding is available.
+                command.order_init.reduce_only = false;
+            }
             anyhow::ensure!(
                 PreparedOrder::check_command(&command, id, now)? == instruction,
                 "expected independent derivative {tif} limit"
             );
+            command.order_init.reduce_only = init.reduce_only;
             check_native_precision(init, item)?;
             let quantity = init.quantity.as_decimal();
             let lot = Decimal::from(item.manifest.mapping.lot_size);
@@ -436,8 +449,8 @@ impl<'a> DerivativeBatch<'a> {
         account: &str,
         item: &VerifiedInstrument,
         terms: &DatedTerms,
-        at: UnixNanos,
-        age: u64,
+        held: i64,
+        (at, age): (UnixNanos, u64),
     ) -> anyhow::Result<PreparedOrder> {
         let request = self
             .requests
@@ -465,7 +478,24 @@ impl<'a> DerivativeBatch<'a> {
             .get(index)
             .context("missing native derivative command")?;
         check_native_precision(&command.order_init, item)?;
-        let order = PreparedOrder::from_command(account, command, item, terms, at, age)?;
+        let mut wire = Cow::Borrowed(command);
+        if command.order_init.reduce_only {
+            let next = project(
+                held,
+                request.side,
+                units,
+                item.manifest.mapping.lot_size,
+                item.manifest.family == InstrumentFamily::Future,
+                false,
+            )?;
+            anyhow::ensure!(
+                self.instruction == OrderInstruction::LimitIoc
+                    && next.unsigned_abs() < held.unsigned_abs(),
+                "reduce-only IOC must decrease the observed derivative position"
+            );
+            wire.to_mut().order_init.reduce_only = false;
+        }
+        let order = PreparedOrder::from_command(account, &wire, item, terms, at, age)?;
         anyhow::ensure!(
             order.instruction() == self.instruction()
                 && order.lots() == request.lots
@@ -686,12 +716,12 @@ impl TBankClient {
                 );
                 item.require_derivative_window(at)?;
                 let terms = provider.book.resolve(instrument_id, at, at)?;
-                let order = batch.prepare(index, account, item, terms, at, max_age_ns)?;
                 let held = before
                     .holdings
                     .iter()
                     .find(|row| row.instrument == instrument_id)
                     .map_or(0, |row| row.quantity);
+                let order = batch.prepare(index, account, item, terms, held, (at, max_age_ns))?;
                 let units = item.manifest.derivative_request_units(request)?;
                 let next = project(
                     held,
@@ -975,7 +1005,7 @@ mod tests {
 
         for (index, init) in list.order_inits.iter().enumerate() {
             let order = batch
-                .prepare(index, "account", &refreshed, &terms, at, 1)
+                .prepare(index, "account", &refreshed, &terms, 0, (at, 1))
                 .unwrap();
             assert_eq!(init.order_list_id, batch.list_id);
             assert_eq!(order.client_order_id(), init.client_order_id);
@@ -1053,6 +1083,68 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case(InstrumentFamily::Future, OrderSide::Sell, 1)]
+    #[case(InstrumentFamily::Future, OrderSide::Buy, -1)]
+    #[case(InstrumentFamily::Option, OrderSide::Sell, 1)]
+    fn reduce_only_ioc_preview_checks_the_reconciled_holding_before_pricing(
+        #[case] family: InstrumentFamily,
+        #[case] side: OrderSide,
+        #[case] sign: i64,
+    ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            financial::QuoteConvention,
+            orders::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        let (mut item, mut terms) = crate::orders::tests::fixture();
+        item.manifest.family = family;
+        if family == InstrumentFamily::Future {
+            terms.money.quotation = QuoteConvention::Points {
+                tick_value: Decimal::new(25, 2),
+            };
+        }
+        let init = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(terms.instrument)
+            .client_order_id(ClientOrderId::from("exit"))
+            .side(side)
+            .quantity(Quantity::from(20))
+            .price(Price::from("1.25"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .build()
+            .init_event()
+            .clone();
+        let (_, batch) = DerivativeBatch::native_limits(
+            OrderInstruction::LimitIoc,
+            std::slice::from_ref(&init),
+            std::slice::from_ref(&item),
+        )
+        .unwrap();
+        let at = get_atomic_clock_realtime().get_time_ns();
+        item.observed_at = at;
+        let price = |held| batch.prepare(0, "account", &item, &terms, held, (at, 1));
+        for held in [0, -30, 10, 21] {
+            assert!(price(sign * held).is_err());
+        }
+
+        for held in [20, 30] {
+            let order = price(sign * held).unwrap();
+            assert_eq!(order.client_order_id(), init.client_order_id);
+            assert_eq!(order.lots(), 2);
+            assert_eq!(order.side(), side);
+            assert_eq!(order.instruction(), OrderInstruction::LimitIoc);
+            assert!(batch.commands[0].order_init.reduce_only);
+            assert!(init.reduce_only);
+            assert!(
+                PreparedOrder::check_command(&batch.commands[0], terms.instrument, at).is_err()
+            );
+        }
+        assert!(price(0).is_err());
+    }
+
+    #[rstest::rstest]
     #[case(InstrumentFamily::Future, "-1.25")]
     #[case(InstrumentFamily::Option, "1.25")]
     fn native_limit_preview_preserves_units_limit_and_identity(
@@ -1110,7 +1202,7 @@ mod tests {
         let at = get_atomic_clock_realtime().get_time_ns();
         refreshed.observed_at = at;
         let order = batch
-            .prepare(0, "account", &refreshed, &terms, at, 1)
+            .prepare(0, "account", &refreshed, &terms, 0, (at, 1))
             .unwrap();
         assert_eq!(order.client_order_id(), init.client_order_id);
         assert_eq!(order.native_price(), init.price.map(|px| px.as_decimal()));
@@ -1131,11 +1223,25 @@ mod tests {
         let journal = OrderJournal::reopen(&path, "account").unwrap();
         let (_, duplicate) = build(&init).unwrap();
         assert!(duplicate.check_journal(&journal).is_err());
+        let mut reduction = init.clone();
+        reduction.reduce_only = true;
+        if instruction == OrderInstruction::LimitIoc && family == InstrumentFamily::Future {
+            let (_, cover) = build(&reduction).unwrap();
+            assert!(cover.check_journal(&journal).is_err());
+            assert!(
+                cover
+                    .prepare(0, "account", &refreshed, &terms, 0, (at, 1))
+                    .is_err()
+            );
+        } else {
+            assert!(build(&reduction).is_err());
+        }
+
         refreshed.manifest.mapping.lot_size = 5;
         terms.money.lot_size = Decimal::from(5);
         assert!(
             batch
-                .prepare(0, "account", &refreshed, &terms, at, 1)
+                .prepare(0, "account", &refreshed, &terms, 0, (at, 1))
                 .is_err()
         );
 
@@ -1150,9 +1256,6 @@ mod tests {
         assert!(build(&invalid).is_err());
         invalid = init.clone();
         invalid.time_in_force = other;
-        assert!(build(&invalid).is_err());
-        invalid = init;
-        invalid.reduce_only = true;
         assert!(build(&invalid).is_err());
     }
 

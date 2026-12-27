@@ -10873,6 +10873,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         quantity: str = "1",
         side: OrderSide = OrderSide.BUY,
         list_id: OrderListId | None = None,
+        reduce_only: bool = False,
     ) -> OrderInitialized:
         return LimitOrder(
             trader_id=TraderId("TESTER-042"),
@@ -10884,7 +10885,7 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
             price=Price.from_str(price),
             time_in_force=tif,
             post_only=False,
-            reduce_only=False,
+            reduce_only=reduce_only,
             quote_quantity=False,
             order_list_id=list_id,
             init_id=UUID4(),
@@ -10905,6 +10906,19 @@ async def test_sandbox_derivative_portfolio_preserves_contract_scope(
         )
     with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
         await trading.preview_derivative_ioc([option, future])
+
+    cover = native_limit("future", "cover", reduce_only=True)
+    exit_option = native_limit("option", "exit-option", side=OrderSide.SELL, reduce_only=True)
+    with pytest.raises(RuntimeError, match="outside authorized Moscow day"):
+        await trading.preview_derivative_ioc([cover, exit_option])
+    assert cover.reduce_only
+    assert exit_option.reduce_only
+    with pytest.raises(RuntimeError, match="reduce-only preview"):
+        await trading.preview_derivative_ioc([native_limit("option", "buy", reduce_only=True)])
+    with pytest.raises(RuntimeError, match="reduce-only preview"):
+        await combined.preview_derivative_day(
+            [native_limit("future", "day-cover", tif=TimeInForce.DAY, reduce_only=True)],
+        )
 
     future_day = native_limit("future", "future-day", tif=TimeInForce.DAY)
     option_day = native_limit("option", "option-day", tif=TimeInForce.DAY)

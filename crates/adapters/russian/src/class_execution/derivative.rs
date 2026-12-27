@@ -1098,7 +1098,18 @@ impl TBankSandboxExecutionConfig {
                     let at = clock();
                     item.require_derivative_window(at)?;
                     let terms = scope.book.resolve(request.instrument_id, at, at)?;
-                    let mut order = batch.prepare(index, account, item, terms, at, age)?;
+                    anyhow::ensure!(
+                        cut.local_units.is_integer(),
+                        "fractional derivative holding"
+                    );
+                    let mut order = batch.prepare(
+                        index,
+                        account,
+                        item,
+                        terms,
+                        i64::try_from(cut.local_units)?,
+                        (at, age),
+                    )?;
                     mark_futures_short(&mut order, item, &selected, &cut, strategy)?;
                     let max_lots = crate::risk::priced_capacity(&client, &order, terms).await?;
                     let (budget, fee, remaining_cash) = if let Some(funding) = &mut day {
@@ -1856,6 +1867,7 @@ impl TBankProductionExecutionConfig {
     }
 
     /// Check native IOC limits from one strategy against the production opening and daily profile.
+    /// Reduce-only estimates require a smaller absolute position without changing its sign.
     /// Requires a stopped node. No order is sent and no capital is reserved.
     ///
     /// # Errors
