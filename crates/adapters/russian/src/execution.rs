@@ -2185,6 +2185,7 @@ impl SandboxOrderClient {
         let order = self
             .prepare_cash_command(
                 command,
+                command.ts_init,
                 CashReference::Initial(manifest),
                 book,
                 max_age_ns,
@@ -2272,8 +2273,14 @@ impl SandboxOrderClient {
                     && self.journal.proves_not_dispatched(wire.command_id),
                 "cash list changed before preparation"
             );
-            let order =
-                self.cash_order_from_reference(&wire, &verified, book, max_age_ns, working)?;
+            let order = self.cash_order_from_reference(
+                &wire,
+                wire.ts_init,
+                &verified,
+                book,
+                max_age_ns,
+                working,
+            )?;
             anyhow::ensure!(
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
                 "cash list requires DAY limits"
@@ -2308,6 +2315,7 @@ impl SandboxOrderClient {
     pub(crate) async fn prepare_cash_command(
         &self,
         command: &SubmitOrder,
+        command_at: UnixNanos,
         reference: CashReference<'_>,
         book: &TermsBook,
         max_age_ns: u64,
@@ -2316,8 +2324,8 @@ impl SandboxOrderClient {
         let verified = self
             .cash_admission_reference(command, reference, book, working)
             .await?;
-        let order =
-            self.cash_order_from_reference(command, &verified, book, max_age_ns, working)?;
+        let order = self
+            .cash_order_from_reference(command, command_at, &verified, book, max_age_ns, working)?;
         crate::risk::check_own_lots(&self.client, &order, Currency::RUB()).await?;
         self.verify_cash_working(working).await?;
         Ok(order)
@@ -2405,6 +2413,7 @@ impl SandboxOrderClient {
     fn cash_order_from_reference(
         &self,
         command: &SubmitOrder,
+        command_at: UnixNanos,
         verified: &crate::provider::VerifiedInstrument,
         book: &TermsBook,
         max_age_ns: u64,
@@ -2438,7 +2447,11 @@ impl SandboxOrderClient {
         )?;
 
         if production_bond {
-            self.verify_bond_reference(verified, at, command.ts_init)?;
+            anyhow::ensure!(
+                command.ts_init <= command_at,
+                "bond admission predates command"
+            );
+            self.verify_bond_reference(verified, at, command_at)?;
             order = order.with_production_bond_nominal(verified.production_bond_nominal()?)?;
         }
 
@@ -5542,7 +5555,14 @@ mod tests {
         let owner = reopen_with_limits(&path, production, list.strategy_id, 3, 2, 40);
         let book = TermsBook::new(vec![terms]).unwrap();
         let prepare = |cmd: &SubmitOrder, reference: &crate::provider::VerifiedInstrument| {
-            owner.cash_order_from_reference(cmd, reference, &book, 30_000_000_000, &HashSet::new())
+            owner.cash_order_from_reference(
+                cmd,
+                cmd.ts_init,
+                reference,
+                &book,
+                30_000_000_000,
+                &HashSet::new(),
+            )
         };
 
         for leg in &mut legs {

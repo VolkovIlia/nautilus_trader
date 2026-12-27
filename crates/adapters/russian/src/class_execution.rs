@@ -12,7 +12,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 pub(crate) use derivative::ObserverOrderQuery;
 use nautilus_common::{
-    cache::{Cache, CacheView, PositionRef},
+    cache::{Cache, CacheView, OrderReleaseCheck, PositionRef},
     clients::{
         ExecutionClient, ExecutionStartupAccount, RetainedExecutionRecovery, UndispatchedOrderList,
     },
@@ -143,7 +143,7 @@ pub(crate) struct ClassExecutionClient {
     derivative_cancel_profile: Option<crate::production_risk::ProductionCashRisk>,
     derivative_recovery: bool,
     delivery_enabled: bool,
-    interrupted_releases: crate::recovery::InterruptedReleases,
+    interrupted_releases: Rc<RefCell<crate::recovery::InterruptedReleases>>,
     admission: Arc<ClassGate>,
     requested_at: Rc<Cell<Option<UnixNanos>>>,
     day_queries: Rc<RefCell<DayQueries>>,
@@ -634,7 +634,7 @@ impl ClassExecutionClient {
             derivative_cancel_profile: None,
             derivative_recovery,
             delivery_enabled: false,
-            interrupted_releases: crate::recovery::InterruptedReleases::default(),
+            interrupted_releases: Rc::default(),
             admission: Arc::default(),
             requested_at: Rc::default(),
             day_queries: Rc::default(),
@@ -2107,6 +2107,89 @@ impl ExecutionClient for ClassExecutionClient {
             .account(&self.account)
             .map(|account| account.cloned())
     }
+    fn order_release_check(&self) -> Option<OrderReleaseCheck> {
+        // A release requires exclusive admission. Check before the emulator
+        // consumes the trigger. Submission still reserves the lane and checks
+        // a fresh broker cut independently.
+        let enabled = self.client.environment() == Environment::Sandbox
+            && !self.submission_disabled()
+            && !self.scope.multiple_contracts();
+        let account = self.account;
+        let trader = self.trader;
+        let admission = Arc::downgrade(&self.admission);
+        let commands = Arc::downgrade(&self.commands);
+        let owner = self.owner.as_ref().map_or_default(Arc::downgrade);
+        let instruments: HashSet<_> = self
+            .scope
+            .instruments()
+            .iter()
+            .map(|item| item.manifest.mapping.instrument)
+            .collect();
+        let bond = self
+            .reported_bond_instrument()
+            .map(|_| Arc::downgrade(&self.bond_reference));
+        let max_age = self.scope.max_age_ns;
+
+        // The engine registers this callback before connect captures
+        // accountless releases. Consult the current generation on every trigger.
+        let interrupted = Rc::clone(&self.interrupted_releases);
+        Some(Box::new(move |cache, order| {
+            if !interrupted
+                .try_borrow()
+                .is_ok_and(|prior| prior.require_clear(cache, account).is_ok())
+            {
+                return false;
+            }
+
+            if !enabled
+                || order.trader_id() != trader
+                || !instruments.contains(&order.instrument_id())
+                || !admission
+                    .upgrade()
+                    .is_some_and(|gate| gate.state() == ClassAdmission::Ready)
+                || cache.account(&account).is_none()
+                || cache.has_orders_open(None, None, None, Some(&account), None)
+                || cache.has_orders_inflight(None, None, None, Some(&account), None)
+            {
+                return false;
+            }
+            let Some(lane) = commands.upgrade() else {
+                return false;
+            };
+            let Ok(_permit) = lane.try_lock() else {
+                return false;
+            };
+            let Some(owner) = owner.upgrade() else {
+                return false;
+            };
+            let Ok(owner) = owner.try_lock() else {
+                return false;
+            };
+            let journal = owner.journal();
+            if journal.require_consistent_executions().is_err()
+                || !journal.pending().is_empty()
+                || journal
+                    .request_for_client(order.client_order_id())
+                    .is_some()
+            {
+                return false;
+            }
+
+            bond.as_ref().is_none_or(|reference| {
+                reference.upgrade().is_some_and(|reference| {
+                    reference.try_read().is_ok_and(|issue| {
+                        let at = clock();
+                        issue.manifest.mapping.instrument == order.instrument_id()
+                            && issue.observed_at <= at
+                            && at.as_u64() - issue.observed_at.as_u64() <= max_age
+                            && issue.require_bond_window(at, at).is_ok()
+                            && issue.bond_accrued().is_ok()
+                    })
+                })
+            })
+        }))
+    }
+
     fn is_order_command_active(&self, order: &OrderAny) -> bool {
         self.submissions
             .borrow()
@@ -2472,7 +2555,7 @@ impl ExecutionClient for ClassExecutionClient {
             _ => unreachable!("sandbox class account is cash or margin"),
         };
         let cache = self.cache.try_borrow()?;
-        self.interrupted_releases =
+        *self.interrupted_releases.try_borrow_mut()? =
             crate::recovery::InterruptedReleases::capture(&cache, self.id, self.trader, |id| {
                 self.scope.listing(id).is_ok()
             });

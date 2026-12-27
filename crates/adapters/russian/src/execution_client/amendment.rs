@@ -50,6 +50,7 @@ impl TBankReconciliationClient {
         let initial = {
             let cache = mode.cache.try_borrow()?;
             self.interrupted_releases
+                .try_borrow()?
                 .require_clear(&cache, self.account)?;
             let order = cache.try_order_owned(&cmd.client_order_id)?;
             anyhow::ensure!(

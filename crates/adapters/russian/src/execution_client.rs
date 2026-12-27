@@ -875,7 +875,7 @@ pub struct TBankReconciliationClient {
     max_pages: usize,
     observation_budget_ns: u64,
     connected: bool,
-    interrupted_releases: crate::recovery::InterruptedReleases,
+    interrupted_releases: Rc<RefCell<crate::recovery::InterruptedReleases>>,
     sandbox: Option<SandboxMode>,
     production_order_scope: Option<HashSet<InstrumentId>>,
     recovery_timer: Option<String>,
@@ -1071,7 +1071,7 @@ impl TBankReconciliationClient {
             max_pages: config.max_operation_pages,
             observation_budget_ns: config.timeout_secs.saturating_mul(1_000_000_000),
             connected: false,
-            interrupted_releases: crate::recovery::InterruptedReleases::default(),
+            interrupted_releases: Rc::default(),
             sandbox: None,
             production_order_scope,
             recovery_timer: None,
@@ -1645,6 +1645,7 @@ impl ExecutionClient for TBankReconciliationClient {
 
     fn order_release_check(&self) -> Option<OrderReleaseCheck> {
         let trader = self.sandbox.as_ref()?.trader;
+        let bonds = self.reported_bond_instruments();
 
         let client = self.id;
         let account = self.account;
@@ -1654,7 +1655,16 @@ impl ExecutionClient for TBankReconciliationClient {
         let tasks = Rc::downgrade(&self.tasks);
         let inner = self.inner.as_ref().map_or_default(Arc::downgrade);
 
+        // The engine registers this callback before connect captures
+        // accountless releases. Consult the current generation on every trigger.
+        let interrupted = Rc::clone(&self.interrupted_releases);
         Some(Box::new(move |cache, order| {
+            if !interrupted
+                .try_borrow()
+                .is_ok_and(|prior| prior.require_clear(cache, account).is_ok())
+            {
+                return false;
+            }
             // Keep the original stop and its sibling in the emulator while a
             // private stream is reconciling or another command owns the client.
             // Submission checks the generation again after release.
@@ -1672,6 +1682,18 @@ impl ExecutionClient for TBankReconciliationClient {
             let Ok(owner) = inner.try_lock() else {
                 return false;
             };
+
+            if bonds.contains(&order.instrument_id())
+                && owner
+                    .bond_reference(
+                        order.instrument_id(),
+                        get_atomic_clock_realtime().get_time_ns(),
+                        None,
+                    )
+                    .is_err()
+            {
+                return false;
+            }
             let Ok(cash) = cash.try_lock() else {
                 return false;
             };
@@ -1772,7 +1794,7 @@ impl ExecutionClient for TBankReconciliationClient {
         let access = lane.lock().await.account_access().await?;
         if let Some(mode) = &self.sandbox {
             anyhow::ensure!(access.full_access, "sandbox account lacks full access");
-            self.interrupted_releases = {
+            *self.interrupted_releases.try_borrow_mut()? = {
                 let cache = mode.cache.try_borrow()?;
                 crate::recovery::InterruptedReleases::capture(&cache, self.id, mode.trader, |id| {
                     self.instruments
@@ -2902,11 +2924,20 @@ impl ExecutionClient for TBankReconciliationClient {
         &self,
         command: &SubmitOrder,
     ) -> anyhow::Result<BondOrderEconomics> {
+        let mode = self
+            .sandbox
+            .as_ref()
+            .context("missing production bond terms")?;
+        let order = mode
+            .cache
+            .try_borrow()?
+            .try_order_owned(&command.client_order_id)?;
+        let command_at = crate::orders::bond_admission_time(command, &order)?;
         self.bond_economics(
             command.trader_id,
             command.client_id,
             command.instrument_id,
-            command.ts_init,
+            command_at,
             command.order_init.order_side,
             command.order_init.quantity,
             command.order_init.price,

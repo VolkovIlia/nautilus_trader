@@ -607,6 +607,7 @@ impl ClassExecutionClient {
         );
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases
+            .try_borrow()?
             .require_clear(&cache, self.account)?;
         let selected = self.scope.select(cmd.instrument_id)?;
         let derivative_target = if matches!(mode, DerivativeMode::Ioc | DerivativeMode::Day)
@@ -3356,7 +3357,91 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn reported_bond_risk_accepts_only_the_emulator_released_limit() {
+    fn class_release_check_follows_recovery_after_registration() {
+        use nautilus_model::events::{OrderRejected, OrderReleased, OrderSubmitted};
+
+        use crate::recovery::InterruptedReleases;
+
+        let (_dir, adapter, cache, list, _) =
+            fixture(true, OrderSide::Buy, Money::from("5000 RUB"));
+        let mut cache = cache.borrow_mut();
+        let check = adapter.order_release_check().unwrap();
+        let order = cache
+            .try_order_owned(&list.order_list.client_order_ids[0])
+            .unwrap();
+        let peer = cache
+            .try_order_owned(&list.order_list.client_order_ids[1])
+            .unwrap();
+        let account = adapter.account;
+        let client = adapter.id;
+        let trader = adapter.trader;
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+        assert!(check(&cache, &peer));
+        let release_id = UUID4::new();
+        cache
+            .update_order(&OrderEventAny::Released(OrderReleased::new(
+                trader,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                Price::from("100.00"),
+                release_id,
+                12.into(),
+                12.into(),
+            )))
+            .unwrap();
+        cache.build_index();
+        *adapter.interrupted_releases.borrow_mut() =
+            InterruptedReleases::capture(&cache, client, trader, |id| id == order.instrument_id());
+        assert!(!check(&cache, &peer));
+        let mut submitted = OrderSubmitted::new(
+            trader,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account,
+            UUID4::new(),
+            13.into(),
+            13.into(),
+        );
+        submitted.causation_id = Some(release_id);
+        cache
+            .update_order(&OrderEventAny::Submitted(submitted))
+            .unwrap();
+        adapter
+            .interrupted_releases
+            .borrow()
+            .require_clear(&cache, account)
+            .unwrap();
+        assert!(!check(&cache, &peer));
+        cache
+            .update_order(&OrderEventAny::Rejected(OrderRejected::new(
+                trader,
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account,
+                "rejected".into(),
+                UUID4::new(),
+                14.into(),
+                14.into(),
+                false,
+                false,
+            )))
+            .unwrap();
+        assert!(check(&cache, &peer));
+        drop(adapter);
+        assert!(!check(&cache, &peer));
+    }
+
+    #[rstest::rstest]
+    #[case::day(TimeInForce::Day)]
+    #[case::ioc(TimeInForce::Ioc)]
+    fn reported_bond_risk_accepts_only_the_emulator_released_limit(#[case] tif: TimeInForce) {
         use nautilus_common::{
             messages::execution::TradingCommand,
             msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
@@ -3366,11 +3451,17 @@ mod tests {
         use nautilus_portfolio::portfolio::Portfolio;
         use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
-        let (_dir, adapter, cache, list, _) =
+        let (dir, adapter, cache, list, config) =
             fixture(true, OrderSide::Buy, Money::from("5000 RUB"));
         let instrument = list.instrument_id;
         let client = adapter.id;
         let account = adapter.account;
+        cache
+            .borrow_mut()
+            .set_order_release_check(client, adapter.order_release_check());
+        let gate = Arc::clone(&adapter.admission);
+        let lane = Arc::clone(&adapter.commands);
+        let reference = Arc::clone(&adapter.bond_reference);
         let mut clock = VirtualClock::new();
         clock.advance_time(12.into(), true);
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
@@ -3401,7 +3492,7 @@ mod tests {
             .client_order_id(ClientOrderId::from("BOND-STOP"))
             .side(OrderSide::Buy)
             .quantity(Quantity::from(1))
-            .time_in_force(TimeInForce::Day)
+            .time_in_force(tif)
             .trigger_price(Price::from("100.00"))
             .price(Price::from("100.25"))
             .emulation_trigger(TriggerType::BidAsk)
@@ -3431,6 +3522,26 @@ mod tests {
             12.into(),
         );
         cache.borrow_mut().add_quote(tick).unwrap();
+        let held = || {
+            assert!(execution.get_messages().is_empty());
+            assert_eq!(
+                cache.borrow().order(&cmd.client_order_id).unwrap().status(),
+                OrderStatus::Emulated
+            );
+        };
+        emulator.on_quote_tick(tick);
+        held();
+        assert!(gate.transition(ClassAdmission::Offline, ClassAdmission::Ready));
+        let busy = reserve_command(&lane).unwrap();
+        emulator.on_quote_tick(tick);
+        held();
+        drop(busy);
+        let fresh = reference.read().unwrap().observed_at;
+        reference.write().unwrap().observed_at = 1.into();
+        emulator.on_quote_tick(tick);
+        held();
+        reference.write().unwrap().observed_at = fresh;
+        emulator.on_quote_tick(tick);
         emulator.on_quote_tick(tick);
         let commands = execution.get_messages();
         let [TradingCommand::SubmitOrder(released)] = commands.as_slice() else {
@@ -3438,8 +3549,70 @@ mod tests {
         };
         assert_eq!(released.order_init.order_type, OrderType::Limit);
         let cached = cache.borrow().order_owned(&cmd.client_order_id).unwrap();
+        assert_eq!(released.order_init.time_in_force, tif);
         crate::orders::validate_local_release(released, &cached).unwrap();
         assert!(crate::orders::validate_local_release(&cmd, &cached).is_err());
+        assert_eq!(
+            crate::orders::bond_admission_time(released, &cached).unwrap(),
+            UnixNanos::from(12)
+        );
+        assert!(crate::orders::bond_admission_time(&cmd, &cached).is_err());
+        check_released_bond_intent(
+            dir.path(),
+            &config,
+            &cache.borrow(),
+            released,
+            client,
+            account,
+        );
+    }
+
+    fn check_released_bond_intent(
+        dir: &std::path::Path,
+        config: &TBankSandboxExecutionConfig,
+        cache: &Cache,
+        released: &SubmitOrder,
+        client: ClientId,
+        account: AccountId,
+    ) {
+        let cached = cache.try_order_owned(&released.client_order_id).unwrap();
+        let mut wire = released.clone();
+        let cause = crate::orders::resolve_local_release(
+            &mut wire,
+            &cached,
+            cache,
+            client,
+            Environment::Sandbox,
+        )
+        .unwrap()
+        .unwrap();
+        let at = clock();
+        let mut prepared = PreparedOrder::from_command(
+            "account",
+            &wire,
+            &config.reconciliation.instruments[0],
+            &config.terms[0],
+            at,
+            config.max_age_ns,
+        )
+        .unwrap();
+        let event = prepared.initial_submission_event(&wire, account, Some(cause), at);
+        assert_eq!(event.causation_id, Some(cause));
+        let path = dir.join("released.jsonl");
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        journal.admit_submit(prepared.clone()).unwrap();
+        drop(journal);
+        let mut reopened = OrderJournal::reopen(&path, "account").unwrap();
+        let request = reopened.request_for_client(wire.client_order_id).unwrap();
+        assert_eq!(
+            reopened
+                .submission_intent(request)
+                .unwrap()
+                .release_submission(),
+            Some(event)
+        );
+        assert!(reopened.admit_submit(prepared).is_err());
+        assert_eq!(reopened.requests(), vec![request]);
     }
 
     #[rstest::rstest]

@@ -65,6 +65,7 @@ impl TBankReconciliationClient {
                 .context("another reconciliation in progress")?;
             let cache = mode.cache.try_borrow()?;
             self.interrupted_releases
+                .try_borrow()?
                 .require_clear(&cache, self.account)?;
             let native = cache
                 .account(&self.account)
@@ -405,6 +406,7 @@ impl CashBatch {
                     owner
                         .prepare_cash_command(
                             cmd,
+                            self.command_at,
                             CashReference::Retained(verified),
                             book,
                             self.max_age,

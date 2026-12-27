@@ -3777,6 +3777,23 @@ The emulator checks that route before transforming the local order.
 Restoring the connection alone cannot release a stop. A later price update
 must still meet its trigger and freshness conditions.
 
+For sandbox bonds, currencies and single contracts, the execution client
+also holds local triggers during startup, recovery, command processing and
+journal access. A pending broker request, a working or in-flight order on
+the account, or an already recorded client order ID prevents release.
+A bond needs a current accrual reference within its lifetime. A later
+qualifying tick can release the held order once the client is ready.
+The cash and class clients also keep triggers local after restart until
+the native cache confirms the submission caused by each interrupted release
+for the same account. These checks do not reserve funds or authorize a
+broker request.
+
+For a production bond stop, the client checks accrual continuity from the
+verified native release through risk admission and broker preparation.
+A reference change after release invalidates the request. An ordinary
+order uses its original command time. The order and release timestamps
+remain distinct in the native history.
+
 The native emulator releases a market or limit order through RiskEngine.
 Both T-Bank execution clients check the cached transformation and release
 events before removing trigger provenance from the outgoing limit request.

@@ -244,6 +244,7 @@ impl ClassExecutionClient {
         let permit = reserve_command(&self.commands)?;
         let cache = self.cache.try_borrow()?;
         self.interrupted_releases
+            .try_borrow()?
             .require_clear(&cache, self.account)?;
         let snapshot = Snapshot::capture(&cache, self.id, self.account, &commands)?;
         let group = &snapshot.group;

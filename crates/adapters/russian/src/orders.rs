@@ -56,6 +56,20 @@ pub(crate) fn submission_time(
     Ok(release.ts_init)
 }
 
+// A held bond stop can span multiple accrual publications. Only a
+// proven local release can start a new window for the broker reference.
+pub(crate) fn bond_admission_time(
+    command: &SubmitOrder,
+    cached: &OrderAny,
+) -> anyhow::Result<UnixNanos> {
+    let release = match cached.status() {
+        OrderStatus::Initialized => None,
+        OrderStatus::Released => Some(validate_local_release(command, cached)?),
+        _ => anyhow::bail!("bond order is neither initialized nor released"),
+    };
+    submission_time(command, cached, release)
+}
+
 #[derive(Debug)]
 pub(crate) enum CommandTimeError {
     Future,
