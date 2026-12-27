@@ -1743,6 +1743,85 @@ def test_futures_margin_released_after_order_list_reductions(
         node.dispose()
 
 
+class _TargetedFuturesExitProbe(Strategy):
+    instrument_id: InstrumentId
+    long: bool
+    first: ClientOrderId
+
+    def on_start(self) -> None:
+        self.subscribe_quotes(self.instrument_id)
+
+    def on_quote(self, quote: QuoteTick) -> None:
+        ts = quote.ts_init
+        if ts == 200:
+            self.submit_order(
+                self.order_factory.limit(
+                    self.instrument_id,
+                    OrderSide.BUY if self.long else OrderSide.SELL,
+                    Quantity.from_int(2),
+                    quote.ask_price if self.long else quote.bid_price,
+                    time_in_force=TimeInForce.DAY,
+                ),
+            )
+        elif ts == 500:
+            self.cancel_order(self.first)
+        elif ts in (300, 400, 600):
+            (position,) = self.cache.positions_open()
+            order = self.order_factory.limit(
+                self.instrument_id,
+                OrderSide.SELL if self.long else OrderSide.BUY,
+                Quantity.from_int(2),
+                Price.from_str("110.00" if self.long else "90.00"),
+                time_in_force=TimeInForce.DAY,
+                reduce_only=True,
+            )
+
+            if ts == 300:
+                self.first = order.client_order_id
+            self.submit_order(order, position_id=position.id)
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("long", [True, False])
+def test_targeted_futures_exits_share_position_until_cancel(
+    tmp_path: Path,
+    long: bool,
+    chunk_size: int | None,
+) -> None:
+    """
+    Deny a competing exit until the first order releases the position.
+    """
+    config, instrument_id = _margin_run(
+        tmp_path,
+        150,
+        chunk_size,
+        balance="200 RUB",
+        quotes=[(ts, "100.01") for ts in (200, 300, 400, 500, 600, 700)],
+        definitions_first=True,
+    )
+    node = BacktestNode([config])
+    try:
+        node.build()
+        probe = _TargetedFuturesExitProbe(StrategyConfig())
+        probe.instrument_id = instrument_id
+        probe.long = long
+        node.add_strategy(config.id, probe)
+        assert len(node.run()) == 1
+        orders = sorted(probe.cache.orders(), key=lambda order: order.ts_init)
+        assert [order.status for order in orders] == [
+            OrderStatus.FILLED,
+            OrderStatus.CANCELED,
+            OrderStatus.DENIED,
+            OrderStatus.ACCEPTED,
+        ]
+        assert "combined derivative exits" in str(orders[2].events()[-1].reason)
+        (position,) = probe.cache.positions_open()
+        assert position.quantity == Quantity.from_int(2)
+        assert position.is_long == long
+    finally:
+        node.dispose()
+
+
 class _FuturesExitPriorityProbe(Strategy):
     instrument_id: InstrumentId
     reduce_first: bool

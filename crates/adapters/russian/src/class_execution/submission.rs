@@ -3793,6 +3793,24 @@ mod tests {
         assert!(dispatch().await.is_err());
     }
 
+    #[rstest::rstest]
+    fn sandbox_strategy_registers_derivative_reduction_target(#[values(false, true)] bond: bool) {
+        use nautilus_execution::engine::ExecutionEngine;
+
+        let (_dir, adapter, cache, _, _config) =
+            fixture(bond, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+        assert_eq!(
+            cache.borrow().requires_netting_reduction_target(client),
+            !bond
+        );
+        engine.deregister_client(client).unwrap();
+        assert!(!cache.borrow().requires_netting_reduction_target(client));
+    }
+
     fn fixture(
         bond: bool,
         side: OrderSide,

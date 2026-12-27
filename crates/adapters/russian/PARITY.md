@@ -5715,8 +5715,17 @@ under the same ID cannot satisfy the check. After execution replay the
 native account check repeats the opening verification for resting exits.
 It sums their unfilled quantities per netting position and rejects a total
 above the remaining holding. Canceled remainders release that capacity.
-The durable
-queue keeps the original target and reduce-only flag. If the
+On trading-enabled derivative sandbox clients, Strategy resolves an
+omitted position ID for an independent reduce-only order through the
+registered NETTING route. The position must belong to this client,
+account, trader and strategy. For targeted independent MOEX futures
+and option exits the standard RiskEngine
+also checks the combined unfilled quantity before submission or amendment.
+A reservation, dispatch and broker acceptance for the same order consume
+capacity only once. A pending replacement blocks additional independent
+exits on that position until the revised quantity is known. Contingent
+orders retain their own lifecycle rules.
+The durable queue keeps the original target and reduce-only flag. If the
 position expires while waiting, the exit cannot proceed. An unconfirmed
 dispatch stops the queue until reconciliation. The adapter enforces the
 reduction locally because the broker receives a regular IOC limit.

@@ -3117,6 +3117,107 @@ impl RiskEngine {
         account_id.or_else(|| cache.account_id(&venue)).copied()
     }
 
+    // MOEX derivatives execute as ordinary broker orders. Independent exits
+    // must share the same position even before the first acceptance arrives.
+    fn check_moex_derivative_exits(
+        &self,
+        account: AccountId,
+        orders: &[&OrderAny],
+        check: RiskCheck<'_>,
+    ) -> anyhow::Result<()> {
+        let cache = self.cache.borrow();
+        let mut remaining = AHashMap::new();
+
+        for order in orders {
+            let instrument = order.instrument_id();
+            if instrument.venue.as_str() != "MOEX"
+                || !order.is_reduce_only()
+                || order.is_contingency()
+                || order.is_child_order()
+                || !matches!(
+                    cache.instrument(&instrument),
+                    Some(InstrumentAny::FuturesContract(_) | InstrumentAny::OptionContract(_))
+                )
+            {
+                continue;
+            }
+
+            let id = order.client_order_id();
+            let Some(target) = cache.position_id(&id) else {
+                // Untargeted reductions on venues with native reduce-only
+                // support retain the matching engine's execution-time cap.
+                let client = cache
+                    .client_id(&id)
+                    .or_else(|| cache.client_id_for_venue(&instrument.venue));
+                anyhow::ensure!(
+                    !client.is_some_and(|id| cache.requires_netting_reduction_target(*id)),
+                    "missing derivative exit target"
+                );
+                continue;
+            };
+            let position = cache
+                .position(target)
+                .context("missing derivative position")?;
+            anyhow::ensure!(
+                position.account_id == account
+                    && position.instrument_id == instrument
+                    && position.strategy_id == order.strategy_id()
+                    && position.trader_id == order.trader_id()
+                    && position.is_opposite_side(order.order_side())
+                    && order.position_id().is_none_or(|value| value == *target)
+                    && !order.is_quote_quantity(),
+                "derivative exit does not reduce its owned position"
+            );
+
+            let available = remaining.entry(*target).or_insert_with(|| {
+                let mut free = position.quantity.raw();
+
+                for peer in cache.orders_for_position(target) {
+                    let peer_id = peer.client_order_id();
+                    if !peer.is_reduce_only()
+                        || peer.is_closed()
+                        || peer.order_side() != order.order_side()
+                        || orders
+                            .iter()
+                            .any(|candidate| candidate.client_order_id() == peer_id)
+                    {
+                        continue;
+                    }
+                    // PendingUpdate has no revised quantity. Wait for the
+                    // broker before sharing this position with another exit.
+                    if peer.has_pending_update_command() {
+                        return 0;
+                    }
+                    // A peer may have all three forms of evidence. Count it once.
+                    if peer.is_open()
+                        || peer.is_inflight()
+                        || cache.is_order_dispatched(&peer_id)
+                        || self.reservations.iter().any(|reservation| {
+                            reservation.account_id == account
+                                && reservation.client_order_id == peer_id
+                                && matches!(reservation.exposure, ReservedExposure::Position { .. })
+                        })
+                    {
+                        free = free.saturating_sub(peer.leaves_qty().raw());
+                    }
+                }
+                free
+            });
+            let mut required = order.leaves_qty().raw();
+
+            if orders.len() > 1
+                && let Some(original) = check.original(order)
+            {
+                // A sibling cannot spend a pending size reduction.
+                required = required.max(original.leaves_qty().raw());
+            }
+            *available = available
+                .checked_sub(required)
+                .context("combined derivative exits exceed the remaining position")?;
+        }
+        Ok(())
+    }
+
     fn check_orders_risk_for_account(
         &self,
         instrument: &InstrumentAny,
@@ -3147,6 +3248,11 @@ impl RiskEngine {
             check.reject_orders(self, orders, &reason.to_string());
             return None;
         };
+
+        if let Err(e) = self.check_moex_derivative_exits(account.id(), orders, check) {
+            check.reject_orders(self, orders, &e.to_string());
+            return None;
+        }
 
         let mut funding = AccountFunding::default();
 

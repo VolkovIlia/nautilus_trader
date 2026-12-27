@@ -552,3 +552,210 @@ fn test_mixed_list_checks_every_leg_before_dispatch(
         );
     }
 }
+
+#[rstest]
+#[case::short_future(OrderSide::Buy, false)]
+#[case::long_future(OrderSide::Sell, false)]
+#[case::long_option(OrderSide::Sell, true)]
+fn moex_derivative_exits_reserve_capacity_until_cancel(
+    mut engine: RiskEngine,
+    #[case] side: OrderSide,
+    #[case] option: bool,
+) {
+    use nautilus_model::{
+        accounts::stubs::margin_account,
+        enums::OmsType,
+        events::{OrderPendingUpdate, account::stubs::margin_account_state},
+        identifiers::{TradeId, VenueOrderId},
+        instruments::stubs::{futures_contract_es, option_contract_appl},
+        orders::stubs::TestOrderEventStubs,
+        position::Position,
+    };
+
+    let id = InstrumentId::from("TEST-SPBFUT.MOEX");
+    let instrument = if option {
+        let mut contract = option_contract_appl();
+        contract.id = id;
+        InstrumentAny::OptionContract(contract)
+    } else {
+        let mut contract = futures_contract_es(None, None);
+        contract.id = id;
+        InstrumentAny::FuturesContract(contract)
+    };
+    let account = AccountAny::Margin(margin_account(margin_account_state()));
+    let account_id = account.id();
+    let make = |name: &str, side: OrderSide, qty: u64, exit: bool| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(ClientOrderId::from(name))
+            .side(side)
+            .quantity(Quantity::from(qty))
+            .price(Price::from("100.00"))
+            .reduce_only(exit)
+            .build()
+    };
+    let entry = make(
+        "ENTRY",
+        if side == OrderSide::Sell {
+            OrderSide::Buy
+        } else {
+            OrderSide::Sell
+        },
+        3,
+        false,
+    );
+    let target = nautilus_common::cache::netting_position_id(id, entry.strategy_id());
+    let fill = TestOrderEventStubs::filled(
+        &entry,
+        &instrument,
+        Some(TradeId::from("OPEN")),
+        Some(target),
+        entry.price(),
+        Some(entry.quantity()),
+        None,
+        None,
+        Some(1.into()),
+        Some(account_id),
+    );
+    let mut position = Position::new(&instrument, fill.into());
+    let mut first = make("A", side, 2, true);
+    let next = make("B", side, 2, true);
+    let small = make("C", side, 1, true);
+    {
+        let mut cache = engine.cache.borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache.add_account(account).unwrap();
+        for order in [&entry, &first, &next, &small] {
+            cache
+                .add_order(order.clone(), Some(target), None, false)
+                .unwrap();
+        }
+        cache.add_position(&position, OmsType::Netting).unwrap();
+    }
+    let (handler, saved) = get_typed_into_message_saving_handler::<OrderEventAny>(None);
+    msgbus::register_order_event_endpoint(MessagingSwitchboard::exec_engine_process(), handler);
+    let risk = |engine: &RiskEngine, orders: &[&OrderAny]| {
+        engine.check_orders_risk_for_account(
+            &instrument,
+            orders,
+            Some(account_id),
+            None,
+            false,
+            RiskCheck::Submit,
+        )
+    };
+    let client = ClientId::from("TBANK");
+    let untargeted = make("UNBOUND", side, 1, true);
+    {
+        let mut cache = engine.cache.borrow_mut();
+        cache
+            .add_order(untargeted.clone(), None, Some(client), false)
+            .unwrap();
+    }
+    assert!(risk(&engine, &[&untargeted]).is_some());
+    engine
+        .cache
+        .borrow_mut()
+        .set_netting_reduction_required(client, true);
+    assert!(
+        engine
+            .check_moex_derivative_exits(account_id, &[&untargeted], RiskCheck::Submit)
+            .is_err()
+    );
+    engine
+        .cache
+        .borrow_mut()
+        .mark_orders_dispatched([first.client_order_id()]);
+    assert!(
+        engine
+            .check_moex_derivative_exits(account_id, &[&next], RiskCheck::Submit)
+            .is_err()
+    );
+    engine
+        .cache
+        .borrow_mut()
+        .clear_order_dispatch(&first.client_order_id());
+    assert!(risk(&engine, &[&first, &small]).is_some());
+    let reservations = risk(&engine, &[&first]).unwrap();
+    engine.record_reservations(reservations);
+    assert!(risk(&engine, &[&next]).is_none());
+    assert_eq!(saved.get_messages().len(), 1);
+    let venue = VenueOrderId::from("VENUE-A");
+
+    for event in [
+        TestOrderEventStubs::submitted(&first, account_id),
+        TestOrderEventStubs::accepted(&first, account_id, venue),
+    ] {
+        first.apply(event.clone()).unwrap();
+        engine.cache.borrow_mut().update_order(&event).unwrap();
+        engine.release_reservations();
+        assert!(risk(&engine, &[&small]).is_some());
+        assert!(risk(&engine, &[&next]).is_none());
+    }
+    let enlarged = make("A", side, 3, true);
+    let excessive = make("A", side, 4, true);
+    let modify = RiskCheck::Modify(std::slice::from_ref(&first), &[]);
+    engine
+        .check_moex_derivative_exits(account_id, &[&enlarged], modify)
+        .unwrap();
+    assert!(
+        engine
+            .check_moex_derivative_exits(account_id, &[&excessive], modify)
+            .is_err()
+    );
+    assert!(
+        engine
+            .check_moex_derivative_exits(AccountId::from("OTHER-001"), &[&small], RiskCheck::Submit)
+            .is_err()
+    );
+
+    let partial = TestOrderEventStubs::filled(
+        &first,
+        &instrument,
+        Some(TradeId::from("CLOSE")),
+        Some(target),
+        first.price(),
+        Some(Quantity::from(1)),
+        None,
+        None,
+        Some(2.into()),
+        Some(account_id),
+    );
+    first.apply(partial.clone()).unwrap();
+    engine.cache.borrow_mut().update_order(&partial).unwrap();
+    position.apply(&partial.into());
+    engine
+        .cache
+        .borrow_mut()
+        .update_position(&position)
+        .unwrap();
+    assert!(risk(&engine, &[&small]).is_some());
+    assert!(risk(&engine, &[&next]).is_none());
+
+    let pending = OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+        first.trader_id(),
+        first.strategy_id(),
+        id,
+        first.client_order_id(),
+        Some(account_id),
+        UUID4::new(),
+        3.into(),
+        3.into(),
+        false,
+        Some(venue),
+    ));
+    first.apply(pending.clone()).unwrap();
+    engine.cache.borrow_mut().update_order(&pending).unwrap();
+    assert!(risk(&engine, &[&small]).is_none());
+    engine
+        .cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::canceled(
+            &first,
+            account_id,
+            Some(venue),
+        ))
+        .unwrap();
+    assert!(risk(&engine, &[&next]).is_some());
+    assert!(risk(&engine, &[&next, &small]).is_none());
+}

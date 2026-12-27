@@ -2206,6 +2206,9 @@ impl ExecutionClient for ClassExecutionClient {
     fn oms_type(&self) -> OmsType {
         OmsType::Netting
     }
+    fn requires_netting_reduction_target(&self) -> bool {
+        self.scope.is_derivative() && !self.submission_disabled()
+    }
     fn get_account(&self) -> Option<AccountAny> {
         self.cache
             .try_borrow()
