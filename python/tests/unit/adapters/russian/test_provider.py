@@ -3495,6 +3495,49 @@ def _bond_observation_engine(item: Bond) -> BacktestEngine:
     return engine
 
 
+def test_bond_clean_price_tracks_bid_ask_and_last_on_strategy_clock() -> None:
+    """
+    Expire each source by exchange time while retaining the other source independently.
+    """
+    item = _observation_bond()
+    bid = Price.from_str("99.25")
+    ask = Price.from_str("99.35")
+    last = Price.from_str("99.30")
+    size = Quantity.from_int(20)
+    quote = QuoteTick(item.id, bid, ask, size, size, 150, 160)
+    trade = TradeTick(item.id, last, size, AggressorSide.BUY, TradeId("OBS"), 160, 170)
+    seen = []
+
+    class Reader(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(item.id)
+            self.subscribe_trades(item.id)
+
+        def capture(self) -> None:
+            seen.append(
+                tuple(
+                    self.portfolio.bond_clean_price(item.id, source, 10)
+                    for source in (PriceType.BID, PriceType.ASK, PriceType.LAST, PriceType.MID)
+                ),
+            )
+
+        def on_quote(self, _event: QuoteTick) -> None:
+            self.capture()
+
+        def on_trade(self, _event: TradeTick) -> None:
+            self.capture()
+
+    engine = _bond_observation_engine(item)
+    try:
+        engine.add_strategy(Reader(StrategyConfig()))
+        engine.add_data([quote])
+        engine.add_data([trade])
+        engine.run()
+        assert seen == [(bid, ask, None, None), (None, None, last, None)]
+    finally:
+        engine.dispose()
+
+
 def test_bond_observation_market_data_reaches_strategy_without_liquidity() -> None:
     """
     Preserve prices and availability while withholding generic bond execution.
@@ -3578,6 +3621,33 @@ def test_bond_observation_market_data_reaches_strategy_without_liquidity() -> No
         assert seen == [(row, row.ts_init) for row in [quote, trade, bar, depth]]
         assert levels == [(bid, ask, 200), (None, None, 210)]
         assert denials == ["Bond order requires explicit dated financial routing"]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("use_trade", [False, True])
+def test_bond_observation_rejects_ticks_at_maturity(use_trade: bool) -> None:
+    """
+    Refuse both sources at the exclusive maturity boundary before publishing to cache.
+    """
+    item = _observation_bond()
+    at = item.maturity_at
+    assert at is not None
+    bid = Price.from_str("99.25")
+    ask = Price.from_str("99.30")
+    size = Quantity.from_int(20)
+    engine = _bond_observation_engine(item)
+    try:
+        if use_trade:
+            engine.add_data(
+                [TradeTick(item.id, bid, size, AggressorSide.SELL, TradeId("OBS"), at, at)],
+            )
+        else:
+            engine.add_data([QuoteTick(item.id, bid, ask, size, size, at, at)])
+        with pytest.raises(RuntimeError, match="invalid bond observation time"):
+            engine.run()
+        assert engine.cache.quote(item.id) is None
+        assert engine.cache.trade(item.id) is None
     finally:
         engine.dispose()
 

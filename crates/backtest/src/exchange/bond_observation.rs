@@ -19,7 +19,7 @@ use nautilus_model::{
     data::{BookOrder, Data, HasTsInit, OrderBookDeltas},
     enums::{BookAction, OrderSide, RecordFlag},
     instruments::{Bond, InstrumentAny},
-    types::{Price, Quantity},
+    types::Price,
 };
 
 use super::SimulatedExchange;
@@ -42,29 +42,6 @@ impl SimulatedExchange {
     }
 }
 
-fn price(bond: &Bond, value: Price) -> anyhow::Result<()> {
-    let tick = bond.price_increment();
-    anyhow::ensure!(
-        value.is_positive()
-            && !value.is_error()
-            && value.precision == tick.precision
-            && tick.is_positive()
-            && value.raw() % tick.raw() == 0,
-        "bond observation price is invalid or off tick"
-    );
-    Ok(())
-}
-
-fn size(lot: Quantity, value: Quantity) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        value.precision == lot.precision
-            && value.is_positive()
-            && value.raw().is_multiple_of(lot.raw()),
-        "bond observation requires positive whole lots"
-    );
-    Ok(())
-}
-
 #[derive(Default)]
 struct Levels {
     best_bid: Option<Price>,
@@ -74,9 +51,9 @@ struct Levels {
 }
 
 impl Levels {
-    fn push(&mut self, bond: &Bond, lot: Quantity, order: &BookOrder) -> anyhow::Result<()> {
-        price(bond, order.price)?;
-        size(lot, order.size)?;
+    fn push(&mut self, bond: &Bond, order: &BookOrder) -> anyhow::Result<()> {
+        bond.validate_observation_price(order.price)?;
+        bond.validate_observation_size(order.size)?;
         match order.side {
             Some(OrderSide::Buy) => {
                 anyhow::ensure!(
@@ -104,7 +81,7 @@ impl Levels {
     }
 }
 
-fn snapshot(bond: &Bond, lot: Quantity, batch: &OrderBookDeltas) -> anyhow::Result<()> {
+fn snapshot(bond: &Bond, batch: &OrderBookDeltas) -> anyhow::Result<()> {
     let mut levels = Levels::default();
     anyhow::ensure!(!batch.deltas.is_empty(), "empty bond delta batch");
     for (index, delta) in batch.deltas.iter().enumerate() {
@@ -129,29 +106,16 @@ fn snapshot(bond: &Bond, lot: Quantity, batch: &OrderBookDeltas) -> anyhow::Resu
                 delta.action == BookAction::Add,
                 "unexpected bond snapshot action"
             );
-            levels.push(bond, lot, &delta.order)?;
+            levels.push(bond, &delta.order)?;
         }
     }
     Ok(())
 }
 
 fn validate(bond: &Bond, data: &Data) -> anyhow::Result<()> {
-    let lot = Quantity::from_decimal_dp(bond.lot_size(), 0)?;
-    anyhow::ensure!(lot.is_positive(), "invalid bond lot");
     let event = match data {
-        Data::Quote(q) => {
-            price(bond, q.bid_price)?;
-            price(bond, q.ask_price)?;
-            size(lot, q.bid_size)?;
-            size(lot, q.ask_size)?;
-            anyhow::ensure!(q.bid_price < q.ask_price, "crossed bond quote");
-            q.ts_event
-        }
-        Data::Trade(t) => {
-            price(bond, t.price)?;
-            size(lot, t.size)?;
-            t.ts_event
-        }
+        Data::Quote(q) => return bond.validate_quote(q),
+        Data::Trade(t) => return bond.validate_trade(t),
         Data::Bar(bar) => {
             anyhow::ensure!(
                 bar.bar_type.is_externally_aggregated(),
@@ -159,12 +123,12 @@ fn validate(bond: &Bond, data: &Data) -> anyhow::Result<()> {
             );
 
             for p in [bar.open, bar.high, bar.low, bar.close] {
-                price(bond, p)?;
+                bond.validate_observation_price(p)?;
                 anyhow::ensure!(bar.low <= p && p <= bar.high, "invalid bond bar range");
             }
 
             if !bar.volume.is_zero() {
-                size(lot, bar.volume)?;
+                bond.validate_observation_size(bar.volume)?;
             }
             bar.ts_event
         }
@@ -177,13 +141,13 @@ fn validate(bond: &Bond, data: &Data) -> anyhow::Result<()> {
             ] {
                 for order in orders {
                     anyhow::ensure!(order.side == Some(side), "invalid bond depth side");
-                    levels.push(bond, lot, order)?;
+                    levels.push(bond, order)?;
                 }
             }
             depth.ts_event
         }
         Data::BookDeltas(batch) => {
-            snapshot(bond, lot, batch)?;
+            snapshot(bond, batch)?;
             batch.ts_event
         }
         _ => anyhow::bail!("unsupported bond observation"),

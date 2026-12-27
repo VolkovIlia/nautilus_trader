@@ -305,6 +305,7 @@ pub fn value_account_with_inventory(
                 anyhow::ensure!(
                     q.instrument == m.bond.id()
                         && m.bond.currency() == currency
+                        && m.bond.maturity_at().is_none_or(|end| at < end)
                         && !q.trade_at.is_zero()
                         && q.available_at <= q.trade_at
                         && q.trade_at <= at

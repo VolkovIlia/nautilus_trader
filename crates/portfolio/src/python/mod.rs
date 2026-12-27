@@ -25,6 +25,7 @@ use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
     accounts::AccountAny,
+    enums::PriceType,
     events::PortfolioSnapshot,
     identifiers::{AccountId, InstrumentId, PositionId, Venue},
     python::account::account_any_to_pyobject,
@@ -342,6 +343,20 @@ impl PyPortfolio {
             Some(map) => Ok(Some(currency_money_map_to_pydict(py, map)?)),
             None => Ok(None),
         }
+    }
+
+    /// Return the clean percentage from a fresh BID, ASK or LAST on the portfolio clock.
+    /// Return None for an unsupported source, invalid tick or expired event. Excludes accrual.
+    #[pyo3(name = "bond_clean_price")]
+    fn py_bond_clean_price(
+        &self,
+        instrument_id: InstrumentId,
+        price_type: PriceType,
+        max_age_ns: u64,
+    ) -> Option<Price> {
+        self.0
+            .borrow()
+            .bond_clean_price(&instrument_id, price_type, max_age_ns)
     }
 
     /// Return clean bond value and accrued interest, or None without a complete valuation.

@@ -25,6 +25,7 @@ use ustr::Ustr;
 
 use super::{Instrument, InstrumentAny};
 use crate::{
+    data::{QuoteTick, TradeTick},
     enums::{AssetClass, InstrumentClass, OptionKind, OrderSide},
     financial::{
         BondConsideration, ExactMoney, PublishedBondQuote, QuantityUnit, QuoteConvention, TermsBook,
@@ -152,6 +153,82 @@ impl BondOrderEconomics {
 }
 
 impl Bond {
+    /// Validate both sides of a clean percentage quote against this definition.
+    ///
+    /// # Errors
+    /// Returns an error if identity, time, spread, grid or lot size is invalid.
+    pub fn validate_quote(&self, quote: &QuoteTick) -> anyhow::Result<()> {
+        self.validate_tick(quote.instrument_id, quote.ts_event, quote.ts_init)?;
+        self.validate_level(quote.bid_price, quote.bid_size)?;
+        self.validate_level(quote.ask_price, quote.ask_size)?;
+        anyhow::ensure!(quote.bid_price < quote.ask_price, "crossed bond quote");
+        Ok(())
+    }
+
+    /// Validate a clean percentage trade against this definition.
+    ///
+    /// # Errors
+    /// Returns an error if identity, time, grid or lot size is invalid.
+    pub fn validate_trade(&self, trade: &TradeTick) -> anyhow::Result<()> {
+        self.validate_tick(trade.instrument_id, trade.ts_event, trade.ts_init)?;
+        self.validate_level(trade.price, trade.size)
+    }
+
+    fn validate_tick(
+        &self,
+        id: InstrumentId,
+        event: UnixNanos,
+        init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(id == self.id, "bond observation instrument mismatch");
+        anyhow::ensure!(
+            !event.is_zero()
+                && self.activation_at <= event
+                && self.maturity_at.contains(event)
+                && event <= init,
+            "invalid bond observation time"
+        );
+        Ok(())
+    }
+
+    fn validate_level(&self, value: Price, size: Quantity) -> anyhow::Result<()> {
+        self.validate_observation_price(value)?;
+        self.validate_observation_size(size)
+    }
+
+    /// Check a clean percentage on the bond's price grid.
+    ///
+    /// # Errors
+    /// Returns an error if precision is invalid or the price is nonpositive or off tick.
+    pub fn validate_observation_price(&self, value: Price) -> anyhow::Result<()> {
+        let tick = self.price_increment();
+        anyhow::ensure!(
+            value.is_positive()
+                && !value.is_error()
+                && value.precision == tick.precision
+                && tick.is_positive()
+                && value.raw() % tick.raw() == 0,
+            "bond observation price is invalid or off tick"
+        );
+        Ok(())
+    }
+
+    /// Check a positive market data quantity in individual securities.
+    ///
+    /// # Errors
+    /// Returns an error if the size is not a positive whole number of lots.
+    pub fn validate_observation_size(&self, size: Quantity) -> anyhow::Result<()> {
+        let lot = Quantity::from_decimal_dp(self.lot_size(), 0)?;
+        anyhow::ensure!(
+            lot.is_positive()
+                && size.precision == lot.precision
+                && size.is_positive()
+                && size.raw().is_multiple_of(lot.raw()),
+            "bond observation requires positive whole lots"
+        );
+        Ok(())
+    }
+
     /// Constructs a checked fixed-income definition from
     /// independently sourced lifecycle dates and a published terms version.
     ///

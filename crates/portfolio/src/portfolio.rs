@@ -1877,6 +1877,48 @@ impl Portfolio {
         Some(total_pnls)
     }
 
+    /// Return a fresh clean percentage price for a bond from the native cache.
+    ///
+    /// Bid and ask require a valid two-sided quote. Last requires a trade.
+    /// The age budget applies to exchange time on the portfolio clock. Never
+    /// substitute another source or interpret a percentage as a cash value.
+    #[must_use]
+    pub fn bond_clean_price(
+        &self,
+        instrument_id: &InstrumentId,
+        price_type: PriceType,
+        max_age_ns: u64,
+    ) -> Option<Price> {
+        let now = self.clock.borrow().timestamp_ns();
+        let cache = self.cache.borrow();
+        let InstrumentAny::Bond(bond) = cache.instrument(instrument_id)? else {
+            return None;
+        };
+
+        if max_age_ns == 0 || bond.maturity_at().is_some_and(|end| now >= end) {
+            return None;
+        }
+        let (price, event, init) = match price_type {
+            PriceType::Bid | PriceType::Ask => {
+                let quote = cache.quote(instrument_id)?;
+                bond.validate_quote(quote).ok()?;
+                (
+                    quote.extract_price(price_type).ok()?,
+                    quote.ts_event,
+                    quote.ts_init,
+                )
+            }
+            PriceType::Last => {
+                let trade = cache.trade(instrument_id)?;
+                bond.validate_trade(trade).ok()?;
+                (trade.price, trade.ts_event, trade.ts_init)
+            }
+            _ => return None,
+        };
+        (bond.ts_init() <= init && init <= now && now.as_u64() - event.as_u64() <= max_age_ns)
+            .then_some(price)
+    }
+
     /// Return the account's clean bond value and accrued interest, in that order.
     ///
     /// Includes signed unsettled trades in dated simulations. Both amounts are in
@@ -6900,6 +6942,57 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn bond_clean_price_uses_exchange_age_and_never_switches_source() {
+        use nautilus_model::{data::TradeTick, enums::AggressorSide};
+
+        let (bond, fill) = reported_bond_fixture();
+        let id = fill.instrument_id;
+        let mut cache = Cache::new(None, None);
+        cache.add_instrument(bond).unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(cache));
+        let portfolio_clock = Rc::clone(&clock);
+        let portfolio = Portfolio::new(portfolio_clock, Rc::clone(&cache), None);
+        let read = |source, age| portfolio.bond_clean_price(&id, source, age);
+        let bid = Price::from("99.00");
+        let ask = Price::from("99.02");
+        let size = Quantity::from(1);
+        let mut quote = QuoteTick::new(id, bid, ask, size, size, 10.into(), 15.into());
+        clock.borrow_mut().set_time(14.into());
+        assert_eq!(read(PriceType::Bid, 5), None);
+        cache.borrow_mut().add_quote(quote).unwrap();
+        assert_eq!(read(PriceType::Ask, 5), None);
+        clock.borrow_mut().set_time(15.into());
+        assert_eq!(read(PriceType::Bid, 5), Some(bid));
+        assert_eq!(read(PriceType::Ask, 5), Some(ask));
+        assert_eq!(read(PriceType::Mid, 5), None);
+        assert_eq!(read(PriceType::Last, 5), None);
+        assert_eq!(read(PriceType::Bid, 4), None);
+        let last = Price::from("99.01");
+        let trade = TradeTick::new(
+            id,
+            last,
+            size,
+            AggressorSide::Buy,
+            fill.trade_id,
+            16.into(),
+            16.into(),
+        );
+        cache.borrow_mut().add_trade(trade).unwrap();
+        assert_eq!(read(PriceType::Last, 5), None);
+        clock.borrow_mut().set_time(16.into());
+        assert_eq!(read(PriceType::Last, 0), None);
+        assert_eq!(read(PriceType::Last, 1), Some(last));
+        assert_eq!(read(PriceType::Ask, 5), None);
+        quote.ts_init = 16.into();
+        quote.ask_price = bid;
+        cache.borrow_mut().add_quote(quote).unwrap();
+        assert_eq!(read(PriceType::Bid, 100), None);
+        clock.borrow_mut().set_time(864_000_000_000_000.into());
+        assert_eq!(read(PriceType::Last, u64::MAX), None);
+    }
 
     fn reported_bond_fixture() -> (InstrumentAny, OrderFilled) {
         use nautilus_model::{

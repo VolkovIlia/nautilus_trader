@@ -51,6 +51,9 @@ class Portfolio:
         account_id: model.AccountId | None = None,
         target_currency: model.Currency | None = None,
     ) -> dict | None: ...
+    def bond_clean_price(
+        self, instrument_id: model.InstrumentId, price_type: model.PriceType, max_age_ns: int
+    ) -> model.Price | None: ...
     def bond_mark_values(
         self, account_id: model.AccountId, instrument_id: model.InstrumentId | None = None
     ) -> tuple[model.Money, model.Money] | None: ...

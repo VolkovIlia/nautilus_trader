@@ -141,6 +141,7 @@ pub fn value_account(
         anyhow::ensure!(
             quote.instrument == mark.bond.id()
                 && mark.bond.currency() == currency
+                && mark.bond.maturity_at().is_none_or(|end| at < end)
                 && quote.trade_at <= at
                 && quote.available_at <= quote.trade_at
                 && at.as_u64() - quote.trade_at.as_u64() <= max_age_ns
@@ -613,6 +614,8 @@ mod tests {
 
     #[rstest::rstest]
     fn everdeep_bond_portfolio_equity_continuous_across_settlement() {
+        use nautilus_model::financial::FuturesOrderReservations;
+
         let currency: Currency = "RUB".parse().unwrap();
         let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
         let account = AccountId::from("MOEX-001");
@@ -807,6 +810,35 @@ mod tests {
             0,
         )
         .unwrap();
+        // A valid pre-maturity price must not keep an outstanding security
+        // marked at or after redemption, even with an unbounded age budget.
+        let owner =
+            FuturesOrderReservations::new_mixed_cash(projection.scope().clone(), currency).unwrap();
+
+        for now in [99_u64, 100, 101] {
+            let isolated = value_account(
+                &projection,
+                &book,
+                account,
+                currency,
+                &[mark(99)],
+                now.into(),
+                u64::MAX,
+            );
+            let mixed = crate::mixed::value_account(
+                &projection,
+                &owner,
+                &book,
+                account,
+                currency,
+                &[crate::mixed::MixedMark::Bond(mark(99))],
+                now.into(),
+                u64::MAX,
+            );
+            assert_eq!(isolated.is_ok(), now < 100);
+            assert_eq!(mixed.is_ok(), now < 100);
+        }
+
         assert_eq!(settled.equity_nanos, pending.equity_nanos);
         assert_eq!(settled.cash_nanos, 390_320_000_000);
         assert_eq!(settled.exposures[0].settled_quantity, Decimal::from(2));

@@ -1303,6 +1303,31 @@ clean, accrued, dirty = provider.published_bond_valuation_nanos(
 )
 ```
 
+For an observed clean price, Rust and Python strategies can use
+`Portfolio.bond_clean_price(instrument_id, price_type, max_age_ns)`.
+BID and ASK require both sides on tick in whole lots with a positive spread.
+LAST requires a trade. The portfolio clock must reach the observation's
+availability time and the definition must have been available by then.
+Age starts at exchange time. An absent, invalid or expired source, a zero
+budget, maturity or an unsupported price type returns `None`. This read
+does not update account marks, PnL or buying power.
+
+```python
+bid = self.portfolio.bond_clean_price(instrument_id, PriceType.BID, 5_000_000_000)
+if bid is not None:
+    bond = self.cache.instrument(instrument_id)
+    clean, accrued, dirty = provider.published_bond_valuation_nanos(
+        bond,
+        bid.as_decimal(),
+        bond.lot_size,
+        max_age_ns=60_000_000_000,
+    )
+```
+
+The example requires a matching live publication. Missing or expired
+settlement evidence raises `ValueError` even with a fresh bid. For replay,
+use dated settlement evidence available at the simulation time.
+
 The schedule must reconcile to the current face amount, initial
 principal, final maturity and complete repayment in RUB. The broker
 must confirm the reduced nominal and settlement accrual.
