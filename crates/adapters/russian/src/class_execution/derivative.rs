@@ -2079,15 +2079,16 @@ impl TBankProductionExecutionConfig {
                     .context("missing production derivative inventory")?;
                 after.verify_convergence(current, clock(), self.max_age_ns, self.max_age_ns)?;
                 plan.verify_mappings(|id| Ok(&scope.listing(id)?.manifest.mapping))?;
-                plan.confirm_prices(
-                    &client,
-                    batch,
-                    scope.instruments(),
-                    &scope.book,
-                    &mut previews,
-                    (account, self.max_age_ns),
-                )
-                .await?;
+                let orders = plan
+                    .confirm_prices(
+                        &client,
+                        batch,
+                        scope.instruments(),
+                        &scope.book,
+                        &mut previews,
+                        (account, self.max_age_ns),
+                    )
+                    .await?;
                 let priced_at = clock();
                 let final_inventory = client
                     .account_observation(account, scope.instruments())
@@ -2147,7 +2148,7 @@ impl TBankProductionExecutionConfig {
                         },
                     )?;
                 }
-                risk.check_portfolio(
+                let equity = risk.check_portfolio(
                     scope.instruments(),
                     &[&before, &after, current, &final_inventory],
                     plan.projections(),
@@ -2155,6 +2156,30 @@ impl TBankProductionExecutionConfig {
                     fees,
                     end,
                 )?;
+                // Use free cash even when other assets contribute to equity.
+                // A short cover has different collateral rules from a purchase.
+                if orders.iter().all(|order| {
+                    order.side() == OrderSide::Buy
+                        && history
+                            .positions
+                            .get(&order.instrument())
+                            .is_none_or(|held| *held >= Decimal::ZERO)
+                }) {
+                    let funding = risk.opening_funding(
+                        &history,
+                        scope.instruments(),
+                        &orders,
+                        &previews,
+                        equity,
+                        balance.free,
+                    )?;
+                    anyhow::ensure!(
+                        funding.fees_nanos == fees
+                            && funding.debit.checked_add(funding.remaining)
+                                == Some(balance.free.as_decimal()),
+                        "opening purchase quotes differ from final wallet or fees"
+                    );
+                }
                 Ok(previews)
             }),
         )

@@ -7664,14 +7664,18 @@ mod tests {
         snapshot: Option<crate::history_recovery::tests::GroupSnapshot>,
     ) {
         use nautilus_model::{
-            enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
+            enums::OrderType,
+            financial::QuoteConvention,
+            orders::OrderTestBuilder,
+            types::{Currency, Money},
         };
         use rust_decimal::Decimal;
         use serde_json::json;
 
         use crate::{
             orders::tests::fixture,
-            production_risk::{DerivativeFunding, ProductionDerivativeRisk, tests::setup},
+            production_risk::{ProductionDerivativeRisk, tests::setup},
+            provider::DerivativeOrderPreview,
             tbank::Environment,
         };
 
@@ -7739,6 +7743,10 @@ mod tests {
             max_batch_debit_rub_nanos: 75_030_000_000,
             min_free_rub_nanos: 24_970_000_000,
         };
+        let mut priced = Vec::new();
+        let mut quotes = Vec::new();
+        let rub =
+            |cents| Money::from_decimal_exact(Decimal::new(cents, 2), Currency::RUB()).unwrap();
         let mut rows = Vec::new();
 
         for (index, listing) in [0, 1, 0].into_iter().enumerate() {
@@ -7771,15 +7779,96 @@ mod tests {
                 .retain_admission(&cache, client, &cmd, item)
                 .unwrap();
             let n = i64::try_from(index + 1).unwrap();
-            let funding = DerivativeFunding {
-                held: 0,
-                projected: if index == 2 { 20 } else { 10 },
-                debit: Decimal::new(2501 * n, 2),
-                remaining: Decimal::new(10_000 - 2501 * n, 2),
-                queue_debit: Decimal::ZERO,
-                adjusted_equity_nanos: history.cash_nanos,
-                fees_nanos: i128::from(n) * 10_000_000,
+            priced.push(order.clone());
+            quotes.push(DerivativeOrderPreview {
+                account_id: account,
+                instrument_id: order.instrument(),
+                side: OrderSide::Buy,
+                lots: order.lots(),
+                max_lots: 2 * order.lots(),
+                position_units: if index == 2 { 10 } else { 0 },
+                projected_units: if index == 2 { 20 } else { 10 },
+                required_cash: rub(2501),
+                remaining_cash: rub(10_000 - 2501 * n),
+                commission: rub(1),
+                exchange_limit_orders: true,
+                observed_at: now,
+            });
+            let calculate = |quotes: &[DerivativeOrderPreview]| {
+                risk.opening_funding(
+                    &history,
+                    &listings,
+                    &priced,
+                    quotes,
+                    history.cash_nanos,
+                    rub(10_000),
+                )
             };
+            let funding = calculate(&quotes).unwrap();
+            assert_eq!(funding.held, 0);
+            assert_eq!(funding.projected, if index == 2 { 20 } else { 10 });
+            assert_eq!(funding.debit, Decimal::new(2501 * n, 2));
+            assert_eq!(funding.remaining, Decimal::new(10_000 - 2501 * n, 2));
+            assert_eq!(funding.queue_debit, Decimal::ZERO);
+            assert_eq!(funding.adjusted_equity_nanos, history.cash_nanos);
+            assert_eq!(funding.fees_nanos, i128::from(n) * 10_000_000);
+
+            if index == 2 {
+                assert!(calculate(&quotes[..2]).is_err());
+                // Existing inventory contributes to equity but does not fund purchases
+                // or consume additional lots from the broker's quoted capacity.
+                let mut held = history.clone();
+                held.positions.insert(order.instrument(), Decimal::TEN);
+                let mut additional = quotes.clone();
+                for i in [0, 2] {
+                    additional[i].position_units += 10;
+                    additional[i].projected_units += 10;
+                }
+                let equity = history.cash_nanos + 5_000_000_000;
+                assert!(
+                    risk.opening_funding(
+                        &held,
+                        &listings,
+                        &priced,
+                        &additional,
+                        equity,
+                        rub(10_000)
+                    )
+                    .is_err()
+                );
+                let mut expanded = risk.clone();
+                expanded
+                    .profile
+                    .limits
+                    .get_mut(&order.instrument())
+                    .unwrap()
+                    .max_position_units = 30;
+                let purchases = |free| {
+                    expanded.opening_funding(&held, &listings, &priced, &additional, equity, free)
+                };
+                let increased = purchases(rub(10_000)).unwrap();
+                assert_eq!((increased.held, increased.projected), (10, 30));
+                assert_eq!(increased.debit, funding.debit);
+                assert!(purchases(rub(10_500)).is_err());
+
+                for case in 0..8 {
+                    let mut changed = quotes.clone();
+                    match case {
+                        0 => changed[0].remaining_cash = rub(7498),
+                        1 => changed[2].position_units = 0,
+                        2 => changed[0].max_lots = order.lots(),
+                        3 => {
+                            changed[1].account_id =
+                                Environment::Production.account_id("other").unwrap();
+                        }
+                        4 => changed[usize::from(!option_first)].commission = rub(2),
+                        5 => changed[1].side = OrderSide::Sell,
+                        6 => changed[0].lots += 1,
+                        _ => changed.swap(0, 1),
+                    }
+                    assert!(calculate(&changed).is_err(), "quote change {case}");
+                }
+            }
             let proof = |risk: &ProductionDerivativeRisk, funding| {
                 DerivativeAdmission::new(risk, &order, funding, now).unwrap()
             };
@@ -7905,13 +7994,17 @@ mod tests {
 
     fn verify_contract_submission(family: InstrumentFamily, tif: TimeInForce, lot_size: u32) {
         use nautilus_model::{
-            enums::OrderType, financial::QuoteConvention, orders::OrderTestBuilder,
+            enums::OrderType,
+            financial::QuoteConvention,
+            orders::OrderTestBuilder,
+            types::{Currency, Money},
         };
         use rust_decimal::Decimal;
 
         use crate::{
             orders::tests::fixture,
             production_risk::{DerivativeFunding, ProductionDerivativeRisk, tests::setup},
+            provider::DerivativeOrderPreview,
             tbank::Environment,
         };
 
@@ -8048,8 +8141,39 @@ mod tests {
         }
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(journal.requests().is_empty());
+        let rub =
+            |cents| Money::from_decimal_exact(Decimal::new(cents, 2), Currency::RUB()).unwrap();
+        let quote = DerivativeOrderPreview {
+            account_id: account,
+            instrument_id: order.instrument(),
+            side: OrderSide::Buy,
+            lots: order.lots(),
+            max_lots: order.lots(),
+            position_units: 0,
+            projected_units: 10,
+            required_cash: rub(2501),
+            remaining_cash: rub(7499),
+            commission: rub(1),
+            exchange_limit_orders: true,
+            observed_at: at,
+        };
+        let calculate = |equity| {
+            risk.opening_funding(
+                journal.rest_spot_baseline().unwrap(),
+                std::slice::from_ref(&item),
+                std::slice::from_ref(&order),
+                &[quote],
+                equity,
+                rub(10_000),
+            )
+        };
+        assert!(calculate(100_000_000_001).is_err());
+        let priced = calculate(100_000_000_000).unwrap();
+        assert_eq!(priced.debit, funding.debit);
+        assert_eq!(priced.remaining, funding.remaining);
+        assert_eq!(priced.fees_nanos, funding.fees_nanos);
         journal
-            .admit_derivative(order.clone(), proof(funding.clone(), at))
+            .admit_derivative(order.clone(), proof(priced, at))
             .unwrap();
         drop(journal);
         let mut journal = OrderJournal::reopen_scoped(&path, "account", anchor).unwrap();

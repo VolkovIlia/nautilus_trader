@@ -1,7 +1,11 @@
 //! Operator limits shared by sandbox execution and production derivative previews.
 
 use nautilus_core::UUID4;
-use nautilus_model::{enums::OrderSide, events::OrderSubmitted, types::Quantity};
+use nautilus_model::{
+    enums::OrderSide,
+    events::OrderSubmitted,
+    types::{Currency, Money, Quantity},
+};
 use rust_decimal::Decimal;
 use serde::Serialize;
 
@@ -11,9 +15,10 @@ use super::{
 };
 use crate::{
     execution::money_nanos,
-    history_recovery::CashTransferPosting,
+    history_recovery::{CashTransferPosting, ReconciledSpotHistory},
     orders::{OrderInstruction, PreparedOrder},
     provider::{DerivativeOrderPreview, InstrumentFamily, VerifiedInstrument},
+    tbank::Environment,
 };
 
 /// Explicit Moscow-day limits. The profile supplies routing, loss and long
@@ -168,6 +173,138 @@ impl ProductionDerivativeRisk {
         Ok(fees)
     }
 
+    fn opening_equity(&self, opening: &ReconciledSpotHistory) -> anyhow::Result<i128> {
+        anyhow::ensure!(
+            opening.account == self.profile.broker_account
+                && opening.positions.is_empty()
+                && opening.contract_postings.is_some(),
+            "expected flat production contract opening"
+        );
+        let transfers = opening
+            .transfers
+            .as_deref()
+            .context("missing contract transfers")?;
+
+        if opening.executions.is_empty() {
+            opening.verify_transfer_opening()?;
+        } else {
+            anyhow::ensure!(
+                opening.executions.iter().all(|row| row.opening.is_some()),
+                "incomplete derivative opening terms"
+            );
+            opening.verify_contract_payments()?;
+        }
+        let mut equity = opening.cash_nanos;
+
+        for transfer in transfers {
+            if transfer.at.as_u64() / 1_000_000_000 >= self.profile.day_start_secs {
+                equity = equity
+                    .checked_sub(transfer.amount_nanos)
+                    .context("derivative equity overflow")?;
+            }
+        }
+        Ok(equity)
+    }
+
+    // Repricing yields individual debits, while admission persists cumulative
+    // account costs and the projected quantity on the current listing only.
+    pub(crate) fn opening_funding(
+        &self,
+        opening: &ReconciledSpotHistory,
+        listings: &[VerifiedInstrument],
+        orders: &[PreparedOrder],
+        quotes: &[DerivativeOrderPreview],
+        equity: i128,
+        free: Money,
+    ) -> anyhow::Result<DerivativeFunding> {
+        anyhow::ensure!(
+            orders.len() == quotes.len()
+                && self.profile.broker_account == opening.account
+                && free.currency == Currency::RUB()
+                && (!opening.positions.is_empty()
+                    || equity == self.opening_equity(opening)?
+                        && money_nanos(free)? == opening.cash_nanos),
+            "incomplete derivative quotes or conflicting opening equity"
+        );
+        let fees_nanos = self.check_batch(quotes)?;
+        let account = Environment::Production.account_id(&opening.account)?;
+        let mut positions = HashMap::new();
+        let mut debit = Decimal::ZERO;
+        let cash = free.as_decimal();
+
+        for (order, quote) in orders.iter().zip(quotes) {
+            let id = order.instrument();
+            let item = listings
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == id)
+                .context("missing priced contract")?;
+            let units = order.native_units(order.lots())?;
+            let held = opening.positions.get(&id).copied().unwrap_or_default();
+            anyhow::ensure!(
+                held >= Decimal::ZERO && held.fract().is_zero(),
+                "invalid opening purchase quantity"
+            );
+            let held = i64::try_from(held)?;
+            let (prior, capacity, original) = positions.entry(id).or_insert((held, i64::MAX, held));
+            *capacity = (*capacity).min(quote.max_lots);
+            let projected = prior
+                .checked_add(units)
+                .context("contract quantity overflow")?;
+            let charge = quote.required_cash.as_decimal();
+            let fee = quote.commission.as_decimal();
+            debit = debit
+                .checked_add(charge)
+                .context("opening debit overflow")?;
+            anyhow::ensure!(
+                order.account() == opening.account
+                    && order.matches_listing(item)
+                    && order.terms_id() == item.terms_id
+                    && order.side() == OrderSide::Buy
+                    && quote.account_id == account
+                    && quote.instrument_id == id
+                    && quote.side == order.side()
+                    && quote.lots == order.lots()
+                    && quote.position_units == *prior
+                    && quote.projected_units == projected
+                    && units > 0
+                    && (projected - *original)
+                        .checked_div(order.native_units(1)?)
+                        .is_some_and(|lots| lots <= *capacity)
+                    && quote.required_cash.currency == Currency::RUB()
+                    && quote.commission.currency == Currency::RUB()
+                    && quote.remaining_cash.currency == Currency::RUB()
+                    && charge > fee
+                    && cash.checked_sub(debit) == Some(quote.remaining_cash.as_decimal()),
+                "contract quote differs from purchase or opening funds"
+            );
+
+            match order.family() {
+                Some(InstrumentFamily::Future) => {}
+                Some(InstrumentFamily::Option) => verify_option_charge(
+                    order.native_price(),
+                    units,
+                    item.manifest
+                        .expected_underlying_units
+                        .context("missing option multiplier")?,
+                    charge,
+                    fee,
+                )?,
+                _ => anyhow::bail!("expected a futures or option purchase"),
+            }
+            *prior = projected;
+        }
+        let last = quotes.last().context("missing priced contract")?;
+        Ok(DerivativeFunding {
+            held: positions[&last.instrument_id].2,
+            projected: last.projected_units,
+            debit,
+            queue_debit: Decimal::ZERO,
+            remaining: last.remaining_cash.as_decimal(),
+            adjusted_equity_nanos: equity,
+            fees_nanos,
+        })
+    }
+
     // Orders in a batch can execute independently. Never use a planned
     // reduction to justify an increase while any contract breaches its cap.
     pub(crate) fn check_portfolio(
@@ -294,6 +431,26 @@ impl ProductionDerivativeRisk {
         }
         Ok(minimum)
     }
+}
+
+fn verify_option_charge(
+    price: Option<Decimal>,
+    units: i64,
+    multiplier: Decimal,
+    debit: Decimal,
+    fee: Decimal,
+) -> anyhow::Result<()> {
+    let premium = price
+        .and_then(|price| price.checked_mul(Decimal::from(units)))
+        .and_then(|value| value.checked_mul(multiplier))
+        .context("option premium overflow")?;
+    anyhow::ensure!(
+        multiplier > Decimal::ZERO
+            && premium > Decimal::ZERO
+            && premium.checked_add(fee) == Some(debit),
+        "production option debit differs from premium and fee"
+    );
+    Ok(())
 }
 
 // Keep the aggregate projection (including working orders and list tails)
@@ -532,7 +689,7 @@ impl DerivativeAdmission {
     pub(crate) fn verify_production_opening(
         &self,
         order: &PreparedOrder,
-        opening: &crate::history_recovery::ReconciledSpotHistory,
+        opening: &ReconciledSpotHistory,
         previous: Option<&Self>,
         option_multiplier: Option<Decimal>,
     ) -> anyhow::Result<()> {
@@ -545,34 +702,10 @@ impl DerivativeAdmission {
                 previous,
             )?;
         }
-        let transfers = opening
-            .transfers
-            .as_deref()
-            .context("missing contract transfers")?;
-
-        if opening.executions.is_empty() {
-            opening.verify_transfer_opening()?;
-        } else {
-            anyhow::ensure!(
-                opening.executions.iter().all(|row| row.opening.is_some()),
-                "incomplete derivative opening terms"
-            );
-            opening.verify_contract_payments()?;
-        }
-        let mut equity = opening.cash_nanos;
-
-        for transfer in transfers {
-            if transfer.at.as_u64() / 1_000_000_000 >= self.risk.profile.day_start_secs {
-                equity = equity
-                    .checked_sub(transfer.amount_nanos)
-                    .context("derivative equity overflow")?;
-            }
-        }
+        let equity = self.risk.opening_equity(opening)?;
         order.dispatch_time_left(self.checked_at, 120_000_000_000, None)?;
         anyhow::ensure!(
-            opening.contract_postings.is_some()
-                && opening.positions.is_empty()
-                && opening.as_of <= order.prepared_at()
+            opening.as_of <= order.prepared_at()
                 && order.direct_submission().is_some()
                 && funding.held == 0
                 && funding.projected >= self.units
@@ -609,20 +742,9 @@ impl DerivativeAdmission {
         multiplier: Decimal,
         previous: Option<&Self>,
     ) -> anyhow::Result<()> {
-        let premium = self
-            .price
-            .and_then(|price| price.checked_mul(Decimal::from(self.units)))
-            .and_then(|value| value.checked_mul(multiplier))
-            .context("option premium overflow")?;
         let (debit, fees) = self.incremental_charge(previous)?;
         let fee = Decimal::try_from_i128_with_scale(fees, 9)?;
-        anyhow::ensure!(
-            multiplier > Decimal::ZERO
-                && premium > Decimal::ZERO
-                && premium.checked_add(fee) == Some(debit),
-            "production option debit differs from premium and fee"
-        );
-        Ok(())
+        verify_option_charge(self.price, self.units, multiplier, debit, fee)
     }
 
     pub(crate) fn verify(

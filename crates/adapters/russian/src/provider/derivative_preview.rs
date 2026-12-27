@@ -192,13 +192,14 @@ impl PreviewPlan {
         book: &TermsBook,
         previews: &mut [DerivativeOrderPreview],
         (account, max_age_ns): (&str, u64),
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<PreparedOrder>> {
         let account_id = client.scoped_account(account)?;
         anyhow::ensure!(
             previews.len() == batch.requests.len(),
             "incomplete derivative estimates"
         );
 
+        let mut orders = Vec::with_capacity(previews.len());
         for (index, preview) in previews.iter_mut().enumerate() {
             let id = preview.instrument_id;
             let position = self
@@ -227,8 +228,9 @@ impl PreviewPlan {
                 .derivative_cost(item, terms, &order, increasing)
                 .await?;
             position.confirm_quote(preview, capacity, required, fee)?;
+            orders.push(order);
         }
-        Ok(())
+        Ok(orders)
     }
 
     // Exchange status does not carry the directional permissions from

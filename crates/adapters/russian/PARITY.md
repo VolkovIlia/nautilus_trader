@@ -6588,6 +6588,14 @@ held and requested futures once per contract. Each successive estimate
 deducts the cumulative purchase cost once. The general profiled preview
 remains available before enabling this execution mode.
 
+A production purchase preview reconstructs the funding for DAY and IOC
+orders. Existing holdings count toward position limits. Only free cash
+can fund additional purchases. The client checks each intermediate RUB
+balance against the opening wallet, accumulates fees
+across contracts and applies the underlying multiplier to option premiums.
+The final debit and remaining cash must reconcile with the refreshed free
+balance. The preview does not record an admission or send an order.
+
 For each repeated purchase, `position_units` is the preceding projection
 for that contract and `projected_units` includes the new purchase.
 The cumulative lots must fit the lowest quoted capacity for that contract.
