@@ -129,6 +129,15 @@ pub enum OrderDeniedReason {
         min_quantity: Quantity,
     },
 
+    /// The order quantity is not a multiple of the mandatory exchange lot.
+    #[error("QUANTITY_NOT_MULTIPLE_OF_LOT: quantity={quantity}, lot={lot_size}")]
+    QuantityNotMultipleOfLot {
+        /// The order quantity in instrument units.
+        quantity: Quantity,
+        /// The required exchange lot in instrument units.
+        lot_size: Quantity,
+    },
+
     /// The configured maximum notional per order is invalid.
     #[error("INVALID_MAX_NOTIONAL_PER_ORDER: instrument_id={instrument_id}, value={value}")]
     InvalidMaxNotionalPerOrder {
@@ -488,6 +497,7 @@ impl OrderDeniedCode {
             Self::QuantityConversionFailed => "The order quantity could not be converted for risk checks.",
             Self::QuantityExceedsMaximum => "The effective order quantity exceeds the instrument maximum.",
             Self::QuantityBelowMinimum => "The effective order quantity is below the instrument minimum.",
+            Self::QuantityNotMultipleOfLot => "The order quantity is not a multiple of the mandatory exchange lot.",
             Self::InvalidMaxNotionalPerOrder => "The configured maximum notional per order is invalid.",
             Self::MissingExpireTime => "A GTD order is missing its expire time.",
             Self::ExpireTimeInPast => "The order's expire time is in the past.",
@@ -943,6 +953,10 @@ mod tests {
             OrderDeniedReason::QuantityBelowMinimum {
                 effective_quantity: Quantity::from("1"),
                 min_quantity: Quantity::from("5"),
+            },
+            OrderDeniedReason::QuantityNotMultipleOfLot {
+                quantity: Quantity::from("11"),
+                lot_size: Quantity::from("10"),
             },
             OrderDeniedReason::InvalidMaxNotionalPerOrder {
                 instrument_id: InstrumentId::from("AUD/USD.SIM"),

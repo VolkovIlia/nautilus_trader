@@ -1579,7 +1579,8 @@ impl OrderMatchingEngine {
             }
         }
 
-        let changed = instrument.price_increment() != self.instrument.price_increment()
+        let changed = instrument.required_order_lot() != self.instrument.required_order_lot()
+            || instrument.price_increment() != self.instrument.price_increment()
             || instrument.price_precision() != self.instrument.price_precision()
             || instrument.size_precision() != self.instrument.size_precision();
 
@@ -1629,6 +1630,16 @@ impl OrderMatchingEngine {
                 "Invalid {field} precision {actual}, expected {expected} for {}",
                 self.instrument.id()
             );
+        }
+
+        Ok(())
+    }
+
+    fn check_execution_size(&self, quantity: Quantity, field: &str) -> anyhow::Result<()> {
+        self.check_size_precision(quantity.precision, field)?;
+
+        if let Some(reason) = self.instrument.order_lot_rejection(quantity, false) {
+            anyhow::bail!("Invalid {field} for {}: {reason}", self.instrument.id());
         }
 
         Ok(())
@@ -1701,6 +1712,10 @@ impl OrderMatchingEngine {
             .order(&client_order_id)
             .is_none_or(|order| {
                 Self::quantity_matches_precision(order.quantity(), self.instrument.size_precision())
+                    && self
+                        .instrument
+                        .order_lot_rejection(order.quantity(), order.is_quote_quantity())
+                        .is_none()
             })
     }
 
@@ -1776,7 +1791,7 @@ impl OrderMatchingEngine {
         // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
         if matches!(delta.action, BookAction::Add | BookAction::Update) {
             self.check_price_precision(delta.order.price.precision, "delta order price")?;
-            self.check_size_precision(delta.order.size.precision, "delta order size")?;
+            self.check_execution_size(delta.order.size, "delta order size")?;
         }
 
         // L1 books are driven by top-of-book data only, ignore deltas
@@ -1843,7 +1858,7 @@ impl OrderMatchingEngine {
         for delta in &deltas.deltas {
             if matches!(delta.action, BookAction::Add | BookAction::Update) {
                 self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
+                self.check_execution_size(delta.order.size, "delta order size")?;
             }
         }
 
@@ -1921,7 +1936,7 @@ impl OrderMatchingEngine {
 
             if matches!(delta.action, BookAction::Add | BookAction::Update) {
                 self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
+                self.check_execution_size(delta.order.size, "delta order size")?;
             }
             book.apply_delta(delta)?;
         }
@@ -2052,7 +2067,7 @@ impl OrderMatchingEngine {
             }
 
             self.check_price_precision(order.price.precision, "bid price")?;
-            self.check_size_precision(order.size.precision, "bid size")?;
+            self.check_execution_size(order.size, "bid size")?;
         }
 
         for order in &depth.asks {
@@ -2061,7 +2076,7 @@ impl OrderMatchingEngine {
             }
 
             self.check_price_precision(order.price.precision, "ask price")?;
-            self.check_size_precision(order.size.precision, "ask size")?;
+            self.check_execution_size(order.size, "ask size")?;
         }
 
         let top_bid = Self::first_valid_depth_order(&depth.bids, OrderSide::Buy);
@@ -2176,12 +2191,12 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if let Err(e) = self.check_size_precision(quote.bid_size.precision, "bid_size") {
+        if let Err(e) = self.check_execution_size(quote.bid_size, "bid_size") {
             self.log_precision_mismatch("quote tick", quote.instrument_id, &e);
             return;
         }
 
-        if let Err(e) = self.check_size_precision(quote.ask_size.precision, "ask_size") {
+        if let Err(e) = self.check_execution_size(quote.ask_size, "ask_size") {
             self.log_precision_mismatch("quote tick", quote.instrument_id, &e);
             return;
         }
@@ -2281,7 +2296,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if let Err(e) = self.check_size_precision(bar.volume.precision, "bar volume") {
+        if let Err(e) = self.check_execution_size(bar.volume, "bar volume") {
             self.log_precision_mismatch("bar", bar.instrument_id(), &e);
             return;
         }
@@ -2345,12 +2360,20 @@ impl OrderMatchingEngine {
         }
     }
 
+    // A bar may be denominated in individual shares even when only
+    // complete exchange lots can be matched on each OHLC leg.
+    fn bar_size_increment(&self) -> Quantity {
+        self.instrument
+            .required_order_lot()
+            .unwrap_or_else(|| self.instrument.size_increment())
+    }
+
     fn process_trades_from_bar(&mut self, bar: &Bar) {
         // With nothing to match, each trade tick only replaces the L1 book, so walk the
         // legs updating `core.last` and apply just the last trade tick
         self.collapse_bar_trades = self.has_nothing_to_match(bar.ts_init);
 
-        let sizes = BarTickSizes::from_volume(bar.volume, self.instrument.size_increment());
+        let sizes = BarTickSizes::from_volume(bar.volume, self.bar_size_increment());
 
         // Open: fill at market price (gap from previous bar)
         if sizes.open.is_positive() || self.core.last.is_none_or(|last| bar.open != last) {
@@ -2455,7 +2478,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let size_increment = self.instrument.size_increment();
+        let size_increment = self.bar_size_increment();
         let bid_sizes = BarTickSizes::from_volume(bid_bar.volume, size_increment);
         let ask_sizes = BarTickSizes::from_volume(ask_bar.volume, size_increment);
         let mut has_current_bid = false;
@@ -2725,7 +2748,7 @@ impl OrderMatchingEngine {
             return false;
         }
 
-        if let Err(e) = self.check_size_precision(trade.size.precision, "trade size") {
+        if let Err(e) = self.check_execution_size(trade.size, "trade size") {
             self.log_precision_mismatch("trade tick", trade.instrument_id, &e);
             return false;
         }
@@ -3918,6 +3941,13 @@ impl OrderMatchingEngine {
                     )
                     .into(),
                 );
+            }
+
+            if let Some(reason) = self
+                .instrument
+                .order_lot_rejection(order.quantity(), order.is_quote_quantity())
+            {
+                break 'validate Some(reason.to_string().into());
             }
 
             // Check for valid order display quantity precision
@@ -6821,7 +6851,7 @@ impl OrderMatchingEngine {
         position: Option<&Position>,
         underlying_px: Option<Price>,
     ) -> anyhow::Result<()> {
-        self.check_size_precision(last_qty.precision, "fill quantity")?;
+        self.check_execution_size(last_qty, "fill quantity")?;
 
         let (last_qty, new_filled_qty) = if let Some(filled_qty) = self
             .orders
@@ -8038,6 +8068,23 @@ impl OrderMatchingEngine {
                     "Invalid update quantity precision {}, expected {size_prec} for {instrument_id}",
                     quantity.precision
                 )),
+                order.venue_order_id(),
+                order.account_id(),
+                causation_id,
+            );
+            return false;
+        }
+
+        if let Some(reason) = self
+            .instrument
+            .order_lot_rejection(quantity, order.is_quote_quantity())
+        {
+            self.generate_order_modify_rejected(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                Ustr::from(&reason.to_string()),
                 order.venue_order_id(),
                 order.account_id(),
                 causation_id,

@@ -3574,6 +3574,10 @@ impl RiskEngine {
             });
         }
 
+        if let Some(reason) = instrument.order_lot_rejection(quantity_val, is_quote_quantity) {
+            return Some(reason);
+        }
+
         // Base-quantity bounds do not apply to quote-denominated or validated whole-position
         // exits. Applicable quote-quantity notional limits are checked during account risk.
         if is_quote_quantity || full_position_exit {

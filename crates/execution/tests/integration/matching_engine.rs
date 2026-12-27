@@ -17620,6 +17620,55 @@ fn test_update_instrument_cancels_tick_incompatible_resting_order(
 }
 
 #[rstest]
+#[case::incompatible("MOEX", 10, true)]
+#[case::compatible("MOEX", 20, false)]
+#[case::odd_lot("NASDAQ", 1, false)]
+fn test_update_instrument_order_lot(
+    account_id: AccountId,
+    #[case] venue: &str,
+    #[case] units: u64,
+    #[case] canceled: bool,
+) {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let handler = order_event_handler_with_cache(cache.clone());
+    let mut equity = underlying_equity(venue);
+    equity.lot_size = Some(Quantity::from(10));
+    let mut engine = get_order_matching_engine(
+        InstrumentAny::Equity(equity.clone()),
+        None,
+        Some(cache.clone()),
+        None,
+        None,
+    );
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(equity.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(units))
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    engine.process_order(&mut order, account_id);
+    assert!(engine.order_exists(id));
+    clear_order_event_handler_messages(&handler);
+
+    equity.lot_size = Some(Quantity::from(20));
+    engine
+        .update_instrument(InstrumentAny::Equity(equity))
+        .unwrap();
+
+    assert_eq!(engine.order_exists(id), !canceled);
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().status(),
+        if canceled {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::Accepted
+        }
+    );
+}
+
+#[rstest]
 fn test_update_instrument_cancels_quantity_incompatible_resting_order(
     account_id: AccountId,
     instrument_eth_usdt: InstrumentAny,

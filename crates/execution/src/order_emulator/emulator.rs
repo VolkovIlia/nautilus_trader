@@ -1157,6 +1157,24 @@ impl OrderEmulator {
             return;
         }
 
+        // A held order is updated locally before release reaches RiskEngine.
+        // Validate against the traded instrument, which can differ from the trigger.
+        let rejection = self
+            .cache
+            .borrow()
+            .instrument(&order.instrument_id())
+            .and_then(|instrument| {
+                instrument.order_lot_rejection(
+                    command.quantity.unwrap_or(order.quantity()),
+                    order.is_quote_quantity(),
+                )
+            });
+
+        if let Some(reason) = rejection {
+            self.deny_modify_command(command, &reason.to_string());
+            return;
+        }
+
         let price = match command.price {
             Some(price) => Some(price),
             None => order.price(),

@@ -2460,6 +2460,253 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+def _moex_fills(
+    equity: Equity,
+    data: list[Bar | QuoteTick],
+    *,
+    consume: bool,
+) -> list[tuple[int, Decimal]]:
+    class FillProbe(Strategy):
+        def on_start(self) -> None:
+            self.fills = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, _event) -> None:
+            self.submit_order(
+                self.order_factory.limit(
+                    equity.id,
+                    OrderSide.BUY,
+                    Quantity.from_int(20),
+                    Price.from_str("10.00"),
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=109,
+                ),
+            )
+
+        def on_order_filled(self, event: OrderFilled) -> None:
+            self.fills.append((event.ts_event, event.last_qty.as_decimal()))
+
+    strategy = FillProbe(StrategyConfig(strategy_id=StrategyId("LOTS-001")))
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+            liquidity_consumption=consume,
+            bar_execution=True,
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        for item in data:
+            engine.add_data([item])
+        engine.run(start=100, end=110)
+    finally:
+        engine.dispose()
+
+    return strategy.fills
+
+
+@pytest.mark.parametrize("quote_bars", [False, True])
+@pytest.mark.parametrize("volume", [10, 20, 30, 40, 50, 60])
+def test_native_moex_bar_execution_lots(quote_bars: bool, volume: int) -> None:
+    """
+    Allocate a flat bar across OHLC legs without generating odd-lot fills.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+
+    data = []
+
+    for side in ("BID", "ASK") if quote_bars else ("LAST",):
+        price = Price.from_str("9.99" if side == "BID" else "10.00")
+        kind = BarType.from_str(f"{equity.id}-1-MINUTE-{side}-EXTERNAL")
+        bar = Bar(kind, price, price, price, price, Quantity.from_int(volume), 104, 104)
+        data.append(bar)
+
+    fills = _moex_fills(equity, data, consume=False)
+    assert sum(size for _, size in fills) == min(volume, 20)
+    assert all(size > 0 and size % 10 == 0 for _, size in fills)
+
+
+@pytest.mark.parametrize("size", [1, 9, 10, 11, 20])
+def test_native_moex_executable_quote_lot(size: int) -> None:
+    """
+    Reject malformed top-of-book sizes before they can produce partial lots.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    bid = Price.from_str("9.99")
+    ask = Price.from_str("10.00")
+    lot = Quantity.from_int(10)
+
+    data = [
+        QuoteTick(equity.id, bid, ask, lot, Quantity.from_int(size), 104, 104),
+        QuoteTick(equity.id, bid, ask, lot, Quantity.from_int(20), 106, 106),
+    ]
+
+    fills = _moex_fills(equity, data, consume=True)
+    if size == 10:
+        assert fills == [(104, 10), (106, 10)]
+    elif size == 20:
+        assert fills == [(104, 20)]
+    else:
+        assert fills == [(106, 20)]
+
+
+def _run_lot_probe(equity: Equity, strategy: Strategy, bypass: bool) -> Quantity:
+    from nautilus_trader.risk import RiskEngineConfig
+
+    engine = BacktestEngine(
+        BacktestEngineConfig(
+            bypass_logging=True,
+            run_analysis=False,
+            risk_engine=RiskEngineConfig(bypass=bypass),
+        ),
+    )
+
+    try:
+        engine.add_venue(
+            venue=equity.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("20000 RUB")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(equity)
+        engine.add_strategy(strategy)
+        engine.run(start=100, end=110)
+        return engine.cache.order(strategy.order.client_order_id).quantity
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("quantity", [1, 11, 20])
+def test_native_moex_held_order_lot(quantity: int) -> None:
+    """
+    Reject an invalid local amendment before it can change a held order.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+
+    class HeldProbe(Strategy):
+        def on_start(self) -> None:
+            self.denials = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "amend":
+                self.modify_order(self.order.client_order_id, quantity=Quantity.from_int(quantity))
+                return
+
+            self.order = self.order_factory.stop_limit(
+                equity.id,
+                OrderSide.BUY,
+                Quantity.from_int(10),
+                price=Price.from_str("10.00"),
+                trigger_price=Price.from_str("10.00"),
+                trigger_type=TriggerType.BID_ASK,
+                emulation_trigger=TriggerType.BID_ASK,
+            )
+            self.submit_order(self.order)
+
+        def on_order_emulated(self, _event: OrderEmulated) -> None:
+            self.clock.set_time_alert_ns("amend", 105)
+
+        def on_order_modify_denied(self, event) -> None:
+            self.denials.append(str(event.reason))
+
+    strategy = HeldProbe(StrategyConfig(strategy_id=StrategyId("LOTS-001")))
+    final_quantity = _run_lot_probe(equity, strategy, bypass=False)
+    assert final_quantity == Quantity.from_int(20 if quantity == 20 else 10)
+    expected = (
+        [] if quantity == 20 else [f"QUANTITY_NOT_MULTIPLE_OF_LOT: quantity={quantity}, lot=10"]
+    )
+    assert strategy.denials == expected
+
+
+@pytest.mark.parametrize("bypass", [False, True])
+@pytest.mark.parametrize(
+    ("quantity", "amend", "quote"),
+    [
+        (1, False, False),
+        (10, False, False),
+        (11, False, False),
+        (20, False, False),
+        (1, True, False),
+        (11, True, False),
+        (20, True, False),
+        (100, False, True),
+    ],
+)
+def test_native_moex_order_lots(bypass: bool, quantity: int, amend: bool, quote: bool) -> None:
+    """
+    Enforce the listing lot at risk admission and on the simulated exchange.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    assert equity.lot_size == Quantity.from_int(10)
+    assert equity.size_increment == Quantity.from_int(1)
+
+    class Probe(Strategy):
+        def on_start(self) -> None:
+            self.accepted = []
+            self.denied = []
+            self.rejected = []
+            self.modifications = []
+            self.modify_denials = []
+            self.clock.set_time_alert_ns("buy", 103)
+
+        def on_time_event(self, event) -> None:
+            if event.name == "amend":
+                self.modify_order(self.order.client_order_id, quantity=Quantity.from_int(quantity))
+                return
+
+            self.order = self.order_factory.limit(
+                equity.id,
+                OrderSide.BUY,
+                Quantity.from_int(10 if amend else quantity),
+                Price.from_str("10.00"),
+                time_in_force=TimeInForce.GTD,
+                expire_time=109,
+                quote_quantity=quote,
+            )
+            self.submit_order(self.order)
+
+        def on_order_accepted(self, event) -> None:
+            self.accepted.append(event.instrument_id)
+
+            if amend:
+                self.clock.set_time_alert_ns("amend", 105)
+
+        def on_order_denied(self, event) -> None:
+            self.denied.append(str(event.reason))
+
+        def on_order_rejected(self, event) -> None:
+            self.rejected.append(str(event.reason))
+
+        def on_order_modify_denied(self, event) -> None:
+            self.modify_denials.append(str(event.reason))
+
+        def on_order_modify_rejected(self, event) -> None:
+            self.modifications.append(str(event.reason))
+
+    strategy = Probe(StrategyConfig(strategy_id=StrategyId("LOTS-001")))
+
+    final_quantity = _run_lot_probe(equity, strategy, bypass)
+    valid = quantity in (10, 20)
+    reason = (
+        "UNSUPPORTED_QUOTE_QUANTITY"
+        if quote
+        else f"QUANTITY_NOT_MULTIPLE_OF_LOT: quantity={quantity}, lot=10"
+    )
+    errors = [] if valid else [reason]
+    assert strategy.accepted == ([equity.id] if valid or amend else [])
+    assert strategy.denied == ([] if bypass or amend else errors)
+    assert strategy.rejected == (errors if bypass and not amend else [])
+    assert strategy.modifications == (errors if amend and bypass else [])
+    assert strategy.modify_denials == (errors if amend and not bypass else [])
+    assert final_quantity == Quantity.from_int(10 if amend and not valid else quantity)
+
+
 @pytest.mark.parametrize(("lot", "quantity"), [(1, 1), (1, 10), (10, 1), (10, 10)])
 def test_mixed_share_order_lot_and_recovery(lot: int, quantity: int) -> None:
     """

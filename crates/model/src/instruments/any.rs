@@ -29,6 +29,7 @@ use super::{
 };
 use crate::{
     enums::OptionPremiumStyle,
+    events::OrderDeniedReason,
     types::{Currency, Price, Quantity},
 };
 
@@ -58,6 +59,37 @@ pub enum InstrumentAny {
 }
 
 impl InstrumentAny {
+    /// Returns the mandatory order lot in base units. On other venues the
+    /// reported lot can be descriptive and odd lots may trade.
+    #[must_use]
+    pub fn required_order_lot(&self) -> Option<Quantity> {
+        if self.id().venue.as_str() == "MOEX" {
+            self.lot_size()
+        } else {
+            None
+        }
+    }
+
+    /// Checks the submitted amount, independently of position and data precision.
+    #[must_use]
+    pub fn order_lot_rejection(
+        &self,
+        quantity: Quantity,
+        is_quote_quantity: bool,
+    ) -> Option<OrderDeniedReason> {
+        let lot_size = self.required_order_lot()?;
+
+        if is_quote_quantity {
+            return Some(OrderDeniedReason::unsupported_quote_quantity());
+        }
+
+        if quantity.raw().checked_rem(lot_size.raw()) != Some(0) {
+            return Some(OrderDeniedReason::QuantityNotMultipleOfLot { quantity, lot_size });
+        }
+
+        None
+    }
+
     /// Returns the asset reserved and delivered in a multi-currency cash account.
     /// Commodity delivery units are local to the venue and do not define an FX rate.
     ///

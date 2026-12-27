@@ -1853,6 +1853,17 @@ clearing and portfolio marks. Use explicit nanosecond boundaries and one
 strategy matching the configured ID. The scheduled venue owns the wallet,
 so leave the ordinary venue list empty.
 
+For ordinary MOEX venues, RiskEngine and the simulated exchange enforce
+the listing lot when present. Submit quantities in base units. Quote
+amounts cannot guarantee whole lots and are denied. A replacement must
+also be a whole number of lots. On a lot change the matching engine
+cancels incompatible resting orders. Other venues retain their existing
+odd-lot behavior.
+The simulated exchange checks quote, trade, depth and bar quantities
+against that lot before using them for execution. Trade bars and paired
+bid and ask bars distribute their volume in whole lots. A change to the
+required lot clears cached market liquidity before matching resumes.
+
 For MOEX orders, the native definition and the dated terms must agree
 on settlement currency, price tick, quantity increment and exchange lot.
 A quantity increment of one share can coexist with a ten-share lot.
