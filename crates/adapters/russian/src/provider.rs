@@ -565,6 +565,11 @@ impl VerifiedInstrument {
             current.figi == expected.figi
                 && current.asset_uid == expected.asset_uid
                 && current.nominal == expected.nominal
+                && (expected.last_trade.is_none() || current.last_trade == expected.last_trade)
+                && (expected.futures_type.is_none()
+                    || current.futures_type == expected.futures_type)
+                && (expected.underlying_position.is_none()
+                    || current.underlying_position == expected.underlying_position)
                 && (legacy_share || current.contract == expected.contract),
             "broker definition conflicts with catalog listing"
         );
@@ -943,17 +948,48 @@ impl TBankClient {
     }
 }
 
-// A broker can leave API access enabled after the final trading session
-// or publish a series before its first session. Both endpoints matter.
+/// Broker-published lifetime boundaries, independent of session status and permissions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivativeTradingWindow {
+    pub first_trade: UnixNanos,
+    pub last_trade: UnixNanos,
+    pub expiry: UnixNanos,
+}
+
+impl DerivativeTradingWindow {
+    fn new(
+        first_trade: UnixNanos,
+        last_trade: UnixNanos,
+        expiry: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            first_trade < last_trade && first_trade < expiry,
+            "invalid derivative trading lifetime"
+        );
+        Ok(Self {
+            first_trade,
+            last_trade,
+            expiry,
+        })
+    }
+
+    pub(crate) fn from_listing(row: &Value) -> anyhow::Result<Self> {
+        Self::new(
+            crate::lifecycle::timestamp(&row["firstTradeDate"])?,
+            crate::lifecycle::timestamp(&row["lastTradeDate"])?,
+            crate::lifecycle::timestamp(&row["expirationDate"])?,
+        )
+    }
+
+    /// The start is inclusive. Neither the final trading time nor expiry is tradable.
+    #[must_use]
+    pub fn contains(&self, at: UnixNanos) -> bool {
+        self.first_trade <= at && at < self.last_trade && at < self.expiry
+    }
+}
+
 fn in_derivative_window(row: &Value, at: UnixNanos) -> anyhow::Result<bool> {
-    let first = crate::lifecycle::timestamp(&row["firstTradeDate"])?;
-    let last = crate::lifecycle::timestamp(&row["lastTradeDate"])?;
-    let expiry = crate::lifecycle::timestamp(&row["expirationDate"])?;
-    anyhow::ensure!(
-        first < last && first < expiry,
-        "invalid derivative trading lifetime"
-    );
-    Ok(first <= at && at < last && at < expiry)
+    Ok(DerivativeTradingWindow::from_listing(row)?.contains(at))
 }
 
 fn active_derivatives(
@@ -1073,6 +1109,12 @@ struct ListingDetails {
     asset_uid: Option<String>,
     contract: Value,
     nominal: Option<(String, Decimal)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_trade: Option<UnixNanos>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    futures_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    underlying_position: Option<String>,
 }
 
 fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<ListingDetails> {
@@ -1126,7 +1168,38 @@ fn listing_details(family: InstrumentFamily, row: &Value) -> anyhow::Result<List
         InstrumentFamily::Share => row["shareType"].clone(),
         InstrumentFamily::Fund => row["focusType"].clone(),
     };
+    let derivative = matches!(family, InstrumentFamily::Future | InstrumentFamily::Option);
+    let last_trade = if derivative && row.get("lastTradeDate").is_some() {
+        Some(DerivativeTradingWindow::from_listing(row)?.last_trade)
+    } else {
+        None
+    };
+    let identity = |field: &str| -> anyhow::Result<Option<String>> {
+        let Some(value) = row.get(field) else {
+            return Ok(None);
+        };
+        let text = value
+            .as_str()
+            .context("invalid derivative identity field")?;
+
+        if text.is_empty() {
+            return Ok(None);
+        }
+        validate_identity(text)?;
+        Ok(Some(text.to_owned()))
+    };
     Ok(ListingDetails {
+        last_trade,
+        futures_type: if family == InstrumentFamily::Future {
+            identity("futuresType")?
+        } else {
+            None
+        },
+        underlying_position: if derivative {
+            identity("basicAssetPositionUid")?
+        } else {
+            None
+        },
         isin: row["isin"].as_str().map(str::to_owned),
         figi: row["figi"]
             .as_str()
@@ -1988,6 +2061,43 @@ impl TBankInstrumentUniverse {
             .then(|| self.live_details.lock())
             .transpose()?;
         Ok(self.listing_isin(manifest))
+    }
+
+    /// Return the trading lifetime captured by the catalog or first committed
+    /// live reference. Missing final trading evidence and non-derivatives return
+    /// `None`. This does not indicate whether a session is open.
+    ///
+    /// # Errors
+    /// Returns an error if the ID is unknown or the stored lifetime is inconsistent.
+    pub fn derivative_trading_window(
+        &self,
+        id: InstrumentId,
+    ) -> anyhow::Result<Option<DerivativeTradingWindow>> {
+        let manifest = self.manifest(&id)?;
+        let _guard = self
+            .listing_details
+            .is_empty()
+            .then(|| self.live_details.lock())
+            .transpose()?;
+        let Some(last) = self
+            .listing_details
+            .get(&id)
+            .map(|(_, details)| details)
+            .or_else(|| self.live_details.get(self.positions[&id]))
+            .and_then(|details| details.last_trade)
+        else {
+            return Ok(None);
+        };
+        DerivativeTradingWindow::new(
+            manifest
+                .expected_activation
+                .context("missing derivative activation")?,
+            last,
+            manifest
+                .expected_expiry
+                .context("missing derivative expiry")?,
+        )
+        .map(Some)
     }
 
     /// Returns the broker position UID from the selected manifest.
@@ -3765,6 +3875,91 @@ pub(crate) mod tests {
         assert!(entry.retained_derivative(&publication, &altered).is_err());
         term.source_sha256 = evidence_digest(&altered);
         assert!(entry.retained_derivative(&[term], &altered).is_err());
+    }
+
+    #[rstest::rstest]
+    fn derivative_window_survives_catalog_and_live_restart() {
+        let mut row = share()["instrument"].clone();
+        row["classCode"] = json!("SPBFUT");
+        row["realExchange"] = json!("REAL_EXCHANGE_MOEX");
+        row["futuresType"] = json!("DELIVERY_TYPE_PHYSICAL_DELIVERY");
+        row["minPriceIncrementAmount"] = json!({"units":"1"});
+        row["basicAssetSize"] = json!({"units":"100"});
+        row["basicAsset"] = json!("SBER");
+        row["basicAssetPositionUid"] = json!("underlying");
+        row["assetType"] = json!("TYPE_SECURITY");
+        row["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        row["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let catalog = TBankInstrumentUniverse::from_listings(
+            &[(InstrumentFamily::Future, row.clone())],
+            5.into(),
+        )
+        .unwrap();
+        let id = catalog.manifests[0].mapping.instrument;
+        let explicit =
+            TBankInstrumentUniverse::new(catalog.manifests.clone(), Arc::clone(&catalog.book))
+                .unwrap();
+        let read = |row: &Value| {
+            catalog.manifests[0]
+                .verify_reference(json!({"instrument":row}), &catalog.book, 6.into())
+                .unwrap()
+        };
+        let original = read(&row);
+        assert!(explicit.derivative_trading_window(id).unwrap().is_none());
+        assert!(
+            explicit
+                .retain_with_commit([&original], || anyhow::bail!("discard"))
+                .is_err()
+        );
+        assert!(explicit.derivative_trading_window(id).unwrap().is_none());
+        explicit.retain_live_details([&original]).unwrap();
+        let combined = TBankInstrumentUniverse::from_catalogs(&[(&catalog, None)]).unwrap();
+
+        for selection in [&combined, &explicit] {
+            let saved = selection.snapshot_json().unwrap();
+            let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+            let window = restored.derivative_trading_window(id).unwrap().unwrap();
+            assert_eq!(window, DerivativeTradingWindow::from_listing(&row).unwrap());
+            assert!(!window.contains(0.into()));
+            assert!(window.contains(1.into()));
+            assert!(window.contains(14.into()));
+            assert!(!window.contains(15.into()));
+            assert!(!window.contains(20.into()));
+            let check = |item: &VerifiedInstrument| {
+                restored.check_listing(item)?;
+                restored.retain_live_details([item])
+            };
+            let mut same = row.clone();
+            same["lastTradeDate"] = json!("1970-01-01T03:00:00.000000015+03:00");
+            same["apiTradeAvailableFlag"] = json!(false);
+            check(&read(&same)).unwrap();
+
+            for (field, change) in [
+                (
+                    "lastTradeDate",
+                    Some(json!("1970-01-01T00:00:00.000000016Z")),
+                ),
+                ("lastTradeDate", None),
+                ("futuresType", Some(json!("DELIVERY_TYPE_CASH_SETTLEMENT"))),
+                ("basicAssetPositionUid", Some(json!("other"))),
+                ("basicAssetPositionUid", None),
+            ] {
+                let mut other = row.clone();
+                if let Some(value) = change {
+                    other[field] = value;
+                } else {
+                    other.as_object_mut().unwrap().remove(field);
+                }
+                let changed = read(&other);
+                assert!(check(&changed).is_err(), "{field}");
+                assert!(
+                    original.check_execution_refresh(&changed).is_err(),
+                    "{field}"
+                );
+            }
+            assert_eq!(restored.snapshot_json().unwrap(), saved);
+        }
     }
 
     #[rstest::rstest]

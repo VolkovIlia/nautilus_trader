@@ -169,6 +169,44 @@ impl TBankInstrumentUniverse {
 
         for entry in selection.entries {
             let id = entry.manifest.mapping.instrument;
+            for details in entry
+                .catalog
+                .as_ref()
+                .map(|(_, details)| details)
+                .into_iter()
+                .chain(entry.live_pin.as_ref())
+            {
+                let family = entry.manifest.family;
+                anyhow::ensure!(
+                    (details.futures_type.is_none() || family == InstrumentFamily::Future)
+                        && (matches!(family, InstrumentFamily::Future | InstrumentFamily::Option)
+                            || (details.last_trade.is_none()
+                                && details.underlying_position.is_none())),
+                    "derivative evidence conflicts with snapshot family"
+                );
+
+                for identity in [&details.futures_type, &details.underlying_position]
+                    .into_iter()
+                    .flatten()
+                {
+                    validate_identity(identity)?;
+                }
+
+                if let Some(last) = details.last_trade {
+                    DerivativeTradingWindow::new(
+                        entry
+                            .manifest
+                            .expected_activation
+                            .context("missing derivative activation")?,
+                        last,
+                        entry
+                            .manifest
+                            .expected_expiry
+                            .context("missing derivative expiry")?,
+                    )?;
+                }
+            }
+
             if let Some(principal) = entry.iss_rub_principal {
                 let (at, _) = entry
                     .catalog

@@ -137,6 +137,22 @@ It cannot extend expired FX terms or establish coverage before the first
 publication. Use a trusted archive. Its checksum detects accidental changes.
 Store credentials separately.
 
+Rust `TBankInstrumentUniverse::derivative_trading_window(id)` and Python
+`provider.derivative_trading_window_ns(instrument_id)` expose the first trade,
+last trade and expiry captured for a future or option. Python returns a tuple
+of Unix nanoseconds. The first boundary is inclusive. Trading ends at the
+earlier of the two remaining boundaries. Session status and broker permissions
+are separate checks. Non-derivatives and snapshots lacking the last trade
+time return `None`. Unknown instrument IDs raise an error.
+
+A change to the captured final trading time, futures delivery type or underlying
+position UID requires a reviewed reference. Existing snapshots without these
+fields retain their original publication times. A legacy explicit live pin can
+reject a richer new definition. Keep the original snapshot for recovery and
+verify the new selection independently before use. The single-contract sandbox
+emulator holds a local trigger if its verified contract window is missing or
+closed. The submission path rechecks the broker reference.
+
 The venue route lets strategies request MOEX data without naming the client.
 When multiple feeds serve MOEX, omit this route on secondary feeds and pass
 an explicit `client_id` to select one. The adapter does not claim an implicit

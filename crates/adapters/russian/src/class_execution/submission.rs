@@ -3361,6 +3361,41 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn derivative_release_requires_the_original_trading_window(
+        #[values(InstrumentFamily::Future, InstrumentFamily::Option)] family: InstrumentFamily,
+    ) {
+        let (_dir, mut adapter, cache, list, _) =
+            fixture(false, OrderSide::Buy, Money::from("5000 RUB"));
+        adapter.scope.verified.manifest.family = family;
+        let cache = cache.borrow();
+        let order = cache
+            .try_order_owned(&list.order_list.client_order_ids[0])
+            .unwrap();
+        assert!(
+            adapter
+                .admission
+                .transition(ClassAdmission::Offline, ClassAdmission::Ready)
+        );
+
+        for (start, last, expiry, allowed) in [
+            ("1970", Some("2098"), "2099", true),
+            ("1970", Some("1971"), "2099", false),
+            ("1970", Some("2098"), "1972", false),
+            ("2097", Some("2098"), "2099", false),
+            ("1970", None, "2099", false),
+        ] {
+            let date = |year: &str| format!("{year}-01-01T00:00:00Z");
+            adapter.scope.verified.source = serde_json::json!({"instrument":{
+                "firstTradeDate":date(start),
+                "lastTradeDate":last.map(date),
+                "expirationDate":date(expiry),
+            }});
+            let check = adapter.order_release_check().unwrap();
+            assert_eq!(check(&cache, &order), allowed);
+        }
+    }
+
+    #[rstest::rstest]
     fn class_release_check_follows_recovery_after_registration() {
         use nautilus_model::events::{OrderRejected, OrderReleased, OrderSubmitted};
 

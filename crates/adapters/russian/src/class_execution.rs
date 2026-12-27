@@ -2125,6 +2125,12 @@ impl ExecutionClient for ClassExecutionClient {
             .iter()
             .map(|item| item.manifest.mapping.instrument)
             .collect();
+        let derivative = self.scope.is_derivative().then(|| {
+            crate::provider::DerivativeTradingWindow::from_listing(
+                &self.scope.verified.source["instrument"],
+            )
+            .ok()
+        });
         let bond = self
             .reported_bond_instrument()
             .map(|_| Arc::downgrade(&self.bond_reference));
@@ -2142,6 +2148,8 @@ impl ExecutionClient for ClassExecutionClient {
             }
 
             if !enabled
+                || derivative
+                    .is_some_and(|window| window.is_none_or(|value| !value.contains(clock())))
                 || order.trader_id() != trader
                 || !instruments.contains(&order.instrument_id())
                 || !admission

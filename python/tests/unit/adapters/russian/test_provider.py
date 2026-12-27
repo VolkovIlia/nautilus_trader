@@ -2426,6 +2426,60 @@ def test_option_premium_risk_rejects_mismatched_terms_before_registration(change
         engine.dispose()
 
 
+def test_derivative_trading_window_keeps_original_contract_after_restart() -> None:
+    """
+    Reject revised trading cutoffs and underlying identities after restart.
+    """
+    row = _premium_option_listing() | {
+        "lastTradeDate": "1970-01-01T00:00:00.000000900Z",
+        "basicAssetPositionUid": "original",
+    }
+
+    source = TBankInstrumentProvider.from_listings(json.dumps([["option", row]]), 100)
+    instrument = source.mappings[0][0]
+    catalog = TBankInstrumentProvider.from_catalogs([(source, [instrument])])
+    saved = catalog.snapshot_json()
+    restored = TBankInstrumentProvider.from_snapshot_json(saved)
+    expected = (1, 900, 31_536_000_000_000_000)
+    assert source.derivative_trading_window_ns(instrument) == expected
+    assert restored.derivative_trading_window_ns(instrument) == expected
+    same = row | {"lastTradeDate": "1970-01-01T03:00:00.000000900+03:00"}
+    assert (
+        restored.load_reference(instrument, json.dumps({"instrument": same}), 101).id == instrument
+    )
+
+    for change in (
+        {"lastTradeDate": "1970-01-01T00:00:00.000000901Z"},
+        {"basicAssetPositionUid": "other"},
+        {"direction": "OPTION_DIRECTION_CALL"},
+        {"strikePrice": {"units": "271", "currency": "rub"}},
+    ):
+        with pytest.raises(ValueError, match="catalog listing"):
+            restored.load_reference(instrument, json.dumps({"instrument": row | change}), 101)
+
+    del row["lastTradeDate"]
+    with pytest.raises(ValueError, match="catalog listing"):
+        restored.load_reference(instrument, json.dumps({"instrument": row}), 101)
+    assert restored.snapshot_json() == saved
+    partial = TBankInstrumentProvider.from_listings(json.dumps([["option", row]]), 100)
+    assert partial.derivative_trading_window_ns(instrument) is None
+    with pytest.raises(ValueError, match="unconfigured T-Bank instrument"):
+        restored.derivative_trading_window_ns(InstrumentId.from_str("OTHER.MOEX"))
+
+    shares, (share,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    assert shares.derivative_trading_window_ns(share.id) is None
+
+
+@pytest.mark.parametrize("last", ["1970-01-01T00:00:00.000000001Z", "invalid"])
+def test_derivative_trading_window_rejects_invalid_end(last: str) -> None:
+    """
+    Refuse invalid final trading times even if expiration is known.
+    """
+    row = _future_listing("TYPE_SECURITY", "SBER") | {"lastTradeDate": last}
+    with pytest.raises(ValueError, match=r"invalid derivative trading lifetime|parse|timestamp"):
+        TBankInstrumentProvider.from_listings(json.dumps([["future", row]]), 100)
+
+
 def test_option_premium_terms_preserve_dates_and_apply_multiplier_once() -> None:
     """
     Keep native option quantities when deriving the monetary tick.

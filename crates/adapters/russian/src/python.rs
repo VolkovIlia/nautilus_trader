@@ -3010,6 +3010,26 @@ impl PyTBankInstrumentProvider {
         self.universe.isin(instrument_id).map_err(to_pyvalue_err)
     }
 
+    /// Return first trade, last trade and expiry in Unix nanoseconds, or None
+    /// if no complete contract window was captured.
+    fn derivative_trading_window_ns(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> PyResult<Option<(u64, u64, u64)>> {
+        self.universe
+            .derivative_trading_window(instrument_id)
+            .map(|window| {
+                window.map(|w| {
+                    (
+                        w.first_trade.as_u64(),
+                        w.last_trade.as_u64(),
+                        w.expiry.as_u64(),
+                    )
+                })
+            })
+            .map_err(to_pyvalue_err)
+    }
+
     /// Return the broker position UID for a selected listing.
     fn position_uid(&self, instrument_id: InstrumentId) -> PyResult<&str> {
         self.universe
