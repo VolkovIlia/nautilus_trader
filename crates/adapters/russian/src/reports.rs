@@ -1650,12 +1650,7 @@ pub fn verify_private_spot(
             .remove(trade.trade_id.as_str())
             .context("private trade missing from unary stages")?;
         anyhow::ensure!(
-            trade.quantity == order.native_units(stage.lots)?
-                && order.private_stage_price_matches(trade.quote_nanos, stage)
-                && crate::private_stream::execution_time_matches(
-                    trade.execution_at,
-                    stage.execution_at
-                ),
+            trade.matches_stage(order, stage)?,
             "private and unary execution facts disagree"
         );
     }

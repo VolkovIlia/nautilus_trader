@@ -5851,7 +5851,12 @@ trade batches, private order states or sandbox settlements. A trade already
 assigned to another venue order on that instrument is rejected. Replay
 rebuilds the ownership index from opening history and local evidence.
 Repeated observations of the same execution on its original order do not
-increase the filled quantity.
+increase the filled quantity. When a private trade arrives first, the first
+order response must match its instrument and side even if it lacks trade
+details. Once both sources identify a trade, the journal compares native
+units, price and execution time before accepting the second observation.
+This also applies to delayed stream packets and journal replay. The existing
+microsecond rounding rule still applies to execution timestamps.
 
 Commission debits are joined by parent operation ID across all pages.
 When a debit identifies a position or instrument, its identifiers must agree

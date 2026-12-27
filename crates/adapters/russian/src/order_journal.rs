@@ -324,6 +324,21 @@ struct RetainedTrade {
     fact: PrivateTrade,
 }
 
+impl RetainedTrade {
+    fn check_order(&self, uid: &str, order: &PreparedOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            uid == order.uid()
+                && self.side == order.side()
+                && crate::orders::broker_timestamp_since_intent(
+                    self.fact.execution_at,
+                    order.prepared_at()
+                ),
+            "retained private trade identity conflicts with order"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 struct CancelEntry {
     target: UUID4,
@@ -1236,6 +1251,7 @@ pub struct OrderJournal {
     cancelled_targets: HashSet<UUID4>,
     private_sessions: HashMap<UUID4, (String, u64, UnixNanos)>,
     private_trades: HashMap<(String, String), RetainedTrade>,
+    private_trade_keys: HashMap<String, Vec<(String, String)>>,
     private_states: HashMap<String, PrivateOrderState>,
     private_request_aliases: HashMap<String, String>,
     financial_latest: HashMap<UUID4, FinancialObservation>,
@@ -1307,6 +1323,7 @@ impl OrderJournal {
             cancelled_targets: HashSet::new(),
             private_sessions: HashMap::new(),
             private_trades: HashMap::new(),
+            private_trade_keys: HashMap::new(),
             private_states: HashMap::new(),
             private_request_aliases: HashMap::new(),
             financial_latest: HashMap::new(),
@@ -2735,15 +2752,48 @@ impl OrderJournal {
         order: &PreparedOrder,
         trade: &str,
         venue: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<&PrivateTrade>> {
         self.check_trade_venue(order.instrument(), trade, venue)?;
+        let Some(owner) = self
+            .private_trades
+            .get(&(order.uid().to_owned(), trade.to_owned()))
+        else {
+            return Ok(None);
+        };
         anyhow::ensure!(
-            self.private_trades
-                .get(&(order.uid().to_owned(), trade.to_owned()))
-                .is_none_or(|owner| owner.venue_order_id == venue && owner.side == order.side()),
+            owner.venue_order_id == venue && owner.side == order.side(),
             "trade conflicts with private execution ownership"
         );
-        Ok(())
+        Ok(Some(&owner.fact))
+    }
+
+    fn private_trades_at(&self, venue: &str) -> impl Iterator<Item = (&str, &RetainedTrade)> {
+        self.private_trade_keys
+            .get(venue)
+            .into_iter()
+            .flatten()
+            .map(|key| (key.0.as_str(), &self.private_trades[key]))
+    }
+
+    fn install_private_trade(
+        &mut self,
+        uid: &str,
+        venue: &str,
+        side: OrderSide,
+        fact: PrivateTrade,
+    ) {
+        let key = (uid.to_owned(), fact.trade_id.clone());
+        self.private_trades.entry(key).or_insert_with_key(|key| {
+            self.private_trade_keys
+                .entry(venue.to_owned())
+                .or_default()
+                .push(key.clone());
+            RetainedTrade {
+                venue_order_id: venue.to_owned(),
+                side,
+                fact,
+            }
+        });
     }
 
     fn check_private_trade(
@@ -2755,6 +2805,29 @@ impl OrderJournal {
     ) -> anyhow::Result<()> {
         if let Some(instrument) = self.instruments_by_uid.get(uid) {
             self.check_trade_venue(*instrument, &trade.trade_id, venue)?;
+        }
+
+        if let Some((prior_uid, prior)) = self.private_trades_at(venue).next() {
+            anyhow::ensure!(
+                prior_uid == uid && prior.side == side,
+                "private trade venue identity changed"
+            );
+        }
+
+        // Even a delayed packet which cannot establish a correction must
+        // agree with a stage already retained for this order.
+        if let Some(request) = self.request_for_venue(venue) {
+            let entry = self
+                .entries
+                .get(&request)
+                .context("missing private trade order")?;
+
+            if let Some(stage) = entry.stages.get(&trade.trade_id) {
+                anyhow::ensure!(
+                    trade.matches_stage(&entry.order, stage)?,
+                    "private trade differs from retained execution stage"
+                );
+            }
         }
 
         if let Some(old) = self
@@ -3063,11 +3136,7 @@ impl OrderJournal {
             }
 
             if let Some(stage) = entry.stages.get(&trade.trade_id)
-                && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || !entry
-                        .order
-                        .private_stage_price_matches(trade.quote_nanos, stage)
-                    || !execution_time_matches(trade.execution_at, stage.execution_at)
+                && (!trade.matches_stage(&entry.order, stage)?
                     || (exact_time && trade.execution_at != stage.execution_at))
             {
                 return Ok(true);
@@ -3358,11 +3427,7 @@ impl OrderJournal {
                 .get(&trade.trade_id)
                 .context("unmatched private limit trade")?;
             anyhow::ensure!(
-                trade.quantity == entry.order.native_units(stage.lots)?
-                    && entry
-                        .order
-                        .private_stage_price_matches(trade.quote_nanos, stage)
-                    && execution_time_matches(trade.execution_at, stage.execution_at),
+                trade.matches_stage(&entry.order, stage)?,
                 "private limit trade differs from retained execution"
             );
         }
@@ -3442,11 +3507,7 @@ impl OrderJournal {
                 return false;
             };
 
-            if entry.order.native_units(stage.lots).ok() != Some(trade.quantity)
-                || !entry
-                    .order
-                    .private_stage_price_matches(trade.quote_nanos, stage)
-                || !execution_time_matches(trade.execution_at, stage.execution_at)
+            if !trade.matches_stage(&entry.order, stage).unwrap_or(false)
                 || self
                     .private_trades
                     .get(&(state.instrument_uid.clone(), trade.trade_id.clone()))
@@ -3629,11 +3690,7 @@ impl OrderJournal {
             }
 
             if let Some(stage) = entry.stages.get(&trade.trade_id)
-                && (trade.quantity != entry.order.native_units(stage.lots)?
-                    || !entry
-                        .order
-                        .private_stage_price_matches(trade.quote_nanos, stage)
-                    || !execution_time_matches(trade.execution_at, stage.execution_at)
+                && (!trade.matches_stage(&entry.order, stage)?
                     || (exact_time && trade.execution_at != stage.execution_at))
             {
                 return Ok(true);
@@ -4169,19 +4226,9 @@ impl OrderJournal {
             .context("missing broker order alias")?;
         let mut result = Vec::new();
 
-        for ((uid, _), trade) in &self.private_trades {
-            if trade.venue_order_id == obs.venue_order_id {
-                anyhow::ensure!(
-                    uid == entry.order.uid()
-                        && trade.side == entry.order.side()
-                        && crate::orders::broker_timestamp_since_intent(
-                            trade.fact.execution_at,
-                            entry.order.prepared_at()
-                        ),
-                    "retained private trade identity conflicts with order"
-                );
-                result.push(trade.fact.clone());
-            }
+        for (uid, trade) in self.private_trades_at(&obs.venue_order_id) {
+            trade.check_order(uid, &entry.order)?;
+            result.push(trade.fact.clone());
         }
         result.sort_unstable_by(|a, b| {
             (a.execution_at, &a.trade_id).cmp(&(b.execution_at, &b.trade_id))
@@ -4328,11 +4375,7 @@ impl OrderJournal {
                             .remove(&trade.trade_id)
                             .context("unmatched private partial trade")?;
                         anyhow::ensure!(
-                            trade.quantity == entry.order.native_units(stage.lots)?
-                                && entry
-                                    .order
-                                    .private_stage_price_matches(trade.quote_nanos, stage)
-                                && execution_time_matches(trade.execution_at, stage.execution_at),
+                            trade.matches_stage(&entry.order, stage)?,
                             "private partial trade differs from retained execution stage"
                         );
                     }
@@ -4370,11 +4413,7 @@ impl OrderJournal {
                         .remove(&trade.trade_id)
                         .context("unmatched private trade")?;
                     anyhow::ensure!(
-                        trade.quantity == entry.order.native_units(stage.lots)?
-                            && entry
-                                .order
-                                .private_stage_price_matches(trade.quote_nanos, stage)
-                            && execution_time_matches(trade.execution_at, stage.execution_at),
+                        trade.matches_stage(&entry.order, stage)?,
                         "private trade differs from retained actual cost stage"
                     );
                 }
@@ -4811,6 +4850,11 @@ impl OrderJournal {
 
         if let Some(prior) = &entry.latest {
             obs.follows(prior)?;
+        } else {
+            // A private trade can precede the first response binding this alias.
+            for (uid, trade) in self.private_trades_at(&obs.venue_order_id) {
+                trade.check_order(uid, &entry.order)?;
+            }
         }
 
         // Contradictions with a known trade are quarantined separately.
@@ -4818,7 +4862,15 @@ impl OrderJournal {
         entry.order.verify_derivative_execution(obs, &obs.stages)?;
 
         for stage in &obs.stages {
-            self.check_order_trade(&entry.order, &stage.trade_id, &obs.venue_order_id)?;
+            if let Some(trade) =
+                self.check_order_trade(&entry.order, &stage.trade_id, &obs.venue_order_id)?
+            {
+                anyhow::ensure!(
+                    trade.matches_stage(&entry.order, stage)?,
+                    "execution stage differs from retained private trade"
+                );
+            }
+
             if let Some(prior) = entry.stages.get(&stage.trade_id) {
                 anyhow::ensure!(prior == stage, "retained trade stage changed");
             }
@@ -5985,13 +6037,12 @@ impl OrderJournal {
                 }
 
                 for fact in &state.trades {
-                    self.private_trades
-                        .entry((state.instrument_uid.clone(), fact.trade_id.clone()))
-                        .or_insert_with(|| RetainedTrade {
-                            venue_order_id: state.venue_order_id.clone(),
-                            side: state.side,
-                            fact: fact.clone(),
-                        });
+                    self.install_private_trade(
+                        &state.instrument_uid,
+                        &state.venue_order_id,
+                        state.side,
+                        fact.clone(),
+                    );
                 }
 
                 if let Some(request) = &state.request_id {
@@ -6013,13 +6064,12 @@ impl OrderJournal {
                 );
 
                 for fact in batch.trades {
-                    self.private_trades
-                        .entry((batch.instrument_uid.clone(), fact.trade_id.clone()))
-                        .or_insert_with(|| RetainedTrade {
-                            venue_order_id: batch.venue_order_id.clone(),
-                            side: batch.side,
-                            fact,
-                        });
+                    self.install_private_trade(
+                        &batch.instrument_uid,
+                        &batch.venue_order_id,
+                        batch.side,
+                        fact,
+                    );
                 }
             }
             Record::Cancel {
@@ -7876,6 +7926,188 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[rstest::rstest]
+    fn private_and_unary_stages_must_agree_across_restart(
+        #[values(false, true)] private_first: bool,
+        #[values(false, true)] order_stream: bool,
+        #[values("quantity", "price", "time", "uid", "side")] mismatch: &str,
+    ) {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::orders::BrokerOrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage.jsonl");
+        let order = limit_order(OrderSide::Buy, 1, "100.25", false, 30);
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let observation = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 3,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![BrokerFillStage {
+                trade_id: "trade".into(),
+                lots: 1,
+                price: ExactMoney {
+                    currency: "RUB".parse().unwrap(),
+                    amount_nanos: 100_250_000_000,
+                },
+                execution_at: 99_517.into(),
+            }],
+            observed_at: 120_000.into(),
+            order_date: Some(12.into()),
+        };
+        let mut trade = PrivateTrade {
+            trade_id: "trade".into(),
+            quantity: 10,
+            quote_nanos: 100_250_000_000,
+            execution_at: 100_000.into(),
+        };
+        let mut uid = order.uid();
+        let mut side = order.side();
+
+        match mismatch {
+            "quantity" => trade.quantity = 20,
+            "price" => trade.quote_nanos -= 1,
+            "time" => trade.execution_at = 100_001.into(),
+            "uid" => uid = "other-uid",
+            "side" => side = OrderSide::Sell,
+            _ => unreachable!(),
+        }
+        let private = |journal: &mut OrderJournal| {
+            if order_stream {
+                let executed = trade.quantity / 10;
+                journal.observe_private_state(PrivateOrderState {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "stream".into(),
+                    account: order.account().into(),
+                    venue_order_id: "venue".into(),
+                    request_id: None,
+                    instrument_uid: uid.into(),
+                    side,
+                    status: BrokerOrderStatus::Partial,
+                    order_type: 1,
+                    time_in_force: 1,
+                    lot_size: 10,
+                    requested: 3,
+                    executed,
+                    left: 3 - executed,
+                    cancelled: 0,
+                    created_at: Some(12.into()),
+                    completion_at: None,
+                    received_at: 110_000.into(),
+                    trades: vec![trade.clone()],
+                    provisional: false,
+                })
+            } else {
+                journal.observe_private(PrivateTradeBatch {
+                    session: UUID4::new(),
+                    ordinal: 1,
+                    stream_id: "stream".into(),
+                    account: order.account().into(),
+                    venue_order_id: "venue".into(),
+                    instrument_uid: uid.into(),
+                    side,
+                    created_at: 105_000.into(),
+                    received_at: 110_000.into(),
+                    trades: vec![trade.clone()],
+                })
+            }
+        };
+
+        if private_first {
+            private(&mut journal).unwrap();
+        } else {
+            journal.observe(observation.clone()).unwrap();
+        }
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        if private_first {
+            assert!(journal.validate_listed_order(&observation).is_err());
+            assert!(journal.observe(observation).is_err());
+            assert!(journal.latest(id).is_none());
+        } else {
+            assert!(private(&mut journal).is_err());
+            assert!(journal.private_trades_for(id).unwrap().is_empty());
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(journal.execution_conflict().is_none());
+    }
+
+    #[rstest::rstest]
+    fn private_trade_before_sparse_alias_accepts_a_later_rounded_stage() {
+        use nautilus_model::financial::ExactMoney;
+
+        use crate::orders::BrokerOrderStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.jsonl");
+        let order = prepared();
+        let id = order.request_id();
+        let mut journal = OrderJournal::create(&path, order.account()).unwrap();
+        journal.admit_submit(order.clone()).unwrap();
+        let fact = PrivateTrade {
+            trade_id: "one".into(),
+            quantity: 10,
+            quote_nanos: 100_250_000_000,
+            execution_at: 99_517.into(),
+        };
+        let batch = PrivateTradeBatch {
+            session: UUID4::new(),
+            ordinal: 1,
+            stream_id: "stream".into(),
+            account: order.account().into(),
+            venue_order_id: "venue".into(),
+            instrument_uid: order.uid().into(),
+            side: order.side(),
+            created_at: 105_000.into(),
+            received_at: 110_000.into(),
+            trades: vec![fact.clone()],
+        };
+        journal.observe_private(batch.clone()).unwrap();
+        journal
+            .observe_private(PrivateTradeBatch {
+                ordinal: 2,
+                ..batch
+            })
+            .unwrap();
+        let mut observation = BrokerOrderObservation {
+            request_id: id,
+            venue_order_id: "venue".into(),
+            status: BrokerOrderStatus::Partial,
+            lots_requested: 2,
+            lots_executed: 1,
+            actual_commission: None,
+            stages: vec![],
+            observed_at: 120_000.into(),
+            order_date: Some(11.into()),
+        };
+        journal.observe(observation.clone()).unwrap();
+        drop(journal);
+        let mut journal = OrderJournal::reopen(&path, order.account()).unwrap();
+        observation.observed_at = 130_000.into();
+        observation.stages.push(BrokerFillStage {
+            trade_id: fact.trade_id.clone(),
+            lots: 1,
+            price: ExactMoney {
+                currency: "RUB".parse().unwrap(),
+                amount_nanos: fact.quote_nanos - 1,
+            },
+            execution_at: 100_000.into(),
+        });
+        assert!(journal.observe(observation.clone()).is_err());
+        assert!(journal.stages(id).unwrap().is_empty());
+        observation.stages[0].price.amount_nanos = fact.quote_nanos;
+        journal.observe(observation).unwrap();
+        assert_eq!(journal.private_trades_for(id).unwrap(), vec![fact]);
+        journal.verify_private_recovery_inventory().unwrap();
     }
 
     #[rstest::rstest]

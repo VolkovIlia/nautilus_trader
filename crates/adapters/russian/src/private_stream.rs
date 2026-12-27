@@ -16,7 +16,7 @@ use tonic::Streaming;
 use crate::{
     common::segment,
     grpc::{StreamRpc, open_rpc_stream, stream_init_time, timestamp},
-    orders::{BrokerOrderStatus, OrderInstruction, PreparedOrder},
+    orders::{BrokerFillStage, BrokerOrderStatus, OrderInstruction, PreparedOrder},
     tbank::Environment,
 };
 
@@ -154,6 +154,17 @@ pub struct PrivateTrade {
 }
 
 impl PrivateTrade {
+    pub(crate) fn matches_stage(
+        &self,
+        order: &PreparedOrder,
+        stage: &BrokerFillStage,
+    ) -> anyhow::Result<bool> {
+        Ok(self.trade_id == stage.trade_id
+            && self.quantity == order.native_units(stage.lots)?
+            && order.private_stage_price_matches(self.quote_nanos, stage)
+            && execution_time_matches(self.execution_at, stage.execution_at))
+    }
+
     pub(crate) fn matches_execution(&self, other: &Self) -> bool {
         self.trade_id == other.trade_id
             && self.quantity == other.quantity
