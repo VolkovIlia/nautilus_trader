@@ -662,6 +662,13 @@ eight bonds or eight options per family.
 `moex_shares` follows the same selection policy and returns native equities
 in request order. Each direct lookup observes the broker independently.
 The provider is returned only after all selected definitions pass validation.
+If a catalog read fails repeatedly at the transport layer, the provider
+can resolve the affected family by ticker and board. This recovery applies
+to explicit selections of up to 120 instruments in total, with every symbol
+in the affected family board-qualified. It uses the shared reference rate
+limiter. An HTTP error, malformed catalog, missing listing or identity
+conflict fails discovery. Full catalog calls never return partial results.
+
 Larger groups share a catalog request. Bond FX discovery always uses direct
 bond lookups. A failed full catalog download cannot establish complete
 coverage from a subset of direct lookups.

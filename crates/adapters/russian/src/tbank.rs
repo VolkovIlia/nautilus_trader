@@ -1392,6 +1392,17 @@ fn request_policy(service: &str, method: &str) -> (RequestClass, bool) {
 }
 
 #[derive(Debug)]
+pub(crate) struct CatalogTransportInterrupted;
+
+impl Display for CatalogTransportInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("T-Bank transport failure")
+    }
+}
+
+impl std::error::Error for CatalogTransportInterrupted {}
+
+#[derive(Debug)]
 struct CandleTransportInterrupted;
 
 impl Display for CandleTransportInterrupted {
@@ -2371,6 +2382,7 @@ impl TBankClient {
             RequestClass::Execution => &self.execution_pacer,
         };
         let mut retries = 0_u32;
+        let mut retrying_catalog = false;
 
         loop {
             // OrderSlot already waited before the final admission checks.
@@ -2381,6 +2393,10 @@ impl TBankClient {
             let response = match response {
                 Ok(response) => response,
                 Err(e) if retry_read_transport(service, method, order_intent, retries, &e) => {
+                    retrying_catalog = service == "InstrumentsService"
+                        && InstrumentKind::ALL
+                            .iter()
+                            .any(|kind| kind.method() == method);
                     retries += 1;
                     // Keep the execution pacer available for cancellation while this read waits.
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -2393,9 +2409,15 @@ impl TBankClient {
                 {
                     return Err(CandleTransportInterrupted.into());
                 }
+                Err(HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_))
+                    if retrying_catalog =>
+                {
+                    return Err(CatalogTransportInterrupted.into());
+                }
                 Err(_) => anyhow::bail!("T-Bank transport failure"),
             };
 
+            retrying_catalog = false;
             let status = response.status.as_u16();
             // A gateway failure is local to this read. Keep cancellation
             // available and never replay a command with an unknown outcome.
@@ -3344,6 +3366,50 @@ mod tests {
         assert_eq!(result.status.as_u16(), second);
         assert!(attempts.next().is_none());
         assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[rstest::rstest]
+    #[case("Shares", true)]
+    #[case("Bonds", true)]
+    #[case("ShareBy", false)]
+    #[case("GetBondEvents", false)]
+    #[tokio::test]
+    async fn catalog_interruption_requires_exhausted_list_transport(
+        #[case] method: &str,
+        #[case] catalog: bool,
+    ) {
+        let client = TBankClient::new(Environment::Production, "fixture".into(), 1).unwrap();
+        let mut attempts = 0;
+        let error = client
+            .send_with_retry("InstrumentsService", method, &json!({}), false, || {
+                attempts += 1;
+                ready(Err(HttpClientError::TimeoutError("private request".into())))
+            })
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(error.is::<CatalogTransportInterrupted>(), catalog);
+        assert_eq!(error.to_string(), "T-Bank transport failure");
+    }
+
+    #[tokio::test]
+    async fn catalog_gateway_error_then_timeout_does_not_trigger_direct_recovery() {
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let mut attempts = [
+            Ok(response(502)),
+            Err(HttpClientError::TransportError("dropped".into())),
+        ]
+        .into_iter();
+        let error = client
+            .send_with_retry("InstrumentsService", "Shares", &json!({}), false, || {
+                ready(attempts.next().unwrap())
+            })
+            .await
+            .err()
+            .unwrap();
+        assert!(attempts.next().is_none());
+        assert!(!error.is::<CatalogTransportInterrupted>());
     }
 
     #[tokio::test]

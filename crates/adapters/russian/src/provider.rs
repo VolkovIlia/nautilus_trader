@@ -856,18 +856,24 @@ impl TBankClient {
                 .filter_map(|(kind, id)| (kind == family).then_some(*id))
                 .collect::<Vec<_>>();
 
-            if require_direct(*family) || family.direct_lookup(&requested) {
-                for instrument in requested {
-                    rows.insert(instrument, self.direct_listing(*family, &instrument).await?);
+            let direct = require_direct(*family) || family.direct_lookup(&requested);
+            if !direct {
+                let catalog = self.instrument_catalog(family.catalog()).await;
+                if let Some(selected) = catalog_selection(catalog, &requested, selections.len())? {
+                    rows.extend(requested.into_iter().zip(selected));
+                    continue;
                 }
-                continue;
             }
-            let catalog = self.instrument_catalog(family.catalog()).await?;
-            let listings = catalog["instruments"]
-                .as_array()
-                .context("missing instrument rows")?;
-            let selected = select_listings(listings, &requested)?;
-            rows.extend(requested.into_iter().zip(selected));
+
+            for instrument in requested {
+                let result = self.direct_listing(*family, &instrument).await;
+                let listing = if direct {
+                    result?
+                } else {
+                    result.context("direct lookup failed during T-Bank catalog recovery")?
+                };
+                rows.insert(instrument, listing);
+            }
         }
         selections
             .iter()
@@ -994,6 +1000,33 @@ fn moex_identities(
         identities.push((id, identity));
     }
     Ok(identities)
+}
+
+// Bound automatic recovery to one minute of reference pacing (500 ms per read).
+// Larger portfolios can explicitly opt into direct lookups before discovery.
+fn catalog_selection(
+    catalog: anyhow::Result<Value>,
+    requested: &[InstrumentId],
+    total: usize,
+) -> anyhow::Result<Option<Vec<Value>>> {
+    let catalog = match catalog {
+        Err(e)
+            if e.is::<crate::tbank::CatalogTransportInterrupted>()
+                && total <= 120
+                && requested.iter().all(|id| ticker_and_board(id).is_ok()) =>
+        {
+            log::warn!(
+                "T-Bank catalog interrupted, resolving {} listings by ticker and board",
+                requested.len()
+            );
+            return Ok(None);
+        }
+        other => other?,
+    };
+    let listings = catalog["instruments"]
+        .as_array()
+        .context("missing instrument rows")?;
+    select_listings(listings, requested).map(Some)
 }
 
 fn select_listings(rows: &[Value], ids: &[InstrumentId]) -> anyhow::Result<Vec<Value>> {
@@ -3036,6 +3069,36 @@ pub(crate) mod tests {
         let mut foreign = listing();
         foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
         assert!(TBankInstrumentUniverse::from_shares(vec![foreign], 20_u64.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    fn catalog_recovery_requires_bounded_qualified_selection_and_transport_failure() {
+        let id = InstrumentId::from("SBER-TQBR.MOEX");
+        let catalog = json!({"instruments":[listing()]});
+        assert_eq!(
+            catalog_selection(Ok(catalog), &[id], 1).unwrap(),
+            Some(vec![listing()])
+        );
+        let interrupted = || Err(crate::tbank::CatalogTransportInterrupted.into());
+        assert!(
+            catalog_selection(interrupted(), &[id], 120)
+                .unwrap()
+                .is_none()
+        );
+        assert!(catalog_selection(interrupted(), &[id], 121).is_err());
+        let unqualified = InstrumentId::from("SBER.MOEX");
+        assert!(catalog_selection(interrupted(), &[id, unqualified], 2).is_err());
+        assert!(
+            catalog_selection(Err(anyhow::anyhow!("T-Bank transport failure")), &[id], 1).is_err()
+        );
+
+        for catalog in [
+            json!({}),
+            json!({"instruments":[]}),
+            json!({"instruments":[listing(), listing()]}),
+        ] {
+            assert!(catalog_selection(Ok(catalog), &[id], 1).is_err());
+        }
     }
 
     #[rstest::rstest]
