@@ -2685,6 +2685,37 @@ impl BrokerOrderObservation {
         Self::decode_fields(order, value, observed_at)
     }
 
+    pub(crate) fn decode_unfilled_contract(
+        order: &PreparedOrder,
+        row: &Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<Self> {
+        let unit = match order.family() {
+            Some(InstrumentFamily::Future) => "pt.",
+            Some(InstrumentFamily::Option) => "rub",
+            _ => anyhow::bail!("expected a futures or option order"),
+        };
+        let limit: WireMoney = serde_json::from_value(row["initialSecurityPrice"].clone())?;
+        anyhow::ensure!(
+            limit.currency.eq_ignore_ascii_case(unit)
+                && Some(limit.value.decimal()?) == order.native_price
+                && row.get("accountId").is_none_or(|id| id == order.account())
+                && row
+                    .get("priceType")
+                    .is_none_or(|kind| kind == order.price_unit.wire()),
+            "contract account, quote unit or limit differs from durable intent"
+        );
+        let obs = Self::decode(order, row.clone(), at)?;
+        anyhow::ensure!(
+            obs.order_date.is_some_and(|date| date <= at)
+                && obs.lots_executed == 0
+                && (obs.status.is_terminal() || order.instruction == OrderInstruction::LimitDay),
+            "expected dated unfilled DAY or terminal unfilled IOC contract state"
+        );
+        verify_unfilled_derivative_fields(row)?;
+        Ok(obs)
+    }
+
     pub(crate) fn decode_listed_derivative(
         order: &PreparedOrder,
         mut row: Value,

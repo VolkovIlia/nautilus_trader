@@ -5648,7 +5648,13 @@ receipt, matching listing and order terms, an explicit risk profile and
 a reconciled flat opening. The debit and remaining cash must reproduce
 the RUB wallet. For options the debit includes the underlying multiplier
 and commission. A retained request stays pending across restart until
-broker evidence resolves it. Production contract dispatch remains disabled.
+broker evidence resolves it. Recovery checks the original limit in points
+for futures and RUB for options. A working DAY order requires a dated
+broker state. Cancellation and rejection require empty stages and explicit
+zero execution and fees. Replay rechecks those fields before publishing a
+native order status. An IOC cannot become a resting order. Executed states
+still require independent settlement evidence and remain unresolved here.
+Production contract dispatch remains disabled.
 The read-only observer refuses a journal containing a local intent.
 
 For sandbox derivative submissions with a risk profile, the journal stores

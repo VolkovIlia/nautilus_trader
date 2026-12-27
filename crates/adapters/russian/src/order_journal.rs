@@ -184,6 +184,10 @@ enum Record {
         request_id: UUID4,
     },
     Observe(BrokerOrderObservation),
+    UnfilledProductionContract {
+        observation: BrokerOrderObservation,
+        evidence: serde_json::Value,
+    },
     SandboxIocExecution {
         observation: BrokerOrderObservation,
         executed_nanos: i128,
@@ -5089,6 +5093,61 @@ impl OrderJournal {
         self.validate_observation(obs, None)
     }
 
+    pub(crate) fn is_production_contract(&self, id: UUID4) -> bool {
+        self.production_instrument.is_some()
+            && matches!(
+                self.order(id).and_then(PreparedOrder::family),
+                Some(InstrumentFamily::Future | InstrumentFamily::Option)
+            )
+    }
+
+    pub(crate) fn observe_unfilled_contract(
+        &mut self,
+        id: UUID4,
+        mut evidence: serde_json::Value,
+        at: UnixNanos,
+    ) -> anyhow::Result<()> {
+        // Keep only the fields needed to repeat the broker checks on restart.
+        evidence
+            .as_object_mut()
+            .context("missing contract state")?
+            .retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "orderRequestId"
+                        | "orderId"
+                        | "instrumentUid"
+                        | "accountId"
+                        | "direction"
+                        | "orderType"
+                        | "timeInForce"
+                        | "orderDate"
+                        | "lotsRequested"
+                        | "lotsExecuted"
+                        | "executionReportStatus"
+                        | "priceType"
+                        | "initialSecurityPrice"
+                        | "stages"
+                        | "executedOrderPrice"
+                        | "executedCommission"
+                        | "serviceCommission"
+                )
+            });
+        let order = self.order(id).context("unknown contract request")?;
+        let observation = BrokerOrderObservation::decode_unfilled_contract(order, &evidence, at)?;
+        self.require_consistent_executions()?;
+
+        if self.contradicts_execution(&observation)? {
+            return self.quarantine_execution_conflict(ExecutionConflictEvidence::Observation(
+                observation,
+            ));
+        }
+        self.commit(Record::UnfilledProductionContract {
+            observation,
+            evidence,
+        })
+    }
+
     fn validate_observation(
         &self,
         obs: &BrokerOrderObservation,
@@ -5676,8 +5735,30 @@ impl OrderJournal {
                     "cannot abandon replacement while original is unresolved"
                 );
             }
+            Record::UnfilledProductionContract {
+                observation,
+                evidence,
+            } => {
+                self.require_consistent_executions()?;
+                let id = observation.request_id;
+                let order = self.order(id).context("unknown contract request")?;
+                anyhow::ensure!(
+                    self.is_production_contract(id)
+                        && BrokerOrderObservation::decode_unfilled_contract(
+                            order,
+                            evidence,
+                            observation.observed_at
+                        )? == *observation,
+                    "production contract observation differs from broker evidence"
+                );
+                self.validate_observation(observation, None)?;
+            }
             Record::Observe(obs) => {
                 self.require_consistent_executions()?;
+                anyhow::ensure!(
+                    !self.is_production_contract(obs.request_id),
+                    "production contract requires broker state evidence"
+                );
                 self.validate_observation(obs, None)?;
             }
             Record::SandboxIocExecution {
@@ -6309,7 +6390,10 @@ impl OrderJournal {
                 observation,
                 executed_nanos,
             } => self.install_observation(observation, Some(executed_nanos)),
-            Record::Observe(obs) => self.install_observation(obs, None),
+            Record::Observe(obs)
+            | Record::UnfilledProductionContract {
+                observation: obs, ..
+            } => self.install_observation(obs, None),
             Record::SandboxReconciliation {
                 working,
                 settlements,
@@ -6762,6 +6846,9 @@ impl OrderJournal {
         let bytes = self.append(&record)?;
         let changed = match &record {
             Record::Observe(obs)
+            | Record::UnfilledProductionContract {
+                observation: obs, ..
+            }
             | Record::SandboxIocExecution {
                 observation: obs, ..
             } => self.latest(obs.request_id).is_none_or(|prior| {
@@ -7097,6 +7184,7 @@ mod tests {
             Some(event)
         );
         let original = std::fs::read_to_string(&path).unwrap();
+        verify_unfilled_contract_recovery(&path, &order, tif);
         let without_receipt = original
             .lines()
             .filter(|row| !row.contains("DirectAdmission"))
@@ -7104,6 +7192,118 @@ mod tests {
             .join("\n");
         std::fs::write(&path, without_receipt + "\n").unwrap();
         assert!(OrderJournal::reopen_scoped(&path, "account", anchor).is_err());
+    }
+
+    fn verify_unfilled_contract_recovery(path: &Path, order: &PreparedOrder, tif: TimeInForce) {
+        use nautilus_model::enums::OrderStatus;
+        use serde_json::json;
+
+        use crate::execution::SandboxOrderClient;
+
+        let id = order.request_id();
+        let anchor = Some(order.instrument());
+        let at = UnixNanos::from(order.prepared_at().as_u64() + 10);
+        let query =
+            GenerateOrderStatusReports::new(UUID4::new(), at, false, None, None, None, None, None);
+        let reopen = || {
+            SandboxOrderClient::reopen_production(
+                path,
+                "account",
+                "fixture".into(),
+                1,
+                order.instrument(),
+                None,
+            )
+            .unwrap()
+        };
+        let zero = json!({"units":"0","nano":0,"currency":"rub"});
+        let mut row = json!({
+            "orderId":"venue", "orderRequestId":id.to_string(), "instrumentUid":order.uid(),
+            "direction":"ORDER_DIRECTION_BUY", "orderType":"ORDER_TYPE_LIMIT",
+            "timeInForce":order.request_body().unwrap()["timeInForce"],
+            "orderDate":"1970-01-01T21:00:00Z", "lotsRequested":"1", "lotsExecuted":"0",
+            "executionReportStatus":"EXECUTION_REPORT_STATUS_CANCELLED",
+            "initialSecurityPrice":{"units":"1","nano":250_000_000,"currency":if order.has_futures_tick() {"pt."} else {"rub"}},
+            "executedOrderPrice":zero, "executedCommission":zero, "serviceCommission":zero,
+            "stages":[], "message":"ignored broker text",
+        });
+        let initial = std::fs::read(path).unwrap();
+        let mut journal = OrderJournal::reopen_scoped(path, "account", anchor).unwrap();
+        let bare = BrokerOrderObservation::decode(order, row.clone(), at).unwrap();
+        assert!(journal.observe(bare).is_err());
+        drop(journal);
+        let mut owner = reopen();
+
+        for (field, value) in [
+            ("accountId", json!("another")),
+            ("priceType", json!("invalid")),
+            ("timeInForce", json!("TIME_IN_FORCE_FILL_OR_KILL")),
+            ("instrumentUid", json!("wrong")),
+            ("orderDate", json!(null)),
+            ("stages", json!(null)),
+            (
+                "executedOrderPrice",
+                json!({"units":"1","nano":0,"currency":"rub"}),
+            ),
+            (
+                "serviceCommission",
+                json!({"units":"0","nano":1,"currency":"rub"}),
+            ),
+            ("executedCommission", json!(null)),
+            (
+                "initialSecurityPrice",
+                json!({"units":"1","nano":250_000_000,"currency":"usd"}),
+            ),
+        ] {
+            let mut bad = row.clone();
+            bad[field] = value;
+            assert!(owner.record_order_state(id, bad, at).is_err(), "{field}");
+        }
+        let mut bad = row.clone();
+        bad["initialSecurityPrice"]["nano"] = json!(250_000_001);
+        assert!(owner.record_order_state(id, bad, at).is_err());
+        let mut fill = row.clone();
+        fill["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_FILL");
+        fill["lotsExecuted"] = json!("1");
+        assert!(owner.record_order_state(id, fill, at).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), initial);
+        let mut new = row.clone();
+        new["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_NEW");
+        if tif == TimeInForce::Day {
+            owner.record_order_state(id, new, at).unwrap();
+            drop(owner);
+            owner = reopen();
+            let reports = owner
+                .journal()
+                .retained_order_status_reports(&query)
+                .unwrap();
+            assert_eq!(reports[0].order_status, OrderStatus::Accepted);
+            assert_eq!(owner.journal().pending(), vec![id]);
+        } else {
+            assert!(owner.record_order_state(id, new, at).is_err());
+            row["executionReportStatus"] = json!("EXECUTION_REPORT_STATUS_REJECTED");
+        }
+        owner.record_order_state(id, row, at).unwrap();
+        drop(owner);
+        assert!(reopen().journal().pending().is_empty());
+        let reports =
+            OrderJournal::read_order_status_reports(path, "account", anchor, &query).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].time_in_force, tif);
+        assert_eq!(
+            reports[0].order_status,
+            if tif == TimeInForce::Day {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Rejected
+            }
+        );
+        let data = std::fs::read_to_string(path).unwrap();
+        assert!(!data.contains("ignored broker text"));
+        let changed = data.replace(r#""nano":250000000"#, r#""nano":250000001"#);
+        assert_ne!(changed, data);
+        std::fs::write(path, changed).unwrap();
+        assert!(OrderJournal::reopen_scoped(path, "account", anchor).is_err());
     }
 
     #[rstest::rstest]

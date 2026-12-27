@@ -3865,14 +3865,19 @@ impl SandboxOrderClient {
         Ok(!observation.status.is_terminal())
     }
 
-    fn record_order_state(
+    pub(crate) fn record_order_state(
         &mut self,
         request_id: UUID4,
         raw: serde_json::Value,
         at: UnixNanos,
     ) -> anyhow::Result<BrokerOrderObservation> {
-        let (obs, total) = self.decode_order_state(request_id, raw, at)?;
-        self.journal.observe_with_ioc_total(obs, total)?;
+        if self.journal.is_production_contract(request_id) {
+            self.journal
+                .observe_unfilled_contract(request_id, raw, at)?;
+        } else {
+            let (obs, total) = self.decode_order_state(request_id, raw, at)?;
+            self.journal.observe_with_ioc_total(obs, total)?;
+        }
         self.journal
             .latest(request_id)
             .cloned()
@@ -3896,6 +3901,13 @@ impl SandboxOrderClient {
             .journal
             .order(request_id)
             .context("unknown original request")?;
+
+        if self.journal.is_production_contract(request_id) {
+            return Ok((
+                BrokerOrderObservation::decode_unfilled_contract(order, &raw, at)?,
+                None,
+            ));
+        }
         let mut total = None;
         let replacement = self.journal.replacement_target(request_id).is_some();
 
