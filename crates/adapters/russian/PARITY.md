@@ -6754,6 +6754,15 @@ During continuous reconciliation LiveNode defers synthetic position
 corrections for clients requiring durable execution facts. Working orders
 still require the separate collateral checks on the live account.
 
+For journal-backed clients, startup reconciliation requires a complete
+broker response even before the first retained fill. LiveNode checks the
+source, account and supported venues before publishing a mass snapshot.
+An order linked to another cached client or account stops reconciliation.
+Periodic report collection rejects the affected client's entire response
+if a row belongs to another account or venue. Other clients can still
+complete their checks. A client on the same venue cannot stand in for
+another known account when it requires durable execution facts.
+
 With no working orders, the read-only derivative client also returns later
 executions through `generate_order_status_report` and
 `generate_order_status_reports`. With the node stopped, the Rust and Python

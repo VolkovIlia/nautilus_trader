@@ -1384,6 +1384,55 @@ mod tests {
     }
 
     #[rstest]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_durable_position_reports_reject_foreign_account(
+        #[values(true, false)] worker: bool,
+    ) {
+        let mut node = LiveNode::build("PositionScope".to_string(), None).unwrap();
+        let ids = [ClientId::from("OWNER"), ClientId::from("OTHER")];
+        for (index, client_id) in ids.into_iter().enumerate() {
+            let state = PositionCollectionState {
+                durable_account: Some(if index == 0 {
+                    position_snapshot().account_id
+                } else {
+                    AccountId::from("POSITION-DEADLINE-002")
+                }),
+                ..Default::default()
+            };
+            node.exec_clients.push(LiveExecutionClient::new(Box::new(
+                PositionCollectionClient {
+                    client_id,
+                    state,
+                    worker,
+                    gate_at: 0,
+                    release: Arc::new(tokio::sync::Notify::new()),
+                },
+            )));
+        }
+        let coverage = crate::execution::manager::resolve_position_report_client_coverage(
+            (
+                position_snapshot().instrument_id,
+                position_snapshot().account_id,
+            ),
+            &[&node.exec_clients[1]],
+        );
+        assert_eq!(
+            coverage,
+            crate::execution::manager::ReportClientCoverage::Unresolved
+        );
+        let ReportTaskOutcome::Completed(PositionReportTaskResult::Positions(collection)) =
+            node.start_position_report_check().unwrap().future.await
+        else {
+            panic!("collection completes")
+        };
+        let result = collection.finish();
+        assert_eq!(result.reports, vec![position_snapshot()]);
+        assert_eq!(result.failed_clients, IndexSet::from([ids[1]]));
+        assert_eq!(result.queried_clients, IndexSet::from(ids));
+    }
+
+    #[rstest]
     #[case::first(0)]
     #[case::last(1)]
     #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
@@ -1514,6 +1563,7 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct PositionCollectionState {
+        durable_account: Option<AccountId>,
         finish_error: Rc<Cell<bool>>,
         started: Arc<AtomicUsize>,
         snapshots: Rc<Cell<usize>>,
@@ -1560,7 +1610,13 @@ mod tests {
         }
 
         fn account_id(&self) -> AccountId {
-            AccountId::from("POSITION-DEADLINE-001")
+            self.state
+                .durable_account
+                .unwrap_or_else(|| AccountId::from("POSITION-DEADLINE-001"))
+        }
+
+        fn requires_durable_execution_facts(&self) -> bool {
+            self.state.durable_account.is_some()
         }
 
         fn venue(&self) -> Venue {

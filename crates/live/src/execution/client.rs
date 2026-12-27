@@ -110,15 +110,54 @@ impl LiveExecutionClient {
         }
     }
 
+    // Validate the entire accepted response before losing the source identity.
+    // Treating a rejected row as absent could incorrectly indicate a flat account.
+    fn scope_report<T: 'static, R: 'static>(
+        &self,
+        mut receipt: CollectedReport<T>,
+        source: fn(&R) -> (AccountId, InstrumentId),
+    ) -> CollectedReport<T>
+    where
+        for<'a> &'a T: IntoIterator<Item = &'a R>,
+    {
+        if self.requires_durable_execution_facts() {
+            let adapter = Rc::downgrade(&self.client);
+            let account_id = self.account_id;
+            let client_id = self.client_id;
+            let finish = receipt.finish;
+            receipt.finish = Box::new(move || {
+                let reports = finish()?;
+                let adapter = adapter
+                    .upgrade()
+                    .ok_or_else(|| anyhow::anyhow!("execution source {client_id} disappeared"))?;
+                let client = adapter.try_borrow()?;
+
+                for report in &reports {
+                    let (account, instrument) = source(report);
+                    anyhow::ensure!(
+                        account == account_id && client.handles_order_venue(instrument.venue),
+                        "report outside execution source {client_id} scope"
+                    );
+                }
+                Ok(reports)
+            });
+        }
+        receipt
+    }
+
     pub(crate) async fn collect_order_status_report(
         &self,
         cmd: &GenerateOrderStatusReport,
     ) -> anyhow::Result<CollectedReport<Option<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_report_task(cmd);
-        self.collect_report_or_inline(task, "single-order reports", async |client| {
-            client.generate_order_status_report(cmd).await
-        })
-        .await
+        let receipt = self
+            .collect_report_or_inline(task, "single-order reports", async |client| {
+                client.generate_order_status_report(cmd).await
+            })
+            .await?;
+        Ok(self.scope_report(receipt, |report: &OrderStatusReport| {
+            (report.account_id, report.instrument_id)
+        }))
     }
 
     pub(crate) async fn collect_order_status_reports(
@@ -126,10 +165,14 @@ impl LiveExecutionClient {
         cmd: &GenerateOrderStatusReports,
     ) -> anyhow::Result<CollectedReport<Vec<OrderStatusReport>>> {
         let task = self.client.borrow().generate_order_status_reports_task(cmd);
-        self.collect_report_or_inline(task, "bulk order reports", async |client| {
-            client.generate_order_status_reports(cmd).await
-        })
-        .await
+        let receipt = self
+            .collect_report_or_inline(task, "bulk order reports", async |client| {
+                client.generate_order_status_reports(cmd).await
+            })
+            .await?;
+        Ok(self.scope_report(receipt, |report: &OrderStatusReport| {
+            (report.account_id, report.instrument_id)
+        }))
     }
 
     pub(crate) async fn collect_fill_reports(
@@ -137,10 +180,14 @@ impl LiveExecutionClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.borrow().generate_fill_reports_task(&cmd);
-        self.collect_report_or_inline(task, "fill reports", async move |client| {
-            client.generate_fill_reports(cmd).await
-        })
-        .await
+        let receipt = self
+            .collect_report_or_inline(task, "fill reports", async move |client| {
+                client.generate_fill_reports(cmd).await
+            })
+            .await?;
+        Ok(self.scope_report(receipt, |report: &FillReport| {
+            (report.account_id, report.instrument_id)
+        }))
     }
 
     pub(crate) async fn collect_position_status_reports(
@@ -152,10 +199,14 @@ impl LiveExecutionClient {
             .borrow()
             .generate_position_status_reports_task(cmd);
 
-        self.collect_report_or_inline(task, "position reports", async |client| {
-            client.generate_position_status_reports(cmd).await
-        })
-        .await
+        let receipt = self
+            .collect_report_or_inline(task, "position reports", async |client| {
+                client.generate_position_status_reports(cmd).await
+            })
+            .await?;
+        Ok(self.scope_report(receipt, |report: &PositionStatusReport| {
+            (report.account_id, report.instrument_id)
+        }))
     }
 
     #[expect(
@@ -312,15 +363,17 @@ impl ReportCollector {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<CollectedReport<Vec<FillReport>>> {
         let task = self.client.client.borrow().generate_fill_reports_task(&cmd);
-        if let Some(task) = task {
-            let guard = Rc::clone(&self.guard);
-            return self.client.collect_worker_report(task, guard).await;
-        }
-
-        log::debug!("{} collects fill reports inline", self.client.client_id);
-        let result = { self.client.client.borrow().generate_fill_reports(cmd).await };
         let guard = Rc::clone(&self.guard);
-        Ok(LiveExecutionClient::complete_inline_report(guard, result))
+        let receipt = if let Some(task) = task {
+            self.client.collect_worker_report(task, guard).await?
+        } else {
+            log::debug!("{} collects fill reports inline", self.client.client_id);
+            let result = { self.client.client.borrow().generate_fill_reports(cmd).await };
+            LiveExecutionClient::complete_inline_report(guard, result)
+        };
+        Ok(self.client.scope_report(receipt, |report: &FillReport| {
+            (report.account_id, report.instrument_id)
+        }))
     }
 }
 

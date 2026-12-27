@@ -890,7 +890,11 @@ pub(super) fn responsible_client_ids(
     if let Some(account_id) = account_id {
         let account_clients = clients
             .iter()
-            .filter(|client| client.account_id() == account_id)
+            .filter(|client| {
+                client.account_id() == account_id
+                    && (!client.requires_durable_execution_facts()
+                        || client.handles_order_venue(venue))
+            })
             .map(|client| client.client_id())
             .collect::<IndexSet<_>>();
 
@@ -901,7 +905,10 @@ pub(super) fn responsible_client_ids(
 
     clients
         .iter()
-        .filter(|client| client.handles_order_venue(venue))
+        .filter(|client| {
+            client.handles_order_venue(venue)
+                && (account_id.is_none() || !client.requires_durable_execution_facts())
+        })
         .map(|client| client.client_id())
         .collect()
 }

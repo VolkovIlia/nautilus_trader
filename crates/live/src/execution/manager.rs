@@ -763,18 +763,26 @@ impl ExecutionManager {
         mass_status: &ExecutionMassStatus,
         exec_engine: &RefCell<ExecutionEngine>,
     ) -> ReconciliationResult {
-        if exec_engine
-            .borrow()
-            .get_client(&mass_status.client_id)
-            .is_none()
         {
-            log::error!(
-                "Cannot reconcile ExecutionMassStatus from unknown client {}",
-                mass_status.client_id
-            );
-            return ReconciliationResult::default();
-        }
+            let engine = exec_engine.borrow();
+            let Some(client) = engine.get_client(&mass_status.client_id) else {
+                log::error!(
+                    "Cannot reconcile ExecutionMassStatus from unknown client {}",
+                    mass_status.client_id
+                );
+                return ReconciliationResult::default();
+            };
 
+            if client.requires_durable_execution_facts()
+                && let Err(e) = self.validate_durable_report_scope(client, mass_status)
+            {
+                log::error!("Rejected mass status from {}: {e}", mass_status.client_id);
+                return ReconciliationResult {
+                    unresolved_positions: vec![e.to_string()],
+                    ..Default::default()
+                };
+            }
+        }
         self.validate_mass_status_order_sources(mass_status);
 
         Self::publish_raw_mass_status_reports(mass_status);
@@ -2038,6 +2046,89 @@ impl ExecutionManager {
         })
     }
 
+    // A journal-backed source must never adopt another account's order or
+    // use its executions to correct positions, even on an empty first start.
+    fn validate_durable_report_scope(
+        &self,
+        client: &dyn ExecutionClient,
+        status: &ExecutionMassStatus,
+    ) -> anyhow::Result<()> {
+        let account = client.account_id();
+        anyhow::ensure!(
+            status.account_id == account
+                && client.handles_order_venue(status.venue)
+                && status.reports_complete(),
+            "incomplete or foreign execution mass status"
+        );
+        let cache = self.cache.borrow();
+        let owns_order =
+            |direct: Option<ClientOrderId>, venue_id: VenueOrderId, instrument: InstrumentId| {
+                [direct, cache.client_order_id(&venue_id).copied()]
+                    .into_iter()
+                    .flatten()
+                    .all(|id| {
+                        cache
+                            .client_id(&id)
+                            .is_none_or(|owner| *owner == status.client_id)
+                            && cache.order(&id).is_none_or(|order| {
+                                order.account_id().is_none_or(|id| id == account)
+                                    && order.instrument_id() == instrument
+                            })
+                    })
+            };
+        let in_scope = |id, instrument: InstrumentId| {
+            id == account && client.handles_order_venue(instrument.venue)
+        };
+
+        for (id, order) in status.order_reports() {
+            anyhow::ensure!(
+                id == order.venue_order_id
+                    && in_scope(order.account_id, order.instrument_id)
+                    && owns_order(order.client_order_id, id, order.instrument_id),
+                "order outside execution source scope"
+            );
+        }
+
+        for (id, fills) in status.fill_reports() {
+            anyhow::ensure!(
+                fills.iter().all(|fill| {
+                    id == fill.venue_order_id
+                        && in_scope(fill.account_id, fill.instrument_id)
+                        && owns_order(fill.client_order_id, id, fill.instrument_id)
+                }),
+                "fill outside execution source scope"
+            );
+        }
+        anyhow::ensure!(
+            status.execution_facts().iter().all(|fact| {
+                in_scope(fact.account_id, fact.instrument_id)
+                    && owns_order(
+                        fact.client_order_id,
+                        fact.venue_order_id,
+                        fact.instrument_id,
+                    )
+            }),
+            "execution fact outside execution source scope"
+        );
+
+        for (id, positions) in status.position_reports() {
+            anyhow::ensure!(
+                positions.iter().all(|position| {
+                    id == position.instrument_id && in_scope(position.account_id, id)
+                }),
+                "position outside execution source scope"
+            );
+        }
+        anyhow::ensure!(
+            status
+                .option_deliveries()
+                .iter()
+                .all(|delivery| { client.handles_order_venue(delivery.close.instrument_id.venue) }),
+            "option delivery outside execution source scope"
+        );
+        Ok(())
+    }
+
     /// Validates cached order origins against the mass status client, logging a warning for each
     /// kind of violation. Never fails: orders persisted before origin tracking or materialized at
     /// runtime lack origins legitimately, so reconciliation proceeds regardless.
@@ -2342,6 +2433,16 @@ impl ExecutionManager {
             queried_clients.insert(client_id);
 
             match client.generate_order_status_reports(&check.command).await {
+                Ok(reports)
+                    if client.requires_durable_execution_facts()
+                        && reports.iter().any(|report| {
+                            report.account_id != client.account_id()
+                                || !client.handles_order_venue(report.instrument_id.venue)
+                        }) =>
+                {
+                    failed_clients.insert(client_id);
+                    log::warn!("Rejected reports outside execution source {client_id} scope");
+                }
                 Ok(reports) => {
                     all_reports.extend(
                         reports
@@ -2467,7 +2568,11 @@ impl ExecutionManager {
             let client_ids = IndexSet::from([client_id]);
             if clients.iter().any(|client| {
                 client.client_id() == client_id
-                    && !client.supports_order_status_query(instrument_id)
+                    && (!client.supports_order_status_query(instrument_id)
+                        || (client.requires_durable_execution_facts()
+                            && order
+                                .account_id()
+                                .is_some_and(|id| id != client.account_id())))
             }) {
                 return ReportClientCoverage::Unavailable(client_ids);
             }
@@ -2948,6 +3053,16 @@ impl ExecutionManager {
                 .generate_position_status_reports(&check.command)
                 .await
             {
+                Ok(client_reports)
+                    if client.requires_durable_execution_facts()
+                        && client_reports.iter().any(|report| {
+                            report.account_id != client.account_id()
+                                || !client.handles_order_venue(report.instrument_id.venue)
+                        }) =>
+                {
+                    failed_clients.insert(client_id);
+                    log::warn!("Rejected reports outside execution source {client_id} scope");
+                }
                 Ok(client_reports) => {
                     reports.extend(client_reports);
                 }

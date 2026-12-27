@@ -1211,12 +1211,13 @@ impl LiveNode {
                         .validate_execution_fact_mass_status(client_id, &mass_status);
                     if validation.is_ok() {
                         complete_sources.insert(client_id);
-                    } else if self
-                        .kernel
-                        .exec_engine
-                        .borrow()
-                        .retained_execution_fact_sources()
-                        .contains(&client_id)
+                    } else if client.requires_durable_execution_facts()
+                        || self
+                            .kernel
+                            .exec_engine
+                            .borrow()
+                            .retained_execution_fact_sources()
+                            .contains(&client_id)
                     {
                         validation?;
                     }
@@ -1232,6 +1233,10 @@ impl LiveNode {
                     }
                 }
                 Ok(None) => {
+                    anyhow::ensure!(
+                        !client.requires_durable_execution_facts(),
+                        "missing broker startup mass status for execution fact source {client_id}"
+                    );
                     log::warn!(
                         "No mass status available from {client_id} \
                          (likely adapter error when generating reports)"
@@ -6909,6 +6914,83 @@ mod tests {
         assert!(
             node.exec_manager
                 .position_contains_fill_report(&rest_report)
+        );
+    }
+
+    #[rstest]
+    #[case::account("account")]
+    #[case::venue("venue")]
+    #[case::incomplete("incomplete")]
+    #[case::position("position")]
+    #[case::instrument("instrument")]
+    #[case::fill("fill")]
+    #[case::order("order")]
+    #[case::cached_owner("cached_owner")]
+    fn test_durable_mass_status_rejects_foreign_rows_before_reconciliation(#[case] fault: &str) {
+        let (mut node, mut position, mut fill) =
+            position_fill_test_fixture("DurableScope", Quantity::from("1.0"));
+        let account = position.account_id;
+        let other = AccountId::from("TEST-002");
+        let instrument = position.instrument_id;
+        let client_id = if fault == "cached_owner" {
+            ClientId::from("SECOND-SOURCE")
+        } else {
+            ClientId::from("POSITION-FILLS")
+        };
+        let client =
+            StubExecutionClient::new(client_id, account, instrument.venue, OmsType::Netting, None)
+                .with_durable_execution_facts();
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut status =
+            ExecutionMassStatus::new(client_id, account, instrument.venue, position.ts_init, None);
+
+        match fault {
+            "account" => status.account_id = other,
+            "venue" => status.venue = Venue::from("OTHER"),
+            "incomplete" => status.set_report_window(None, false),
+            "position" => position.account_id = other,
+            "instrument" => position.instrument_id = InstrumentId::from("FUT.OTHER"),
+            "fill" => fill.account_id = other,
+            "order" => status.add_order_reports(vec![OrderStatusReport::new(
+                other,
+                instrument,
+                fill.client_order_id,
+                fill.venue_order_id,
+                OrderSide::Buy.into(),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Canceled,
+                Quantity::from("10.0"),
+                Quantity::from("1.0"),
+                1.into(),
+                2.into(),
+                3.into(),
+                None,
+            )]),
+            "cached_owner" => {}
+            _ => unreachable!(),
+        }
+        status.add_position_reports(vec![position]);
+        status.add_fill_reports(vec![fill]);
+        let error = node
+            .reconcile_startup_mass_status(client_id, &status)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("outside execution source scope")
+                || error.to_string().contains("incomplete or foreign")
+        );
+        let cache = node.kernel.cache.borrow();
+        let held = cache.positions_open(None, Some(&instrument), None, Some(&account), None);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].quantity, Quantity::from("1.0"));
+        assert!(
+            cache
+                .positions_open(None, None, None, Some(&other), None)
+                .is_empty()
         );
     }
 
