@@ -7429,6 +7429,37 @@ mod tests {
             module.replay_book().unwrap().sequence,
             if mode == 0 { 4 } else { 5 }
         );
+        {
+            let mut portfolio = engine.kernel.portfolio.borrow_mut();
+            let expected = if mode == 0 {
+                Decimal::ONE
+            } else {
+                Decimal::from(2)
+            };
+            assert_eq!(portfolio.net_position(&instrument), expected);
+            assert_eq!(
+                portfolio
+                    .net_position_for_account(&instrument, Some(&account))
+                    .unwrap(),
+                expected
+            );
+            assert!(!portfolio.is_completely_net_flat());
+            assert!(
+                portfolio
+                    .net_exposure(&instrument, None, Some(&account), None)
+                    .is_none()
+            );
+            assert!(portfolio.total_pnl(&instrument).is_none());
+            assert!(portfolio.equity(&venue, Some(&account)).is_empty());
+            assert!(portfolio.build_snapshot(&account).is_none());
+            assert!(
+                portfolio
+                    .try_analyzer()
+                    .unwrap()
+                    .account_balances
+                    .is_empty()
+            );
+        }
         let cache = engine.kernel.cache.borrow();
         assert_eq!(
             cache
@@ -8221,7 +8252,12 @@ mod tests {
             assert_eq!(snapshot.equity_nanos, 2_009_660_000_000);
             assert_eq!(snapshot.available_cash_nanos, 1_194_660_000_000);
             assert_eq!(snapshot.exposures[0].settled_quantity, Decimal::ONE);
+            assert_eq!(
+                engine.kernel.portfolio.borrow().net_position(&instrument),
+                Decimal::ONE
+            );
             engine.reset().unwrap();
+            assert!(engine.kernel.portfolio.borrow().is_net_flat(&instrument));
             assert_eq!(module.projection().revision(), 0);
         }
     }

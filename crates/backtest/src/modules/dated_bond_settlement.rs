@@ -128,6 +128,7 @@ pub struct DatedBondSettlementModule {
     principals: Vec<ScheduledBondPrincipal>,
     schedule: Vec<(UnixNanos, Boundary)>,
     state: RefCell<State>,
+    portfolio: RefCell<Option<Portfolio>>,
 }
 
 fn native_money(value: ExactMoney) -> anyhow::Result<Money> {
@@ -217,6 +218,7 @@ impl DatedBondSettlementModule {
             coupons: Vec::new(),
             principals: Vec::new(),
             schedule,
+            portfolio: RefCell::new(None),
             state: RefCell::new(State {
                 next: 0,
                 projection,
@@ -647,6 +649,19 @@ impl DatedBondSettlementModule {
 }
 
 impl SimulationModule for DatedBondSettlementModule {
+    fn prepare_portfolio(
+        &self,
+        portfolio: &Portfolio,
+        _start: UnixNanos,
+        _end: UnixNanos,
+        _streaming: bool,
+    ) -> anyhow::Result<()> {
+        portfolio.register_bond_position_account(self.account)?;
+        portfolio.sync_mixed_positions(self.account, &self.state.borrow().projection)?;
+        *self.portfolio.borrow_mut() = Some(portfolio.clone_shallow());
+        Ok(())
+    }
+
     fn scheduled_deadlines(&self) -> Vec<UnixNanos> {
         let mut deadlines: Vec<_> = self.schedule.iter().map(|(at, _)| *at).collect();
         deadlines.dedup();
@@ -748,6 +763,14 @@ impl SimulationModule for DatedBondSettlementModule {
         }
         state.projection = next;
         state.next = cursor;
+        if let Some(portfolio) = self.portfolio.borrow().as_ref()
+            && let Err(e) = portfolio.sync_mixed_positions(self.account, &state.projection)
+        {
+            state.failed = true;
+            return Err(
+                e.context("bond position sync failed after acknowledgement; reset required")
+            );
+        }
         Ok(())
     }
 
@@ -771,6 +794,7 @@ impl SimulationModule for DatedBondSettlementModule {
             CashAuthority::Calculated,
             vec![self.opening],
         )?;
+        self.portfolio.borrow_mut().take();
         *self.state.borrow_mut() = State {
             next: 0,
             projection,
@@ -792,6 +816,7 @@ pub struct DynamicBondSettlementModule {
     book: TermsBook,
     clock: Rc<RefCell<dyn Clock>>,
     state: RefCell<DynamicState>,
+    portfolio: RefCell<Option<Portfolio>>,
     equity_sampling: Option<BondEquitySampling>,
     native_order_cache: RefCell<Option<Rc<RefCell<Cache>>>>,
     replay_depth: RefCell<Option<BondReplayDepth>>,
@@ -808,7 +833,6 @@ const UTC_DAY_NS: u64 = 86_400_000_000_000;
 const MAX_EQUITY_SAMPLES: usize = 10_000;
 
 struct BondEquitySampling {
-    portfolio: RefCell<Option<Portfolio>>,
     marks: BTreeMap<InstrumentId, Vec<BondMark>>,
     max_age_ns: u64,
     schedule: RefCell<BondSampleSchedule>,
@@ -863,7 +887,6 @@ impl BondEquitySampling {
         Ok(Self {
             marks: index,
             max_age_ns,
-            portfolio: RefCell::new(None),
             schedule: RefCell::new(BondSampleSchedule::default()),
         })
     }
@@ -998,6 +1021,7 @@ impl DynamicBondSettlementModule {
                 pending: None,
                 failed: false,
             }),
+            portfolio: RefCell::new(None),
             equity_sampling: None,
             native_order_cache: RefCell::new(None),
             replay_depth: RefCell::new(None),
@@ -1035,8 +1059,7 @@ impl DynamicBondSettlementModule {
     // Synchronize trade-date quantities before publishing order events. Cash
     // and title continue to move only on the settlement ledger.
     fn sync_positions(&self, state: &mut DynamicState) -> anyhow::Result<()> {
-        if let Some(sampling) = &self.equity_sampling
-            && let Some(portfolio) = sampling.portfolio.borrow().as_ref()
+        if let Some(portfolio) = self.portfolio.borrow().as_ref()
             && let Err(e) = portfolio.sync_mixed_positions(self.account, &state.projection)
         {
             state.failed = true;
@@ -1940,17 +1963,18 @@ impl SimulationModule for DynamicBondSettlementModule {
         end: UnixNanos,
         streaming: bool,
     ) -> anyhow::Result<()> {
-        let Some(sampling) = &self.equity_sampling else {
-            return Ok(());
-        };
-        anyhow::ensure!(
-            !streaming && self.state.borrow().projection.revision() == 0,
-            "automatic bond sampling requires a fresh non-streaming run"
-        );
-        sampling.prepare(start, end)?;
-        portfolio.register_bond_snapshot_account(self.account)?;
+        if let Some(sampling) = &self.equity_sampling {
+            anyhow::ensure!(
+                !streaming && self.state.borrow().projection.revision() == 0,
+                "automatic bond sampling requires a fresh non-streaming run"
+            );
+            sampling.prepare(start, end)?;
+            portfolio.register_bond_snapshot_account(self.account)?;
+        } else {
+            portfolio.register_bond_position_account(self.account)?;
+        }
         portfolio.sync_mixed_positions(self.account, &self.state.borrow().projection)?;
-        *sampling.portfolio.borrow_mut() = Some(portfolio.clone_shallow());
+        *self.portfolio.borrow_mut() = Some(portfolio.clone_shallow());
         Ok(())
     }
 
@@ -2146,8 +2170,8 @@ impl SimulationModule for DynamicBondSettlementModule {
             *depth = BondReplayDepth::new(depth.book().instrument_id);
         }
 
+        self.portfolio.borrow_mut().take();
         if let Some(sampling) = &self.equity_sampling {
-            sampling.portfolio.borrow_mut().take();
             *sampling.schedule.borrow_mut() = BondSampleSchedule::default();
         }
         Ok(())
@@ -2470,6 +2494,102 @@ mod tests {
             module.state.borrow().projection.balance(opening.currency),
             Some(2_155_000_000_000)
         );
+    }
+
+    #[rstest::rstest]
+    fn scheduled_bond_positions_follow_acknowledgements_through_redemption() {
+        use nautilus_common::clock::VirtualClock;
+
+        let (opening, terms, execution, coupon, principals) = lifecycle_fixture();
+        let id = execution.quote.instrument;
+        let account = AccountId::from("MOEX-001");
+        let module = DatedBondSettlementModule::new(
+            id.venue,
+            account,
+            "fixture".into(),
+            opening,
+            terms,
+            vec![execution],
+        )
+        .unwrap()
+        .with_lifecycle(vec![coupon], principals)
+        .unwrap();
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let portfolio = Portfolio::new(
+            clock.clone(),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        clock.borrow().set_time(1_u64.into());
+        module
+            .prepare_portfolio(&portfolio, 1_u64.into(), 12_u64.into(), false)
+            .unwrap();
+        assert!(portfolio.register_bond_snapshot_account(account).is_err());
+        assert!(portfolio.register_mixed_snapshot_account(account).is_err());
+        assert!(
+            portfolio
+                .register_futures_snapshot_account(account)
+                .is_err()
+        );
+
+        for at in [2_u64, 4, 6, 8, 10, 12] {
+            clock.borrow().set_time(at.into());
+            commit_boundary(&module, at);
+            let expected = if at == 12 {
+                Decimal::ZERO
+            } else {
+                Decimal::from(2)
+            };
+            assert_eq!(portfolio.net_position(&id), expected);
+            assert_eq!(
+                portfolio
+                    .net_position_for_account(&id, Some(&account))
+                    .unwrap(),
+                expected
+            );
+            assert_eq!(portfolio.is_completely_net_flat(), at == 12);
+            assert!(portfolio.net_exposure(&id, None, None, None).is_none());
+        }
+    }
+
+    #[rstest::rstest]
+    fn failed_bond_acknowledgement_never_publishes_staged_positions() {
+        use nautilus_common::clock::VirtualClock;
+
+        let (opening, terms, execution) = fixture();
+        let id = execution.quote.instrument;
+        let module = DatedBondSettlementModule::new(
+            id.venue,
+            AccountId::from("MOEX-001"),
+            "fixture".into(),
+            opening,
+            vec![terms],
+            vec![execution],
+        )
+        .unwrap();
+        let clock = VirtualClock::new();
+        clock.set_time(2_u64.into());
+        let portfolio = Portfolio::new(
+            Rc::new(RefCell::new(clock)),
+            Rc::new(RefCell::new(Cache::new(None, None))),
+            None,
+        );
+        module
+            .prepare_portfolio(&portfolio, 1_u64.into(), 4_u64.into(), false)
+            .unwrap();
+        {
+            let mut state = module.state.borrow_mut();
+            let (next, _, cursor) = module.stage(&state, 2_u64.into()).unwrap();
+            state.pending = Some((next, cursor));
+        }
+        assert!(portfolio.is_net_flat(&id));
+        assert!(
+            module
+                .acknowledge(&[AccountAdjustmentOutcome::Applied])
+                .is_err()
+        );
+        assert!(portfolio.is_net_flat(&id));
+        assert!(module.log_diagnostics().is_err());
     }
 
     #[rstest::rstest]

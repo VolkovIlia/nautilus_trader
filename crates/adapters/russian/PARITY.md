@@ -1736,10 +1736,15 @@ A tax debit remains an expense. The final analyzer balance reflects bond
 equity net of external transfers. The dynamic bond order interface still
 requires a separate funding source.
 
-With automatic equity sampling, the dynamic bond module updates
-`net_position` before order notifications. Pending executions count
-toward trade-date quantity. Settlement transfers title without counting
-the same execution twice.
+Both scheduled and dynamic bond modules publish trade-date quantities
+through `net_position` even when equity sampling is disabled. The dynamic
+module updates quantities before order notifications. Settlement transfers
+title without counting the same execution twice. A rejected wallet
+acknowledgement leaves quantities at the last committed revision.
+
+Without valuation samples the portfolio withholds exposure, equity and
+PnL for the isolated account and excludes its cash flows from performance
+statistics. Enable equity sampling to include that account in the analysis.
 
 At a current isolated bond sample, the standard portfolio queries use
 the same RUB valuation as the equity curve. `mark_values` and

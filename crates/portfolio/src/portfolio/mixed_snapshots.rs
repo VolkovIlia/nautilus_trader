@@ -256,7 +256,7 @@ impl Portfolio {
             return Ok(());
         }
         anyhow::ensure!(
-            !state.bond_snapshot_accounts.contains(&id)
+            !state.owns_bond_positions(id)
                 && !state.futures_snapshot_accounts.contains(&id)
                 && !state.portfolio_snapshots.contains_key(&id)
                 && !state.equity_curve_accounts.contains(&id)
@@ -497,6 +497,7 @@ impl Portfolio {
             .mixed_snapshot_accounts
             .iter()
             .chain(&state.bond_snapshot_accounts)
+            .chain(&state.unvalued_bond_accounts)
             .filter(|id| id.get_issuer() == venue && account.is_none_or(|filter| filter == *id))
             .copied()
             .collect();
@@ -511,6 +512,7 @@ impl Portfolio {
             .mixed_snapshot_accounts
             .iter()
             .chain(&state.bond_snapshot_accounts)
+            .chain(&state.unvalued_bond_accounts)
             .filter(|id| account.is_none_or(|filter| filter == *id))
             .map(AccountId::get_issuer)
             .collect();

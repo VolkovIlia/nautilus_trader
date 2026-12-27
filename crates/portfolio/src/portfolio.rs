@@ -103,6 +103,7 @@ struct PortfolioState {
     equity_curve_accounts: AHashSet<AccountId>,
     equity_curve_finalized: bool,
     portfolio_snapshots: AHashMap<AccountId, VecDeque<PortfolioSnapshot>>,
+    unvalued_bond_accounts: AHashSet<AccountId>,
     bond_snapshot_accounts: AHashSet<AccountId>,
     mixed_snapshot_accounts: AHashSet<AccountId>,
     mixed_net_transfers: AHashMap<AccountId, i128>,
@@ -373,6 +374,7 @@ impl PortfolioState {
             equity_curve_accounts: AHashSet::new(),
             equity_curve_finalized: false,
             portfolio_snapshots: AHashMap::new(),
+            unvalued_bond_accounts: AHashSet::new(),
             bond_snapshot_accounts: AHashSet::new(),
             mixed_snapshot_accounts: AHashSet::new(),
             mixed_net_transfers: AHashMap::new(),
@@ -395,6 +397,7 @@ impl PortfolioState {
         self.net_positions.clear();
         self.mixed_position_owners.clear();
         self.mixed_position_revisions.clear();
+        self.unvalued_bond_accounts.clear();
         self.calculated_transfers.clear();
         self.mixed_net_transfers.clear();
         self.dated_transfers.clear();
@@ -432,6 +435,11 @@ impl PortfolioState {
         self.analyzer.reset();
         self.initialized = false;
         log::debug!("READY");
+    }
+
+    fn owns_bond_positions(&self, account: AccountId) -> bool {
+        self.bond_snapshot_accounts.contains(&account)
+            || self.unvalued_bond_accounts.contains(&account)
     }
 
     fn current_dated_snapshot(
@@ -669,8 +677,42 @@ impl Portfolio {
         if state.bond_snapshot_accounts.contains(&account_id) {
             return Ok(());
         }
+        Self::check_bond_registration(&state, account_id)?;
+        state.bond_snapshot_accounts.insert(account_id);
+        Ok(())
+    }
+
+    /// Register an isolated simulated bond ledger without scheduled marks.
+    /// The ledger supplies quantities. No cash-only equity samples are emitted.
+    ///
+    /// # Errors
+    /// Returns an error if another owner or equity sampling already exists.
+    pub fn register_bond_position_account(&self, account_id: AccountId) -> anyhow::Result<()> {
+        let cache = self.cache.borrow();
         anyhow::ensure!(
-            !state.futures_snapshot_accounts.contains(&account_id)
+            cache.account_ref(&account_id).is_none_or(|account| {
+                account.is_cash_account() && account.calculated_account_state()
+            }) && cache
+                .positions(None, None, None, Some(&account_id), None)
+                .is_empty()
+                && cache
+                    .orders(None, None, None, Some(&account_id), None)
+                    .is_empty(),
+            "bond position tracking requires an isolated simulated cash account"
+        );
+        let mut state = self.inner.borrow_mut();
+        Self::check_bond_registration(&state, account_id)?;
+        state.unvalued_bond_accounts.insert(account_id);
+        Ok(())
+    }
+
+    fn check_bond_registration(
+        state: &PortfolioState,
+        account_id: AccountId,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !state.owns_bond_positions(account_id)
+                && !state.futures_snapshot_accounts.contains(&account_id)
                 && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
@@ -681,7 +723,6 @@ impl Portfolio {
                 && !state.equity_curve_finalized,
             "register bond account before generic equity sampling starts"
         );
-        state.bond_snapshot_accounts.insert(account_id);
         Ok(())
     }
 
@@ -697,7 +738,7 @@ impl Portfolio {
             return Ok(());
         }
         anyhow::ensure!(
-            !state.bond_snapshot_accounts.contains(&account_id)
+            !state.owns_bond_positions(account_id)
                 && !state.mixed_snapshot_accounts.contains(&account_id)
                 && !state.portfolio_snapshots.contains_key(&account_id)
                 && !state.equity_curve_accounts.contains(&account_id)
@@ -1979,7 +2020,7 @@ impl Portfolio {
     ) -> Option<(Money, Money)> {
         let now = self.clock.borrow().timestamp_ns();
         let state = self.inner.borrow();
-        let (currency, clean, accrued) = if state.bond_snapshot_accounts.contains(&account_id)
+        let (currency, clean, accrued) = if state.owns_bond_positions(account_id)
             || state.mixed_snapshot_accounts.contains(&account_id)
         {
             let snapshot = state.current_dated_snapshot(account_id, now)?;
@@ -2202,7 +2243,7 @@ impl Portfolio {
         // Never substitute a wallet-only sample for a registered bond account.
         let has_dated_snapshot = {
             let state = self.inner.borrow();
-            state.bond_snapshot_accounts.contains(&account_id)
+            state.owns_bond_positions(account_id)
                 || state.futures_snapshot_accounts.contains(&account_id)
                 || state.mixed_snapshot_accounts.contains(&account_id)
         };
@@ -3237,7 +3278,7 @@ impl Portfolio {
         let mut state = self.inner.borrow_mut();
         anyhow::ensure!(
             (state.mixed_snapshot_accounts.contains(&account)
-                || (state.bond_snapshot_accounts.contains(&account)
+                || (state.owns_bond_positions(account)
                     && projection.is_single_currency_bond_book(Currency::RUB())))
                 && state.mixed_position_revisions.get(&account).is_none_or(
                     |(dataset, revision)| {
@@ -3938,7 +3979,7 @@ impl Portfolio {
                 && !state.futures_snapshot_accounts.contains(&account_id)
                 && account.balance(Some(amount.currency)).is_some()
                 && !state.mixed_snapshot_accounts.contains(&account_id)
-                && !state.bond_snapshot_accounts.contains(&account_id)
+                && !state.owns_bond_positions(account_id)
                 && !event_id.trim().is_empty()
                 && event_id.len() <= 512
                 && !amount.is_zero()
@@ -4063,7 +4104,12 @@ impl Portfolio {
         ) -> Result<PortfolioAnalyzer, E>,
     ) -> Result<PortfolioAnalyzer, E> {
         let cache = self.cache.borrow();
-        let accounts = cache.accounts_all_owned();
+        let mut accounts = cache.accounts_all_owned();
+        // An unmarked bond purchase is a cash outflow, not a trading loss.
+        // Leave the entire account out of performance statistics.
+        let state = self.inner.borrow();
+        accounts.retain(|account| !state.unvalued_bond_accounts.contains(&account.id()));
+        drop(state);
         let positions: Vec<Position> = cache
             .positions(None, None, None, None, None)
             .into_iter()
@@ -5514,7 +5560,13 @@ fn update_order(
 ) {
     if event.account_id().is_some_and(|account| {
         let state = inner.borrow();
-        state.dated_futures_observation_accounts.get(&account) == Some(&event.instrument_id())
+        state.owns_bond_positions(account)
+            && cache
+                .borrow()
+                .instrument(&event.instrument_id())
+                .is_some_and(|i| i.instrument_class() == InstrumentClass::Bond)
+            || state.dated_futures_observation_accounts.get(&account)
+                == Some(&event.instrument_id())
             || state
                 .dated_mixed_observation_accounts
                 .get(&account)
@@ -6736,7 +6788,7 @@ fn register_equity_curve_account(
 ) {
     if !config.equity_curve || {
         let state = inner.borrow();
-        state.bond_snapshot_accounts.contains(&account_id)
+        state.owns_bond_positions(account_id)
             || state.futures_snapshot_accounts.contains(&account_id)
             || state.mixed_snapshot_accounts.contains(&account_id)
     } {
@@ -6933,7 +6985,7 @@ fn emit_snapshot(
 ) {
     let has_dated_snapshot = {
         let state = inner.borrow();
-        state.bond_snapshot_accounts.contains(&account_id)
+        state.owns_bond_positions(account_id)
             || state.futures_snapshot_accounts.contains(&account_id)
             || state.mixed_snapshot_accounts.contains(&account_id)
     };

@@ -5034,7 +5034,7 @@ def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> N
         node.dispose()
 
 
-def _observation_bond() -> Bond:
+def _bond_with_terms() -> tuple[Bond, list[dict]]:
     row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
         "ticker": "SU26238RMFS4",
         "isin": "RU000A1038V6",
@@ -5048,7 +5048,147 @@ def _observation_bond() -> Bond:
     provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
     item = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 101)
     assert isinstance(item, Bond)
-    return item
+    return item, json.loads(provider.bond_terms_json)
+
+
+def _observation_bond() -> Bond:
+    return _bond_with_terms()[0]
+
+
+@pytest.mark.parametrize("use_node", [False, True])
+def test_bond_partial_fills_update_strategy_positions_before_settlement(use_node: bool) -> None:
+    """
+    Expose each fill immediately and preserve the quantity across both settlements.
+    """
+    bond, terms = _bond_with_terms()
+    key = str(bond.id)
+
+    policy = {
+        "instrument": key,
+        "at": 101,
+        "source_sha256": "b" * 64,
+        "fee_per_unit": {"currency": "RUB", "amount_nanos": 100_000_000},
+        "max_age_ns": 30,
+    }
+
+    actions = [{"enable_auto_match": policy}]
+
+    for at, side, price in [(102, OrderSide.SELL, "65.00"), (109, OrderSide.BUY, "66.00")]:
+        evidence = {
+            "instrument": key,
+            "terms_id": terms[0]["id"],
+            "trade_at": at,
+            "settlement_at": at + 6,
+            "available_at": at,
+            "accrual_source_sha256": "c" * 64,
+            "accrued_per_bond": "3",
+        }
+
+        actions.append(
+            {"bond_settlement_window": {"evidence": evidence, "end_exclusive": at + 5}},
+        )
+
+        for ts in (at + 2, at + 3):
+            order = BookOrder(side, Price.from_str(price), Quantity.from_int(10), ts)
+            delta = OrderBookDelta(bond.id, BookAction.ADD, order, 0, ts, ts, ts)
+            actions.append({"market_delta": delta.to_dict()})
+
+    replay = {
+        "schema": "nautilus-mixed-strategy-replay/v1",
+        "strategy_id": "BONDS-001",
+        "instruments": [{"instrument": key, "treatment": "bond"}],
+        "historical": {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "partial-bonds",
+            "opening_cash_nanos": "20000000000000",
+            "terms": terms,
+            "actions": actions,
+            "samples": [{"at": at, "marks": []} for at in (101, 120)],
+            "max_mark_age_ns": 0,
+        },
+    }
+
+    observed = []
+
+    class BondTrader(Strategy):
+        def on_start(self) -> None:
+            for at in (103, 106, 109, 110, 113, 116):
+                self.clock.set_time_alert_ns(str(at), at)
+
+        def capture(self) -> None:
+            observed.append(
+                (
+                    self.clock.timestamp_ns(),
+                    self.portfolio.net_position(bond.id),
+                    self.portfolio.net_position(bond.id, AccountId("MOEX-001")),
+                ),
+            )
+
+        def on_time_event(self, _event) -> None:
+            now = self.clock.timestamp_ns()
+            if now not in (103, 110):
+                self.capture()
+                return
+
+            self.submit_order(
+                self.order_factory.limit(
+                    bond.id,
+                    OrderSide.BUY if now == 103 else OrderSide.SELL,
+                    Quantity.from_int(20),
+                    Price.from_str("65.00" if now == 103 else "66.00"),
+                    time_in_force=TimeInForce.GTD,
+                    expire_time=now + 3,
+                ),
+            )
+
+        def on_order_filled(self, _event) -> None:
+            self.capture()
+
+    strategy = BondTrader(StrategyConfig(strategy_id=StrategyId("BONDS-001")))
+    wire = json.dumps(replay)
+
+    if use_node:
+        config = BacktestRunConfig(
+            venues=[],
+            data=[],
+            start=100,
+            end=120,
+            raise_exception=True,
+            mixed_strategy=(wire, [bond]),
+        )
+
+        node = BacktestNode([config])
+        try:
+            node.build()
+            node.add_strategy(config.id, strategy)
+            (result,) = node.run()
+            report = json.loads(result.summary["mixed_run_reports_json"])["accounts"][0]
+        finally:
+            node.dispose()
+    else:
+        engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+        try:
+            engine.add_mixed_strategy_replay_json(wire, [bond])
+            engine.add_strategy(strategy)
+            engine.run(start=100, end=120)
+            report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        finally:
+            engine.dispose()
+
+    assert observed == [
+        (104, 10, 10),
+        (105, 20, 20),
+        (106, 20, 20),
+        (109, 20, 20),
+        (111, 10, 10),
+        (112, 0, 0),
+        (113, 0, 0),
+        (116, 0, 0),
+    ]
+    assert report["complete"]
+    # One percentage point on 20 bonds at RUB 1,000 par, less RUB 4 in fees.
+    assert int(report["performance"]["pnl_nanos"]) == 196_000_000_000
 
 
 def _bond_observation_engine(item: Bond) -> BacktestEngine:
