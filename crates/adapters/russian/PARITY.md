@@ -2324,6 +2324,11 @@ interest and dated terms again. The replacement request carries points.
 Production recovery requests currency and requires an exact clean RUB
 price per security. A mismatched price leaves the replacement unresolved.
 
+For broker-reported bonds, RiskEngine checks reservations against the cached
+order side and the requested quantity. A purchase must cover at least the
+clean amount plus accrued interest. A sale must reserve the exact number of
+securities. Replacements use the revised quantity for this check.
+
 For RUB bonds the sandbox client checks each DAY, IOC or FOK limit,
 including each list member and each DAY replacement, against
 `GetSandboxOrderPrice` before recording a dispatch intent. The estimate

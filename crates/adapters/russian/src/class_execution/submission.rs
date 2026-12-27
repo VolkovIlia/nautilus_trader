@@ -3356,6 +3356,47 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::missing_principal(OrderSide::Buy, false)]
+    #[case::missing_title(OrderSide::Sell, false)]
+    #[case::wrong_quantity(OrderSide::Buy, true)]
+    fn reported_bond_risk_rejects_understated_reservations(
+        #[case] side: OrderSide,
+        #[case] wrong_quantity: bool,
+    ) {
+        use nautilus_portfolio::portfolio::Portfolio;
+        use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
+
+        let (_dir, adapter, cache, list, _) = fixture(true, side, Money::from("5000 RUB"));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(12.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+        let mut risk = RiskEngine::new(RiskEngineConfig::default(), portfolio, clock, cache);
+        let mut command = adapter.list_commands(&list).unwrap().remove(0);
+        if wrong_quantity {
+            command.order_init.quantity = Quantity::from(1);
+        }
+        let mut economics = adapter.reported_bond_order_economics(&command).unwrap();
+
+        if !wrong_quantity {
+            if side == OrderSide::Buy {
+                economics.cash_required.amount_nanos =
+                    economics.consideration.dirty().unwrap().amount_nanos - 1;
+            } else {
+                economics.title_required = Decimal::ZERO;
+            }
+        }
+        let error = risk
+            .submit_reported_bond(&command, adapter.id, adapter.account, economics)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("reported bond reservation disagrees")
+        );
+    }
+
+    #[rstest::rstest]
     #[case("4010.00 RUB", 2004, false)]
     #[case("4010.01 RUB", 2003, false)]
     #[case("4010.01 RUB", 2004, true)]

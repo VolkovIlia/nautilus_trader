@@ -975,7 +975,11 @@ impl RiskEngine {
             command.instrument_id,
             client_id,
             account_id,
-            &[(command.client_order_id, economics)],
+            &[(
+                command.client_order_id,
+                command.order_init.quantity.as_decimal(),
+                economics,
+            )],
             false,
         )?;
         anyhow::ensure!(
@@ -1068,7 +1072,12 @@ impl RiskEngine {
             amounts.len() == list.len(),
             "incomplete bond list valuation"
         );
-        let orders: Vec<_> = list.client_order_ids.iter().copied().zip(amounts).collect();
+        let orders: Vec<_> = command
+            .order_inits
+            .iter()
+            .zip(amounts)
+            .map(|(init, amount)| (init.client_order_id, init.quantity.as_decimal(), amount))
+            .collect();
         self.check_reported_bonds(
             command.instrument_id,
             route.client,
@@ -1083,12 +1092,35 @@ impl RiskEngine {
         Ok(())
     }
 
+    fn check_bond_reservation(
+        order: &OrderAny,
+        quantity: Decimal,
+        economics: BondOrderEconomics,
+        dirty: ExactMoney,
+        replacing: bool,
+    ) -> anyhow::Result<()> {
+        let covered = match order.order_side() {
+            OrderSide::Buy => {
+                economics.title_required.is_zero()
+                    && economics.cash_required.amount_nanos >= dirty.amount_nanos
+            }
+            OrderSide::Sell => economics.title_required == quantity,
+        };
+        anyhow::ensure!(
+            covered
+                && quantity > Decimal::ZERO
+                && (replacing || quantity == order.quantity().as_decimal()),
+            "reported bond reservation disagrees with order side or quantity"
+        );
+        Ok(())
+    }
+
     fn check_reported_bonds(
         &self,
         instrument_id: InstrumentId,
         client_id: ClientId,
         account_id: AccountId,
-        orders: &[(ClientOrderId, BondOrderEconomics)],
+        orders: &[(ClientOrderId, Decimal, BondOrderEconomics)],
         replacing: bool,
     ) -> anyhow::Result<()> {
         let cache = self.cache.borrow();
@@ -1103,7 +1135,7 @@ impl RiskEngine {
             matches!(&*account, AccountAny::Cash(cash) if !cash.allow_borrowing && !cash.calculate_account_state),
             "reported bond requires a broker-owned cash wallet"
         );
-        let (first_id, first) = orders
+        let (first_id, _, first) = orders
             .first()
             .ok_or_else(|| anyhow::anyhow!("empty bond order group"))?;
         let currency = first.consideration.dirty()?.currency;
@@ -1141,7 +1173,10 @@ impl RiskEngine {
         for peer in working {
             if peer.instrument_id() == instrument_id
                 && peer.is_sell()
-                && !(replacing && orders.iter().any(|(id, _)| peer.client_order_id() == *id))
+                && !(replacing
+                    && orders
+                        .iter()
+                        .any(|(id, _, _)| peer.client_order_id() == *id))
             {
                 title = title
                     .checked_sub(peer.leaves_qty().as_decimal())
@@ -1149,11 +1184,12 @@ impl RiskEngine {
             }
         }
 
-        for (id, economics) in orders {
+        for (id, quantity, economics) in orders {
             let value = economics.consideration.dirty()?;
             anyhow::ensure!(
                 value.currency == currency
-                    && value.amount_nanos > 0
+                    && economics.consideration.clean.amount_nanos > 0
+                    && economics.consideration.accrued.amount_nanos >= 0
                     && economics.cash_required.amount_nanos >= 0
                     && economics.title_required >= Decimal::ZERO,
                 "invalid reported bond consideration"
@@ -1175,6 +1211,7 @@ impl RiskEngine {
                         .is_none_or(|account| account == account_id),
                 "reported bond order ownership mismatch"
             );
+            Self::check_bond_reservation(&order, *quantity, *economics, value, replacing)?;
             // The broker replaces one limit at a time. A later sale keeps
             // its original block until its own replacement is confirmed.
             let mut reserved = *economics;
@@ -1282,7 +1319,11 @@ impl RiskEngine {
                     "reported bond batch requires independent price changes or quantity reductions"
                 );
             }
-            orders.push((command.client_order_id, (route.economics)(command, &order)?));
+            orders.push((
+                command.client_order_id,
+                quantity.as_decimal(),
+                (route.economics)(command, &order)?,
+            ));
         }
         self.check_reported_bonds(
             first.instrument_id,
