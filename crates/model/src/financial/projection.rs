@@ -244,6 +244,12 @@ pub enum FinancialAction {
         quantity: Decimal,
         fee_bound: ExactMoney,
     },
+    /// Apply a published index fixing to settled bond positions without posting cash.
+    BondIndexation {
+        instrument: InstrumentId,
+        previous_terms_id: String,
+        terms_id: String,
+    },
 }
 
 /// A correction of retained actual trade cost, not a new order or fill.
@@ -2255,6 +2261,95 @@ impl FinancialProjection {
                 ));
                 effects(effect)
             }
+            FinancialAction::BondIndexation {
+                instrument,
+                previous_terms_id,
+                terms_id,
+            } => {
+                let at = event.effective_at;
+                let old = book
+                    .get(previous_terms_id)
+                    .context("missing indexation predecessor")?;
+                let new = book.resolve(*instrument, at, at)?;
+                anyhow::ensure!(
+                    self.authority == CashAuthority::Calculated
+                        && at == event.available_at
+                        && old.instrument == *instrument
+                        && old.effective_to == Some(at)
+                        && old.available_at == new.available_at
+                        && old.available_at <= old.effective_from
+                        && old.supersedes.is_none()
+                        && new.supersedes.is_none()
+                        && new.effective_from == at
+                        && new.effective_to.is_some()
+                        && new.id == *terms_id
+                        && old.source_sha256 == event.source_sha256
+                        && new.source_sha256 == event.source_sha256,
+                    "invalid indexation source or boundary"
+                );
+                let mut expected = old.money;
+                let (
+                    QuoteConvention::CleanPercent {
+                        nominal: before,
+                        nominal_currency,
+                        nominal_fx: None,
+                    },
+                    QuoteConvention::CleanPercent { nominal: after, .. },
+                ) = (&mut expected.quotation, new.money.quotation)
+                else {
+                    anyhow::bail!("indexation requires domestic bond terms");
+                };
+                anyhow::ensure!(
+                    *nominal_currency == old.money.currency
+                        && *before > Decimal::ZERO
+                        && after > Decimal::ZERO,
+                    "invalid indexed nominal"
+                );
+                *before = after;
+                anyhow::ensure!(
+                    expected == new.money,
+                    "indexation changed other bond economics"
+                );
+                anyhow::ensure!(
+                    !self
+                        .bond_orders
+                        .values()
+                        .any(|o| o.bond.id() == *instrument)
+                        && !self
+                            .pending_bonds
+                            .values()
+                            .any(|f| f.quote.instrument == *instrument)
+                        && !self.buybacks.values().any(|(id, ..)| id == instrument),
+                    "indexation requires settled title and canceled bond orders"
+                );
+                let history = book.require_coverage(*instrument, old.effective_from, at, at)?;
+                anyhow::ensure!(
+                    history.len() == 1 && history[0].id == old.id,
+                    "ambiguous indexation predecessor"
+                );
+
+                for (id, prior) in &self.positions {
+                    if prior.state.instrument() != *instrument || prior.state.quantity().is_zero() {
+                        continue;
+                    }
+                    anyhow::ensure!(
+                        prior.terms_id == *previous_terms_id,
+                        "indexation position predecessor mismatch"
+                    );
+                    replacements.push((
+                        id.clone(),
+                        PositionRecord {
+                            state: prior.state.indexed_bond(new.money, at)?,
+                            terms_id: terms_id.clone(),
+                        },
+                    ));
+                }
+                anyhow::ensure!(
+                    !replacements.is_empty(),
+                    "indexation requires settled positions"
+                );
+                Vec::new()
+            }
             FinancialAction::Principal {
                 position_id,
                 instrument,
@@ -3023,6 +3118,7 @@ impl FinancialProjection {
             FinancialAction::Clearing { .. }
             | FinancialAction::PayPremium { .. }
             | FinancialAction::StockSplit { .. }
+            | FinancialAction::BondIndexation { .. }
             | FinancialAction::CancelBondOrder { .. }
             | FinancialAction::ExpireBondOrder { .. } => true,
             FinancialAction::Principal { paid, .. } => paid.amount_nanos >= 0,
@@ -4127,6 +4223,103 @@ mod tests {
         );
         assert_eq!(restored.balance(rub()), Some(1_193_660_000_000));
         assert_eq!(restored.reserved_bond_cash(rub()).unwrap(), 0);
+    }
+
+    #[rstest::rstest]
+    fn bond_indexation_preserves_cost_basis_and_requires_an_explicit_fixing() {
+        let term = |name: &str, start: u64, nominal: i64| {
+            let mut t = book().get("t").unwrap().clone();
+            t.id = name.into();
+            t.effective_from = start.into();
+            t.effective_to = Some((start + 5).into());
+            t.money.quotation = QuoteConvention::CleanPercent {
+                nominal: Decimal::from(nominal),
+                nominal_currency: rub(),
+                nominal_fx: None,
+            };
+            t
+        };
+        let prior = term("prior", 1, 1000);
+        let after = term("indexed", 6, 995);
+        let terms = TermsBook::new(vec![prior.clone(), after.clone()]).unwrap();
+        let mut projection = FinancialProjection::new(
+            scope(),
+            CashAuthority::Calculated,
+            vec![money(rub(), 10_000_000_000_000)],
+        )
+        .unwrap();
+        let fill = |seq: u64, at: u64, name: &str, quantity: i64| FinancialEvent {
+            event_id: format!("trade-{seq}"),
+            sequence: seq,
+            expected_revision: seq - 1,
+            effective_at: at.into(),
+            available_at: at.into(),
+            action: FinancialAction::SettledBondFill {
+                position_id: "position".into(),
+                trade_id: format!("fill-{seq}"),
+                quote: super::super::PublishedBondQuote {
+                    instrument: id(),
+                    terms_id: name.into(),
+                    trade_at: (at - 1).into(),
+                    settlement_at: at.into(),
+                    available_at: (at - 1).into(),
+                    accrual_source_sha256: "c".repeat(64),
+                    clean_percent: Decimal::ONE_HUNDRED,
+                    accrued_per_bond: Decimal::ONE,
+                },
+                delta: Decimal::from(quantity),
+                commission: money(rub(), 0),
+            },
+            ..event(rub())
+        };
+        projection.apply(&terms, fill(1, 3, "prior", 2)).unwrap();
+        let transition = FinancialEvent {
+            event_id: "fixing".into(),
+            sequence: 2,
+            expected_revision: 1,
+            source_sha256: after.source_sha256.clone(),
+            effective_at: 6_u64.into(),
+            available_at: 6_u64.into(),
+            action: FinancialAction::BondIndexation {
+                instrument: id(),
+                previous_terms_id: "prior".into(),
+                terms_id: "indexed".into(),
+            },
+            ..event(rub())
+        };
+        let balance = projection.balance(rub());
+        assert!(projection.apply(&terms, fill(2, 8, "indexed", -2)).is_err());
+        let mut wrong = transition.clone();
+        wrong.source_sha256 = "b".repeat(64);
+        assert!(projection.apply(&terms, wrong).is_err());
+
+        for mutation in 0..4 {
+            let mut changed = after.clone();
+            match mutation {
+                0 => changed.money.lot_size = Decimal::TEN,
+                1 => changed.supersedes = Some(prior.id.clone()),
+                2 => changed.available_at = 7_u64.into(),
+                _ => changed.effective_to = None,
+            }
+            let bad = TermsBook::new(vec![prior.clone(), changed]).unwrap();
+            assert!(projection.apply(&bad, transition.clone()).is_err());
+        }
+        assert_eq!(projection.revision(), 1);
+        let receipt = projection.apply(&terms, transition.clone()).unwrap();
+        assert!(receipt.calculated_effects.is_empty());
+        assert_eq!(projection.apply(&terms, transition).unwrap(), receipt);
+        assert_eq!(projection.balance(rub()), balance);
+        let held = projection.position("position").unwrap();
+        assert_eq!(held.quantity(), Decimal::from(2));
+        assert_eq!(held.clean_basis(), 2_000_000_000_000);
+        assert_eq!(held.accrued_basis(), 2_000_000_000);
+        assert_eq!(held.realized(rub()), 0);
+        projection.apply(&terms, fill(3, 8, "indexed", -2)).unwrap();
+        assert_eq!(projection.balance(rub()), Some(9_990_000_000_000));
+        assert_eq!(
+            projection.position("position").unwrap().realized(rub()),
+            -10_000_000_000
+        );
     }
 
     #[rstest::rstest]

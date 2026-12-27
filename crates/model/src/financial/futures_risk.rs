@@ -1481,6 +1481,20 @@ impl FuturesOrderReservations {
                 );
                 false
             }
+            FinancialAction::BondIndexation { instrument, .. } => {
+                anyhow::ensure!(
+                    !self
+                        .open
+                        .values()
+                        .any(|order| order.instrument == *instrument)
+                        && !self
+                            .cash_open
+                            .values()
+                            .any(|order| order.instrument == *instrument),
+                    "cancel instrument orders before bond indexation"
+                );
+                true
+            }
             FinancialAction::ReserveBondBuyback { instrument, .. } => {
                 anyhow::ensure!(
                     !self.open.values().any(|o| o.instrument == *instrument)

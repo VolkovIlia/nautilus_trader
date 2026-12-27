@@ -12,7 +12,12 @@ use url::Url;
 use super::{BASE, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number, digest};
 use crate::common::segment;
 
-const COLUMNS: [&str; 12] = [
+const ISS_INDEXED_NOMINAL: &str = "\u{418}\u{43d}\u{434}\u{435}\u{43a}\u{441}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{43d}\u{44b}\u{439}";
+const ISS_FIXED_NOMINAL: &str =
+    "\u{424}\u{438}\u{43a}\u{441}\u{438}\u{440}\u{43e}\u{432}\u{430}\u{43d}\u{43d}\u{44b}\u{439}";
+
+const LEGACY_WIDTH: usize = 12;
+const COLUMNS: [&str; 14] = [
     "SECID",
     "BOARDID",
     "ISIN",
@@ -25,6 +30,8 @@ const COLUMNS: [&str; 12] = [
     "ACCRUEDINT",
     "SETTLEDATE",
     "CURRENCYID",
+    "FACEVALUEONSETTLEDATE",
+    "FACEVALUE_TYPE",
 ];
 
 #[derive(Deserialize)]
@@ -43,6 +50,10 @@ pub struct BondListing {
     pub tick: Decimal,
     pub nominal: Decimal,
     pub nominal_currency: Currency,
+    /// Separate from the displayed face value. Absent for legacy or incomplete responses.
+    pub settlement_nominal: Option<Decimal>,
+    /// Unspecified for archived boards without a face value type.
+    pub indexed: Option<bool>,
     pub accrued: Decimal,
     pub settlement: Date,
     pub currency: Currency,
@@ -82,7 +93,8 @@ impl IssBondBoard {
         );
         let table = serde_json::from_slice::<Response>(bytes)?.securities;
         anyhow::ensure!(
-            table.columns == COLUMNS && !table.data.is_empty(),
+            (table.columns == COLUMNS || table.columns == COLUMNS[..LEGACY_WIDTH])
+                && !table.data.is_empty(),
             "invalid ISS bond board"
         );
         let mut listings = Vec::new();
@@ -90,7 +102,10 @@ impl IssBondBoard {
         let mut isins = HashSet::new();
 
         for row in &table.data {
-            anyhow::ensure!(row.len() == COLUMNS.len(), "invalid ISS bond row width");
+            anyhow::ensure!(
+                row.len() == table.columns.len(),
+                "invalid ISS bond row width"
+            );
             let field = |i: usize| row[i].as_str().context("missing ISS bond field");
             let ticker = field(0)?;
             let isin = field(2)?;
@@ -113,12 +128,27 @@ impl IssBondBoard {
             let lot = row[4].as_u64().context("invalid ISS bond lot")?;
             let tick = exact_number(&row[5])?;
             let nominal = exact_number(&row[7])?;
+            let settlement_nominal = row
+                .get(12)
+                .filter(|v| !v.is_null())
+                .map(exact_number)
+                .transpose()?;
+            let indexed = if row.len() == LEGACY_WIDTH {
+                None
+            } else {
+                Some(match field(13)? {
+                    ISS_INDEXED_NOMINAL => true,
+                    ISS_FIXED_NOMINAL => false,
+                    _ => anyhow::bail!("unknown ISS nominal type"),
+                })
+            };
             let accrued = exact_number(&row[9])?;
             let settlement = field(10)?.parse::<Date>()?;
             anyhow::ensure!(
                 lot > 0
                     && tick > Decimal::ZERO
                     && nominal > Decimal::ZERO
+                    && settlement_nominal.is_none_or(|value| value >= Decimal::ZERO)
                     && accrued >= Decimal::ZERO
                     && settlement.to_string() == field(10)?,
                 "invalid ISS bond terms"
@@ -131,6 +161,8 @@ impl IssBondBoard {
                 lot,
                 tick,
                 nominal,
+                settlement_nominal,
+                indexed,
                 nominal_currency: currency(field(8)?)?,
                 accrued,
                 settlement,
@@ -193,5 +225,115 @@ impl MoexIssClient {
             get_atomic_clock_realtime().get_time_ns(),
             board,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nautilus_model::financial::{QuantityUnit, QuoteConvention, TermsBook};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn parse(row: &Value, received: u64) -> anyhow::Result<IssBondBoard> {
+        let data = json!({"securities":{"columns":COLUMNS,"data":[row]}});
+        IssBondBoard::from_response(&serde_json::to_vec(&data)?, received.into(), "TQOB")
+    }
+
+    fn indexed() -> Value {
+        json!([
+            "SU52002RMFS1",
+            "TQOB",
+            "RU000A0ZYZ26",
+            "3",
+            1,
+            0.001,
+            "A",
+            1786.33,
+            "SUR",
+            17.87,
+            "1970-01-02",
+            "SUR",
+            1786.54,
+            ISS_INDEXED_NOMINAL
+        ])
+    }
+
+    #[rstest::rstest]
+    fn indexed_principal_is_bounded_by_receipt_and_moscow_settlement_day() {
+        let mut row = indexed();
+        let boundary = 75_600_000_000_000_u64;
+        let end = boundary + 86_400_000_000_000;
+
+        for after in [178_654, 178_633, 178_612] {
+            row[12] = serde_json::from_str(&Decimal::new(after, 2).to_string()).unwrap();
+            let board = parse(&row, 100).unwrap();
+            let listing = &board.listings()[0];
+            assert_eq!(listing.nominal, Decimal::new(178_633, 2));
+            assert_eq!(listing.settlement_nominal, Some(Decimal::new(after, 2)));
+            let id = listing.id;
+            let terms = board.indexed_terms(id).unwrap();
+            assert_eq!(terms.len(), 2);
+            assert!(terms.iter().all(|t| t.supersedes.is_none()));
+            let book = TermsBook::new(terms).unwrap();
+            let at = UnixNanos::from(100_u64);
+            assert!(book.resolve(id, 99_u64.into(), at).is_err());
+            assert!(book.resolve(id, boundary.into(), 99_u64.into()).is_err());
+            for (time, expected) in [(boundary - 1, 178_633), (boundary, after), (end - 1, after)] {
+                let t = book.resolve(id, time.into(), at).unwrap();
+                let QuoteConvention::CleanPercent { nominal, .. } = t.money.quotation else {
+                    panic!("expected a bond");
+                };
+                assert_eq!(nominal, Decimal::new(expected, 2));
+                let consideration = t
+                    .money
+                    .bond_consideration(
+                        Decimal::ONE_HUNDRED,
+                        Decimal::ONE,
+                        QuantityUnit::Native,
+                        listing.accrued,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    consideration.dirty().unwrap().amount_nanos,
+                    i128::from(expected + 1787) * 10_000_000
+                );
+            }
+            assert!(book.resolve(id, end.into(), at).is_err());
+            let same = parse(&row, boundary + 5)
+                .unwrap()
+                .indexed_terms(id)
+                .unwrap();
+            assert_eq!(same.len(), 1);
+            assert_eq!(same[0].effective_from.as_u64(), boundary + 5);
+            assert!(parse(&row, end).unwrap().indexed_terms(id).is_err());
+        }
+    }
+
+    #[rstest::rstest]
+    fn indexed_settlement_rejects_missing_or_inconsistent_economics() {
+        for (i, bad) in [
+            (12, json!(-1)),
+            (12, json!("1786.54")),
+            (13, json!("other")),
+            (13, Value::Null),
+        ] {
+            let mut row = indexed();
+            row[i] = bad;
+            assert!(parse(&row, 100).is_err());
+        }
+
+        for (i, bad) in [
+            (8, json!("USD")),
+            (11, json!("USD")),
+            (12, Value::Null),
+            (12, json!(0)),
+            (13, json!(ISS_FIXED_NOMINAL)),
+        ] {
+            let mut row = indexed();
+            row[i] = bad;
+            let board = parse(&row, 100).unwrap();
+            assert!(board.indexed_terms(board.listings()[0].id).is_err());
+        }
     }
 }

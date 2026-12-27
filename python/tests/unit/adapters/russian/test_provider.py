@@ -129,6 +129,11 @@ from nautilus_trader.trading import Strategy
 from nautilus_trader.trading import StrategyConfig
 
 
+ISS_INDEXED_NOMINAL = (
+    "\u0418\u043d\u0434\u0435\u043a\u0441\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439"
+)
+ISS_FIXED_NOMINAL = "\u0424\u0438\u043a\u0441\u0438\u0440\u043e\u0432\u0430\u043d\u043d\u044b\u0439"
+
 BOND_COLUMNS = [
     "SECID",
     "BOARDID",
@@ -10148,6 +10153,217 @@ def test_bond_amortization_in_backtest_engine_node_and_portfolio() -> None:
         venues=[],
         data=[],
         start=start,
+        end=end,
+        raise_exception=True,
+        historical_mixed=replay,
+    )
+
+    node = BacktestNode([config])
+    try:
+        (result,) = node.run()
+        assert json.loads(result.summary["mixed_run_reports_json"])["accounts"][0] == report
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("face", ["999.75", "1000", "1000.25"])
+def test_indexed_bond_uses_only_confirmed_settlement_nominal(face: str) -> None:
+    """
+    Verify both directions of indexation without generating a principal payment.
+    """
+    item = InstrumentId.from_str("SU52002RMFS1-TQOB.MOEX")
+    row = {k: v for k, v in SHARE.items() if k != "shareType"} | {
+        "ticker": "SU52002RMFS1",
+        "isin": "RU000A0ZYZ26",
+        "classCode": "TQOB",
+        "bondType": "BOND_TYPE_UNSPECIFIED",
+        "indexedNominalFlag": True,
+        "nominal": {"currency": "rub", "units": "1000"},
+        "placementDate": "1970-01-01T00:00:00.000000001Z",
+        "maturityDate": "1971-01-01T00:00:00Z",
+        "aciValue": {"currency": "rub", "units": "2"},
+    }
+
+    reference = [
+        row["ticker"],
+        "TQOB",
+        row["isin"],
+        "3",
+        10,
+        0.01,
+        "A",
+        "FACE",
+        "SUR",
+        2,
+        "1970-01-02",
+        "SUR",
+    ]
+
+    def decode(extra: list, received: int = 80) -> MoexBondBoard:
+        columns = BOND_COLUMNS + (["FACEVALUEONSETTLEDATE", "FACEVALUE_TYPE"] if extra else [])
+        table = {"columns": columns, "data": [reference + extra]}
+        raw = json.dumps({"securities": table}).replace('"FACE"', face)
+        return MoexBondBoard.from_response(raw.encode(), received, "TQOB")
+
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["bond", row]]), 100)
+
+    snapshot = {
+        "environment": "Sandbox",
+        "uid": row["uid"],
+        "started_at": 100,
+        "reference_at": 101,
+        "available_at": 102,
+        "reference": {"instrument": row},
+        "calendar": {
+            "accruedInterests": [
+                {
+                    "date": "1970-01-02T00:00:00Z",
+                    "nominal": {"units": "1000"},
+                    "value": {"units": "2"},
+                },
+            ],
+        },
+    }
+
+    raw = json.dumps(snapshot)
+    board = decode([1000, ISS_INDEXED_NOMINAL])
+    assert board.listings[0][6] == (face, "RUB")
+    assert board.settlement_nominal(item) == (True, "1000")
+    assert decode([]).settlement_nominal(item) == (None, None)
+    bond, quote = provider.bond_mark(item, raw, Decimal("99.50"), board=board)
+    terms = board.indexed_terms_json(item)
+    prior, current = json.loads(terms)
+    assert prior["effective_to"] == current["effective_from"] == json.loads(quote)["settlement_at"]
+    assert current["id"] == json.loads(quote)["terms_id"]
+    assert current.get("supersedes") is None
+    assert bond.consideration_nanos(terms, quote, Decimal(10)) == (
+        9_950_000_000_000,
+        20_000_000_000,
+        9_970_000_000_000,
+    )
+    with pytest.raises(ValueError, match="bond settlement terms mismatch"):
+        bond.consideration_nanos(provider.bond_terms_json, quote, Decimal(10))
+
+    for value in (None, 0):
+        incomplete = decode([value, ISS_INDEXED_NOMINAL])
+        with pytest.raises(ValueError, match="missing indexed settlement principal"):
+            provider.bond_mark(item, raw, Decimal(100), board=incomplete)
+    with pytest.raises(ValueError, match="broker terms conflict"):
+        provider.bond_mark(item, raw, Decimal(100), board=decode([1001, ISS_INDEXED_NOMINAL]))
+    with pytest.raises(ValueError, match="broker indexed principal mismatch"):
+        provider.bond_mark(item, raw, Decimal(100), board=decode([None, ISS_FIXED_NOMINAL]))
+    with pytest.raises(ValueError, match="unavailable or expired"):
+        provider.bond_mark(item, raw, Decimal(100), board=decode([1000, ISS_INDEXED_NOMINAL], 101))
+    snapshot["calendar"]["accruedInterests"][0]["nominal"]["units"] = "999"
+    with pytest.raises(ValueError, match="accrual date or nominal mismatch"):
+        provider.bond_mark(item, json.dumps(snapshot), Decimal(100), board=board)
+
+
+def test_indexed_bond_position_reprices_without_principal_income() -> None:
+    """
+    Realize only the index movement on a commission-free trade at par.
+    """
+    columns = [*BOND_COLUMNS, "FACEVALUEONSETTLEDATE", "FACEVALUE_TYPE"]
+
+    row = [
+        "SU52002RMFS1",
+        "TQOB",
+        "RU000A0ZYZ26",
+        "3",
+        1,
+        0.001,
+        "A",
+        1786.33,
+        "SUR",
+        0,
+        "1970-01-02",
+        "SUR",
+        1786.54,
+        ISS_INDEXED_NOMINAL,
+    ]
+
+    table = json.dumps({"securities": {"columns": columns, "data": [row]}})
+    board = MoexBondBoard.from_response(table.encode(), 100, "TQOB")
+    item = board.listings[0][0]
+    prior, current = json.loads(board.indexed_terms_json(item))
+    boundary = current["effective_from"]
+    end = boundary + 2_000_000_000
+    actions = []
+
+    for seq, at, terms, quantity in [
+        (1, 1_000_000_000, prior, "10"),
+        (2, boundary, current, None),
+        (3, boundary + 1_000_000_000, current, "-10"),
+    ]:
+        if quantity is None:
+            action = {
+                "BondIndexation": {
+                    "instrument": str(item),
+                    "previous_terms_id": prior["id"],
+                    "terms_id": current["id"],
+                },
+            }
+        else:
+            action = {
+                "SettledBondFill": {
+                    "position_id": "indexed",
+                    "trade_id": str(seq),
+                    "quote": {
+                        "instrument": str(item),
+                        "terms_id": terms["id"],
+                        "trade_at": at - 1,
+                        "settlement_at": at,
+                        "available_at": at - 1,
+                        "accrual_source_sha256": "c" * 64,
+                        "clean_percent": "100",
+                        "accrued_per_bond": "0",
+                    },
+                    "delta": quantity,
+                    "commission": {"currency": "RUB", "amount_nanos": 0},
+                },
+            }
+
+        event = {
+            "scope": {"dataset": "indexed", "environment": "backtest", "account": "MOEX-001"},
+            "event_id": str(seq),
+            "source_sha256": terms["source_sha256"],
+            "effective_at": at,
+            "available_at": at,
+            "sequence": seq,
+            "expected_revision": seq - 1,
+            "action": action,
+        }
+
+        actions.append({"financial": event})
+
+    replay = json.dumps(
+        {
+            "schema": "nautilus-historical-mixed-replay/v1",
+            "venue": "MOEX",
+            "dataset": "indexed",
+            "opening_cash_nanos": "20000000000000",
+            "terms": [prior, current],
+            "actions": actions,
+            "samples": [{"at": 101, "marks": []}, {"at": end, "marks": []}],
+            "max_mark_age_ns": 0,
+        },
+    )
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_historical_mixed_replay_json(replay)
+        engine.run(start=100, end=end)
+        report = json.loads(engine.mixed_run_reports_json())["accounts"][0]
+        assert report["complete"]
+        assert int(report["performance"]["pnl_nanos"]) == 2_100_000_000
+        pnl = engine.portfolio.statistics().pnls["RUB"]["PnL (total)"]
+        assert Decimal(str(pnl)) == Decimal("2.10")
+    finally:
+        engine.dispose()
+
+    config = BacktestRunConfig(
+        venues=[],
+        data=[],
+        start=100,
         end=end,
         raise_exception=True,
         historical_mixed=replay,

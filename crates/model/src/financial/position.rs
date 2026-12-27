@@ -245,6 +245,19 @@ impl FinancialPosition {
         Ok(())
     }
 
+    // A published index fixing advances the position clock without changing
+    // cost basis, entitled quantity, or realized income.
+    pub(super) fn indexed_bond(&self, terms: MoneyTerms, at: UnixNanos) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.treatment == PositionTreatment::Bond && !self.quantity.is_zero(),
+            "indexation requires an open bond position"
+        );
+        self.admit(terms, at)?;
+        let mut next = self.clone();
+        next.last_at = at;
+        Ok(next)
+    }
+
     fn add_realized(&mut self, money: ExactMoney) -> anyhow::Result<()> {
         let value = add(self.realized(money.currency), money.amount_nanos)?;
         self.realized.insert(money.currency, value);

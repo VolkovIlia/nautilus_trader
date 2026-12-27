@@ -12,7 +12,8 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{
-    BASE, IssBondBoard, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number, digest,
+    BASE, BondListing, IssBondBoard, MAX_PAGE_BYTES, MoexIssClient, Table, board::exact_number,
+    digest,
 };
 
 #[derive(Deserialize)]
@@ -36,7 +37,72 @@ fn midnight(date: Date) -> anyhow::Result<UnixNanos> {
     )?))
 }
 
+impl BondListing {
+    fn publication(
+        &self,
+        hash: &str,
+        received: UnixNanos,
+        nominal: Decimal,
+        effective_from: UnixNanos,
+        effective_to: Option<UnixNanos>,
+    ) -> DatedTerms {
+        let id = self.id;
+        DatedTerms {
+            id: format!("{id}-{hash}-{effective_from}"),
+            instrument: id,
+            effective_from,
+            effective_to,
+            available_at: received,
+            source_sha256: hash.to_owned(),
+            supersedes: None,
+            money: MoneyTerms {
+                currency: self.currency,
+                lot_size: Decimal::from(self.lot),
+                quantity_increment: Decimal::ONE,
+                price_increment: self.tick,
+                margin: MarginRates::default(),
+                quotation: QuoteConvention::CleanPercent {
+                    nominal,
+                    nominal_currency: self.currency,
+                    nominal_fx: None,
+                },
+            },
+        }
+    }
+}
+
 impl IssBondBoard {
+    /// Build bounded RUB indexation terms from the observed face and settlement values.
+    /// Indexation does not establish a principal repayment or cash entitlement.
+    ///
+    /// # Errors
+    /// Returns an error if the listing is unknown, unsupported, expired or incomplete.
+    pub fn indexed_terms(&self, id: InstrumentId) -> anyhow::Result<Vec<DatedTerms>> {
+        let row = self.listing(id)?;
+        anyhow::ensure!(
+            row.indexed == Some(true)
+                && row.currency == Currency::RUB()
+                && row.nominal_currency == row.currency,
+            "indexed RUB bond required"
+        );
+        let nominal = row
+            .settlement_nominal
+            .filter(|v| *v > Decimal::ZERO)
+            .context("missing indexed settlement principal")?;
+        let received = self.received_at();
+        let boundary = midnight(row.settlement)?;
+        let end = midnight(row.settlement.tomorrow()?)?;
+        anyhow::ensure!(received < end, "expired indexed settlement date");
+        let hash = digest(&serde_json::to_vec(&(self.source_sha256(), received))?);
+        let mut terms = Vec::new();
+        if received < boundary {
+            terms.push(row.publication(&hash, received, row.nominal, received, Some(boundary)));
+        }
+        terms.push(row.publication(&hash, received, nominal, received.max(boundary), Some(end)));
+        TermsBook::new(terms.clone())?;
+        Ok(terms)
+    }
+
     /// Attach a complete RUB amortization schedule from an authenticated ISS response.
     /// Requires a partial repayment on the future settlement date.
     ///
@@ -57,7 +123,8 @@ impl IssBondBoard {
         };
         let today = date(received)?;
         anyhow::ensure!(
-            !self.schedules.contains_key(&id)
+            row.indexed != Some(true)
+                && !self.schedules.contains_key(&id)
                 && bytes.len() <= MAX_PAGE_BYTES
                 && received >= self.received_at()
                 && today == date(self.received_at())?
@@ -163,34 +230,14 @@ impl IssBondBoard {
             received,
         ))?);
         let boundary = midnight(row.settlement)?;
-        let publication = |nominal, effective_from, effective_to| DatedTerms {
-            id: format!("{id}-{hash}-{effective_from}"),
-            instrument: id,
-            effective_from,
-            effective_to,
-            available_at: received,
-            source_sha256: hash.clone(),
-            supersedes: None,
-            money: MoneyTerms {
-                currency: row.currency,
-                lot_size: Decimal::from(row.lot),
-                quantity_increment: Decimal::ONE,
-                price_increment: row.tick,
-                margin: MarginRates::default(),
-                quotation: QuoteConvention::CleanPercent {
-                    nominal,
-                    nominal_currency: row.currency,
-                    nominal_fx: None,
-                },
-            },
-        };
+        let after = after.context("missing principal transition")?;
+        anyhow::ensure!(
+            row.settlement_nominal.is_none_or(|value| value == after),
+            "ISS settlement principal conflicts with amortization"
+        );
         let mut terms = vec![
-            publication(row.nominal, received, Some(boundary)),
-            publication(
-                after.context("missing principal transition")?,
-                boundary,
-                next,
-            ),
+            row.publication(&hash, received, row.nominal, received, Some(boundary)),
+            row.publication(&hash, received, after, boundary, next),
         ];
         terms[1].supersedes = Some(terms[0].id.clone());
         TermsBook::new(terms.clone())?;

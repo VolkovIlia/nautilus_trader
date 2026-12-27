@@ -1049,8 +1049,61 @@ the settlement date. Retain the original response, receipt time and
 digest alongside the broker snapshot. Use `MoexBondBoard.from_response`
 to decode trusted ISS responses with columns `SECID`, `BOARDID`, `ISIN`,
 `SECTYPE`, `LOTSIZE`, `MINSTEP`, `STATUS`, `FACEVALUE`, `FACEUNIT`,
-`ACCRUEDINT`, `SETTLEDATE` and `CURRENCYID` in order. ISS currency
-code `SUR` maps to RUB. Listing status does not authorize an order.
+`ACCRUEDINT`, `SETTLEDATE`, `CURRENCYID`, `FACEVALUEONSETTLEDATE` and
+`FACEVALUE_TYPE` in order. Archived twelve-column responses ending
+at `CURRENCYID` remain readable. ISS currency code `SUR` maps to RUB.
+Listing status does not authorize an order.
+
+For indexed RUB debt, keep the displayed principal and the principal
+on the settlement date separate. The existing `listings` tuple retains
+`FACEVALUE`. Rust exposes `BondListing::indexed` and
+`BondListing::settlement_nominal`. Python returns the same pair through
+`board.settlement_nominal(instrument_id)`. Both fields are absent on
+legacy boards. Use the same board for discovery, capture and valuation.
+
+```python
+board = await MoexHistoryClient().bond_board("TQOB")
+instrument_id = InstrumentId.from_str("SU52002RMFS1-TQOB.MOEX")
+indexed, face_at_settlement = board.settlement_nominal(instrument_id)
+provider = await client.moex_board_bonds(board, [instrument_id])
+snapshot = await client.bond_accrual_snapshot(provider, instrument_id, board=board)
+bond, quote_json = provider.bond_mark(instrument_id, snapshot, Decimal("100"), board=board)
+terms_json = board.indexed_terms_json(instrument_id)
+amounts = bond.consideration_nanos(terms_json, quote_json, bond.lot_size)
+```
+
+`IssBondBoard::indexed_terms` builds native publications from the ISS
+receipt through the end of the Moscow settlement day. The displayed
+nominal covers the interval before settlement. The settlement nominal
+takes effect at the start of the settlement day or at receipt if later.
+The broker must confirm indexation, settlement principal and accrued
+interest. An absent settlement value blocks indexed valuation. A decline
+in indexed nominal does not create a cash payment. A fixed issue with
+a changed settlement nominal requires independent payment evidence.
+
+For positions held across the boundary in a historical mixed replay,
+submit an explicit `FinancialAction::BondIndexation` at the second
+publication's effective time. Use the same timestamp for the financial
+event's availability, and its publication digest for the event source.
+In the Python replay configuration the action payload is
+
+```python
+prior, current = json.loads(terms_json)
+action = {
+    "BondIndexation": {
+        "instrument": str(instrument_id),
+        "previous_terms_id": prior["id"],
+        "terms_id": current["id"],
+    },
+}
+```
+
+Only apply this event when there are two adjacent publications and
+settled positions. Both publications must carry the same evidence and
+availability, with no change in grid, lot or currency. Open orders,
+pending settlement and buyback reservations block the transition.
+Cash, accrued basis and clean basis stay unchanged until a separate
+financial action changes them.
 
 For RUB principal and RUB settlement only, an explicit zero with an
 empty currency code in the broker accrual can be matched against a

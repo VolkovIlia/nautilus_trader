@@ -234,7 +234,17 @@ impl TBankInstrumentUniverse {
         else {
             anyhow::bail!("bond terms required");
         };
-        let expected_nominal = if let Some((initial, maturity)) = board.amortization_identity(id) {
+        let expected_nominal = if row.indexed == Some(true) {
+            anyhow::ensure!(
+                source["indexedNominalFlag"] == true
+                    && row.nominal_currency == Currency::RUB()
+                    && row.currency == row.nominal_currency,
+                "broker indexed principal mismatch"
+            );
+            row.settlement_nominal
+                .filter(|v| *v > Decimal::ZERO)
+                .context("missing indexed settlement principal")?
+        } else if let Some((initial, maturity)) = board.amortization_identity(id) {
             anyhow::ensure!(
                 source["amortizationFlag"] == true
                     && source["maturityDate"] == format!("{maturity}T00:00:00Z")
@@ -250,8 +260,17 @@ impl TBankInstrumentUniverse {
             };
             nominal
         } else {
+            anyhow::ensure!(
+                row.settlement_nominal
+                    .is_none_or(|value| value == row.nominal),
+                "broker terms conflict with ISS bond {id}: unverified principal change"
+            );
             row.nominal
         };
+        anyhow::ensure!(
+            row.indexed != Some(false) || source["indexedNominalFlag"] != true,
+            "broker indexed principal mismatch"
+        );
         anyhow::ensure!(
             self.isin(id)? == Some(row.isin.as_str())
                 && terms.money.currency == row.currency
@@ -459,19 +478,27 @@ impl TBankInstrumentUniverse {
             "calendar and converted bond accrual disagree"
         );
         let lot_size = terms.money.lot_size;
-        let (book, terms_id, evidence) =
-            if let Some(schedule) = board.and_then(|b| b.amortization_terms(instrument)) {
-                let dated = TermsBook::new(schedule.to_vec())?;
-                let successor = dated.resolve(instrument, settlement_at, at)?;
-                anyhow::ensure!(
-                    successor.money == terms.money && successor.effective_from == settlement_at,
-                    "broker settlement principal mismatch"
-                );
-                let evidence = serde_json::to_vec(&(evidence, &successor.source_sha256))?;
-                (std::sync::Arc::new(dated), schedule[1].id.clone(), evidence)
-            } else {
-                (book, verified.terms_id, evidence)
-            };
+        let schedule = match board {
+            Some(board) if board.listing(instrument)?.indexed == Some(true) => {
+                Some(board.indexed_terms(instrument)?)
+            }
+            Some(board) => board.amortization_terms(instrument).map(<[_]>::to_vec),
+            None => None,
+        };
+        let (book, terms_id, evidence) = if let Some(schedule) = schedule {
+            let dated = TermsBook::new(schedule)?;
+            let successor = dated.resolve(instrument, settlement_at, at)?;
+            anyhow::ensure!(
+                successor.money == terms.money
+                    && (settlement_at == at || successor.effective_from == settlement_at),
+                "broker settlement principal mismatch"
+            );
+            let evidence = serde_json::to_vec(&(evidence, &successor.source_sha256))?;
+            let terms_id = successor.id.clone();
+            (std::sync::Arc::new(dated), terms_id, evidence)
+        } else {
+            (book, verified.terms_id, evidence)
+        };
         let quote = PublishedBondQuote {
             instrument,
             terms_id,

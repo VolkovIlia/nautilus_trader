@@ -494,6 +494,24 @@ struct PyMoexBondBoard {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyMoexBondBoard {
+    /// Indexed flag and settlement nominal in the face currency. Legacy fields are absent.
+    fn settlement_nominal(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> PyResult<(Option<bool>, Option<String>)> {
+        let row = self.inner.listing(instrument_id).map_err(to_pyvalue_err)?;
+        Ok((row.indexed, row.settlement_nominal.map(|v| v.to_string())))
+    }
+
+    /// Native indexed principal terms through the end of the Moscow settlement date.
+    fn indexed_terms_json(&self, instrument_id: InstrumentId) -> PyResult<String> {
+        let terms = self
+            .inner
+            .indexed_terms(instrument_id)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&terms).map_err(to_pyvalue_err)
+    }
+
     /// Attach an authenticated ISS bondization response to a copy of this board.
     fn with_amortization(
         &self,
