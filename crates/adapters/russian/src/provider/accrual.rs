@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     live_instruments,
-    moex::{BondListing, IssBondBoard, MoexIssClient},
+    moex::{BondListing, IssBondBoard},
     tbank::{Environment, Quotation, TBankClient, evidence_digest},
 };
 
@@ -369,8 +369,9 @@ impl TBankInstrumentUniverse {
             }
         }
         let mut boards = HashMap::new();
+
         if !codes.is_empty() {
-            let iss = MoexIssClient::new(client.timeout_secs())?;
+            let iss = client.iss_client().await?;
             for code in codes {
                 boards.insert(code.to_owned(), iss.bond_board(code).await?);
             }

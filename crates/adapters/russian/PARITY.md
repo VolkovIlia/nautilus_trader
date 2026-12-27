@@ -494,6 +494,21 @@ a quiet account. Standalone account snapshots and order previews keep
 their existing restrictions. Observation grants no trading or
 cancellation permission.
 
+### MOEX ISS reads
+
+The ISS client retries a first interrupted GET, timeout or HTTP 500, 502
+or 504 once at the same URL and page offset. The initial delay is two
+seconds. HTTP 429 and 503 defer all reads sharing the client, including
+later board refreshes by cloned T-Bank data clients. These statuses
+allow up to three retries in total, counting any earlier retry. A server
+delay above 60 seconds ends the current operation. Existing publication
+deadlines and FX expiry checks still apply.
+
+Only complete HTTP 200 responses without a Content-Range header can
+enter board or candle decoding. A failed page never contributes bars,
+offsets or evidence to a returned history. Broker commands use a separate
+transport.
+
 ### T-Bank REST retries
 
 An initial HTTP 500, 502 or 504 on a recognized read permits one retry.

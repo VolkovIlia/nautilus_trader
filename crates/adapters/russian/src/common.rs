@@ -203,6 +203,7 @@ pub(crate) fn transport(timeout_secs: u64) -> anyhow::Result<HttpClient> {
     Ok(HttpClient::builder()
         .headers(create_standard_nautilus_headers().into_iter().collect())
         .header_keys(vec![
+            "content-range".to_owned(),
             "retry-after".to_owned(),
             "x-ratelimit-reset".to_owned(),
         ])

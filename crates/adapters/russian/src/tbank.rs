@@ -1,5 +1,5 @@
 //! T-Bank Invest read-only historical data using the official REST endpoint.
-use std::{collections::HashMap, fmt::Display, num::NonZeroU64};
+use std::{collections::HashMap, fmt::Display, num::NonZeroU64, sync::Arc};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -15,6 +15,7 @@ pub use crate::common::ReplayAvailability;
 use crate::{
     BarMapping,
     common::{ordered, segment, transport},
+    moex::MoexIssClient,
 };
 
 /// Explicit environment; no automatic fallback from sandbox to production.
@@ -513,6 +514,7 @@ pub struct TBankClient {
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
     pub(crate) direct_lookups: bool,
     http: HttpClient,
+    iss: Arc<tokio::sync::OnceCell<MoexIssClient>>,
     environment: Environment,
     token: SecretString,
     timeout_secs: u64,
@@ -1559,8 +1561,11 @@ fn decode_response(method: &str, bytes: &[u8]) -> anyhow::Result<Value> {
 }
 
 impl TBankClient {
-    pub(crate) const fn timeout_secs(&self) -> u64 {
-        self.timeout_secs
+    // Keep public ISS throttling and connection reuse independent from authenticated RPCs.
+    pub(crate) async fn iss_client(&self) -> anyhow::Result<&MoexIssClient> {
+        self.iss
+            .get_or_try_init(|| async { MoexIssClient::new(self.timeout_secs) })
+            .await
     }
 
     pub(crate) const fn environment(&self) -> Environment {
@@ -1600,6 +1605,7 @@ impl TBankClient {
         Ok(Self {
             direct_lookups: false,
             http: transport(timeout_secs)?,
+            iss: Arc::default(),
             max_book_age_ns: None,
             book_terms: None,
             environment,

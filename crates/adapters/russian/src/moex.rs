@@ -9,7 +9,7 @@ pub use bonds::{BondListing, IssBondBoard};
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{data::Bar, financial::TermsBook};
-use nautilus_network::http::{HttpClient, HttpResponse};
+use nautilus_network::http::{HttpClient, HttpClientError, HttpResponse};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::Value;
@@ -293,27 +293,52 @@ impl MoexIssClient {
         let mut retries = 0_u32;
         let response = loop {
             self.pacer.wait().await;
-            let response = self
-                .http
-                .get(url.to_string(), None, None, None, None)
-                .await?;
+            let response = match self.http.get(url.to_string(), None, None, None, None).await {
+                Ok(response) => response,
+                Err(HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_))
+                    if retries == 0 =>
+                {
+                    retries += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    continue;
+                }
+                Err(HttpClientError::TimeoutError(_)) => anyhow::bail!("ISS request timed out"),
+                Err(HttpClientError::TransportError(_)) => anyhow::bail!("ISS transport failure"),
+                Err(_) => anyhow::bail!("ISS request or response failure"),
+            };
 
-            if matches!(response.status.as_u16(), 429 | 503) {
+            let status = response.status.as_u16();
+            if matches!(status, 429 | 500 | 502 | 503 | 504) {
                 let (delay, allowed) =
                     crate::common::retry_delay(&response.headers, Timestamp::now(), retries);
-                self.pacer.defer(delay).await;
+                // A gateway failure affects this page. Throttling and service
+                // unavailability apply to subsequent reads across client clones.
+                if matches!(status, 429 | 503) {
+                    self.pacer.defer(delay).await;
 
-                if allowed && retries < 3 {
+                    if allowed && retries < 3 {
+                        retries += 1;
+                        continue;
+                    }
+                } else if allowed && retries == 0 {
                     retries += 1;
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
             }
             break response;
         };
         anyhow::ensure!(
-            response.status.is_success(),
+            response.status.as_u16() == 200,
             "ISS HTTP {}",
             response.status.as_u16()
+        );
+        anyhow::ensure!(
+            !response
+                .headers
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("content-range")),
+            "partial ISS response"
         );
         anyhow::ensure!(
             response.body.len() <= MAX_PAGE_BYTES,
@@ -1035,7 +1060,132 @@ impl IssHistory {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        time::{Instant, timeout},
+    };
+
     use super::*;
+
+    const COMPLETE: &str = "200 OK\r\nContent-Length: 2\r\n\r\n{}";
+
+    async fn read_page(client: &MoexIssClient, replies: &[&str]) -> anyhow::Result<HttpResponse> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/iss?start=7",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
+        let serve = async {
+            for reply in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                assert_eq!(line, "GET /iss?start=7 HTTP/1.1\r\n");
+                loop {
+                    line.clear();
+                    assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    assert!(!line.to_ascii_lowercase().starts_with("authorization:"));
+                }
+
+                if reply.is_empty() {
+                    // Keep the connection open beyond the per-attempt timeout.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                let data = format!("HTTP/1.1 {reply}");
+                stream.write_all(data.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        };
+        let request = async { tokio::join!(serve, client.get_page(&url)).1 };
+        timeout(Duration::from_secs(10), request).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn iss_retries_after_socket_timeout() {
+        let client = MoexIssClient::new(1).unwrap();
+        let response = read_page(&client, &["", COMPLETE]).await.unwrap();
+        assert_eq!(response.body.as_ref(), b"{}");
+    }
+
+    #[rstest::rstest]
+    #[case("200 OK\r\nContent-Length: 100\r\n\r\npartial")]
+    #[case("502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")]
+    #[case("503 Unavailable\r\nContent-Length: 0\r\n\r\n")]
+    #[tokio::test]
+    async fn iss_retries_interrupted_page_at_same_offset(#[case] first: &str) {
+        let client = MoexIssClient::new(3).unwrap();
+        let start = Instant::now();
+        let response = read_page(&client, &[first, COMPLETE]).await.unwrap();
+        assert_eq!(response.body.as_ref(), b"{}");
+        assert!(start.elapsed() >= Duration::from_secs(2));
+    }
+
+    #[rstest::rstest]
+    #[case("206 Partial Content\r\nContent-Length: 2\r\n\r\n{}", "ISS HTTP 206")]
+    #[case(
+        "200 OK\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\n\r\n{}",
+        "partial ISS response"
+    )]
+    #[case("404 Not Found\r\nContent-Length: 2\r\n\r\n{}", "ISS HTTP 404")]
+    #[case(
+        "504 Timeout\r\nRetry-After: 61\r\nContent-Length: 0\r\n\r\n",
+        "ISS HTTP 504"
+    )]
+    #[tokio::test]
+    async fn iss_rejects_unusable_pages_without_retry(#[case] reply: &str, #[case] expected: &str) {
+        let client = MoexIssClient::new(3).unwrap();
+        let error = read_page(&client, &[reply]).await.err().unwrap();
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[tokio::test]
+    async fn iss_interruption_and_gateway_share_one_retry() {
+        let client = MoexIssClient::new(3).unwrap();
+        let error = read_page(
+            &client,
+            &[
+                "500 Error\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: 100\r\n\r\nprivate",
+            ],
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "ISS transport failure");
+    }
+
+    #[tokio::test]
+    async fn iss_refresh_clients_keep_backpressure_across_clones() {
+        use crate::tbank::{Environment, TBankClient};
+
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 3).unwrap();
+        let worker = client.clone();
+        let iss = client.iss_client().await.unwrap();
+        let error = read_page(
+            iss,
+            &["429 Limited\r\nRetry-After: 120\r\nContent-Length: 0\r\n\r\n"],
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(error.to_string(), "ISS HTTP 429");
+        let later = worker.iss_client().await.unwrap();
+        assert!(iss.pacer.shares_clock(&later.pacer));
+        assert!(
+            timeout(Duration::from_millis(500), later.pacer.wait())
+                .await
+                .is_err()
+        );
+    }
 
     fn mapping() -> BarMapping {
         BarMapping {
