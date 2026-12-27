@@ -1444,9 +1444,10 @@ fn scoped_units(
     Ok(balance.total.as_decimal())
 }
 
-// Run after execution recovery. Before replay, the position can still
-// include units already closed by a broker fill.
-fn verify_resting_derivative_exits(
+// Before replay, reserve both missing fills and any broker leaves. After
+// replay only the leaves remain. A settled terminal order no longer owns
+// the netting ID, which may now refer to a different position.
+fn verify_derivative_exits(
     cache: &Cache,
     client: ClientId,
     account: AccountId,
@@ -1455,14 +1456,30 @@ fn verify_resting_derivative_exits(
 ) -> anyhow::Result<()> {
     let mut reserved = HashMap::new();
 
-    for report in reports
-        .iter()
-        .filter(|row| row.reduce_only && row.order_status.is_open())
-    {
+    for report in reports.iter().filter(|row| row.reduce_only) {
         let id = report
             .client_order_id
-            .context("missing working reduction ID")?;
+            .context("missing derivative reduction ID")?;
         let order = cache.try_order_owned(&id)?;
+        let filled = report.filled_qty.as_decimal();
+        let committed = if report.order_status.is_open() {
+            anyhow::ensure!(
+                report.quantity > report.filled_qty,
+                "invalid working derivative remainder"
+            );
+            report.quantity.as_decimal()
+        } else {
+            filled
+        };
+        let cached = order.filled_qty().as_decimal();
+        anyhow::ensure!(cached <= filled, "derivative reduction execution regressed");
+
+        if committed == cached {
+            continue;
+        }
+        let required = committed
+            .checked_sub(cached)
+            .context("derivative exit quantity overflow")?;
         let target =
             nautilus_common::cache::netting_position_id(order.instrument_id(), order.strategy_id());
         anyhow::ensure!(
@@ -1474,24 +1491,19 @@ fn verify_resting_derivative_exits(
                     .is_none_or(|position| position == target)
                 && !order.strategy_id().is_external()
                 && cache.resolve_oms_type(order.strategy_id(), Some(client)) == OmsType::Netting,
-            "working derivative reduction lost its netting route"
+            "derivative reduction lost its netting route"
         );
-        // A pending replacement can have a different size in the cache.
-        // Reserve the broker's remaining quantity across all live exits.
-        let leaves = report
-            .quantity
-            .as_decimal()
-            .checked_sub(report.filled_qty.as_decimal())
-            .filter(|value| *value > Decimal::ZERO)
-            .context("invalid working derivative remainder")?;
+        let Some(OrderEventAny::Initialized(original)) = order.events_ref().first() else {
+            anyhow::bail!("missing derivative exit initialization");
+        };
         let total = reserved.entry(target).or_insert(Decimal::ZERO);
         *total = total
-            .checked_add(leaves)
+            .checked_add(required)
             .context("derivative exit quantity overflow")?;
         let entry = class_position_entry(&order, cache, client, account, target, *total)?;
         verify_class_entry(&entry, reports)?;
-        submission::DerivativeOpening::for_reduction(cache, &entry, order.ts_init())?
-            .context("missing working derivative opening")?
+        submission::DerivativeOpening::for_reduction(cache, &entry, original.ts_init)?
+            .context("missing derivative opening")?
             .verify(reports, facts)?;
     }
     Ok(())
@@ -1521,7 +1533,7 @@ fn native_inventory(
     )?;
 
     if scope.is_derivative() {
-        verify_resting_derivative_exits(&cache, client, account, &cut.orders, &cut.facts)?;
+        verify_derivative_exits(&cache, client, account, &cut.orders, &cut.facts)?;
     }
 
     if let InventoryCheck::ObserverStartup(reports) = check {
@@ -2011,6 +2023,18 @@ impl LifecyclePoll {
                 "class submission changed since reconciliation"
             );
             let cache = self.cache.try_borrow()?;
+
+            // Recovery on a running node can publish a replacement or a
+            // fill before the next account snapshot reaches native_inventory.
+            if self.scope.is_derivative() {
+                verify_derivative_exits(
+                    &cache,
+                    self.client_id,
+                    self.account,
+                    &cut.orders,
+                    &cut.facts,
+                )?;
+            }
 
             let update = if journal.replacement_target(request).is_some() {
                 pending_replacement_update(
@@ -3121,6 +3145,10 @@ impl ExecutionClient for ClassExecutionClient {
             &cut.facts,
             (!self.observes_production_derivative()).then_some(owner.journal()),
         )?;
+
+        if self.scope.is_derivative() {
+            verify_derivative_exits(&cache, self.id, self.account, &cut.orders, &cut.facts)?;
+        }
         Ok(Some(RetainedExecutionRecovery {
             orders: Some(cut.orders),
             facts: cut.facts,

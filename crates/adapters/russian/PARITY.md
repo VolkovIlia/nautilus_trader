@@ -5722,8 +5722,16 @@ dispatch, every opening trade must match the broker report and final
 commission, including fees settled later in the position. Single-contract
 reductions and replacements also verify these trades. A replacement checks
 the opening against the original order creation time so a later position
-under the same ID cannot satisfy the check. After execution replay the
-native account check repeats the opening verification for resting exits.
+under the same ID cannot satisfy the check.
+
+On restart and when recovering a submission on a running node, the client
+checks the opening against the original exit creation time, including
+the time of a local stop before its release.
+Each netting position must cover outstanding broker leaves plus fills
+missing from the cache. This includes late fills on completed orders and
+partial fills before cancellation. A terminal order already reflected in
+the cache no longer reserves units on a reused position ID.
+After replay the native account check verifies resting exits again.
 It sums their unfilled quantities per netting position and rejects a total
 above the remaining holding. Canceled remainders release that capacity.
 On trading-enabled derivative sandbox clients, Strategy resolves an

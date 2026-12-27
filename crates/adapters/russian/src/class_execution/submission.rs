@@ -1742,35 +1742,11 @@ mod tests {
         }
     }
 
-    #[rstest::rstest]
-    #[case::short_future(OrderSide::Buy, false)]
-    #[case::long_future(OrderSide::Sell, false)]
-    #[case::long_option(OrderSide::Sell, true)]
-    fn restored_derivative_exits_share_only_the_remaining_position(
-        #[case] side: OrderSide,
-        #[case] option: bool,
-    ) {
-        use nautilus_model::{enums::LiquiditySide, identifiers::TradeId};
+    fn opening_evidence(opening: &DerivativeOpening) -> (OrderStatusReport, ExecutionFillFact) {
+        use nautilus_model::enums::LiquiditySide;
 
-        use crate::class_execution::tests::{replay_future, replay_option};
-
-        let (_dir, adapter, cache, _, config) =
-            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
-        let client = adapter.id;
-        let account = adapter.account;
-        let id = config.terms[0].instrument;
-        let instrument = if option {
-            InstrumentAny::OptionContract(replay_option(id))
-        } else {
-            InstrumentAny::FuturesContract(replay_future(id))
-        };
-        let mut cache = cache.borrow_mut();
-        let cmd = ioc_exit(&mut cache, &instrument, client, account, side, 1);
-        let target = cmd.position_id.unwrap();
-        let opening = DerivativeTarget::resolve(&cache, client, account, &cmd)
-            .unwrap()
-            .opening
-            .unwrap();
+        let id = opening.fills[0].instrument_id;
+        let account = opening.fills[0].account_id;
         let fill = &opening.fills[0];
         let entry = OrderStatusReport::new(
             account,
@@ -1804,6 +1780,39 @@ mod tests {
             ts_event: fill.ts_event,
             ts_init: 20.into(),
         };
+        (entry, fact)
+    }
+
+    #[rstest::rstest]
+    #[case::short_future(OrderSide::Buy, false)]
+    #[case::long_future(OrderSide::Sell, false)]
+    #[case::long_option(OrderSide::Sell, true)]
+    fn restored_derivative_exits_share_only_the_remaining_position(
+        #[case] side: OrderSide,
+        #[case] option: bool,
+    ) {
+        use nautilus_model::identifiers::TradeId;
+
+        use crate::class_execution::tests::{replay_future, replay_option};
+
+        let (_dir, adapter, cache, _, config) =
+            fixture(false, OrderSide::Buy, Money::from("4000 RUB"));
+        let client = adapter.id;
+        let account = adapter.account;
+        let id = config.terms[0].instrument;
+        let instrument = if option {
+            InstrumentAny::OptionContract(replay_option(id))
+        } else {
+            InstrumentAny::FuturesContract(replay_future(id))
+        };
+        let mut cache = cache.borrow_mut();
+        let cmd = ioc_exit(&mut cache, &instrument, client, account, side, 1);
+        let target = cmd.position_id.unwrap();
+        let opening = DerivativeTarget::resolve(&cache, client, account, &cmd)
+            .unwrap()
+            .opening
+            .unwrap();
+        let (entry, fact) = opening_evidence(&opening);
         let mut add_exit = |name: &str, at: u64, size: u64| {
             let venue = VenueOrderId::from(name);
             let mut order = OrderTestBuilder::new(OrderType::Limit)
@@ -1850,11 +1859,28 @@ mod tests {
         let verify = |cache: &Cache, exits: &[OrderStatusReport], facts: &[ExecutionFillFact]| {
             let mut reports = vec![entry.clone()];
             reports.extend_from_slice(exits);
-            verify_resting_derivative_exits(cache, client, account, &reports, facts)
+            verify_derivative_exits(cache, client, account, &reports, facts)
         };
         let facts = std::slice::from_ref(&fact);
         verify(&cache, std::slice::from_ref(&first), facts).unwrap();
-        assert!(verify(&cache, &[stale], facts).is_err());
+        assert!(verify(&cache, std::slice::from_ref(&stale), facts).is_err());
+        let mut late = stale;
+        late.order_status = OrderStatus::Canceled;
+        verify(&cache, std::slice::from_ref(&late), &[]).unwrap();
+        late.order_status = OrderStatus::Filled;
+        late.filled_qty = late.quantity;
+        assert!(verify(&cache, &[late], facts).is_err());
+
+        let mut partial = first.clone();
+        partial.order_status = OrderStatus::Canceled;
+        partial.filled_qty = Quantity::from(1);
+        verify(&cache, &[partial.clone(), second.clone()], facts).unwrap();
+        assert!(verify(&cache, std::slice::from_ref(&partial), &[]).is_err());
+        let mut full = partial.clone();
+        full.order_status = OrderStatus::Filled;
+        full.filled_qty = full.quantity;
+        verify(&cache, std::slice::from_ref(&full), facts).unwrap();
+        assert!(verify(&cache, &[full.clone(), second.clone()], facts).is_err());
         assert!(verify(&cache, std::slice::from_ref(&first), &[]).is_err());
         assert!(verify(&cache, &[first.clone(), second.clone()], facts).is_err());
 
@@ -1877,6 +1903,9 @@ mod tests {
         let mut position = cache.position(&target).unwrap().clone();
         position.apply(&event.into());
         cache.update_position(&position).unwrap();
+        verify(&cache, &[partial], &[]).unwrap();
+        verify(&cache, &[full], facts).unwrap();
+        assert!(verify(&cache, std::slice::from_ref(&first), facts).is_err());
         first.order_status = OrderStatus::PartiallyFilled;
         first.filled_qty = Quantity::from(1);
         assert!(verify(&cache, &[first.clone(), second.clone()], facts).is_err());
@@ -4341,20 +4370,27 @@ mod tests {
             OrderType::TrailingStopLimit
         )]
         kind: OrderType,
+        #[values(false, true)] filled: bool,
     ) {
         use nautilus_common::{
             messages::execution::TradingCommand,
             msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
         };
-        use nautilus_execution::order_emulator::emulator::OrderEmulator;
+        use nautilus_execution::{
+            engine::ExecutionEngine, order_emulator::emulator::OrderEmulator,
+        };
         use nautilus_model::{
             data::QuoteTick,
             enums::{TrailingOffsetType, TriggerType},
+            financial::ExactMoney,
         };
         use nautilus_portfolio::portfolio::Portfolio;
         use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
-        use crate::class_execution::tests::{replay_future, replay_option};
+        use crate::{
+            class_execution::tests::{replay_future, replay_option},
+            orders::{BrokerFillStage, BrokerOrderObservation, BrokerOrderStatus},
+        };
 
         let (dir, first, cache, _, mut config) =
             fixture(false, OrderSide::Buy, Money::from("5000 RUB"));
@@ -4514,6 +4550,7 @@ mod tests {
         };
         assert_eq!(released.position_id, Some(target));
         assert!(released.order_init.reduce_only);
+        let shared = cache.clone();
         let cache = cache.borrow();
         let mut snapshot = Snapshot::capture(&cache, client, account, released).unwrap();
         let mut wire = released.clone();
@@ -4570,6 +4607,148 @@ mod tests {
             reopened.order(wire.command_id).unwrap().reduction,
             Some((cmd.strategy_id, target))
         );
+
+        let (entry, entry_fact) = opening_evidence(snapshot.opening.as_ref().unwrap());
+        drop(cache);
+        let mut journal = reopened;
+        drop(adapter);
+        config.reconciliation.journal_path = path;
+        let ts = at.as_u64();
+        let amount_nanos = if option {
+            100_000_000_000
+        } else {
+            10_000_000_000_000
+        };
+        let obs = BrokerOrderObservation {
+            request_id: wire.command_id,
+            venue_order_id: "venue-protect".into(),
+            status: if filled {
+                BrokerOrderStatus::Filled
+            } else {
+                BrokerOrderStatus::Cancelled
+            },
+            lots_requested: 1,
+            lots_executed: i64::from(filled),
+            actual_commission: None,
+            stages: if filled {
+                vec![BrokerFillStage {
+                    trade_id: "trade-protect".into(),
+                    lots: 1,
+                    execution_at: (ts + 2).into(),
+                    price: ExactMoney {
+                        currency: Currency::RUB(),
+                        amount_nanos,
+                    },
+                }]
+            } else {
+                vec![]
+            },
+            observed_at: (ts + 3).into(),
+            order_date: Some((ts + 1).into()),
+        };
+        journal
+            .observe_with_ioc_total(obs.clone(), filled.then_some(amount_nanos))
+            .unwrap();
+        drop(journal);
+        let time: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let restarted = ClassExecutionClient::new(
+            client,
+            order.trader_id(),
+            CacheView::new(shared.clone()),
+            time.clone(),
+            ClassMode::Sandbox(&config),
+        )
+        .unwrap()
+        .with_order_policy(None, Some(policy), DerivativeMode::DayAndIoc, true, None)
+        .unwrap();
+        let (reports, facts) = {
+            let owner = restarted.owner().unwrap().try_lock().unwrap();
+            let journal = owner.journal();
+            let reports =
+                [
+                    reports::order_report(account, journal.order(wire.command_id).unwrap(), &obs)
+                        .unwrap(),
+                ];
+            let facts = journal
+                .class_execution_facts(
+                    wire.command_id,
+                    restarted.scope.listing(id).unwrap(),
+                    &restarted.scope.book,
+                )
+                .unwrap();
+            journal
+                .verify_recovery_batch(
+                    &shared.borrow(),
+                    client,
+                    restarted.trader,
+                    restarted.scope.instruments(),
+                    &reports,
+                )
+                .unwrap();
+            (reports, facts)
+        };
+        assert!(reports[0].reduce_only);
+        let mut engine = ExecutionEngine::new(time, shared.clone(), None);
+        engine.register_client(Box::new(restarted)).unwrap();
+
+        let mut settled = facts;
+
+        if filled {
+            verify_derivative_exits(
+                &shared.borrow(),
+                client,
+                account,
+                &[entry.clone(), reports[0].clone()],
+                std::slice::from_ref(&entry_fact),
+            )
+            .unwrap();
+            engine
+                .recover_retained_order_acceptance(client, &reports, &settled)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, settled.clone())
+                .unwrap();
+            assert!(
+                engine
+                    .recover_retained_order_terminal(client, &reports)
+                    .is_err()
+            );
+            assert_eq!(
+                shared.borrow().position(&target).unwrap().quantity,
+                Quantity::from(1)
+            );
+            settled[0].commission = FillCommission::Final(Money::from("0.01 RUB"));
+            settled[0].ts_init = (ts + 4).into();
+        }
+
+        for _ in 0..2 {
+            verify_derivative_exits(
+                &shared.borrow(),
+                client,
+                account,
+                &[entry.clone(), reports[0].clone()],
+                std::slice::from_ref(&entry_fact),
+            )
+            .unwrap();
+            engine
+                .recover_retained_order_acceptance(client, &reports, &settled)
+                .unwrap();
+            engine
+                .recover_retained_execution_source(client, settled.clone())
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+            engine.verify_recovered_execution_facts().unwrap();
+            let cache = shared.borrow();
+            let native = cache.order(&cmd.client_order_id).unwrap();
+            assert_eq!(native.status(), reports[0].order_status);
+            assert_eq!(native.trade_ids().len(), usize::from(filled));
+            assert_eq!(
+                cache.position(&target).unwrap().quantity,
+                Quantity::from(if filled { 1 } else { 2 })
+            );
+        }
     }
 
     fn check_contract_stop_recovery(
