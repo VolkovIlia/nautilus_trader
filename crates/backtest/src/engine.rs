@@ -7928,10 +7928,30 @@ mod tests {
                 ),
             ];
             let handle = module.clone();
+            let reader = engine.kernel.portfolio.borrow().clone_shallow();
             let callback: Rc<dyn Fn(TimeEvent)> = Rc::new(move |_| {
+                assert!(reader.is_net_flat(&instrument));
+
                 for event in &events {
                     handle.apply_command(event.clone()).unwrap();
                 }
+                assert_eq!(reader.net_position(&instrument), Decimal::ONE);
+                assert_eq!(
+                    reader
+                        .net_position_for_account(&instrument, Some(&account))
+                        .unwrap(),
+                    Decimal::ONE
+                );
+                assert!(
+                    !reader
+                        .is_completely_net_flat_for_account(Some(&account))
+                        .unwrap()
+                );
+                assert!(
+                    reader
+                        .net_exposure(&instrument, None, Some(&account), None)
+                        .is_none()
+                );
             });
             engine
                 .kernel
@@ -7959,7 +7979,8 @@ mod tests {
             assert_eq!(ledger.revision(), 3);
             assert_eq!(ledger.balance(currency), Some(1_194_660_000_000));
             {
-                let portfolio = engine.kernel.portfolio.borrow();
+                let mut portfolio = engine.kernel.portfolio.borrow_mut();
+                assert_eq!(portfolio.net_position(&instrument), Decimal::ONE);
                 let samples = portfolio.snapshots(&account);
                 assert_eq!(samples.len(), 3);
                 assert!(samples[0].is_registration);
@@ -7969,6 +7990,30 @@ mod tests {
                 assert_eq!(samples[0].total_equity, vec![Money::from("2000 RUB")]);
                 assert_eq!(samples[1].total_equity, vec![Money::from("2009.66 RUB")]);
                 assert_eq!(samples[2].total_equity, samples[1].total_equity);
+                assert_eq!(
+                    portfolio.equity(&venue, Some(&account))[&currency],
+                    Money::from("2009.66 RUB")
+                );
+                assert_eq!(
+                    portfolio.mark_values(&venue, None)[&currency],
+                    Money::from("815 RUB")
+                );
+                assert_eq!(
+                    portfolio.net_exposure(&instrument, None, Some(&account), None),
+                    Some(Money::from("815 RUB"))
+                );
+                assert_eq!(
+                    portfolio.realized_pnl(&instrument),
+                    Some(Money::from("-1 RUB"))
+                );
+                assert_eq!(
+                    portfolio.unrealized_pnl(&instrument),
+                    Some(Money::from("10.66 RUB"))
+                );
+                assert_eq!(
+                    portfolio.total_pnl(&instrument),
+                    Some(Money::from("9.66 RUB"))
+                );
                 let analyzer = portfolio.try_analyzer().unwrap();
                 assert!((analyzer.total_pnl(Some(&currency), None).unwrap() - 9.66).abs() < 1e-8);
                 assert!(!analyzer.portfolio_returns().is_empty());

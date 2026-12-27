@@ -724,7 +724,7 @@ impl PyPortfolio {
 
     fn valuation_venues(&self, open_only: bool, account_id: Option<&AccountId>) -> Vec<Venue> {
         let mut venues = self.position_venues(open_only, account_id);
-        for venue in self.0.borrow().mixed_valuation_venues(account_id) {
+        for venue in self.0.borrow().dated_valuation_venues(account_id) {
             if !venues.contains(&venue) {
                 venues.push(venue);
             }

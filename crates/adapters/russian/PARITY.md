@@ -1736,6 +1736,20 @@ A tax debit remains an expense. The final analyzer balance reflects bond
 equity net of external transfers. The dynamic bond order interface still
 requires a separate funding source.
 
+With automatic equity sampling, the dynamic bond module updates
+`net_position` before order notifications. Pending executions count
+toward trade-date quantity. Settlement transfers title without counting
+the same execution twice.
+
+At a current isolated bond sample, the standard portfolio queries use
+the same RUB valuation as the equity curve. `mark_values` and
+`net_exposure` include clean value and accrued interest on settled
+holdings and signed unsettled trades. Equity also includes settlement
+cash obligations and outstanding coupon receivables. Realized and
+unrealized PnL include detached coupons attributed to their original
+issue. A price override cannot replace settlement evidence. Between
+samples the portfolio withholds the current valuation.
+
 ### Futures wallet transfers
 
 For an isolated derivatives account use

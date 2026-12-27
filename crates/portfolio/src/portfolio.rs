@@ -61,7 +61,7 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use self::mixed_snapshots::MixedMetric;
+use self::mixed_snapshots::DatedMetric;
 use crate::{config::PortfolioConfig, manager::AccountsManager, mixed::MixedInstrumentValue};
 
 // Sized for post-run backtest analysis (e.g. ~11 days at 1s cadence, or years
@@ -109,10 +109,8 @@ struct PortfolioState {
     calculated_transfers: BTreeMap<(AccountId, String), (UnixNanos, Money)>,
     dated_transfers: AHashMap<AccountId, Vec<(FinancialEvent, Money)>>,
     calculated_dividends: AHashMap<AccountId, dividends::DividendIncome>,
-    isolated_bond_values:
-        AHashMap<AccountId, BTreeMap<InstrumentId, crate::mixed::MixedBondValues>>,
     dated_bond_values: AHashMap<AccountId, (Currency, crate::mixed::MixedBondValues)>,
-    mixed_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
+    dated_instrument_values: AHashMap<AccountId, BTreeMap<InstrumentId, MixedInstrumentValue>>,
     dated_futures_observation_accounts: AHashMap<AccountId, InstrumentId>,
     dated_mixed_observation_accounts: AHashMap<AccountId, AHashSet<InstrumentId>>,
     dated_snapshot_revisions: AHashMap<AccountId, u64>,
@@ -381,9 +379,8 @@ impl PortfolioState {
             calculated_transfers: BTreeMap::new(),
             dated_transfers: AHashMap::new(),
             calculated_dividends: AHashMap::new(),
-            isolated_bond_values: AHashMap::new(),
             dated_bond_values: AHashMap::new(),
-            mixed_instrument_values: AHashMap::new(),
+            dated_instrument_values: AHashMap::new(),
             dated_futures_observation_accounts: AHashMap::new(),
             dated_mixed_observation_accounts: AHashMap::new(),
             dated_snapshot_revisions: AHashMap::new(),
@@ -426,8 +423,7 @@ impl PortfolioState {
         self.equity_curve_accounts.clear();
         self.equity_curve_finalized = false;
         self.portfolio_snapshots.clear();
-        self.mixed_instrument_values.clear();
-        self.isolated_bond_values.clear();
+        self.dated_instrument_values.clear();
         self.dated_bond_values.clear();
         self.dated_snapshot_revisions.clear();
         // Explicit account registration is configuration retained across backtest resets.
@@ -1017,6 +1013,7 @@ impl Portfolio {
         max_age_ns: u64,
     ) -> anyhow::Result<crate::bond::BondAccountSnapshot> {
         let exact = self.bond_account_snapshot(account_id, projection, book, marks, max_age_ns)?;
+        let rows = exact.instrument_values(projection)?;
         let money = |nanos| -> anyhow::Result<Money> {
             let decimal = Decimal::try_from_i128_with_scale(nanos, 9)?;
             let value = Money::from_decimal_exact(decimal, exact.currency)?;
@@ -1096,14 +1093,7 @@ impl Portfolio {
         state
             .dated_bond_values
             .insert(account_id, (exact.currency, exact.bond_values));
-        state.isolated_bond_values.insert(
-            account_id,
-            exact
-                .exposures
-                .iter()
-                .map(|entry| (entry.instrument, entry.bond_values))
-                .collect(),
-        );
+        state.dated_instrument_values.insert(account_id, rows);
         drop(state);
         drop(account);
         drop(cache);
@@ -1408,8 +1398,8 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
-        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
-            return self.mixed_totals(&ids, target_currency, MixedMetric::Unrealized);
+        if let Some(ids) = self.dated_accounts(*venue, account_id) {
+            return self.dated_totals(&ids, target_currency, DatedMetric::Unrealized);
         }
 
         let (unrealized_pnls, unpriced) =
@@ -1481,8 +1471,8 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
-        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
-            return self.mixed_totals(&ids, target_currency, MixedMetric::Realized);
+        if let Some(ids) = self.dated_accounts(*venue, account_id) {
+            return self.dated_totals(&ids, target_currency, DatedMetric::Realized);
         }
 
         let instrument_ids = {
@@ -1644,8 +1634,8 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<IndexMap<Currency, Money>> {
-        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
-            return self.mixed_totals(&ids, target_currency, MixedMetric::Exposure);
+        if let Some(ids) = self.dated_accounts(*venue, account_id) {
+            return self.dated_totals(&ids, target_currency, DatedMetric::Exposure);
         }
 
         let cache = self.cache.borrow();
@@ -1707,16 +1697,16 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
-        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+        if let Some(ids) = self.dated_accounts(instrument_id.venue, account_id) {
             // An isolated price cannot replace dated FX, settlement and accrual evidence.
             if price.is_some() {
                 return None;
             }
-            return self.mixed_value(
+            return self.dated_value(
                 &ids,
                 Some(*instrument_id),
                 target_currency,
-                MixedMetric::Unrealized,
+                DatedMetric::Unrealized,
             );
         }
 
@@ -1777,13 +1767,13 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<(Money, bool)> {
-        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+        if let Some(ids) = self.dated_accounts(instrument_id.venue, account_id) {
             return self
-                .mixed_value(
+                .dated_value(
                     &ids,
                     Some(*instrument_id),
                     target_currency,
-                    MixedMetric::Realized,
+                    DatedMetric::Realized,
                 )
                 .map(|amount| (amount, false));
         }
@@ -2000,12 +1990,9 @@ impl Portfolio {
             let &(currency, total) = state.dated_bond_values.get(&account_id)?;
             let marks = match instrument_id {
                 None => total,
-                Some(id) if state.bond_snapshot_accounts.contains(&account_id) => {
-                    *state.isolated_bond_values.get(&account_id)?.get(id)?
-                }
                 Some(id) => {
                     state
-                        .mixed_instrument_values
+                        .dated_instrument_values
                         .get(&account_id)?
                         .get(id)?
                         .bond_values?
@@ -2084,9 +2071,9 @@ impl Portfolio {
         venue: &Venue,
         account_id: Option<&AccountId>,
     ) -> IndexMap<Currency, Money> {
-        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+        if let Some(ids) = self.dated_accounts(*venue, account_id) {
             return self
-                .mixed_totals(&ids, None, MixedMetric::Mark)
+                .dated_totals(&ids, None, DatedMetric::Mark)
                 .unwrap_or_default();
         }
 
@@ -2113,9 +2100,9 @@ impl Portfolio {
         venue: &Venue,
         account_id: Option<&AccountId>,
     ) -> IndexMap<Currency, Money> {
-        if let Some(ids) = self.mixed_accounts(*venue, account_id) {
+        if let Some(ids) = self.dated_accounts(*venue, account_id) {
             return self
-                .mixed_totals(&ids, None, MixedMetric::Equity)
+                .dated_totals(&ids, None, DatedMetric::Equity)
                 .unwrap_or_default();
         }
 
@@ -2979,16 +2966,16 @@ impl Portfolio {
         account_id: Option<&AccountId>,
         target_currency: Option<Currency>,
     ) -> Option<Money> {
-        if let Some(ids) = self.mixed_accounts(instrument_id.venue, account_id) {
+        if let Some(ids) = self.dated_accounts(instrument_id.venue, account_id) {
             // An isolated price cannot replace dated FX, settlement and accrual evidence.
             if price.is_some() {
                 return None;
             }
-            return self.mixed_value(
+            return self.dated_value(
                 &ids,
                 Some(*instrument_id),
                 target_currency,
-                MixedMetric::Exposure,
+                DatedMetric::Exposure,
             );
         }
 
@@ -3210,7 +3197,7 @@ impl Portfolio {
         }
     }
 
-    /// Update trade-date net quantities from an acknowledged mixed account.
+    /// Update trade-date net quantities from an acknowledged mixed or isolated bond account.
     /// Pending bond trades affect exposure until title moves at settlement.
     /// The financial ledger remains the sole writer of balances and collateral.
     ///
@@ -3249,7 +3236,9 @@ impl Portfolio {
         }
         let mut state = self.inner.borrow_mut();
         anyhow::ensure!(
-            state.mixed_snapshot_accounts.contains(&account)
+            (state.mixed_snapshot_accounts.contains(&account)
+                || (state.bond_snapshot_accounts.contains(&account)
+                    && projection.is_single_currency_bond_book(Currency::RUB())))
                 && state.mixed_position_revisions.get(&account).is_none_or(
                     |(dataset, revision)| {
                         *dataset == projection.scope().dataset && *revision < projection.revision()
@@ -7788,6 +7777,40 @@ mod tests {
             portfolio.bond_mark_values_for_instrument(&account_id, &instrument),
             portfolio.bond_mark_values(&account_id)
         );
+        let venue = account_id.get_issuer();
+        let account = Some(&account_id);
+        let dirty = Money::from("1630 RUB");
+        let profit = Money::from("20.32 RUB");
+        assert_eq!(
+            portfolio.equity(&venue, account)[&currency],
+            Money::from("2020.32 RUB")
+        );
+        assert_eq!(portfolio.mark_values(&venue, None)[&currency], dirty);
+        assert_eq!(
+            portfolio.net_exposures(&venue, account, None).unwrap()[&currency],
+            dirty
+        );
+        assert_eq!(
+            portfolio.net_exposure(&instrument, None, account, None),
+            Some(dirty)
+        );
+        assert_eq!(
+            portfolio.net_exposure(&instrument, Some(Price::from("100")), account, None),
+            None
+        );
+        assert_eq!(
+            portfolio.net_exposure(&instrument, None, account, Some(Currency::USD())),
+            None
+        );
+        assert_eq!(
+            portfolio.total_pnl_for_account(&instrument, None, account, None),
+            Some(profit)
+        );
+        assert_eq!(
+            portfolio.total_pnls(&venue, None, None).unwrap()[&currency],
+            profit
+        );
+        assert_eq!(portfolio.unrealized_pnl(&instrument), Some(profit));
         assert_eq!(portfolio.snapshots(&account_id).len(), 2);
         assert_eq!(
             portfolio.build_snapshot(&account_id).unwrap().total_equity,
@@ -7812,6 +7835,15 @@ mod tests {
         // change the earned return, including accrued interest and fees.
         let funded_at = UnixNanos::from(2 * day + 2);
         set_time(&portfolio, funded_at);
+        assert!(portfolio.equity(&venue, account).is_empty());
+        assert!(portfolio.mark_values(&venue, None).is_empty());
+        assert!(
+            portfolio
+                .net_exposure(&instrument, None, account, None)
+                .is_none()
+        );
+        assert!(portfolio.total_pnls(&venue, None, None).is_none());
+
         projection
             .apply(
                 &book,
@@ -8239,7 +8271,7 @@ mod tests {
         {
             let mut state = portfolio.inner.borrow_mut();
             let values = state.dated_bond_values[&id].1;
-            state.mixed_instrument_values.entry(id).or_default().insert(
+            state.dated_instrument_values.entry(id).or_default().insert(
                 instrument,
                 MixedInstrumentValue {
                     signed_notional_nanos: 41_000_000_000,

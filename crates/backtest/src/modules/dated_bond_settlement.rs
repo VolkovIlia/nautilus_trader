@@ -808,6 +808,7 @@ const UTC_DAY_NS: u64 = 86_400_000_000_000;
 const MAX_EQUITY_SAMPLES: usize = 10_000;
 
 struct BondEquitySampling {
+    portfolio: RefCell<Option<Portfolio>>,
     marks: BTreeMap<InstrumentId, Vec<BondMark>>,
     max_age_ns: u64,
     schedule: RefCell<BondSampleSchedule>,
@@ -862,6 +863,7 @@ impl BondEquitySampling {
         Ok(Self {
             marks: index,
             max_age_ns,
+            portfolio: RefCell::new(None),
             schedule: RefCell::new(BondSampleSchedule::default()),
         })
     }
@@ -1028,6 +1030,19 @@ impl DynamicBondSettlementModule {
             max_age_ns,
         )?);
         Ok(self)
+    }
+
+    // Synchronize trade-date quantities before publishing order events. Cash
+    // and title continue to move only on the settlement ledger.
+    fn sync_positions(&self, state: &mut DynamicState) -> anyhow::Result<()> {
+        if let Some(sampling) = &self.equity_sampling
+            && let Some(portfolio) = sampling.portfolio.borrow().as_ref()
+            && let Err(e) = portfolio.sync_mixed_positions(self.account, &state.projection)
+        {
+            state.failed = true;
+            return Err(e.context("bond position sync failed after commit; reset required"));
+        }
+        Ok(())
     }
 
     fn check_sampling_command_clock(&self, now: UnixNanos) -> anyhow::Result<()> {
@@ -1424,6 +1439,7 @@ impl DynamicBondSettlementModule {
         )?;
         let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         drop(state);
 
         if mirrored {
@@ -1474,6 +1490,7 @@ impl DynamicBondSettlementModule {
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
         let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         drop(state);
 
         if mirrored {
@@ -1530,6 +1547,7 @@ impl DynamicBondSettlementModule {
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
         let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         *depth = staged_depth;
         drop(state);
 
@@ -1714,6 +1732,7 @@ impl DynamicBondSettlementModule {
         let notification = self.one_native_notification(&staged, clock.expected_revision)?;
         let mirrored = self.mirror_order_notifications(std::slice::from_ref(&notification))?;
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         *depth = staged_depth;
         drop(state);
         Ok(Some((notification, mirrored)))
@@ -1769,7 +1788,12 @@ impl DynamicBondSettlementModule {
             receipt.calculated_effects.is_empty() && !receipt.cash_applied,
             "dynamic bond command unexpectedly posts cash"
         );
+
+        if staged.revision() == state.projection.revision() {
+            return Ok(());
+        }
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         Ok(())
     }
 
@@ -1815,6 +1839,10 @@ impl DynamicBondSettlementModule {
             now,
             max_age_ns,
         )?;
+
+        if result.is_some() {
+            self.sync_positions(&mut state)?;
+        }
         Ok(result.map(|(preview, _)| preview))
     }
 
@@ -1920,7 +1948,10 @@ impl SimulationModule for DynamicBondSettlementModule {
             "automatic bond sampling requires a fresh non-streaming run"
         );
         sampling.prepare(start, end)?;
-        portfolio.register_bond_snapshot_account(self.account)
+        portfolio.register_bond_snapshot_account(self.account)?;
+        portfolio.sync_mixed_positions(self.account, &self.state.borrow().projection)?;
+        *sampling.portfolio.borrow_mut() = Some(portfolio.clone_shallow());
+        Ok(())
     }
 
     fn open_portfolio(&self, portfolio: &Portfolio, at: UnixNanos) -> anyhow::Result<()> {
@@ -2083,6 +2114,7 @@ impl SimulationModule for DynamicBondSettlementModule {
             Vec::new()
         };
         state.projection = staged;
+        self.sync_positions(&mut state)?;
         drop(state);
         Self::publish_native_notifications(&notifications);
         Ok(())
@@ -2115,6 +2147,7 @@ impl SimulationModule for DynamicBondSettlementModule {
         }
 
         if let Some(sampling) = &self.equity_sampling {
+            sampling.portfolio.borrow_mut().take();
             *sampling.schedule.borrow_mut() = BondSampleSchedule::default();
         }
         Ok(())

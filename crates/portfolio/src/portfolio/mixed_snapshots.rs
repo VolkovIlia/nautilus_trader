@@ -38,7 +38,7 @@ use super::{Portfolio, SNAPSHOT_BUFFER_CAP};
 use crate::mixed::{MixedAccountSnapshot, MixedMark};
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum MixedMetric {
+pub(super) enum DatedMetric {
     Realized,
     Unrealized,
     Exposure,
@@ -464,9 +464,9 @@ impl Portfolio {
         }
 
         if let Some(rows) = &last.instrument_values {
-            state.mixed_instrument_values.insert(id, rows.clone());
+            state.dated_instrument_values.insert(id, rows.clone());
         } else {
-            state.mixed_instrument_values.remove(&id);
+            state.dated_instrument_values.remove(&id);
         }
         let publish = (!restore).then(|| events[0].clone());
         state
@@ -487,16 +487,16 @@ impl Portfolio {
         Ok(())
     }
 
-    pub(super) fn mixed_accounts(
+    pub(super) fn dated_accounts(
         &self,
         venue: Venue,
         account: Option<&AccountId>,
     ) -> Option<Vec<AccountId>> {
-        let mut ids: Vec<_> = self
-            .inner
-            .borrow()
+        let state = self.inner.borrow();
+        let mut ids: Vec<_> = state
             .mixed_snapshot_accounts
             .iter()
+            .chain(&state.bond_snapshot_accounts)
             .filter(|id| id.get_issuer() == venue && account.is_none_or(|filter| filter == *id))
             .copied()
             .collect();
@@ -505,12 +505,12 @@ impl Portfolio {
     }
 
     #[cfg(feature = "python")]
-    pub(crate) fn mixed_valuation_venues(&self, account: Option<&AccountId>) -> Vec<Venue> {
-        let mut venues: Vec<_> = self
-            .inner
-            .borrow()
+    pub(crate) fn dated_valuation_venues(&self, account: Option<&AccountId>) -> Vec<Venue> {
+        let state = self.inner.borrow();
+        let mut venues: Vec<_> = state
             .mixed_snapshot_accounts
             .iter()
+            .chain(&state.bond_snapshot_accounts)
             .filter(|id| account.is_none_or(|filter| filter == *id))
             .map(AccountId::get_issuer)
             .collect();
@@ -518,26 +518,26 @@ impl Portfolio {
         venues
     }
 
-    pub(super) fn mixed_totals(
+    pub(super) fn dated_totals(
         &self,
         accounts: &[AccountId],
         target: Option<Currency>,
-        metric: MixedMetric,
+        metric: DatedMetric,
     ) -> Option<IndexMap<Currency, Money>> {
-        let value = self.mixed_value(accounts, None, target, metric)?;
+        let value = self.dated_value(accounts, None, target, metric)?;
 
-        if matches!(metric, MixedMetric::Exposure) && value.is_zero() {
+        if matches!(metric, DatedMetric::Exposure) && value.is_zero() {
             return Some(IndexMap::new());
         }
         Some(IndexMap::from([(value.currency, value)]))
     }
 
-    pub(super) fn mixed_value(
+    pub(super) fn dated_value(
         &self,
         accounts: &[AccountId],
         instrument: Option<InstrumentId>,
         target: Option<Currency>,
-        metric: MixedMetric,
+        metric: DatedMetric,
     ) -> Option<Money> {
         let state = self.inner.borrow();
         let currency = Currency::RUB();
@@ -552,14 +552,14 @@ impl Portfolio {
         for account in accounts {
             let event = state.current_dated_snapshot(*account, now)?;
             let value = if let Some(id) = instrument {
-                let Some(row) = state.mixed_instrument_values.get(account)?.get(&id) else {
+                let Some(row) = state.dated_instrument_values.get(account)?.get(&id) else {
                     continue;
                 };
                 let amount_nanos = match metric {
-                    MixedMetric::Realized => row.realized_nanos,
-                    MixedMetric::Unrealized => row.unrealized_nanos,
-                    MixedMetric::Exposure => row.signed_notional_nanos.checked_abs()?,
-                    MixedMetric::Equity | MixedMetric::Mark => return None,
+                    DatedMetric::Realized => row.realized_nanos,
+                    DatedMetric::Unrealized => row.unrealized_nanos,
+                    DatedMetric::Exposure => row.signed_notional_nanos.checked_abs()?,
+                    DatedMetric::Equity | DatedMetric::Mark => return None,
                 };
                 native(ExactMoney {
                     currency,
@@ -568,14 +568,14 @@ impl Portfolio {
                 .ok()?
             } else {
                 match metric {
-                    MixedMetric::Equity => *event.total_equity.first()?,
-                    MixedMetric::Realized => *event.realized_pnls.first()?,
-                    MixedMetric::Unrealized => *event.unrealized_pnls.first()?,
-                    MixedMetric::Exposure | MixedMetric::Mark => {
-                        let rows = state.mixed_instrument_values.get(account)?;
+                    DatedMetric::Equity => *event.total_equity.first()?,
+                    DatedMetric::Realized => *event.realized_pnls.first()?,
+                    DatedMetric::Unrealized => *event.unrealized_pnls.first()?,
+                    DatedMetric::Exposure | DatedMetric::Mark => {
+                        let rows = state.dated_instrument_values.get(account)?;
                         let amount_nanos = rows.values().try_fold(0_i128, |sum, row| {
                             let signed = row.signed_notional_nanos;
-                            sum.checked_add(if matches!(metric, MixedMetric::Exposure) {
+                            sum.checked_add(if matches!(metric, DatedMetric::Exposure) {
                                 signed.checked_abs()?
                             } else {
                                 signed

@@ -76,6 +76,41 @@ pub struct BondAccountSnapshot {
     pub bond_values: crate::mixed::MixedBondValues,
 }
 
+impl BondAccountSnapshot {
+    pub(crate) fn instrument_values(
+        &self,
+        projection: &FinancialProjection,
+    ) -> anyhow::Result<BTreeMap<InstrumentId, crate::mixed::MixedInstrumentValue>> {
+        let mut rows = BTreeMap::new();
+        for entry in &self.exposures {
+            rows.insert(
+                entry.instrument,
+                crate::mixed::MixedInstrumentValue {
+                    bond_values: Some(entry.bond_values),
+                    signed_notional_nanos: add(
+                        entry.settled_value_nanos,
+                        entry.unsettled_value_nanos,
+                    )?,
+                    realized_nanos: entry.realized_nanos,
+                    unrealized_nanos: entry.unrealized_nanos,
+                },
+            );
+        }
+        // Detached coupons affect PnL independently of the remaining securities.
+        // The account snapshot already includes their contribution once.
+        for (_, claim) in projection.claims() {
+            let row = rows.entry(claim.instrument()).or_default();
+            let outstanding = claim.outstanding().context("unknown coupon receivable")?;
+            row.realized_nanos = add(row.realized_nanos, claim.realized())?;
+            row.unrealized_nanos = add(
+                row.unrealized_nanos,
+                sub(outstanding, claim.outstanding_basis())?,
+            )?;
+        }
+        Ok(rows)
+    }
+}
+
 fn add(a: i128, b: i128) -> anyhow::Result<i128> {
     a.checked_add(b).context("bond valuation overflow")
 }
@@ -614,7 +649,10 @@ mod tests {
 
     #[rstest::rstest]
     fn everdeep_bond_portfolio_equity_continuous_across_settlement() {
-        use nautilus_model::financial::FuturesOrderReservations;
+        use nautilus_model::financial::{
+            ClaimPayment, CouponAccrual, Entitlement, FuturesOrderReservations, RightKind,
+            TitleMovement,
+        };
 
         let currency: Currency = "RUB".parse().unwrap();
         let instrument: InstrumentId = "OFZ.MOEX".parse().unwrap();
@@ -849,5 +887,100 @@ mod tests {
             settled.realized_nanos + settled.unrealized_nanos,
             pending.unrealized_nanos
         );
+
+        // The outstanding coupon earns 5.32 above basis. Payment moves it
+        // from unrealized to realized, less one ruble withheld.
+        let mut attached = book.ordered_versions().remove(0);
+        attached.effective_to = Some(6_u64.into());
+        let ex = DatedTerms {
+            id: "ex".into(),
+            effective_from: 6_u64.into(),
+            effective_to: None,
+            available_at: 6_u64.into(),
+            source_sha256: "c".repeat(64),
+            supersedes: Some(attached.id.clone()),
+            ..attached
+        };
+        let books = TermsBook::new(vec![attached, ex]).unwrap();
+        let entitlement = Entitlement {
+            claim_id: "coupon".into(),
+            instrument,
+            kind: RightKind::Coupon,
+            terms_id: "ex".into(),
+            attached_terms_id: Some("bond".into()),
+            accrual: Some(CouponAccrual {
+                date: "2026-12-09".parse().unwrap(),
+                attached_per_unit: Decimal::from(15),
+                ex_per_unit: Decimal::ZERO,
+            }),
+            record_at: 6_u64.into(),
+            ex_at: 6_u64.into(),
+            payment_at: 8_u64.into(),
+            title_complete_through: 6_u64.into(),
+            calendar_id: "fixture".into(),
+            titles: vec![TitleMovement {
+                title_id: "trade".into(),
+                position_id: "p".into(),
+                quantity: Decimal::from(2),
+                acquired_basis_nanos: 24_680_000_000,
+                trade_at: 2_u64.into(),
+                settled_at: 5_u64.into(),
+            }],
+            amount_per_unit: Some(Decimal::from(15)),
+            unavailable_reason: None,
+            funding: vec![],
+        };
+        let payment = ClaimPayment {
+            claim_id: "coupon".into(),
+            instrument,
+            kind: RightKind::Coupon,
+            total: 30_000_000_000,
+            paid: 30_000_000_000,
+            tax: 1_000_000_000,
+            final_payment: true,
+            supersedes: None,
+            funding: vec![],
+        };
+
+        for (at, action, realized, unrealized) in [
+            (
+                6,
+                FinancialAction::DetachRight(entitlement),
+                -1_000_000_000,
+                21_320_000_000,
+            ),
+            (
+                8,
+                FinancialAction::PayRight(payment),
+                3_320_000_000,
+                16_000_000_000,
+            ),
+        ] {
+            projection
+                .apply(
+                    &books,
+                    event(&format!("coupon-{at}"), projection.revision(), at, action),
+                )
+                .unwrap();
+            let mut observed = mark(at);
+            observed.quote.terms_id = "ex".into();
+            observed.quote.accrued_per_bond = Decimal::ZERO;
+            let sample = value_account(
+                &projection,
+                &books,
+                account,
+                currency,
+                &[observed],
+                at.into(),
+                0,
+            )
+            .unwrap();
+            let row = sample.instrument_values(&projection).unwrap()[&instrument];
+            assert_eq!(row.signed_notional_nanos, 1_600_000_000_000);
+            assert_eq!(row.realized_nanos, realized);
+            assert_eq!(row.unrealized_nanos, unrealized);
+            assert_eq!(row.realized_nanos, sample.realized_nanos);
+            assert_eq!(row.unrealized_nanos, sample.unrealized_nanos);
+        }
     }
 }
