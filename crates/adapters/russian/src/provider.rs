@@ -539,6 +539,10 @@ impl VerifiedInstrument {
     // Both observations come from the same typed endpoint. Unlike an archived
     // listing, a live refresh cannot drop a previously supplied contract field.
     pub(crate) fn check_execution_refresh(&self, current: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.manifest == current.manifest,
+            "execution refresh changed the verified instrument mapping"
+        );
         let family = self.manifest.family;
         let original = &self.source["instrument"];
         let row = &current.source["instrument"];
@@ -1610,16 +1614,24 @@ impl TBankInstrumentUniverse {
         items: impl IntoIterator<Item = &'a VerifiedInstrument>,
         commit: impl FnOnce() -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        if !self.listing_details.is_empty() {
+        let mut staged = Vec::new();
+
+        for item in items {
+            let id = item.manifest.mapping.instrument;
+            anyhow::ensure!(
+                self.manifest(&id)? == &item.manifest,
+                "live reference does not match the selected instrument mapping for {id}"
+            );
+
+            if self.listing_details.is_empty() {
+                let details = listing_details(item.manifest.family, &item.source["instrument"])?;
+                staged.push((id, details));
+            }
+        }
+
+        if staged.is_empty() {
             return commit();
         }
-        let staged = items
-            .into_iter()
-            .map(|item| {
-                let details = listing_details(item.manifest.family, &item.source["instrument"])?;
-                Ok((item.manifest.mapping.instrument, details))
-            })
-            .collect::<anyhow::Result<Vec<_>>>()?;
         self.commit_live_details(staged, commit)
     }
 
@@ -3011,6 +3023,53 @@ pub(crate) mod tests {
                 .archived_reference(id, json!({"instrument":row}), 12.into())
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case::instrument_uid("uid")]
+    #[case::position_uid("positionUid")]
+    #[case::lot_size("lot")]
+    fn execution_refresh_rejects_an_independently_valid_replacement(#[case] field: &str) {
+        let mut selected = manifest();
+        let mut source = share();
+        let mut dated = terms();
+        let original = verify(source.clone(), &selected, &dated, 10.into()).unwrap();
+
+        match field {
+            "uid" => {
+                selected.mapping.uid = "new-uid".into();
+                source["instrument"][field] = json!(selected.mapping.uid);
+            }
+            "positionUid" => {
+                selected.position_uid = "new-position".into();
+                source["instrument"][field] = json!(selected.position_uid);
+            }
+            "lot" => {
+                selected.mapping.lot_size = 100;
+                dated.money.lot_size = Decimal::from(100);
+                source["instrument"][field] = json!(100);
+            }
+            _ => unreachable!(),
+        }
+        let current = verify(source, &selected, &dated, 11.into()).unwrap();
+        assert!(original.check_execution_refresh(&current).is_err());
+
+        let universe = TBankInstrumentUniverse::new(
+            vec![manifest()],
+            Arc::new(TermsBook::new(vec![terms()]).unwrap()),
+        )
+        .unwrap();
+        let mut committed = false;
+        assert!(
+            universe
+                .retain_with_commit([&current], || {
+                    committed = true;
+                    Ok(())
+                })
+                .is_err()
+        );
+        assert!(!committed);
+        universe.retain_live_details([&original]).unwrap();
     }
 
     #[rstest::rstest]
