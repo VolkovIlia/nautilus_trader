@@ -1939,8 +1939,8 @@ together. Settlement and valuation continue to the configured end even
 when the catalog ends early or the query returns no rows.
 
 Checkpoint capture supports empty `data`, quotes, trades, externally
-aggregated bars and catalog L3 deltas
-for scheduled instruments, with or without `chunk_size`. Rust and Python
+aggregated bars, status updates, session closes and catalog L3 deltas for
+scheduled instruments, with or without `chunk_size`. Rust and Python
 also accept these rows through `BacktestEngine.add_data`. Use complete L3
 frames with data engine delta buffering disabled. The checkpoint preserves
 the managed L3 book seen by the strategy separately from executable depth,
@@ -1951,11 +1951,13 @@ The engine collects the remaining rows across chunks, so memory usage
 grows with the remaining input. The serialized limit is 1.5 GiB.
 
 For recovery, leave `data` empty and omit `chunk_size`. The engine restores
-cached quotes, trades, external bars and managed books before strategy
-startup without publishing
-past callbacks. Keep the trade and bar cache capacities large enough for
-the saved histories. Internal bar aggregation state is outside the checkpoint.
-It replays the remaining rows in their original order,
+cached quotes, trades, external bars, status history, the latest session
+close and managed books before strategy startup without publishing past
+callbacks. Trading restrictions and the reopening time survive eviction
+of older statuses from the cache. Liquidity must still meet both event and
+receipt time checks after reopening. Keep cache capacities large enough
+for the saved histories. Internal bar aggregation state is outside the
+checkpoint. The engine replays the remaining rows in their original order,
 including ties across streams, without reopening the catalog.
 The example below captures a run using only scheduled data.
 

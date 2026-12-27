@@ -2460,6 +2460,87 @@ def test_option_premium_emulated_limit_reserves_at_release_and_fills(
         engine.dispose()
 
 
+@pytest.mark.parametrize("boundary", [104, 105])
+def test_option_premium_checkpoint_restores_trading_pause(boundary: int) -> None:
+    """
+    Recover a paused market before or after a denied order.
+    """
+    contract, replay = _premium_limit_replay(200_020_000_000)
+    wire = json.dumps(replay)
+    pause = InstrumentStatus(contract.id, MarketStatusAction.PAUSE, 104, 104, is_trading=False)
+    reopen = InstrumentStatus(contract.id, MarketStatusAction.TRADING, 106, 106, is_trading=True)
+
+    close = InstrumentClose(
+        contract.id,
+        Price.from_str("1.00"),
+        InstrumentCloseType.END_OF_SESSION,
+        101,
+        103,
+    )
+
+    class SessionProbe(_PremiumLimitProbe):
+        def on_start(self) -> None:
+            self.trade_on_snapshot = self.clock.timestamp_ns() >= 104
+            super().on_start()
+            self.statuses = []
+            self.initial_status = self.cache.instrument_status(self.instrument_id)
+            self.initial_close = self.cache.instrument_close(self.instrument_id)
+            self.subscribe_instrument_status(self.instrument_id)
+
+        def on_instrument_status(self, event: InstrumentStatus) -> None:
+            self.statuses.append(event)
+
+        def on_portfolio_snapshot(self, snapshot: PortfolioSnapshot) -> None:
+            if snapshot.ts_event == 105:
+                self._buy()
+
+    config = StrategyConfig(strategy_id=StrategyId("OPTIONS-001"))
+    original = SessionProbe(config)
+    original.instrument_id = contract.id
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_mixed_strategy_replay_json(wire, [contract])
+        engine.add_data([pause, reopen])
+        engine.add_data([close])
+        engine.request_mixed_strategy_checkpoint(boundary)
+        engine.add_strategy(original)
+        engine.run(start=100, end=110)
+        expected = json.loads(engine.mixed_run_reports_json())
+        checkpoint, digest = engine.take_mixed_strategy_checkpoint()
+    finally:
+        engine.dispose()
+
+    assert original.statuses == [pause, reopen]
+    assert len(original.denials) == 1
+    assert "not trading" in original.denials[0]
+    assert original.fill_times == [106]
+
+    resumed = SessionProbe(config)
+    resumed.instrument_id = contract.id
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    try:
+        engine.add_strategy(resumed)
+        engine.run_recovered_mixed_strategy_json(
+            wire,
+            [contract],
+            checkpoint,
+            digest,
+            json.loads(checkpoint)["revision"],
+            boundary,
+            110,
+        )
+        actual = json.loads(engine.mixed_run_reports_json())
+    finally:
+        engine.dispose()
+
+    assert resumed.initial_status == pause
+    assert resumed.initial_close == close
+    assert resumed.statuses == [reopen]
+    assert resumed.denials == (original.denials if boundary == 104 else [])
+    assert resumed.fill_times == [106]
+    assert actual == expected
+
+
 @pytest.mark.parametrize("chunk_size", [None, 1])
 def test_option_premium_checkpoint_restores_trades_and_bars(
     tmp_path: Path,

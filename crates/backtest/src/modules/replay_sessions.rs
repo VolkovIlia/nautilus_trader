@@ -15,14 +15,15 @@
 
 //! Point-in-time trading permissions for scheduled venues with executable L3 books.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::InstrumentStatus, enums::MarketStatusAction, identifiers::InstrumentId,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Session {
     event: UnixNanos,
     received: UnixNanos,
@@ -30,12 +31,59 @@ struct Session {
     reopened: Option<(UnixNanos, UnixNanos)>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct ReplaySessions(BTreeMap<InstrumentId, Session>);
 
 impl ReplaySessions {
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(super) fn validate_checkpoint(
+        &self,
+        at: UnixNanos,
+        instruments: &BTreeSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        for (id, state) in &self.0 {
+            anyhow::ensure!(
+                instruments.contains(id)
+                    && !state.event.is_zero()
+                    && state.event <= state.received
+                    && state.received <= at
+                    && state.reopened.is_none_or(|(event, received)| {
+                        state.trading
+                            && !event.is_zero()
+                            && event <= received
+                            && event <= state.event
+                            && received <= state.received
+                    }),
+                "invalid scheduled session checkpoint"
+            );
+        }
+        Ok(())
+    }
+
+    // The cache can evict a pause and the first trading status after it.
+    // In that case the financial owner still retains the reopening boundary.
+    pub(super) fn check_history(&self, rows: &[InstrumentStatus]) -> anyhow::Result<()> {
+        let mut visible = Self::default();
+
+        for row in rows {
+            visible.observe(row)?;
+        }
+        anyhow::ensure!(
+            self.0.len() == visible.0.len()
+                && self.0.iter().all(|(id, state)| {
+                    visible.0.get(id).is_some_and(|last| {
+                        last.event == state.event
+                            && last.received == state.received
+                            && last.trading == state.trading
+                            && (last.reopened.is_none() || last.reopened == state.reopened)
+                    })
+                }),
+            "scheduled session and status history disagree"
+        );
+        Ok(())
     }
 
     pub(super) fn observe(&mut self, status: &InstrumentStatus) -> anyhow::Result<()> {
@@ -119,6 +167,35 @@ mod tests {
             None,
             None,
         )
+    }
+
+    #[rstest::rstest]
+    fn scheduled_status_checkpoint_preserves_reopening_after_cache_eviction() {
+        let mut sessions = ReplaySessions::default();
+        let halt = status(MarketStatusAction::Pause, 2, 3);
+        let id = halt.instrument_id;
+        let ids = [id].into_iter().collect();
+        let open = status(MarketStatusAction::Trading, 5, 6);
+        let latest = status(MarketStatusAction::Trading, 7, 8);
+        sessions.observe(&halt).unwrap();
+        sessions.observe(&open).unwrap();
+        sessions.observe(&latest).unwrap();
+        let bytes = serde_json::to_vec(&sessions).unwrap();
+        let restored: ReplaySessions = serde_json::from_slice(&bytes).unwrap();
+        restored.validate_checkpoint(8_u64.into(), &ids).unwrap();
+        assert!(restored.validate_checkpoint(7_u64.into(), &ids).is_err());
+        assert!(
+            restored
+                .validate_checkpoint(8_u64.into(), &BTreeSet::new())
+                .is_err()
+        );
+        restored.check_history(&[latest]).unwrap();
+        restored.check_history(&[halt, open, latest]).unwrap();
+        assert!(restored.check_history(&[halt, latest]).is_err());
+        assert!(restored.check_history(&[]).is_err());
+        assert!(!restored.can_match(id, 4_u64.into(), Some(8_u64.into())));
+        assert!(!restored.can_match(id, 5_u64.into(), Some(5_u64.into())));
+        assert!(restored.can_match(id, 5_u64.into(), Some(6_u64.into())));
     }
 
     #[rstest::rstest]

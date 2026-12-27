@@ -1278,6 +1278,11 @@ fn validate_remaining_reservation(
 #[serde(deny_unknown_fields)]
 struct MixedCoreCheckpoint {
     version: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "super::replay_sessions::ReplaySessions::is_empty"
+    )]
+    sessions: super::replay_sessions::ReplaySessions,
     at: UnixNanos,
     config_digest: String,
     financial: Vec<u8>,
@@ -2529,7 +2534,6 @@ impl DatedMixedModule {
         anyhow::ensure!(
             ledger.pending_depth.is_empty()
                 && ledger.pending_matches.is_empty()
-                && ledger.sessions.is_empty()
                 && state.opened
                 && !state.failed
                 && state.pending.is_none()
@@ -2560,7 +2564,8 @@ impl DatedMixedModule {
                 .orders
                 .capture_recovery_package(&ledger.projection, &self.book, at)?;
         let checkpoint = MixedCoreCheckpoint {
-            version: 3,
+            version: if ledger.sessions.is_empty() { 3 } else { 4 },
+            sessions: ledger.sessions.clone(),
             at,
             config_digest: self.core_config_digest()?,
             financial,
@@ -2735,8 +2740,11 @@ impl DatedMixedModule {
             "mixed core checkpoint size or digest mismatch"
         );
         let checkpoint: MixedCoreCheckpoint = serde_json::from_slice(bytes)?;
+        checkpoint
+            .sessions
+            .validate_checkpoint(at, &self.market_instruments)?;
         anyhow::ensure!(
-            checkpoint.version == 3
+            checkpoint.version == (if checkpoint.sessions.is_empty() { 3 } else { 4 })
                 && checkpoint.at == at
                 && checkpoint.revision == expected_revision
                 && checkpoint.config_digest == self.core_config_digest()?
@@ -2940,7 +2948,7 @@ impl DatedMixedModule {
             .map(native)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let ledger = Ledger {
-            sessions: super::replay_sessions::ReplaySessions::default(),
+            sessions: checkpoint.sessions,
             projection,
             orders,
             sampled_orders,
@@ -4022,6 +4030,14 @@ impl DatedMixedModule {
 
     pub(crate) const fn account_id(&self) -> AccountId {
         self.account
+    }
+
+    pub(crate) fn check_status_history(&self, statuses: &[InstrumentStatus]) -> anyhow::Result<()> {
+        self.state
+            .try_borrow()?
+            .committed
+            .sessions
+            .check_history(statuses)
     }
 
     pub(crate) fn observe_status(&self, status: &InstrumentStatus) -> anyhow::Result<()> {

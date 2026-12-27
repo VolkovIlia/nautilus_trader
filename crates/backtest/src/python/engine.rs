@@ -3463,7 +3463,9 @@ for chunk in (None, 1):
 class StatusStrategy(MixedStrategy):
     def on_start(self):
         super().on_start()
-        self.clock.cancel_timer("submit")
+        if not getattr(self, "restored", False):
+            self.clock.cancel_timer("submit")
+        self.initial_status = self.cache.instrument_status(instruments[0])
         self.statuses = []
         self.denied = []
         self.expired = []
@@ -3484,13 +3486,24 @@ class StatusStrategy(MixedStrategy):
         self.expired.append((event.instrument_id, event.ts_event))
 
 for chunk in (None, 1):
-    node, observed = scheduled_node("status", 1, StatusStrategy, [status_feed], chunk_size=chunk)
-    node.run()
+    node, observed = scheduled_node("status", 1, StatusStrategy, [status_feed], chunk_size=chunk, mixed_checkpoint_at=4)
+    baseline, = node.run()
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("status")
     assert observed.statuses == [(False, 3), (True, 5)], observed.statuses
     assert len(observed.denied) == 1 and observed.denied[0][0] == instruments[0], observed.denied
     assert "not trading" in observed.denied[0][1], observed.denied
     assert len(observed.fills) == 3 and len(observed.accepted) == 4, observed.accepted
     assert observed.expired == [(instruments[0], 7)], observed.expired
+    node.dispose()
+
+    resume = (saved, fingerprint, json.loads(saved)["revision"])
+    node, restarted = scheduled_node("paused", 4, StatusStrategy, mixed_resume=resume)
+    result, = node.run()
+    assert restarted.initial_status.is_trading is False
+    assert restarted.statuses == [(True, 5)]
+    assert restarted.expired == [(instruments[0], 7)]
+    assert restarted.accepted == observed.accepted and restarted.fills == observed.fills
+    assert json.loads(result.summary["mixed_run_reports_json"]) == json.loads(baseline.summary["mixed_run_reports_json"])
     node.dispose()
 
 class SnapshotStrategy(MixedStrategy):
@@ -3520,9 +3533,15 @@ class SessionStrategy(CatalogStrategy):
         self.closes.append((close, self.clock.timestamp_ns(), self.cache.instrument_close(close.instrument_id)))
 
 for chunk in (None, 1):
-    node, observed = scheduled_node("close", 1, SessionStrategy, [*signals, close_feed], chunk_size=chunk)
+    node, observed = scheduled_node("close", 1, SessionStrategy, [*signals, close_feed], chunk_size=chunk, mixed_checkpoint_at=4)
     check_scheduled(node, observed, "close")
     assert observed.closes == [(session_close, 6, session_close)], observed.closes
+    saved, fingerprint = node.take_mixed_strategy_checkpoint("close")
+    node.dispose()
+    resume = (saved, fingerprint, json.loads(saved)["revision"])
+    node, restarted = scheduled_node("reclose", 4, SessionStrategy, mixed_resume=resume)
+    check_scheduled(node, restarted, "reclose")
+    assert restarted.closes == [(session_close, 6, session_close)]
     node.dispose()
     for bad_feed, reason in [
         (early_snapshot, "precedes its event"),
@@ -3579,7 +3598,7 @@ if day:
 
 for invalid_config in (
     {"data": [internal_bar]},
-    {"data": [*signals, status_feed], "mixed_checkpoint_at": 4},
+    {"data": [*signals, snapshot_feed], "mixed_checkpoint_at": 4},
     {"data": [depth]},
     {"data": [outside]},
     {"chunk_size": 1},

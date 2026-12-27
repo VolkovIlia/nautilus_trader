@@ -60,8 +60,8 @@ use nautilus_execution::models::{fee::FeeModel, fill::FillModelHandle};
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{
-        Bar, Data, DataBatch, DataRef, HasTsInit, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        TradeTick, order::BookOrder,
+        Bar, Data, DataBatch, DataRef, HasTsInit, InstrumentClose, InstrumentStatus,
+        OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick, order::BookOrder,
     },
     enums::{AccountType, AggregationSource, BookType, InstrumentCloseType, OmsType},
     financial::{ExactMoney, VariationFormula},
@@ -191,6 +191,8 @@ impl MixedLocalTrigger {
 // Keep the event boundaries and cross-stream tie order of the native feed.
 #[derive(serde::Serialize, serde::Deserialize)]
 enum MixedFeedRow {
+    Status(InstrumentStatus),
+    Close(InstrumentClose),
     Trade(TradeTick),
     Bar(Bar),
     Quote(QuoteTick),
@@ -201,19 +203,23 @@ enum MixedFeedRow {
 impl MixedFeedRow {
     fn from_row(data: DataRef<'_>) -> anyhow::Result<Self> {
         match data {
+            DataRef::InstrumentStatus(row) => Ok(Self::Status(*row)),
+            DataRef::InstrumentClose(row) => Ok(Self::Close(*row)),
             DataRef::Trade(row) => Ok(Self::Trade(*row)),
             DataRef::Bar(row) => Ok(Self::Bar(*row)),
             DataRef::Quote(row) => Ok(Self::Quote(*row)),
             DataRef::BookDelta(row) => Ok(Self::Delta(*row)),
             DataRef::BookDeltas(rows) => Ok(Self::Deltas(rows.clone())),
             _ => anyhow::bail!(
-                "mixed checkpoint requires quotes, trades, external bars or L3 deltas"
+                "mixed checkpoint requires quotes, trades, external bars, statuses, session closes or L3 deltas"
             ),
         }
     }
 
     fn data(&self) -> DataRef<'_> {
         match self {
+            Self::Status(row) => DataRef::InstrumentStatus(row),
+            Self::Close(row) => DataRef::InstrumentClose(row),
             Self::Trade(row) => DataRef::Trade(row),
             Self::Bar(row) => DataRef::Bar(row),
             Self::Quote(row) => DataRef::Quote(row),
@@ -224,6 +230,8 @@ impl MixedFeedRow {
 
     fn into_data(self) -> Data {
         match self {
+            Self::Status(row) => Data::InstrumentStatus(row),
+            Self::Close(row) => Data::InstrumentClose(row),
             Self::Trade(row) => Data::Trade(row),
             Self::Bar(row) => Data::Bar(row),
             Self::Quote(row) => Data::Quote(row),
@@ -296,6 +304,10 @@ struct MixedFeedCheckpoint {
     // Restore cache contents without publishing past rows to subscribers.
     history: Vec<QuoteTick>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    statuses: Vec<InstrumentStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    closes: Vec<InstrumentClose>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     trades: Vec<TradeTick>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bars: Vec<Bar>,
@@ -310,6 +322,20 @@ struct MixedFeedCheckpoint {
 }
 
 impl MixedFeedCheckpoint {
+    fn supports_version(&self, version: u32) -> bool {
+        (version == 3 || self.pending.is_empty())
+            && (version >= 4 || self.books.is_empty())
+            && (version >= 5 || (self.trades.is_empty() && self.bars.is_empty()))
+            && (version >= 6 || (self.statuses.is_empty() && self.closes.is_empty()))
+            && self.feed.iter().all(|row| match row {
+                MixedFeedRow::Quote(_) | MixedFeedRow::Delta(_) | MixedFeedRow::Deltas(_) => {
+                    version >= 4
+                }
+                MixedFeedRow::Trade(_) | MixedFeedRow::Bar(_) => version >= 5,
+                MixedFeedRow::Status(_) | MixedFeedRow::Close(_) => version >= 6,
+            })
+    }
+
     fn validate(&self, at: UnixNanos, risk: &RiskEngine, cache: &Cache) -> anyhow::Result<()> {
         anyhow::ensure!(
             (self.pending.is_empty() || self.feed.is_empty())
@@ -346,6 +372,33 @@ impl MixedFeedCheckpoint {
                     "invalid mixed L3 batch"
                 );
             }
+        }
+
+        anyhow::ensure!(
+            self.statuses
+                .windows(2)
+                .all(|pair| pair[0].instrument_id <= pair[1].instrument_id)
+                && self
+                    .statuses
+                    .chunk_by(|a, b| a.instrument_id == b.instrument_id)
+                    .all(|rows| rows.len() <= cache.config().data_capacity
+                        && risk.has_mixed_submit_route(rows[0].instrument_id)
+                        && rows.iter().all(|row| row.ts_init <= at)),
+            "invalid mixed status history"
+        );
+        anyhow::ensure!(
+            self.closes
+                .windows(2)
+                .all(|pair| pair[0].instrument_id < pair[1].instrument_id)
+                && self
+                    .closes
+                    .iter()
+                    .all(|row| row.ts_init <= at && risk.has_mixed_submit_route(row.instrument_id)),
+            "invalid mixed close history"
+        );
+
+        for close in &self.closes {
+            validate_scheduled_observation(DataRef::InstrumentClose(close), close.ts_event)?;
         }
 
         for rows in self
@@ -463,27 +516,11 @@ impl MixedStrategyCheckpoint {
         anyhow::ensure!(
             matches!(
                 (self.version, &self.order_counts, &self.quotes),
-                (1, None, None) | (2, Some(_), None) | (3..=5, Some(_), Some(_))
+                (1, None, None) | (2, Some(_), None) | (3..=6, Some(_), Some(_))
             ) && self
                 .quotes
                 .as_ref()
-                .is_none_or(|quotes| match self.version {
-                    3 =>
-                        quotes.feed.is_empty()
-                            && quotes.books.is_empty()
-                            && quotes.trades.is_empty()
-                            && quotes.bars.is_empty(),
-                    4 =>
-                        quotes.pending.is_empty()
-                            && quotes.trades.is_empty()
-                            && quotes.bars.is_empty()
-                            && !quotes.feed.iter().any(|row| matches!(
-                                row,
-                                MixedFeedRow::Trade(_) | MixedFeedRow::Bar(_)
-                            )),
-                    5 => quotes.pending.is_empty(),
-                    _ => false,
-                })
+                .is_none_or(|feed| feed.supports_version(self.version))
                 && self.at == at
                 && self.revision == revision,
             "mixed strategy checkpoint metadata mismatch"
@@ -1379,6 +1416,8 @@ impl BacktestEngine {
             .map(MixedPublicBook::capture)
             .collect::<anyhow::Result<Vec<_>>>()?;
         let mut history = Vec::new();
+        let mut statuses = Vec::new();
+        let mut closes = Vec::new();
         let mut trades = Vec::new();
         let mut bars = Vec::new();
         let mut kinds = cache.bar_types(None, None, AggregationSource::External);
@@ -1393,6 +1432,14 @@ impl BacktestEngine {
         }
 
         for id in ids {
+            if let Some(rows) = cache.instrument_statuses(&id) {
+                statuses.extend(rows.into_iter().rev());
+            }
+
+            if let Some(close) = cache.instrument_close(&id) {
+                closes.push(*close);
+            }
+
             if let Some(rows) = cache.trades(&id) {
                 trades.extend(rows.into_iter().rev());
             }
@@ -1401,8 +1448,11 @@ impl BacktestEngine {
                 history.extend(rows.into_iter().rev());
             }
         }
+        runtime.module.check_status_history(&statuses)?;
         let quotes = MixedFeedCheckpoint {
             history,
+            statuses,
+            closes,
             trades,
             bars,
             pending: Vec::new(),
@@ -1473,7 +1523,7 @@ impl BacktestEngine {
         );
         let quotes = self.capture_mixed_feed(at, runtime)?;
         let package = MixedStrategyCheckpoint {
-            version: if quotes.is_some() { 5 } else { 2 },
+            version: if quotes.is_some() { 6 } else { 2 },
             quotes,
             order_counts: Some(counts),
             at,
@@ -1642,6 +1692,25 @@ impl BacktestEngine {
                                     && quotes.bars.iter().all(|bar| !cache.has_bars(&bar.bar_type)),
                                 "mixed recovery requires an empty trade and bar cache"
                             );
+
+                            runtime.module.check_status_history(&quotes.statuses)?;
+                            anyhow::ensure!(
+                                quotes.statuses.iter().all(|row| cache
+                                    .instrument_status(&row.instrument_id)
+                                    .is_none())
+                                    && quotes.closes.iter().all(|row| cache
+                                        .instrument_close(&row.instrument_id)
+                                        .is_none()),
+                                "mixed recovery requires an empty status and close cache"
+                            );
+
+                            for status in quotes.statuses {
+                                cache.add_instrument_status(status)?;
+                            }
+
+                            for close in quotes.closes {
+                                cache.cache_instrument_close(close);
+                            }
 
                             for book in quotes.books {
                                 anyhow::ensure!(
@@ -2028,7 +2097,7 @@ impl BacktestEngine {
     /// Request an in-memory strategy checkpoint at an exact scheduled replay
     /// boundary. Capture occurs after settlement, samples and notification delivery.
     /// A timestamp that is never reached produces no checkpoint.
-    /// Quotes, trades, external bars and L3 deltas retain their remaining rows.
+    /// Quotes, trades, external bars, statuses, session closes and L3 deltas retain their remaining rows.
     /// Unsupported local triggers and other external feeds prevent capture.
     ///
     /// # Errors
@@ -2050,12 +2119,12 @@ impl BacktestEngine {
                 matches!(
                     data,
                     DataRef::Quote(_)
-                        | DataRef::Trade(_)
+                        | DataRef::InstrumentStatus(_) | DataRef::InstrumentClose(_) | DataRef::Trade(_)
                         | DataRef::Bar(_)
                         | DataRef::BookDelta(_)
                         | DataRef::BookDeltas(_)
                 ) && risk.has_mixed_submit_route(data.instrument_id()),
-                "mixed checkpoints require scoped quotes, trades, external bars or L3 deltas"
+                "mixed checkpoints require scoped quotes, trades, external bars, statuses, session closes or L3 deltas"
             );
             Ok(())
         })?;
@@ -2748,12 +2817,14 @@ impl BacktestEngine {
                         matches!(
                             item,
                             DataRef::Quote(_)
+                                | DataRef::InstrumentStatus(_)
+                                | DataRef::InstrumentClose(_)
                                 | DataRef::Trade(_)
                                 | DataRef::Bar(_)
                                 | DataRef::BookDelta(_)
                                 | DataRef::BookDeltas(_)
                         ) && risk.has_mixed_submit_route(item.instrument_id()),
-                        "mixed checkpoints require scoped quotes, trades, external bars or L3 deltas"
+                        "mixed checkpoints require scoped quotes, trades, external bars, statuses, session closes or L3 deltas"
                     );
                 }
 
