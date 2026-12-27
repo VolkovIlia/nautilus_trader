@@ -534,41 +534,43 @@ fn next_order(
     }
 }
 
-// Inspect the original stop both before the emulator consumes the trigger
+// Inspect the original order before the emulator consumes the trigger
 // and after the outgoing limit has been verified against the cache.
-pub(super) fn standalone_contract_stop(
+pub(super) fn standalone_contract_trigger(
     cache: &Cache,
     order: &OrderAny,
     mode: DerivativeMode,
 ) -> bool {
     use nautilus_model::enums::OrderType;
 
-    let [OrderEventAny::Initialized(stop), ..] = order.events_ref() else {
+    let [OrderEventAny::Initialized(original), ..] = order.events_ref() else {
         return false;
     };
-    stop.order_type == OrderType::StopLimit
-        && stop.emulation_trigger.is_some()
-        && stop
+    matches!(
+        original.order_type,
+        OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit
+    ) && original.emulation_trigger.is_some()
+        && original
             .trigger_instrument_id
             .is_none_or(|id| id == order.instrument_id())
-        && match stop.time_in_force {
+        && match original.time_in_force {
             TimeInForce::Ioc => matches!(mode, DerivativeMode::Ioc | DerivativeMode::DayAndIoc),
             TimeInForce::Day => mode.allows_day(),
             _ => false,
         }
-        && stop.order_side == OrderSide::Buy
-        && stop.order_list_id.is_none()
-        && stop.contingency_type.is_none()
-        && stop.parent_order_id.is_none()
-        && stop.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
-        && stop.exec_algorithm_id.is_none()
-        && stop.exec_algorithm_params.is_none()
-        && stop.exec_spawn_id.is_none()
-        && stop.display_qty.is_none()
-        && !stop.reconciliation
-        && !stop.reduce_only
-        && !stop.post_only
-        && !stop.quote_quantity
+        && original.order_side == OrderSide::Buy
+        && original.order_list_id.is_none()
+        && original.contingency_type.is_none()
+        && original.parent_order_id.is_none()
+        && original.linked_order_ids.as_ref().is_none_or(Vec::is_empty)
+        && original.exec_algorithm_id.is_none()
+        && original.exec_algorithm_params.is_none()
+        && original.exec_spawn_id.is_none()
+        && original.display_qty.is_none()
+        && !original.reconciliation
+        && !original.reduce_only
+        && !original.post_only
+        && !original.quote_quantity
         && cache.position_id(&order.client_order_id()).is_none()
 }
 
@@ -734,12 +736,12 @@ impl ClassExecutionClient {
             anyhow::ensure!(
                 !self.scope.multiple_contracts()
                     || release.is_none()
-                    || standalone_contract_stop(&cache, &order, mode)
+                    || standalone_contract_trigger(&cache, &order, mode)
                         && matches!(
                             PreparedOrder::check_command(cmd, cmd.instrument_id, clock())?,
                             OrderInstruction::LimitIoc | OrderInstruction::LimitDay
                         ),
-                "expected a standalone derivative IOC or DAY buy stop"
+                "expected a standalone derivative IOC or DAY buy limit release"
             );
 
             if release.is_none() {
@@ -3414,13 +3416,22 @@ mod tests {
         #[case] mode: DerivativeMode,
         #[case] tif: TimeInForce,
         #[values(false, true)] future: bool,
+        #[values(
+            OrderType::StopLimit,
+            OrderType::LimitIfTouched,
+            OrderType::TrailingStopLimit
+        )]
+        kind: OrderType,
     ) {
         use nautilus_common::{
             messages::execution::TradingCommand,
             msgbus::{self, MessagingSwitchboard, stubs::get_typed_into_message_saving_handler},
         };
         use nautilus_execution::order_emulator::emulator::OrderEmulator;
-        use nautilus_model::{data::QuoteTick, enums::TriggerType};
+        use nautilus_model::{
+            data::QuoteTick,
+            enums::{TrailingOffsetType, TriggerType},
+        };
         use nautilus_portfolio::portfolio::Portfolio;
         use nautilus_risk::engine::{RiskEngine, config::RiskEngineConfig};
 
@@ -3465,18 +3476,35 @@ mod tests {
             InstrumentAny::OptionContract(crate::class_execution::tests::replay_option(id))
         };
         cache.borrow_mut().add_instrument(instrument).unwrap();
-        let stop = |kind, side, tif, qty: u64| {
-            OrderTestBuilder::new(kind)
+        let trailing = kind == OrderType::TrailingStopLimit;
+        let stop = |side, tif, qty: u64| {
+            let mut builder = OrderTestBuilder::new(kind);
+            if trailing {
+                builder
+                    .trigger_price(Price::from("101.00"))
+                    .price(Price::from("101.25"))
+                    .trigger_type(TriggerType::BidAsk)
+                    .trailing_offset(Decimal::ONE)
+                    .trailing_offset_type(TrailingOffsetType::Price)
+                    .limit_offset(Decimal::new(125, 2));
+            } else {
+                let price = if side == OrderSide::Sell {
+                    Price::from("99.75")
+                } else {
+                    Price::from("100.25")
+                };
+                builder.trigger_price(Price::from("100.00")).price(price);
+            }
+
+            builder
                 .instrument_id(id)
                 .side(side)
                 .time_in_force(tif)
                 .quantity(Quantity::from(qty))
-                .trigger_price(Price::from("100.00"))
-                .price(Price::from("100.25"))
                 .emulation_trigger(TriggerType::BidAsk)
                 .build()
         };
-        let order = stop(OrderType::StopLimit, OrderSide::Buy, tif, 2);
+        let order = stop(OrderSide::Buy, tif, 2);
         let (mut profile, _, _) = crate::production_risk::tests::setup();
         profile.strategy_id = order.strategy_id();
         let seconds = at.as_u64() / 1_000_000_000;
@@ -3509,15 +3537,15 @@ mod tests {
         let check = adapter.order_release_check().unwrap();
         assert!(check(&cache.borrow(), &order));
         for other in [
-            stop(OrderType::StopLimit, OrderSide::Sell, tif, 1),
-            stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Gtc, 1),
-            stop(OrderType::StopLimit, OrderSide::Buy, tif, 21),
+            stop(OrderSide::Sell, tif, 1),
+            stop(OrderSide::Buy, TimeInForce::Gtc, 1),
+            stop(OrderSide::Buy, tif, 21),
         ] {
             assert!(!check(&cache.borrow(), &other));
         }
-        let day = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Day, 1);
+        let day = stop(OrderSide::Buy, TimeInForce::Day, 1);
         assert_eq!(check(&cache.borrow(), &day), mode.allows_day());
-        let ioc = stop(OrderType::StopLimit, OrderSide::Buy, TimeInForce::Ioc, 1);
+        let ioc = stop(OrderSide::Buy, TimeInForce::Ioc, 1);
         assert_eq!(check(&cache.borrow(), &ioc), mode != DerivativeMode::Day);
         let original = Arc::clone(&adapter.scope.listings);
         Arc::make_mut(&mut adapter.scope.listings)[index].source["instrument"]["lastTradeDate"] =
@@ -3560,6 +3588,25 @@ mod tests {
         );
         let mut emulator = OrderEmulator::new(time, cache.clone());
         emulator.handle_submit_order(&cmd);
+
+        if trailing {
+            let lower = QuoteTick::new(
+                id,
+                Price::from("98.99"),
+                Price::from("99.00"),
+                Quantity::from(2),
+                Quantity::from(2),
+                11.into(),
+                11.into(),
+            );
+            cache.borrow_mut().add_quote(lower).unwrap();
+            emulator.on_quote_tick(lower);
+            let cache = cache.borrow();
+            let held = cache.order(&cmd.client_order_id).unwrap();
+            assert_eq!(held.status(), OrderStatus::Emulated);
+            assert_eq!(held.trigger_price(), Some(Price::from("100.00")));
+            assert_eq!(held.price(), Some(Price::from("100.25")));
+        }
         let tick = QuoteTick::new(
             id,
             Price::from("99.99"),
@@ -3608,6 +3655,7 @@ mod tests {
                     .last_event()
             );
         };
+        assert_eq!(released.order_init.price, Some(Price::from("100.25")));
         let snapshot = Snapshot::capture(&cache.borrow(), client, account, released).unwrap();
         assert!(snapshot.peers.is_empty());
         assert!(check_waiting(&cache.borrow(), client, released).is_err());
@@ -3631,7 +3679,7 @@ mod tests {
             .borrow()
             .try_order_owned(&released.client_order_id)
             .unwrap();
-        assert!(standalone_contract_stop(
+        assert!(standalone_contract_trigger(
             &cache.borrow(),
             &cached,
             adapter.derivative_mode

@@ -5485,10 +5485,13 @@ reconciles all holdings and the wallet, and checks current broker limits.
 The batch debit cap counts the full estimated cost of each dispatched
 order, including any canceled remainder.
 
-The native OrderEmulator can release a standalone sandbox buy stop-limit
-on the same contract. Use `with_derivative_day()` for DAY stops,
-`with_derivative_ioc()` for IOC stops or `with_derivative_day_and_ioc()`
-for both. The client checks the selected contract's trading window, the
+The native OrderEmulator can release standalone sandbox buy orders of
+type `STOP_LIMIT`, `LIMIT_IF_TOUCHED` and `TRAILING_STOP_LIMIT` on the same
+contract. Set `emulation_trigger` on the strategy's order. For a trailing
+stop, the released limit uses the price updated by the emulator. Only the
+resulting limit order goes to the broker. Use `with_derivative_day()` for
+DAY orders, `with_derivative_ioc()` for IOC orders or
+`with_derivative_day_and_ioc()` for both. The client checks the selected contract's trading window, the
 strategy's current Moscow-day profile and its order limit before consuming
 the trigger. A busy client or an unresolved order holds the trigger for
 another price update. Released orders require exclusive admission and

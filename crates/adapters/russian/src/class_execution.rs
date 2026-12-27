@@ -2188,7 +2188,7 @@ impl ExecutionClient for ClassExecutionClient {
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
                 || multiple
-                    && (!submission::standalone_contract_stop(cache, order, mode)
+                    && (!submission::standalone_contract_trigger(cache, order, mode)
                         || cache.resolve_oms_type(order.strategy_id(), Some(client))
                             != OmsType::Netting
                         || cache

@@ -128,6 +128,7 @@ from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import TradingState
+from nautilus_trader.model import TrailingOffsetType
 from nautilus_trader.model import TriggerType
 from nautilus_trader.persistence import DataCatalogConfig
 from nautilus_trader.persistence import ParquetDataCatalog
@@ -1303,6 +1304,7 @@ def _margin_run(
 
 class _FuturesPositionProbe(Strategy):
     instrument_id: InstrumentId
+    entry_type: OrderType
     balances: dict[int, tuple[Decimal, Decimal]]
 
     fill_margins: list[tuple[int, Decimal]]
@@ -1320,8 +1322,26 @@ class _FuturesPositionProbe(Strategy):
     def on_quote(self, quote: QuoteTick) -> None:
         ts = quote.ts_init
         if ts == 200:
-            self.submit_order(
-                self.order_factory.stop_limit(
+            if self.entry_type == OrderType.TRAILING_STOP_LIMIT:
+                entry = self.order_factory.trailing_stop_limit(
+                    self.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(2),
+                    price=None,
+                    limit_offset=Decimal("0.99"),
+                    trailing_offset=Decimal("0.99"),
+                    trailing_offset_type=TrailingOffsetType.PRICE,
+                    trigger_type=TriggerType.BID_ASK,
+                    emulation_trigger=TriggerType.BID_ASK,
+                    time_in_force=TimeInForce.DAY,
+                )
+            else:
+                create = (
+                    self.order_factory.limit_if_touched
+                    if self.entry_type == OrderType.LIMIT_IF_TOUCHED
+                    else self.order_factory.stop_limit
+                )
+                entry = create(
                     self.instrument_id,
                     OrderSide.BUY,
                     Quantity.from_int(2),
@@ -1330,8 +1350,8 @@ class _FuturesPositionProbe(Strategy):
                     trigger_type=TriggerType.BID_ASK,
                     emulation_trigger=TriggerType.BID_ASK,
                     time_in_force=TimeInForce.DAY,
-                ),
-            )
+                )
+            self.submit_order(entry)
             return
 
         account = self.cache.account_for_venue(self.instrument_id.venue)
@@ -1356,20 +1376,26 @@ class _FuturesPositionProbe(Strategy):
             )
 
 
+@pytest.mark.parametrize(
+    "entry_type",
+    [OrderType.STOP_LIMIT, OrderType.LIMIT_IF_TOUCHED, OrderType.TRAILING_STOP_LIMIT],
+)
 @pytest.mark.parametrize("chunk_size", [None, 1])
 def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
     tmp_path: Path,
     chunk_size: int | None,
+    entry_type: OrderType,
 ) -> None:
     """
-    Revalue a filled stop before a same-time quote, deny expansion and allow exit.
+    Revalue an emulated entry before a same-time quote, deny expansion and allow exit.
     """
+    first_ask = "102.00" if entry_type == OrderType.LIMIT_IF_TOUCHED else "100.01"
     config, instrument_id = _margin_run(
         tmp_path,
         150,
         chunk_size,
         balance="60 RUB",
-        quotes=[(200, "100.01"), *[(ts, "101.00") for ts in (300, 400, 500, 600, 700)]],
+        quotes=[(200, first_ask), *[(ts, "101.00") for ts in (300, 400, 500, 600, 700)]],
         definitions_first=True,
     )
     node = BacktestNode([config])
@@ -1377,6 +1403,7 @@ def test_futures_margin_survives_emulator_fill_and_reprices_before_risk(
         node.build()
         probe = _FuturesPositionProbe(StrategyConfig())
         probe.instrument_id = instrument_id
+        probe.entry_type = entry_type
         probe.balances = {}
         probe.fill_margins = []
         node.add_strategy(config.id, probe)
