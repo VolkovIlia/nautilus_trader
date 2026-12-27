@@ -1503,7 +1503,7 @@ impl PyTBankHistoryClient {
     }
 
     /// Discover current holdings and optional additional MOEX listings in one verified provider.
-    /// Set `history_max_pages` to include purchases and sales since account opening.
+    /// Set `history_max_pages` to include trades and identified income since account opening.
     /// Set `max_fx_age_ns` for current foreign bond estimates using this account.
     #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
     #[pyo3(signature = (account, selections=None, *, max_age_ns=30_000_000_000, history_max_pages=None, max_fx_age_ns=None))]
@@ -1543,6 +1543,27 @@ impl PyTBankHistoryClient {
                 }
             }
             .map_err(to_pyruntime_err)?;
+            Ok(PyTBankInstrumentProvider { universe })
+        })
+    }
+
+    /// Discover ordered MOEX listings by instrument UID and verify their typed definitions.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankInstrumentProvider]", imports = ("typing",)))]
+    #[pyo3(signature = (uids, *, broker_fx_account=None, max_fx_age_ns=None))]
+    fn moex_instruments_by_uid<'py>(
+        &self,
+        py: Python<'py>,
+        uids: Vec<String>,
+        broker_fx_account: Option<String>,
+        max_fx_age_ns: Option<u64>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        parse_discovery_terms(None, broker_fx_account.as_deref(), max_fx_age_ns)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let universe = client
+                .moex_instruments_by_uid(&uids, broker_fx_account.as_deref().zip(max_fx_age_ns))
+                .await
+                .map_err(to_pyruntime_err)?;
             Ok(PyTBankInstrumentProvider { universe })
         })
     }

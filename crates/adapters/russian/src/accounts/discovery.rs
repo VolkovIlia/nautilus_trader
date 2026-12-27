@@ -6,8 +6,9 @@ use jiff::Timestamp;
 use nautilus_core::datetime::try_datetime_to_unix_nanos;
 
 use super::{derivatives::inventory_selection, *};
+use crate::provider::UidListing;
 
-pub(super) fn account_family(kind: &str) -> anyhow::Result<InstrumentFamily> {
+pub(crate) fn account_family(kind: &str) -> anyhow::Result<InstrumentFamily> {
     [
         InstrumentFamily::Share,
         InstrumentFamily::Fund,
@@ -58,13 +59,139 @@ struct OperationIdentity {
     instrument_type: Option<String>,
 }
 
-fn traded_listings(
+pub(crate) fn income_instrument<'a>(
+    row: &Value,
+    instruments: &HashMap<&str, &'a VerifiedInstrument>,
+) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
+    OperationIdentity::deserialize(row)?.resolve_income(instruments)
+}
+
+impl OperationIdentity {
+    fn resolve_income<'a>(
+        &self,
+        instruments: &HashMap<&str, &'a VerifiedInstrument>,
+    ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
+        let issue = self.income_instrument(instruments)?;
+        let coupon = self.kind == "OPERATION_TYPE_COUPON";
+        let supplied = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+        let Some(item) = issue else {
+            anyhow::ensure!(
+                !coupon
+                    && !supplied(&self.figi)
+                    && !supplied(&self.ticker)
+                    && !supplied(&self.class_code),
+                "income lacks a broker identity"
+            );
+            return Ok(None);
+        };
+        let manifest = &item.manifest;
+        let allowed = if coupon {
+            manifest.family == InstrumentFamily::Bond
+        } else {
+            matches!(
+                manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund
+            )
+        };
+        anyhow::ensure!(
+            allowed
+                && (!supplied(&self.instrument_type)
+                    || self.instrument_type.as_deref() == Some(family_name(manifest.family)))
+                && (!supplied(&self.ticker) || self.ticker.as_ref() == Some(&manifest.ticker))
+                && (!supplied(&self.class_code)
+                    || self.class_code.as_ref() == Some(&manifest.class_code))
+                && (!supplied(&self.figi)
+                    || self.figi.as_deref() == item.source["instrument"]["figi"].as_str()),
+            "income conflicts with the verified listing"
+        );
+        Ok(Some(item))
+    }
+
+    // A supplied instrument UID is authoritative. Never fall back to a
+    // position on a conflicting UID or select among multiple listings.
+    fn income_instrument<'a>(
+        &self,
+        instruments: &HashMap<&str, &'a VerifiedInstrument>,
+    ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
+        let position = self.position_uid.as_deref().filter(|id| !id.is_empty());
+        if let Some(uid) = self.instrument_uid.as_deref().filter(|id| !id.is_empty()) {
+            let issue = *instruments
+                .get(uid)
+                .context("unverified income instrument")?;
+            anyhow::ensure!(
+                position.is_none_or(|id| id == issue.manifest.position_uid),
+                "income position conflicts with instrument"
+            );
+            return Ok(Some(issue));
+        }
+        let Some(position) = position else {
+            return Ok(None);
+        };
+        let mut matches = instruments
+            .values()
+            .filter(|v| v.manifest.position_uid == position);
+        let issue = *matches.next().context("unverified income position")?;
+        anyhow::ensure!(matches.next().is_none(), "ambiguous income position");
+        Ok(Some(issue))
+    }
+}
+
+#[derive(Default)]
+struct AccountHistory {
+    trades: BTreeMap<InstrumentId, TradedListing>,
+    income: Vec<OperationIdentity>,
+}
+
+impl AccountHistory {
+    fn missing_uids(&self) -> anyhow::Result<Vec<&str>> {
+        let mut known: HashSet<_> = self
+            .trades
+            .values()
+            .map(|listing| listing.uid.as_str())
+            .collect();
+        let mut missing = Vec::new();
+
+        for row in &self.income {
+            if let Some(uid) = row.instrument_uid.as_deref().filter(|id| !id.is_empty())
+                && known.insert(uid)
+            {
+                segment(uid)?;
+                missing.push(uid);
+            }
+        }
+        Ok(missing)
+    }
+
+    async fn income_listings(&self, client: &TBankClient) -> anyhow::Result<Vec<UidListing>> {
+        let mut listings = Vec::new();
+        for uid in self.missing_uids()? {
+            listings.push(client.listing_by_uid(uid).await?);
+        }
+        listings.sort_by_key(|listing| listing.id);
+        Ok(listings)
+    }
+
+    fn verify_income(&self, verified: &[VerifiedInstrument]) -> anyhow::Result<()> {
+        let instruments = verified
+            .iter()
+            .map(|v| (v.manifest.mapping.uid.as_str(), v))
+            .collect();
+
+        for row in &self.income {
+            row.resolve_income(&instruments)?;
+        }
+        Ok(())
+    }
+}
+
+fn account_history(
     account: &str,
     opened: UnixNanos,
     until: UnixNanos,
     rows: Vec<Value>,
-) -> anyhow::Result<BTreeMap<InstrumentId, TradedListing>> {
-    let mut listings = BTreeMap::new();
+) -> anyhow::Result<AccountHistory> {
+    let mut history = AccountHistory::default();
+    let listings = &mut history.trades;
     let mut operations = HashSet::new();
 
     for row in rows {
@@ -73,10 +200,18 @@ fn traded_listings(
             op.broker_account_id == account
                 && op.state == "OPERATION_STATE_EXECUTED"
                 && !op.id.is_empty()
-                && operations.insert(op.id)
+                && operations.insert(op.id.clone())
                 && (opened..=until).contains(&try_datetime_to_unix_nanos(op.date)?),
             "invalid operation identity or period during account discovery"
         );
+
+        if matches!(
+            op.kind.as_str(),
+            "OPERATION_TYPE_COUPON" | "OPERATION_TYPE_DIVIDEND" | "OPERATION_TYPE_DIVIDEND_TAX"
+        ) {
+            history.income.push(op);
+            continue;
+        }
 
         if !matches!(
             op.kind.as_str(),
@@ -111,7 +246,7 @@ fn traded_listings(
             listings.insert(id, item);
         }
     }
-    Ok(listings)
+    Ok(history)
 }
 
 fn extend_selection(
@@ -138,7 +273,7 @@ fn extend_selection(
 }
 
 impl TBankClient {
-    /// Discover requested listings, executed purchases and sales since account opening,
+    /// Discover requested listings, trades and identified income since account opening,
     /// and current holdings. This resolves current definitions, not historical economics.
     ///
     /// # Errors
@@ -155,7 +290,7 @@ impl TBankClient {
     }
 
     /// Discover account listings with current broker conversion estimates for
-    /// foreign bond principal. Optional history adds traded listings only.
+    /// foreign bond principal. Optional history includes traded and income listings.
     ///
     /// The inventory and FX budgets are independent and each at most 120 seconds.
     /// No account credentials or automatic refresh policy are retained.
@@ -218,11 +353,19 @@ impl TBankClient {
                 let operations =
                     reconciliation::account_operations(self, account, opened, until, max_pages)
                         .await?;
-                traded_listings(account, opened, until, operations)?
+                account_history(account, opened, until, operations)?
             } else {
-                BTreeMap::new()
+                AccountHistory::default()
             };
-            let selected = extend_selection(requested, &history)?;
+            let mut selected = extend_selection(requested, &history.trades)?;
+            let income = history.income_listings(self).await?;
+            for listing in &income {
+                if let Some((family, _)) = selected.iter().find(|(_, id)| *id == listing.id) {
+                    anyhow::ensure!(*family == listing.family, "income listing family conflict");
+                } else {
+                    selected.push((listing.family, listing.id));
+                }
+            }
             let selection = inventory_selection(account, &portfolio, &selected)?;
             let universe = match max_fx_age_ns {
                 Some(age) => {
@@ -232,10 +375,15 @@ impl TBankClient {
                 None => self.moex_instruments(&selection).await?,
             };
             universe.check_position_scope()?;
-            for (id, listing) in history {
+            for (&id, listing) in &history.trades {
                 listing.check(id, &universe)?;
             }
+
+            for listing in income {
+                listing.check(&universe)?;
+            }
             let verified = universe.verify_all(self).await?;
+            history.verify_income(&verified)?;
 
             for row in &portfolio.positions {
                 if row.instrument_type == "currency" && row.ticker == "RUB000UTSTOM" {
@@ -303,7 +451,68 @@ mod tests {
     }
 
     fn discover(rows: Vec<Value>) -> anyhow::Result<BTreeMap<InstrumentId, TradedListing>> {
-        traded_listings("account", 1.into(), 2_000_000_000.into(), rows)
+        Ok(account_history("account", 1.into(), 2_000_000_000.into(), rows)?.trades)
+    }
+
+    #[rstest::rstest]
+    fn income_discovery_deduplicates_issues_without_creating_trades() {
+        let mut dividend = purchase();
+        dividend["id"] = json!("gross");
+        dividend["type"] = json!("OPERATION_TYPE_DIVIDEND");
+        let mut tax = dividend.clone();
+        tax["id"] = json!("tax");
+        tax["type"] = json!("OPERATION_TYPE_DIVIDEND_TAX");
+        let mut coupon = purchase();
+        coupon["id"] = json!("coupon");
+        coupon["type"] = json!("OPERATION_TYPE_COUPON");
+        coupon["instrumentUid"] = json!("bond");
+        coupon["positionUid"] = json!("bond-position");
+        for key in ["instrumentType", "figi", "classCode", "ticker"] {
+            coupon.as_object_mut().unwrap().remove(key);
+        }
+        let mut rows = vec![dividend, tax, coupon];
+        let read = |rows| account_history("account", 1.into(), 2_000_000_000.into(), rows).unwrap();
+        let income = read(rows.clone());
+        assert_eq!(income.missing_uids().unwrap(), ["uid", "bond"]);
+        assert!(income.trades.is_empty());
+        let (mut share, _) = crate::orders::tests::fixture();
+        share.manifest = crate::provider::tests::manifest();
+        share.source = json!({"instrument":{"figi":"FIGI"}});
+        let (mut bond, _) = crate::orders::tests::bond_fixture();
+        bond.manifest.mapping.uid = "bond".into();
+        bond.manifest.position_uid = "bond-position".into();
+        assert!(income.verify_income(std::slice::from_ref(&share)).is_err());
+        income.verify_income(&[share, bond]).unwrap();
+        rows.push(purchase());
+        let mixed = read(rows);
+        assert_eq!(mixed.missing_uids().unwrap(), ["bond"]);
+        assert_eq!(mixed.trades.len(), 1);
+    }
+
+    #[rstest::rstest]
+    #[case("classCode", "TQTF")]
+    #[case("ticker", "OTHER")]
+    #[case("instrumentType", "bond")]
+    #[case("figi", "OTHER")]
+    #[case("instrumentUid", "other")]
+    #[case("positionUid", "other")]
+    #[case("type", "OPERATION_TYPE_COUPON")]
+    fn income_requires_consistent_listing_evidence(#[case] field: &str, #[case] other: &str) {
+        let (mut verified, _) = crate::orders::tests::fixture();
+        verified.manifest = crate::provider::tests::manifest();
+        verified.source = json!({"instrument":listing()});
+        verified.source["instrument"]["figi"] = json!("FIGI");
+        let items = [verified];
+        let mut row = purchase();
+        row["type"] = json!("OPERATION_TYPE_DIVIDEND");
+        let check = |row| {
+            account_history("account", 1.into(), 2_000_000_000.into(), vec![row])
+                .unwrap()
+                .verify_income(&items)
+        };
+        check(row.clone()).unwrap();
+        row[field] = json!(other);
+        assert!(check(row).is_err());
     }
 
     #[rstest::rstest]

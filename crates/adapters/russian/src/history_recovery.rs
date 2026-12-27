@@ -1274,36 +1274,6 @@ struct Operation {
     trades_info: Option<Trades>,
 }
 
-impl Operation {
-    // A supplied instrument UID is authoritative. Never fall back to a
-    // position on a conflicting UID or select among multiple listings.
-    fn income_instrument<'a>(
-        &self,
-        instruments: &HashMap<&str, &'a VerifiedInstrument>,
-    ) -> anyhow::Result<Option<&'a VerifiedInstrument>> {
-        let position = self.position_uid.as_deref().filter(|id| !id.is_empty());
-        if let Some(uid) = self.instrument_uid.as_deref().filter(|id| !id.is_empty()) {
-            let issue = *instruments
-                .get(uid)
-                .context("unverified income instrument")?;
-            anyhow::ensure!(
-                position.is_none_or(|id| id == issue.manifest.position_uid),
-                "income position conflicts with instrument"
-            );
-            return Ok(Some(issue));
-        }
-        let Some(position) = position else {
-            return Ok(None);
-        };
-        let mut matches = instruments
-            .values()
-            .filter(|v| v.manifest.position_uid == position);
-        let issue = *matches.next().context("unverified income position")?;
-        anyhow::ensure!(matches.next().is_none(), "ambiguous income position");
-        Ok(Some(issue))
-    }
-}
-
 #[derive(Deserialize)]
 struct Trades {
     trades: Vec<Trade>,
@@ -2014,7 +1984,7 @@ fn spot_ledger(
                     if credit { payment > 0 } else { payment < 0 },
                     "invalid dividend payment sign"
                 );
-                let issue = operation.income_instrument(&instruments)?;
+                let issue = crate::accounts::income_instrument(&raw, &instruments)?;
                 if let Some(issue) = issue {
                     anyhow::ensure!(
                         matches!(
@@ -2033,8 +2003,7 @@ fn spot_ledger(
                 continue;
             }
             "OPERATION_TYPE_COUPON" if production => {
-                let bond = operation
-                    .income_instrument(&instruments)?
+                let bond = crate::accounts::income_instrument(&raw, &instruments)?
                     .context("coupon requires a verified bond")?;
                 anyhow::ensure!(
                     bond.manifest.family == InstrumentFamily::Bond && payment > 0,
@@ -4638,6 +4607,39 @@ mod tests {
         assert!(read(rows.clone(), &changed).is_err());
         rows[4]["parentOperationId"] = json!("buy");
         assert!(read(rows, &inventory).is_err());
+    }
+
+    #[rstest::rstest]
+    fn production_dividend_replay_checks_board_even_when_cash_matches() {
+        let (start, end, verified, mut inventory, mut rows) = spot_fixture();
+        inventory.money[0].amount_nanos += 1_000_000_000;
+        rows.push(json!({
+            "id":"credit","brokerAccountId":"account","date":"2026-01-02T11:00:00Z",
+            "state":"OPERATION_STATE_EXECUTED","type":"OPERATION_TYPE_DIVIDEND",
+            "positionUid":"position","ticker":"SBER","classCode":"TQBR",
+            "payment":{"currency":"rub","units":"1"}
+        }));
+        let replay = |ops| {
+            replay_production(
+                "account",
+                start,
+                end,
+                ops,
+                &inventory,
+                std::slice::from_ref(&verified),
+            )
+        };
+        let history = replay(rows.clone()).unwrap();
+        assert_eq!(
+            history.dividends[0].instrument_id,
+            Some(verified.manifest.mapping.instrument)
+        );
+        rows.last_mut().unwrap()["classCode"] = json!("TQTF");
+        assert!(replay(rows.clone()).is_err());
+        let credit = rows.last_mut().unwrap();
+        credit["classCode"] = json!("TQBR");
+        credit["positionUid"] = Value::Null;
+        assert!(replay(rows).is_err());
     }
 
     #[cfg(feature = "python")]

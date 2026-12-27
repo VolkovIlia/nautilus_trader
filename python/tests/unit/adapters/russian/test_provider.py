@@ -2758,6 +2758,28 @@ async def test_derivative_fill_reports_require_bounded_history(environment: str)
 
 
 @pytest.mark.asyncio
+async def test_uid_discovery_validates_complete_selection_before_io() -> None:
+    """
+    Reject malformed or repeated UIDs and incomplete FX scopes before a broker read.
+    """
+    client = TBankHistoryClient("sandbox", "test-token")
+    with pytest.raises(RuntimeError, match="empty UID selection"):
+        await client.moex_instruments_by_uid([])
+    with pytest.raises(RuntimeError, match="duplicate instrument UID"):
+        await client.moex_instruments_by_uid(["first", "second", "first"])
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.moex_instruments_by_uid(["first", "../invalid"])
+    with pytest.raises(ValueError, match="supply broker_fx_account"):
+        client.moex_instruments_by_uid(["first"], broker_fx_account="account")
+    with pytest.raises(RuntimeError, match="invalid bond FX age budget"):
+        await client.moex_instruments_by_uid(
+            ["first"],
+            broker_fx_account="account",
+            max_fx_age_ns=0,
+        )
+
+
+@pytest.mark.asyncio
 async def test_account_discovery_checks_bond_fx_and_history_before_io() -> None:
     """
     Reject invalid budgets and conflicting selections before reading account data.

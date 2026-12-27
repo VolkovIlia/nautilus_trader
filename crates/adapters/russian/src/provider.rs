@@ -15,6 +15,7 @@ mod futures;
 mod options;
 mod sandbox;
 mod snapshot;
+mod uid;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -46,6 +47,7 @@ pub(crate) use options::premium_terms;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub(crate) use uid::UidListing;
 
 pub use crate::risk::LotLimits;
 use crate::{

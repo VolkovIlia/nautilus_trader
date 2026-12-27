@@ -512,6 +512,13 @@ class TBankHistoryClient:
         history_max_pages: int | None = None,
         max_fx_age_ns: int | None = None,
     ) -> typing.Awaitable[TBankInstrumentProvider]: ...
+    def moex_instruments_by_uid(
+        self,
+        uids: typing.Sequence[str],
+        *,
+        broker_fx_account: str | None = None,
+        max_fx_age_ns: int | None = None,
+    ) -> typing.Awaitable[TBankInstrumentProvider]: ...
     def moex_instruments(
         self,
         selections: typing.Sequence[tuple[str, model.InstrumentId]],

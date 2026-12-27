@@ -694,6 +694,17 @@ Larger groups share a catalog request. Bond FX discovery always uses direct
 bond lookups. A failed full catalog download cannot establish complete
 coverage from a subset of direct lookups.
 
+When an upstream position or operation supplies an instrument UID, use
+`TBankHistoryClient.moex_instruments_by_uid(uids)` in Python or
+`TBankClient::moex_instruments_by_uid(&uids, None)` in Rust. This accepts
+instrument UIDs in order. Position UIDs can span trading boards and cannot
+replace instrument UIDs. The client checks each
+[GetInstrumentBy](https://developer.tbank.ru/invest/api/instruments-service-get-instrument-by)
+response against a separately loaded typed listing, including board, UID,
+position UID, FIGI, currency and lot size. For foreign bond FX supply
+`broker_fx_account` and `max_fx_age_ns` in Python or `Some((account, age_ns))`
+in Rust. The FX observation budget starts after the UID lookups.
+
 For a known portfolio on a connection that cannot receive a large catalog,
 use `TBankClient::with_direct_lookups` in Rust or the Python equivalent.
 This applies to every family in `moex_instruments` and to `moex_shares`,
@@ -4367,8 +4378,15 @@ when subscribing to live definition updates.
 For a cash history audit, include closed positions by passing
 `history_max_pages` (1 to 100). Rust exposes
 `TBankClient::moex_account_history_instruments`. The client scans executed
-purchases and sales since account opening. Requested listings come first,
-then previously traded listings sorted by native ID, then remaining holdings.
+trades, coupons, dividends and dividend taxes since account opening.
+Requested listings come first, followed by previously traded listings,
+additional issues identified by income instrument UID and remaining holdings.
+Each additional group is sorted by native ID. A coupon or dividend can
+therefore identify an issue without a trade or current holding. A position
+UID alone must match a unique listing already in the selection. Account-level
+dividends and withholding without listing identifiers remain unattributed.
+Both discovery and cash replay reject income with conflicting board,
+ticker, family, FIGI or position evidence.
 It checks each trade listing against the current UID, position UID, family,
 ticker, board and supplied FIGI. Incomplete pagination, delisted instruments
 without a current definition and changed identities prevent discovery.
