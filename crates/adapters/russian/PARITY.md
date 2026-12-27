@@ -1073,6 +1073,22 @@ A mismatch rejects the selection. Supply both broker arguments together
 and omit `bond_terms_json`. Neither the account nor refresh permission
 is retained in the catalog.
 
+Foreign nominal bonds selected through `moex_board_bonds` retain the
+requirement to check ISS during native instrument loads, definition
+subscriptions and broker inventory verification. Each batch reads a
+fresh public ISS response per selected board before verifying the
+current broker definitions. A missing listing, changed grid, conflicting
+accrual or unavailable board prevents publication of the batch and its
+new rates. Each board response must be at most 120 seconds old at
+publication and from the same Moscow day. The broker FX expiry still
+applies independently. Non-board catalogs keep their existing load path.
+
+Provider snapshots containing these instruments use version 2. The
+requirement survives composition and restart. Version 1 archives remain
+readable and lack evidence of board selection. Rediscover those bonds
+through `moex_board_bonds` to enable the checks. Restoring a snapshot
+does not by itself request live data or grant FX refresh access.
+
 The result uses the ISS settlement day's accrual and returns RUB
 nanounits at the snapshot time. It does not publish a settlement quote
 or extend the rate's validity.

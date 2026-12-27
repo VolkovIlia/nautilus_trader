@@ -1,6 +1,9 @@
 //! Reconcile one day's broker accrual with the independently denominated bond reference.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use anyhow::Context;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
@@ -20,10 +23,13 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{InstrumentFamily, TBankInstrumentUniverse};
+use super::{
+    InstrumentFamily, InstrumentManifest, TBankInstrumentUniverse, VerifiedInstrument,
+    ticker_and_board,
+};
 use crate::{
     live_instruments,
-    moex::{BondListing, IssBondBoard},
+    moex::{BondListing, IssBondBoard, MoexIssClient},
     tbank::{Environment, Quotation, TBankClient, evidence_digest},
 };
 
@@ -151,8 +157,9 @@ impl TBankClient {
         let rows = self.moex_listings(&selections, true).await?;
         let at = get_atomic_clock_realtime().get_time_ns();
         anyhow::ensure!(at >= start, "bond discovery clock regression");
-        let provider = TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, at, terms)?;
-        self.check_board_rows(&provider, board, &selections, &rows, start)
+        let mut provider =
+            TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, at, terms)?;
+        self.check_board_rows(&mut provider, board, &selections, &rows, start)
             .await?;
         Ok(provider)
     }
@@ -175,7 +182,7 @@ impl TBankClient {
 
     pub(super) async fn check_board_rows(
         &self,
-        provider: &TBankInstrumentUniverse,
+        provider: &mut TBankInstrumentUniverse,
         board: &IssBondBoard,
         selections: &[(InstrumentFamily, InstrumentId)],
         rows: &[(InstrumentFamily, Value)],
@@ -205,6 +212,10 @@ impl TBankClient {
 
         for (((_, id), (_, row)), calendar) in selections.iter().zip(rows).zip(calendars) {
             provider.check_board_bond(board, *id, row, at, &book, calendar.as_ref())?;
+            let listing = board.listing(*id)?;
+            if listing.nominal_currency != listing.currency {
+                provider.iss_fx_bonds.insert(*id);
+            }
         }
         Ok(())
     }
@@ -307,6 +318,15 @@ impl TBankClient {
 }
 
 impl IssBondBoard {
+    pub(super) fn check_refresh_time(&self, now: UnixNanos) -> anyhow::Result<()> {
+        let at = self.received_at();
+        anyhow::ensure!(
+            now >= at && now.as_u64() - at.as_u64() <= 120_000_000_000 && day(now)? == day(at)?,
+            "stale ISS bond board during refresh"
+        );
+        Ok(())
+    }
+
     fn bond_selection(
         &self,
         ids: &[InstrumentId],
@@ -334,6 +354,68 @@ impl IssBondBoard {
 }
 
 impl TBankInstrumentUniverse {
+    // One fresh public response per selected board. Never send broker credentials to ISS.
+    pub(super) async fn refresh_boards(
+        &self,
+        client: &TBankClient,
+        manifests: &[&InstrumentManifest],
+    ) -> anyhow::Result<HashMap<String, IssBondBoard>> {
+        let mut codes = BTreeSet::new();
+
+        for manifest in manifests {
+            let id = &manifest.mapping.instrument;
+            if self.iss_fx_bonds.contains(id) {
+                codes.insert(ticker_and_board(id)?.1);
+            }
+        }
+        let mut boards = HashMap::new();
+        if !codes.is_empty() {
+            let iss = MoexIssClient::new(client.timeout_secs())?;
+            for code in codes {
+                boards.insert(code.to_owned(), iss.bond_board(code).await?);
+            }
+        }
+        Ok(boards)
+    }
+
+    pub(super) async fn check_refresh_accrual(
+        &self,
+        client: &TBankClient,
+        boards: &HashMap<String, IssBondBoard>,
+        verified: &VerifiedInstrument,
+        book: &TermsBook,
+    ) -> anyhow::Result<()> {
+        let mapping = &verified.manifest.mapping;
+        let id = mapping.instrument;
+        if !self.iss_fx_bonds.contains(&id) {
+            return Ok(());
+        }
+        let (_, code) = ticker_and_board(&id)?;
+        let board = boards
+            .get(code)
+            .context("missing ISS board during FX refresh")?;
+        let listing = board.listing(id)?;
+        let source = &verified.source["instrument"];
+        let calendar = if needs_zero_calendar(listing, source) {
+            Some(
+                client
+                    .accrual_calendar(&mapping.uid, listing.settlement)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        self.check_board_bond(
+            board,
+            id,
+            source,
+            verified.observed_at,
+            book,
+            calendar.as_ref(),
+        )?;
+        Ok(())
+    }
+
     fn check_board_bond(
         &self,
         board: &IssBondBoard,
@@ -873,6 +955,105 @@ mod tests {
         row[10] = json!("1971-01-01");
         snapshot.calendar["accruedInterests"][0]["date"] = json!("1971-01-01T00:00:00Z");
         assert!(value(&snapshot, &row).is_err());
+    }
+
+    #[tokio::test]
+    async fn board_fx_refresh_rechecks_issuance_after_catalog_restore() {
+        let (base, id, mut snapshot) = bond_snapshot();
+        let at = snapshot.available_at;
+        let reference = &mut snapshot.reference["instrument"];
+        reference["nominal"]["currency"] = json!("usd");
+        reference["aciValue"] = json!({"currency":"usd","units":"2"});
+        let mut terms = base.current_book().resolve(id, at, at).unwrap().clone();
+        terms.money.quotation = QuoteConvention::CleanPercent {
+            nominal: Decimal::from(1000),
+            nominal_currency: Currency::USD(),
+            nominal_fx: Some(Decimal::new(9025, 2)),
+        };
+        terms.effective_to = Some((at.as_u64() + 1).into());
+        let mut provider = TBankInstrumentUniverse::from_listings_with_bond_terms(
+            &[(InstrumentFamily::Bond, reference.clone())],
+            at,
+            vec![terms],
+        )
+        .unwrap();
+        let plain = provider.snapshot_json().unwrap();
+        assert!(!plain.contains("iss_fx_bonds"));
+        let client = TBankClient::new(Environment::Sandbox, "fixture".into(), 1).unwrap();
+        let verified = provider
+            .archived_reference(id, snapshot.reference.clone(), at)
+            .unwrap();
+        let empty = HashMap::new();
+        provider
+            .check_refresh_accrual(&client, &empty, &verified, &provider.current_book())
+            .await
+            .unwrap();
+
+        provider.iss_fx_bonds.insert(id);
+        let combined = TBankInstrumentUniverse::from_catalogs(&[(&provider, Some(&[id]))]).unwrap();
+        let saved = combined.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        assert!(restored.iss_fx_bonds.contains(&id));
+        let book = restored.current_book();
+        assert!(
+            restored
+                .check_refresh_accrual(&client, &empty, &verified, &book)
+                .await
+                .is_err()
+        );
+        let row = json!([
+            "SBER",
+            "TQBR",
+            "RU0009029540",
+            "3",
+            10,
+            0.01,
+            "A",
+            1000,
+            "USD",
+            180.5,
+            "1970-01-03",
+            "SUR"
+        ]);
+        let boards = HashMap::from([("TQBR".to_owned(), board(&row, at))]);
+        restored
+            .check_refresh_accrual(&client, &boards, &verified, &book)
+            .await
+            .unwrap();
+
+        for (index, replacement) in [
+            (7, json!(999)),
+            (8, json!("EUR")),
+            (9, json!(180.49)),
+            (10, json!("1970-01-01")),
+        ] {
+            let mut changed = row.clone();
+            changed[index] = replacement;
+            let bad = HashMap::from([("TQBR".to_owned(), board(&changed, at))]);
+            assert!(
+                restored
+                    .check_refresh_accrual(&client, &bad, &verified, &book)
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        let source = &boards["TQBR"];
+        source
+            .check_refresh_time((at.as_u64() + 120_000_000_000).into())
+            .unwrap();
+        assert!(
+            source
+                .check_refresh_time((at.as_u64() + 120_000_000_001).into())
+                .is_err()
+        );
+        assert!(source.check_refresh_time((at.as_u64() - 1).into()).is_err());
+        assert!(
+            board(&row, (at.as_u64() - 1).into())
+                .check_refresh_time(at)
+                .is_err()
+        );
     }
 
     #[rstest::rstest]

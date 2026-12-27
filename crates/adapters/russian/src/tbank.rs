@@ -1559,6 +1559,10 @@ fn decode_response(method: &str, bytes: &[u8]) -> anyhow::Result<Value> {
 }
 
 impl TBankClient {
+    pub(crate) const fn timeout_secs(&self) -> u64 {
+        self.timeout_secs
+    }
+
     pub(crate) const fn environment(&self) -> Environment {
         self.environment
     }

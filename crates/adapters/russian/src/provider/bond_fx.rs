@@ -130,7 +130,7 @@ impl TBankClient {
             TBankInstrumentUniverse::from_listings_with_bond_terms(&rows, now, terms)?;
         universe.broker_fx_environment = has_fx.then_some(environment);
         if let Some(board) = board {
-            self.check_board_rows(&universe, board, selections, &rows, start)
+            self.check_board_rows(&mut universe, board, selections, &rows, start)
                 .await?;
             anyhow::ensure!(clock.get_time_ns() < end, "bond FX selection expired");
         }

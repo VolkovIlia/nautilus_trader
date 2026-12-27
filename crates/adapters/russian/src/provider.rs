@@ -1082,6 +1082,7 @@ pub struct TBankInstrumentUniverse {
     listing_details: HashMap<InstrumentId, (UnixNanos, ListingDetails)>,
     live_details: Arc<Mutex<HashMap<InstrumentId, ListingDetails>>>,
     broker_fx_environment: Option<Environment>,
+    iss_fx_bonds: HashSet<InstrumentId>,
     fx_refresh: Option<Arc<bond_fx::BondFxRefresh>>,
 }
 
@@ -1181,6 +1182,7 @@ impl TBankInstrumentUniverse {
             listing_details: HashMap::new(),
             live_details: Arc::default(),
             broker_fx_environment: None,
+            iss_fx_bonds: HashSet::new(),
             fx_refresh: None,
         })
     }
@@ -1664,6 +1666,8 @@ impl TBankInstrumentUniverse {
         manifests: impl ExactSizeIterator<Item = &'a InstrumentManifest>,
     ) -> anyhow::Result<Vec<VerifiedInstrument>> {
         self.check_fx_environment(client)?;
+        let manifests = manifests.collect::<Vec<_>>();
+        let boards = self.refresh_boards(client, &manifests).await?;
         // Pin one published snapshot across broker requests. A concurrent
         // refresh must not mix two revisions in the same inventory.
         let book = self.current_book();
@@ -1672,9 +1676,15 @@ impl TBankInstrumentUniverse {
         for manifest in manifests {
             let item = client.verify_instrument(manifest, &book).await?;
             self.check_listing(&item)?;
+            self.check_refresh_accrual(client, &boards, &item, &book)
+                .await?;
             verified.push(item);
         }
-        self.check_inventory_terms(&verified, get_atomic_clock_realtime().get_time_ns())?;
+        let now = get_atomic_clock_realtime().get_time_ns();
+        for board in boards.values() {
+            board.check_refresh_time(now)?;
+        }
+        self.check_inventory_terms(&verified, now)?;
         self.retain_live_details(&verified)?;
         Ok(verified)
     }
@@ -2015,6 +2025,10 @@ impl TBankInstrumentProvider {
     ) -> anyhow::Result<()> {
         self.universe.check_fx_environment(&self.client)?;
         let manifests = self.universe.select(ids, filters)?;
+        let boards = self
+            .universe
+            .refresh_boards(&self.client, &manifests)
+            .await?;
         let previous = self.universe.current_book();
         let book = self
             .universe
@@ -2025,6 +2039,9 @@ impl TBankInstrumentProvider {
         for manifest in manifests {
             let verified = self.client.verify_instrument(manifest, &book).await?;
             self.universe.check_listing(&verified)?;
+            self.universe
+                .check_refresh_accrual(&self.client, &boards, &verified, &book)
+                .await?;
             let definition = live_instruments::current_definition(
                 &self.client,
                 &verified,
@@ -2035,6 +2052,10 @@ impl TBankInstrumentProvider {
             staged.push((verified, definition.instrument));
         }
         let now = get_atomic_clock_realtime().get_time_ns();
+
+        for board in boards.values() {
+            board.check_refresh_time(now)?;
+        }
 
         for (verified, item) in &mut staged {
             prepare_publication(verified, item, &book, now)?;

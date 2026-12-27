@@ -9,6 +9,8 @@ struct Snapshot {
     entries: Vec<Entry>,
     terms: Vec<DatedTerms>,
     broker_fx_environment: Option<Environment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    iss_fx_bonds: Vec<InstrumentId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -42,6 +44,7 @@ impl TBankInstrumentUniverse {
         let mut details = HashMap::new();
         let mut terms = Vec::new();
         let mut environment = None;
+        let mut iss_fx_bonds = HashSet::new();
 
         for &(catalog, ids) in catalogs {
             let selected = catalog.select(ids, None)?;
@@ -66,6 +69,10 @@ impl TBankInstrumentUniverse {
                     details.insert(id, listing.clone()).is_none(),
                     "overlapping catalog selections for {id}"
                 );
+
+                if catalog.iss_fx_bonds.contains(&id) {
+                    iss_fx_bonds.insert(id);
+                }
                 terms.extend(book.publications(id).cloned());
                 manifests.push(manifest.clone());
             }
@@ -74,6 +81,7 @@ impl TBankInstrumentUniverse {
         let book = Arc::new(TermsBook::new(terms)?);
         let mut universe = Self::from_selection(manifests, book, details)?;
         universe.broker_fx_environment = environment;
+        universe.iss_fx_bonds = iss_fx_bonds;
         Ok(universe)
     }
 
@@ -101,7 +109,13 @@ impl TBankInstrumentUniverse {
             .collect();
         drop(pins);
         let selection = Snapshot {
-            version: 1,
+            version: if self.iss_fx_bonds.is_empty() { 1 } else { 2 },
+            iss_fx_bonds: self
+                .manifests
+                .iter()
+                .map(|m| m.mapping.instrument)
+                .filter(|id| self.iss_fx_bonds.contains(id))
+                .collect(),
             entries,
             terms: self.current_book().ordered_versions(),
             broker_fx_environment: self.broker_fx_environment,
@@ -118,7 +132,10 @@ impl TBankInstrumentUniverse {
     pub fn from_snapshot_json(snapshot: &str) -> anyhow::Result<Self> {
         let Archive { selection, sha256 } = serde_json::from_str(snapshot)?;
         anyhow::ensure!(
-            selection.version == 1,
+            matches!(
+                (selection.version, selection.iss_fx_bonds.is_empty()),
+                (1, true) | (2, false)
+            ),
             "unsupported provider snapshot version"
         );
         anyhow::ensure!(
@@ -152,6 +169,21 @@ impl TBankInstrumentUniverse {
             "inconsistent provider snapshot origin"
         );
         let mut universe = Self::from_selection(manifests, book, details)?;
+        for id in selection.iss_fx_bonds {
+            let manifest = universe.manifest(&id)?;
+            let (at, _) = universe
+                .listing_details
+                .get(&id)
+                .context("missing ISS FX bond catalog")?;
+            let money = universe.book.resolve(id, *at, *at)?.money;
+            anyhow::ensure!(
+                manifest.family == InstrumentFamily::Bond
+                    && money.currency == Currency::RUB()
+                    && matches!(money.quotation, QuoteConvention::CleanPercent { nominal_currency, nominal_fx: Some(_), .. } if nominal_currency != money.currency)
+                    && universe.iss_fx_bonds.insert(id),
+                "invalid ISS FX bond selection"
+            );
+        }
         universe.live_details = Arc::new(Mutex::new(pins));
         universe.broker_fx_environment = selection.broker_fx_environment;
         Ok(universe)
