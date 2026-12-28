@@ -1970,7 +1970,7 @@ impl TBankClient {
                     .any(|item| item.manifest.family == InstrumentFamily::Currency),
                 "missing delivery listing"
             );
-            self.require_quiet_delivery_account(account).await?;
+            self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
             let replay = |at, rows| {
                 history_recovery::replay_delivery(
@@ -2015,7 +2015,7 @@ impl TBankClient {
             history.verify_replay(&replay(end, rows)?)?;
             let withdrawal = self.account_withdrawal(account).await?;
             let after = self.account_observation(account, &verified).await?;
-            self.require_quiet_delivery_account(account).await?;
+            self.require_quiet_account(account).await?;
             let last = self.account_access(account).await?;
             let as_of = now();
             access.window.validate(as_of, max_age_ns, max_age_ns)?;

@@ -425,7 +425,7 @@ impl TBankClient {
                 "delivery preview requires full account access"
             );
             let verified = provider.verify_all(self).await?;
-            self.require_quiet_delivery_account(account).await?;
+            self.require_quiet_account(account).await?;
             let before = self.account_observation(account, &verified).await?;
             let mut estimates = Vec::new();
 
@@ -460,7 +460,7 @@ impl TBankClient {
             let withdrawal = self.account_withdrawal(account).await?;
             let after = self.account_observation(account, &verified).await?;
             let positions = after.security_position_reports(id, &verified, None)?;
-            self.require_quiet_delivery_account(account).await?;
+            self.require_quiet_account(account).await?;
             let statuses = if let [mapping] = mappings.as_slice() {
                 vec![self.trading_status(mapping).await?]
             } else {
@@ -516,13 +516,13 @@ impl TBankClient {
         .context("delivery preview timed out")?
     }
 
-    pub(crate) async fn require_quiet_delivery_account(&self, account: &str) -> anyhow::Result<()> {
+    pub(crate) async fn require_quiet_account(&self, account: &str) -> anyhow::Result<()> {
         self.account_no_stops(account).await?;
         anyhow::ensure!(
             reconciliation::active_requests(self, account)
                 .await?
                 .is_empty(),
-            "working orders during delivery preview"
+            "working orders during account verification"
         );
         Ok(())
     }

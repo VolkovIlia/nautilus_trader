@@ -15,7 +15,8 @@ use super::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument};
 use crate::{
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{
-        CashOrderPrice, OrderFunding, ProductionOrderPreviewRequest, verify_cash_price,
+        CashOrderPrice, OrderFunding, ProductionCashAudit, ProductionOrderPreview,
+        ProductionOrderPreviewRequest, verify_cash_coverage, verify_cash_price,
     },
     tbank::{Environment, TBankClient},
 };
@@ -34,6 +35,95 @@ impl TBankClient {
         request: &ProductionOrderPreviewRequest,
         max_age_ns: u64,
     ) -> anyhow::Result<CashOrderPrice> {
+        let (price, _, _) = self
+            .cash_price_and_order(account, provider, request, max_age_ns)
+            .await?;
+        Ok(price)
+    }
+
+    /// Check a DAY limit against broker capacity and an unencumbered RUB account.
+    /// No order is sent and no funds or securities are reserved.
+    ///
+    /// # Errors
+    /// Returns an error if inventory is incomplete, terms change, orders remain open,
+    /// trading is unavailable, coverage is insufficient or estimates disagree.
+    pub async fn preview_cash_order(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        self.cash_request_units(account, provider, request, max_age_ns)?;
+        provider.check_position_scope()?;
+        provider.check_spot_inventory()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let access = self.account_access(account).await?;
+            let verified = provider.verify_all(self).await?;
+            let item = verified
+                .iter()
+                .find(|row| row.manifest.mapping.instrument == request.instrument_id)
+                .context("cash preview instrument missing")?;
+            self.require_quiet_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let left = self.account_withdrawal(account).await?;
+            let (price, order, quoted) = self
+                .cash_price_and_order(account, provider, request, max_age_ns)
+                .await?;
+            anyhow::ensure!(
+                order.matches_listing(item) && order.terms_id() == item.terms_id,
+                "cash preview terms changed"
+            );
+            let max_lots = crate::risk::check_own_lots(self, &order, Currency::RUB()).await?;
+            self.trading_status(&item.manifest.mapping)
+                .await?
+                .require_exchange_order(OrderInstruction::LimitDay)?;
+            let inventory = self.account_observation(account, &verified).await?;
+            let right = self.account_withdrawal(account).await?;
+            self.require_quiet_account(account).await?;
+            let last = self.account_access(account).await?;
+            let end = last.window.received_at;
+            access.window.validate(end, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                access.opened_at == last.opened_at
+                    && access.full_access == last.full_access
+                    && access.window.received_at <= before.positions_window.started_at
+                    && left.window.received_at <= order.prepared_at()
+                    && order.prepared_at() <= inventory.positions_window.started_at
+                    && right.window.received_at <= last.window.started_at,
+                "account changed or cash preview observations out of order"
+            );
+            provider.check_inventory_terms(&verified, end)?;
+            if item.manifest.family == InstrumentFamily::Bond {
+                item.require_bond_window(access.window.started_at, end)?;
+                verify_interest(item, &quoted, &price)?;
+            }
+            let balance = crate::accounts::unencumbered_cash_balance(
+                &before, &left, &inventory, &right, end, max_age_ns,
+            )?;
+            let preview = price.into_preview(request.funding, max_lots);
+            verify_cash_coverage(
+                &ProductionCashAudit {
+                    access,
+                    balance,
+                    inventory,
+                },
+                &order,
+                &preview,
+            )?;
+            Ok(preview)
+        })
+        .await
+        .context("cash preview exceeded observation budget")?
+    }
+
+    fn cash_request_units(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<i64> {
         self.scoped_account(account)?;
         provider.check_fx_environment(self)?;
         let manifest = provider.manifest(&request.instrument_id)?;
@@ -50,6 +140,18 @@ impl TBankClient {
             .checked_mul(i64::from(manifest.mapping.lot_size))
             .filter(|qty| *qty > 0 && request.price > Decimal::ZERO)
             .context("invalid cash price or lot count")?;
+        Ok(units)
+    }
+
+    async fn cash_price_and_order(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(CashOrderPrice, PreparedOrder, VerifiedInstrument)> {
+        let units = self.cash_request_units(account, provider, request, max_age_ns)?;
+        let manifest = provider.manifest(&request.instrument_id)?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
             let first = self.account_access(account).await?;
             let boards = provider.refresh_boards(self, &[manifest]).await?;
@@ -120,7 +222,7 @@ impl TBankClient {
             }
             provider.check_inventory_terms(std::slice::from_ref(&current), end)?;
             provider.retain_live_details([&current])?;
-            Ok(quote)
+            Ok((quote, order, current))
         })
         .await
         .context("cash estimate exceeded observation budget")?

@@ -2674,6 +2674,32 @@ amounts for OFZ 29024. The reference amount per security is multiplied by
 quantity once and compared with the quoted total. The same calculation
 applies to the funded preview and execution checks for eligible bonds.
 
+For a funded estimate use Rust `TBankClient::preview_cash_order` with
+`OrderFunding::OwnFunds` or the matching Python method in either environment.
+Supply the complete RUB account inventory of shares, funds and bonds.
+The account must have no working orders, stops, collateral or blocked assets.
+
+```python
+preview = await client.preview_cash_order(
+    provider,
+    account,
+    instrument_id,
+    OrderSide.BUY,
+    1,
+    limit_price,
+    max_age_ns=30_000_000_000,
+)
+```
+
+The price is RUB per share or fund unit and a clean percentage for bonds.
+The result includes the broker's own-funds lot limit in `max_lots`,
+principal, commission, accrued interest for the full bond order and the
+unsigned estimated cash movement. The check compares two account snapshots
+around the quote and lot limit and verifies DAY availability. A sale requires
+unblocked units. A purchase must cover the entire debit including fees.
+The preview does not reserve anything, apply a strategy risk profile or
+grant trading permission. The execution client repeats admission checks.
+
 A native DAY limit can request several securities of a fixed-nominal RUB
 issue with one security per lot. RiskEngine checks dirty consideration or
 title for the entire order. T-Bank execution checks accrued interest again
@@ -6038,6 +6064,17 @@ reconnection. Dispose the live node before opening the same journal
 through the public report methods. An active worker keeps the lock until
 it exits. Disposal is final for that client. Keep its original journal
 and cache when restarting.
+
+During active cash recovery, purchases and sales must match the retained
+terms and lot size. For fixed coupon bonds the nominal must also match.
+The client converts only the remaining lots to security units. It compares
+the aggregate sale quantity per instrument with the broker's blocked
+securities. A sale contributes no cash to the purchase reserve.
+
+Cash sizing and sale coverage checks reject conflicting native IDs,
+instrument UIDs, position UIDs and terms. For older journals without a
+position UID the other identity checks still apply. The reported quantity
+must equal free plus blocked units. Only free units can cover a new sale.
 
 Before building another live node in the same process, drop the previous
 node. In Python, call `node.dispose()` and release all references to the

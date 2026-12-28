@@ -1873,6 +1873,76 @@ impl PreparedOrder {
             .context("native quantity overflow")
     }
 
+    // A native instrument ID alone cannot establish title after a contract
+    // change. Older journals may lack a position UID, but still carry terms.
+    pub(crate) fn spot_holding<'a>(
+        &self,
+        snapshot: &'a crate::accounts::AccountObservation,
+    ) -> anyhow::Result<Option<&'a crate::accounts::Holding>> {
+        anyhow::ensure!(snapshot.account == self.account, "spot account mismatch");
+        let mut rows = snapshot.holdings.iter().filter(|row| {
+            row.instrument == self.instrument
+                || row.uid == self.uid
+                || self
+                    .listing
+                    .as_ref()
+                    .is_some_and(|details| details.position_uid == row.position_uid)
+        });
+        let Some(row) = rows.next() else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            rows.next().is_none()
+                && row.instrument == self.instrument
+                && row.uid == self.uid
+                && row.terms_id == self.terms_id
+                && self
+                    .listing
+                    .as_ref()
+                    .is_none_or(|details| details.position_uid == row.position_uid)
+                && row.unblocked >= 0
+                && row.blocked >= 0
+                && row.unblocked.checked_add(row.blocked) == Some(row.quantity),
+            "invalid production cash holding"
+        );
+        Ok(Some(row))
+    }
+
+    pub(crate) fn remaining_spot_units(
+        &self,
+        observation: &BrokerOrderObservation,
+        verified: &VerifiedInstrument,
+    ) -> anyhow::Result<i64> {
+        self.validate()?;
+        observation.validate_retained(self)?;
+        anyhow::ensure!(
+            self.matches_listing(verified)
+                && verified.manifest.mapping.lot_size == self.lot_size
+                && verified.terms_id == self.terms_id,
+            "active spot reservation instrument identity mismatch"
+        );
+
+        match (verified.manifest.family, self.production_bond_nominal) {
+            (InstrumentFamily::Share | InstrumentFamily::Fund, None) => {}
+            (InstrumentFamily::Bond, Some(nominal)) => {
+                anyhow::ensure!(
+                    verified.production_bond_nominal()? == nominal,
+                    "bond nominal changed"
+                );
+            }
+            _ => anyhow::bail!("unsupported active spot instrument"),
+        }
+        let remaining = observation
+            .lots_requested
+            .checked_sub(observation.lots_executed)
+            .context("remaining spot lots overflow")?;
+        anyhow::ensure!(
+            !observation.status.is_terminal() && remaining > 0,
+            "inactive spot reservation"
+        );
+        self.native_units(remaining)
+    }
+
     /// Remaining limit notional in settlement-currency nanounits for a
     /// verified spot buy. This is a calculation, not broker reservation or
     /// commission authority.
@@ -1881,25 +1951,9 @@ impl PreparedOrder {
         observation: &BrokerOrderObservation,
         verified: &VerifiedInstrument,
     ) -> anyhow::Result<i128> {
-        self.validate()?;
-        observation.validate_retained(self)?;
-        anyhow::ensure!(
-            matches!(
-                verified.manifest.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund
-            ) || verified.manifest.family == InstrumentFamily::Bond
-                && self.production_bond_nominal.is_some(),
-            "unsupported active buy instrument"
-        );
-        anyhow::ensure!(
-            self.matches_listing(verified)
-                && verified.manifest.mapping.lot_size == self.lot_size
-                && verified.terms_id == self.terms_id,
-            "active spot buy reservation instrument identity mismatch"
-        );
+        let units = self.remaining_spot_units(observation, verified)?;
         anyhow::ensure!(
             self.side == OrderSide::Buy
-                && !observation.status.is_terminal()
                 && (self.price_unit == PriceUnit::Currency
                     || self.production_bond_nominal.is_some()),
             "remaining notional requires an active spot buy"
@@ -1914,16 +1968,7 @@ impl PreparedOrder {
                     .is_some_and(|p| ratio(p, Decimal::ONE, 9).ok() == Some(price)),
             "invalid retained spot buy limit price"
         );
-        let remaining = observation
-            .lots_requested
-            .checked_sub(observation.lots_executed)
-            .context("remaining buy lots overflow")?;
-        anyhow::ensure!(remaining > 0, "active buy has no remaining lots");
         let limit = if let Some(nominal) = self.production_bond_nominal {
-            anyhow::ensure!(
-                verified.production_bond_nominal()? == nominal,
-                "bond nominal changed"
-            );
             let clean = Decimal::try_from_i128_with_scale(price, 9)?
                 .checked_mul(nominal)
                 .and_then(|amount| amount.checked_div(Decimal::from(100)))
@@ -1939,7 +1984,7 @@ impl PreparedOrder {
             price
         };
         limit
-            .checked_mul(i128::from(self.native_units(remaining)?))
+            .checked_mul(i128::from(units))
             .context("remaining buy notional overflow")
     }
 
@@ -8128,6 +8173,65 @@ pub(crate) mod tests {
             json!(260_000_000)
         };
         decode(&raw).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Share)]
+    #[case(InstrumentFamily::Fund)]
+    #[case(InstrumentFamily::Bond)]
+    fn spot_reservation_tracks_partial_sales_under_original_terms(
+        #[case] family: InstrumentFamily,
+    ) {
+        let bond = family == InstrumentFamily::Bond;
+        let (mut verified, terms) = if bond { bond_fixture() } else { fixture() };
+        verified.manifest.family = family;
+        let lot = i64::from(verified.manifest.mapping.lot_size);
+        let mut order = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("sale"),
+            &verified,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(3 * lot),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+
+        if bond {
+            order = order
+                .with_production_bond_nominal(Decimal::from(1000))
+                .unwrap();
+        }
+        let value = json!({"orderId":"venue","orderRequestId":order.request_id.to_string(),
+            "instrumentUid":"uid","executionReportStatus":"EXECUTION_REPORT_STATUS_PARTIALLYFILL",
+            "lotsRequested":"3","lotsExecuted":"1","direction":"ORDER_DIRECTION_SELL","orderType":"ORDER_TYPE_LIMIT"});
+        let mut obs = BrokerOrderObservation::decode(&order, value, 12.into()).unwrap();
+        assert_eq!(
+            order.remaining_spot_units(&obs, &verified).unwrap(),
+            2 * lot
+        );
+        assert!(order.remaining_spot_buy_notional(&obs, &verified).is_err());
+        let mut changed = verified.clone();
+        changed.terms_id = "revised".into();
+        assert!(order.remaining_spot_units(&obs, &changed).is_err());
+        if bond {
+            let mut changed = verified.clone();
+            for key in ["nominal", "initialNominal"] {
+                changed.source["instrument"][key]["units"] = json!("500");
+            }
+            assert!(order.remaining_spot_units(&obs, &changed).is_err());
+        }
+        let mut legacy = order.clone();
+        legacy.listing = None;
+        verified.manifest.mapping.lot_size *= 2;
+        assert!(legacy.remaining_spot_units(&obs, &verified).is_err());
+        verified.manifest.mapping.lot_size /= 2;
+        obs.status = BrokerOrderStatus::Cancelled;
+        assert!(order.remaining_spot_units(&obs, &verified).is_err());
     }
 
     #[rstest::rstest]

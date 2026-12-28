@@ -474,10 +474,8 @@ impl CashListBudget {
         free: Money,
         observation: &crate::accounts::AccountObservation,
     ) -> anyhow::Result<()> {
-        let available = observation
-            .holdings
-            .iter()
-            .find(|row| row.instrument == order.instrument() && row.uid == order.uid())
+        let available = order
+            .spot_holding(observation)?
             .map_or(0, |row| row.unblocked);
         self.verify(free, available)
     }
@@ -506,12 +504,9 @@ pub(crate) fn verify_working_wallet(
     if order.side() == OrderSide::Sell {
         let units = order.native_units(order.lots())?;
         anyhow::ensure!(
-            observation
-                .holdings
-                .iter()
-                .any(|holding| holding.instrument == order.instrument()
-                    && holding.uid == order.uid()
-                    && holding.unblocked >= units),
+            order
+                .spot_holding(observation)?
+                .is_some_and(|holding| holding.unblocked >= units),
             "sale exceeds unblocked securities"
         );
     }
@@ -2218,13 +2213,8 @@ impl SandboxOrderClient {
                 "duplicate active recovery request"
             );
             active_cuts.push((id, obs.clone(), self.journal.complete_execution_prefix(id)?));
-            let remaining = obs
-                .lots_requested
-                .checked_sub(obs.lots_executed)
-                .context("active recovery quantity overflow")?;
-            anyhow::ensure!(remaining > 0, "active recovery has no remaining quantity");
-            let units = order.native_units(remaining)?;
             if order.side() == OrderSide::Sell {
+                let units = order.remaining_spot_units(obs, instrument)?;
                 let value = reserved.entry(order.instrument()).or_default();
                 *value = value
                     .checked_add(units)
@@ -2459,7 +2449,7 @@ impl SandboxOrderClient {
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
                 "cash list requires DAY limits"
             );
-            let ((), estimate) = tokio::try_join!(
+            let (_, estimate) = tokio::try_join!(
                 crate::risk::check_own_lots(&self.client, &order, Currency::RUB()),
                 self.client
                     .cash_order_estimate(&order, OrderFunding::OwnFunds, order.lots()),

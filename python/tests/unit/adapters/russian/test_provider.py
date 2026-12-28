@@ -5820,6 +5820,48 @@ async def test_cash_order_price_checks_family_lots_and_budget_before_io() -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_preview_cash_order_requires_valid_order_and_full_spot_scope(
+    environment: str,
+) -> None:
+    """
+    Reject malformed or ambiguous funded previews before any account request.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    shares, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    instrument_id = shares.mappings[0][0]
+    price = Price.from_str("101.00")
+    request = (shares, "account", instrument_id, OrderSide.BUY)
+
+    for lots in (-1, 0, 2**63 - 1):
+        with pytest.raises(RuntimeError, match="invalid cash price or lot count"):
+            await client.preview_cash_order(*request, lots, price)
+
+    for age in (0, 120_000_000_001):
+        with pytest.raises(RuntimeError, match="bounded observation budget"):
+            await client.preview_cash_order(*request, 1, price, max_age_ns=age)
+    with pytest.raises(RuntimeError, match="invalid instrument or path identifier"):
+        await client.preview_cash_order(shares, "../other", instrument_id, OrderSide.SELL, 1, price)
+    other = SHARE | {"uid": "other", "classCode": "TQTF"}
+    ambiguous, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, other]), 100)
+    with pytest.raises(RuntimeError, match="ambiguous position UID"):
+        await client.preview_cash_order(
+            ambiguous,
+            "account",
+            instrument_id,
+            OrderSide.SELL,
+            1,
+            price,
+        )
+    mixed = TBankInstrumentProvider.from_listings(
+        json.dumps([["share", SHARE], ["currency", currency_listing("cny", 1)]]),
+        100,
+    )
+    with pytest.raises(RuntimeError, match="expected shares, funds or bonds"):
+        await client.preview_cash_order(mixed, "account", instrument_id, OrderSide.BUY, 1, price)
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

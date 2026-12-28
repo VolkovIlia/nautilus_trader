@@ -1003,15 +1003,25 @@ fn verify_estimate(
     max_lots: i64,
 ) -> anyhow::Result<ProductionOrderPreview> {
     let price = verify_cash_price(order, response)?;
-    Ok(ProductionOrderPreview {
-        lots: price.lots,
-        funding,
-        max_lots,
-        principal: price.principal,
-        accrued_interest: price.accrued_interest,
-        commission: price.commission,
-        estimated_cash_movement: price.estimated_cash_movement,
-    })
+    Ok(price.into_preview(funding, max_lots))
+}
+
+impl CashOrderPrice {
+    pub(crate) fn into_preview(
+        self,
+        funding: OrderFunding,
+        max_lots: i64,
+    ) -> ProductionOrderPreview {
+        ProductionOrderPreview {
+            lots: self.lots,
+            funding,
+            max_lots,
+            principal: self.principal,
+            accrued_interest: self.accrued_interest,
+            commission: self.commission,
+            estimated_cash_movement: self.estimated_cash_movement,
+        }
+    }
 }
 
 pub(crate) fn verify_cash_price(
@@ -1098,7 +1108,7 @@ pub(crate) fn verify_cash_amounts(
     })
 }
 
-fn verify_cash_coverage(
+pub(crate) fn verify_cash_coverage(
     cut: &ProductionCashAudit,
     order: &PreparedOrder,
     preview: &ProductionOrderPreview,
@@ -1109,11 +1119,8 @@ fn verify_cash_coverage(
             "purchase including commission exceeds own cash"
         ),
         OrderSide::Sell => {
-            let held = cut
-                .inventory
-                .holdings
-                .iter()
-                .find(|row| row.uid == order.uid())
+            let held = order
+                .spot_holding(&cut.inventory)?
                 .map_or(0, |row| row.unblocked);
             anyhow::ensure!(
                 held >= order.native_units(order.lots())?,

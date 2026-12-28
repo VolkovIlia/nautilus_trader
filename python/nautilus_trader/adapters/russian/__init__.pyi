@@ -588,6 +588,17 @@ class TBankHistoryClient:
         *,
         max_age_ns: int = ...,
     ) -> typing.Awaitable[TBankCashOrderPrice]: ...
+    def preview_cash_order(
+        self,
+        provider: TBankInstrumentProvider,
+        account: str,
+        instrument_id: model.InstrumentId,
+        side: model.OrderSide,
+        lots: int,
+        price: model.Price,
+        *,
+        max_age_ns: int = ...,
+    ) -> typing.Awaitable[TBankOrderPreview]: ...
     def option_order_premium(
         self,
         provider: TBankInstrumentProvider,
@@ -1068,6 +1079,8 @@ class TBankOrderPreview:
     def max_lots(self) -> int: ...
     @property
     def principal(self) -> model.Money: ...
+    @property
+    def accrued_interest(self) -> model.Money | None: ...
     @property
     def commission(self) -> model.Money: ...
     @property

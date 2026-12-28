@@ -1750,6 +1750,11 @@ impl PyTBankOrderPreview {
     }
 
     #[getter]
+    fn accrued_interest(&self) -> Option<Money> {
+        self.inner.accrued_interest
+    }
+
+    #[getter]
     fn commission(&self) -> Money {
         self.inner.commission
     }
@@ -2206,6 +2211,42 @@ impl PyTBankHistoryClient {
                 .await
                 .map_err(to_pyruntime_err)?;
             Ok(PyTBankCashOrderPrice { inner })
+        })
+    }
+
+    /// Check a DAY limit against whole-lot capacity and an unencumbered RUB account.
+    /// Requires the full inventory. Does not submit an order or reserve funds.
+    #[pyo3(signature = (provider, account, instrument_id, side, lots, price, *, max_age_ns=30_000_000_000))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit account, order and observation budget"
+    )]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankOrderPreview]", imports = ("typing",)))]
+    fn preview_cash_order<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        instrument_id: InstrumentId,
+        side: OrderSide,
+        lots: i64,
+        price: Price,
+        max_age_ns: u64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let request = ProductionOrderPreviewRequest {
+            instrument_id,
+            side,
+            lots,
+            price: price.as_decimal(),
+            funding: OrderFunding::OwnFunds,
+        };
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let inner = client
+                .preview_cash_order(&account, &provider.get().universe, &request, max_age_ns)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(PyTBankOrderPreview { inner })
         })
     }
 

@@ -261,14 +261,13 @@ pub(crate) async fn check_own_lots(
     client: &TBankClient,
     order: &PreparedOrder,
     currency: Currency,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<i64> {
     let mut body = json!({"accountId":order.account(),"instrumentId":order.uid()});
     if let Some(price) = order.cash_limit()? {
         body["price"] = price;
     }
     let value = client.max_lots(body).await?;
-    verify(order, value, currency, OrderFunding::OwnFunds)?;
-    Ok(())
+    verify(order, value, currency, OrderFunding::OwnFunds)
 }
 
 #[cfg(test)]

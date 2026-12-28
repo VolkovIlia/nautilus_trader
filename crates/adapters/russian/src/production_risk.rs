@@ -453,17 +453,7 @@ impl ProductionCashRisk {
             );
             i64::try_from(quantity).context("delivery quantity overflow")?
         } else {
-            let mut positions = snapshot
-                .holdings
-                .iter()
-                .filter(|row| row.instrument == order.instrument());
-            let held = positions.next().map_or(0, |row| row.quantity);
-            anyhow::ensure!(
-                held >= 0 && positions.next().is_none(),
-                "invalid production cash holding"
-            );
-
-            held
+            order.spot_holding(snapshot)?.map_or(0, |row| row.quantity)
         };
 
         match order.side() {
@@ -1027,6 +1017,67 @@ pub(crate) mod tests {
     }
 
     #[rstest::rstest]
+    fn spot_reservation_rejects_mismatched_custody_before_position_sizing() {
+        let (mut profile, mut snapshot, now) = setup();
+        let order = prepared();
+        profile
+            .limits
+            .get_mut(&order.instrument())
+            .unwrap()
+            .max_position_units = 50;
+        let check = |snapshot: &AccountObservation| {
+            profile.check(profile.strategy_id, &order, snapshot, now, 1, 0)
+        };
+        let row = Holding {
+            instrument: order.instrument(),
+            uid: "uid".into(),
+            position_uid: "pos".into(),
+            terms_id: "terms".into(),
+            unblocked: 10,
+            blocked: 10,
+            quantity: 20,
+        };
+        snapshot.holdings.push(row.clone());
+        check(&snapshot).unwrap();
+        for changed in [
+            Holding {
+                instrument: "OTHER.MOEX".parse().unwrap(),
+                ..row.clone()
+            },
+            Holding {
+                uid: "foreign".into(),
+                ..row.clone()
+            },
+            Holding {
+                position_uid: "position".into(),
+                ..row.clone()
+            },
+            Holding {
+                terms_id: "revised".into(),
+                ..row.clone()
+            },
+            Holding {
+                blocked: 0,
+                ..row.clone()
+            },
+            Holding {
+                unblocked: -1,
+                blocked: 21,
+                ..row.clone()
+            },
+            Holding {
+                unblocked: i64::MAX,
+                ..row.clone()
+            },
+        ] {
+            snapshot.holdings[0] = changed;
+            assert!(check(&snapshot).is_err());
+        }
+        snapshot.holdings = vec![row.clone(), row];
+        assert!(check(&snapshot).is_err());
+    }
+
+    #[rstest::rstest]
     fn limits_existing_inventory_and_permits_only_covered_sales_at_floor() {
         let (profile, mut snapshot, now) = setup();
         let (instrument, terms) = fixture();
@@ -1052,7 +1103,7 @@ pub(crate) mod tests {
         snapshot.holdings.push(Holding {
             instrument: buy.instrument(),
             uid: "uid".into(),
-            position_uid: "position".into(),
+            position_uid: instrument.manifest.position_uid,
             terms_id: "terms".into(),
             unblocked: 20,
             blocked: 0,
