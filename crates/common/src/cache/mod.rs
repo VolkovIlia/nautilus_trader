@@ -9595,9 +9595,11 @@ impl Cache {
             };
 
             let (bid_price, ask_price) = if let Some(tick) = self.quote(instrument_id)
-                && window.is_none_or(|(from, to)| (from..=to).contains(&tick.ts_event))
-                && instrument.matches_required_price_increment(tick.bid_price)
-                && instrument.matches_required_price_increment(tick.ask_price)
+                && window.is_none_or(|(from, to)| {
+                    (from..=to).contains(&tick.ts_event)
+                        && (venue.as_str() != "MOEX" || tick.ts_init <= to)
+                })
+                && instrument.meets_quote_rules(tick)
             {
                 (tick.bid_price, tick.ask_price)
             } else {
@@ -9615,6 +9617,10 @@ impl Cache {
                     _ => continue,
                 }
             };
+
+            if venue.as_str() == "MOEX" && bid_price > ask_price {
+                continue;
+            }
 
             let base = base_currency.code.as_str();
             let quote = instrument.quote_currency().code.as_str();
@@ -9703,10 +9709,16 @@ impl Cache {
 
             let Some(bar) = bars
                 .front()
-                .filter(|bar| window.is_none_or(|(from, to)| (from..=to).contains(&bar.ts_event)))
+                .filter(|bar| {
+                    window.is_none_or(|(from, to)| {
+                        (from..=to).contains(&bar.ts_event)
+                            && (venue.as_str() != "MOEX" || bar.ts_init <= to)
+                    })
+                })
                 .filter(|bar| {
                     self.instrument(&instrument_id).is_some_and(|instrument| {
-                        instrument.matches_required_price_increment(bar.close)
+                        instrument.meets_market_price_rules(bar.close)
+                            && (venue.as_str() != "MOEX" || bar.ts_event <= bar.ts_init)
                     })
                 })
             else {

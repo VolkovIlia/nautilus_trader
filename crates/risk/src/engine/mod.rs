@@ -3566,13 +3566,13 @@ impl RiskEngine {
         }
 
         let effective_price = if matches!(order, OrderAny::Limit(_) | OrderAny::StopLimit(_)) {
-            let usable = self.market_price_filter();
+            let usable = self.market_price_filter(instrument);
             let quote = self
                 .cache
                 .borrow()
                 .quote(&instrument.id())
                 .copied()
-                .filter(|q| usable(q.ts_event));
+                .filter(|q| usable(q.ts_event, q.ts_init) && instrument.meets_quote_rules(q));
 
             match quote {
                 Some(quote) => match order.order_side() {
@@ -3649,9 +3649,17 @@ impl RiskEngine {
         })
     }
 
-    fn market_price_filter(&self) -> impl Fn(UnixNanos) -> bool {
+    fn market_price_filter(
+        &self,
+        instrument: &InstrumentAny,
+    ) -> impl Fn(UnixNanos, UnixNanos) -> bool {
         let window = self.market_price_window();
-        move |at| window.is_none_or(|(from, to)| (from..=to).contains(&at))
+        let moex = instrument.id().venue.as_str() == "MOEX";
+        move |at, received| {
+            window.is_none_or(|(from, to)| {
+                (from..=to).contains(&at) && (!moex || (at <= received && received <= to))
+            })
+        }
     }
 
     fn market_order_price(
@@ -3665,12 +3673,11 @@ impl RiskEngine {
             OrderSide::Sell => PriceType::Bid,
         };
 
-        let usable = self.market_price_filter();
+        let usable = self.market_price_filter(instrument);
         let cache = self.cache.borrow();
         if let Some(quote) = cache.quote(&instrument_id)
-            && usable(quote.ts_event)
-            && instrument.matches_required_price_increment(quote.bid_price)
-            && instrument.matches_required_price_increment(quote.ask_price)
+            && usable(quote.ts_event, quote.ts_init)
+            && instrument.meets_quote_rules(quote)
         {
             return Some(match order_side {
                 OrderSide::Buy => quote.ask_price,
@@ -3679,8 +3686,8 @@ impl RiskEngine {
         }
 
         if let Some(trade) = cache.trade(&instrument_id)
-            && usable(trade.ts_event)
-            && instrument.matches_required_price_increment(trade.price)
+            && usable(trade.ts_event, trade.ts_init)
+            && instrument.meets_trade_rules(trade)
         {
             return Some(trade.price);
         }
@@ -3697,8 +3704,8 @@ impl RiskEngine {
                     cache
                         .bar(bar_type)
                         .filter(|bar| {
-                            usable(bar.ts_event)
-                                && instrument.matches_required_price_increment(bar.close)
+                            usable(bar.ts_event, bar.ts_init)
+                                && instrument.meets_market_price_rules(bar.close)
                         })
                         .map(|bar| (bar.ts_init, *bar_type, bar.close))
                 })
@@ -4605,15 +4612,13 @@ impl AccountRisk<'_> {
         trigger_type: TriggerType,
         trailing_offset: Decimal,
     ) -> Result<Option<Price>, String> {
-        let usable = self.engine.market_price_filter();
+        let usable = self.engine.market_price_filter(self.instrument);
         let cache = self.engine.cache.borrow();
 
         if trigger_type != TriggerType::BidAsk
             && let Some(trade) = cache.trade(&self.instrument.id())
-            && usable(trade.ts_event)
-            && self
-                .instrument
-                .matches_required_price_increment(trade.price)
+            && usable(trade.ts_event, trade.ts_init)
+            && self.instrument.meets_trade_rules(trade)
         {
             return trailing_stop_calculate_with_last(
                 self.instrument.price_increment(),
@@ -4630,13 +4635,8 @@ impl AccountRisk<'_> {
             trigger_type,
             TriggerType::BidAsk | TriggerType::LastOrBidAsk
         ) && let Some(quote) = cache.quote(&self.instrument.id())
-            && usable(quote.ts_event)
-            && self
-                .instrument
-                .matches_required_price_increment(quote.bid_price)
-            && self
-                .instrument
-                .matches_required_price_increment(quote.ask_price)
+            && usable(quote.ts_event, quote.ts_init)
+            && self.instrument.meets_quote_rules(quote)
         {
             return trailing_stop_calculate_with_bid_ask(
                 self.instrument.price_increment(),

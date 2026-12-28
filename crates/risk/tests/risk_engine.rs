@@ -2843,6 +2843,94 @@ fn test_market_price_age_for_derived_prices(
 }
 
 #[rstest]
+#[case::unreceived(4, "0.75000", "0.50000", None)]
+#[case::quote(5, "0.75000", "0.50000", Some("750050.00 USD"))]
+#[case::crossed(6, "0.76000", "0.50000", Some("500000.00 USD"))]
+#[case::non_positive(7, "0.00000", "-0.50000", Some("250000.00 USD"))]
+#[case::no_fallback(6, "0.76000", "-0.50000", None)]
+fn test_moex_market_order_price_uses_only_received_and_valid_observations(
+    #[case] now: u64,
+    #[case] bid: &str,
+    #[case] last: &str,
+    #[case] expected_notional: Option<&str>,
+    mut instrument_audusd: InstrumentAny,
+    mut cash_account_state_million_usd: AccountState,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    strategy_id_ema_cross: StrategyId,
+    trader_id: TraderId,
+) {
+    let InstrumentAny::CurrencyPair(pair) = &mut instrument_audusd else {
+        unreachable!()
+    };
+    let id = InstrumentId::from("AUDUSD.MOEX");
+    pair.id = id;
+    cash_account_state_million_usd.account_id = AccountId::from("MOEX-001");
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument_audusd).unwrap();
+    cache
+        .add_account(AccountAny::Cash(cash_account(
+            cash_account_state_million_usd,
+        )))
+        .unwrap();
+    cache
+        .add_quote(QuoteTick::new(
+            id,
+            Price::from(bid),
+            Price::from("0.75005"),
+            Quantity::from(1),
+            Quantity::from(1),
+            1.into(),
+            5.into(),
+        ))
+        .unwrap();
+    cache
+        .add_trade(TradeTick::new(
+            id,
+            Price::from(last),
+            Quantity::from(1),
+            AggressorSide::Buy,
+            TradeId::new("T-001"),
+            2.into(),
+            6.into(),
+        ))
+        .unwrap();
+    let mut bar = market_bar(id, PriceType::Ask, 1, "0.25000", 7);
+    bar.ts_event = 3.into();
+    cache.add_bar(bar).unwrap();
+
+    let mut risk = risk_with_price_age(cache, now);
+    risk.set_max_notional_per_order(id, dec!(100000));
+    submit_market_order(
+        &mut risk,
+        id,
+        OrderType::Market,
+        OrderSide::Buy,
+        "1000000",
+        trader_id,
+        ClientId::from("MOEX"),
+        strategy_id_ema_cross,
+    );
+
+    if let Some(notional) = expected_notional {
+        assert_max_notional_denied(&process_order_event_handler, notional);
+    } else {
+        let messages = get_process_order_event_handler_messages(&process_order_event_handler);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].event_type(), OrderEventType::Denied);
+        assert_eq!(
+            messages[0].message(),
+            Some(Ustr::from(
+                &OrderDeniedReason::MarketPriceUnavailable {
+                    order_type: OrderType::Market,
+                    instrument_id: id,
+                }
+                .to_string()
+            ))
+        );
+    }
+}
+
+#[rstest]
 #[case::quote_boundary(11, Some("750050.00 USD"))]
 #[case::trade_boundary(12, Some("500000.00 USD"))]
 #[case::side_bar_boundary(13, Some("250000.00 USD"))]

@@ -3857,11 +3857,26 @@ def test_native_moex_price_grid(field: str, route: str) -> None:
 
 
 @pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("trade", [False, True])
+@pytest.mark.parametrize(
+    ("trade", "invalid"),
+    [
+        (False, "grid"),
+        (True, "grid"),
+        (False, "crossed"),
+        (False, "empty"),
+        (False, "future"),
+        (True, "future"),
+    ],
+)
 @pytest.mark.parametrize("cross", [False, True])
-def test_native_moex_price_grid_local_trigger(cached: bool, trade: bool, cross: bool) -> None:
+def test_native_moex_price_grid_local_trigger(
+    cached: bool,
+    trade: bool,
+    cross: bool,
+    invalid: str,
+) -> None:
     """
-    Ignore off-grid triggers both at local submission and on subsequent updates.
+    Ignore invalid triggers at submission and on subsequent updates.
     """
     row = SHARE | {"minPriceIncrement": {"nano": 50_000_000}}
     _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([row]), 100)
@@ -3921,15 +3936,27 @@ def test_native_moex_price_grid_local_trigger(cached: bool, trade: bool, cross: 
         # For a cross trigger the first observation fits the target grid only.
         prices = ("10.05", "10.06") if cross else ("10.03", "10.05")
         for at, ask in [(102 if cached else 104, prices[0]), (106, prices[1])]:
-            price = Price.from_str(ask)
+            bad = at != 106
+            price = Price.from_str(ask if invalid == "grid" else prices[1])
+            event = at + 1 if bad and invalid == "future" else at
 
             if trade:
                 ticks.append(
-                    TradeTick(source.id, price, size, AggressorSide.BUY, TradeId(str(at)), at, at),
+                    TradeTick(
+                        source.id,
+                        price,
+                        size,
+                        AggressorSide.BUY,
+                        TradeId(str(at)),
+                        event,
+                        at,
+                    ),
                 )
             else:
+                bid = Price.from_str("10.10" if bad and invalid == "crossed" else "9.90")
+                volume = Quantity.from_int(0) if bad and invalid == "empty" else size
                 ticks.append(
-                    QuoteTick(source.id, Price.from_str("9.90"), price, size, size, at, at),
+                    QuoteTick(source.id, bid, price, size, volume, event, at),
                 )
         engine.add_data(ticks)
         engine.run(start=100, end=110)
@@ -3938,7 +3965,10 @@ def test_native_moex_price_grid_local_trigger(cached: bool, trade: bool, cross: 
         engine.dispose()
 
 
-@pytest.mark.parametrize(("bid", "ask"), [("9.99", "10.10"), ("10.05", "10.09")])
+@pytest.mark.parametrize(
+    ("bid", "ask"),
+    [("9.99", "10.10"), ("10.05", "10.09"), ("10.10", "10.05"), ("10.05", "0.00")],
+)
 def test_native_moex_price_grid_portfolio(bid: str, ask: str) -> None:
     """
     Carry the previous valuation when either side is invalid, then recover.
@@ -3983,6 +4013,37 @@ def test_native_moex_price_grid_portfolio(bid: str, ask: str) -> None:
         assert pnls == [Money.from_str(value) for value in ("-1 RUB", "-1 RUB", "1 RUB")]
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("invalid", ["crossed", "empty_bid", "empty_ask", "future", "zero_ask"])
+def test_native_moex_bad_quote_cannot_fill_limit(invalid: str) -> None:
+    """
+    Reject malformed quotes and fill only on the next usable market.
+    """
+    _, (equity,) = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+    size = Quantity.from_int(20)
+
+    bad = QuoteTick(
+        equity.id,
+        Price.from_str("10.05" if invalid == "crossed" else "9.95"),
+        Price.from_str("0.00" if invalid == "zero_ask" else "10.00"),
+        Quantity.from_int(0) if invalid == "empty_bid" else size,
+        Quantity.from_int(0) if invalid == "empty_ask" else size,
+        105 if invalid == "future" else 104,
+        104,
+    )
+
+    good = QuoteTick(
+        equity.id,
+        Price.from_str("9.95"),
+        Price.from_str("10.00"),
+        size,
+        size,
+        106,
+        106,
+    )
+
+    assert _moex_fills(equity, [bad, good], consume=False) == [(106, 20)]
 
 
 @pytest.mark.parametrize("bar", [False, True])
@@ -11924,10 +11985,13 @@ class _BuyBaseUnits(Strategy):
 
 
 @pytest.mark.parametrize("limit", [None, 500])
-@pytest.mark.parametrize("off_grid", ["bid", "ask"])
-def test_native_moex_price_grid_currency_risk(limit: int | None, off_grid: str) -> None:
+@pytest.mark.parametrize(
+    "invalid",
+    ["bid", "ask", "crossed", "empty_bid", "empty_ask", "zero_bid", "future"],
+)
+def test_native_moex_price_grid_currency_risk(limit: int | None, invalid: str) -> None:
     """
-    Reject a fresh, off-grid FX quote for both risk and currency conversion.
+    Reject an invalid FX quote for both risk and currency conversion.
     """
     from nautilus_trader.risk import RiskEngineConfig
 
@@ -11956,9 +12020,17 @@ def test_native_moex_price_grid_currency_risk(limit: int | None, off_grid: str) 
         strategy.pair = pair
         engine.add_strategy(strategy)
         size = Quantity.from_int(10_000)
-        bid = Price.from_str("18.4501" if off_grid == "bid" else "18.4500")
-        ask = Price.from_str("18.4526" if off_grid == "ask" else "18.4525")
-        engine.add_data([QuoteTick(pair.id, bid, ask, size, size, 500, 1000)])
+        bid = Price.from_str("18.4501" if invalid == "bid" else "18.4500")
+        ask = Price.from_str("18.4526" if invalid == "ask" else "18.4525")
+        if invalid == "crossed":
+            bid, ask = ask, bid
+        elif invalid == "zero_bid":
+            bid = Price.from_str("0.0000")
+
+        bid_size = Quantity.from_int(0) if invalid == "empty_bid" else size
+        ask_size = Quantity.from_int(0) if invalid == "empty_ask" else size
+        event = 1001 if invalid == "future" else 500
+        engine.add_data([QuoteTick(pair.id, bid, ask, bid_size, ask_size, event, 1000)])
         engine.run()
         (order,) = engine.cache.orders()
         assert order.status == OrderStatus.DENIED
@@ -11971,6 +12043,47 @@ def test_native_moex_price_grid_currency_risk(limit: int | None, off_grid: str) 
         assert account is not None
         assert account.balance_total(kzt).as_decimal() == 0
         assert account.balance_total(rub).as_decimal() == 2000
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("source", ["quote", "bars", "crossed_bars"])
+def test_native_moex_xrate_requires_both_sides_received(source: str) -> None:
+    """
+    Exclude a later receipt from historical FX lookups even when event time qualifies.
+    """
+    row = currency_listing("kzt", 100)
+    provider = TBankInstrumentProvider.from_listings(json.dumps([["currency", row]]), 100)
+    pair = provider.load_reference(provider.mappings[0][0], json.dumps({"instrument": row}), 100)
+    assert isinstance(pair, CurrencyPair)
+    rub = Currency.from_str("RUB")
+    kzt = Currency.from_str("KZT")
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+
+    try:
+        engine.add_venue(
+            venue=pair.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            starting_balances=[Money.from_str("2000 RUB"), Money.from_str("0 KZT")],
+            fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
+        )
+        engine.add_instrument(pair)
+        size = Quantity.from_int(10_000)
+        bid = Price.from_str("18.4500")
+        ask = Price.from_str("18.4475" if source == "crossed_bars" else "18.4525")
+        if source == "quote":
+            engine.add_data([QuoteTick(pair.id, bid, ask, size, size, 500, 1000)])
+        else:
+            for side, price, received in [("BID", bid, 900), ("ASK", ask, 1000)]:
+                kind = BarType.from_str(f"{pair.id}-1-MINUTE-{side}-EXTERNAL")
+                engine.add_data([Bar(kind, price, price, price, price, size, 500, received)])
+
+        engine.run()
+        rate = engine.cache.get_xrate_in_window
+        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, 999) is None
+        expected = None if source == "crossed_bars" else Decimal("0.1845")
+        assert rate(pair.id.venue, kzt, rub, PriceType.BID, 500, 1000) == expected
     finally:
         engine.dispose()
 

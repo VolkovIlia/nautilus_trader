@@ -2213,6 +2213,11 @@ impl OrderMatchingEngine {
             return;
         }
 
+        if !self.instrument.meets_quote_rules(quote) {
+            log::warn!("Ignoring invalid quote for {}", quote.instrument_id);
+            return;
+        }
+
         self.precision_mismatch_streak = 0;
 
         if self.book_type == BookType::L1_MBP {
@@ -2762,6 +2767,11 @@ impl OrderMatchingEngine {
 
         if let Err(e) = self.check_execution_size(trade.size, "trade size") {
             self.log_precision_mismatch("trade tick", trade.instrument_id, &e);
+            return false;
+        }
+
+        if !self.instrument.meets_trade_rules(trade) {
+            log::warn!("Ignoring invalid trade for {}", trade.instrument_id);
             return false;
         }
 

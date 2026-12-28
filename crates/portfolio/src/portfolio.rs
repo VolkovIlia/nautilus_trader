@@ -5212,7 +5212,7 @@ impl Portfolio {
         // zero counts only with size behind it
         let quote_price = || {
             cache.quote(instrument_id).and_then(|quote| {
-                if !on_grid(quote.bid_price) || !on_grid(quote.ask_price) {
+                if instrument.is_some_and(|item| !item.meets_quote_rules(quote)) {
                     return None;
                 }
                 let (price, size) = match price_type {
@@ -5228,8 +5228,10 @@ impl Portfolio {
             .or_else(quote_price)
             .or_else(|| {
                 cache
-                    .price(instrument_id, PriceType::Last)
-                    .filter(valid_observation)
+                    .trade(instrument_id)
+                    .filter(|trade| instrument.is_none_or(|item| item.meets_trade_rules(trade)))
+                    .map(|trade| trade.price)
+                    .filter(is_valid)
             })
             .or_else(|| {
                 self.inner

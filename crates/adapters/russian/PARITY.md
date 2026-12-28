@@ -4547,6 +4547,20 @@ valid bid and ask bars for a bar-based rate. The raw market data remain
 available for diagnostics. These checks do not round prices or replace the
 age limits below.
 
+For MOEX the simulator, local emulator, risk price selection and portfolio
+valuation require a two-sided quote with positive size on each side and a
+bid no higher than the ask. A last trade requires positive size. Exchange
+event time must be at or before receipt. A market price must be positive
+unless the instrument permits non-positive prices. These checks apply
+before a tick can update the simulated book or release a local order.
+Rejected observations can still reach strategy data callbacks.
+
+MOEX conversion rates require the same quote checks. A pair of bid and
+ask bars must also have uncrossed closes. When querying a time window,
+a quote or bar received after the end is unavailable even if the exchange
+event falls inside the window. The same receipt bound applies to MOEX
+order pricing when the risk age limit is enabled.
+
 For automatic position valuation, Portfolio skips a quote if either side is
 off-grid. It also checks the last trade and bar close before using them as
 fallbacks. If no eligible observation remains, the existing stale-price rules

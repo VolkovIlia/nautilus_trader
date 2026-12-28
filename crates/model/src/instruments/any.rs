@@ -28,6 +28,7 @@ use super::{
     tokenized_asset::TokenizedAsset,
 };
 use crate::{
+    data::{QuoteTick, TradeTick},
     enums::OptionPremiumStyle,
     events::{OrderDeniedReason, OrderPriceField},
     types::{Currency, Price, Quantity},
@@ -71,6 +72,37 @@ impl InstrumentAny {
             && !price.is_error()
             && !price.is_undefined()
             && price.raw().checked_rem(tick.raw()) == Some(0)
+    }
+
+    /// Checks mandatory venue rules for a market price used in valuation or execution.
+    #[must_use]
+    pub fn meets_market_price_rules(&self, price: Price) -> bool {
+        self.id().venue.as_str() != "MOEX"
+            || (self.matches_required_price_increment(price)
+                && (price.is_positive() || self.allows_negative_price()))
+    }
+
+    /// Checks the venue's requirements for a complete two-sided quote.
+    #[must_use]
+    pub fn meets_quote_rules(&self, quote: &QuoteTick) -> bool {
+        self.id().venue.as_str() != "MOEX"
+            || (quote.instrument_id == self.id()
+                && quote.ts_event <= quote.ts_init
+                && quote.bid_size.is_positive()
+                && quote.ask_size.is_positive()
+                && quote.bid_price <= quote.ask_price
+                && self.meets_market_price_rules(quote.bid_price)
+                && self.meets_market_price_rules(quote.ask_price))
+    }
+
+    /// Checks the venue's requirements for a last trade observation.
+    #[must_use]
+    pub fn meets_trade_rules(&self, trade: &TradeTick) -> bool {
+        self.id().venue.as_str() != "MOEX"
+            || (trade.instrument_id == self.id()
+                && trade.ts_event <= trade.ts_init
+                && trade.size.is_positive()
+                && self.meets_market_price_rules(trade.price))
     }
 
     /// Returns the local denial for an order price outside the mandatory tick grid.

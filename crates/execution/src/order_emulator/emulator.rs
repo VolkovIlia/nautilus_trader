@@ -1427,7 +1427,7 @@ impl OrderEmulator {
                 let best_bid = book.best_bid_price();
                 let best_ask = book.best_ask_price();
 
-                if !valid_trigger_prices(&self.cache.borrow(), *instrument_id, best_bid, best_ask)
+                if !valid_trigger_book(&self.cache.borrow(), *instrument_id, best_bid, best_ask)
                     || (window.is_some() && book.ts_last != deltas.ts_event)
                     || !self
                         .trigger_times
@@ -1466,12 +1466,7 @@ impl OrderEmulator {
         let window = self.trigger_window(quote.instrument_id);
         let instrument_id = &quote.instrument_id;
         if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            if !valid_trigger_prices(
-                &self.cache.borrow(),
-                *instrument_id,
-                Some(quote.bid_price),
-                Some(quote.ask_price),
-            ) {
+            if !valid_trigger_quote(&self.cache.borrow(), &quote) {
                 return;
             }
 
@@ -1501,12 +1496,7 @@ impl OrderEmulator {
         let window = self.trigger_window(trade.instrument_id);
         let instrument_id = &trade.instrument_id;
         if let Some(matching_core) = self.matching_cores.get_mut(instrument_id) {
-            if !valid_trigger_prices(
-                &self.cache.borrow(),
-                *instrument_id,
-                Some(trade.price),
-                None,
-            ) {
+            if !valid_trigger_trade(&self.cache.borrow(), &trade) {
                 return;
             }
 
@@ -2190,12 +2180,7 @@ impl OrderEmulator {
 
         if bid.is_none() || ask.is_none() || last.is_none() {
             if let Some(q) = self.cache.borrow().quote(&instrument_id)
-                && valid_trigger_prices(
-                    &self.cache.borrow(),
-                    instrument_id,
-                    Some(q.bid_price),
-                    Some(q.ask_price),
-                )
+                && valid_trigger_quote(&self.cache.borrow(), q)
                 && window.is_none_or(|w| {
                     w.contains(Some(TriggerTime {
                         event: q.ts_event,
@@ -2208,7 +2193,7 @@ impl OrderEmulator {
             }
 
             if let Some(t) = self.cache.borrow().trade(&instrument_id)
-                && valid_trigger_prices(&self.cache.borrow(), instrument_id, Some(t.price), None)
+                && valid_trigger_trade(&self.cache.borrow(), t)
                 && window.is_none_or(|w| {
                     w.contains(Some(TriggerTime {
                         event: t.ts_event,
@@ -2535,16 +2520,29 @@ fn emulated_price_rejection(
         })
 }
 
-fn valid_trigger_prices(
+fn valid_trigger_book(
     cache: &Cache,
     id: InstrumentId,
-    first: Option<Price>,
-    second: Option<Price>,
+    bid: Option<Price>,
+    ask: Option<Price>,
 ) -> bool {
     cache.instrument(&id).is_none_or(|instrument| {
-        first.is_none_or(|price| instrument.matches_required_price_increment(price))
-            && second.is_none_or(|price| instrument.matches_required_price_increment(price))
+        bid.is_none_or(|price| instrument.meets_market_price_rules(price))
+            && ask.is_none_or(|price| instrument.meets_market_price_rules(price))
+            && (id.venue.as_str() != "MOEX" || bid.zip(ask).is_none_or(|(b, a)| b <= a))
     })
+}
+
+fn valid_trigger_quote(cache: &Cache, quote: &QuoteTick) -> bool {
+    cache
+        .instrument(&quote.instrument_id)
+        .is_none_or(|instrument| instrument.meets_quote_rules(quote))
+}
+
+fn valid_trigger_trade(cache: &Cache, trade: &TradeTick) -> bool {
+    cache
+        .instrument(&trade.instrument_id)
+        .is_none_or(|instrument| instrument.meets_trade_rules(trade))
 }
 
 fn seed_matching_core(
@@ -2557,7 +2555,7 @@ fn seed_matching_core(
     if trigger == TriggerType::LastPrice {
         if (core.last.is_none() || window.is_some())
             && let Some(trade) = cache.trade(&core.instrument_id)
-            && valid_trigger_prices(cache, core.instrument_id, Some(trade.price), None)
+            && valid_trigger_trade(cache, trade)
         {
             let time = times.entry(core.instrument_id).or_default();
             if (window.is_some() && time.trade.is_some_and(|at| at.event >= trade.ts_event))
@@ -2569,12 +2567,7 @@ fn seed_matching_core(
         }
     } else if (core.bid.is_none() || core.ask.is_none() || window.is_some())
         && let Some(quote) = cache.quote(&core.instrument_id)
-        && valid_trigger_prices(
-            cache,
-            core.instrument_id,
-            Some(quote.bid_price),
-            Some(quote.ask_price),
-        )
+        && valid_trigger_quote(cache, quote)
     {
         let time = times.entry(core.instrument_id).or_default();
         if (window.is_some() && time.quote.is_some_and(|at| at.event >= quote.ts_event))
