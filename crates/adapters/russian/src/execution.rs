@@ -395,6 +395,47 @@ impl DispatchSlot {
 }
 
 impl CashListBudget {
+    // Each sale has its own title, but every fee and purchase shares the same
+    // settlement wallet. An indicative sale cannot release cash or exposure.
+    pub(crate) fn verify_previews(
+        before: &crate::accounts::AccountObservation,
+        cut: &crate::production_cash::ProductionCashAudit,
+        estimates: &[(PreparedOrder, ProductionOrderPreview)],
+        limits: Option<crate::production_risk::CashExposureLimits>,
+    ) -> anyhow::Result<()> {
+        let mut budget = Self::default();
+        let mut instruments = HashSet::new();
+
+        for (order, estimate) in estimates {
+            anyhow::ensure!(
+                instruments.insert(order.instrument())
+                    && order.account() == cut.inventory.account
+                    && estimate.lots == order.lots()
+                    && estimate.max_lots >= estimate.lots
+                    && estimate.funding == crate::risk::OrderFunding::OwnFunds,
+                "invalid cash preview scope or capacity"
+            );
+            crate::production_cash::verify_cash_coverage(cut, order, estimate)?;
+            budget.record_estimate(order, estimate)?;
+
+            match order.side() {
+                OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
+                // The individual sale preview already verifies net proceeds.
+                OrderSide::Sell if estimates.len() > 1 => budget.include(estimate.commission, 0)?,
+                OrderSide::Sell => {}
+            }
+        }
+        budget.verify(cut.balance.free, 0)?;
+
+        if let Some(limits) = limits
+            && !budget.purchases.is_empty()
+        {
+            limits.check_purchases(before, budget.purchases.values())?;
+            limits.check_purchases(&cut.inventory, budget.purchases.values())?;
+        }
+        Ok(())
+    }
+
     fn record_estimate(
         &mut self,
         order: &PreparedOrder,
@@ -6693,6 +6734,142 @@ pub(crate) mod tests {
                 .verify_cash_list_scope(terms.instrument, strategy, 2)
                 .is_err()
         );
+    }
+
+    #[rstest::rstest]
+    #[case(OrderSide::Buy)]
+    #[case(OrderSide::Sell)]
+    fn cash_preview_shares_wallet_across_equity_and_bond(#[case] side: OrderSide) {
+        use rust_decimal::Decimal;
+
+        use crate::{
+            accounts::{AccountAccess, Holding},
+            orders::tests::{bond_fixture, prepared},
+            production_cash::{OrderFunding, ProductionCashAudit},
+            production_risk::CashExposureLimits,
+        };
+
+        let equity = prepared();
+        let (mut issue, mut terms) = bond_fixture();
+        terms.instrument = InstrumentId::from("BOND.MOEX");
+        issue.manifest.mapping.instrument = terms.instrument;
+        issue.manifest.mapping.uid = "bond".into();
+        issue.manifest.position_uid = "bond-pos".into();
+        let bond = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("bond"),
+            &issue,
+            &terms,
+            side,
+            OrderInstruction::LimitDay,
+            Decimal::ONE,
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap()
+        .with_production_bond_nominal(Decimal::from(1000))
+        .unwrap();
+        let buy = side == OrderSide::Buy;
+        let mut estimates = [
+            (
+                equity,
+                ProductionOrderPreview {
+                    funding: OrderFunding::OwnFunds,
+                    lots: 2,
+                    max_lots: 2,
+                    principal: Money::from("2005 RUB"),
+                    accrued_interest: None,
+                    commission: Money::from("1 RUB"),
+                    estimated_cash_movement: Money::from("2006 RUB"),
+                },
+            ),
+            (
+                bond,
+                ProductionOrderPreview {
+                    funding: OrderFunding::OwnFunds,
+                    lots: 1,
+                    max_lots: 1,
+                    principal: Money::from("1000 RUB"),
+                    accrued_interest: Some(Money::from("2 RUB")),
+                    commission: Money::from("0.50 RUB"),
+                    estimated_cash_movement: Money::from(if buy {
+                        "1002.50 RUB"
+                    } else {
+                        "1001.50 RUB"
+                    }),
+                },
+            ),
+        ];
+        let (_, mut inventory, _) = crate::production_risk::tests::setup();
+        inventory.reported_cash_exposure_rub_nanos = Some(1_000_000_000_000);
+        inventory.bond_exposure_adjustment = Some(2_000_000_000);
+        inventory.holdings.push(Holding {
+            instrument: terms.instrument,
+            uid: "bond".into(),
+            position_uid: "bond-pos".into(),
+            terms_id: terms.id,
+            unblocked: 1,
+            blocked: 0,
+            quantity: 1,
+        });
+        let access = AccountAccess {
+            account: "account".into(),
+            full_access: true,
+            opened_at: None,
+            window: inventory.positions_window,
+        };
+        let balance = |value: &str| {
+            let free = Money::from_str_exact(value).unwrap();
+            AccountBalance::new_checked(free, Money::zero(Currency::RUB()), free).unwrap()
+        };
+        let mut cut = ProductionCashAudit {
+            access,
+            inventory,
+            balance: balance(if buy { "3008.50 RUB" } else { "2006.50 RUB" }),
+        };
+        let mut before = cut.inventory.clone();
+        let limits = CashExposureLimits {
+            max_purchase_rub_nanos: 2_006_000_000_000,
+            max_gross_exposure_rub_nanos: if buy {
+                4_009_000_000_000
+            } else {
+                3_007_000_000_000
+            },
+        };
+        let check = |before: &crate::accounts::AccountObservation,
+                     cut: &ProductionCashAudit,
+                     estimates: &[_],
+                     caps| {
+            CashListBudget::verify_previews(before, cut, estimates, Some(caps))
+        };
+        check(&before, &cut, &estimates, limits).unwrap();
+        estimates.reverse();
+        check(&before, &cut, &estimates, limits).unwrap();
+        let mut tight = limits;
+        tight.max_purchase_rub_nanos -= 1;
+        assert!(check(&before, &cut, &estimates, tight).is_err());
+        tight = limits;
+        tight.max_gross_exposure_rub_nanos -= 1;
+        assert!(check(&before, &cut, &estimates, tight).is_err());
+        before.bond_exposure_adjustment = Some(2_000_000_001);
+        assert!(check(&before, &cut, &estimates, limits).is_err());
+        before = cut.inventory.clone();
+        cut.inventory.bond_exposure_adjustment = None;
+        assert!(check(&before, &cut, &estimates, limits).is_err());
+        cut.inventory = before.clone();
+        cut.balance = balance(if buy { "3008.49 RUB" } else { "2006.49 RUB" });
+        assert!(check(&before, &cut, &estimates, limits).is_err());
+        cut.balance = balance("5000 RUB");
+        estimates[0].1.max_lots = 0;
+        assert!(check(&before, &cut, &estimates, limits).is_err());
+        estimates[0].1.max_lots = 1;
+
+        if !buy {
+            cut.inventory.holdings.clear();
+            assert!(check(&before, &cut, &estimates, limits).is_err());
+        }
     }
 
     #[rstest::rstest]

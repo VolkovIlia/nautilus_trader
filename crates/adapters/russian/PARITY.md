@@ -2700,6 +2700,37 @@ unblocked units. A purchase must cover the entire debit including fees.
 The preview does not reserve anything, apply a strategy risk profile or
 grant trading permission. The execution client repeats admission checks.
 
+To check a portfolio of 1 to 16 distinct instruments, call
+`TBankClient::preview_cash_orders` or `preview_cash_orders_with_limits`
+in Rust. Python accepts optional `exposure_limits_json` on the same method.
+
+```python
+estimates = await client.preview_cash_orders(
+    provider,
+    account,
+    [
+        (share_id, OrderSide.BUY, 1, share_limit),
+        (bond_id, OrderSide.BUY, 2, clean_percent),
+    ],
+    exposure_limits_json=json.dumps(
+        {
+            "max_purchase_rub_nanos": purchase_cap_nanos,
+            "max_gross_exposure_rub_nanos": portfolio_cap_nanos,
+        },
+    ),
+)
+```
+
+All legs share a single observation deadline and one RUB balance. The client
+rechecks the selected listings after the last quote, including accrued interest
+on the first bond. It returns estimates in input order only if every leg passes.
+A list with several instruments must fund all purchases and sale commissions
+from free cash. Each sale requires its own unblocked securities. Pending sales
+cannot lower exposure or fund purchases. Both account observations must satisfy
+any configured gross exposure cap for new purchases. The purchase cap includes
+commission and accrued interest. A successful estimate does not establish
+support for submitting the same instruments together as a native order list.
+
 A native DAY limit can request several securities of a fixed-nominal RUB
 issue with one security per lot. RiskEngine checks dirty consideration or
 title for the entire order. T-Bank execution checks accrued interest again

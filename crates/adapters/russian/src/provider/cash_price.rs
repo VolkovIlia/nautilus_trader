@@ -1,4 +1,4 @@
-//! Read-only RUB estimates independent of order admission and available buying power.
+//! Indicative and funded RUB estimates without order admission or submission.
 
 use std::time::Duration;
 
@@ -13,11 +13,13 @@ use rust_decimal::Decimal;
 
 use super::{InstrumentFamily, TBankInstrumentUniverse, VerifiedInstrument};
 use crate::{
+    execution::CashListBudget,
     orders::{OrderInstruction, PreparedOrder},
     production_cash::{
         CashOrderPrice, OrderFunding, ProductionCashAudit, ProductionOrderPreview,
-        ProductionOrderPreviewRequest, verify_cash_coverage, verify_cash_price,
+        ProductionOrderPreviewRequest, verify_cash_price,
     },
+    production_risk::CashExposureLimits,
     tbank::{Environment, TBankClient},
 };
 
@@ -35,121 +37,6 @@ impl TBankClient {
         request: &ProductionOrderPreviewRequest,
         max_age_ns: u64,
     ) -> anyhow::Result<CashOrderPrice> {
-        let (price, _, _) = self
-            .cash_price_and_order(account, provider, request, max_age_ns)
-            .await?;
-        Ok(price)
-    }
-
-    /// Check a DAY limit against broker capacity and an unencumbered RUB account.
-    /// No order is sent and no funds or securities are reserved.
-    ///
-    /// # Errors
-    /// Returns an error if inventory is incomplete, terms change, orders remain open,
-    /// trading is unavailable, coverage is insufficient or estimates disagree.
-    pub async fn preview_cash_order(
-        &self,
-        account: &str,
-        provider: &TBankInstrumentUniverse,
-        request: &ProductionOrderPreviewRequest,
-        max_age_ns: u64,
-    ) -> anyhow::Result<ProductionOrderPreview> {
-        self.cash_request_units(account, provider, request, max_age_ns)?;
-        provider.check_position_scope()?;
-        provider.check_spot_inventory()?;
-        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
-            let access = self.account_access(account).await?;
-            let verified = provider.verify_all(self).await?;
-            let item = verified
-                .iter()
-                .find(|row| row.manifest.mapping.instrument == request.instrument_id)
-                .context("cash preview instrument missing")?;
-            self.require_quiet_account(account).await?;
-            let before = self.account_observation(account, &verified).await?;
-            let left = self.account_withdrawal(account).await?;
-            let (price, order, quoted) = self
-                .cash_price_and_order(account, provider, request, max_age_ns)
-                .await?;
-            anyhow::ensure!(
-                order.matches_listing(item) && order.terms_id() == item.terms_id,
-                "cash preview terms changed"
-            );
-            let max_lots = crate::risk::check_own_lots(self, &order, Currency::RUB()).await?;
-            self.trading_status(&item.manifest.mapping)
-                .await?
-                .require_exchange_order(OrderInstruction::LimitDay)?;
-            let inventory = self.account_observation(account, &verified).await?;
-            let right = self.account_withdrawal(account).await?;
-            self.require_quiet_account(account).await?;
-            let last = self.account_access(account).await?;
-            let end = last.window.received_at;
-            access.window.validate(end, max_age_ns, max_age_ns)?;
-            anyhow::ensure!(
-                access.opened_at == last.opened_at
-                    && access.full_access == last.full_access
-                    && access.window.received_at <= before.positions_window.started_at
-                    && left.window.received_at <= order.prepared_at()
-                    && order.prepared_at() <= inventory.positions_window.started_at
-                    && right.window.received_at <= last.window.started_at,
-                "account changed or cash preview observations out of order"
-            );
-            provider.check_inventory_terms(&verified, end)?;
-            if item.manifest.family == InstrumentFamily::Bond {
-                item.require_bond_window(access.window.started_at, end)?;
-                verify_interest(item, &quoted, &price)?;
-            }
-            let balance = crate::accounts::unencumbered_cash_balance(
-                &before, &left, &inventory, &right, end, max_age_ns,
-            )?;
-            let preview = price.into_preview(request.funding, max_lots);
-            verify_cash_coverage(
-                &ProductionCashAudit {
-                    access,
-                    balance,
-                    inventory,
-                },
-                &order,
-                &preview,
-            )?;
-            Ok(preview)
-        })
-        .await
-        .context("cash preview exceeded observation budget")?
-    }
-
-    fn cash_request_units(
-        &self,
-        account: &str,
-        provider: &TBankInstrumentUniverse,
-        request: &ProductionOrderPreviewRequest,
-        max_age_ns: u64,
-    ) -> anyhow::Result<i64> {
-        self.scoped_account(account)?;
-        provider.check_fx_environment(self)?;
-        let manifest = provider.manifest(&request.instrument_id)?;
-        anyhow::ensure!(
-            matches!(
-                manifest.family,
-                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
-            ) && request.funding == OrderFunding::OwnFunds
-                && (1..=120_000_000_000).contains(&max_age_ns),
-            "expected a cash security and a bounded observation budget"
-        );
-        let units = request
-            .lots
-            .checked_mul(i64::from(manifest.mapping.lot_size))
-            .filter(|qty| *qty > 0 && request.price > Decimal::ZERO)
-            .context("invalid cash price or lot count")?;
-        Ok(units)
-    }
-
-    async fn cash_price_and_order(
-        &self,
-        account: &str,
-        provider: &TBankInstrumentUniverse,
-        request: &ProductionOrderPreviewRequest,
-        max_age_ns: u64,
-    ) -> anyhow::Result<(CashOrderPrice, PreparedOrder, VerifiedInstrument)> {
         let units = self.cash_request_units(account, provider, request, max_age_ns)?;
         let manifest = provider.manifest(&request.instrument_id)?;
         tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
@@ -161,33 +48,10 @@ impl TBankClient {
             let observed_at = item.observed_at;
             let at = get_atomic_clock_realtime().get_time_ns();
             let terms = book.resolve(request.instrument_id, at, at)?;
-            anyhow::ensure!(
-                terms.money.currency == Currency::RUB(),
-                "RUB settlement required"
-            );
-            let mut order = PreparedOrder::prepare(
-                account,
-                UUID4::new(),
-                ClientOrderId::from("CASH-PRICE"),
-                &item,
-                terms,
-                request.side,
-                OrderInstruction::LimitDay,
-                Decimal::from(units),
-                Some(request.price),
-                at,
-                max_age_ns,
-            )?;
+            let (quote, order) = self
+                .quote_cash_order(account, request, units, &item, terms, max_age_ns)
+                .await?;
             let bond = manifest.family == InstrumentFamily::Bond;
-            if bond {
-                order = order.with_production_bond_nominal(bond_nominal(&item, terms, at)?)?;
-            }
-            let response = if bond && self.environment() == Environment::Sandbox {
-                self.sandbox_bond_price_response(&order, terms).await?
-            } else {
-                self.cash_price_response(&order).await?
-            };
-            let quote = verify_cash_price(&order, response)?;
             // A coupon reset during the request invalidates even a consistent
             // price response based on the previous reference.
             let current = if bond {
@@ -222,10 +86,240 @@ impl TBankClient {
             }
             provider.check_inventory_terms(std::slice::from_ref(&current), end)?;
             provider.retain_live_details([&current])?;
-            Ok((quote, order, current))
+            Ok(quote)
         })
         .await
         .context("cash estimate exceeded observation budget")?
+    }
+
+    /// Check a DAY limit against broker capacity and an unencumbered RUB account.
+    /// No order is sent and no funds or securities are reserved.
+    ///
+    /// # Errors
+    /// Returns an error if inventory is incomplete, terms change, orders remain open,
+    /// trading is unavailable, coverage is insufficient or estimates disagree.
+    pub async fn preview_cash_order(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<ProductionOrderPreview> {
+        let mut previews = self
+            .preview_cash_orders(account, provider, std::slice::from_ref(request), max_age_ns)
+            .await?;
+        previews.pop().context("missing cash estimate")
+    }
+
+    /// Check distinct DAY limits against one RUB wallet in request order.
+    /// No sale proceeds are available for purchases or other commissions.
+    ///
+    /// # Errors
+    /// Returns an error if scope, coverage, availability or freshness checks fail.
+    pub async fn preview_cash_orders(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        self.preview_cash_orders_with_limits(account, provider, requests, max_age_ns, None)
+            .await
+    }
+
+    /// Check up to 16 distinct DAY limits with optional debit and gross exposure caps.
+    /// Both account observations must support the full set of purchases.
+    ///
+    /// # Errors
+    /// Returns an error if any request, observation, reservation or limit is invalid.
+    pub async fn preview_cash_orders_with_limits(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        requests: &[ProductionOrderPreviewRequest],
+        max_age_ns: u64,
+        limits: Option<CashExposureLimits>,
+    ) -> anyhow::Result<Vec<ProductionOrderPreview>> {
+        if let Some(limits) = limits {
+            limits.validate()?;
+        }
+        anyhow::ensure!(
+            (1..=crate::subscriptions::snapshot::MAX_SNAPSHOT_BATCH).contains(&requests.len()),
+            "expected 1 to 16 cash limits"
+        );
+        let mut quantities = Vec::new();
+        let mut manifests = Vec::new();
+        let mut mappings = Vec::new();
+
+        for request in requests {
+            quantities.push(self.cash_request_units(account, provider, request, max_age_ns)?);
+            let manifest = provider.manifest(&request.instrument_id)?;
+            manifests.push(manifest);
+            mappings.push(manifest.mapping.clone());
+        }
+        crate::market::validate_snapshot_batch(&mappings)?;
+        provider.check_position_scope()?;
+        provider.check_spot_inventory()?;
+        tokio::time::timeout(Duration::from_nanos(max_age_ns), async {
+            let access = self.account_access(account).await?;
+            let verified = provider.verify_all(self).await?;
+            self.require_quiet_account(account).await?;
+            let before = self.account_observation(account, &verified).await?;
+            let left = self.account_withdrawal(account).await?;
+            let book = provider.current_book();
+            let mut quotes = Vec::new();
+
+            for (request, units) in requests.iter().zip(quantities) {
+                let item = verified
+                    .iter()
+                    .find(|row| row.manifest.mapping.instrument == request.instrument_id)
+                    .context("cash preview instrument missing")?;
+                let at = get_atomic_clock_realtime().get_time_ns();
+                let terms = book.resolve(request.instrument_id, at, at)?;
+                let (price, order) = self
+                    .quote_cash_order(account, request, units, item, terms, max_age_ns)
+                    .await?;
+                let max_lots = crate::risk::check_own_lots(self, &order, Currency::RUB()).await?;
+                quotes.push((item, order, price, max_lots));
+            }
+            // Recheck the first issue after the last quote, including coupon changes.
+            let refreshed = provider
+                .verify_manifests(self, manifests.into_iter())
+                .await?;
+            let inventory = self.account_observation(account, &verified).await?;
+            let right = self.account_withdrawal(account).await?;
+            self.require_quiet_account(account).await?;
+            let statuses = if let [mapping] = mappings.as_slice() {
+                vec![self.trading_status(mapping).await?]
+            } else {
+                self.trading_statuses(&mappings).await?
+            };
+            let last = self.account_access(account).await?;
+            let end = last.window.received_at;
+            access.window.validate(end, max_age_ns, max_age_ns)?;
+            last.window.validate(end, max_age_ns, max_age_ns)?;
+            anyhow::ensure!(
+                access.opened_at == last.opened_at
+                    && access.full_access == last.full_access
+                    && access.window.received_at <= before.positions_window.started_at
+                    && right.window.received_at <= last.window.started_at
+                    && statuses.len() == requests.len()
+                    && refreshed.len() == requests.len(),
+                "account changed or cash preview observations out of order"
+            );
+            provider.check_inventory_terms(&verified, end)?;
+            let balance = crate::accounts::unencumbered_cash_balance(
+                &before, &left, &inventory, &right, end, max_age_ns,
+            )?;
+            let mut estimates = Vec::new();
+
+            for (((item, order, price, max_lots), current), status) in
+                quotes.into_iter().zip(refreshed).zip(statuses)
+            {
+                status.require_exchange_order(OrderInstruction::LimitDay)?;
+                current.require_order_side(order.side())?;
+                anyhow::ensure!(
+                    status.instrument == order.instrument()
+                        && order.matches_listing(&current)
+                        && order.terms_id() == current.terms_id
+                        && access.window.received_at <= item.observed_at
+                        && item.observed_at <= before.positions_window.started_at
+                        && left.window.received_at <= order.prepared_at()
+                        && order.prepared_at() <= current.observed_at
+                        && current.observed_at <= inventory.positions_window.started_at
+                        && right.window.received_at <= status.observed_at
+                        && status.observed_at <= last.window.started_at,
+                    "cash preview terms or observation window changed"
+                );
+
+                if item.manifest.family == InstrumentFamily::Bond {
+                    let terms = book.resolve(order.instrument(), end, end)?;
+                    item.require_bond_window(access.window.started_at, end)?;
+                    anyhow::ensure!(
+                        Some(bond_nominal(&current, terms, end)?)
+                            == order.production_bond_nominal(),
+                        "bond nominal changed during cash preview"
+                    );
+                    verify_interest(item, &current, &price)?;
+                }
+                estimates.push((order, price.into_preview(OrderFunding::OwnFunds, max_lots)));
+            }
+            let cut = ProductionCashAudit {
+                access,
+                balance,
+                inventory,
+            };
+            CashListBudget::verify_previews(&before, &cut, &estimates, limits)?;
+            Ok(estimates.into_iter().map(|(_, preview)| preview).collect())
+        })
+        .await
+        .context("cash preview exceeded observation budget")?
+    }
+
+    fn cash_request_units(
+        &self,
+        account: &str,
+        provider: &TBankInstrumentUniverse,
+        request: &ProductionOrderPreviewRequest,
+        max_age_ns: u64,
+    ) -> anyhow::Result<i64> {
+        self.scoped_account(account)?;
+        provider.check_fx_environment(self)?;
+        let manifest = provider.manifest(&request.instrument_id)?;
+        anyhow::ensure!(
+            matches!(
+                manifest.family,
+                InstrumentFamily::Share | InstrumentFamily::Fund | InstrumentFamily::Bond
+            ) && request.funding == OrderFunding::OwnFunds
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "expected a cash security and a bounded observation budget"
+        );
+        let units = request
+            .lots
+            .checked_mul(i64::from(manifest.mapping.lot_size))
+            .filter(|qty| *qty > 0 && request.price > Decimal::ZERO)
+            .context("invalid cash price or lot count")?;
+        Ok(units)
+    }
+
+    async fn quote_cash_order(
+        &self,
+        account: &str,
+        request: &ProductionOrderPreviewRequest,
+        units: i64,
+        item: &VerifiedInstrument,
+        terms: &DatedTerms,
+        max_age_ns: u64,
+    ) -> anyhow::Result<(CashOrderPrice, PreparedOrder)> {
+        let at = get_atomic_clock_realtime().get_time_ns();
+        anyhow::ensure!(
+            terms.money.currency == Currency::RUB(),
+            "RUB settlement required"
+        );
+        let mut order = PreparedOrder::prepare(
+            account,
+            UUID4::new(),
+            ClientOrderId::from("CASH-PRICE"),
+            item,
+            terms,
+            request.side,
+            OrderInstruction::LimitDay,
+            Decimal::from(units),
+            Some(request.price),
+            at,
+            max_age_ns,
+        )?;
+        let bond = item.manifest.family == InstrumentFamily::Bond;
+        if bond {
+            order = order.with_production_bond_nominal(bond_nominal(item, terms, at)?)?;
+        }
+        let response = if bond && self.environment() == Environment::Sandbox {
+            self.sandbox_bond_price_response(&order, terms).await?
+        } else {
+            self.cash_price_response(&order).await?
+        };
+        let quote = verify_cash_price(&order, response)?;
+        Ok((quote, order))
     }
 }
 

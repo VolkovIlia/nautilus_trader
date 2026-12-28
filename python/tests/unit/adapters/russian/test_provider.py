@@ -5862,6 +5862,49 @@ async def test_preview_cash_order_requires_valid_order_and_full_spot_scope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("environment", ["sandbox", "production"])
+async def test_preview_cash_orders_checks_every_leg_before_io(environment: str) -> None:
+    """
+    Reject duplicate title, invalid later limits and incomplete exposure caps.
+    """
+    client = TBankHistoryClient(environment, "test-token")
+    second = SHARE | {
+        "ticker": "GAZP",
+        "uid": "second",
+        "positionUid": "other-position",
+        "isin": "RU0007661625",
+    }
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE, second]), 100)
+    first, last = (row[0] for row in provider.mappings)
+    price = Price.from_str("101.00")
+    buy = (first, OrderSide.BUY, 1, price)
+    sale = (first, OrderSide.SELL, 1, price)
+
+    for requests in ([], [buy] * 17):
+        with pytest.raises(RuntimeError, match="expected 1 to 16 cash limits"):
+            await client.preview_cash_orders(provider, "account", requests)
+
+    with pytest.raises(RuntimeError, match="duplicate snapshot"):
+        await client.preview_cash_orders(provider, "account", [buy, sale])
+
+    for lots in (-1, 0, 2**63 - 1):
+        invalid = (last, OrderSide.SELL, lots, price)
+        with pytest.raises(RuntimeError, match="invalid cash price or lot count"):
+            await client.preview_cash_orders(provider, "account", [buy, invalid])
+
+    with pytest.raises(ValueError, match="invalid production cash exposure limits"):
+        await client.preview_cash_orders(provider, "account", [buy], exposure_limits_json="{}")
+    limits = {"max_purchase_rub_nanos": 1, "max_gross_exposure_rub_nanos": 0}
+    with pytest.raises(RuntimeError, match="nonpositive production cash exposure"):
+        await client.preview_cash_orders(
+            provider,
+            "account",
+            [buy],
+            exposure_limits_json=json.dumps(limits),
+        )
+
+
+@pytest.mark.asyncio
 async def test_option_premium_checks_family_lots_and_budget_before_io() -> None:
     """
     Reject unrelated contracts and invalid option requests before I/O.

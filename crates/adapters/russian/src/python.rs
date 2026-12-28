@@ -2441,6 +2441,41 @@ impl PyTBankHistoryClient {
         })
     }
 
+    /// Check distinct share, fund and bond limits against a single RUB account.
+    /// Optional exposure limits cover each debit and aggregate marked purchases.
+    /// Returns estimates in input order without submitting or reserving any orders.
+    #[pyo3(signature = (provider, account, requests, *, max_age_ns=30_000_000_000, exposure_limits_json=None))]
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankOrderPreview]]", imports = ("typing",)))]
+    fn preview_cash_orders<'py>(
+        &self,
+        py: Python<'py>,
+        provider: Py<PyTBankInstrumentProvider>,
+        account: String,
+        requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+        max_age_ns: u64,
+        exposure_limits_json: Option<&str>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let limits = parse_exposure_limits(exposure_limits_json)?;
+        let requests = own_funds_requests(requests);
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let previews = client
+                .preview_cash_orders_with_limits(
+                    &account,
+                    &provider.get().universe,
+                    &requests,
+                    max_age_ns,
+                    limits,
+                )
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(previews
+                .into_iter()
+                .map(|inner| PyTBankOrderPreview { inner })
+                .collect::<Vec<_>>())
+        })
+    }
+
     /// Estimate distinct (instrument, side, lots, price) limits using one RUB budget.
     /// Optional exposure limits cover each debit and aggregate marked purchases.
     /// Returns estimates in input order without submitting or reserving any orders.
@@ -2456,18 +2491,7 @@ impl PyTBankHistoryClient {
         exposure_limits_json: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let limits = parse_exposure_limits(exposure_limits_json)?;
-        let requests: Vec<_> = requests
-            .into_iter()
-            .map(
-                |(instrument_id, side, lots, price)| ProductionOrderPreviewRequest {
-                    instrument_id,
-                    side,
-                    lots,
-                    price: price.as_decimal(),
-                    funding: OrderFunding::OwnFunds,
-                },
-            )
-            .collect();
+        let requests = own_funds_requests(requests);
         let client = self.inner.clone();
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let previews = client
@@ -5573,6 +5597,23 @@ impl PyTBankSandboxAccount {
             .as_ref()
             .map(|m| (m.currency.to_string(), m.amount_nanos))
     }
+}
+
+fn own_funds_requests(
+    requests: Vec<(InstrumentId, OrderSide, i64, Price)>,
+) -> Vec<ProductionOrderPreviewRequest> {
+    requests
+        .into_iter()
+        .map(
+            |(instrument_id, side, lots, price)| ProductionOrderPreviewRequest {
+                instrument_id,
+                side,
+                lots,
+                price: price.as_decimal(),
+                funding: OrderFunding::OwnFunds,
+            },
+        )
+        .collect()
 }
 
 fn derivative_requests(
