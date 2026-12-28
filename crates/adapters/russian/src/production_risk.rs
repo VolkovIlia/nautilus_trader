@@ -34,6 +34,40 @@ impl Display for AdmissionDenied {
     }
 }
 
+// A later occurrence must never silently replace an operator's tighter limit.
+// Compare decoded IDs so escaped JSON keys cannot bypass the check.
+fn deserialize_limits<'de, D, V>(deserializer: D) -> Result<HashMap<InstrumentId, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    struct Limits<V>(std::marker::PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for Limits<V> {
+        type Value = HashMap<InstrumentId, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("one risk limit per instrument")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut limits = HashMap::new();
+
+            while let Some((id, limit)) = map.next_entry()? {
+                if limits.insert(id, limit).is_some() {
+                    return Err(serde::de::Error::custom("duplicate instrument risk limit"));
+                }
+            }
+            Ok(limits)
+        }
+    }
+
+    deserializer.deserialize_map(Limits(std::marker::PhantomData))
+}
+
 /// Long-only limits in native security units, including any existing holdings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +87,10 @@ pub struct ProductionCashRisk {
     pub day_start_secs: u64,
     pub opening_equity_rub_nanos: i128,
     pub max_daily_loss_rub_nanos: i128,
-    #[serde(serialize_with = "crate::history_recovery::serialize_sorted_map")]
+    #[serde(
+        serialize_with = "crate::history_recovery::serialize_sorted_map",
+        deserialize_with = "deserialize_limits"
+    )]
     pub limits: HashMap<InstrumentId, CashPositionLimits>,
 }
 

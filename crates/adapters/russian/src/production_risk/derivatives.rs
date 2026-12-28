@@ -28,7 +28,10 @@ use crate::{
 #[serde(deny_unknown_fields)]
 pub struct ProductionDerivativeRisk {
     pub profile: ProductionCashRisk,
-    #[serde(serialize_with = "crate::history_recovery::serialize_sorted_map")]
+    #[serde(
+        serialize_with = "crate::history_recovery::serialize_sorted_map",
+        deserialize_with = "super::deserialize_limits"
+    )]
     pub max_short_units: HashMap<InstrumentId, i64>,
     pub max_batch_debit_rub_nanos: i128,
     pub min_free_rub_nanos: i128,
@@ -1379,6 +1382,34 @@ mod tests {
             max_batch_debit_rub_nanos: 100,
             min_free_rub_nanos: 10,
         }
+    }
+
+    #[rstest::rstest]
+    #[case("limits")]
+    #[case("max_short_units")]
+    fn derivative_profile_rejects_duplicate_instrument_limits(#[case] field: &str) {
+        let mut profile = risk();
+        let id = InstrumentId::from("SRH7-SPBFUT.MOEX");
+        let other = InstrumentId::from("SRM7-SPBFUT.MOEX");
+        let limit = profile.profile.limits.values().next().unwrap().clone();
+        profile.profile.limits = HashMap::from([(id, limit.clone()), (other, limit)]);
+        profile.max_short_units = HashMap::from([(id, 1), (other, 2)]);
+        let encoded = serde_json::to_string(&profile).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ProductionDerivativeRisk>(&encoded).unwrap(),
+            profile
+        );
+
+        // Replace only the selected map's second ID with an escaped copy of the first.
+        let (prefix, rest) = encoded.split_once(&format!(r#""{field}":"#)).unwrap();
+        let duplicate = rest.replacen("SRM7-", r"SR\u00487-", 1);
+        let invalid = format!(r#"{prefix}"{field}":{duplicate}"#);
+        let error = serde_json::from_str::<ProductionDerivativeRisk>(&invalid).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate instrument risk limit")
+        );
     }
 
     fn contract(

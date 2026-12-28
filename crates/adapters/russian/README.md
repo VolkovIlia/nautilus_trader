@@ -803,6 +803,11 @@ authorized identities and `day_start_secs` to the Unix timestamp of Moscow
 midnight. Refresh the profile for each day, retaining the original opening value
 across intraday restarts.
 
+Specify each instrument once per map. The Rust and Python configuration
+readers reject duplicate IDs in `limits` and derivative `max_short_units`,
+including equivalent JSON escapes. Pass the original JSON to the reader.
+Converting JSON to a dictionary first can silently discard an earlier cap.
+
 Use integer RUB nanounits for `opening_equity_rub_nanos` and
 `max_daily_loss_rub_nanos`. The drawdown check uses broker portfolio equity,
 including deposits and withdrawals. Use an account without intraday transfers

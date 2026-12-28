@@ -8753,6 +8753,38 @@ def test_production_provider_requires_all_delivery_wallets(tmp_path: Path) -> No
     assert not path.exists()
 
 
+def test_production_configuration_rejects_duplicate_instrument_limits(tmp_path: Path) -> None:
+    """
+    Reject ambiguous position caps before inventory verification or journal creation.
+    """
+    from nautilus_trader.adapters.russian import TBankProductionExecutionClientConfig
+
+    path = tmp_path / "orders.journal"
+    instrument = InstrumentId.from_str("SBER-TQBR.MOEX")
+    profile = """
+    {
+        "broker_account": "test", "strategy_id": "TEST-001", "day_start_secs": 75600,
+        "opening_equity_rub_nanos": 1000, "max_daily_loss_rub_nanos": 100,
+        "limits": {
+            "SBER-TQBR.MOEX": {"max_order_units": 10, "max_position_units": 10},
+            "SBER-TQBR.MOEX": {"max_order_units": 100, "max_position_units": 100}
+        }
+    }
+    """
+    with pytest.raises(ValueError, match="invalid production cash profile"):
+        TBankProductionExecutionClientConfig.verify(
+            "test",
+            "test-token",
+            path,
+            [],
+            "[]",
+            [instrument],
+            risk_profile_json=profile,
+            max_age_ns=0,
+        )
+    assert not path.exists()
+
+
 def test_production_configuration_rejects_empty_scope(tmp_path: Path) -> None:
     """
     Fail before network access or journal creation when scope is absent.
@@ -13435,6 +13467,12 @@ async def test_sandbox_derivative_profile_is_bound_to_the_factory(
     else:
         with pytest.raises(ValueError, match="incompatible sandbox"):
             TBankSandboxExecutionClientConfig(*args, max_short_lots=1).with_derivative_risk(encoded)
+
+    if family == "future":
+        short_limits = json.dumps(limits["max_short_units"])
+        duplicate = short_limits[:-1] + f', "{instrument}": {3 * lot}}}'
+        with pytest.raises(ValueError, match="duplicate instrument risk limit"):
+            config.with_derivative_risk(encoded.replace(short_limits, duplicate))
 
     bound = config.with_derivative_risk(encoded)
     assert json.loads(retained.derivative_order_routes_json()) == []
