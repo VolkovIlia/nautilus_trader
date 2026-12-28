@@ -2309,17 +2309,106 @@ def test_contract_window_native_round_trip(
         assert not orders[0].is_reduce_only
         assert all(o.is_sell and o.is_reduce_only for o in orders[1:])
         assert orders[0].filled_qty == Quantity.from_int(2)
+        saved = strategy.save()
+        assert strategy.entry_attempted
+        assert strategy.last_quote_ns == 750
 
         if partial and max_exits == 1:
             (position,) = cache.positions_open()
             assert position.signed_qty == Decimal(1)
             assert orders[1].filled_qty == Quantity.from_int(1)
-            return
-        assert sum(o.filled_qty.as_decimal() for o in orders[1:]) == Decimal(2)
-        assert not cache.positions_open()
-        assert len(cache.positions_closed()) == 1
+        else:
+            assert sum(o.filled_qty.as_decimal() for o in orders[1:]) == Decimal(2)
+            assert not cache.positions_open()
+            assert len(cache.positions_closed()) == 1
     finally:
         node.dispose()
+
+    restored = ContractWindow(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, restored)
+        # A crash can leave a checkpoint older than the latest exit reports.
+        checkpoint = saved
+        if chunk_size == 1:
+            checkpoint = saved | {
+                "attempts": json.dumps(
+                    [750, str(orders[0].client_order_id), [], None, False],
+                ).encode(),
+            }
+        restored.load(checkpoint)
+        assert restored.save() == checkpoint
+        assert restored.entry_attempted
+        assert restored.last_quote_ns == 750
+        assert not restored._reconcile([])
+        if chunk_size is None:
+            assert not restored._reconcile(orders[:-1])
+        assert restored._reconcile(orders)
+        assert restored.save() == saved
+        assert len(node.run()) == 1
+        assert not node.get_engine_cache(run.id).orders()
+    finally:
+        node.dispose()
+
+
+def test_contract_window_rejects_mismatched_and_invalid_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject a different account or policy and malformed attempts before replacing state.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractWindow
+    from contract_window import ContractWindowConfig
+
+    params = {
+        "instrument_id": InstrumentId.from_str("TEST.MOEX"),
+        "strategy_id": StrategyId("ContractWindow-001"),
+        "oms_type": OmsType.NETTING,
+        "first_trade": 250,
+        "exit_from": 500,
+        "lots": 2,
+        "entry_cap": Price.from_str("1.01"),
+        "exit_floor": Price.from_str("1.00"),
+        "max_quote_age_ns": 10,
+        "retry_interval_ns": 50,
+        "max_exits": 2,
+        "account_id": AccountId("TBANK-001"),
+        "exec_client": ClientId("TBANK"),
+    }
+
+    strategy = ContractWindow(ContractWindowConfig(**params))
+    initial = strategy.save()
+    saved = initial | {"attempts": b'[600, "O-1", ["O-2"], 605, false]'}
+
+    for changed in (
+        {"account_id": AccountId("TBANK-002")},
+        {"exec_client": ClientId("OTHER")},
+        {"max_exits": 3},
+        {"exit_floor": Price.from_str("0.90")},
+        {"instrument_id": InstrumentId.from_str("OTHER.MOEX")},
+    ):
+        other = ContractWindow(ContractWindowConfig(**(params | changed)))
+        with pytest.raises(ValueError, match="configuration mismatch"):
+            other.on_load(saved)
+
+    for attempts in (
+        b"invalid",
+        b'[600, null, ["O-2"], 600, false]',
+        b'[600, "O-1", ["O-1"], 600, false]',
+        b'[600, "O-1", ["O-2", "O-2"], 600, false]',
+        b'[600, "O-1", ["O-2"], true, false]',
+        b'[600, "O-1", ["O-2"], null, false]',
+        b'[600, "O-1", ["O-2", "O-3", "O-4"], 600, false]',
+    ):
+        with pytest.raises(ValueError, match="invalid contract window state"):
+            strategy.on_load(initial | {"attempts": attempts})
+        assert strategy.save() == initial
+    strategy.load(saved)
+    assert strategy.save() == saved
+    with pytest.raises(ValueError, match="cannot overwrite"):
+        strategy.on_load(initial)
 
 
 class _TargetedDerivativePair(Strategy):

@@ -157,7 +157,105 @@ class ContractWindow(Strategy):
         super().__init__(config)
         self.window = config
         self.last_quote_ns = None
-        self.entry_attempted = False
+        self._entry: str | None = None
+        self._exits: set[str] = set()
+        self._last_exit_ns: int | None = None
+        self._halted = False
+
+    @property
+    def entry_attempted(self) -> bool:
+        """
+        Return whether this window already consumed its only entry.
+        """
+        return self._entry is not None
+
+    def _binding(self) -> bytes:
+        cfg = self.window
+        return json.dumps(
+            [
+                self.trader_id,
+                self.strategy_id,
+                cfg.instrument_id,
+                cfg.account_id,
+                cfg.data_client,
+                cfg.exec_client,
+                cfg.first_trade,
+                cfg.exit_from,
+                cfg.lots,
+                cfg.entry_cap,
+                cfg.exit_floor,
+                cfg.max_quote_age_ns,
+                cfg.retry_interval_ns,
+                cfg.max_exits,
+            ],
+            default=str,
+        ).encode()
+
+    def on_save(self) -> dict[str, bytes]:
+        """
+        Preserve consumed attempts even when an order has no final response yet.
+        """
+        return {
+            "contract-window-v1": self._binding(),
+            "attempts": json.dumps(
+                [
+                    self.last_quote_ns,
+                    self._entry,
+                    sorted(self._exits),
+                    self._last_exit_ns,
+                    self._halted,
+                ],
+            ).encode(),
+        }
+
+    def on_load(self, state: dict[str, bytes]) -> None:
+        """
+        Restore only into a fresh instance with the same route and limits.
+        """
+        if self.last_quote_ns is not None or self._halted:
+            raise ValueError("cannot overwrite an active contract window")
+
+        if (
+            state.keys() != {"contract-window-v1", "attempts"}
+            or state["contract-window-v1"] != self._binding()
+        ):
+            raise ValueError("contract window configuration mismatch")
+        try:
+            quote, entry, exits, last_exit, halted = json.loads(state["attempts"])
+        except (TypeError, ValueError) as e:
+            raise ValueError("invalid contract window state") from e
+
+        cfg = self.window
+
+        if (
+            type(halted) is not bool
+            or (
+                quote is not None
+                and (type(quote) is not int or not cfg.first_trade <= quote < 2**64)
+            )
+            or (entry is not None and (quote is None or not isinstance(entry, str) or not entry))
+            or not isinstance(exits, list)
+            or any(not isinstance(key, str) or not key for key in exits)
+            or len(exits) != len(set(exits))
+            or len(exits) > cfg.max_exits
+            or entry in exits
+            or bool(exits) != (last_exit is not None)
+            or (
+                exits
+                and (
+                    entry is None
+                    or quote < cfg.exit_from
+                    or type(last_exit) is not int
+                    or not cfg.exit_from <= last_exit < 2**64
+                )
+            )
+        ):
+            raise ValueError("invalid contract window state")
+        self.last_quote_ns = quote
+        self._entry = entry
+        self._exits = set(exits)
+        self._last_exit_ns = last_exit
+        self._halted = halted
 
     def on_start(self) -> None:
         """
@@ -186,7 +284,8 @@ class ContractWindow(Strategy):
         now = self.clock.timestamp_ns()
 
         if (
-            quote.instrument_id != key
+            self._halted
+            or quote.instrument_id != key
             or quote.ts_event < cfg.first_trade
             or not 0 <= now - quote.ts_event <= cfg.max_quote_age_ns
             or (self.last_quote_ns is not None and quote.ts_event <= self.last_quote_ns)
@@ -202,15 +301,54 @@ class ContractWindow(Strategy):
             return
 
         orders = self.cache.orders(instrument_id=key, strategy_id=self.strategy_id)
+        if self._reconcile(orders):
+            self._trade_quote(quote, now, instrument, orders)
+
+    def _reconcile(self, orders: list[Any]) -> bool:
+        cfg = self.window
 
         if any(
-            not order.is_closed
-            or order.status in (OrderStatus.DENIED, OrderStatus.REJECTED)
-            or (cfg.account_id is not None and order.account_id != cfg.account_id)
+            order.status in (OrderStatus.DENIED, OrderStatus.REJECTED)
+            or (
+                cfg.account_id is not None
+                and order.account_id != cfg.account_id
+                and order.is_closed
+            )
+            or (order.is_buy and not cfg.first_trade <= order.ts_init < cfg.exit_from)
+            or (order.is_sell and order.ts_init < cfg.exit_from)
+            or order.time_in_force != TimeInForce.IOC
+            or order.is_sell != order.is_reduce_only
             for order in orders
         ):
-            return
-        self._trade_quote(quote, now, instrument, orders)
+            self._halted = True
+            return False
+
+        entries = [str(o.client_order_id) for o in orders if o.is_buy]
+        exits = {str(o.client_order_id): o.ts_last for o in orders if o.is_sell}
+
+        if (
+            len(entries) > 1
+            or len(self._exits.union(exits)) > cfg.max_exits
+            or (entries and self._entry is not None and entries != [self._entry])
+            or (exits and self._entry is None and not entries)
+            or (exits and (self.last_quote_ns is None or self.last_quote_ns < cfg.exit_from))
+        ):
+            self._halted = True
+            return False
+
+        # The cache can be newer than the last orderly shutdown. Never forget
+        # an attempted order while waiting for reconciliation to catch up.
+        if self._entry is None and entries:
+            self._entry = entries[0]
+
+        if exits:
+            self._exits.update(exits)
+            self._last_exit_ns = max(self._last_exit_ns or 0, *exits.values())
+        return (
+            (self._entry is None or entries == [self._entry])
+            and self._exits.issubset(exits)
+            and all(o.is_closed for o in orders)
+        )
 
     def _trade_quote(
         self,
@@ -231,29 +369,29 @@ class ContractWindow(Strategy):
                 return
             position = positions[0]
             target = netting_position_id(key, self.strategy_id)
-            exits = [order for order in orders if order.is_reduce_only]
+
+            remaining = sum(o.filled_qty.as_decimal() * (1 if o.is_buy else -1) for o in orders)
 
             if (
-                position.id != target
+                position.signed_qty != remaining
+                or position.id != target
                 or position.strategy_id != self.strategy_id
                 or position.signed_qty <= 0
                 or position.signed_qty > units
                 or position.signed_qty % lot
-                or not any(order.client_order_id == position.opening_order_id for order in orders)
-                or len(exits) >= cfg.max_exits
-                or any(now - order.ts_last < cfg.retry_interval_ns for order in exits)
+                or str(position.opening_order_id) != self._entry
+                or len(self._exits) >= cfg.max_exits
+                or (
+                    self._last_exit_ns is not None
+                    and now - self._last_exit_ns < cfg.retry_interval_ns
+                )
                 or quote.bid_price.raw < cfg.exit_floor.raw
             ):
                 return
             units = position.signed_qty
             price = quote.bid_price
         else:
-            if (
-                positions
-                or orders
-                or self.entry_attempted
-                or quote.ask_price.raw > cfg.entry_cap.raw
-            ):
+            if positions or self.entry_attempted or quote.ask_price.raw > cfg.entry_cap.raw:
                 return
             price = quote.ask_price
 
@@ -275,5 +413,9 @@ class ContractWindow(Strategy):
         if not self.cache.can_release_order(order, client_id=cfg.exec_client):
             return
 
-        self.entry_attempted = True
+        if closing:
+            self._exits.add(str(order.client_order_id))
+            self._last_exit_ns = now
+        else:
+            self._entry = str(order.client_order_id)
         self.submit_order(order, position_id=target, client_id=cfg.exec_client)

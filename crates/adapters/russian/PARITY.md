@@ -3095,6 +3095,17 @@ attempts, a low bid, a rejection or an offline node can leave exposure.
 Monitor the actual position. Use a dedicated account and retain its
 original cache, strategy identity and journal for recovery.
 
+Configure the LiveNode builder with a persistent cache database,
+`with_load_state(True)` and `with_save_state(True)`. On orderly shutdown
+the strategy saves its quote timestamp, attempted order IDs, last exit
+time and rejection flag. Restore with the same trader, route, instrument,
+window and limits. A different configuration fails to load. Reconcile
+broker orders and positions before resuming after a crash, since the
+saved state can lag the cache. Missing attempted orders or a position
+quantity inconsistent with fills block further submission. Keep closed
+orders for the whole window. Losing both state and order history can
+erase evidence of an earlier entry.
+
 Use the same parameter dictionary for replay and live registration.
 Prices are native quotes, times are Unix nanoseconds and size is in lots.
 Choose a window within the authorized Moscow day. The live configuration
