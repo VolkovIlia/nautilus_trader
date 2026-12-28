@@ -6149,6 +6149,30 @@ as LiveNode. It can append verified settlements. It never submits orders.
 The returned account state retains lifecycle postings, including variation
 margin, separately from the execution facts in the mass status.
 
+For a portfolio, pair each archived instrument object with its original
+provider. Use the complete terminal journal, including orders for closed
+positions. If some contracts are still listed, add them from the saved
+providers. The client verifies those listings against the broker.
+
+```python
+config = TBankSandboxExecutionClientConfig.from_derivative_archives(
+    broker_account,
+    token,
+    journal_path,
+    [(options, option_bytes), (futures, future_bytes)],
+)
+config = await config.with_current_derivatives([(listed, [current_id])])
+state, status = await config.refresh_derivative_state(client_id)
+```
+
+Rust exposes `TBankSandboxDerivativeRecoveryConfig::from_archives` and
+`with_current_derivatives`. Each archive must match the source digest of
+one original publication. Overlapping instruments or position identifiers
+prevent construction. Recovery checks every order against its own dated
+terms. LiveNode also requires the original cached account and all native
+contracts with matching economics. Neither method enables trading.
+A failed broker lookup alone cannot establish expiration or settlement.
+
 For an open sandbox contract, LiveNode and this query report the net
 entry price from confirmed executions in the current position cycle.
 Partial reductions preserve the entry average. A reversal starts a new

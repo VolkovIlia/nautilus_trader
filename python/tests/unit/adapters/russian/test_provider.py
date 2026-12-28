@@ -10905,6 +10905,67 @@ async def test_sandbox_derivative_recovery_binds_reference_and_requires_original
         builder.build()
 
 
+@pytest.mark.asyncio
+async def test_derivative_archives_preserve_original_scope_and_disable_orders(
+    tmp_path: Path,
+) -> None:
+    """
+    Recover two publications without a current listing or any trading capability.
+    """
+    future = _future_listing("TYPE_SECURITY", "SBER")
+    future.update(uid="future-uid", positionUid="future-position", figi="future-figi")
+    option = _premium_option_listing()
+    for row in (future, option):
+        row["lastTradeDate"] = "1970-12-30T00:00:00Z"
+    path = tmp_path / "recovery.journal"
+    args = ("demo-42", "test-token", path)
+    provider = TBankInstrumentProvider.from_listings(
+        json.dumps([["future", future], ["option", option]]),
+        100,
+    )
+    restored = TBankInstrumentProvider.from_snapshot_json(provider.snapshot_json())
+    archives = [(restored, json.dumps(row).encode()) for row in (option, future)]
+    recover = TBankSandboxExecutionClientConfig.from_derivative_archives
+
+    with pytest.raises(ValueError, match="expected original derivative archives"):
+        recover(*args, [])
+    with pytest.raises(ValueError, match="invalid derivative recovery budget"):
+        recover(*args, archives, max_age_ns=0)
+    with pytest.raises(ValueError, match="duplicate reconciliation instrument"):
+        recover(*args, [*archives, archives[0]])
+    with pytest.raises(ValueError, match="digest"):
+        recover(*args, [archives[0], (provider, json.dumps(future | {"lot": 2}).encode())])
+
+    config = recover(*args, archives)
+    assert [item.instrument_id for item in config.instruments] == [
+        provider.mappings[1][0],
+        provider.mappings[0][0],
+    ]
+    assert len(json.loads(config.terms_json)) == 2
+    with pytest.raises(ValueError, match="original journal"):
+        config.create_journal()
+    with pytest.raises(ValueError, match="read-only"):
+        config.market_data_config([])
+    with pytest.raises(ValueError, match="incompatible sandbox derivative policy"):
+        config.with_derivative_risk("{}")
+    with pytest.raises(RuntimeError, match="empty sandbox execution selection"):
+        await config.with_current_derivatives([])
+    assert not path.exists()
+
+    base = TBankSandboxExecutionClientConfig(*args, [], "[]")
+    with pytest.raises(ValueError, match="read-only derivative recovery"):
+        await base.with_current_derivatives([])
+    base.create_journal()
+    before = path.read_bytes()
+    with pytest.raises(RuntimeError, match="established account"):
+        await config.refresh_derivative_state(ClientId("TBANK_SANDBOX_EXECUTION"))
+    builder = LiveNode.builder("RECOVERY", TraderId("TESTER-042"), Environment.SANDBOX)
+    builder = builder.add_exec_client(None, TBankSandboxExecutionClientFactory(), config)
+    with pytest.raises(RuntimeError, match="established account"):
+        builder.build()
+    assert path.read_bytes() == before
+
+
 def test_order_list_age_does_not_grant_production_permissions(tmp_path: Path) -> None:
     """
     Reject invalid list deadlines and unauthorized profiles before any I/O.

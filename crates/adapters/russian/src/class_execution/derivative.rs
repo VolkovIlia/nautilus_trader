@@ -1056,17 +1056,14 @@ impl ClassScope {
         &self,
         journal: &crate::order_journal::OrderJournal,
     ) -> anyhow::Result<()> {
-        let verified = &self.verified;
-        let book = &self.book;
         journal.require_consistent_executions()?;
         anyhow::ensure!(
-            matches!(
-                verified.manifest.family,
-                InstrumentFamily::Option | InstrumentFamily::Future
-            ) && journal.rest_spot_baseline().is_some()
+            self.is_derivative()
+                && journal.rest_spot_baseline().is_some()
                 && journal.pending().is_empty(),
             "derivative recovery requires an established account without working orders"
         );
+        self.check_class_journal(journal)?;
         let mut filled = false;
 
         for request in journal.requests() {
@@ -1077,12 +1074,7 @@ impl ClassScope {
                 .latest(request)
                 .context("missing derivative order state")?;
             anyhow::ensure!(
-                order.matches_listing(verified)
-                    && order.terms_id() == verified.terms_id
-                    && book
-                        .resolve(order.instrument(), order.prepared_at(), order.prepared_at())?
-                        .id
-                        == verified.terms_id
+                order.terms_id() == self.listing(order.instrument())?.terms_id
                     && state.status.is_terminal(),
                 "derivative recovery requires matching terminal orders"
             );

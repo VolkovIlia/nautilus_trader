@@ -1423,6 +1423,22 @@ class TBankSandboxExecutionClientConfig:
         max_age_ns: int = ...,
     ) -> TBankSandboxExecutionClientConfig: ...
     @staticmethod
+    def from_derivative_archives(
+        broker_account: str,
+        token: str,
+        journal_path: str | os.PathLike | pathlib.Path,
+        archives: typing.Sequence[tuple[TBankInstrumentProvider, bytes]],
+        timeout_secs: int = 30,
+        max_operation_pages: int = 10,
+        max_age_ns: int = ...,
+    ) -> TBankSandboxExecutionClientConfig: ...
+    def with_current_derivatives(
+        self,
+        providers: typing.Sequence[
+            tuple[TBankInstrumentProvider, typing.Sequence[model.InstrumentId] | None]
+        ],
+    ) -> typing.Awaitable[TBankSandboxExecutionClientConfig]: ...
+    @staticmethod
     def replay_archived_fills(
         broker_account: str,
         journal_path: str | os.PathLike | pathlib.Path,

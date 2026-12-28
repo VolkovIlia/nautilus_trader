@@ -385,6 +385,30 @@ impl ClassScope {
         Ok(())
     }
 
+    fn retained_definitions(&self, cache: &Cache) -> anyhow::Result<Vec<InstrumentAny>> {
+        let mut native = Vec::with_capacity(self.instruments().len());
+        for item in self.instruments() {
+            let cached = cache
+                .instrument(&item.manifest.mapping.instrument)
+                .context("original derivative missing")?;
+            // Use the cached ratio solely to compare contract economics.
+            // Recovery cannot publish archived margin rates for trading.
+            let margin = match cached {
+                InstrumentAny::FuturesContract(future) => Some(future.margin_init),
+                _ => None,
+            };
+            let archived = live_instruments::definition(item, &self.book, margin)?;
+            check_retained_derivative(cached, &archived.instrument)?;
+            anyhow::ensure!(
+                archived.instrument.quote_currency() == Currency::RUB()
+                    && archived.asset_wallet.is_none(),
+                "invalid retained derivative wallet"
+            );
+            native.push(archived.instrument);
+        }
+        Ok(native)
+    }
+
     async fn refresh_listings(
         &mut self,
         client: &TBankClient,
@@ -413,18 +437,17 @@ impl ClassScope {
         client: &TBankClient,
         purpose: live_instruments::DefinitionPurpose,
     ) -> anyhow::Result<Vec<InstrumentAny>> {
-        self.verified = self.verified.refreshed(client, &self.book).await?;
+        let first = self.verified.refreshed(client, &self.book).await?;
         let definition =
-            live_instruments::current_definition(client, &self.verified, &self.book, purpose)
-                .await?;
+            live_instruments::current_definition(client, &first, &self.book, purpose).await?;
         anyhow::ensure!(
             definition.instrument.quote_currency() == Currency::RUB(),
             "sandbox settlement currency must be RUB"
         );
-        self.asset_wallet = definition.asset_wallet;
+        let asset_wallet = definition.asset_wallet;
         let mut native = vec![definition.instrument];
         if !self.listings.is_empty() {
-            let mut verified = vec![self.verified.clone()];
+            let mut verified = vec![first.clone()];
 
             for prior in self.listings.iter().skip(1) {
                 let current = prior.refreshed(client, &self.book).await?;
@@ -446,6 +469,9 @@ impl ClassScope {
             }
             self.listings = verified.into();
         }
+        // Publish the anchor and its peers only after the complete refresh succeeds.
+        self.verified = first;
+        self.asset_wallet = asset_wallet;
         Ok(native)
     }
 
@@ -2971,24 +2997,7 @@ impl ExecutionClient for ClassExecutionClient {
                 cache.account(&self.account).is_some(),
                 "original derivative account missing"
             );
-            let cached = cache
-                .instrument(&self.scope.instrument())
-                .context("original derivative missing")?;
-            // Retain the old margin ratio only to reconstruct the contract for
-            // comparison. The read-only client never publishes a new margin rate.
-            let margin = match cached {
-                InstrumentAny::FuturesContract(future) => Some(future.margin_init),
-                _ => None,
-            };
-            let archived =
-                live_instruments::definition(&self.scope.verified, &self.scope.book, margin)?;
-            check_retained_derivative(cached, &archived.instrument)?;
-            anyhow::ensure!(
-                archived.instrument.quote_currency() == Currency::RUB(),
-                "sandbox settlement currency must be RUB"
-            );
-            self.scope.asset_wallet = archived.asset_wallet;
-            vec![archived.instrument]
+            self.scope.retained_definitions(&cache)?
         } else {
             let native = self.scope.refresh_listings(&self.client).await?;
             *self
@@ -5796,6 +5805,130 @@ pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[rstest::rstest]
+    fn derivative_archives_check_every_terminal_order_and_cached_contract() {
+        use nautilus_model::types::Price;
+
+        use crate::{
+            execution_client::{TBankReconciliationConfig, TBankSandboxDerivativeRecoveryConfig},
+            order_journal::OrderJournal,
+            orders::BrokerOrderObservation,
+            provider::TBankInstrumentUniverse,
+        };
+
+        let mut future = crate::provider::tests::listing();
+        future.as_object_mut().unwrap().remove("shareType");
+        future["classCode"] = json!("SPBFUT");
+        future["basicAssetSize"] = json!({"units":"1"});
+        future["basicAsset"] = json!("SBER");
+        future["assetType"] = json!("TYPE_SECURITY");
+        future["buyAvailableFlag"] = json!(true);
+        future["lot"] = json!(1);
+        future["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        future["firstTradeDate"] = json!("1970-01-01T00:00:00.000000001Z");
+        future["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        let mut option = future.clone();
+        future["futuresType"] = json!("DELIVERY_TYPE_PHYSICAL_DELIVERY");
+        future["minPriceIncrementAmount"] = json!({"nano":10_000_000});
+        option["classCode"] = json!("SPBOPT");
+        option["uid"] = json!("other");
+        option["positionUid"] = json!("other-position");
+        option["ticker"] = json!("OPT");
+        option["paymentType"] = json!("OPTION_PAYMENT_TYPE_PREMIUM");
+        option["settlementType"] = json!("OPTION_EXECUTION_TYPE_CASH_SETTLEMENT");
+        option["settlementCurrency"] = json!("rub");
+        option["direction"] = json!("OPTION_DIRECTION_PUT");
+        option["style"] = json!("OPTION_STYLE_EUROPEAN");
+        option["strikePrice"] = json!({"units":"270","currency":"rub"});
+        let rows = [
+            (InstrumentFamily::Future, future),
+            (InstrumentFamily::Option, option),
+        ];
+        let provider = TBankInstrumentUniverse::from_listings(&rows, 5.into()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.jsonl");
+        let account = TBankReconciliationConfig {
+            broker_account: "account".into(),
+            token: "fixture".into(),
+            journal_path: path.clone(),
+            timeout_secs: 1,
+            max_operation_pages: 1,
+            instruments: vec![],
+        };
+        let sources = rows
+            .each_ref()
+            .map(|(_, row)| serde_json::to_vec(row).unwrap());
+        let archives = sources
+            .each_ref()
+            .map(|bytes| (&provider, bytes.as_slice()));
+        let config = TBankSandboxDerivativeRecoveryConfig::from_archives(account, &archives, 100)
+            .unwrap()
+            .0;
+        let scope = ClassScope::configured(&config.reconciliation, &config.terms, 100).unwrap();
+        let mut journal = OrderJournal::create(&path, "account").unwrap();
+        crate::recovery::tests::retain_cash_baseline(&mut journal);
+        let mut cache = Cache::default();
+        for (index, item) in scope.instruments().iter().enumerate() {
+            assert!(scope.retained_definitions(&cache).is_err());
+            assert!(!item.api_trade_available && !item.buy_available && !item.sell_available);
+            let margin = (index == 0).then_some(Decimal::new(1, 1));
+            let native = live_instruments::definition(item, &scope.book, margin)
+                .unwrap()
+                .instrument;
+            cache.add_instrument(native).unwrap();
+            let id = item.manifest.mapping.instrument;
+            let terms = scope.book.resolve(id, 11.into(), 11.into()).unwrap();
+            let live = item
+                .manifest
+                .verify_reference(item.source.clone(), &scope.book, 10.into())
+                .unwrap();
+            let request = UUID4::new();
+            let uid = item.manifest.mapping.uid.as_str();
+            let order = PreparedOrder::prepare(
+                "account",
+                request,
+                ClientOrderId::from(uid),
+                &live,
+                terms,
+                OrderSide::Buy,
+                OrderInstruction::LimitIoc,
+                Decimal::ONE,
+                Some(Decimal::from(11)),
+                11.into(),
+                5,
+            )
+            .unwrap();
+            let state = BrokerOrderObservation::decode(&order, json!({
+                "orderId":uid,"orderRequestId":request.to_string(),"instrumentUid":uid,
+                "executionReportStatus":"EXECUTION_REPORT_STATUS_FILL","lotsRequested":"1",
+                "lotsExecuted":"1","direction":"ORDER_DIRECTION_BUY","orderType":"ORDER_TYPE_LIMIT",
+                "executedCommission":{"currency":"rub","units":"0"}
+            }),12.into()).unwrap();
+            journal.admit_submit(order).unwrap();
+            assert!(scope.check_retained_derivative(&journal).is_err());
+            journal
+                .observe_with_ioc_total(state, Some(10_000_000_000))
+                .unwrap();
+        }
+        drop(journal);
+        let journal = OrderJournal::reopen(&path, "account").unwrap();
+        scope.check_retained_derivative(&journal).unwrap();
+        let mut definitions = scope.retained_definitions(&cache).unwrap();
+        assert_eq!(definitions.len(), 2);
+        let InstrumentAny::OptionContract(option) = &mut definitions[1] else {
+            panic!("expected option");
+        };
+        option.strike_price = Price::from("271");
+        cache.add_instrument(definitions.pop().unwrap()).unwrap();
+        assert!(scope.retained_definitions(&cache).is_err());
+        let mut missing = scope.clone();
+        missing.listings = Arc::default();
+        assert!(missing.check_retained_derivative(&journal).is_err());
+        let mut changed = scope;
+        Arc::make_mut(&mut changed.listings)[1].terms_id = "foreign".into();
+        assert!(changed.check_retained_derivative(&journal).is_err());
+    }
 
     #[rstest::rstest]
     fn command_refresh_preserves_bond_quote_age_and_identity() {

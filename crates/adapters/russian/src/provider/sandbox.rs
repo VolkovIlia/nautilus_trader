@@ -10,10 +10,91 @@ use super::{InstrumentFamily, TBankInstrumentUniverse, TermsBook};
 use crate::{
     class_recovery::ClassScope,
     execution_client::{
-        TBankReconciliationConfig, TBankSandboxExecutionConfig, reconciliation_ids,
+        TBankReconciliationConfig, TBankSandboxDerivativeRecoveryConfig,
+        TBankSandboxExecutionConfig, reconciliation_ids,
     },
     tbank::{Environment, TBankClient},
 };
+
+impl TBankSandboxDerivativeRecoveryConfig {
+    /// Bind each archived derivative to its original provider and instrument object.
+    /// The account must have an empty instrument list. Provide one source per contract
+    /// in the original journal, including contracts that no longer have a position.
+    /// The resulting configuration permits reconciliation only.
+    ///
+    /// # Errors
+    /// Returns an error if a publication, digest, listing identity or scope is invalid.
+    pub fn from_archives(
+        mut account: TBankReconciliationConfig,
+        archives: &[(&TBankInstrumentUniverse, &[u8])],
+        max_age_ns: u64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            account.instruments.is_empty() && !archives.is_empty(),
+            "expected original derivative archives and an empty account inventory"
+        );
+        anyhow::ensure!(
+            (1..=100).contains(&account.max_operation_pages)
+                && (1..=120_000_000_000).contains(&max_age_ns),
+            "invalid derivative recovery budget"
+        );
+        Environment::Sandbox.account_id(&account.broker_account)?;
+        let mut terms = Vec::with_capacity(archives.len());
+        for &(provider, source) in archives {
+            let (item, book) = provider.archived_contract(source)?;
+            account.instruments.push(item);
+            terms.extend(book.ordered_versions());
+        }
+        ClassScope::validate_sandbox_scope(&account.instruments)?;
+        TermsBook::new(terms.clone())?;
+        Ok(Self(TBankSandboxExecutionConfig {
+            reconciliation: account,
+            terms,
+            max_age_ns,
+        }))
+    }
+    /// Include still-listed derivatives using their original provider publications.
+    /// The new configuration remains read-only. Each live identity is checked
+    /// against the broker before combining inventories.
+    ///
+    /// # Errors
+    /// Returns an error if verification fails, the scope overlaps, or the combined
+    /// inventory contains non-derivatives or conflicting publications.
+    pub async fn with_current_derivatives(
+        mut self,
+        providers: &[(&TBankInstrumentUniverse, Option<&[InstrumentId]>)],
+    ) -> anyhow::Result<Self> {
+        let account = &mut self.0.reconciliation;
+        let current = TBankSandboxExecutionConfig::from_providers(
+            account.broker_account.clone(),
+            account.token.clone(),
+            account.journal_path.clone(),
+            providers,
+            account.timeout_secs,
+            account.max_operation_pages,
+            self.0.max_age_ns,
+        )
+        .await?;
+
+        for mut item in current.reconciliation.instruments {
+            anyhow::ensure!(
+                matches!(
+                    item.manifest.family,
+                    InstrumentFamily::Future | InstrumentFamily::Option
+                ),
+                "expected current derivatives"
+            );
+            item.api_trade_available = false;
+            item.buy_available = false;
+            item.sell_available = false;
+            account.instruments.push(item);
+        }
+        ClassScope::validate_sandbox_scope(&account.instruments)?;
+        self.0.terms.extend(current.terms);
+        TermsBook::new(self.0.terms.clone())?;
+        Ok(self)
+    }
+}
 
 impl TBankSandboxExecutionConfig {
     /// Reverify the selected listings in caller order, retaining every dated publication

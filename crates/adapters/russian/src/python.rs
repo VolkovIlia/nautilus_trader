@@ -4886,6 +4886,21 @@ pub struct TBankSandboxExecutionClientConfig {
 }
 
 impl TBankSandboxExecutionClientConfig {
+    fn from_recovery(config: TBankSandboxExecutionConfig) -> Self {
+        Self {
+            derivative_recovery: true,
+            derivative_mode: DerivativeMode::Standard,
+            derivative_risk: None,
+            max_list_age_ns: None,
+            require_exchange_session: false,
+            max_reprice_book_age_ns: None,
+            max_short_lots: None,
+            reconciliation: config.reconciliation,
+            terms: config.terms,
+            max_age_ns: config.max_age_ns,
+        }
+    }
+
     fn from_base(
         base: TBankSandboxExecutionConfig,
         max_short_lots: Option<i64>,
@@ -5417,17 +5432,70 @@ impl TBankSandboxExecutionClientConfig {
         )
         .map_err(to_pyvalue_err)?
         .0;
-        Ok(Self {
-            derivative_recovery: true,
-            derivative_mode: DerivativeMode::Standard,
-            derivative_risk: None,
-            max_list_age_ns: None,
-            require_exchange_session: false,
-            max_reprice_book_age_ns: None,
-            max_short_lots: None,
-            reconciliation: config.reconciliation,
-            terms: config.terms,
+        Ok(Self::from_recovery(config))
+    }
+
+    /// Reconcile terminal sandbox orders from original (provider, instrument bytes) pairs.
+    /// The configuration cannot submit orders, refresh market data or create a journal.
+    #[staticmethod]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 extracts an owned sequence"
+    )]
+    #[pyo3(signature = (broker_account, token, journal_path, archives, timeout_secs=30, max_operation_pages=10, max_age_ns=30_000_000_000))]
+    fn from_derivative_archives(
+        broker_account: String,
+        token: String,
+        journal_path: PathBuf,
+        #[gen_stub(override_type(
+            type_repr = "typing.Sequence[tuple[TBankInstrumentProvider, bytes]]"
+        ))]
+        archives: Vec<(PyTBankInstrumentProvider, Bound<'_, PyBytes>)>,
+        timeout_secs: u64,
+        max_operation_pages: usize,
+        max_age_ns: u64,
+    ) -> PyResult<Self> {
+        let selections = archives
+            .iter()
+            .map(|(provider, source)| (&provider.universe, source.as_bytes()))
+            .collect::<Vec<_>>();
+        let config = TBankSandboxDerivativeRecoveryConfig::from_archives(
+            TBankReconciliationConfig {
+                broker_account,
+                token: token.into(),
+                journal_path,
+                timeout_secs,
+                max_operation_pages,
+                instruments: Vec::new(),
+            },
+            &selections,
             max_age_ns,
+        )
+        .map_err(to_pyvalue_err)?;
+        Ok(Self::from_recovery(config.0))
+    }
+
+    /// Add still-listed contracts from original providers to a read-only recovery configuration.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[TBankSandboxExecutionClientConfig]", imports = ("typing",)))]
+    fn with_current_derivatives<'py>(
+        &self,
+        py: Python<'py>,
+        providers: Vec<(PyTBankInstrumentProvider, Option<Vec<InstrumentId>>)>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        if !self.derivative_recovery {
+            return Err(to_pyvalue_err("expected read-only derivative recovery"));
+        }
+        let recovery = TBankSandboxDerivativeRecoveryConfig(self.settlement_config());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let selections = providers
+                .iter()
+                .map(|(provider, ids)| (&provider.universe, ids.as_deref()))
+                .collect::<Vec<_>>();
+            let config = recovery
+                .with_current_derivatives(&selections)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(Self::from_recovery(config.0))
         })
     }
 
