@@ -8,6 +8,7 @@ pub(crate) mod candles;
 pub(crate) mod snapshot;
 
 mod definitions;
+mod initial_quote;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1455,6 +1456,11 @@ async fn run(
     cancel: CancellationToken,
     publication: Arc<Mutex<Publication>>,
 ) {
+    let mut initial = if consumer == Consumer::Quote {
+        client.initial_quote_max_age_ns
+    } else {
+        None
+    };
     let mut last = None;
 
     'session: loop {
@@ -1475,8 +1481,7 @@ async fn run(
                 let Ok(floor) = publication.lock().map(|state| state.last_event) else {
                     return;
                 };
-                // A REST observation before the first stream image is local
-                // to this RPC and cannot replace a delivered book.
+                // Idle verification is local to this RPC and never publishes a price.
                 let mut idle: Option<MarketSnapshot> = None;
 
                 loop {
@@ -1484,7 +1489,14 @@ async fn run(
                         biased;
                         () = cancel.cancelled() => return,
                         () = transport.reconnect.cancelled() => break,
-                        result = stream.read_window(true) => result,
+                        result = initial_quote::read_window(
+                            &mut stream,
+                            &client,
+                            &mapping,
+                            opened,
+                            initial.take(),
+                            |image| publish(image, &mut last, consumer, &sender, &publication, &cancel),
+                        ) => result,
                     };
 
                     let gap = match snapshot {

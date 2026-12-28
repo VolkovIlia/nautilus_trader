@@ -52,7 +52,7 @@ use crate::{
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
         SessionDataConfig, TBankBookDataConfig, TBankCachedDataConfig, TBankCachedMarketDataConfig,
         TBankCalendarDataConfig, TBankDataClientFactory, TBankDataConfig, TBankDatedDataConfig,
-        TBankProviderDataConfig,
+        TBankInitialQuoteConfig, TBankProviderDataConfig,
     },
     execution_client::{
         ContractPolicy, DerivativeMode, TBankProductionExecutionConfig,
@@ -4037,6 +4037,7 @@ fn with_calendars(
 pub struct TBankDataClientConfig {
     dated: Option<std::sync::Arc<TermsBook>>,
     max_book_age_ns: Option<NonZeroU64>,
+    initial_quote_max_age_ns: Option<NonZeroU64>,
     history: Option<HistoricalCachePolicy>,
     calendars: Option<Vec<PyRussianTradingCalendar>>,
     provider: Option<PyTBankInstrumentProvider>,
@@ -4059,6 +4060,7 @@ impl From<TBankDataConfig> for TBankDataClientConfig {
         Self {
             dated: None,
             max_book_age_ns: None,
+            initial_quote_max_age_ns: None,
             history: None,
             provider: None,
             calendars: None,
@@ -4150,6 +4152,7 @@ impl TBankDataClientConfig {
         }
         Ok(Self {
             max_book_age_ns: checked_book_age(max_book_age_ns)?,
+            initial_quote_max_age_ns: None,
             dated,
             history: history_cache_policy("T-Bank", cache_directory, offline)?,
             calendars: checked_calendars(calendars)?,
@@ -4159,6 +4162,26 @@ impl TBankDataClientConfig {
             token: token.into(),
             timeout_secs,
         })
+    }
+
+    /// Request one age-limited initial quote after the broker acknowledges the stream.
+    fn with_initial_quotes(&self, max_age_ns: u64) -> PyResult<Self> {
+        if self.history.as_ref().is_some_and(|policy| policy.offline) {
+            return Err(to_pyvalue_err(
+                "initial quotes require an online data client",
+            ));
+        }
+        let limit = NonZeroU64::new(max_age_ns)
+            .ok_or_else(|| to_pyvalue_err("initial quote age must be positive"))?;
+        Ok(Self {
+            initial_quote_max_age_ns: Some(limit),
+            ..self.clone()
+        })
+    }
+
+    #[getter]
+    fn initial_quote_max_age_ns(&self) -> Option<u64> {
+        self.initial_quote_max_age_ns.map(NonZeroU64::get)
     }
 
     #[getter]
@@ -7886,11 +7909,19 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
                 Box::new(base)
             };
             let base = with_calendars(source, config.calendars);
-            match config.max_book_age_ns {
-                Some(max_book_age_ns) => Ok(Box::new(TBankBookDataConfig {
+            let base: Box<dyn ClientConfig> = match config.max_book_age_ns {
+                Some(max_book_age_ns) => Box::new(TBankBookDataConfig {
                     base,
                     max_book_age_ns,
-                }) as Box<dyn ClientConfig>),
+                }),
+                None => base,
+            };
+
+            match config.initial_quote_max_age_ns {
+                Some(max_age_ns) => {
+                    Ok(Box::new(TBankInitialQuoteConfig { base, max_age_ns })
+                        as Box<dyn ClientConfig>)
+                }
                 None => Ok(base),
             }
         })

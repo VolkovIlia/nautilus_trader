@@ -6076,6 +6076,52 @@ async def test_instrument_capabilities_batch_validates_entire_group_before_io(
         await batch(provider, [instrument_id], "", 10_000_000_000)
 
 
+def test_initial_quotes_config_preserves_provider_and_book_limit(tmp_path: Path) -> None:
+    """
+    Enable an initial quote explicitly without relaxing the shared book limit.
+    """
+    provider, _ = TBankInstrumentProvider.from_shares(json.dumps([SHARE]), 100)
+
+    base = TBankDataClientConfig(
+        [],
+        "sandbox",
+        "test-token",
+        provider=provider,
+        max_book_age_ns=100,
+    )
+
+    config = base.with_initial_quotes(200)
+    assert base.initial_quote_max_age_ns is None
+    assert config.initial_quote_max_age_ns == 200
+    assert config.max_book_age_ns == 100
+    with pytest.raises(ValueError, match="initial quote age must be positive"):
+        base.with_initial_quotes(0)
+
+    if sys.platform != "win32":
+        offline = TBankDataClientConfig(
+            [],
+            "sandbox",
+            "test-token",
+            cache_directory=tmp_path,
+            offline=True,
+        )
+
+        with pytest.raises(ValueError, match="online data client"):
+            offline.with_initial_quotes(200)
+
+    trader = TraderId("INITIAL-001")
+    node = (
+        LiveNode.builder("INITIAL", trader, Environment.SANDBOX)
+        .with_reconciliation(False)
+        .add_data_client(None, TBankDataClientFactory(), config)
+        .build()
+    )
+    try:
+        assert node.trader_id == trader
+    finally:
+        node.dispose()
+
+
 def test_order_book_freshness_policy_through_native_factory(tmp_path: Path) -> None:
     """
     Preserve the age limit through provider and cache configuration.

@@ -379,6 +379,8 @@ class TBankCashTransferPosting:
 @typing.final
 class TBankDataClientConfig:
     @property
+    def initial_quote_max_age_ns(self) -> int | None: ...
+    @property
     def max_book_age_ns(self) -> int | None: ...
     @property
     def terms_json(self) -> str | None: ...
@@ -410,6 +412,7 @@ class TBankDataClientConfig:
         max_book_age_ns: int | None = None,
         terms_json: str | None = None,
     ) -> TBankDataClientConfig: ...
+    def with_initial_quotes(self, max_age_ns: int) -> TBankDataClientConfig: ...
 
 @typing.final
 class TBankDataClientFactory:

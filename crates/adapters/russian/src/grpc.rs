@@ -578,7 +578,9 @@ impl BookStream {
     /// # Errors
     /// Returns an error if a timeout, EOF, or malformed data invalidates the session.
     pub async fn next_snapshot(&mut self) -> anyhow::Result<MarketSnapshot> {
-        self.read_window(false).await?.context(SnapshotTimeout)
+        self.read_window(false, None)
+            .await?
+            .context(SnapshotTimeout)
     }
 
     // Only the supervised subscription can corroborate an idle window
@@ -586,6 +588,7 @@ impl BookStream {
     pub(crate) async fn read_window(
         &mut self,
         supervised: bool,
+        mut acknowledged: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> anyhow::Result<Option<MarketSnapshot>> {
         anyhow::ensure!(!self.gate.failed, "subscription session has failed");
         let previous_ping = self.gate.last_ping;
@@ -613,6 +616,12 @@ impl BookStream {
 
                 if let Some(snapshot) = self.gate.accept(response, init)? {
                     return Ok(snapshot);
+                }
+
+                if self.gate.identity.is_some()
+                    && let Some(sender) = acknowledged.take()
+                {
+                    let _ = sender.send(());
                 }
                 processing_frame = false;
             }

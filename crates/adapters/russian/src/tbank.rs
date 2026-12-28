@@ -512,6 +512,7 @@ impl CandleHistory {
 pub struct TBankClient {
     pub(crate) book_terms: Option<std::sync::Arc<TermsBook>>,
     pub(crate) max_book_age_ns: Option<NonZeroU64>,
+    pub(crate) initial_quote_max_age_ns: Option<NonZeroU64>,
     pub(crate) direct_lookups: bool,
     http: HttpClient,
     iss: Arc<tokio::sync::OnceCell<MoexIssClient>>,
@@ -1623,6 +1624,7 @@ impl TBankClient {
             http: transport(timeout_secs)?,
             iss: Arc::default(),
             max_book_age_ns: None,
+            initial_quote_max_age_ns: None,
             book_terms: None,
             environment,
             token,

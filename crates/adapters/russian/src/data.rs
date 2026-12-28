@@ -216,6 +216,22 @@ pub struct TBankDataConfig {
     pub timeout_secs: u64,
 }
 
+/// Outermost online configuration for a bounded initial two-sided quote.
+///
+/// After stream acknowledgement, request a depth-one snapshot unless a
+/// stream image arrives first. Any stricter book age policy still applies.
+#[derive(Debug)]
+pub struct TBankInitialQuoteConfig {
+    pub base: Box<dyn ClientConfig>,
+    pub max_age_ns: NonZeroU64,
+}
+
+impl ClientConfig for TBankInitialQuoteConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
 /// Wrap a T-Bank data configuration, including optional calendars and cache,
 /// to reject stale book snapshots and derived quotes at receipt.
 #[derive(Debug)]
@@ -1694,6 +1710,8 @@ impl DataClientFactory for TBankDataClientFactory {
         _cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn DataClient>> {
+        let initial = config.as_any().downcast_ref::<TBankInitialQuoteConfig>();
+        let config = initial.map_or(config, |policy| policy.base.as_ref());
         let policy = config.as_any().downcast_ref::<TBankBookDataConfig>();
         let config = policy.map_or(config, |policy| policy.base.as_ref());
         let (config, mut calendars) = SessionDataConfig::unwrap_config(config);
@@ -1757,6 +1775,14 @@ impl DataClientFactory for TBankDataClientFactory {
             Some(policy) => client.with_max_book_age_ns(policy.max_book_age_ns),
             None => client,
         };
+
+        if let Some(initial) = initial {
+            anyhow::ensure!(
+                !history_cache.as_ref().is_some_and(|policy| policy.offline),
+                "initial quotes require an online data client"
+            );
+            client.initial_quote_max_age_ns = Some(initial.max_age_ns);
+        }
         let terms = universe
             .as_ref()
             .and_then(TBankInstrumentUniverse::historical_terms)

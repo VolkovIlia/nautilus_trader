@@ -3613,6 +3613,21 @@ exhaustion and deliberate unsubscribe do not add a disconnect event.
 worker fails permanently. Release the failed subscription and repair any
 required history before subscribing again.
 
+For a quiet instrument, opt into a single initial quote with
+`config.with_initial_quotes(max_age_ns)` in Python or wrap the online data
+configuration in `TBankInitialQuoteConfig { base, max_age_ns }` in Rust.
+The positive limit applies only to the initial snapshot. A stricter
+`max_book_age_ns` still applies. By default the client waits for the stream.
+
+After a verified subscription acknowledgement, a depth-one REST snapshot
+can supply the first two-sided quote if the exchange event is no later
+than stream opening. The pending stream read keeps its deadline and takes
+priority. The quote retains its exchange and receipt times. An identical
+first stream image produces no second callback. This also applies to the
+quote subscriptions of native option chains. An initial quote can reach
+strategies and the order emulator, so choose a limit appropriate for the
+intended use. This setting never refreshes a quote on reconnect.
+
 Quiet quote, depth and delta subscriptions can stay connected without publishing
 a new price. Each idle window requires a new timestamped heartbeat from
 the acknowledged stream and an independent REST book at the subscribed
