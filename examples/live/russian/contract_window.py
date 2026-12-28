@@ -39,6 +39,7 @@ from nautilus_trader.model import OrderAccepted
 from nautilus_trader.model import OrderCancelDenied
 from nautilus_trader.model import OrderCancelRejected
 from nautilus_trader.model import OrderFilled
+from nautilus_trader.model import OrderPendingCancel
 from nautilus_trader.model import OrderSide
 from nautilus_trader.model import OrderStatus
 from nautilus_trader.model import OrderType
@@ -555,7 +556,10 @@ class ContractGroupWindow(Strategy):
     Stage resting DAY buys and unwind settled fills using targeted IOC limits.
 
     The first fill ends entry. A clock alert cancels working buys even if quotes stop.
-    Sales require fresh bids and terminal orders.
+    Sales require fresh bids and terminal orders. Restore the complete native order
+    history together with the strategy checkpoint. For each matching entry, the larger
+    cancellation count and later request time take precedence. A cached buy must match
+    the configured lot count and price before another contract can be added.
 
     """
 
@@ -578,6 +582,9 @@ class ContractGroupWindow(Strategy):
         """
         now = self.clock.timestamp_ns()
         if now >= self.window.exit_from:
+            for order in self.cache.orders(strategy_id=self.strategy_id):
+                if order.is_closed and self._owns_entry(order):
+                    self._recover_cancels(order)
             self._cancel_due(now)
         else:
             self._schedule(self.window.exit_from)
@@ -635,7 +642,7 @@ class ContractGroupWindow(Strategy):
         now = self.clock.timestamp_ns()
         if now >= self.window.exit_from and event.instrument_id in self._legs:
             order = self.cache.order(event.client_order_id)
-            if order is not None and self._owns_entry(order):
+            if order is not None and not order.is_closed and self._owns_entry(order):
                 self._schedule(now + 1)
 
     def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
@@ -786,7 +793,7 @@ class ContractGroupWindow(Strategy):
             len(orders) == len(buys) < len(cfg.contracts)
             and cfg.contracts[len(buys)].instrument_id == key
             and {o.instrument_id for o in buys} == set(list(self._legs)[: len(buys)])
-            and all(o.status == OrderStatus.ACCEPTED and not o.filled_qty.raw for o in buys)
+            and all(self._can_extend_entry(o) for o in buys)
             and not self.cache.positions_open(account_id=cfg.account_id)
         ):
             self._submit(key, None, self._legs[key].entry_cap)
@@ -814,6 +821,46 @@ class ContractGroupWindow(Strategy):
         self._attempts.update(known)
         return True
 
+    def _can_extend_entry(self, order: Any) -> bool:
+        if (
+            order.status != OrderStatus.ACCEPTED
+            or order.filled_qty.raw
+            or not self._owns_entry(order)
+            or order.is_post_only
+            or order.is_quote_quantity
+            or order.order_list_id is not None
+            or self.cache.is_order_pending_cancel_local(order.client_order_id)
+        ):
+            return False
+
+        instrument = self.cache.instrument(order.instrument_id)
+        if not isinstance(instrument, (FuturesContract, OptionContract)):
+            return False
+        leg = self._legs[order.instrument_id]
+        return order.quantity.as_decimal() == instrument.lot_size.as_decimal() * leg.lots
+
+    def _recover_cancels(self, order: Any) -> None:
+        # The native cache can contain commands sent after the last save.
+        # Both histories cover the same attempts, so never add their totals.
+        requests = [
+            event.ts_init
+            for event in order.events()
+            if isinstance(event, OrderPendingCancel)
+            and not event.reconciliation
+            and event.ts_init >= self.window.exit_from
+        ]
+
+        if not requests:
+            return
+
+        key = str(order.client_order_id)
+        self._attempts.add(key)
+        self._cancel_at[key] = max(self._cancel_at.get(key, 0), *requests)
+        self._cancel_counts[key] = max(
+            self._cancel_counts.get(key, 0),
+            min(len(requests), self.window.max_cancel_attempts),
+        )
+
     def _cancel_due(self, now: int) -> None:
         cfg = self.window
         if now < cfg.exit_from:
@@ -825,6 +872,13 @@ class ContractGroupWindow(Strategy):
         ):
             if not self._owns_entry(order):
                 continue
+            self._recover_cancels(order)
+            if order.status not in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED):
+                continue
+
+            if self.cache.is_order_pending_cancel_local(order.client_order_id):
+                continue
+
             key = str(order.client_order_id)
             count = self._cancel_counts.get(key, 0)
             if count >= cfg.max_cancel_attempts:
@@ -850,7 +904,6 @@ class ContractGroupWindow(Strategy):
                 cfg.exec_client is None
                 or self.cache.client_id(order.client_order_id) == cfg.exec_client
             )
-            and order.status in (OrderStatus.ACCEPTED, OrderStatus.PARTIALLY_FILLED)
             and order.is_buy
             and not order.is_reduce_only
             and order.order_type == OrderType.LIMIT

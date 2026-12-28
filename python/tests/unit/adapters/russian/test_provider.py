@@ -2364,6 +2364,7 @@ def _contract_group_run(
     *,
     quiet: bool = False,
     delay: int = 0,
+    cancel_delay: int = 0,
 ) -> tuple[BacktestRunConfig, Any]:
     from contract_window import ContractGroupWindowConfig
     from contract_window import DayContract
@@ -2436,7 +2437,14 @@ def _contract_group_run(
                 account_type=AccountType.MARGIN,
                 book_type=BookType.L1_MBP,
                 liquidity_consumption=True,
-                latency_model=StaticLatencyModel(insert_latency_nanos=delay) if delay else None,
+                latency_model=(
+                    StaticLatencyModel(
+                        insert_latency_nanos=delay,
+                        cancel_latency_nanos=cancel_delay,
+                    )
+                    if delay or cancel_delay
+                    else None
+                ),
                 base_currency=Currency.from_str("RUB"),
                 starting_balances=["10000 RUB"],
                 fee_model=MakerTakerFeeModel(maker_rate=Decimal(0), taker_rate=Decimal(0)),
@@ -2594,6 +2602,118 @@ def test_contract_window_cancels_without_quotes(
         }
         restored.load(legacy)
         assert restored.save() == saved
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize("chunk_size", [None, 1])
+@pytest.mark.parametrize("cancel_delay", [None, 0, 50])
+def test_contract_window_resume_during_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chunk_size: int | None,
+    cancel_delay: int | None,
+) -> None:
+    """
+    Resume with one filled leg and another awaiting cancellation.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+
+    run, config = _contract_group_run(
+        tmp_path,
+        chunk_size,
+        False,
+        True,
+        False,
+        cancel_delay=cancel_delay or 0,
+    )
+    strategy = ContractGroupWindow(config)
+    checkpoints: list[dict[str, bytes]] = []
+
+    class Supervisor(Strategy):
+        def on_start(self) -> None:
+            self.clock.set_time_alert_ns("pause", 420)
+            if cancel_delay is not None:
+                self.clock.set_time_alert_ns("cancel", 520)
+            self.clock.set_time_alert_ns("resume", 550)
+
+        def on_time_event(self, event: Any) -> None:
+            if event.name == "pause":
+                strategy.stop()
+            elif event.name == "cancel":
+                # A native cancellation is newer than the strategy checkpoint.
+                (working,) = self.cache.orders_open(strategy_id=strategy.strategy_id)
+                strategy.cancel_order(working.client_order_id)
+            elif event.name == "resume":
+                working = self.cache.orders_open(strategy_id=strategy.strategy_id)
+                assert len(working) == int(cancel_delay != 0)
+                if working:
+                    assert working[0].is_pending_cancel == bool(cancel_delay)
+                assert json.loads(strategy.save()["cancels"]) == {}
+                strategy.resume()
+                checkpoints.append(strategy.save())
+
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        node.add_strategy(run.id, Supervisor(StrategyConfig()))
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        orders = sorted(cache.orders(), key=lambda o: o.ts_init)
+        assert [o.ts_init for o in orders if o.is_buy] == [300, 310]
+        assert orders[0].status == OrderStatus.FILLED
+        assert orders[1].status == OrderStatus.CANCELED
+        assert not cache.positions_open()
+        key = str(orders[1].client_order_id)
+        assert len(checkpoints) == 1
+        for saved in [*checkpoints, strategy.save()]:
+            assert json.loads(saved["cancels"]) == {key: 520 if cancel_delay is not None else 550}
+            assert json.loads(saved["cancel-counts"]) == {key: 1}
+    finally:
+        node.dispose()
+
+
+@pytest.mark.parametrize(("quantity", "price"), [(1, "1.01"), (2, "1.00")])
+def test_contract_window_declines_inconsistent_cached_entry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    quantity: int,
+    price: str,
+) -> None:
+    """
+    Refuse to extend a group with an incompatible cached buy under the same ID.
+    """
+    monkeypatch.syspath_prepend(str(WEEKLY_EXAMPLES))
+    from contract_window import ContractGroupWindow
+
+    run, config = _contract_group_run(tmp_path, None, False, False, False, quiet=True)
+
+    class PreviousEntry(ContractGroupWindow):
+        def on_quote(self, quote: QuoteTick) -> None:
+            if quote.ts_event == 300:
+                order = self.order_factory.limit(
+                    quote.instrument_id,
+                    OrderSide.BUY,
+                    Quantity.from_int(quantity),
+                    Price.from_str(price),
+                    time_in_force=TimeInForce.DAY,
+                    post_only=False,
+                )
+                self.submit_order(order)
+                return
+            super().on_quote(quote)
+
+    strategy = PreviousEntry(config)
+    node = BacktestNode([run])
+    try:
+        node.build()
+        node.add_strategy(run.id, strategy)
+        assert len(node.run()) == 1
+        cache = node.get_engine_cache(run.id)
+        assert [o.ts_init for o in cache.orders()] == [300]
+        assert not cache.positions_open()
     finally:
         node.dispose()
 

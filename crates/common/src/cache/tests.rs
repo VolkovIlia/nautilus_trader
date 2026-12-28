@@ -6600,6 +6600,59 @@ fn test_order_when_accepted(mut cache: Cache, audusd_sim: CurrencyPair) {
 }
 
 #[rstest]
+fn test_pending_cancel_survives_order_restore_and_index_rebuild(
+    mut cache: Cache,
+    audusd_sim: CurrencyPair,
+    #[values(false, true)] partial: bool,
+) {
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(audusd_sim.id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1.00000"))
+        .quantity(Quantity::from(100_000))
+        .build();
+    let id = order.client_order_id();
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::default()))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::default()))
+        .unwrap();
+    order
+        .apply(OrderEventAny::PendingCancel(OrderPendingCancel::default()))
+        .unwrap();
+
+    if partial {
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(order.instrument_id())
+            .client_order_id(id)
+            .order_type(OrderType::Limit)
+            .last_qty(Quantity::from(10_000))
+            .last_px(Price::from("1.00000"))
+            .build();
+        order.apply(OrderEventAny::Filled(fill)).unwrap();
+    }
+
+    cache.add_order(order.clone(), None, None, false).unwrap();
+    assert!(cache.is_order_pending_cancel_local(&id));
+    cache.clear_index();
+    assert!(!cache.is_order_pending_cancel_local(&id));
+    cache.build_index();
+    assert!(cache.is_order_pending_cancel_local(&id));
+
+    let rejected = OrderEventAny::CancelRejected(OrderCancelRejected::default());
+    update_order_with_event(&mut cache, &mut order, rejected);
+    cache.clear_index();
+    cache.build_index();
+    assert!(!cache.is_order_pending_cancel_local(&id));
+    assert!(cache.is_order_open(&id));
+
+    let retry = OrderEventAny::PendingCancel(OrderPendingCancel::default());
+    update_order_with_event(&mut cache, &mut order, retry);
+    assert!(cache.is_order_pending_cancel_local(&id));
+}
+
+#[rstest]
 fn test_order_cancel_rejected_clears_pending_cancel_local(
     mut cache: Cache,
     audusd_sim: CurrencyPair,

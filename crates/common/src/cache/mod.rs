@@ -4293,6 +4293,10 @@ impl Cache {
             index.orders_emulated.insert(client_order_id);
         }
 
+        if order.has_pending_cancel_command() {
+            index.orders_pending_cancel.insert(client_order_id);
+        }
+
         if order.is_inflight() {
             index.orders_inflight.insert(client_order_id);
         }
@@ -5731,11 +5735,12 @@ impl Cache {
     }
 
     fn refresh_order_pending_cancel(&mut self, order: &OrderAny) {
-        if matches!(
+        if order.has_pending_cancel_command() {
+            self.update_order_pending_cancel_local(order);
+        } else if matches!(
             order.last_event(),
             OrderEventAny::CancelDenied(_) | OrderEventAny::CancelRejected(_)
-        ) && !order.has_pending_cancel_command()
-        {
+        ) {
             self.index
                 .orders_pending_cancel
                 .remove(&order.client_order_id());
