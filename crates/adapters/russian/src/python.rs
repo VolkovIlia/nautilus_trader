@@ -25,8 +25,8 @@ use nautilus_model::{
     events::{AccountState, OrderInitialized, OrderSubmitted},
     financial::{DatedTerms, TermsBook},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, Venue,
-        VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
+        TraderId, Venue, VenueOrderId,
     },
     instruments::{Bond, Equity},
     python::instruments::instrument_any_to_pyobject,
@@ -6793,6 +6793,36 @@ impl PyTBankProductionExecutionClientConfig {
     #[getter]
     fn equity_order_scope(&self) -> Vec<InstrumentId> {
         self.execution.equity_order_scope()
+    }
+
+    /// Return configured production futures and option routes as a JSON array.
+    /// Counts are journal-wide limits. This does not inspect remaining capacity.
+    fn derivative_order_routes_json(&self) -> PyResult<String> {
+        let Some((policy, risk)) = &self.contract_policy else {
+            return Ok("[]".to_string());
+        };
+        let routes = policy
+            .routes(&self.execution, risk)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&routes).map_err(to_pyvalue_err)
+    }
+
+    /// Check a native order against strategy, day, target and size and return its route as JSON.
+    /// Does not inspect the journal, quote a price, reserve funds or authorize execution.
+    #[pyo3(signature = (order, position_id=None))]
+    fn check_derivative_order(
+        &self,
+        order: &Bound<'_, OrderInitialized>,
+        position_id: Option<PositionId>,
+    ) -> PyResult<String> {
+        let (policy, risk) = self
+            .contract_policy
+            .as_ref()
+            .ok_or_else(|| to_pyvalue_err("missing production derivative policy"))?;
+        let route = policy
+            .check_route(&self.execution, risk, &*order.try_borrow()?, position_id)
+            .map_err(to_pyvalue_err)?;
+        serde_json::to_string(&route).map_err(to_pyvalue_err)
     }
 
     /// Strategy bound to the operator profile, if new production orders are enabled.

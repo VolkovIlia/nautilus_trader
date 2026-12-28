@@ -71,7 +71,10 @@ use crate::{
 };
 
 mod amendment;
+mod derivative_routes;
 mod submission;
+
+pub use derivative_routes::DerivativeOrderRoute;
 
 fn private_failure(stage: PrivateStreamStage, e: anyhow::Error) -> anyhow::Error {
     if e.is::<ClientConnectionIssue>() {

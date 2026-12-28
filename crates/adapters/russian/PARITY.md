@@ -3047,6 +3047,43 @@ this query. Order admission still requires a supported execution route,
 current terms, a fresh portfolio, risk checks and any price-specific
 limits. Recheck before acting. A saved report cannot authorize trading.
 
+### Inspect production futures and option routes
+
+In Rust, pass the configured client to
+`TBankProductionExecutionFactory::derivative_order_routes(config.as_ref())`.
+The result contains one `DerivativeOrderRoute` per configured contract,
+side and time in force. In Python, read the same rows from the production
+execution client configuration. An observer or cancellation-only policy
+returns an empty array.
+
+```python
+routes = json.loads(config.derivative_order_routes_json())
+for route in routes:
+    print(route["instrument_id"], route["side"], route["time_in_force"])
+```
+
+Match account, instrument and funding to the capability report. A route
+with `order_emulator` requires a local trigger that releases a limit order.
+Keep the node and feed running. A sell requires a reduce-only IOC with the
+reported native netting `position_id`. Size limits use native units.
+`max_entries` covers the entire journal. A working DAY group starts on
+`anchor`. Subsequent purchases require all earlier orders to be working
+and unfilled. Other policies list only the anchor even if the risk
+profile contains more instruments.
+
+Check a strategy order before submission by calling
+`TBankProductionExecutionFactory::check_derivative_order(config.as_ref(), &init, position_id)`
+in Rust or `config.check_derivative_order(order.init_event, position_id)`
+in Python. Pass `None` for a buy. Use the original conditional order
+before release. The result is the matching route, serialized as JSON in
+Python. A mismatch raises a Python `ValueError` or returns a Rust error.
+
+This checks the configured strategy, current Moscow day, order shape,
+target, lot size, supplied prices and individual size limits. It does
+not open the journal or contact the broker. The running node still
+checks remaining entries, current instrument terms, held and projected
+positions, open orders, funding, session and risk before dispatch.
+
 ## Managed L2 books
 
 Use the standard strategy subscription to receive complete exchange books

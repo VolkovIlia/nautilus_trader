@@ -1096,6 +1096,10 @@ class TBankProductionExecutionClientConfig:
         cache_directory: str | os.PathLike | pathlib.Path | None = None,
         offline: bool = False,
     ) -> TBankDataClientConfig: ...
+    def derivative_order_routes_json(self) -> str: ...
+    def check_derivative_order(
+        self, order: model.OrderInitialized, position_id: model.PositionId | None = None
+    ) -> str: ...
     @staticmethod
     def verify(
         broker_account: str,

@@ -2,7 +2,11 @@
 
 use std::{collections::VecDeque, fmt::Debug};
 
-use nautilus_model::{enums::TimeInForce, events::OrderFilled, identifiers::StrategyId};
+use nautilus_model::{
+    enums::TimeInForce,
+    events::{OrderFilled, OrderInitialized},
+    identifiers::StrategyId,
+};
 
 use super::*;
 use crate::{
@@ -756,18 +760,27 @@ pub(super) fn standalone_contract_trigger(
     order: &OrderAny,
     mode: DerivativeMode,
 ) -> bool {
-    use nautilus_model::enums::OrderType;
-
     let [OrderEventAny::Initialized(original), ..] = order.events_ref() else {
         return false;
     };
+    original.instrument_id == order.instrument_id()
+        && original.reduce_only == cache.position_id(&order.client_order_id()).is_some()
+        && contract_trigger_instruction(original, mode)
+}
+
+pub(crate) fn contract_trigger_instruction(
+    original: &OrderInitialized,
+    mode: DerivativeMode,
+) -> bool {
+    use nautilus_model::enums::OrderType;
+
     matches!(
         original.order_type,
         OrderType::StopLimit | OrderType::LimitIfTouched | OrderType::TrailingStopLimit
     ) && original.emulation_trigger.is_some()
         && original
             .trigger_instrument_id
-            .is_none_or(|id| id == order.instrument_id())
+            .is_none_or(|id| id == original.instrument_id)
         && match original.time_in_force {
             TimeInForce::Ioc => matches!(mode, DerivativeMode::Ioc | DerivativeMode::DayAndIoc),
             TimeInForce::Day => mode.allows_day(),
@@ -775,10 +788,8 @@ pub(super) fn standalone_contract_trigger(
         }
         && if original.reduce_only {
             original.time_in_force == TimeInForce::Ioc
-                && cache.position_id(&order.client_order_id()).is_some()
         } else {
             original.order_side == OrderSide::Buy
-                && cache.position_id(&order.client_order_id()).is_none()
         }
         && original.order_list_id.is_none()
         && original.contingency_type.is_none()

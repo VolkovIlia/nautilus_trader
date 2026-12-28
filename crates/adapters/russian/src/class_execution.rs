@@ -77,6 +77,8 @@ mod delivery;
 mod derivative;
 mod submission;
 
+pub(crate) use submission::contract_trigger_instruction;
+
 #[cfg(all(test, feature = "production-node"))]
 pub(crate) mod postgres;
 
