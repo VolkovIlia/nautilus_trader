@@ -1033,17 +1033,19 @@ fn active_derivatives(
 ) -> anyhow::Result<Vec<(InstrumentFamily, Value)>> {
     let mut listings = Vec::new();
 
-    for row in rows {
-        if CatalogIdentity::deserialize(row)?.venue() != "MOEX"
-            || row["apiTradeAvailableFlag"] != true
-        {
-            continue;
-        }
+    visit_moex_identities(family.catalog(), rows, |row, _, _| {
+        let enabled = match row.get("apiTradeAvailableFlag") {
+            None => false,
+            Some(flag) => flag
+                .as_bool()
+                .context("invalid derivative API availability")?,
+        };
 
-        if in_derivative_window(row, observed)? {
+        if enabled && in_derivative_window(row, observed)? {
             listings.push((family, row.clone()));
         }
-    }
+        Ok(())
+    })?;
     anyhow::ensure!(!listings.is_empty(), "no active MOEX derivatives");
     Ok(listings)
 }
@@ -1052,8 +1054,8 @@ fn catalog_native_id(
     kind: InstrumentKind,
     identity: &CatalogIdentity,
 ) -> anyhow::Result<Option<InstrumentId>> {
+    segment(&identity.uid)?;
     let id = if matches!(kind, InstrumentKind::Indicatives) && identity.class_code.is_empty() {
-        segment(&identity.uid)?;
         anyhow::ensure!(
             !identity.ticker.trim().is_empty(),
             "missing indicative ticker"
@@ -1113,11 +1115,12 @@ fn check_catalog_coverage(
     Ok(())
 }
 
-fn moex_identities(
+// Check the full identity namespace even when the caller only needs active contracts.
+fn visit_moex_identities(
     kind: InstrumentKind,
     rows: &[Value],
-) -> anyhow::Result<Vec<(Option<InstrumentId>, CatalogIdentity)>> {
-    let mut identities = Vec::new();
+    mut visit: impl FnMut(&Value, Option<InstrumentId>, CatalogIdentity) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
     let mut ids = HashSet::new();
     let mut uids = HashSet::new();
 
@@ -1134,8 +1137,20 @@ fn moex_identities(
             id.is_none_or(|id| ids.insert(id)),
             "board-qualified instrument ID collision"
         );
-        identities.push((id, identity));
+        visit(row, id, identity)?;
     }
+    Ok(())
+}
+
+fn moex_identities(
+    kind: InstrumentKind,
+    rows: &[Value],
+) -> anyhow::Result<Vec<(Option<InstrumentId>, CatalogIdentity)>> {
+    let mut identities = Vec::new();
+    visit_moex_identities(kind, rows, |_, id, identity| {
+        identities.push((id, identity));
+        Ok(())
+    })?;
     // HTTP 200 can contain no listings during a broker reference refresh.
     anyhow::ensure!(
         !identities.is_empty()
@@ -3560,6 +3575,36 @@ pub(crate) mod tests {
     #[rstest::rstest]
     #[case(InstrumentFamily::Future)]
     #[case(InstrumentFamily::Option)]
+    fn active_derivatives_reject_hidden_conflicts(#[case] family: InstrumentFamily) {
+        let mut current = listing();
+        current["firstTradeDate"] = json!("1970-01-01T00:00:00.000000005Z");
+        current["lastTradeDate"] = json!("1970-01-01T00:00:00.000000015Z");
+        current["expirationDate"] = json!("1970-01-01T00:00:00.000000020Z");
+        let mut disabled = current.clone();
+        disabled["apiTradeAvailableFlag"] = json!(false);
+        disabled["uid"] = json!("another");
+        let mut foreign = current.clone();
+        foreign["realExchange"] = json!("REAL_EXCHANGE_RTS");
+        let mut expired = current.clone();
+        expired["ticker"] = json!("OLD");
+        expired["lastTradeDate"] = json!("1970-01-01T00:00:00.000000010Z");
+        let mut malformed = disabled.clone();
+        malformed["ticker"] = json!("OTHER");
+        malformed["apiTradeAvailableFlag"] = json!("true");
+
+        for conflict in [disabled, foreign, expired, malformed] {
+            for rows in [
+                [current.clone(), conflict.clone()],
+                [conflict, current.clone()],
+            ] {
+                assert!(active_derivatives(family, &rows, 10.into()).is_err());
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(InstrumentFamily::Future)]
+    #[case(InstrumentFamily::Option)]
     fn active_derivatives_check_both_endpoints_and_preserve_full_catalog(
         #[case] family: InstrumentFamily,
     ) {
@@ -3692,6 +3737,20 @@ pub(crate) mod tests {
         assert!(moex_identities(InstrumentKind::Shares, &[listing(), inactive.clone()]).is_err());
         inactive["classCode"] = json!("");
         assert!(moex_identities(InstrumentKind::Shares, &[inactive]).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("part/other")]
+    #[case("part other")]
+    #[case("..")]
+    fn catalog_rejects_unroutable_uids_before_selection(#[case] uid: &str) {
+        let mut row = listing();
+        row["uid"] = json!(uid);
+        assert!(moex_identities(InstrumentKind::Shares, &[row.clone()]).is_err());
+        let mut identity = CatalogIdentity::deserialize(&row).unwrap();
+        identity.figi = None;
+        let prior = [(Some(InstrumentId::from("SBER-TQBR.MOEX")), identity)];
+        assert!(catalog_baseline(InstrumentKind::Shares, &prior).is_err());
     }
 
     #[rstest::rstest]

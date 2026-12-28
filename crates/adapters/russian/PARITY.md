@@ -893,7 +893,12 @@ For a current derivatives provider use
 `await client.moex_active_derivatives("Futures")` or
 `await client.moex_active_derivatives("Options")`. The Rust method accepts
 `InstrumentKind::Futures` or `InstrumentKind::Options`. Each call takes a
-single catalog snapshot. It includes API-enabled MOEX listings from
+single catalog snapshot. The full catalog and active selection share UID
+and board checks. An inactive contract cannot reuse a MOEX instrument ID,
+and a UID must be unique across venues. Each MOEX UID must be valid for
+broker lookup, including in a previous catalog. A malformed API flag on
+a MOEX derivative fails discovery. An omitted flag grants no access.
+The selection includes API-enabled MOEX listings from
 `firstTradeDate` up to but excluding the earlier of `lastTradeDate` and
 `expirationDate`. An empty selection or invalid active contract fails the
 request. The provider does not establish session status or account access.
