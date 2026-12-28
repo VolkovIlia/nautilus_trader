@@ -303,7 +303,7 @@ impl Snapshot {
         ) {
             verify_derivative_inventory(
                 cache,
-                client,
+                (client, account),
                 &positions,
                 cmd.trader_id,
                 cmd.instrument_id,
@@ -822,7 +822,7 @@ pub(super) fn check_trigger_limits(
         [position] => {
             verify_derivative_inventory(
                 cache,
-                client,
+                (client, account),
                 &positions,
                 order.trader_id(),
                 instrument,
@@ -892,7 +892,7 @@ pub(super) fn protective_opening(
     );
     verify_derivative_inventory(
         cache,
-        client,
+        (client, account),
         &positions,
         order.trader_id(),
         order.instrument_id(),
@@ -2681,6 +2681,7 @@ mod tests {
         #[case] exit_side: OrderSide,
         #[case] side: OrderSide,
         #[values(false, true)] foreign_entry: bool,
+        #[values(false, true)] foreign_account: bool,
     ) {
         use crate::class_execution::tests::{replay_future, replay_option};
 
@@ -2704,7 +2705,11 @@ mod tests {
             &mut cache,
             &instrument,
             opening_client,
-            account,
+            if foreign_account {
+                AccountId::from("TBANK_SANDBOX-other")
+            } else {
+                account
+            },
             exit_side,
             1,
         );
@@ -2716,7 +2721,7 @@ mod tests {
             side,
         );
 
-        if foreign_entry {
+        if foreign_entry || foreign_account {
             assert!(Snapshot::capture(&cache, client, account, &cmd).is_err());
             return;
         }
@@ -4767,6 +4772,7 @@ mod tests {
     fn trigger_units_include_existing_position_and_verified_lots(
         #[values(false, true)] option: bool,
         #[values(false, true)] single: bool,
+        #[values(false, true)] foreign_account: bool,
     ) {
         use nautilus_model::enums::TriggerType;
 
@@ -4822,7 +4828,11 @@ mod tests {
             &mut cache.borrow_mut(),
             &instrument,
             client,
-            account,
+            if foreign_account {
+                AccountId::from("TBANK_SANDBOX-other")
+            } else {
+                account
+            },
             OrderSide::Sell,
         );
         let stop = |units: u64| {
@@ -4876,7 +4886,7 @@ mod tests {
         );
         let check = adapter.order_release_check().unwrap();
         let cache = cache.borrow();
-        assert!(check(&cache, &order));
+        assert_eq!(check(&cache, &order), !foreign_account);
         assert!(!check(&cache, &stop(20)));
         assert!(!check(&cache, &stop(1)));
     }
@@ -5132,6 +5142,16 @@ mod tests {
             OrderStatus::Emulated
         );
         owner.try_lock().unwrap().derivative_risk = Some(policy.clone());
+        cache
+            .borrow_mut()
+            .add_client_account(client, AccountId::from("TBANK_SANDBOX-other"));
+        emulator.on_quote_tick(tick);
+        assert!(execution.get_messages().is_empty());
+        assert_eq!(
+            cache.borrow().order(&cmd.client_order_id).unwrap().status(),
+            OrderStatus::Emulated
+        );
+        cache.borrow_mut().add_client_account(client, account);
         emulator.on_quote_tick(tick);
         emulator.on_quote_tick(tick);
         let commands = execution.get_messages();
@@ -5837,6 +5857,15 @@ mod tests {
         let order = cache
             .try_order_owned(&list.order_list.client_order_ids[0])
             .unwrap();
+        let instrument = if family == InstrumentFamily::Option {
+            InstrumentAny::OptionContract(crate::class_execution::tests::replay_option(
+                order.instrument_id(),
+            ))
+        } else {
+            InstrumentAny::FuturesContract(crate::class_execution::tests::replay_future(
+                order.instrument_id(),
+            ))
+        };
         assert!(
             adapter
                 .admission
@@ -5858,6 +5887,21 @@ mod tests {
             }});
             let check = adapter.order_release_check().unwrap();
             assert_eq!(check(&cache, &order), allowed);
+            if allowed {
+                let mut other = Cache::default();
+                other
+                    .add_account(cache.account(&adapter.account).unwrap().cloned())
+                    .unwrap();
+                assert!(check(&other, &order));
+                ioc_position(
+                    &mut other,
+                    &instrument,
+                    ClientId::from("OTHER"),
+                    adapter.account,
+                    OrderSide::Sell,
+                );
+                assert!(!check(&other, &order));
+            }
         }
     }
 

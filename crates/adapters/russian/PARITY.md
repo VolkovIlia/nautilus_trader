@@ -6233,7 +6233,14 @@ above the remaining holding. Canceled remainders release that capacity.
 On trading-enabled derivative sandbox clients, Strategy resolves an
 omitted position ID for an independent reduce-only order through the
 registered NETTING route. The position must belong to this client,
-account, trader and strategy. For targeted independent MOEX futures
+account, trader and strategy. The NETTING ID includes the instrument and strategy but
+omits the account. Use distinct strategy IDs when trading the same
+contract on different accounts in a shared cache. The execution client
+checks the owner of the ID even when the selected account has no position.
+A conflicting account or client registration keeps an emulated order
+local. For clients requiring an owned NETTING target, RiskEngine checks
+the opening client and registered account even for explicit exit targets.
+For targeted independent MOEX futures
 and option exits the standard RiskEngine
 also checks the combined unfilled quantity before submission or amendment.
 A reservation, dispatch and broker acceptance for the same order consume

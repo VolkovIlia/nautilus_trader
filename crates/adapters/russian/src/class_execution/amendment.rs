@@ -91,7 +91,7 @@ impl Snapshot {
             for cmd in commands {
                 verify_derivative_inventory(
                     cache,
-                    client,
+                    (client, account),
                     &positions,
                     cmd.trader_id,
                     cmd.instrument_id,
@@ -863,6 +863,9 @@ mod tests {
         cache.add_order(order, None, Some(client), false).unwrap();
         let commands = std::slice::from_ref(&cmd);
         Snapshot::capture(&cache, client, account, commands).unwrap();
+        cache.add_client_account(client, AccountId::from("TBANK_SANDBOX-other"));
+        assert!(Snapshot::capture(&cache, client, account, commands).is_err());
+        cache.add_client_account(client, account);
         cache.set_strategy_oms_type(cmd.strategy_id, OmsType::Hedging);
         assert!(Snapshot::capture(&cache, client, account, commands).is_err());
     }

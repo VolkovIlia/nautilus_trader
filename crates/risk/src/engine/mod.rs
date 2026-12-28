@@ -49,8 +49,9 @@ use nautilus_execution::{
 use nautilus_model::{
     accounts::{Account, AccountAny},
     enums::{
-        AggregationSource, ContingencyType, InstrumentClass, OrderSide, OrderStatus, OrderType,
-        PositionSide, PriceType, TimeInForce, TradingState, TrailingOffsetType, TriggerType,
+        AggregationSource, ContingencyType, InstrumentClass, OmsType, OrderSide, OrderStatus,
+        OrderType, PositionSide, PriceType, TimeInForce, TradingState, TrailingOffsetType,
+        TriggerType,
     },
     events::{
         OrderDenied, OrderDeniedReason, OrderEventAny, OrderInitialized, OrderModifyDenied,
@@ -3143,16 +3144,15 @@ impl RiskEngine {
             }
 
             let id = order.client_order_id();
+            let required_client = cache
+                .client_id(&id)
+                .or_else(|| cache.client_id_for_venue(&instrument.venue))
+                .copied()
+                .filter(|client| cache.requires_netting_reduction_target(*client));
             let Some(target) = cache.position_id(&id) else {
                 // Untargeted reductions on venues with native reduce-only
                 // support retain the matching engine's execution-time cap.
-                let client = cache
-                    .client_id(&id)
-                    .or_else(|| cache.client_id_for_venue(&instrument.venue));
-                anyhow::ensure!(
-                    !client.is_some_and(|id| cache.requires_netting_reduction_target(*id)),
-                    "missing derivative exit target"
-                );
+                anyhow::ensure!(required_client.is_none(), "missing derivative exit target");
                 continue;
             };
             let position = cache
@@ -3168,6 +3168,21 @@ impl RiskEngine {
                     && !order.is_quote_quantity(),
                 "derivative exit does not reduce its owned position"
             );
+
+            // Explicit targets bypass Strategy's target inference. Recheck the
+            // opening route here, including after a client is re-registered.
+            if let Some(client) = required_client {
+                let strategy = order.strategy_id();
+                anyhow::ensure!(
+                    !strategy.is_external()
+                        && cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting
+                        && *target
+                            == nautilus_common::cache::netting_position_id(instrument, strategy)
+                        && cache.account_id_for_client(&client) == Some(&account)
+                        && cache.client_id(&position.opening_order_id) == Some(&client),
+                    "derivative exit requires the original NETTING route"
+                );
+            }
 
             let available = remaining.entry(*target).or_insert_with(|| {
                 let mut free = position.quantity.raw();

@@ -561,6 +561,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
     mut engine: RiskEngine,
     #[case] side: OrderSide,
     #[case] option: bool,
+    #[values(false, true)] owned_entry: bool,
 ) {
     use nautilus_model::{
         accounts::stubs::margin_account,
@@ -617,6 +618,7 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         Some(1.into()),
         Some(account_id),
     );
+    let client = ClientId::from("TBANK");
     let mut position = Position::new(&instrument, fill.into());
     let mut first = make("A", side, 2, true);
     let next = make("B", side, 2, true);
@@ -627,7 +629,13 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         cache.add_account(account).unwrap();
         for order in [&entry, &first, &next, &small] {
             cache
-                .add_order(order.clone(), Some(target), None, false)
+                .add_order(
+                    order.clone(),
+                    Some(target),
+                    (owned_entry && order.client_order_id() == entry.client_order_id())
+                        .then_some(client),
+                    false,
+                )
                 .unwrap();
         }
         cache.add_position(&position, OmsType::Netting).unwrap();
@@ -644,7 +652,6 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
             RiskCheck::Submit,
         )
     };
-    let client = ClientId::from("TBANK");
     let untargeted = make("UNBOUND", side, 1, true);
     {
         let mut cache = engine.cache.borrow_mut();
@@ -758,4 +765,39 @@ fn moex_derivative_exits_reserve_capacity_until_cancel(
         .unwrap();
     assert!(risk(&engine, &[&next]).is_some());
     assert!(risk(&engine, &[&next, &small]).is_none());
+
+    // An explicit target must still belong to the registered execution route.
+    let routed = make("ROUTED", side, 1, true);
+    {
+        let mut cache = engine.cache.borrow_mut();
+        cache.add_client_account(client, account_id);
+        cache
+            .add_order(routed.clone(), Some(target), Some(client), false)
+            .unwrap();
+    }
+    let admitted = || {
+        engine
+            .check_moex_derivative_exits(account_id, &[&routed], RiskCheck::Submit)
+            .is_ok()
+    };
+    assert_eq!(admitted(), owned_entry);
+    engine
+        .cache
+        .borrow_mut()
+        .add_client_account(client, AccountId::from("OTHER-001"));
+    assert!(!admitted());
+    engine
+        .cache
+        .borrow_mut()
+        .add_client_account(client, account_id);
+    engine
+        .cache
+        .borrow_mut()
+        .set_strategy_oms_type(routed.strategy_id(), OmsType::Hedging);
+    assert!(!admitted());
+    engine
+        .cache
+        .borrow_mut()
+        .set_strategy_oms_type(routed.strategy_id(), OmsType::Netting);
+    assert_eq!(admitted(), owned_entry);
 }

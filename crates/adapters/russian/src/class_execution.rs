@@ -1216,21 +1216,52 @@ fn verify_class_entry(entry: &OrderAny, reports: &[OrderStatusReport]) -> anyhow
 // Broker inventory is account-wide. Even an ordinary purchase can close
 // another strategy's short or add to its long position. Require netting
 // from the first order so the position can later be reduced on this route.
-fn verify_derivative_inventory(
+// A strategy's NETTING ID is shared across accounts. An account-filtered
+// inventory can be empty even when another account already owns this ID.
+fn derivative_netting_target(
     cache: &Cache,
     client: ClientId,
+    account: AccountId,
+    trader: TraderId,
+    instrument: InstrumentId,
+    strategy: StrategyId,
+    order: ClientOrderId,
+) -> anyhow::Result<PositionId> {
+    let target = nautilus_common::cache::netting_position_id(instrument, strategy);
+    anyhow::ensure!(
+        !strategy.is_external()
+            && cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting
+            && cache
+                .account_id_for_client(&client)
+                .is_none_or(|id| *id == account)
+            && cache.client_id(&order).is_none_or(|id| *id == client)
+            && cache.position_id(&order).is_none_or(|id| *id == target)
+            && cache.position_ref(&target).is_none_or(|position| {
+                position.account_id == account
+                    && position.trader_id == trader
+                    && position.strategy_id == strategy
+                    && position.instrument_id == instrument
+                    && (!position.is_open()
+                        || cache.client_id(&position.opening_order_id) == Some(&client))
+            }),
+        "derivative order requires an owned netting route"
+    );
+    Ok(target)
+}
+
+fn verify_derivative_inventory(
+    cache: &Cache,
+    (client, account): (ClientId, AccountId),
     positions: &[PositionRef<'_>],
     trader: TraderId,
     instrument: InstrumentId,
     strategy: StrategyId,
     order: ClientOrderId,
 ) -> anyhow::Result<()> {
-    let target = nautilus_common::cache::netting_position_id(instrument, strategy);
+    let target =
+        derivative_netting_target(cache, client, account, trader, instrument, strategy, order)?;
     anyhow::ensure!(
-        cache.resolve_oms_type(strategy, Some(client)) == OmsType::Netting
-            && !strategy.is_external()
-            && cache.client_id(&order) == Some(&client)
-            && cache.position_id(&order).is_none_or(|id| *id == target)
+        cache.client_id(&order) == Some(&client)
             && positions
                 .iter()
                 .filter(|p| p.is_open())
@@ -1292,7 +1323,7 @@ fn verify_class_reductions(
         {
             verify_derivative_inventory(
                 cache,
-                client,
+                (client, account),
                 &cache.positions(None, Some(&intent.instrument()), None, Some(&account), None),
                 trader,
                 intent.instrument(),
@@ -2681,12 +2712,21 @@ impl ExecutionClient for ClassExecutionClient {
                 || derivative.is_some_and(|window| window.is_none_or(|value| !value.contains(now)))
                 || order.trader_id() != trader
                 || derivative.is_some()
-                    && order.is_reduce_only()
-                    && submission::protective_opening(cache, order, client, account).is_err()
+                    && (derivative_netting_target(
+                        cache,
+                        client,
+                        account,
+                        trader,
+                        order.instrument_id(),
+                        order.strategy_id(),
+                        order.client_order_id(),
+                    )
+                    .is_err()
+                        || order.is_reduce_only()
+                            && submission::protective_opening(cache, order, client, account)
+                                .is_err())
                 || multiple
                     && (!submission::standalone_contract_trigger(cache, order, mode)
-                        || cache.resolve_oms_type(order.strategy_id(), Some(client))
-                            != OmsType::Netting
                         || !order.is_reduce_only()
                             && cache
                                 .positions(
