@@ -381,6 +381,14 @@ struct Entry {
 }
 
 impl Entry {
+    fn is_cash_spot(&self) -> bool {
+        matches!(
+            self.order.family(),
+            Some(InstrumentFamily::Share | InstrumentFamily::Fund)
+        ) || (self.order.family() == Some(InstrumentFamily::Bond)
+            && self.order.production_bond_nominal().is_some())
+    }
+
     fn verify_ioc_payment(&self, total: Option<i128>, payment: i128) -> anyhow::Result<()> {
         if let Some(total) = total {
             let expected = match self.order.side() {
@@ -2982,6 +2990,22 @@ impl OrderJournal {
             return Ok(());
         }
         let entry = self.entries.get(&request).context("unknown spot request")?;
+
+        if self.production_instrument.is_some()
+            && entry.is_cash_spot()
+            && let Some(costs) = matched
+        {
+            anyhow::ensure!(
+                entry.order.matches_listing(verified),
+                "spot listing mismatch"
+            );
+            let obs = entry
+                .latest
+                .as_ref()
+                .context("missing terminal spot observation")?;
+            Self::verify_cost_coverage(entry, obs, costs)?;
+            return self.verify_production_stream(&entry.order, obs, stages);
+        }
         // Compare using the Operations identity only for the proven sandbox
         // alias. The journal keeps the original private ID and timestamp.
         if self.production_instrument.is_none()
@@ -5349,20 +5373,29 @@ impl OrderJournal {
         self.verify_private_inventory_inner(true, Some(recovered))
     }
 
-    // Only the independently repeated active snapshot and the verified
-    // production contract ledger supply a complete execution history.
-    // A stream beginning mid-order may cover a subset of that history.
     fn verify_contract_stream(
         &self,
         order: &PreparedOrder,
         obs: &BrokerOrderObservation,
     ) -> anyhow::Result<()> {
-        crate::reports::verify_execution_prefix(order, obs, &obs.stages)?;
+        self.verify_production_stream(order, obs, &obs.stages)
+    }
+
+    // Only an independently repeated active snapshot, a verified contract
+    // ledger or complete spot executions with matched costs qualify here.
+    // A stream beginning mid-order may cover a subset of that history.
+    fn verify_production_stream(
+        &self,
+        order: &PreparedOrder,
+        obs: &BrokerOrderObservation,
+        stages: &[BrokerFillStage],
+    ) -> anyhow::Result<()> {
+        crate::reports::verify_execution_prefix(order, obs, stages)?;
         crate::reports::verify_execution_prefix_extension(
             &self
                 .stages(obs.request_id)
-                .context("missing retained derivative stages")?,
-            &obs.stages,
+                .context("missing retained production stages")?,
+            stages,
         )?;
 
         if let Some(state) = self.private_state(&obs.venue_order_id) {
@@ -5372,13 +5405,12 @@ impl OrderJournal {
                     && state.created_at.is_none_or(|at| Some(at) == obs.order_date)
                     && (!state.status.is_terminal()
                         || (state.status == obs.status && state.executed == obs.lots_executed)),
-                "private derivative state differs from broker recovery"
+                "private production state differs from broker recovery"
             );
         }
 
         if self.private_order_trades.contains_key(&obs.venue_order_id) {
-            let stages: HashMap<_, _> = obs
-                .stages
+            let stages: HashMap<_, _> = stages
                 .iter()
                 .map(|stage| (&stage.trade_id, stage))
                 .collect();
@@ -5387,10 +5419,10 @@ impl OrderJournal {
                 trade.check_order(uid, order)?;
                 let stage = stages
                     .get(&trade.fact.trade_id)
-                    .context("recovered derivative omits a private execution")?;
+                    .context("recovered production omits a private execution")?;
                 anyhow::ensure!(
                     trade.fact.matches_stage(order, stage)?,
-                    "private derivative trade differs from broker recovery"
+                    "private production trade differs from broker recovery"
                 );
             }
         }
@@ -5445,6 +5477,17 @@ impl OrderJournal {
                     "invalid retained contract ledger"
                 );
                 self.verify_contract_stream(&entry.order, obs)?;
+                continue;
+            }
+
+            if self.production_instrument.is_some()
+                && entry.is_cash_spot()
+                && let Some(costs) = &entry.costs
+                && self.private_order_trades.contains_key(&obs.venue_order_id)
+            {
+                Self::verify_cost_coverage(entry, obs, costs)?;
+                let stages = self.stages(*id).context("missing retained spot stages")?;
+                self.verify_production_stream(&entry.order, obs, &stages)?;
                 continue;
             }
 

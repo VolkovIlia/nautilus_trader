@@ -7388,6 +7388,13 @@ order stages and uses private trade timestamps for missing stages.
 Incomplete or contradictory evidence stops recovery. Per-trade fees
 remain unknown until terminal cost reconciliation.
 
+When all executions of a terminal production share, fund or bond order
+are already recorded, a private stream that started mid-order may cover
+only the later trades. The client requires matched operation costs for
+the entire order and checks every streamed trade against that history.
+Restart preserves the original private observations and the final fee
+for each execution. A late stream alone cannot supply missing stages.
+
 For a terminal production fund order, an absent operation commission
 does not establish a waiver. If the order reports zero and no separate
 fee debit exists, the client queries the original request with its broker

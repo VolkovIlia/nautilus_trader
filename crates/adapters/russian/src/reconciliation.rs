@@ -845,6 +845,89 @@ fn decode_active_requests(
 mod tests {
     use super::*;
 
+    fn check_late_spot_stream(
+        order: &PreparedOrder,
+        verified: &VerifiedInstrument,
+        observation: &BrokerOrderObservation,
+        costs: &crate::reports::MatchedCosts,
+    ) {
+        use nautilus_model::reports::FillCommission;
+
+        use crate::{
+            private_stream::{PrivateTrade, PrivateTradeBatch},
+            recovery::tests::{working_account, working_journal},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.journal");
+        let mut journal = working_journal(&path, true);
+        let id = order.request_id();
+        journal.admit_submit(order.clone()).unwrap();
+        journal.observe(observation.clone()).unwrap();
+        let stages = journal.complete_execution_prefix(id).unwrap();
+        assert_eq!(stages.len(), 2);
+        let last = &stages[1];
+        journal
+            .observe_private(PrivateTradeBatch {
+                session: UUID4::new(),
+                ordinal: 1,
+                stream_id: "late".into(),
+                account: order.account().into(),
+                venue_order_id: observation.venue_order_id.clone(),
+                instrument_uid: order.uid().into(),
+                side: order.side(),
+                created_at: 1_500_000.into(),
+                received_at: 1_600_000.into(),
+                trades: vec![PrivateTrade {
+                    trade_id: last.trade_id.clone(),
+                    quantity: order.native_units(last.lots).unwrap(),
+                    quote_nanos: 100_000_000_000,
+                    execution_at: last.execution_at,
+                }],
+            })
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(journal.verify_private_inventory().is_err());
+        assert!(
+            journal
+                .verify_private_spot_stages(id, &stages, verified, None)
+                .is_err()
+        );
+        let mut changed = costs.clone();
+        changed.costs[0].stage.price.amount_nanos += 1;
+        assert!(
+            journal
+                .verify_private_spot_stages(id, &stages, verified, Some(&changed))
+                .is_err()
+        );
+        assert!(
+            journal
+                .verify_private_spot_stages(id, &stages[1..], verified, Some(costs))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        journal
+            .verify_private_spot_stages(id, &stages, verified, Some(costs))
+            .unwrap();
+        journal.retain_costs(id, costs.clone()).unwrap();
+        drop(journal);
+
+        let journal =
+            OrderJournal::reopen_scoped(&path, "account", Some(order.instrument())).unwrap();
+        journal.verify_private_inventory().unwrap();
+        journal.verify_private_recovery_inventory().unwrap();
+        assert_eq!(journal.private_trades_for(id).unwrap().len(), 1);
+        let facts = journal
+            .spot_execution_facts(working_account(true), id, verified)
+            .unwrap();
+        assert_eq!(facts.len(), 2);
+        assert!(
+            facts
+                .iter()
+                .all(|fact| fact.commission == FillCommission::Final("0.50 RUB".parse().unwrap()))
+        );
+    }
+
     #[rstest::rstest]
     #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", false, false, false)]
     #[case("EXECUTION_REPORT_STATUS_PARTIALLYFILL", true, false, false)]
@@ -1061,6 +1144,7 @@ mod tests {
             } else {
                 assert!(costs.bond_cash.is_none());
             }
+            check_late_spot_stream(&order, &verified, observation, &costs);
             journal.retain_costs(id, costs).unwrap();
             drop(journal);
             let restored =

@@ -15327,6 +15327,85 @@ def test_offline_journal_terminal_trade_identity(
             journal.read_order_status_reports()
 
 
+@pytest.mark.parametrize("filled", [False, True])
+def test_offline_journal_late_production_trades(tmp_path: Path, filled: bool) -> None:
+    """
+    Recover both final commissions when the stream started after the first trade.
+    """
+    path = tmp_path / "settled.jsonl"
+    saved, equity, order, partial = _partial_execution_records(path, market=False)
+    if not filled:
+        order["lots"] = 3
+        partial["lots_requested"] = 3
+
+    header = {"version": 2, "environment": f"production:{equity.id}", "account": "demo"}
+    deposit = 5_000_000_000_000
+
+    baseline = {
+        "account": "demo",
+        "opened_at": 1,
+        "as_of": 10,
+        "cash_nanos": deposit,
+        "positions": {},
+        "executions": [],
+        "orders": {},
+        "transfers": [{"operation_id": "deposit", "at": 2, "amount_nanos": deposit}],
+    }
+
+    batch = _private_trade_batch(order, "venue", "two")
+    first = partial["stages"][0]
+    second = first | {"trade_id": "two"}
+    terminal = partial | {
+        "status": "EXECUTION_REPORT_STATUS_FILL" if filled else "EXECUTION_REPORT_STATUS_CANCELLED",
+        "lots_executed": 2,
+        "actual_commission": {"currency": "RUB", "amount_nanos": 1_000_000_000},
+        "stages": [second],
+        "observed_at": 105,
+    }
+
+    matched = {
+        "operation_id": "venue",
+        "costs": [
+            {"stage": stage, "commission": {"currency": "RUB", "amount_nanos": 500_000_000}}
+            for stage in [first, second]
+        ],
+    }
+
+    records = [
+        {"Header": header},
+        {"RestSpotBaseline": baseline},
+        {"Submit": order},
+        {"Observe": partial},
+        {"PrivateTrades": batch},
+        {"Observe": terminal},
+    ]
+
+    with path.open("wb") as stream:
+        for record in records:
+            stream.write(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+
+    with pytest.raises(RuntimeError, match="private trades lack matched costs"):
+        TBankOrderJournal(path, "demo", production_instrument=equity.id).read_fill_reports()
+
+    costs = {"Costs": {"request_id": order["request_id"], "matched": matched}}
+    with path.open("ab") as stream:
+        stream.write(json.dumps(costs, separators=(",", ":")).encode() + b"\n")
+
+    before = path.read_bytes()
+    provider = TBankInstrumentProvider.from_snapshot_json(saved)
+
+    for _ in range(2):
+        journal = TBankOrderJournal(path, "demo", production_instrument=equity.id)
+        reports = journal.read_fill_reports()
+        facts = journal.read_execution_facts(provider, equity.id)
+        for rows in (reports, facts):
+            assert sorted((str(row.trade_id), str(row.commission)) for row in rows) == [
+                ("one", "0.50 RUB"),
+                ("two", "0.50 RUB"),
+            ]
+        assert path.read_bytes() == before
+
+
 def test_offline_journal_waits_for_status_after_private_trade(tmp_path: Path) -> None:
     """
     Refuse stale open reports until the broker confirms the privately observed fill.
