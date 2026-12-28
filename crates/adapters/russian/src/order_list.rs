@@ -339,11 +339,15 @@ pub(crate) fn undispatched_members(
             anyhow::ensure!(
                 missing.is_empty()
                     && member.client_order_id() == id
-                    && member.side() == order.order_side()
+                    && if event.instrument_id == order.instrument_id() {
+                        member.side() == order.order_side()
+                    } else {
+                        journal.dispatched_mixed_member(list, order.client_order_id(), id)?
+                    }
                     && Some(list) == order.order_list_id()
                     && event.trader_id == order.trader_id()
                     && event.strategy_id == order.strategy_id()
-                    && event.instrument_id == order.instrument_id()
+                    && event.instrument_id == member.instrument()
                     && event.causation_id == Some(init)
                     && journal.request_for_client(id).is_some(),
                 "inconsistent retained list dispatch sequence"
@@ -436,7 +440,7 @@ pub(crate) fn list_commands(
         environment == Environment::Sandbox,
         "expected sandbox order list"
     );
-    checked_commands(cache, client, trader, instrument, cmd)
+    checked_commands(cache, client, trader, instrument, cmd, false)
 }
 
 pub(crate) fn cash_commands(
@@ -447,7 +451,14 @@ pub(crate) fn cash_commands(
     cmd: &SubmitOrderList,
 ) -> anyhow::Result<Vec<SubmitOrder>> {
     owner.verify_cash_list_scope(cmd.instrument_id, cmd.strategy_id, cmd.order_list.len())?;
-    checked_commands(cache, client, trader, cmd.instrument_id, cmd)
+    checked_commands(
+        cache,
+        client,
+        trader,
+        cmd.instrument_id,
+        cmd,
+        owner.environment() == Environment::Sandbox,
+    )
 }
 
 fn checked_commands(
@@ -456,6 +467,7 @@ fn checked_commands(
     trader: TraderId,
     instrument: InstrumentId,
     cmd: &SubmitOrderList,
+    allow_mixed: bool,
 ) -> anyhow::Result<Vec<SubmitOrder>> {
     let list = &cmd.order_list;
     list.validate()?;
@@ -468,6 +480,10 @@ fn checked_commands(
             && cmd.params.is_none()
             && cmd.exec_algorithm_id.is_none()
             && list.len() == cmd.order_inits.len()
+            && cmd
+                .order_inits
+                .first()
+                .is_some_and(|init| init.instrument_id == instrument)
             && list.ts_init == cmd.ts_init
             && list.strategy_id == cmd.strategy_id
             && list.instrument_id == cmd.instrument_id
@@ -477,23 +493,32 @@ fn checked_commands(
             && stored.client_order_ids == list.client_order_ids,
         "unsupported or mismatched order list"
     );
+    let mixed = cmd
+        .order_inits
+        .iter()
+        .any(|init| init.instrument_id != instrument);
+    let mut seen = std::collections::HashSet::new();
     let mut commands = Vec::with_capacity(list.len());
 
     for (id, init) in list.client_order_ids.iter().zip(&cmd.order_inits) {
         anyhow::ensure!(
             init.client_order_id == *id
-                && init.instrument_id == cmd.instrument_id
+                && init.instrument_id.venue == instrument.venue
                 && init.trader_id == cmd.trader_id
                 && init.strategy_id == cmd.strategy_id
                 && init.order_list_id == Some(list.id)
-                && init.order_side == cmd.order_inits[0].order_side,
+                && if mixed {
+                    allow_mixed && seen.insert(init.instrument_id)
+                } else {
+                    init.order_side == cmd.order_inits[0].order_side
+                },
             "order list leg identity or direction conflict"
         );
         let mut leg = SubmitOrder::new(
             cmd.trader_id,
             Some(client),
             cmd.strategy_id,
-            cmd.instrument_id,
+            init.instrument_id,
             *id,
             init.clone(),
             None,
@@ -935,19 +960,30 @@ pub(crate) mod tests {
         instrument: InstrumentId,
         side: OrderSide,
     ) -> (Cache, SubmitOrderList) {
+        cash_members(client, [(instrument, side); 2])
+    }
+
+    pub(crate) fn cash_members(
+        client: ClientId,
+        members: [(InstrumentId, OrderSide); 2],
+    ) -> (Cache, SubmitOrderList) {
         let mut cache = Cache::default();
-        let orders = ["first", "second"].map(|id| {
-            OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(TraderId::from("TRADER-001"))
-                .client_order_id(ClientOrderId::from(id))
-                .instrument_id(instrument)
-                .order_list_id(OrderListId::from("PAIR"))
-                .side(side)
-                .time_in_force(TimeInForce::Day)
-                .quantity(Quantity::from(20))
-                .price(Price::from("100.25"))
-                .build()
-        });
+        let orders = ["first", "second"]
+            .into_iter()
+            .zip(members)
+            .map(|(id, (instrument, side))| {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(TraderId::from("TRADER-001"))
+                    .client_order_id(ClientOrderId::from(id))
+                    .instrument_id(instrument)
+                    .order_list_id(OrderListId::from("PAIR"))
+                    .side(side)
+                    .time_in_force(TimeInForce::Day)
+                    .quantity(Quantity::from(20))
+                    .price(Price::from("100.25"))
+                    .build()
+            })
+            .collect::<Vec<_>>();
         let trader = orders[0].trader_id();
         let cmd = SubmitOrderList::new(
             trader,

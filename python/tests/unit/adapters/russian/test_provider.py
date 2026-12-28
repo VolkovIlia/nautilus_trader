@@ -10177,6 +10177,114 @@ def test_cash_mixed_list_uses_each_fee_schedule(fund_first: bool, balance: int) 
         engine.dispose()
 
 
+@pytest.mark.parametrize("sell_first", [False, True])
+@pytest.mark.parametrize(
+    ("owns_fund", "balance", "approved"),
+    [(False, "2000", False), (True, "1911.09", False), (True, "1911.10", True)],
+)
+def test_mixed_cash_list_uses_owned_fund_and_free_rubles(
+    sell_first: bool,
+    owns_fund: bool,
+    balance: str,
+    approved: bool,
+) -> None:
+    """
+    After a 1,000.10 RUB entry, reserve 900 RUB for shares and 11 RUB for the fund sale.
+    """
+    share, fund = _cash_equity("share"), _cash_equity("fund")
+    pair = (fund, share) if sell_first else (share, fund)
+
+    class Rotation(Strategy):
+        def on_start(self) -> None:
+            self.subscribe_quotes(share.id)
+
+        def on_quote(self, quote: QuoteTick) -> None:
+            # Once both legs are open, the remaining 11 RUB still cover the sale fee.
+            if quote.ts_init == 300 or (quote.ts_init == 600 and approved):
+                entry = quote.ts_init == 300
+                self.submit_order(
+                    self.order_factory.limit(
+                        instrument_id=fund.id if entry and owns_fund else share.id,
+                        order_side=OrderSide.BUY,
+                        quantity=Quantity.from_int(10),
+                        price=Price.from_str("100.01" if entry else "1.00"),
+                        time_in_force=TimeInForce.DAY,
+                    ),
+                )
+                return
+
+            if quote.ts_init != 500:
+                return
+
+            list_id = self.order_factory.generate_order_list_id()
+            trader = self.trader_id
+            assert trader is not None
+            self.submit_order_list(
+                [
+                    LimitOrder(
+                        trader_id=trader,
+                        strategy_id=self.strategy_id,
+                        instrument_id=contract.id,
+                        client_order_id=self.order_factory.generate_client_order_id(),
+                        order_side=OrderSide.BUY if contract.id == share.id else OrderSide.SELL,
+                        quantity=Quantity.from_int(10),
+                        price=Price.from_str("90.00" if contract.id == share.id else "110.00"),
+                        time_in_force=TimeInForce.DAY,
+                        post_only=False,
+                        reduce_only=False,
+                        quote_quantity=False,
+                        init_id=UUID4(),
+                        ts_init=self.clock.timestamp_ns(),
+                        order_list_id=list_id,
+                    )
+                    for contract in pair
+                ],
+            )
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True))
+    rub = Currency.from_str("RUB")
+    try:
+        engine.add_venue(
+            venue=share.id.venue,
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.CASH,
+            base_currency=rub,
+            starting_balances=[Money.from_str(f"{balance} RUB")],
+            fee_model=MakerTakerFeeModel(
+                maker_rate=Decimal(0),
+                taker_rate=Decimal(0),
+                overrides={fund.id: (Decimal("0.01"), Decimal(0))},
+                exact_commission=True,
+            ),
+        )
+
+        for item in pair:
+            engine.add_instrument(item)
+        engine.add_strategy(Rotation(StrategyConfig()))
+        size = Quantity.from_int(100)
+        bid = Price.from_str("100.00")
+        ask = Price.from_str("100.01")
+        engine.add_data(
+            [
+                QuoteTick(item.id, bid, ask, size, size, ts, ts)
+                for ts in (200, 300, 400, 500, 600)
+                for item in pair
+            ],
+        )
+        engine.run()
+        expected = OrderStatus.ACCEPTED if approved else OrderStatus.DENIED
+        orders = engine.cache.orders()
+        singles = {o.ts_init: o.status for o in orders if o.order_list_id is None}
+        assert singles[300] == OrderStatus.FILLED
+        if approved:
+            assert singles[600] == OrderStatus.DENIED
+        assert [o.status for o in orders if o.order_list_id is not None] == [expected] * 2
+        account = engine.cache.account_for_venue(share.id.venue)
+        assert account.balance_locked(rub).as_decimal() == (900 if approved else 0)
+    finally:
+        engine.dispose()
+
+
 class _ImmediateCashLimit(Strategy):
     instrument_id: InstrumentId
     tif: TimeInForce

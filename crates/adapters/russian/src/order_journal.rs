@@ -962,6 +962,8 @@ impl QueueReceipt {
 // Keep the full admission until every member has an intent. After the
 // first intent, the retained head also proves the undelivered suffix.
 struct AdmittedList {
+    head: InstrumentId,
+    mixed: bool,
     ids: Vec<ClientOrderId>,
     dispatched: usize,
 }
@@ -1068,23 +1070,45 @@ impl JournalWriter {
             !self.lists.contains_key(&list) && !self.requests.contains(&command),
             "duplicate list admission"
         );
+        let mixed = members.iter().any(|row| row.instrument != first.instrument);
+        let mut instruments = HashSet::new();
+        let mut uids = HashSet::new();
+        let mut positions = HashSet::new();
         let mut ids = HashSet::new();
         let mut events = HashSet::from([command]);
 
         for row in members {
             self.check_receipt(row)?;
             let direct = row.direct.context("missing list member terms")?;
+            if mixed {
+                let listing = row.listing.as_ref().context("missing mixed listing")?;
+                anyhow::ensure!(
+                    !self.production
+                        && matches!(
+                            direct.family,
+                            InstrumentFamily::Share | InstrumentFamily::Fund
+                        )
+                        && row.instrument.venue == first.instrument.venue
+                        && instruments.insert(row.instrument)
+                        && uids.insert(&listing.mapping.uid)
+                        && positions.insert(listing.details.position_uid()),
+                    "invalid mixed sandbox equity list"
+                );
+            } else {
+                anyhow::ensure!(
+                    row.listing == first.listing
+                        && direct.family == terms.family
+                        && direct.side == terms.side,
+                    "inconsistent admitted list member"
+                );
+            }
             anyhow::ensure!(
                 row.list == Some(list)
                     && row.client == first.client
                     && row.trader == first.trader
                     && row.strategy == first.strategy
-                    && row.instrument == first.instrument
-                    && row.listing == first.listing
                     && row.delivery.is_none()
                     && row.lot_size.is_none()
-                    && direct.family == terms.family
-                    && direct.side == terms.side
                     && direct.instruction == OrderInstruction::LimitDay
                     && direct.position.is_none()
                     && !direct.reduce_only
@@ -1291,6 +1315,10 @@ impl JournalWriter {
                 self.lists.insert(
                     list,
                     AdmittedList {
+                        head: members[0].instrument,
+                        mixed: members
+                            .iter()
+                            .any(|row| row.instrument != members[0].instrument),
                         ids: members.iter().map(|row| row.id).collect(),
                         dispatched: 0,
                     },
@@ -1386,6 +1414,16 @@ impl AdmissionWriter {
         commands: &[SubmitOrder],
         item: &VerifiedInstrument,
     ) -> anyhow::Result<()> {
+        self.retain_list_with_inventory(cache, client, commands, std::slice::from_ref(item))
+    }
+
+    fn retain_list_with_inventory(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        commands: &[SubmitOrder],
+        items: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
         let command = commands
             .first()
             .and_then(|cmd| cmd.causation_id)
@@ -1396,11 +1434,12 @@ impl AdmissionWriter {
             .context("missing list identity")?;
         let stored = cache.try_order_list(&list)?;
         anyhow::ensure!(
-            stored
-                .client_order_ids
-                .iter()
-                .copied()
-                .eq(commands.iter().map(|cmd| cmd.client_order_id)),
+            stored.instrument_id == commands[0].instrument_id
+                && stored
+                    .client_order_ids
+                    .iter()
+                    .copied()
+                    .eq(commands.iter().map(|cmd| cmd.client_order_id)),
             "admission differs from cached list"
         );
         let mut members = Vec::with_capacity(commands.len());
@@ -1411,6 +1450,10 @@ impl AdmissionWriter {
                 "mixed list command identities"
             );
             crate::order_list::check_leg(cache, client, cmd)?;
+            let item = items
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == cmd.instrument_id)
+                .context("list member outside verified inventory")?;
             let mut receipt = QueueReceipt::new(client, cmd);
             receipt.listing = Some(Box::new(AdmissionListing::capture(item)));
             receipt.direct = Some(DirectOrder {
@@ -8650,6 +8693,18 @@ impl OrderJournal {
         AdmissionWriter(Arc::downgrade(&self.writer))
     }
 
+    pub(crate) fn retain_cash_list(
+        &self,
+        cache: &Cache,
+        client: ClientId,
+        commands: &[SubmitOrder],
+        items: &[VerifiedInstrument],
+    ) -> anyhow::Result<()> {
+        self.require_consistent_executions()?;
+        self.admission_writer()
+            .retain_list_with_inventory(cache, client, commands, items)
+    }
+
     pub(crate) fn retain_list_admission(
         &self,
         cache: &Cache,
@@ -8817,6 +8872,53 @@ impl OrderJournal {
         Ok(pending)
     }
 
+    pub(crate) fn confirms_mixed_list_member(
+        &self,
+        head: &OrderAny,
+        member: &OrderAny,
+    ) -> anyhow::Result<bool> {
+        let list = head
+            .order_list_id()
+            .context("missing native list identity")?;
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        let Some(group) = writer.lists.get(&list) else {
+            return Ok(false);
+        };
+        let id = member.client_order_id();
+        Ok(group.mixed
+            && group.ids.first() == Some(&head.client_order_id())
+            && group.head == head.instrument_id()
+            && group.ids[group.dispatched..].contains(&id)
+            && writer.queued.get(&id).is_some_and(|row| {
+                row.list == Some(list)
+                    && row.instrument == member.instrument_id()
+                    && row.init == member.init_id()
+                    && row
+                        .direct
+                        .is_some_and(|direct| direct.side == member.order_side())
+            }))
+    }
+
+    pub(crate) fn dispatched_mixed_member(
+        &self,
+        list: OrderListId,
+        head: ClientOrderId,
+        member: ClientOrderId,
+    ) -> anyhow::Result<bool> {
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("journal writer unavailable"))?;
+        Ok(writer.lists.get(&list).is_some_and(|group| {
+            group.mixed
+                && group.ids.first() == Some(&head)
+                && group.ids[..group.dispatched].contains(&member)
+        }))
+    }
+
     pub(crate) fn has_pending_list_members(&self) -> anyhow::Result<bool> {
         let writer = self
             .writer
@@ -8857,7 +8959,7 @@ impl OrderJournal {
             if let Some(stored) = cache.order_list(&id) {
                 anyhow::ensure!(
                     stored.client_order_ids == group.ids
-                        && stored.instrument_id == first.instrument
+                        && stored.instrument_id == group.head
                         && stored.strategy_id == first.strategy,
                     "cached list differs from retained admission"
                 );

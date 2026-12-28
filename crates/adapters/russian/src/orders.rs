@@ -601,6 +601,10 @@ pub(crate) struct ListingDetails {
 }
 
 impl ListingDetails {
+    pub(crate) fn position_uid(&self) -> &str {
+        &self.position_uid
+    }
+
     pub(crate) fn capture(item: &VerifiedInstrument) -> Self {
         Self {
             position_uid: item.manifest.position_uid.clone(),

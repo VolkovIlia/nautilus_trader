@@ -4212,19 +4212,26 @@ struct AccountRisk<'a> {
 }
 
 impl AccountRisk<'_> {
+    fn independent_moex_sale(&self, order: &OrderAny) -> bool {
+        !self.allow_borrowing
+            && matches!(self.account, AccountAny::Cash(_))
+            && order.is_sell()
+            && order.instrument_id().venue.as_str() == "MOEX"
+            && order.order_list_id().is_some()
+            && order.contingency_type().is_none()
+            && order.parent_order_id().is_none()
+    }
+
     // Cash accounts lock principal once an order opens. Reserve the fee on
     // the remaining quantity separately until a fill or cancellation arrives.
     fn open_cash_fees(&self) -> anyhow::Result<Vec<Money>> {
         let mut fees = Vec::new();
         let cache = self.engine.cache.borrow();
 
-        for open in cache.orders_open(
-            None,
-            None,
-            None,
-            Some(&self.account.id()),
-            Some(OrderSide::Buy),
-        ) {
+        for open in cache.orders_open(None, None, None, Some(&self.account.id()), None) {
+            if !open.is_buy() && !self.independent_moex_sale(&open) {
+                continue;
+            }
             let id = open.instrument_id();
             let Some(model) = self.engine.cash_fees.get(&id.venue) else {
                 continue;
@@ -5020,6 +5027,48 @@ impl AccountRisk<'_> {
         true
     }
 
+    // A cash list must be fundable before any sale executes. Pending exits
+    // and earlier legs already consume the available position and rubles.
+    fn check_list_sale(&mut self, order: &OrderAny, quantity: Quantity, price: Price) -> bool {
+        if quantity.raw()
+            > self
+                .long_capacity
+                .available
+                .saturating_sub(self.cum_sell_qty_raw)
+        {
+            self.check.reject(
+                self.engine,
+                order,
+                &OrderDeniedReason::ValidationFailed {
+                    detail: format!(
+                        "insufficient unreserved units of {} for cash list sale",
+                        order.instrument_id()
+                    ),
+                }
+                .to_string(),
+            );
+            return false;
+        }
+        let Some(model) = self.engine.cash_fees.get(&self.instrument.id().venue) else {
+            return true;
+        };
+
+        match model.estimate_commission(order, quantity, price, self.instrument) {
+            Ok(fee) => !fee.is_positive() || self.check_balance_funding(order, fee, -fee, true),
+            Err(e) => {
+                self.check.reject(
+                    self.engine,
+                    order,
+                    &OrderDeniedReason::NotionalCalculationFailed {
+                        detail: e.to_string(),
+                    }
+                    .to_string(),
+                );
+                false
+            }
+        }
+    }
+
     fn check_balance(
         &mut self,
         order: &OrderAny,
@@ -5036,6 +5085,13 @@ impl AccountRisk<'_> {
             log::debug!("Balance impact: {impact}");
         }
 
+        if matches!(self.check, RiskCheck::Submit)
+            && matches!(self.instrument, InstrumentAny::Equity(_))
+            && self.independent_moex_sale(order)
+            && !self.check_list_sale(order, quantity, price)
+        {
+            return false;
+        }
         let reducing = self.reserve_position(order, quantity, reserved_quantity);
         let cash_disposal = self.is_cash_disposal(order, price);
         if reducing && !cash_disposal {

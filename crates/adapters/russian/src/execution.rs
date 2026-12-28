@@ -518,6 +518,17 @@ impl CashListBudget {
         let available = order
             .spot_holding(observation)?
             .map_or(0, |row| row.unblocked);
+
+        for next in &self.tail {
+            if next.instrument() != order.instrument() && next.side() == OrderSide::Sell {
+                let units = next.native_units(next.lots())?;
+                anyhow::ensure!(
+                    next.spot_holding(observation)?
+                        .is_some_and(|row| row.unblocked >= units),
+                    "cash list exceeds unblocked securities"
+                );
+            }
+        }
         self.verify(free, available)
     }
 }
@@ -2412,7 +2423,7 @@ impl SandboxOrderClient {
     pub(crate) async fn prepare_cash_limits(
         &self,
         remaining: &[Arc<SubmitOrder>],
-        reference: &crate::provider::VerifiedInstrument,
+        instruments: &[crate::provider::VerifiedInstrument],
         book: &TermsBook,
         max_age_ns: u64,
         working: &HashSet<String>,
@@ -2420,6 +2431,17 @@ impl SandboxOrderClient {
         use crate::risk::OrderFunding;
 
         let first = remaining.first().context("missing cash list head")?;
+        let reference_for = |id| {
+            instruments
+                .iter()
+                .find(|item| item.manifest.mapping.instrument == id)
+                .context("cash list member outside verified inventory")
+        };
+        let reference = reference_for(first.instrument_id)?;
+        let mixed = remaining
+            .iter()
+            .any(|leg| leg.instrument_id != first.instrument_id);
+        let mut seen = HashSet::new();
         let list = first
             .order_init
             .order_list_id
@@ -2427,6 +2449,7 @@ impl SandboxOrderClient {
         anyhow::ensure!(
             self.journal.rest_spot_baseline().is_some()
                 && remaining.len() + working.len() <= crate::automatic_recovery::MAX_PENDING_ORDERS
+                && (!mixed || self.environment() == Environment::Sandbox)
                 && matches!(
                     reference.manifest.family,
                     crate::provider::InstrumentFamily::Share
@@ -2458,8 +2481,8 @@ impl SandboxOrderClient {
             budget.include(estimate.commission, 0)?;
         }
 
-        // Refresh once for the remaining limits on this instrument. The next
-        // dispatch obtains a new reference after the previous reservation.
+        // Refresh each distinct listing before reserving the remaining orders.
+        // On the next dispatch the previous reservation must already be visible.
         let verified = self
             .cash_admission_reference(first, CashReference::Retained(reference), book, working)
             .await?;
@@ -2469,7 +2492,12 @@ impl SandboxOrderClient {
             let mut wire = leg.as_ref().clone();
             anyhow::ensure!(
                 wire.order_init.order_list_id.take() == Some(list)
-                    && wire.order_init.order_side == first.order_init.order_side
+                    && if mixed {
+                        seen.insert(wire.instrument_id)
+                            && wire.instrument_id.venue == first.instrument_id.venue
+                    } else {
+                        wire.order_init.order_side == first.order_init.order_side
+                    }
                     && wire.strategy_id == first.strategy_id
                     && self
                         .journal
@@ -2478,10 +2506,20 @@ impl SandboxOrderClient {
                     && self.journal.proves_not_dispatched(wire.command_id),
                 "cash list changed before preparation"
             );
+            let refreshed;
+            let item = if leg.instrument_id == first.instrument_id {
+                &verified
+            } else {
+                let retained = reference_for(leg.instrument_id)?;
+                refreshed = self
+                    .cash_admission_reference(leg, CashReference::Retained(retained), book, working)
+                    .await?;
+                &refreshed
+            };
             let order = self.cash_order_from_reference(
                 &wire,
                 wire.ts_init,
-                &verified,
+                item,
                 book,
                 max_age_ns,
                 working,
@@ -2490,6 +2528,11 @@ impl SandboxOrderClient {
                 order.instruction() == crate::orders::OrderInstruction::LimitDay,
                 "cash list requires DAY limits"
             );
+
+            if mixed {
+                self.verify_cash_session(&item.manifest.mapping, &order, true)
+                    .await?;
+            }
             let (_, estimate) = tokio::try_join!(
                 crate::risk::check_own_lots(&self.client, &order, Currency::RUB()),
                 self.client
@@ -2504,13 +2547,19 @@ impl SandboxOrderClient {
             match order.side() {
                 OrderSide::Buy => budget.include(estimate.estimated_cash_movement, 0)?,
                 OrderSide::Sell => {
-                    budget.include(estimate.commission, order.native_units(order.lots())?)?;
+                    // A distinct sale is checked against its own holding in verify_inventory.
+                    let units = if order.instrument() == first.instrument_id {
+                        order.native_units(order.lots())?
+                    } else {
+                        0
+                    };
+                    budget.include(estimate.commission, units)?;
                 }
             }
 
             if head.is_none() {
                 head = Some(order);
-            } else if self.environment() == Environment::Production {
+            } else if mixed || self.environment() == Environment::Production {
                 budget.tail.push(order);
             }
         }
@@ -6870,6 +6919,71 @@ pub(crate) mod tests {
             cut.inventory.holdings.clear();
             assert!(check(&before, &cut, &estimates, limits).is_err());
         }
+    }
+
+    #[rstest::rstest]
+    fn mixed_cash_list_requires_separate_title_and_shared_fees() {
+        use rust_decimal::Decimal;
+
+        use crate::{
+            accounts::Holding,
+            orders::tests::{fixture, prepared},
+        };
+
+        let head = prepared();
+        let (mut fund, mut terms) = fixture();
+        terms.instrument = InstrumentId::from("SECOND.MOEX");
+        fund.manifest.mapping.instrument = terms.instrument;
+        fund.manifest.mapping.uid = "fund".into();
+        fund.manifest.position_uid = "fund-pos".into();
+        fund.manifest.family = crate::provider::InstrumentFamily::Fund;
+        let sale = PreparedOrder::prepare(
+            "account",
+            UUID4::new(),
+            ClientOrderId::from("sale"),
+            &fund,
+            &terms,
+            OrderSide::Sell,
+            OrderInstruction::LimitDay,
+            Decimal::from(20),
+            Some(Decimal::from(100)),
+            11.into(),
+            5,
+        )
+        .unwrap();
+        let mut budget = CashListBudget::default();
+        budget.include(Money::from("2006 RUB"), 0).unwrap();
+        budget.include(Money::from("1 RUB"), 0).unwrap();
+        budget.tail.push(sale);
+        let (_, mut inventory, _) = crate::production_risk::tests::setup();
+        let free = Money::from("2007 RUB");
+        assert!(budget.verify_inventory(&head, free, &inventory).is_err());
+        inventory.holdings.push(Holding {
+            instrument: terms.instrument,
+            uid: "fund".into(),
+            position_uid: "fund-pos".into(),
+            terms_id: terms.id,
+            unblocked: 19,
+            blocked: 1,
+            quantity: 20,
+        });
+        assert!(budget.verify_inventory(&head, free, &inventory).is_err());
+        let row = inventory.holdings.last_mut().unwrap();
+        row.unblocked = 20;
+        row.blocked = 0;
+        budget.verify_inventory(&head, free, &inventory).unwrap();
+        assert!(
+            budget
+                .verify_inventory(&head, Money::from("2006.99 RUB"), &inventory)
+                .is_err()
+        );
+        inventory
+            .holdings
+            .last_mut()
+            .unwrap()
+            .position_uid
+            .push('2');
+        assert!(budget.verify_inventory(&head, free, &inventory).is_err());
     }
 
     #[rstest::rstest]

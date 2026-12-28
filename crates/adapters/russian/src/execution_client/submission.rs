@@ -193,12 +193,23 @@ impl TBankReconciliationClient {
         }
 
         if list {
-            inner.try_lock()?.journal().retain_list_admission(
-                &*mode.cache.try_borrow()?,
-                self.id,
-                &commands,
-                &instruments[instrument_index],
-            )?;
+            let owner = inner.try_lock()?;
+            let cache = mode.cache.try_borrow()?;
+
+            if commands.iter().any(|leg| {
+                leg.instrument_id != instruments[instrument_index].manifest.mapping.instrument
+            }) {
+                owner
+                    .journal()
+                    .retain_cash_list(&cache, self.id, &commands, &instruments)?;
+            } else {
+                owner.journal().retain_list_admission(
+                    &cache,
+                    self.id,
+                    &commands,
+                    &instruments[instrument_index],
+                )?;
+            }
         }
         let cancel = self.tasks.cancellation_token();
         let commands: Vec<_> = commands.into_iter().map(Arc::new).collect();
@@ -231,7 +242,6 @@ impl TBankReconciliationClient {
             account,
             source_client,
             instruments,
-            instrument_index,
             book,
             max_age,
             pages,
@@ -263,7 +273,6 @@ struct CashBatch {
     account: AccountId,
     source_client: ClientId,
     instruments: Vec<VerifiedInstrument>,
-    instrument_index: usize,
     book: Arc<TermsBook>,
     max_age: u64,
     pages: usize,
@@ -340,11 +349,10 @@ impl CashBatch {
     ) -> anyhow::Result<()> {
         let cmd = &remaining[0];
         let instruments = &self.instruments;
-        let verified = &instruments[self.instrument_index];
-        anyhow::ensure!(
-            verified.manifest.mapping.instrument == cmd.instrument_id,
-            "cash command changed instrument"
-        );
+        let verified = instruments
+            .iter()
+            .find(|item| item.manifest.mapping.instrument == cmd.instrument_id)
+            .context("cash command outside verified inventory")?;
         let book = &self.book;
         let SubmissionSnapshot {
             positions: local_positions,
@@ -393,12 +401,30 @@ impl CashBatch {
                 Ok(())
             };
             check_working(owner)?;
+
+            for leg in &remaining[1..] {
+                if leg.instrument_id != cmd.instrument_id {
+                    let peers = fee_evidence.working_limits(
+                        owner,
+                        self.account,
+                        self.trader,
+                        &prior_orders,
+                        instruments,
+                        WorkingAction::Submit {
+                            instrument: leg.instrument_id,
+                            strategy: leg.strategy_id,
+                            side: leg.order_init.order_side,
+                        },
+                    )?;
+                    anyhow::ensure!(peers == working, "working list inventory changed");
+                }
+            }
             owner.verify_no_stops().await?;
             let mut budget = None;
             let prepare = async {
                 if self.list {
                     let (order, reserve) = owner
-                        .prepare_cash_limits(remaining, verified, book, self.max_age, &working)
+                        .prepare_cash_limits(remaining, instruments, book, self.max_age, &working)
                         .await?;
                     budget = Some(reserve);
                     Ok::<_, anyhow::Error>(order)
@@ -1055,6 +1081,185 @@ mod tests {
                 } else {
                     assert_eq!(order.status(), OrderStatus::Initialized);
                     assert_eq!(order.events_ref().len(), 1);
+                }
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    fn mixed_cash_list_recovers_each_leg_after_restart(
+        #[values(0, 1, 2)] dispatched: usize,
+        #[values(false, true)] events_only: bool,
+        #[values(OrderSide::Buy, OrderSide::Sell)] second_side: OrderSide,
+    ) {
+        use nautilus_model::identifiers::InstrumentId;
+
+        let (first, first_terms) = fixture();
+        let (mut second, mut second_terms) = fixture();
+        second_terms.instrument = InstrumentId::from("SECOND.MOEX");
+        second_terms.id = "second-terms".into();
+        second_terms.money.lot_size = rust_decimal::Decimal::from(5);
+        second.terms_id = second_terms.id.clone();
+        second.manifest.mapping.instrument = second_terms.instrument;
+        second.manifest.mapping.lot_size = 5;
+        second.manifest.mapping.uid = "second-uid".into();
+        second.manifest.position_uid = "second-position".into();
+        second.manifest.ticker = "SECOND".into();
+        second.manifest.family = InstrumentFamily::Fund;
+        let client = ClientId::from("TBANK");
+        let account = recovery::tests::working_account(false);
+        let (mut cache, cmd) = crate::order_list::tests::cash_members(
+            client,
+            [
+                (first_terms.instrument, OrderSide::Buy),
+                (second_terms.instrument, second_side),
+            ],
+        );
+        assert!(
+            crate::order_list::list_commands(
+                &cache,
+                Environment::Sandbox,
+                client,
+                cmd.trader_id,
+                first_terms.instrument,
+                &cmd
+            )
+            .is_err()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cash.jsonl");
+        let mut journal = recovery::tests::working_journal(&path, false);
+        recovery::tests::retain_cash_baseline(&mut journal);
+        drop(journal);
+        let owner = recovery::tests::reopen_with_limits(&path, false, cmd.strategy_id, 3, 3, 60);
+        let legs =
+            crate::order_list::cash_commands(&cache, &owner, client, cmd.trader_id, &cmd).unwrap();
+        let items = vec![first, second];
+        let terms = vec![first_terms, second_terms];
+        let production =
+            recovery::tests::working_journal(&dir.path().join("production.jsonl"), true);
+        assert!(
+            production
+                .retain_cash_list(&cache, client, &legs, &items)
+                .is_err()
+        );
+
+        for conflict in ["uid", "position", "family"] {
+            let mut invalid = items.clone();
+            match conflict {
+                "uid" => invalid[1].manifest.mapping.uid = items[0].manifest.mapping.uid.clone(),
+                "position" => {
+                    invalid[1].manifest.position_uid = items[0].manifest.position_uid.clone();
+                }
+                _ => invalid[1].manifest.family = InstrumentFamily::Bond,
+            }
+            assert!(
+                owner
+                    .journal()
+                    .retain_cash_list(&cache, client, &legs, &invalid)
+                    .is_err()
+            );
+        }
+        owner
+            .journal()
+            .retain_cash_list(&cache, client, &legs, &items)
+            .unwrap();
+        drop(owner);
+        let mut journal = OrderJournal::reopen_scoped(&path, "account", None).unwrap();
+        let legs: Vec<_> = legs.into_iter().map(Arc::new).collect();
+        let mut reports = Vec::new();
+
+        for (index, leg) in legs.iter().take(dispatched).enumerate() {
+            let mut wire = leg.as_ref().clone();
+            wire.order_init.order_list_id = None;
+            let mut order = PreparedOrder::from_command(
+                "account",
+                &wire,
+                &items[index],
+                &terms[index],
+                11.into(),
+                5,
+            )
+            .unwrap();
+            CashAdmission::list_member().submission_event(&mut order, leg, account, 12.into());
+
+            if index == 0 {
+                crate::order_list::retain_tail(&mut order, &legs[1..]);
+            }
+            let obs = BrokerOrderObservation {
+                request_id: leg.command_id,
+                venue_order_id: format!("V{index}"),
+                status: BrokerOrderStatus::New,
+                lots_requested: [2, 4][index],
+                lots_executed: 0,
+                actual_commission: None,
+                stages: vec![],
+                observed_at: 14.into(),
+                order_date: Some(13.into()),
+            };
+            reports.push(crate::reports::order_report(account, &order, &obs).unwrap());
+            journal.admit_submit(order).unwrap();
+            journal.observe(obs).unwrap();
+        }
+        drop(journal);
+
+        if events_only {
+            let original = std::mem::take(&mut cache);
+            for leg in &legs {
+                let order = original.try_order_owned(&leg.client_order_id).unwrap();
+                cache.add_order(order, None, Some(client), true).unwrap();
+            }
+        }
+        let cache = Rc::new(RefCell::new(cache));
+        let mut clock = VirtualClock::new();
+        clock.advance_time(15.into(), true);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(clock));
+        let config = TBankSandboxExecutionConfig {
+            reconciliation: TBankReconciliationConfig {
+                broker_account: "account".into(),
+                token: "test-token".to_owned().into(),
+                journal_path: path.clone(),
+                timeout_secs: 1,
+                max_operation_pages: 1,
+                instruments: items,
+            },
+            terms,
+            max_age_ns: 100,
+        };
+        let owner = recovery::tests::reopen_with_limits(&path, false, cmd.strategy_id, 3, 3, 60);
+        let adapter = TBankReconciliationClient::from_owner(client, &config.reconciliation, owner)
+            .unwrap()
+            .with_sandbox(
+                &config,
+                cmd.trader_id,
+                CacheView::new(cache.clone()),
+                clock.clone(),
+            )
+            .unwrap();
+        let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+        engine.register_client(Box::new(adapter)).unwrap();
+
+        for _ in 0..2 {
+            engine
+                .recover_retained_order_acceptance(client, &reports, &[])
+                .unwrap();
+            engine
+                .recover_retained_order_terminal(client, &reports)
+                .unwrap();
+
+            for (index, leg) in legs.iter().enumerate() {
+                let order = cache
+                    .borrow()
+                    .try_order_owned(&leg.client_order_id)
+                    .unwrap();
+                assert_eq!(order.instrument_id(), leg.instrument_id);
+                assert_eq!(order.order_side(), leg.order_init.order_side);
+                if index < dispatched {
+                    assert_eq!(order.status(), OrderStatus::Accepted);
+                    assert_eq!(order.events_ref().len(), 3);
+                } else {
+                    assert_eq!(order.status(), OrderStatus::Denied);
+                    assert_eq!(order.events_ref().len(), 2);
                 }
             }
         }

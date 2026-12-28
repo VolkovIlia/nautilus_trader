@@ -4783,10 +4783,18 @@ orders are outside this direct mixed replay route.
 Use the standard `Strategy.submit_order_list` API to send independent DAY
 limits in the sandbox. Use the cash client for shares and funds and the
 class client for futures, options, bonds, currencies
-and metals. All orders must use the same strategy, instrument, side and
-execution client. Omit the position target and algorithm.
+and metals. All orders must use the same strategy, venue and execution
+client. Omit the position target and algorithm. A single-instrument list
+requires one side throughout.
 
-In production, only shares and funds support this route. Explicitly
+The sandbox cash client also accepts a list of distinct shares and funds.
+Each instrument, broker UID and position UID must occur only once. Buys
+and sales can appear together. Free rubles must cover all purchases and
+fees without credit for sales. Each sale requires unblocked units of its
+own instrument. After restart the client checks each undispatched member
+against its journal receipt before the engine records a local denial.
+
+In production, only single-instrument lists of shares or funds qualify. Explicitly
 [enable cash lists](README.md#production-cash-admission) with a scoped
 daily risk profile, portfolio exposure limits and order count limits.
 Before each dispatch the client counts both working and remaining orders.
@@ -4798,7 +4806,7 @@ Broker acceptance and recovery of a production list remain unverified.
 
 Shares and funds require a reconciled spot baseline and an open session.
 Before each dispatch the cash client refreshes account access and the
-instrument once for the remaining limits. For each price it checks the
+terms of each remaining instrument. For each price it checks the
 own-funds lot limit and requests a broker estimate concurrently. It
 compares the active broker orders before and after each pair of reads and
 checks the combined purchase cost or unblocked sale quantity. The fee

@@ -707,6 +707,16 @@ impl ExecutionClient for LiveExecutionClient {
         self.client.try_borrow()?.retained_undispatched_lists()
     }
 
+    fn confirms_mixed_list_member(
+        &self,
+        head: &OrderAny,
+        member: &OrderAny,
+    ) -> anyhow::Result<bool> {
+        self.client
+            .try_borrow()?
+            .confirms_mixed_list_member(head, member)
+    }
+
     fn retained_undispatched_list_members(
         &self,
         order: &OrderAny,
@@ -1012,6 +1022,14 @@ mod tests {
             self.report_result(Vec::new(), 64)
         }
 
+        fn confirms_mixed_list_member(
+            &self,
+            head: &OrderAny,
+            member: &OrderAny,
+        ) -> anyhow::Result<bool> {
+            self.report_result(head.instrument_id() != member.instrument_id(), 128)
+        }
+
         fn retained_undispatched_list_members(
             &self,
             order: &OrderAny,
@@ -1277,6 +1295,13 @@ mod tests {
         assert_eq!(calls.get(), 63);
         client.retained_undispatched_lists().unwrap();
         assert_eq!(calls.get(), 127);
+        let member = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from("SECOND.REPORT"))
+            .price(Price::from("10.00"))
+            .quantity(Quantity::from(1))
+            .build();
+        assert!(client.confirms_mixed_list_member(&order, &member).unwrap());
+        assert_eq!(calls.get(), 255);
     }
 
     #[rstest]

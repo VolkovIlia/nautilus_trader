@@ -2172,12 +2172,28 @@ impl ExecutionEngine {
     fn plan_undispatched_order(
         cache: &Cache,
         client: ClientId,
-        first: Option<&OrderAny>,
+        list: Option<(&OrderAny, &dyn ExecutionClient)>,
         id: ClientOrderId,
         cause: UUID4,
         now: UnixNanos,
     ) -> anyhow::Result<Option<OrderEventAny>> {
         let mut order = cache.try_order_owned(&id)?;
+        let first = list.map(|(head, _)| head);
+
+        if let Some((head, source)) = list {
+            let same = order.instrument_id() == head.instrument_id();
+            anyhow::ensure!(
+                order.trader_id() == head.trader_id()
+                    && order.strategy_id() == head.strategy_id()
+                    && order.instrument_id().venue == head.instrument_id().venue
+                    && if same {
+                        order.order_side() == head.order_side()
+                    } else {
+                        source.confirms_mixed_list_member(head, &order)?
+                    },
+                "undispatched order {id} conflicts with native identity"
+            );
+        }
         // A released order has two initializations. A receipt for either
         // initialization alone cannot establish that the release was unsent.
         let events = order.events_ref();
@@ -2220,10 +2236,6 @@ impl ExecutionEngine {
                 && (released || order.init_id() == cause)
                 && order.order_list_id() == first.and_then(Order::order_list_id)
                 && order.init_event().order_list_id == order.order_list_id()
-                && first.is_none_or(|head| order.trader_id() == head.trader_id()
-                    && order.strategy_id() == head.strategy_id()
-                    && order.instrument_id() == head.instrument_id()
-                    && order.order_side() == head.order_side())
                 && order.contingency_type().is_none()
                 && order.parent_order_id().is_none()
                 && order.linked_order_ids().is_none_or(<[_]>::is_empty)
@@ -2386,7 +2398,7 @@ impl ExecutionEngine {
                     if let Some(event) = Self::plan_undispatched_order(
                         &cache,
                         client_id,
-                        Some(&first),
+                        Some((&first, client.client.as_ref())),
                         id,
                         init,
                         ts_now,
@@ -2524,7 +2536,7 @@ impl ExecutionEngine {
                         if let Some(event) = Self::plan_undispatched_order(
                             &cache,
                             client_id,
-                            Some(&order),
+                            Some((&order, client.client.as_ref())),
                             member,
                             init,
                             ts_now,

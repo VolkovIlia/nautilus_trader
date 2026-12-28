@@ -2854,6 +2854,17 @@ impl ExecutionClient for TBankReconciliationClient {
         )
     }
 
+    fn confirms_mixed_list_member(
+        &self,
+        head: &OrderAny,
+        member: &OrderAny,
+    ) -> anyhow::Result<bool> {
+        self.owner()?
+            .try_lock()?
+            .journal()
+            .confirms_mixed_list_member(head, member)
+    }
+
     fn retained_undispatched_list_members(
         &self,
         order: &OrderAny,

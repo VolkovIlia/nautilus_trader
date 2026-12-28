@@ -739,6 +739,19 @@ pub trait ExecutionClient {
         Ok(Vec::new())
     }
 
+    /// Confirms a different instrument and its side from a durable list admission.
+    /// Called only for an undispatched independent member on the same venue.
+    ///
+    /// # Errors
+    /// Returns an error if the client cannot read its retained evidence.
+    fn confirms_mixed_list_member(
+        &self,
+        _head: &OrderAny,
+        _member: &OrderAny,
+    ) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Returns client order IDs and initialization event IDs for independent
     /// list members proven never dispatched by this client's durable journal.
     /// The report belongs to the submitted first member of the same list.
