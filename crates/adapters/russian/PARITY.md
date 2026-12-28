@@ -5690,6 +5690,11 @@ a canceled remainder. A premium option sale credits the executed premium
 with the contract multiplier. Futures principal stays outside the cash
 ledger. Both instruments use the posted fees for the final fills.
 
+Both journal admission and offline replay compare the sale policy with
+every filled purchase referenced by the receipt. The account, strategy,
+trading day, daily loss budget, cash reserves and applicable contract
+limits must match. Limits on unrelated instruments do not affect replay.
+
 To authorize both the opening purchase and sales, select
 `config.with_derivative_long_only(risk)?` in Rust or
 `config.with_derivative_long_only(risk_profile_json)` in Python on the

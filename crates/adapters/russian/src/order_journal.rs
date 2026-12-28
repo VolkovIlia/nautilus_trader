@@ -5634,6 +5634,16 @@ impl OrderJournal {
                     .all(|id| self.entries[id].order.prepared_at() < order.prepared_at()),
             "contract sale predates its position"
         );
+
+        for id in &origin.purchases {
+            let purchase = self
+                .entries
+                .get(id)
+                .and_then(|entry| entry.admission.as_deref())
+                .context("missing original contract purchase admission")?;
+            admission.verify_reduction_source(purchase)?;
+        }
+
         let units = held
             .get(&order.instrument())
             .context("no settled contracts to sell")?;

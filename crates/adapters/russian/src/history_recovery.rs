@@ -3081,11 +3081,45 @@ pub(crate) mod tests {
             .unwrap();
         drop(owner);
         let mut journal = open();
+        let before = std::fs::read(&path).unwrap();
+        let mut altered = risk.clone();
+        altered.max_batch_debit_rub_nanos += 1;
+        let SubmissionRisk::PricedContract(changed) = SubmissionRisk::contract_reduction(
+            &altered,
+            opening,
+            item,
+            &sale,
+            &quote,
+            100_000_000_000,
+            wallet,
+        )
+        .unwrap() else {
+            panic!("expected priced sale");
+        };
+        let approved = changed.recheck(&altered, &sale, later, 1_000).unwrap();
+        assert!(journal.admit_derivative(sale.clone(), approved).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         journal
             .admit_derivative(sale.clone(), admission.clone())
             .unwrap();
         drop(journal);
         let pending = std::fs::read(&path).unwrap();
+        let text = std::str::from_utf8(&pending).unwrap();
+        let mut corrupted = text.to_owned();
+        let limit = risk.min_free_rub_nanos;
+        let field = format!(r#""min_free_rub_nanos":{limit}"#);
+        let offset = text.rfind(&field).unwrap();
+        assert!(offset >= before.len());
+        corrupted.replace_range(
+            offset..offset + field.len(),
+            &format!(r#""min_free_rub_nanos":{}"#, limit + 1),
+        );
+        let broken = dir.path().join("changed-sale-policy.jsonl");
+        std::fs::write(&broken, corrupted).unwrap();
+        assert!(
+            OrderJournal::read_order_submissions(&broken, "account", Some(instrument)).is_err()
+        );
+
         let scope = ContractHistory {
             environment: Environment::Production,
             account,

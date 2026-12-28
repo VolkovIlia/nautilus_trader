@@ -802,6 +802,19 @@ impl DerivativeAdmission {
         Ok(admission)
     }
 
+    // Each admission retains only its own contract's limits. Compare those
+    // limits with the filled entry even during an offline journal replay.
+    pub(crate) fn verify_reduction_source(&self, purchase: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.reduction.is_some()
+                && purchase.reduction.is_none()
+                && self.checked_at >= purchase.checked_at
+                && self.risk == purchase.risk,
+            "contract sale differs from original purchase policy"
+        );
+        Ok(())
+    }
+
     pub(crate) fn verify_production_reduction(
         &self,
         order: &PreparedOrder,
