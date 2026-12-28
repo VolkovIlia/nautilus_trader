@@ -50,6 +50,7 @@ from nautilus_trader.adapters.russian import TBankOrderSubmission
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientConfig
 from nautilus_trader.adapters.russian import TBankSandboxExecutionClientFactory
 from nautilus_trader.adapters.russian import TBankStructuredNote
+from nautilus_trader.adapters.russian import TBankStructuredNotePrice
 from nautilus_trader.adapters.russian import TBankTradeHistory
 from nautilus_trader.adapters.russian import TBankVariationMarginPosting
 from nautilus_trader.analysis import PortfolioAnalyzer
@@ -12708,11 +12709,8 @@ async def test_opening_order_batch_requires_valid_bounds_and_baseline(tmp_path: 
     assert path.read_bytes() == original
 
 
-def test_structured_note_catalog_keeps_exact_terms_and_venue() -> None:
-    """
-    Preserve off-exchange listings without inventing a tradable price increment.
-    """
-    issue = {
+def _structured_note_issue() -> dict:
+    return {
         "uid": "note",
         "positionUid": "position",
         "ticker": "TEST",
@@ -12746,6 +12744,12 @@ def test_structured_note_catalog_keeps_exact_terms_and_venue() -> None:
         "tradingStatus": "SECURITY_TRADING_STATUS_NOT_AVAILABLE_FOR_TRADING",
     }
 
+
+def test_structured_note_catalog_keeps_exact_terms_and_venue() -> None:
+    """
+    Preserve off-exchange listings without inventing a tradable price increment.
+    """
+    issue = _structured_note_issue()
     (row,) = TBankStructuredNote.from_catalog_json(json.dumps({"instruments": [issue]}))
     assert row.real_exchange == "REAL_EXCHANGE_OTC"
     assert row.exchange == "MOEX_STCKS"
@@ -12772,6 +12776,79 @@ async def test_structured_note_catalog_rejects_malformed_uid_before_io() -> None
     history = TBankHistoryClient("sandbox", "test-token")
     with pytest.raises(RuntimeError, match="invalid instrument"):
         await history.structured_note_by_uid("../note")
+
+
+def test_structured_note_prices_require_visible_terms_and_correct_source() -> None:
+    """
+    Expose native closes and last prices only for the corresponding observations.
+    """
+    issue = _structured_note_issue()
+    issue["minPriceIncrement"] = {"nano": 10_000_000}
+    (note,) = TBankStructuredNote.from_catalog_json(json.dumps({"instruments": [issue]}))
+    event = note.placement_ns
+    assert event is not None
+
+    row = {
+        "instrumentUid": "note",
+        "classCode": "OCBR",
+        "ticker": "TEST",
+        "figi": "reference",
+        "price": {"units": "95", "nano": 10_000_000},
+        "time": issue["placementDate"],
+    }
+
+    (close,) = TBankStructuredNotePrice.from_response_json(
+        [note],
+        "close",
+        json.dumps({"closePrices": [row]}),
+        event + 2,
+    )
+    assert close.uid == note.uid
+    assert close.instrument_id == note.instrument_id
+    assert str(close.instrument_id) == "note.TBANK_NOTE"
+    assert close.source == "close"
+    assert close.ts_event == event
+    assert close.received_at_ns == event + 2
+    assert Decimal(close.reported_price) == Decimal("95.01")
+    assert close.session_close(event + 3, 3) == InstrumentClose(
+        note.instrument_id,
+        Price.from_str("95.01"),
+        InstrumentCloseType.END_OF_SESSION,
+        event,
+        event + 2,
+    )
+    with pytest.raises(ValueError, match="stale or unseen"):
+        close.session_close(event + 4, 3)
+    with pytest.raises(ValueError, match="expected structured note last price"):
+        close.last_price(event + 3, 3)
+
+    row["lastPriceType"] = "LAST_PRICE_EXCHANGE"
+    (last,) = TBankStructuredNotePrice.from_response_json(
+        [note],
+        "last",
+        json.dumps({"lastPrices": [row]}),
+        event + 2,
+    )
+    assert last.last_price(event + 3, 3) == (Price.from_str("95.01"), event, event + 2)
+    with pytest.raises(ValueError, match="expected structured note close"):
+        last.session_close(event + 3, 3)
+
+
+@pytest.mark.asyncio
+async def test_structured_note_prices_reject_bad_selections_before_io() -> None:
+    """
+    Validate the source and reject repeated listing UIDs before network reads.
+    """
+    history = TBankHistoryClient("sandbox", "test-token")
+    (note,) = TBankStructuredNote.from_catalog_json(
+        json.dumps({"instruments": [_structured_note_issue()]}),
+    )
+    with pytest.raises(ValueError, match="expected last or close"):
+        history.structured_note_prices([note], "other")
+    with pytest.raises(RuntimeError, match="empty structured note"):
+        await history.structured_note_prices([], "close")
+    with pytest.raises(RuntimeError, match="duplicate structured note"):
+        await history.structured_note_prices([note, note], "last")
 
 
 def test_dfa_catalog_replay_and_data_config() -> None:

@@ -738,6 +738,24 @@ coupon terms and annual yield components describe the issue. They do not
 establish a current valuation, future payment or account permission.
 See the [T-Bank instrument fields](https://developer.tbank.ru/invest/services/instruments/methods#structurednote).
 
+Use `await client.structured_note_prices(notes, "last")` or `"close"`
+for observations in selection order. Rust accepts `NotePriceSource::Last`
+or `NotePriceSource::Close`. The client checks every UID, FIGI, ticker and
+board, batches up to 16 listings per request and records each batch's
+receipt time. A missing row fails the request. An explicit row without a
+quotation or time has `reported_price=None`. Replay an original response
+with `TBankStructuredNotePrice.from_response_json(notes, source, raw, received_at_ns)`
+or `StructuredNotePrice::from_response` and the matching retained terms.
+
+The raw quotation can be years old or dated after maturity. At decision
+time use `row.last_price(at_ns, max_age_ns)` for a native price and both
+timestamps or `row.session_close(at_ns, max_age_ns)` for an `InstrumentClose`.
+These require an observed price on the published tick grid, placement at
+or before the event, receipt by the decision and a decision strictly before
+maturity. Age runs from the original event. The local identifier
+`<uid>.TBANK_NOTE` keeps these data separate from MOEX. No quotation is
+automatically posted to the portfolio or converted to a cash valuation.
+
 For full broker reference data use Rust `TBankClient::instrument_catalog` or
 Python `json.loads(await client.instrument_catalog_json("StructuredNotes"))`.
 These return the broker response including rows outside MOEX. The same

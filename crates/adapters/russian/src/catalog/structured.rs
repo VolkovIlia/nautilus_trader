@@ -1,11 +1,14 @@
 //! Structured note reference terms. A broker UID identifies a listing even when
 //! several records share the same position, ticker or ISIN.
 
+mod prices;
+
 use std::collections::HashSet;
 
 use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
+pub use prices::{NotePriceSource, StructuredNotePrice};
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -332,5 +335,121 @@ mod tests {
         StructuredNote::from_lookup("issue", json!({"instrument":row})).unwrap();
         row[field] = change;
         assert!(StructuredNote::from_lookup("issue", json!({"instrument":row})).is_err());
+    }
+    fn price_note() -> StructuredNote {
+        let mut row = note();
+        row["placementDate"] = json!("1970-01-01T00:00:00.000000010Z");
+        row["maturityDate"] = json!("1970-01-01T00:00:00.000000030Z");
+        row["minPriceIncrement"] = json!({"nano":5_000_000});
+        StructuredNote::from_lookup("issue", json!({"instrument":row})).unwrap()
+    }
+
+    fn price_row() -> Value {
+        json!({"instrumentUid":"issue","classCode":"OCBR","ticker":"NOTE","figi":"reference",
+            "price":{"units":"101","nano":5_000_000},"time":"1970-01-01T00:00:00.000000010Z",
+            "lastPriceType":"LAST_PRICE_EXCHANGE"})
+    }
+
+    #[rstest::rstest]
+    fn price_replay_checks_age_from_event_through_maturity() {
+        let note = price_note();
+        let response = json!({"lastPrices":[price_row()]});
+        let rows = StructuredNotePrice::from_response(
+            std::slice::from_ref(&note),
+            NotePriceSource::Last,
+            response.clone(),
+            15.into(),
+        )
+        .unwrap();
+        let row = &rows[0];
+        let last = row.last_price(20.into(), 10).unwrap();
+        assert_eq!(last.price.as_decimal(), Decimal::new(101_005, 3));
+        assert_eq!(last.instrument, note.instrument_id().unwrap());
+        assert_eq!(last.ts_event, UnixNanos::from(10));
+        assert_eq!(last.ts_init, UnixNanos::from(15));
+        assert!(row.last_price(14.into(), 10).is_err());
+        assert!(row.last_price(21.into(), 10).is_err());
+        assert!(row.last_price(29.into(), 20).is_ok());
+        assert!(row.last_price(30.into(), 20).is_err());
+        assert!(row.session_close(20.into(), 10).is_err());
+        assert!(
+            StructuredNotePrice::from_response(&[note], NotePriceSource::Last, response, 9.into())
+                .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    fn close_replay_preserves_order_and_unavailable_rows() {
+        let first = price_note();
+        let mut second = first.clone();
+        second.uid = "second".into();
+        let notes = [first, second];
+        let mut close = price_row();
+        close.as_object_mut().unwrap().remove("lastPriceType");
+        let empty =
+            json!({"instrumentUid":"second","classCode":"OCBR","ticker":"NOTE","figi":"reference"});
+        let replay = |data| {
+            StructuredNotePrice::from_response(&notes, NotePriceSource::Close, data, 15.into())
+        };
+        let rows = replay(json!({"closePrices":[empty,close]})).unwrap();
+        let event = rows[0].session_close(16.into(), 6).unwrap();
+        assert_eq!(event.instrument_id, notes[0].instrument_id().unwrap());
+        assert_eq!(event.ts_event, UnixNanos::from(10));
+        assert_eq!(event.ts_init, UnixNanos::from(15));
+        assert!(rows[0].last_price(16.into(), 6).is_err());
+        assert_eq!(rows[1].uid(), "second");
+        assert!(rows[1].reported_price().is_none());
+        assert!(rows[1].session_close(16.into(), 6).is_err());
+        assert!(replay(json!({"closePrices":[close]})).is_err());
+        assert!(replay(json!({"closePrices":[close,close]})).is_err());
+        assert!(replay(json!({"closePrices":[close,empty],"lastPrices":[]})).is_err());
+        assert!(replay(json!([])).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("figi",json!("different"))]
+    #[case("instrumentUid",json!("other"))]
+    #[case("ticker",json!("other"))]
+    #[case("classCode",json!("other"))]
+    #[case("lastPriceType",json!("LAST_PRICE_DEALER"))]
+    #[case("time", Value::Null)]
+    #[case("price", Value::Null)]
+    #[case("price",json!({"units":"0"}))]
+    #[case("price",json!({"units":"1","nano":-1}))]
+    fn price_replay_rejects_malformed_rows(#[case] field: &str, #[case] value: Value) {
+        let mut row = price_row();
+        row[field] = value;
+        assert!(
+            StructuredNotePrice::from_response(
+                &[price_note()],
+                NotePriceSource::Last,
+                json!({"lastPrices":[row]}),
+                15.into()
+            )
+            .is_err()
+        );
+    }
+
+    #[rstest::rstest]
+    #[case(None, Some(10))]
+    #[case(Some(Decimal::new(2, 2)), Some(10))]
+    #[case(Some(Decimal::new(5, 3)), None)]
+    #[case(Some(Decimal::new(5, 3)), Some(11))]
+    fn price_replay_retains_unusable_terms_without_native_price(
+        #[case] tick: Option<Decimal>,
+        #[case] placement: Option<u64>,
+    ) {
+        let mut note = price_note();
+        note.price_increment = tick;
+        note.placement_ns = placement.map(UnixNanos::from);
+        let rows = StructuredNotePrice::from_response(
+            &[note],
+            NotePriceSource::Last,
+            json!({"lastPrices":[price_row()]}),
+            15.into(),
+        )
+        .unwrap();
+        assert_eq!(rows[0].reported_price(), Some(Decimal::new(101_005, 3)));
+        assert!(rows[0].last_price(20.into(), 10).is_err());
     }
 }

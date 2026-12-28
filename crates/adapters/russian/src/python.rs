@@ -42,7 +42,11 @@ use crate::{
     BarMapping,
     broker_report::{BrokerReportCoverage, BrokerReportPeriod, BrokerReportTask},
     calendar::{CoverageReport, HistoricalCalendar, TradingSession},
-    catalog::{CatalogIdentity, dfa::DfaListing, structured::StructuredNote},
+    catalog::{
+        CatalogIdentity,
+        dfa::DfaListing,
+        structured::{NotePriceSource, StructuredNote, StructuredNotePrice},
+    },
     data::{
         CalendarPolicy, HistoricalCachePolicy, MoexCachedDataConfig, MoexCalendarDataConfig,
         MoexDataClientFactory, MoexDataConfig, MoexDatedDataConfig, MoexFixedCachedDataConfig,
@@ -1040,6 +1044,11 @@ pub struct PyTBankStructuredNote {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl PyTBankStructuredNote {
+    #[getter]
+    fn instrument_id(&self) -> PyResult<InstrumentId> {
+        self.inner.instrument_id().map_err(to_pyvalue_err)
+    }
+
     /// Decode a captured `StructuredNotes` response in broker order.
     #[staticmethod]
     fn from_catalog_json(response: &str) -> PyResult<Vec<Self>> {
@@ -1225,6 +1234,102 @@ impl PyTBankStructuredNote {
     #[getter]
     fn trading_status(&self) -> &str {
         &self.inner.trading_status
+    }
+}
+
+fn note_price_source(source: &str) -> PyResult<NotePriceSource> {
+    match source {
+        "last" => Ok(NotePriceSource::Last),
+        "close" => Ok(NotePriceSource::Close),
+        _ => Err(to_pyvalue_err("expected last or close")),
+    }
+}
+
+/// Structured note price evidence. Recheck at the decision timestamp before use.
+#[derive(Clone, Debug)]
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.russian")]
+#[pyclass(
+    name = "TBankStructuredNotePrice",
+    module = "nautilus_trader.adapters.russian",
+    frozen,
+    from_py_object
+)]
+pub struct PyTBankStructuredNotePrice {
+    inner: StructuredNotePrice,
+}
+
+#[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
+impl PyTBankStructuredNotePrice {
+    /// Replay one broker response against matching terms at its original receipt time.
+    #[staticmethod]
+    fn from_response_json(
+        notes: Vec<PyTBankStructuredNote>,
+        source: &str,
+        response: &str,
+        received_at_ns: u64,
+    ) -> PyResult<Vec<Self>> {
+        let notes = notes.into_iter().map(|n| n.inner).collect::<Vec<_>>();
+        let response = serde_json::from_str(response).map_err(to_pyvalue_err)?;
+        Ok(StructuredNotePrice::from_response(
+            &notes,
+            note_price_source(source)?,
+            response,
+            received_at_ns.into(),
+        )
+        .map_err(to_pyvalue_err)?
+        .into_iter()
+        .map(|inner| Self { inner })
+        .collect())
+    }
+
+    #[getter]
+    fn uid(&self) -> &str {
+        self.inner.uid()
+    }
+
+    #[getter]
+    fn instrument_id(&self) -> InstrumentId {
+        self.inner.instrument_id()
+    }
+
+    #[getter]
+    fn source(&self) -> &str {
+        match self.inner.source() {
+            NotePriceSource::Last => "last",
+            NotePriceSource::Close => "close",
+        }
+    }
+
+    #[getter]
+    fn reported_price(&self) -> Option<String> {
+        self.inner.reported_price().map(|p| p.to_string())
+    }
+
+    #[getter]
+    fn ts_event(&self) -> Option<u64> {
+        self.inner.ts_event().map(|t| t.as_u64())
+    }
+
+    #[getter]
+    fn received_at_ns(&self) -> u64 {
+        self.inner.received_at().as_u64()
+    }
+
+    /// Return the verified exchange price, event time and receipt time.
+    fn last_price(&self, at_ns: u64, max_age_ns: u64) -> PyResult<(Price, u64, u64)> {
+        let row = self
+            .inner
+            .last_price(at_ns.into(), max_age_ns)
+            .map_err(to_pyvalue_err)?;
+        Ok((row.price, row.ts_event.as_u64(), row.ts_init.as_u64()))
+    }
+
+    /// Return the verified native closing event.
+    fn session_close(&self, at_ns: u64, max_age_ns: u64) -> PyResult<InstrumentClose> {
+        self.inner
+            .session_close(at_ns.into(), max_age_ns)
+            .map_err(to_pyvalue_err)
     }
 }
 
@@ -1638,6 +1743,29 @@ impl PyTBankHistoryClient {
         Self {
             inner: self.inner.clone().with_direct_lookups(),
         }
+    }
+
+    /// Return structured note observations in request order for source last or close.
+    #[gen_stub(override_return_type(type_repr = "typing.Awaitable[list[TBankStructuredNotePrice]]", imports = ("typing",)))]
+    fn structured_note_prices<'py>(
+        &self,
+        py: Python<'py>,
+        notes: Vec<PyTBankStructuredNote>,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let source = note_price_source(source)?;
+        let client = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let notes = notes.into_iter().map(|n| n.inner).collect::<Vec<_>>();
+            let rows = client
+                .structured_note_prices(&notes, source)
+                .await
+                .map_err(to_pyruntime_err)?;
+            Ok(rows
+                .into_iter()
+                .map(|inner| PyTBankStructuredNotePrice { inner })
+                .collect::<Vec<_>>())
+        })
     }
 
     /// Return current and matured structured notes in broker order.
@@ -7262,6 +7390,7 @@ pub fn russian(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTBankTradeHistory>()?;
     m.add_class::<PyTBankDfa>()?;
     m.add_class::<PyTBankStructuredNote>()?;
+    m.add_class::<PyTBankStructuredNotePrice>()?;
     m.add_class::<PyTBankTradingStatus>()?;
     m.add_class::<PyTBankDerivativeOrderPreview>()?;
     m.add_class::<PyTBankFuturesOrderMargin>()?;
