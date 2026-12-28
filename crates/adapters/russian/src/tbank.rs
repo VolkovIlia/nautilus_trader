@@ -1330,7 +1330,7 @@ impl OrderSlot {
         let response = client
             .post_bytes_with_limit(service, method, body, MAX_RESPONSE_BYTES, true)
             .await?;
-        serde_json::from_slice(&response).context("invalid T-Bank order response JSON")
+        decode_response(method, &response)
     }
 }
 
@@ -1477,6 +1477,100 @@ fn retry_read_transport(
         )
 }
 
+// The same account may be accessed by several clients. Bind a successful
+// read to the exact key sent, including exchange-key lookups after replacement.
+fn verify_order_read(query: &Value, response: &Value) -> anyhow::Result<()> {
+    let account = query["accountId"]
+        .as_str()
+        .context("missing order account")?;
+    let key = query["orderId"].as_str().context("missing order key")?;
+    let field = match query["orderIdType"].as_str() {
+        Some("ORDER_ID_TYPE_REQUEST") => "orderRequestId",
+        Some("ORDER_ID_TYPE_EXCHANGE") => "orderId",
+        _ => anyhow::bail!("unknown order lookup type"),
+    };
+    anyhow::ensure!(
+        !account.trim().is_empty()
+            && !key.trim().is_empty()
+            && response[field] == key
+            && response
+                .get("accountId")
+                .is_none_or(|value| value == account)
+            && response
+                .get("brokerAccountId")
+                .is_none_or(|value| value == account),
+        "T-Bank order response differs from requested account or key"
+    );
+    Ok(())
+}
+
+// Validate names before conversion to Value discards repeated keys. Leave
+// numeric decoding to serde_json with the workspace's arbitrary precision.
+struct UniqueFields;
+
+impl<'de> Deserialize<'de> for UniqueFields {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        decoder.deserialize_any(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueFields {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON with unique object fields")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
+        use serde::de::Error;
+
+        let mut keys = std::collections::HashSet::new();
+
+        while let Some(key) = map.next_key::<String>()? {
+            if !keys.insert(key) {
+                return Err(A::Error::custom("duplicate broker field"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_unit<E>(self) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+}
+
+fn check_broker_fields(bytes: &[u8]) -> anyhow::Result<()> {
+    serde_json::from_slice::<UniqueFields>(bytes)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("invalid or ambiguous T-Bank response JSON"))
+}
+
 // These REST reads provide negative evidence for execution admission.
 // Check the wire envelope before converting to Value, which would otherwise
 // keep only the last occurrence of a repeated field.
@@ -1525,6 +1619,7 @@ impl<'de> serde::de::Visitor<'de> for InventoryFields {
 }
 
 fn decode_response(method: &str, bytes: &[u8]) -> anyhow::Result<Value> {
+    check_broker_fields(bytes)?;
     let required: &[&str] = match method {
         "GetPositions" | "GetSandboxPositions" => &[
             "accountId",
@@ -1605,7 +1700,9 @@ impl TBankClient {
             Environment::Sandbox => ("SandboxService", "GetSandboxOrderState"),
             Environment::Production => ("OrdersService", "GetOrderState"),
         };
-        self.post(service, method, body).await
+        let response = self.post(service, method, body.clone()).await?;
+        verify_order_read(&body, &response)?;
+        Ok(response)
     }
 
     /// Creates a direct client. Token is never part of the URL or Debug output.
@@ -2293,7 +2390,12 @@ impl TBankClient {
         body: Value,
     ) -> anyhow::Result<Value> {
         let response = self.post_bytes(service, method, body).await?;
-        decode_response(method, &response)
+
+        if request_policy(service, method).0 == RequestClass::Execution {
+            return decode_response(method, &response);
+        }
+        serde_json::from_slice(&response)
+            .map_err(|_| anyhow::anyhow!("invalid T-Bank response JSON"))
     }
 
     async fn post_bytes(
@@ -2517,6 +2619,70 @@ mod tests {
     use nautilus_network::http::HttpStatus;
 
     use super::*;
+
+    #[rstest::rstest]
+    #[case("ORDER_ID_TYPE_REQUEST", "orderRequestId", "request")]
+    #[case("ORDER_ID_TYPE_EXCHANGE", "orderId", "venue")]
+    fn order_state_binds_response_to_requested_account_and_key(
+        #[case] kind: &str,
+        #[case] field: &str,
+        #[case] key: &str,
+    ) {
+        let query = json!({"accountId":"A","orderId":key,"orderIdType":kind});
+        let mut response = json!({"orderId":"venue","orderRequestId":"request"});
+        verify_order_read(&query, &response).unwrap();
+        response["accountId"] = json!("A");
+        response["brokerAccountId"] = json!("A");
+        verify_order_read(&query, &response).unwrap();
+
+        for name in [field, "accountId", "brokerAccountId"] {
+            for value in [json!("another"), json!(""), json!(1), Value::Null] {
+                let mut changed = response.clone();
+                changed[name] = value;
+                assert!(verify_order_read(&query, &changed).is_err());
+            }
+        }
+        response.as_object_mut().unwrap().remove(field);
+        assert!(verify_order_read(&query, &response).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("GetOrderState", r#"{"orderId":"secret","order\u0049d":"other"}"#)]
+    #[case(
+        "GetSandboxOrderState",
+        r#"{"stages":[{"tradeId":"one","tradeId":"two"}]}"#
+    )]
+    #[case("GetOrders", r#"{"orders":[{"lotsExecuted":2,"lotsExecuted":0}]}"#)]
+    #[case(
+        "GetSandboxStopOrders",
+        r#"{"stopOrders":[{"accountId":"A","accountId":"B"}]}"#
+    )]
+    #[case(
+        "GetOperationsByCursor",
+        r#"{"items":[{"commission":{"nano":1,"nano":0}}],"hasNext":false,"nextCursor":""}"#
+    )]
+    #[case("GetOrderPrice", r#"{"totalOrderAmount":{"units":2,"units":1}}"#)]
+    #[case("PostOrder", r#"{"orderRequestId":"one","orderRequestId":"two"}"#)]
+    #[case("ReplaceSandboxOrder", r#"{"orderId":"first","orderId":"second"}"#)]
+    #[case("CancelOrder", r#"{"time":null,"time":"later"}"#)]
+    fn ambiguous_broker_fields_are_rejected_before_order_recovery(
+        #[case] method: &str,
+        #[case] raw: &str,
+    ) {
+        let err = decode_response(method, raw.as_bytes()).unwrap_err();
+        assert_eq!(err.to_string(), "invalid or ambiguous T-Bank response JSON");
+    }
+
+    #[rstest::rstest]
+    fn broker_fields_keep_independent_rows_and_exact_numeric_tokens() {
+        let raw = br#"{"orders":[{"amount":123456789012345678901234.000000001,"n":-1},{"amount":0,"other":[true,null,"x"]}]}"#;
+        let response = decode_response("GetSandboxOrders", raw).unwrap();
+        assert_eq!(
+            response["orders"][0]["amount"].to_string(),
+            "123456789012345678901234.000000001"
+        );
+        assert_eq!(response, serde_json::from_slice::<Value>(raw).unwrap());
+    }
 
     #[rstest::rstest]
     #[case("GetPositions", json!({"accountId":"A","limitsLoadingInProgress":false,"money":[],"blocked":[],"securities":[],"futures":[],"options":[]}))]

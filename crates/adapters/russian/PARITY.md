@@ -7399,6 +7399,17 @@ tick data still require terminal settlement evidence.
 
 ### Recovering a standalone submission
 
+In both environments, a request-key lookup must return the same
+`orderRequestId`. An exchange-key lookup must return the same `orderId`,
+including when the client checks a superseded order after replacement.
+Any supplied account ID must agree with the requested account.
+
+The REST execution client rejects repeated JSON fields within an object
+before interpreting order acknowledgements, individual states, account
+inventories or operations. This includes nested amounts and trade rows.
+Different rows can use the same field names. A malformed response after
+dispatch leaves the outcome unresolved and does not trigger resubmission.
+
 The client journals the original `OrderSubmitted` event before dispatch.
 For production cash accounts this covers DAY limits on shares, funds and
 bonds in the configured scope. An explicit equity order policy also permits
