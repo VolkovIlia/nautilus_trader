@@ -143,6 +143,14 @@ when building a catalog from your own JSON. The snapshot includes all fields
 of each retained object. Selecting instruments with `from_catalogs` preserves
 those objects. Live refreshes leave the original publication unchanged.
 
+After an active derivative refresh retires a contract, version 5 snapshots
+also retain its board-qualified ID and UID. A later refresh or catalog
+combination rejects reuse of either identity, even after an intervening
+catalog and a restart. Retired entries are excluded from active mappings.
+Keep older snapshots separately for historical replay. Versions 1 through
+4 remain readable and contain no record of earlier retirements. Starting
+from a new broker catalog also starts a new identity history.
+
 Rust `TBankInstrumentUniverse::derivative_source(id)` and Python
 `provider.derivative_source(instrument_id)` return the bytes covered by the
 original terms digest. Use them with `from_derivative_archives` in Python

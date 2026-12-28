@@ -11,6 +11,8 @@ struct Snapshot {
     broker_fx_environment: Option<Environment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     iss_fx_bonds: Vec<InstrumentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_derivatives: Vec<(InstrumentId, String)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,7 +86,35 @@ impl TBankInstrumentUniverse {
             .with_context(|| format!("missing trading window for {id}"))
     }
 
+    // Removed contracts no longer have a manifest in the active selection.
+    // Keep only their identities so a later catalog cannot silently reuse one.
+    fn set_retired_derivatives(
+        &mut self,
+        mut retired: Vec<(InstrumentId, String)>,
+    ) -> anyhow::Result<()> {
+        retired.sort_unstable();
+        retired.dedup();
+        let mut uids = HashSet::new();
+        let mut prior = None;
+
+        for (id, uid) in &retired {
+            segment(uid)?;
+            anyhow::ensure!(
+                id.venue.as_str() == "MOEX"
+                    && prior != Some(*id)
+                    && uids.insert(uid)
+                    && !self.positions.contains_key(id)
+                    && !self.ids.contains_key(uid),
+                "conflicting retired derivative identity for {id}"
+            );
+            prior = Some(*id);
+        }
+        self.retired_derivatives = retired;
+        Ok(())
+    }
+
     fn reconcile_derivatives(&self, current: &Self, at: UnixNanos) -> anyhow::Result<Self> {
+        let mut retired = Vec::new();
         let mut retained = Vec::new();
         let mut added = Vec::new();
         let prior_book = self.current_book();
@@ -104,6 +134,7 @@ impl TBankInstrumentUniverse {
                     !current.positions.contains_key(&id),
                     "reused expired derivative identity for {id}"
                 );
+                retired.push((id, prior.mapping.uid.clone()));
                 continue;
             }
 
@@ -148,6 +179,15 @@ impl TBankInstrumentUniverse {
             selections.push((current, Some(added.as_slice())));
         }
         let mut result = Self::from_catalogs(&selections)?;
+        // With a complete roll no prior selection participated in from_catalogs.
+        if retained.is_empty() {
+            retired.extend_from_slice(&self.retired_derivatives);
+        }
+
+        if !retired.is_empty() {
+            retired.append(&mut result.retired_derivatives);
+            result.set_retired_derivatives(retired)?;
+        }
         result.broker_fx_environment = self.broker_fx_environment;
         Ok(result)
     }
@@ -163,6 +203,7 @@ impl TBankInstrumentUniverse {
     /// Returns an error if selections are empty or overlap, catalog evidence is
     /// missing, FX environments conflict or terms are invalid.
     pub fn from_catalogs(catalogs: &[(&Self, Option<&[InstrumentId]>)]) -> anyhow::Result<Self> {
+        let mut retired = Vec::new();
         let mut manifests = Vec::new();
         let mut details = HashMap::new();
         let mut derivative_sources = HashMap::new();
@@ -183,6 +224,8 @@ impl TBankInstrumentUniverse {
                 );
                 environment = Some(env);
             }
+
+            retired.extend_from_slice(&catalog.retired_derivatives);
 
             for manifest in selected {
                 let id = manifest.mapping.instrument;
@@ -213,6 +256,7 @@ impl TBankInstrumentUniverse {
 
         let book = Arc::new(TermsBook::new(terms)?);
         let mut universe = Self::from_selection(manifests, book, details)?;
+        universe.set_retired_derivatives(retired)?;
         universe.broker_fx_environment = environment;
         universe.iss_fx_bonds = iss_fx_bonds;
         universe.iss_rub_bonds = iss_rub_bonds;
@@ -243,7 +287,10 @@ impl TBankInstrumentUniverse {
             .collect();
         drop(pins);
         let selection = Snapshot {
-            version: if !self.derivative_sources.is_empty() {
+            retired_derivatives: self.retired_derivatives.clone(),
+            version: if !self.retired_derivatives.is_empty() {
+                5
+            } else if !self.derivative_sources.is_empty() {
                 4
             } else if !self.iss_rub_bonds.is_empty() {
                 3
@@ -277,6 +324,7 @@ impl TBankInstrumentUniverse {
             matches!(
                 (
                     selection.version,
+                    selection.retired_derivatives.is_empty(),
                     selection
                         .entries
                         .iter()
@@ -287,10 +335,11 @@ impl TBankInstrumentUniverse {
                         .iter()
                         .any(|entry| entry.iss_rub_principal.is_some())
                 ),
-                (1, false, true, false)
-                    | (2, false, false, false)
-                    | (3, false, _, true)
-                    | (4, true, _, _)
+                (1, true, false, true, false)
+                    | (2, true, false, false, false)
+                    | (3, true, false, _, true)
+                    | (4, true, true, _, _)
+                    | (5, false, _, _, _)
             ),
             "unsupported provider snapshot version"
         );
@@ -415,6 +464,17 @@ impl TBankInstrumentUniverse {
             "inconsistent provider snapshot origin"
         );
         let mut universe = Self::from_selection(manifests, book, details)?;
+        anyhow::ensure!(
+            selection.retired_derivatives.is_empty()
+                || (!universe.listing_details.is_empty()
+                    && selection
+                        .retired_derivatives
+                        .windows(2)
+                        .all(|pair| pair[0].0 < pair[1].0)),
+            "invalid retired derivative catalog"
+        );
+        universe.set_retired_derivatives(selection.retired_derivatives)?;
+
         for id in selection.iss_fx_bonds {
             let manifest = universe.manifest(&id)?;
             let (at, _) = universe
@@ -524,6 +584,91 @@ mod tests {
         row["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
         let fresh = futures(&[row], 16);
         assert!(previous.reconcile_derivatives(&fresh, 16.into()).is_err());
+    }
+
+    #[rstest::rstest]
+    #[case("ticker", "SRM7")]
+    #[case("uid", "replacement")]
+    fn refresh_rejects_reuse_after_an_intervening_catalog(
+        #[case] field: &str,
+        #[case] change: &str,
+        #[values(false, true)] keep_survivor: bool,
+    ) {
+        let old = future_listing();
+        let mut next = old.clone();
+        next["ticker"] = json!("SRH7");
+        next["uid"] = json!("next");
+        next["positionUid"] = json!("next-position");
+        next["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
+        let previous = if keep_survivor {
+            futures(&[old.clone(), next.clone()], 5)
+        } else {
+            futures(std::slice::from_ref(&old), 5)
+        };
+        let current = futures(std::slice::from_ref(&next), 16);
+        let rolled = previous.reconcile_derivatives(&current, 16.into()).unwrap();
+        assert_eq!(rolled.manifests, current.manifests);
+        let saved = rolled.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        let selected = TBankInstrumentUniverse::from_catalogs(&[(&restored, None)]).unwrap();
+        let mut reused = old;
+        reused[field] = json!(change);
+        reused["lastTradeDate"] = next["lastTradeDate"].clone();
+        let fresh = futures(&[next, reused], 17);
+        assert!(selected.reconcile_derivatives(&fresh, 17.into()).is_err());
+        assert_eq!(selected.snapshot_json().unwrap(), saved);
+    }
+
+    #[rstest::rstest]
+    fn refresh_tracks_multiple_rolls_and_checks_retired_snapshot_entries() {
+        let first = future_listing();
+        let mut second = first.clone();
+        second["ticker"] = json!("SRH7");
+        second["uid"] = json!("second");
+        second["positionUid"] = json!("second-position");
+        second["lastTradeDate"] = json!("1970-01-01T00:00:00.000000017Z");
+        let mut third = second.clone();
+        third["ticker"] = json!("SRM7");
+        third["uid"] = json!("third");
+        third["positionUid"] = json!("third-position");
+        third["lastTradeDate"] = json!("1970-01-01T00:00:00.000000019Z");
+        let initial = futures(&[first], 5);
+        let middle = initial
+            .reconcile_derivatives(&futures(&[second], 16), 16.into())
+            .unwrap();
+        let current = middle
+            .reconcile_derivatives(&futures(&[third], 18), 18.into())
+            .unwrap();
+        assert_eq!(current.retired_derivatives.len(), 2);
+        assert!(
+            TBankInstrumentUniverse::from_catalogs(&[(&initial, None), (&current, None)]).is_err()
+        );
+        let saved = current.snapshot_json().unwrap();
+        let restored = TBankInstrumentUniverse::from_snapshot_json(&saved).unwrap();
+        assert_eq!(restored.snapshot_json().unwrap(), saved);
+        let original = || serde_json::from_str::<Archive>(&saved).unwrap().selection;
+        let reject = |selection: Snapshot| {
+            let sha256 = evidence_digest(&serde_json::to_vec(&selection).unwrap());
+            let encoded = serde_json::to_string(&Archive { selection, sha256 }).unwrap();
+            assert!(TBankInstrumentUniverse::from_snapshot_json(&encoded).is_err());
+        };
+        let mut wrong = original();
+        assert_eq!(wrong.version, 5);
+        wrong.version = 4;
+        reject(wrong);
+        let mut wrong = original();
+        wrong.retired_derivatives.clear();
+        reject(wrong);
+        let mut wrong = original();
+        wrong.retired_derivatives.reverse();
+        reject(wrong);
+        let mut wrong = original();
+        wrong.retired_derivatives[0].1 = "third".into();
+        reject(wrong);
+        let mut wrong = original();
+        wrong.retired_derivatives[0].1 = wrong.retired_derivatives[1].1.clone();
+        reject(wrong);
     }
 
     #[rstest::rstest]
